@@ -39,7 +39,7 @@ async-stream = "0.3"
 fcode-tools.workspace = true
 jiff.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
-toml = "0.9"
+toml = "1.2"
 tokio-util = { version = "0.7", features = ["codec"] }
 url = "2"
 fcode-core.workspace = true
