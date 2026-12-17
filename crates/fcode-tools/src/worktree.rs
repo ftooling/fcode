@@ -38,10 +38,11 @@ impl WorktreeManager {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ToolsError> {
         let repository = gix::discover(path.as_ref())
             .map_err(|error| ToolsError::NotRepository(error.to_string()))?;
-        let root = repository
+        let workdir = repository
             .workdir()
             .map(Path::to_path_buf)
             .ok_or_else(|| ToolsError::NotRepository("bare repository".to_string()))?;
+        let root = canonical_worktree_path(&workdir)?;
         let base_dir = root
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -84,6 +85,7 @@ impl WorktreeManager {
                 String::from_utf8_lossy(&output.stderr).trim().to_string(),
             ));
         }
+        let path = canonical_worktree_path(&path)?;
         Ok(Worktree {
             name: name.to_string(),
             path,
@@ -113,14 +115,15 @@ impl WorktreeManager {
         let mut branch = None;
         for line in text.lines().chain(std::iter::once("")) {
             if line.is_empty() {
-                if let (Some(path), Some(branch)) = (path.take(), branch.take())
-                    && let Some(name) = Path::new(&path).file_name().and_then(|name| name.to_str())
-                {
-                    worktrees.push(Worktree {
-                        name: name.to_string(),
-                        path: PathBuf::from(path),
-                        branch,
-                    });
+                if let (Some(raw_path), Some(branch)) = (path.take(), branch.take()) {
+                    let resolved_path = canonical_worktree_path(Path::new(&raw_path))?;
+                    if let Some(name) = resolved_path.file_name().and_then(|name| name.to_str()) {
+                        worktrees.push(Worktree {
+                            name: name.to_string(),
+                            path: resolved_path,
+                            branch,
+                        });
+                    }
                 }
                 continue;
             }
@@ -157,7 +160,7 @@ impl WorktreeManager {
     /// [`ToolsError::Git`] when removal or branch deletion fails.
     pub fn remove(&self, name: &str, force: bool) -> Result<(), ToolsError> {
         validate_name(name)?;
-        let expected_path = self.base_dir.join(name);
+        let expected_path = canonical_worktree_path(&self.base_dir.join(name))?;
         let expected_branch = format!("fcode/{name}");
         let worktree = self
             .list()?
@@ -206,6 +209,18 @@ impl WorktreeManager {
             .output()?;
         Ok(output.status.success())
     }
+}
+
+fn canonical_worktree_path(path: &Path) -> Result<PathBuf, ToolsError> {
+    let resolved = crate::policy::resolve_path(path)?;
+    #[cfg(windows)]
+    {
+        let text = resolved.to_string_lossy();
+        if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(stripped));
+        }
+    }
+    Ok(resolved)
 }
 
 fn validate_name(name: &str) -> Result<(), ToolsError> {
