@@ -1,0 +1,47 @@
+{
+  "productName": "fcode",
+  "locales": {
+    "en": {
+      "brand.tagline": "Native Rust coding-agent harness",
+      "mode.ask.label": "Ask",
+      "mode.ask.desc": "Ask for approval before editing or running tools.",
+      "mode.plan.label": "Plan",
+      "mode.plan.desc": "Read-only planning — inspect the repo, propose a plan, change nothing.",
+      "mode.auto-edit.label": "Auto Edit",
+      "mode.auto-edit.desc": "Edits apply automatically; risky commands still ask first.",
+      "mode.swarm-auto.label": "Swarm Auto",
+      "mode.swarm-auto.desc": "The swarm plans, edits, and verifies with auto-routed models.",
+      "onboarding.privacy.title": "Help improve fcode",
+      "onboarding.privacy.summary": "Share anonymous crash reports and basic diagnostics. Prompts, code, file paths, and keys are never sent.",
+      "nav.sessions": "Sessions",
+      "nav.automations": "Automations",
+      "nav.mcp": "MCP",
+      "nav.plugins": "Plugins",
+      "nav.models": "Models",
+      "nav.memory": "Memory",
+      "nav.settings": "Settings",
+      "chrome.appTitle": "fcode"
+    },
+    "tr": {
+      "brand.tagline": "Yerel Rust kodlama ajanı altyapısı",
+      "mode.ask.label": "Sor",
+      "mode.ask.desc": "Düzenlemeden veya araç çalıştırmadan önce onay iste.",
+      "mode.plan.label": "Planla",
+      "mode.plan.desc": "Salt okunur planlama — depoyu incele, plan öner, hiçbir şeyi değiştirme.",
+      "mode.auto-edit.label": "Otomatik Düzenle",
+      "mode.auto-edit.desc": "Düzenlemeler otomatik uygulanır; riskli komutlar yine de önce sorar.",
+      "mode.swarm-auto.label": "Swarm Otomatik",
+      "mode.swarm-auto.desc": "Swarm; planlar, düzenler ve otomatik yönlendirilen modellerle doğrular.",
+      "onboarding.privacy.title": "fcode'u geliştirmeye yardımcı ol",
+      "onboarding.privacy.summary": "Anonim çökme raporlarını ve temel tanılama verilerini paylaş. İstemler, kodlar, dosya yolları ve anahtarlar asla gönderilmez.",
+      "nav.sessions": "Oturumlar",
+      "nav.automations": "Otomasyonlar",
+      "nav.mcp": "MCP",
+      "nav.plugins": "Eklentiler",
+      "nav.models": "Modeller",
+      "nav.memory": "Bellek",
+      "nav.settings": "Ayarlar",
+      "chrome.appTitle": "fcode"
+    }
+  }
+}

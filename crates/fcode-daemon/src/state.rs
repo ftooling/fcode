@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Shared daemon state.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, RwLock};
+
+use fcode_core::SessionEngine;
+use fcode_memory::TelemetryStore;
+use fcode_plugin::CordisRuntime;
+use fcode_provider::config_store::ProvidersDocument;
+use fcode_swarm::SwarmHub;
+
+use crate::approval::ApprovalBroker;
+use crate::checkpoints::CheckpointStore;
+use crate::permission::PermissionRegistry;
+use crate::provider_backend::ProviderBackend;
+use crate::provider_pool::ProviderPoolRegistry;
+use crate::read_only::ReadOnlyRegistry;
+
+/// Daemon state shared by HTTP and IPC handlers.
+#[derive(Clone)]
+pub struct DaemonState {
+    /// Event-sourced session engine.
+    pub engine: Arc<SessionEngine>,
+    /// Swarm run registry shared with clients.
+    pub swarm: SwarmHub,
+    /// Provider catalog and credential readiness.
+    pub provider: Option<Arc<ProviderBackend>>,
+    /// Live multi-key pool registry across providers.
+    pub pools: Arc<ProviderPoolRegistry>,
+    /// Cordis-style composable plugin runtime.
+    pub plugins: Arc<RwLock<CordisRuntime>>,
+    /// Local-first SQLite telemetry store.
+    pub telemetry: Arc<Mutex<TelemetryStore>>,
+    /// Session-scoped read-only capability registry.
+    pub read_only: ReadOnlyRegistry,
+    /// Durable pre-edit checkpoints.
+    pub checkpoints: Option<Arc<CheckpointStore>>,
+    /// Session-scoped permission modes.
+    pub permissions: Arc<PermissionRegistry>,
+    /// Pending interactive approvals.
+    pub approvals: Arc<ApprovalBroker>,
+}
+
+impl DaemonState {
+    /// Wrap an engine.
+    #[must_use]
+    pub fn new(engine: SessionEngine) -> Self {
+        let telemetry = TelemetryStore::open_in_memory()
+            .expect("in-memory telemetry store initialization cannot fail");
+        Self {
+            engine: Arc::new(engine),
+            swarm: SwarmHub::new(),
+            provider: None,
+            pools: Arc::new(ProviderPoolRegistry::from_document_and_env(
+                &ProvidersDocument::default(),
+                &BTreeMap::new(),
+            )),
+            plugins: Arc::new(RwLock::new(CordisRuntime::new())),
+            telemetry: Arc::new(Mutex::new(telemetry)),
+            read_only: ReadOnlyRegistry::new(),
+            checkpoints: None,
+            permissions: Arc::new(PermissionRegistry::new()),
+            approvals: ApprovalBroker::new(),
+        }
+    }
+
+    /// Attach the real provider backend for catalog/readiness endpoints.
+    #[must_use]
+    pub fn with_provider(mut self, provider: ProviderBackend) -> Self {
+        self.provider = Some(Arc::new(provider));
+        self
+    }
+
+    /// Attach an existing shared provider pool registry.
+    #[must_use]
+    pub fn with_pools(mut self, pools: Arc<ProviderPoolRegistry>) -> Self {
+        self.pools = pools;
+        self
+    }
+
+    /// Attach the shared Cordis plugin runtime.
+    #[must_use]
+    pub fn with_plugins(mut self, plugins: Arc<RwLock<CordisRuntime>>) -> Self {
+        self.plugins = plugins;
+        self
+    }
+
+    /// Attach the shared SQLite telemetry store.
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: Arc<Mutex<TelemetryStore>>) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
+    /// Attach the shared read-only registry.
+    #[must_use]
+    pub fn with_read_only(mut self, read_only: ReadOnlyRegistry) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Attach a pre-populated swarm hub.
+    #[must_use]
+    pub fn with_swarm_hub(mut self, hub: SwarmHub) -> Self {
+        self.swarm = hub;
+        self
+    }
+
+    /// Attach the durable checkpoint store.
+    #[must_use]
+    pub fn with_checkpoints(mut self, store: Arc<CheckpointStore>) -> Self {
+        self.checkpoints = Some(store);
+        self
+    }
+
+    /// Attach the session permission registry.
+    #[must_use]
+    pub fn with_permissions(mut self, registry: Arc<PermissionRegistry>) -> Self {
+        self.permissions = registry;
+        self
+    }
+
+    /// Attach the interactive approval broker.
+    #[must_use]
+    pub fn with_approvals(mut self, broker: Arc<ApprovalBroker>) -> Self {
+        self.approvals = broker;
+        self
+    }
+}

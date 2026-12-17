@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Credential-free web access for the agent loop.
+//!
+//! Both tools are SSRF guarded: HTTPS only, credentials rejected, metadata
+//! names rejected, DNS answers checked with [`fcode_mcp::is_blocked_ip`] before
+//! the connection, and the validated address pinned into the HTTP client so a
+//! second DNS answer cannot redirect the socket. Redirects are disabled.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use fcode_mcp::ssrf::is_blocked_ip;
+use url::Url;
+
+/// Maximum accepted response body (1 MiB).
+pub const MAX_FETCH_BYTES: usize = 1024 * 1024;
+/// HTTP timeout.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A fetched page.
+pub struct Fetched {
+    /// Final URL (redirects are disabled, so this is the requested URL).
+    pub url: String,
+    /// Content type header.
+    pub content_type: String,
+    /// Decoded body, bounded by [`MAX_FETCH_BYTES`].
+    pub body: String,
+}
+
+fn validate_url(raw: &str) -> Result<Url, String> {
+    let url = Url::parse(raw).map_err(|error| format!("URL parse error: {error}"))?;
+    if url.scheme() != "https" {
+        return Err("web access requires https://".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URL must not contain credentials".to_string());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL has no host".to_string())?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "localhost"
+            | "metadata"
+            | "metadata.google.internal"
+            | "metadata.azure.internal"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+    ) || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return Err(format!("host `{host}` is not publicly routable"));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && is_blocked_ip(ip)
+    {
+        return Err(format!("address `{ip}` is not publicly routable"));
+    }
+    Ok(url)
+}
+
+async fn resolve_pinned(url: &Url) -> Result<SocketAddr, String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL has no host".to_string())?
+        .trim_matches(['[', ']']);
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addresses = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|error| format!("DNS resolution failed: {error}"))?
+        .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Err("DNS returned no addresses".to_string());
+    }
+    fcode_mcp::guard_resolved_addresses(
+        &addresses
+            .iter()
+            .map(|address| address.ip())
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(addresses[0])
+}
+
+/// Fetch a public HTTPS resource with the SSRF guard and a bounded body.
+///
+/// # Errors
+///
+/// Returns a message for a non-HTTPS or blocked URL, DNS failure, HTTP failure,
+/// or a body over the limit.
+pub async fn fetch(raw_url: &str, accept: &str) -> Result<Fetched, String> {
+    let url = validate_url(raw_url)?;
+    let pinned = resolve_pinned(&url).await?;
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']'])
+        .to_string();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(FETCH_TIMEOUT)
+        .user_agent(concat!("fcode/", env!("CARGO_PKG_VERSION")))
+        .resolve(&host, pinned)
+        .build()
+        .map_err(|error| format!("HTTP client: {error}"))?;
+    let response = client
+        .get(url.clone())
+        .header("accept", accept)
+        .send()
+        .await
+        .map_err(|error| format!("HTTP request failed: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {} from {host}", response.status().as_u16()));
+    }
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    if let Some(length) = response.content_length()
+        && length > MAX_FETCH_BYTES as u64
+    {
+        return Err(format!(
+            "response is {length} bytes; limit is {MAX_FETCH_BYTES}"
+        ));
+    }
+    let mut response = response;
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("read body: {error}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_FETCH_BYTES {
+            return Err(format!("response exceeds {MAX_FETCH_BYTES} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Fetched {
+        url: url.to_string(),
+        content_type,
+        body: String::from_utf8_lossy(&body).to_string(),
+    })
+}
+
+fn decode_entities(text: &str) -> String {
+    text.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
+        .replace("&hellip;", "…")
+}
+
+/// Convert an HTML document into a compact Markdown approximation.
+#[must_use]
+pub fn html_to_markdown(html: &str) -> String {
+    let mut text = html.to_string();
+    for tag in ["script", "style", "noscript", "template", "svg"] {
+        let open = format!("<{tag}");
+        while let Some(start) = text.to_ascii_lowercase().find(&open) {
+            let Some(close) = text.to_ascii_lowercase()[start..]
+                .find(&format!("</{tag}>"))
+                .map(|offset| start + offset + tag.len() + 3)
+            else {
+                text.truncate(start);
+                break;
+            };
+            text.replace_range(start..close, "");
+        }
+    }
+    let mut output = String::new();
+    let mut in_code = false;
+    let mut in_tag = false;
+    let mut tag = String::new();
+    for ch in text.chars() {
+        if ch == '<' {
+            in_tag = true;
+            tag.clear();
+            continue;
+        }
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                let name = tag
+                    .trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase();
+                let closing = tag.starts_with('/');
+                match name.as_str() {
+                    "p" | "div" | "section" | "article" | "header" | "footer" | "tr" => {
+                        if !output.ends_with("\n\n") {
+                            output.push_str("\n\n");
+                        }
+                    }
+                    "br" => output.push('\n'),
+                    "li" => {
+                        if !output.ends_with('\n') {
+                            output.push('\n');
+                        }
+                        output.push_str("- ");
+                    }
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        output.push_str("\n\n");
+                        if !closing {
+                            let level = name[1..].parse::<usize>().unwrap_or(1);
+                            output.push_str(&"#".repeat(level));
+                            output.push(' ');
+                        }
+                    }
+                    "pre" => {
+                        in_code = !closing;
+                        output.push_str("\n```\n");
+                    }
+                    "code" if !in_code => output.push('`'),
+                    "td" | "th" => output.push(' '),
+                    _ => {}
+                }
+            } else {
+                tag.push(ch);
+            }
+            continue;
+        }
+        output.push(ch);
+    }
+    let mut cleaned = decode_entities(&output);
+    while cleaned.contains("\n\n\n") {
+        cleaned = cleaned.replace("\n\n\n", "\n\n");
+    }
+    let mut lines = cleaned
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = lines.trim().to_string();
+    lines = trimmed;
+    if lines.len() > 60_000 {
+        let mut end = 60_000;
+        while end > 0 && !lines.is_char_boundary(end) {
+            end -= 1;
+        }
+        lines.truncate(end);
+        lines.push_str("\n… truncated");
+    }
+    lines
+}
+
+/// Fetch a page and convert HTML to Markdown; JSON/text pass through.
+///
+/// # Errors
+///
+/// See [`fetch`].
+pub async fn web_fetch(url: &str) -> Result<String, String> {
+    let fetched = fetch(
+        url,
+        "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.1",
+    )
+    .await?;
+    let mut out = format!(
+        "URL: {}\nContent-Type: {}\n\n",
+        fetched.url, fetched.content_type
+    );
+    if fetched.content_type.contains("html") {
+        out.push_str(&html_to_markdown(&fetched.body));
+    } else {
+        out.push_str(&fetched.body);
+    }
+    if out.len() > 60_000 {
+        let mut end = 60_000;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push_str("\n… truncated");
+    }
+    Ok(out)
+}
+
+fn safe_package_name(name: &str, allow_slash: bool) -> Result<&str, String> {
+    if name.is_empty()
+        || name.len() > 160
+        || !name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'_' | b'.' | b'@' | b'+')
+                || (allow_slash && byte == b'/')
+        })
+    {
+        return Err("package name contains forbidden characters".to_string());
+    }
+    if name
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err("package name contains a forbidden path segment".to_string());
+    }
+    Ok(name)
+}
+
+/// Credential-free public metadata lookup.
+///
+/// # Errors
+///
+/// Returns a validation or network error.
+pub async fn docs_lookup(
+    ecosystem: &str,
+    name: &str,
+    version: Option<&str>,
+) -> Result<String, String> {
+    let name = safe_package_name(name, ecosystem == "github")?;
+    let (url, accept) = match ecosystem {
+        "crates" => (
+            format!("https://crates.io/api/v1/crates/{name}"),
+            "application/json",
+        ),
+        "docsrs" => (
+            format!("https://docs.rs/{name}/latest/"),
+            "text/html,text/plain",
+        ),
+        "npm" => (
+            format!("https://registry.npmjs.org/{name}/latest"),
+            "application/json",
+        ),
+        "pypi" => (
+            format!("https://pypi.org/pypi/{name}/json"),
+            "application/json",
+        ),
+        "github" => {
+            let parts = name.split('/').collect::<Vec<_>>();
+            if parts.len() != 2 {
+                return Err("github lookup expects `owner/repo`".to_string());
+            }
+            (
+                format!("https://api.github.com/repos/{name}"),
+                "application/vnd.github+json",
+            )
+        }
+        other => {
+            return Err(format!(
+                "unknown ecosystem `{other}`; use crates, docsrs, npm, pypi, or github"
+            ));
+        }
+    };
+    let fetched = fetch(&url, accept).await?;
+    let mut out = format!("source: {url}\n");
+    if let Some(version) = version
+        && !version.is_empty()
+    {
+        out.push_str(&format!("requested version: {version}\n"));
+    }
+    out.push('\n');
+    if fetched.content_type.contains("json") {
+        let value: serde_json::Value = serde_json::from_str(&fetched.body)
+            .map_err(|error| format!("metadata is not JSON: {error}"))?;
+        let summary = match ecosystem {
+            "crates" => {
+                let krate = &value["crate"];
+                serde_json::json!({
+                    "name": krate["name"],
+                    "description": krate["description"],
+                    "max_version": krate["max_version"],
+                    "downloads": krate["downloads"],
+                    "repository": krate["repository"],
+                    "documentation": krate["documentation"],
+                    "homepage": krate["homepage"],
+                })
+            }
+            "npm" => serde_json::json!({
+                "name": value["name"],
+                "version": value["version"],
+                "description": value["description"],
+                "homepage": value["homepage"],
+                "repository": value["repository"],
+                "license": value["license"],
+            }),
+            "pypi" => serde_json::json!({
+                "name": value["info"]["name"],
+                "version": value["info"]["version"],
+                "summary": value["info"]["summary"],
+                "home_page": value["info"]["home_page"],
+                "project_urls": value["info"]["project_urls"],
+            }),
+            "github" => serde_json::json!({
+                "full_name": value["full_name"],
+                "description": value["description"],
+                "language": value["language"],
+                "stars": value["stargazers_count"],
+                "license": value["license"]["spdx_id"],
+                "html_url": value["html_url"],
+                "updated_at": value["updated_at"],
+            }),
+            _ => value,
+        };
+        out.push_str(&serde_json::to_string_pretty(&summary).unwrap_or_default());
+    } else {
+        out.push_str(&html_to_markdown(&fetched.body));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_https_and_metadata_urls_are_rejected() {
+        for url in [
+            "http://example.com/",
+            "https://user:pass@example.com/",
+            "https://localhost/",
+            "https://metadata.google.internal/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1:8899/",
+            "https://[::ffff:10.0.0.1]/",
+        ] {
+            assert!(validate_url(url).is_err(), "{url} should be rejected");
+        }
+        assert!(validate_url("https://docs.rs/serde/latest/").is_ok());
+    }
+
+    #[test]
+    fn html_conversion_strips_scripts_and_keeps_structure() {
+        let html = "<html><head><style>.x{}</style><script>alert(1)</script></head>\
+                    <body><h1>Title</h1><p>Hello &amp; welcome.</p>\
+                    <ul><li>one</li><li>two</li></ul>\
+                    <pre><code>fn main() {}</code></pre><p>Bye</p></body></html>";
+        let markdown = html_to_markdown(html);
+        assert!(markdown.contains("# Title"), "{markdown}");
+        assert!(markdown.contains("Hello & welcome."), "{markdown}");
+        assert!(markdown.contains("- one"), "{markdown}");
+        assert!(markdown.contains("```"), "{markdown}");
+        assert!(!markdown.contains("alert(1)"), "{markdown}");
+        assert!(!markdown.contains(".x{}"), "{markdown}");
+    }
+
+    #[test]
+    fn package_names_reject_path_and_scheme_injection() {
+        assert!(safe_package_name("serde", false).is_ok());
+        assert!(safe_package_name("owner/repo", true).is_ok());
+        assert!(safe_package_name("../etc/passwd", false).is_err());
+        assert!(safe_package_name("name?x=1", false).is_err());
+        assert!(safe_package_name("owner/repo", true).is_ok());
+        assert!(safe_package_name("owner/repo/extra", true).is_ok());
+        assert!(safe_package_name("..", false).is_err());
+        assert!(safe_package_name("owner/../x", true).is_err());
+    }
+}

@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! `fcode-daemon` entry point.
+
+use std::path::PathBuf;
+
+use fcode_core::SessionEngine;
+use fcode_daemon::{DaemonState, ProviderBackend, WorkspaceDispatcher, http, ipc};
+use tokio_util::sync::CancellationToken;
+
+const HELP: &str = "\
+fcode-daemon — native fcode session daemon
+
+USAGE:
+    fcode-daemon [OPTIONS]
+
+OPTIONS:
+    --db <PATH>       SQLite journal (default: ./fcode.sqlite3)
+    --socket <PATH>   UDS/Named Pipe path
+    --http <ADDR>     HTTP bind address (default: 127.0.0.1:0)
+    --version         Print the version and exit
+    -h, --help        Print this help and exit
+";
+
+struct Options {
+    db: PathBuf,
+    socket: PathBuf,
+    http: String,
+}
+
+fn parse_args() -> Result<Option<Options>, String> {
+    let mut args = std::env::args().skip(1);
+    let mut db = PathBuf::from("fcode.sqlite3");
+    let mut socket = ipc::default_socket_path();
+    let mut http_addr = "127.0.0.1:0".to_string();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--db" => db = PathBuf::from(args.next().ok_or("--db requires a path")?),
+            "--socket" => socket = PathBuf::from(args.next().ok_or("--socket requires a path")?),
+            "--http" => http_addr = args.next().ok_or("--http requires an address")?,
+            "--version" => {
+                println!("fcode-daemon {}", fcode_protocol::PROTOCOL_VERSION);
+                return Ok(None);
+            }
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return Ok(None);
+            }
+            other => return Err(format!("unknown argument `{other}`; try --help")),
+        }
+    }
+    Ok(Some(Options {
+        db,
+        socket,
+        http: http_addr,
+    }))
+}
+
+async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let backend = std::sync::Arc::new(ProviderBackend::from_env()?);
+    let provider_catalog = (*backend).clone();
+    let pools = std::sync::Arc::new(provider_catalog.pools());
+    let plugins = std::sync::Arc::new(std::sync::RwLock::new(
+        fcode_daemon::plugins_api::discover_and_load_runtime(None),
+    ));
+    let telemetry_path = options.db.with_file_name("telemetry.sqlite3");
+    if let Some(parent) = telemetry_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let telemetry = std::sync::Arc::new(std::sync::Mutex::new(fcode_memory::TelemetryStore::open(
+        &telemetry_path,
+    )?));
+    let read_only = fcode_daemon::read_only::ReadOnlyRegistry::new();
+    let checkpoints =
+        std::sync::Arc::new(fcode_daemon::checkpoints::CheckpointStore::default_store());
+    let permissions = std::sync::Arc::new(fcode_daemon::permission::PermissionRegistry::new());
+    let approvals = fcode_daemon::approval::ApprovalBroker::new();
+    let approval_gate = std::sync::Arc::new(fcode_daemon::approval::DaemonApprovalGate::new(
+        std::sync::Arc::clone(&approvals),
+        std::sync::Arc::clone(&permissions),
+    ));
+    let dispatcher = std::sync::Arc::new(
+        WorkspaceDispatcher::new()
+            .with_read_only(read_only.clone())
+            .with_checkpoints(std::sync::Arc::clone(&checkpoints))
+            .with_permissions(std::sync::Arc::clone(&permissions))
+            .with_plugins(std::sync::Arc::clone(&plugins)),
+    );
+    let engine = SessionEngine::open_with_parts(
+        &options.db,
+        backend,
+        Some(dispatcher),
+        Some(approval_gate),
+    )?;
+    let scheduler = fcode_daemon::schedule::spawn_loop(
+        engine.clone(),
+        Some(std::sync::Arc::clone(&permissions)),
+    );
+    let state = DaemonState::new(engine)
+        .with_provider(provider_catalog)
+        .with_pools(pools)
+        .with_plugins(plugins)
+        .with_telemetry(telemetry)
+        .with_read_only(read_only)
+        .with_checkpoints(checkpoints)
+        .with_permissions(permissions)
+        .with_approvals(approvals);
+    let shutdown = CancellationToken::new();
+    let forced = CancellationToken::new();
+
+    let ipc_state = state.clone();
+    let ipc_socket = options.socket.clone();
+    let ipc_shutdown = shutdown.clone();
+    let ipc_forced = forced.clone();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let mut ipc_task = tokio::spawn(async move {
+        ipc::serve_listener(
+            &ipc_socket,
+            ipc_state,
+            ipc_shutdown,
+            ipc_forced,
+            Some(ready_tx),
+        )
+        .await
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(error))) => return Err(error.into()),
+        Ok(Err(error)) => {
+            return Err(format!("ipc listener did not start: {error}").into());
+        }
+        Err(_) => return Err("ipc listener startup timed out".into()),
+    }
+
+    let listener = tokio::net::TcpListener::bind(&options.http).await?;
+    let address = listener.local_addr()?;
+    eprintln!(
+        "fcode-daemon {} ready: http={address} ipc={}",
+        fcode_protocol::PROTOCOL_VERSION,
+        options.socket.display()
+    );
+    let http_state = state.clone();
+    let http_shutdown = shutdown.clone();
+    let server = axum::serve(listener, http::router(std::sync::Arc::new(http_state)))
+        .with_graceful_shutdown(async move { http_shutdown.cancelled().await });
+    let mut server = Box::pin(std::future::IntoFuture::into_future(server));
+
+    let mut ipc_done = false;
+    let mut server_done = false;
+    tokio::select! {
+        result = &mut server => {
+            server_done = true;
+            if let Err(error) = result {
+                eprintln!("fcode-daemon: http server failed: {error}");
+            }
+        }
+        result = &mut ipc_task => {
+            ipc_done = true;
+            if !shutdown.is_cancelled() {
+                let message = match result {
+                    Ok(Ok(())) => "ipc listener stopped unexpectedly".to_string(),
+                    Ok(Err(error)) => format!("ipc listener failed: {error}"),
+                    Err(error) => format!("ipc listener task failed: {error}"),
+                };
+                return Err(message.into());
+            }
+        }
+        _ = tokio::signal::ctrl_c() => {}
+        () = forced.cancelled() => {}
+    }
+    shutdown.cancel();
+    scheduler.abort();
+    if !forced.is_cancelled() {
+        if !server_done {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut server).await;
+        }
+        if !ipc_done {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut ipc_task).await;
+        }
+    } else if !ipc_done {
+        // Forced shutdown skips the HTTP drain but still lets the listener
+        // remove its socket before the runtime exits.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut ipc_task).await;
+    }
+    Ok(())
+}
+
+fn sandbox_exec(args: Vec<String>) -> std::process::ExitCode {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut args = args.into_iter();
+        let Some(workspace) = args.next() else {
+            eprintln!("fcode-daemon sandbox-exec: workspace is required");
+            return std::process::ExitCode::from(126);
+        };
+        if args.next().as_deref() != Some("--") {
+            eprintln!("fcode-daemon sandbox-exec: expected `--` before the program");
+            return std::process::ExitCode::from(126);
+        }
+        let Some(program) = args.next() else {
+            eprintln!("fcode-daemon sandbox-exec: program is required");
+            return std::process::ExitCode::from(126);
+        };
+        let policy = fcode_tools::SandboxPolicy::workspace(&workspace);
+        match fcode_tools::sandbox::apply(&policy) {
+            Ok(kind) => eprintln!("fcode sandbox: {kind:?}"),
+            Err(error) => {
+                eprintln!("fcode-daemon sandbox-exec: {error}");
+                return std::process::ExitCode::from(126);
+            }
+        }
+        let error = std::process::Command::new(program)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .exec();
+        eprintln!("fcode-daemon sandbox-exec: exec failed: {error}");
+        std::process::ExitCode::from(126)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = args;
+        eprintln!("fcode-daemon sandbox-exec: unsupported host");
+        std::process::ExitCode::from(126)
+    }
+}
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    let raw = std::env::args().skip(1).collect::<Vec<_>>();
+    if raw.first().map(String::as_str) == Some("sandbox-exec") {
+        return sandbox_exec(raw.into_iter().skip(1).collect());
+    }
+    let options = match parse_args() {
+        Ok(Some(options)) => options,
+        Ok(None) => return std::process::ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("fcode-daemon: {message}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match run(options).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("fcode-daemon: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

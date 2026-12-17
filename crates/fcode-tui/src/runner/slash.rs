@@ -1,0 +1,1155 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Interactive slash-command handlers.
+
+use super::keys::enter_workspace;
+use super::*;
+
+pub(super) fn dispatch_slash(
+    line: &str,
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+    tx: &mpsc::SyncSender<UiEvent>,
+    active_session: &Arc<Mutex<Option<String>>>,
+) -> Result<Option<Control>, String> {
+    let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let rest = rest.trim();
+    match command {
+        "/quit" => return Ok(Some(Control::Quit)),
+        "/help" => state.open_mode(Mode::Help),
+        "/new" => {
+            start_draft_session(state, runtime, client, tx, active_session);
+        }
+        "/sessions" => state.open_mode(Mode::SessionTree),
+        "/models" => state.open_mode(Mode::ModelPicker),
+        "/mode" => {
+            if rest.is_empty() {
+                state.open_mode(Mode::ModePicker);
+            } else {
+                apply_permission_mode(state, runtime, client, tx, rest);
+            }
+        }
+        "/provider" => {
+            let rows = state
+                .providers
+                .iter()
+                .map(|row| format!("{} {}", if row.ready { "●" } else { "○" }, row.id))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            state.set_status(format!(
+                "providers · {}",
+                if rows.is_empty() { "none" } else { &rows }
+            ));
+        }
+        "/effort" => {
+            let efforts = ["low", "medium", "high", "max", "ultra"];
+            let current = efforts
+                .iter()
+                .position(|effort| *effort == state.reasoning_effort)
+                .unwrap_or(2);
+            let next = if efforts.contains(&rest) {
+                rest.to_string()
+            } else {
+                efforts[(current + 1) % efforts.len()].to_string()
+            };
+            state.reasoning_effort = next.clone();
+            state.set_status(format!("reasoning effort · {next}"));
+        }
+        "/compact" => {
+            if state.messages.len() > 12 {
+                let dropped = state.messages.len() - 12;
+                let tail = state.messages.split_off(state.messages.len() - 12);
+                state.messages.clear();
+                state.push_system(format!(
+                    "compacted {dropped} local message(s); journal retained"
+                ));
+                state.messages.extend(tail);
+            }
+            state.set_status("local transcript compacted");
+        }
+        "/model" => {
+            if rest.is_empty() {
+                state.open_mode(Mode::ModelPicker);
+            } else if let Some(session) = state.session.clone() {
+                runtime.spawn(client::switch_model(
+                    client.clone(),
+                    session,
+                    rest.to_string(),
+                    tx.clone(),
+                ));
+            }
+        }
+        "/tree" => state.open_mode(Mode::SessionTree),
+        "/cd" => {
+            if rest.is_empty() {
+                state.open_workspace_picker();
+            } else {
+                let path = PathBuf::from(rest);
+                enter_workspace(state, runtime, client, tx, active_session, &path)?;
+            }
+        }
+        "/repos" => match runtime.block_on(client.git_repos(&state.workspace)) {
+            Ok(value) => {
+                let workspace = state.workspace.clone();
+                state.discovered_repos = value["repos"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|repo| {
+                        let path = repo["path"].as_str().unwrap_or("").to_string();
+                        let branch = repo["branch"].as_str().unwrap_or("").to_string();
+                        let active =
+                            repo["is_root"].as_bool().unwrap_or(false) || path == workspace;
+                        fcode_tui::app::RepoRow {
+                            path,
+                            branch,
+                            active,
+                        }
+                    })
+                    .collect();
+                if state.selected_repo.is_none() {
+                    state.selected_repo = state
+                        .discovered_repos
+                        .iter()
+                        .find(|repo| repo.active)
+                        .map(|repo| repo.path.clone());
+                }
+                state.open_mode(Mode::RepoPicker);
+                state.set_status(format!(
+                    "repositories · {} discovered · Enter switches · Esc closes",
+                    state.discovered_repos.len()
+                ));
+            }
+            Err(error) => state.set_status(format!("repos error: {error}")),
+        },
+        "/remote" | "/env" => match runtime.block_on(client.environments()) {
+            Ok(value) => {
+                state.environments = value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|env| {
+                        let id = env["id"].as_str().unwrap_or("").to_string();
+                        let name = env["name"].as_str().unwrap_or(&id);
+                        let kind = env["kind"].as_str().unwrap_or("local");
+                        let host = env["host"].as_str().unwrap_or("");
+                        let detail = if host.is_empty() {
+                            format!("{kind} · {name}")
+                        } else {
+                            format!("{kind} · {name} · {host}")
+                        };
+                        fcode_tui::app::EnvRow {
+                            active: id == "local",
+                            name: id,
+                            detail,
+                        }
+                    })
+                    .collect();
+                if state.active_environment.is_empty() {
+                    state.active_environment = state
+                        .environments
+                        .iter()
+                        .find(|env| env.active)
+                        .map(|env| env.name.clone())
+                        .unwrap_or_else(|| "local".to_string());
+                }
+                state.open_mode(Mode::EnvPicker);
+                state.set_status(format!(
+                    "environments · {} discovered · Enter switches · Esc closes",
+                    state.environments.len()
+                ));
+            }
+            Err(error) => state.set_status(format!("environments error: {error}")),
+        },
+        "/undo" => {
+            if let Some(session) = state.session.clone() {
+                state.diff.clear();
+                runtime.spawn(client::undo_session(client.clone(), session, tx.clone()));
+            } else {
+                state.set_status("no active session");
+            }
+        }
+        "/permissions" => {
+            if rest.is_empty() {
+                let modes = fcode_tui::app::overlays::MODE_CHOICES;
+                let current = modes
+                    .iter()
+                    .position(|mode| *mode == state.permission_mode)
+                    .unwrap_or(2);
+                let next = modes[(current + 1) % modes.len()].to_string();
+                apply_permission_mode(state, runtime, client, tx, &next);
+            } else {
+                apply_permission_mode(state, runtime, client, tx, rest);
+            }
+        }
+        "/worktree" => state.set_status("worktrees · run `fcode tree` in a terminal"),
+        "/diff" => {
+            if state.diff.is_empty() {
+                state.set_status("no diff yet · edit a file to populate review");
+            } else {
+                state.diff_open = !state.diff_open;
+                state.set_status(if state.diff_open {
+                    "diff review open"
+                } else {
+                    "diff review closed"
+                });
+            }
+        }
+        "/review" => {
+            submit_text(
+                state,
+                runtime,
+                client,
+                tx,
+                active_session,
+                "Review the current diff for correctness, security, and missing tests. Report findings with file references; do not modify files.".to_string(),
+            );
+        }
+        "/agents" => {
+            if state.swarm.is_some() {
+                state.swarm_open = true;
+                state.set_status("swarm drawer open · inter-agent messages live");
+            } else {
+                state.set_status("no swarm run in this workspace");
+            }
+        }
+        "/plugins" => {
+            let client = client.clone();
+            let tx = tx.clone();
+            runtime.spawn(async move {
+                let rows = match client.plugins_overview().await {
+                    Ok(value) => value["snapshot"]["plugins"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|p| {
+                            let name = p["name"].as_str().unwrap_or("");
+                            let ver = p["version"].as_str().unwrap_or("");
+                            let scope = p["scope"].as_str().unwrap_or("");
+                            let enabled = if p["enabled"].as_bool().unwrap_or(false) {
+                                "on"
+                            } else {
+                                "off"
+                            };
+                            let state_str = p["lifecycle"]["state"].as_str().unwrap_or("?");
+                            format!("{name}  v{ver}  [{scope}]  {enabled}  ({state_str})")
+                        })
+                        .collect::<Vec<_>>(),
+                    Err(error) => vec![format!("plugins error: {error}")],
+                };
+                let _ = tx.send(UiEvent::Plugins(rows));
+            });
+        }
+        "/providers" => {
+            let client = client.clone();
+            let tx = tx.clone();
+            runtime.spawn(async move {
+                let rows = match client.providers_manage().await {
+                    Ok(value) => value["providers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|p| {
+                            let id = p["id"].as_str().unwrap_or("");
+                            let ready = if p["ready"].as_bool().unwrap_or(false) {
+                                "●"
+                            } else {
+                                "○"
+                            };
+                            let wire = p["wire"].as_str().unwrap_or("openai_chat");
+                            let keys = p["keys"].as_array().map(|a| a.len()).unwrap_or(0);
+                            format!("{ready} {id:<14} {wire:<18} keys:{keys}")
+                        })
+                        .collect::<Vec<_>>(),
+                    Err(error) => vec![format!("providers error: {error}")],
+                };
+                let _ = tx.send(UiEvent::ProvidersManage(rows));
+            });
+        }
+        "/connect" => {
+            let report = connect_report(rest);
+            state.push_system(report.text);
+            state.set_status(format!(
+                "connect · showing {} of {} provider(s) · `fcode providers add <id>` connects one",
+                report.shown, report.total
+            ));
+        }
+        "/usage" => {
+            let client = client.clone();
+            let tx = tx.clone();
+            runtime.spawn(async move {
+                let rows = match client.telemetry_summary().await {
+                    Ok(data) => {
+                        let s = &data["summary"];
+                        vec![
+                            format!(
+                                "spans: {} · requests: {} · errors: {}",
+                                data["span_count"].as_u64().unwrap_or(0),
+                                s["total_requests"].as_u64().unwrap_or(0),
+                                s["total_errors"].as_u64().unwrap_or(0),
+                            ),
+                            format!(
+                                "tokens: {} in / {} out · est cost: ${:.4}",
+                                s["total_input_tokens"].as_u64().unwrap_or(0),
+                                s["total_output_tokens"].as_u64().unwrap_or(0),
+                                s["total_estimated_cost_usd"].as_f64().unwrap_or(0.0),
+                            ),
+                            format!(
+                                "latency: p50 {}ms · p95 {}ms · tool calls: {} · rotations: {}",
+                                s["p50_latency_ms"].as_u64().unwrap_or(0),
+                                s["p95_latency_ms"].as_u64().unwrap_or(0),
+                                s["total_tool_calls"].as_u64().unwrap_or(0),
+                                s["total_key_rotations"].as_u64().unwrap_or(0),
+                            ),
+                        ]
+                    }
+                    Err(error) => vec![format!("usage error: {error}")],
+                };
+                let _ = tx.send(UiEvent::Usage(rows));
+            });
+        }
+        "/language" => {
+            let next = if rest.is_empty() {
+                match state.locale {
+                    fcode_tui::Locale::En => fcode_tui::Locale::Tr,
+                    fcode_tui::Locale::Tr => fcode_tui::Locale::En,
+                }
+            } else if let Some(parsed) = fcode_tui::Locale::parse(rest) {
+                parsed
+            } else {
+                state.set_status("usage: /language en | tr");
+                return Ok(None);
+            };
+            state.set_locale(next);
+            if let Ok(mut cfg) = fcode_provider::config_store::load_settings() {
+                cfg.locale = next.as_str().to_string();
+                let _ = fcode_provider::config_store::save_settings(&cfg);
+            }
+            let client = client.clone();
+            let loc = next.as_str().to_string();
+            runtime.spawn(async move {
+                let _ = client.patch_locale(&loc).await;
+            });
+        }
+        "/skills" => state.set_status("skills · run `fcode skills discover` for pinned skills"),
+        "/theme" => {
+            if rest.is_empty() {
+                state.open_mode(Mode::ThemePicker);
+            } else if fcode_tui::app::overlays::THEME_CHOICES
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(rest))
+            {
+                apply_theme(state, runtime, client, rest);
+            } else {
+                state.set_status(
+                    "usage: /theme dark|light|tokyo-night|catppuccin-mocha|gruvbox-dark|nord|dracula|solarized-light|system",
+                );
+            }
+        }
+        "/mascot" => {
+            state.animation.formal = !state.animation.formal;
+            state.set_status(if state.animation.formal {
+                "formal mode · mascot animation paused"
+            } else {
+                "mascot animation enabled"
+            });
+        }
+        "/setup" => {
+            state.open_mode(Mode::Setup);
+        }
+        "/import" => match rest {
+            "" => load_import(state, runtime, client),
+            "apply" | "confirm" => apply_import(state, runtime, client, tx),
+            other => state.set_status(format!("usage: /import [apply] (unknown `{other}`)")),
+        },
+        "/artifacts" => match rest {
+            "" => {
+                collect_artifacts(state);
+                state.open_mode(Mode::Artifacts);
+            }
+            "export" => export_selected_artifact(state),
+            other => state.set_status(format!("usage: /artifacts [export] (unknown `{other}`)")),
+        },
+        "/update" => match rest {
+            "apply" => apply_update(state, runtime, client, tx),
+            "" | "check" => refresh_update(state, runtime, client),
+            other => state.set_status(format!("usage: /update [apply|check] (unknown `{other}`)")),
+        },
+        "/telemetry" => {
+            if matches!(rest, "on" | "enable" | "true") {
+                let _ = runtime.block_on(client.diagnostics_set(true));
+            } else if matches!(rest, "off" | "disable" | "false") {
+                let _ = runtime.block_on(client.diagnostics_set(false));
+            }
+            state.usage_rows = diagnostics_rows(runtime, client);
+            state.open_mode(Mode::Telemetry);
+        }
+        "/bug-report" => {
+            let notes = rest.to_string();
+            let title = if notes.is_empty() {
+                "fcode TUI bug report".to_string()
+            } else {
+                let headline = notes.lines().next().unwrap_or("").trim();
+                format!(
+                    "fcode TUI · {}",
+                    headline.chars().take(60).collect::<String>()
+                )
+            };
+            match runtime.block_on(client.bug_report(&title, &notes)) {
+                Ok(value) => {
+                    let github = value["github_url"].as_str().unwrap_or("").to_string();
+                    let report_title = value["title"].as_str().unwrap_or(&title).to_string();
+                    state.artifacts.retain(|row| row.kind != "bug-report");
+                    state.artifacts.push(fcode_tui::app::ArtifactRow {
+                        id: "bug-report".to_string(),
+                        kind: "bug-report".to_string(),
+                        title: report_title,
+                        detail: github.clone(),
+                    });
+                    state.set_status(format!("bug report draft · {github}"));
+                }
+                Err(error) => state.set_status(format!("bug report failed: {error}")),
+            }
+            if state.usage_rows.is_empty() {
+                state.usage_rows = diagnostics_rows(runtime, client);
+            }
+            state.open_mode(Mode::Telemetry);
+        }
+        "/cost" => {
+            let tokens = state.animation.tokens;
+            state.set_status(format!(
+                "cost · {tokens} tokens this session · {} elapsed",
+                state.animation.elapsed_label()
+            ));
+        }
+        "/status" => {
+            state.set_status(format!(
+                "{} · {} · {} · {} · {} provider(s) · {} session(s)",
+                state.session_status,
+                state.workspace,
+                state.branch,
+                state.permission_mode,
+                state
+                    .providers
+                    .iter()
+                    .filter(|provider| provider.ready)
+                    .count(),
+                state.sessions.len()
+            ));
+        }
+        "/doctor" => {
+            let ready = state
+                .providers
+                .iter()
+                .filter(|provider| provider.ready)
+                .count();
+            state.set_status(format!(
+                "doctor · daemon online · {ready}/{} provider(s) ready · workspace {} · run `fcode doctor` for full diagnostics",
+                state.providers.len(),
+                if state.workspace_confirmed { "confirmed" } else { "unconfirmed" }
+            ));
+        }
+        "/export" => {
+            let path = PathBuf::from(&state.workspace).join(format!(
+                "fcode-transcript-{}.md",
+                jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S")
+            ));
+            let mut text = format!(
+                "# fcode transcript\n\nSession: {}\nModel: {}\n\n",
+                state.title, state.model
+            );
+            for message in &state.messages {
+                text.push_str(&format!("## {:?}\n\n{}\n\n", message.role, message.text));
+            }
+            state.set_status(match std::fs::write(&path, text) {
+                Ok(()) => format!("exported · {}", path.display()),
+                Err(error) => format!("export failed: {error}"),
+            });
+        }
+        "/branch" => {
+            if let Some(session) = state.session.clone() {
+                runtime.spawn(client::branch_session(client.clone(), session, tx.clone()));
+            }
+        }
+        "/swarm" => {
+            if rest.is_empty() {
+                state.set_status("usage: /swarm <goal>");
+            } else {
+                if state.session_status == "loading" || !state.workspace_confirmed {
+                    state.set_status("workspace is not confirmed yet; retry /swarm");
+                } else {
+                    runtime.spawn(client::start_swarm(
+                        client.clone(),
+                        rest.to_string(),
+                        state.workspace.clone(),
+                        tx.clone(),
+                    ));
+                }
+            }
+        }
+        "/goal" => {
+            let prompt = format!(
+                "Act as an autonomous goal loop. Goal: {rest}. Inspect the repository, make a \
+short plan, implement the smallest correct change, run the relevant verification, and fix \
+failures until the checks pass. Do not stop after the first attempt; stop only when the \
+verification passes or the remaining blocker is precise and reported."
+            );
+            submit_text(state, runtime, client, tx, active_session, prompt);
+        }
+        "/fix" => {
+            let failure = state
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == fcode_tui::Role::Error)
+                .map(|message| message.text.clone())
+                .unwrap_or_else(|| rest.to_string());
+            let prompt = format!(
+                "Diagnose and fix the following failure with the smallest correct change. Run \
+the failing check after the fix and report the exact evidence. Failure:\n{failure}"
+            );
+            submit_text(state, runtime, client, tx, active_session, prompt);
+        }
+        "/research" => {
+            if rest.is_empty() {
+                state.set_status("usage: /research <topic>");
+            } else {
+                let prompt = format!(
+                    "Perform a deep research workflow over this repository on: {rest}. Use \
+search/read tools, trace the relevant modules and contracts, write a structured report with \
+findings, file references, risks, and recommended next steps. Do not modify files."
+                );
+                submit_text(state, runtime, client, tx, active_session, prompt);
+            }
+        }
+        "/memory" => {
+            let (subcommand, argument) = rest.split_once(' ').unwrap_or((rest, ""));
+            match subcommand {
+                "remember" if !argument.is_empty() => {
+                    runtime.spawn(client::remember(
+                        client.clone(),
+                        "semantic".to_string(),
+                        argument.to_string(),
+                        tx.clone(),
+                    ));
+                }
+                "list" | "" => {
+                    runtime.spawn(client::load_memory(
+                        client.clone(),
+                        "semantic".to_string(),
+                        tx.clone(),
+                    ));
+                }
+                "search" if !argument.is_empty() => {
+                    let client = client.clone();
+                    let tx = tx.clone();
+                    let query = argument.to_string();
+                    runtime.spawn(async move {
+                        let rows = match client.search(&query).await {
+                            Ok(value) => value["hits"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|hit| {
+                                    format!(
+                                        "{}  {}",
+                                        hit["event"]["session_id"].as_str().unwrap_or(""),
+                                        hit["event"]["kind"]["data"]["text"].as_str().unwrap_or("")
+                                    )
+                                })
+                                .collect(),
+                            Err(error) => vec![format!("search error: {error}")],
+                        };
+                        let _ = tx.send(UiEvent::Memory(rows));
+                    });
+                }
+                "prune" => state.set_status(
+                    "prune is destructive · run `fcode memory prune --layer working --yes`",
+                ),
+                _ => state.set_status("usage: /memory remember|search|list|prune"),
+            }
+        }
+        "/mcp" => match rest {
+            "" => {
+                state.mcp = mcp_rows();
+                state.open_mode(Mode::Mcp);
+            }
+            "config" => {
+                // Raw-config parity with Desktop "Open Raw Config": the exact
+                // file the daemon `ConfigRoots::production()` exposes, plus
+                // its verbatim JSON content.
+                let path = data_dir().join("mcp.json");
+                let mut text = format!("mcp.json raw config · {}\n", path.display());
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => {
+                        text.push_str(
+                            &serde_json::from_str::<Value>(&content)
+                                .ok()
+                                .and_then(|value| serde_json::to_string_pretty(&value).ok())
+                                .unwrap_or(content),
+                        );
+                        text.push('\n');
+                    }
+                    Err(error) => text.push_str(&format!(
+                        "(no readable mcp.json yet at this path: {error} · the daemon \
+materializes it on first `GET /api/v1/config/raw?kind=mcp`)"
+                    )),
+                }
+                state.push_system(text);
+                state.set_status(format!("mcp raw config · {}", path.display()));
+            }
+            other => state.set_status(format!("usage: /mcp [config] (unknown `{other}`)")),
+        },
+        "/automations" | "/schedule" => {
+            let client = client.clone();
+            let tx = tx.clone();
+            let desc = rest.to_string();
+            let cwd = state.workspace.clone();
+            let model = state.model.clone();
+            runtime.spawn(async move {
+                if !desc.is_empty() {
+                    let rows = match client.plan_automation(&desc, &cwd, &model).await {
+                        Ok(res) => {
+                            let d = &res["draft"];
+                            vec![
+                                format!("Draft: {}", d["title"].as_str().unwrap_or("")),
+                                format!("Cron : {} · mode: {}", d["cron"].as_str().unwrap_or(""), d["permission_mode"].as_str().unwrap_or("")),
+                                format!("Prompt: {}", d["prompt"].as_str().unwrap_or("")),
+                                "Review or apply in Desktop Automations or `fcode automations list`".to_string(),
+                            ]
+                        }
+                        Err(error) => vec![format!("planner error: {error}")],
+                    };
+                    let _ = tx.send(UiEvent::Automations(rows));
+                } else {
+                    let rows = match client.automations().await {
+                        Ok(data) => data["jobs"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|j| {
+                                format!(
+                                    "{}  {}  {}  {}",
+                                    if j["enabled"].as_bool().unwrap_or(false) { "●" } else { "○" },
+                                    j["cron"].as_str().unwrap_or(""),
+                                    j["title"].as_str().filter(|t| !t.is_empty()).unwrap_or(j["prompt"].as_str().unwrap_or("")),
+                                    j["last_status"].as_str().unwrap_or("never"),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        Err(error) => vec![format!("automations error: {error}")],
+                    };
+                    let _ = tx.send(UiEvent::Automations(rows));
+                }
+            });
+        }
+        "/clear" => {
+            state.messages.clear();
+            state.diff.clear();
+            state.set_status("local transcript cleared");
+        }
+        other => state.set_status(format!("unknown command `{other}`")),
+    }
+    let _ = active_session;
+    Ok(None)
+}
+
+/// Apply a permission mode locally and mirror it to the active session.
+pub(super) fn apply_permission_mode(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+    tx: &mpsc::SyncSender<UiEvent>,
+    mode: &str,
+) {
+    if !fcode_tui::app::overlays::MODE_CHOICES.contains(&mode) {
+        state.set_status("usage: /mode ask|plan|auto-edit|swarm-auto");
+        return;
+    }
+    state.permission_mode = mode.to_string();
+    if let Some(session) = state.session.clone() {
+        let client = client.clone();
+        let tx = tx.clone();
+        let mode = mode.to_string();
+        runtime.spawn(async move {
+            let message = match client.set_permission(&session, &mode).await {
+                Ok(_) => format!("permission mode · {mode}"),
+                Err(error) => format!("permission update failed: {error}"),
+            };
+            let _ = tx.send(UiEvent::ActionDone {
+                message,
+                session: None,
+            });
+        });
+    } else {
+        state.set_status(format!("permission mode · {mode}"));
+    }
+}
+
+/// Apply a theme locally and persist it through the daemon settings API.
+pub(super) fn apply_theme(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+    name: &str,
+) {
+    let normalized = fcode_tui::app::themes::ThemeId::from_name(name).as_name();
+    state.theme.theme_name = normalized.to_string();
+    state.theme_light = fcode_tui::app::themes::ThemePalette::is_light(normalized);
+    state.set_status(format!("theme · {normalized}"));
+    let client = client.clone();
+    let theme = normalized.to_string();
+    runtime.spawn(async move {
+        let _ = client
+            .patch_settings(serde_json::json!({ "theme": theme }))
+            .await;
+    });
+}
+
+/// Scan import sources, preview them, and open the Importer overlay.
+pub(super) fn load_import(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+) {
+    let mut rows = Vec::new();
+    let mut selected = Vec::new();
+    match runtime.block_on(client.import_scan()) {
+        Ok(value) => {
+            for source in value["sources"].as_array().into_iter().flatten() {
+                let name = source["source"].as_str().unwrap_or("source").to_string();
+                let found = source["found"].as_bool().unwrap_or(false);
+                let paths = source["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if found {
+                    selected.push(name.clone());
+                }
+                rows.push(fcode_tui::app::ArtifactRow {
+                    id: format!("import:{name}"),
+                    kind: if found {
+                        name.clone()
+                    } else {
+                        "skip".to_string()
+                    },
+                    title: if paths.is_empty() {
+                        format!("{name} · not found")
+                    } else {
+                        paths
+                    },
+                    detail: if found {
+                        "selected for import".to_string()
+                    } else {
+                        "not found".to_string()
+                    },
+                });
+            }
+            let sources = serde_json::Value::Array(
+                selected
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            );
+            match runtime.block_on(client.import_preview(sources)) {
+                Ok(preview) => {
+                    let diff = preview["diff"].as_str().unwrap_or("").to_string();
+                    let warnings = preview["warnings"].as_array().map_or(0, std::vec::Vec::len);
+                    let headline = diff.lines().next().unwrap_or("").to_string();
+                    rows.push(fcode_tui::app::ArtifactRow {
+                        id: "import:preview".to_string(),
+                        kind: "preview".to_string(),
+                        title: if headline.is_empty() {
+                            format!("preview · {warnings} warning(s)")
+                        } else {
+                            headline
+                        },
+                        detail: diff,
+                    });
+                }
+                Err(error) => rows.push(fcode_tui::app::ArtifactRow {
+                    id: "import:preview".to_string(),
+                    kind: "preview".to_string(),
+                    title: format!("preview error: {error}"),
+                    detail: String::new(),
+                }),
+            }
+        }
+        Err(error) => rows.push(fcode_tui::app::ArtifactRow {
+            id: "import:error".to_string(),
+            kind: "preview".to_string(),
+            title: format!("scan error: {error}"),
+            detail: String::new(),
+        }),
+    }
+    state.artifacts = rows;
+    state.open_mode(Mode::Importer);
+    state.set_status("import · Space toggles sources · Enter confirms · Esc closes");
+}
+
+/// Confirm the selected import sources atomically.
+pub(super) fn apply_import(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+    tx: &mpsc::SyncSender<UiEvent>,
+) {
+    let sources = state
+        .artifacts
+        .iter()
+        .filter(|row| !matches!(row.kind.as_str(), "skip" | "preview" | "bug-report"))
+        .filter_map(|row| row.id.strip_prefix("import:").map(str::to_string))
+        .collect::<Vec<_>>();
+    if sources.is_empty() {
+        state.set_status("no import sources selected · run /import");
+        return;
+    }
+    let payload =
+        serde_json::Value::Array(sources.into_iter().map(serde_json::Value::String).collect());
+    let client = client.clone();
+    let tx = tx.clone();
+    state.set_status("importing selected sources…");
+    state.close_mode();
+    runtime.spawn(async move {
+        let message = match client.import_apply(payload).await {
+            Ok(result) => format!(
+                "import applied · {} provider(s) added · {} MCP server(s) added",
+                result["providers_added"].as_u64().unwrap_or(0),
+                result["mcp_servers_added"].as_u64().unwrap_or(0)
+            ),
+            Err(error) => format!("import failed: {error}"),
+        };
+        let _ = tx.send(UiEvent::ActionDone {
+            message,
+            session: None,
+        });
+    });
+}
+
+/// Toggle one import source in the Importer overlay.
+pub(super) fn toggle_import_selection(state: &mut AppState) {
+    let indices = state
+        .artifacts
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.kind != "bug-report")
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let Some(&index) = indices.get(state.selection) else {
+        return;
+    };
+    let row = &mut state.artifacts[index];
+    if row.kind == "preview" {
+        return;
+    }
+    if row.kind == "skip" {
+        if let Some(source) = row.id.strip_prefix("import:") {
+            row.kind = source.to_string();
+        }
+    } else {
+        row.kind = "skip".to_string();
+    }
+}
+
+/// Collect fenced code blocks from assistant answers as exportable artifacts.
+pub(super) fn collect_artifacts(state: &mut AppState) {
+    if !state.artifacts.is_empty() {
+        return;
+    }
+    let mut artifacts = Vec::new();
+    for (message_index, message) in state.messages.iter().enumerate() {
+        if message.role != fcode_tui::Role::Assistant {
+            continue;
+        }
+        let mut in_code = false;
+        let mut language = String::new();
+        let mut body = String::new();
+        for line in message.text.lines() {
+            let trimmed = line.trim_start();
+            if let Some(fence) = trimmed.strip_prefix("```") {
+                if in_code {
+                    artifacts.push(fcode_tui::app::ArtifactRow {
+                        id: format!("code-{}-{}", message_index + 1, artifacts.len() + 1),
+                        kind: if language.is_empty() {
+                            "text".to_string()
+                        } else {
+                            language.clone()
+                        },
+                        title: format!(
+                            "code block · {}",
+                            if language.is_empty() {
+                                "text"
+                            } else {
+                                &language
+                            }
+                        ),
+                        detail: body.clone(),
+                    });
+                    in_code = false;
+                    language.clear();
+                    body.clear();
+                } else {
+                    in_code = true;
+                    language = fence.trim().to_string();
+                }
+                continue;
+            }
+            if in_code {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+    }
+    state.artifacts = artifacts;
+    if state.artifacts.is_empty() {
+        state.set_status("no artifacts yet · fenced design blocks from answers appear here");
+    }
+}
+
+/// Write the selected artifact into the workspace.
+pub(super) fn export_selected_artifact(state: &mut AppState) {
+    let Some(artifact) = state.artifacts.get(state.selection).cloned() else {
+        state.set_status("no artifact selected · run /artifacts");
+        return;
+    };
+    let raw_id = artifact.id.trim();
+    let base = if raw_id.is_empty() {
+        "artifact".to_string()
+    } else {
+        raw_id.to_string()
+    };
+    let safe = base
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let extension = artifact_extension(&artifact.kind);
+    let path = PathBuf::from(&state.workspace).join(format!("fcode-artifact-{safe}.{extension}"));
+    let body = if artifact.detail.trim().is_empty() {
+        artifact.title.as_str()
+    } else {
+        artifact.detail.as_str()
+    };
+    state.set_status(match std::fs::write(&path, body) {
+        Ok(()) => format!("artifact exported · {}", path.display()),
+        Err(error) => format!("artifact export failed: {error}"),
+    });
+}
+
+fn artifact_extension(kind: &str) -> &'static str {
+    match kind.to_ascii_lowercase().as_str() {
+        "svg" => "svg",
+        "html" | "htm" => "html",
+        "json" => "json",
+        "rust" | "rs" => "rs",
+        "python" | "py" => "py",
+        "typescript" | "ts" => "ts",
+        "javascript" | "js" => "js",
+        "css" => "css",
+        "diff" | "patch" => "diff",
+        "markdown" | "md" => "md",
+        _ => "txt",
+    }
+}
+
+/// Refresh update state and open the Updates overlay.
+pub(super) fn refresh_update(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+) {
+    match runtime.block_on(client.update_status(true)) {
+        Ok(value) => {
+            let info = fcode_tui::app::UpdateBannerInfo {
+                current: value["current_version"].as_str().unwrap_or("").to_string(),
+                latest: value["latest_version"].as_str().unwrap_or("").to_string(),
+                available: value["update_available"].as_bool().unwrap_or(false),
+                url: value["release_url"].as_str().unwrap_or("").to_string(),
+            };
+            state.set_status(if info.available {
+                format!(
+                    "update available · v{}",
+                    info.latest.trim_start_matches('v')
+                )
+            } else {
+                format!("up to date · v{}", info.current.trim_start_matches('v'))
+            });
+            state.update_info = Some(info);
+        }
+        Err(error) => state.set_status(format!("update check failed: {error}")),
+    }
+    state.open_mode(Mode::Updates);
+}
+
+/// Download and verify the available update in the background.
+pub(super) fn apply_update(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+    tx: &mpsc::SyncSender<UiEvent>,
+) {
+    let client = client.clone();
+    let tx = tx.clone();
+    state.set_status("applying update · downloading and verifying…");
+    runtime.spawn(async move {
+        let message = match client.update_apply().await {
+            Ok(value) if value["ok"].as_bool().unwrap_or(false) => value["message"]
+                .as_str()
+                .unwrap_or("update downloaded and verified")
+                .to_string(),
+            Ok(value) => value["error"]
+                .as_str()
+                .unwrap_or("update apply failed")
+                .to_string(),
+            Err(error) => format!("update apply failed: {error}"),
+        };
+        let _ = tx.send(UiEvent::ActionDone {
+            message,
+            session: None,
+        });
+    });
+}
+
+fn diagnostics_rows(runtime: &tokio::runtime::Runtime, client: &DaemonClient) -> Vec<String> {
+    match runtime.block_on(client.diagnostics_status()) {
+        Ok(value) => vec![
+            format!(
+                "diagnostics: {}",
+                on_off(value["diagnostics_enabled"].as_bool().unwrap_or(false))
+            ),
+            format!(
+                "telemetry: {}",
+                on_off(value["telemetry_enabled"].as_bool().unwrap_or(false))
+            ),
+            format!(
+                "egress allowed: {}",
+                on_off(value["egress_allowed"].as_bool().unwrap_or(false))
+            ),
+            format!(
+                "posthog configured: {}",
+                on_off(value["posthog_configured"].as_bool().unwrap_or(false))
+            ),
+        ],
+        Err(error) => vec![format!("diagnostics error: {error}")],
+    }
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
+/// One `/connect` catalog report: popular providers pinned on top for an
+/// empty query, the top 15 matches otherwise, each with the exact
+/// `fcode providers add <id>` and API-key env-var instructions.
+struct ConnectReport {
+    total: usize,
+    shown: usize,
+    text: String,
+}
+
+/// Build the `/connect [query]` report from the embedded models.dev catalog
+/// (`fcode_provider::search_catalog`), the same discovery data the Desktop
+/// provider catalog browses. Connecting stays explicit: the daemon pool and
+/// `providers.toml` policy remain the only way to wire credentials.
+fn connect_report(query: &str) -> ConnectReport {
+    let mut matches = fcode_provider::search_catalog(query);
+    if query.is_empty() {
+        // Stable sort: `popular` first, catalog order preserved below it.
+        matches.sort_by_key(|provider| usize::from(provider.tier != "popular"));
+    }
+    let total = matches.len();
+    let shown = total.min(15);
+    let mut text = if query.is_empty() {
+        format!(
+            "provider catalog · {total} providers · popular first · search: /connect <name|model>\n"
+        )
+    } else {
+        format!("provider catalog · {total} match(es) for `{query}` · showing {shown}\n")
+    };
+    if total == 0 {
+        text.push_str("no provider matched · try another provider id, name, or model id");
+        return ConnectReport { total, shown, text };
+    }
+    for provider in matches.iter().take(shown) {
+        text.push_str("  ");
+        text.push_str(&connect_row(provider));
+        text.push('\n');
+    }
+    text.push_str(
+        "connect: `fcode providers add <id>` · then export that provider's `env` API-key \
+variable above (local servers need no key)",
+    );
+    ConnectReport { total, shown, text }
+}
+
+/// One catalog row: id, name, tier, auth modes, wire, API-key env, base URL,
+/// plus the exact connect instruction for that provider.
+fn connect_row(provider: &fcode_provider::FullCatalogProvider) -> String {
+    let auth = if provider.auth_modes.is_empty() {
+        "none".to_string()
+    } else {
+        provider.auth_modes.join(",")
+    };
+    let env = if provider.api_key_env.is_empty() {
+        "no key"
+    } else {
+        provider.api_key_env.as_str()
+    };
+    let base = if provider.base_url.is_empty() {
+        "base URL: user-supplied"
+    } else {
+        provider.base_url.as_str()
+    };
+    format!(
+        "{} · {} [{}] · auth {auth} · wire {} · env {env} · {base} → `fcode providers add {}`",
+        provider.id, provider.name, provider.tier, provider.wire, provider.id
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_report_pins_popular_tier_first_when_query_is_empty() {
+        let report = connect_report("");
+        assert!(
+            report.total >= 100,
+            "the full embedded catalog backs /connect"
+        );
+        assert!(report.shown <= 15, "at most 15 providers are shown");
+        let popular = report
+            .text
+            .find("[popular]")
+            .expect("popular providers listed");
+        let other = ["[local]", "[cloud]", "[gateway]", "[custom]"]
+            .iter()
+            .filter_map(|tier| report.text.find(tier))
+            .min()
+            .expect("non-popular providers follow");
+        assert!(popular < other, "the popular tier must be pinned on top");
+        assert!(report.text.contains("fcode providers add"));
+    }
+
+    #[test]
+    fn connect_report_search_and_connect_instructions() {
+        let report = connect_report("ollama");
+        assert!(report.total >= 1, "ollama must be findable in the catalog");
+        assert!(report.text.contains("ollama"));
+        assert!(report.text.contains("`fcode providers add ollama`"));
+        let missing = connect_report("definitely-not-a-provider-xyz");
+        assert_eq!(missing.total, 0);
+        assert!(missing.text.contains("no provider matched"));
+    }
+}

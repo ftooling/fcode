@@ -1,0 +1,30 @@
+[package]
+name = "fcode-acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "fcode-acp"
+path = "src/main.rs"
+
+[dependencies]
+agent-client-protocol = { version = "5.9.0", default-features = false, features = [
+  "stdio",
+  "unstable_protocol_v2",
+] }
+fcode-protocol.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "sync"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { version = "1", features = ["full"] }
+
+[lints.rust]
+unsafe_code = "forbid"

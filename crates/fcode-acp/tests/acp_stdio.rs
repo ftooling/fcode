@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! End-to-end ACP v1/v2 tests through the real `fcode-acp` stdio binary.
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+
+struct Server {
+    child: Child,
+    stdin: ChildStdin,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+}
+
+impl Server {
+    async fn start(protocol: u8, executor: &str) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fcode-acp"))
+            .args(["--protocol", &protocol.to_string(), "--executor", executor])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fcode-acp");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        Self {
+            child,
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+        }
+    }
+
+    async fn send(&mut self, value: Value) {
+        self.stdin
+            .write_all(format!("{value}\n").as_bytes())
+            .await
+            .expect("write");
+        self.stdin.flush().await.expect("flush");
+    }
+
+    async fn read(&mut self) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(10), self.lines.next_line())
+            .await
+            .expect("read timeout")
+            .expect("read")
+            .expect("line");
+        serde_json::from_str(&line).unwrap_or_else(|error| panic!("bad JSON {line}: {error}"))
+    }
+
+    async fn response(&mut self, id: u64, notifications: &mut Vec<Value>) -> Value {
+        loop {
+            let value = self.read().await;
+            if value.get("id").and_then(Value::as_u64) == Some(id) {
+                return value;
+            }
+            if value.get("method").and_then(Value::as_str) == Some("session/update") {
+                notifications.push(value);
+            }
+        }
+    }
+
+    async fn shutdown(mut self) {
+        drop(self.stdin);
+        let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .expect("server exits")
+            .expect("wait");
+        assert!(status.success(), "server exit status: {status}");
+    }
+}
+
+fn initialize_v1() -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {"name": "acp-test", "version": "1"}
+        }
+    })
+}
+
+fn initialize_v2() -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": 2,
+            "info": {"name": "acp-test", "version": "1"},
+            "capabilities": {}
+        }
+    })
+}
+
+#[tokio::test]
+async fn v1_new_session_prompt_streams_agent_chunk_and_end_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut server = Server::start(1, "echo").await;
+    server.send(initialize_v1()).await;
+    let init = server.response(1, &mut Vec::new()).await;
+    assert_eq!(init["result"]["protocolVersion"], 1);
+    assert_eq!(init["result"]["agentInfo"]["name"], "fcode");
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": dir.path(), "mcpServers": []}
+        }))
+        .await;
+    let new = server.response(2, &mut Vec::new()).await;
+    let session_id = new["result"]["sessionId"].as_str().expect("session id");
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "hello acp v1"}]
+            }
+        }))
+        .await;
+    let mut notifications = Vec::new();
+    let prompt = server.response(3, &mut notifications).await;
+    assert_eq!(prompt["result"]["stopReason"], "end_turn");
+    let chunk = notifications
+        .iter()
+        .find(|value| value["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .expect("agent chunk");
+    assert!(
+        chunk["params"]["update"]["content"]["text"]
+            .as_str()
+            .expect("text")
+            .contains("hello acp v1")
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn v2_prompt_echoes_user_message_and_streams_agent_message() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut server = Server::start(2, "echo").await;
+    server.send(initialize_v2()).await;
+    let init = server.response(1, &mut Vec::new()).await;
+    assert_eq!(init["result"]["protocolVersion"], 2);
+    assert_eq!(init["result"]["info"]["name"], "fcode");
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": dir.path(), "mcpServers": []}
+        }))
+        .await;
+    let new = server.response(2, &mut Vec::new()).await;
+    let session_id = new["result"]["sessionId"].as_str().expect("session id");
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "hello acp v2"}]
+            }
+        }))
+        .await;
+    let mut notifications = Vec::new();
+    let prompt = server.response(3, &mut notifications).await;
+    let message_id = prompt["result"]["messageId"]
+        .as_str()
+        .expect("prompt response messageId");
+
+    let user = notifications
+        .iter()
+        .find(|value| value["params"]["update"]["sessionUpdate"] == "user_message")
+        .expect("user message update");
+    assert_eq!(user["params"]["update"]["messageId"], message_id);
+    assert_eq!(
+        user["params"]["update"]["content"][0]["text"],
+        "hello acp v2"
+    );
+
+    let agent = notifications
+        .iter()
+        .find(|value| value["params"]["update"]["sessionUpdate"] == "agent_message")
+        .expect("agent message update");
+    assert!(
+        agent["params"]["update"]["content"][0]["text"]
+            .as_str()
+            .expect("agent text")
+            .contains("hello acp v2")
+    );
+
+    // The prompt response acknowledges the user message; completion arrives as
+    // a subsequent idle state update.
+    let idle = server.read().await;
+    assert_eq!(idle["params"]["update"]["sessionUpdate"], "state_update");
+    assert_eq!(idle["params"]["update"]["state"], "idle");
+    assert_eq!(idle["params"]["update"]["stopReason"], "end_turn");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_workspace_and_unconfigured_executor_fail_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut server = Server::start(1, "unconfigured").await;
+    server.send(initialize_v1()).await;
+    server.response(1, &mut Vec::new()).await;
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": "relative/path", "mcpServers": []}
+        }))
+        .await;
+    let error = server.response(2, &mut Vec::new()).await;
+    assert_eq!(error["error"]["code"], -32602);
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "session/new",
+            "params": {"cwd": dir.path(), "mcpServers": []}
+        }))
+        .await;
+    let new = server.response(3, &mut Vec::new()).await;
+    let session_id = new["result"]["sessionId"].as_str().expect("session id");
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "must not be invented"}]
+            }
+        }))
+        .await;
+    let mut notifications = Vec::new();
+    let error = server.response(4, &mut notifications).await;
+    assert_eq!(error["error"]["code"], -32603);
+    assert!(notifications.is_empty(), "no fake answer may be streamed");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn version_mismatches_are_rejected_explicitly() {
+    let mut v1 = Server::start(1, "echo").await;
+    v1.send(initialize_v2()).await;
+    // ACP v1 negotiates down: the agent answers with the version it supports.
+    let negotiated = v1.response(1, &mut Vec::new()).await;
+    assert_eq!(negotiated["result"]["protocolVersion"], 1);
+    v1.shutdown().await;
+
+    let mut v2 = Server::start(2, "echo").await;
+    v2.send(initialize_v1()).await;
+    let error = v2.response(1, &mut Vec::new()).await;
+    assert_eq!(error["error"]["code"], -32022);
+    v2.shutdown().await;
+}
+
+#[tokio::test]
+async fn closed_sessions_reject_later_prompts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut server = Server::start(1, "echo").await;
+    server.send(initialize_v1()).await;
+    server.response(1, &mut Vec::new()).await;
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": dir.path(), "mcpServers": []}
+        }))
+        .await;
+    let new = server.response(2, &mut Vec::new()).await;
+    let session_id = new["result"]["sessionId"].as_str().expect("session id");
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "session/close",
+            "params": {"sessionId": session_id}
+        }))
+        .await;
+    let closed = server.response(3, &mut Vec::new()).await;
+    assert!(closed.get("result").is_some());
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "after close"}]
+            }
+        }))
+        .await;
+    let error = server.response(4, &mut Vec::new()).await;
+    assert_eq!(error["error"]["code"], -32002);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn v2_unconfigured_executor_emits_terminal_idle_after_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut server = Server::start(2, "unconfigured").await;
+    server.send(initialize_v2()).await;
+    server.response(1, &mut Vec::new()).await;
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": dir.path(), "mcpServers": []}
+        }))
+        .await;
+    let new = server.response(2, &mut Vec::new()).await;
+    let session_id = new["result"]["sessionId"].as_str().expect("session id");
+
+    // `session/new` emits its own initial idle state; consume it first so the
+    // failure assertion cannot be satisfied by that earlier notification.
+    let initial = server.read().await;
+    assert_eq!(initial["params"]["update"]["sessionUpdate"], "state_update");
+    assert_eq!(initial["params"]["update"]["state"], "idle");
+    assert!(initial["params"]["update"]["stopReason"].is_null());
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "fail closed"}]
+            }
+        }))
+        .await;
+    let mut notifications = Vec::new();
+    let error = server.response(3, &mut notifications).await;
+    assert_eq!(error["error"]["code"], -32603);
+
+    let running = notifications
+        .iter()
+        .position(|value| {
+            value["params"]["update"]["sessionUpdate"] == "state_update"
+                && value["params"]["update"]["state"] == "running"
+        })
+        .expect("prompt must enter running state");
+    let idle = notifications
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| {
+            value["params"]["update"]["sessionUpdate"] == "state_update"
+                && value["params"]["update"]["state"] == "idle"
+        })
+        .map(|(index, value)| {
+            assert!(index > running, "terminal idle must follow running");
+            value
+        })
+        .next()
+        .expect("executor failure must still emit a terminal idle state");
+    assert!(
+        idle["params"]["update"]["stopReason"].is_null(),
+        "failed turn has no successful stop reason"
+    );
+    assert!(
+        notifications
+            .iter()
+            .all(|value| value["params"]["update"]["sessionUpdate"] != "agent_message"),
+        "no assistant message on failure"
+    );
+    server.shutdown().await;
+}

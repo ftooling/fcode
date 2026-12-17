@@ -1,0 +1,1096 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Plugin runtime: dependency-aware lifecycle management, effect tracking,
+//! middleware evaluation and safe command execution.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::context::{EffectScope, ServiceDescriptor, ServiceRegistry};
+use crate::error::PluginError;
+use crate::manifest::{
+    PluginCommand, PluginManifest, PluginMcpBridgeDef, PluginToolDef, PluginTriggerDef,
+};
+
+/// The lifecycle state of a plugin inside the runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "detail", rename_all = "snake_case")]
+pub enum PluginLifecycleState {
+    /// The manifest has been registered but not yet started.
+    Registered,
+    /// The plugin is waiting for one or more injected services.
+    PendingDeps(Vec<String>),
+    /// The plugin is in the process of registering its effects.
+    Starting,
+    /// The plugin is active and all of its effects are registered.
+    Ready,
+    /// The plugin is being torn down.
+    Disposing,
+    /// The plugin has been torn down and all effects are withdrawn.
+    Disposed,
+    /// The plugin failed to start or to reload.
+    Failed(String),
+}
+
+/// The decision produced by a `pre_tool` middleware hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum MiddlewareDecision {
+    /// The tool invocation is allowed to proceed.
+    Allow,
+    /// The tool invocation is blocked by a plugin.
+    Deny {
+        /// The plugin that denied the invocation.
+        plugin: String,
+        /// The human readable reason for the denial.
+        reason: String,
+    },
+    /// The tool invocation is allowed with an additional annotation.
+    Annotate {
+        /// The plugin that annotated the invocation.
+        plugin: String,
+        /// The annotation note attached by the plugin.
+        note: String,
+    },
+}
+
+/// A serialized, read-only view of a registered plugin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginRecordView {
+    /// Unique plugin name.
+    pub name: String,
+    /// Plugin version string.
+    pub version: String,
+    /// Human readable plugin description.
+    pub description: String,
+    /// The scope the plugin was registered under.
+    pub scope: String,
+    /// Filesystem path the plugin was loaded from.
+    pub path: String,
+    /// Whether the plugin is enabled.
+    pub enabled: bool,
+    /// Declared capability names.
+    pub capabilities: Vec<String>,
+    /// Service keys the plugin injects.
+    pub inject: Vec<String>,
+    /// Service keys the plugin provides.
+    pub provide: Vec<String>,
+    /// Current lifecycle state.
+    pub lifecycle: PluginLifecycleState,
+    /// Names of the currently active commands.
+    pub commands: Vec<String>,
+    /// Names of the currently active tools.
+    pub tools: Vec<String>,
+    /// Number of currently active middlewares.
+    pub middlewares: usize,
+    /// Names of the currently active triggers.
+    pub triggers: Vec<String>,
+    /// Whether an active UI schema is registered.
+    pub has_ui_schema: bool,
+    /// Names of the currently active MCP bridges.
+    pub mcp_bridges: Vec<String>,
+}
+
+/// A point-in-time snapshot of the whole runtime.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeSnapshot {
+    /// All service keys currently present in the registry.
+    pub services: Vec<String>,
+    /// Views of every registered plugin.
+    pub plugins: Vec<PluginRecordView>,
+    /// Number of plugins in the `Ready` state.
+    pub ready_count: usize,
+    /// Number of plugins in the `PendingDeps` state.
+    pub pending_count: usize,
+}
+
+/// Mutable state kept for a registered plugin.
+struct PluginRecord {
+    manifest: PluginManifest,
+    root_path: PathBuf,
+    scope: String,
+    enabled: bool,
+    lifecycle: PluginLifecycleState,
+    effects: EffectScope,
+}
+
+impl PluginRecord {
+    fn new(manifest: PluginManifest, root_path: PathBuf, scope: String, enabled: bool) -> Self {
+        let effects = EffectScope::new(manifest.name.clone());
+        let lifecycle = if enabled {
+            PluginLifecycleState::Registered
+        } else {
+            PluginLifecycleState::Disposed
+        };
+        Self {
+            manifest,
+            root_path,
+            scope,
+            enabled,
+            lifecycle,
+            effects,
+        }
+    }
+}
+
+/// The Cordis-style plugin runtime.
+pub struct CordisRuntime {
+    services: ServiceRegistry,
+    plugins: Vec<PluginRecord>,
+}
+
+impl std::fmt::Debug for CordisRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CordisRuntime")
+            .field("plugin_count", &self.plugins.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for CordisRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CordisRuntime {
+    /// Creates an empty runtime seeded with the core services.
+    pub fn new() -> Self {
+        Self {
+            services: ServiceRegistry::with_core_services(),
+            plugins: Vec::new(),
+        }
+    }
+
+    /// Returns the index of the plugin with the given name, if registered.
+    fn index_of(&self, name: &str) -> Option<usize> {
+        self.plugins.iter().position(|p| p.manifest.name == name)
+    }
+
+    /// Registers a manifest. Re-registering a name replaces the old record and
+    /// withdraws any services previously provided by it.
+    pub fn register(
+        &mut self,
+        manifest: PluginManifest,
+        root_path: PathBuf,
+        scope: impl Into<String>,
+        enabled: bool,
+    ) {
+        let name = manifest.name.clone();
+        if let Some(index) = self.index_of(&name) {
+            self.plugins[index].effects.clear();
+            self.services.withdraw_by_plugin(&name);
+            self.plugins.remove(index);
+        }
+        self.plugins.push(PluginRecord::new(
+            manifest,
+            root_path,
+            scope.into(),
+            enabled,
+        ));
+    }
+
+    /// Starts every enabled plugin in dependency (topological) order.
+    ///
+    /// A plugin becomes `Ready` only once all of its injected service keys are
+    /// present in the registry. Plugins with unmet dependencies are placed in
+    /// `PendingDeps`. A dependency cycle among enabled plugins is rejected with
+    /// [`PluginError::CyclicDependency`].
+    pub fn start_all(&mut self) -> Result<(), PluginError> {
+        let enabled: Vec<usize> = self
+            .plugins
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.enabled)
+            .map(|(i, _)| i)
+            .collect();
+
+        self.detect_cycles(&enabled)?;
+
+        let mut started: HashSet<String> = HashSet::new();
+        loop {
+            let mut progressed = false;
+            for &index in &enabled {
+                let name = self.plugins[index].manifest.name.clone();
+                if started.contains(&name) {
+                    continue;
+                }
+                if self.plugins[index].lifecycle == PluginLifecycleState::Ready {
+                    started.insert(name);
+                    continue;
+                }
+
+                let missing = self.missing_inject(index);
+                if missing.is_empty() {
+                    self.activate(index);
+                    started.insert(name);
+                    progressed = true;
+                } else {
+                    self.plugins[index].lifecycle = PluginLifecycleState::PendingDeps(missing);
+                    self.plugins[index].effects.clear();
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Detects cycles formed by `inject`/`provide` edges among enabled plugins.
+    fn detect_cycles(&self, enabled: &[usize]) -> Result<(), PluginError> {
+        let mut provider_of: HashMap<String, String> = HashMap::new();
+        for &index in enabled {
+            let record = &self.plugins[index];
+            for key in &record.manifest.provide {
+                provider_of
+                    .entry(key.clone())
+                    .or_insert_with(|| record.manifest.name.clone());
+            }
+        }
+
+        let mut local: HashMap<String, usize> = HashMap::new();
+        for (position, &index) in enabled.iter().enumerate() {
+            local.insert(self.plugins[index].manifest.name.clone(), position);
+        }
+
+        let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); enabled.len()];
+        for (position, &index) in enabled.iter().enumerate() {
+            for key in &self.plugins[index].manifest.inject {
+                if let Some(provider) = provider_of.get(key)
+                    && let Some(&provider_position) = local.get(provider)
+                    && provider_position != position
+                {
+                    adjacency[provider_position].push(position);
+                }
+            }
+        }
+
+        let mut color = vec![0u8; enabled.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for position in 0..enabled.len() {
+            if color[position] != 0 {
+                continue;
+            }
+            if let Some(cycle) = dfs_cycle(&adjacency, &mut color, &mut stack, position) {
+                let names: Vec<String> = cycle
+                    .iter()
+                    .filter_map(|&p| enabled.get(p))
+                    .map(|&i| self.plugins[i].manifest.name.clone())
+                    .collect();
+                return Err(PluginError::CyclicDependency(format!(
+                    "cyclic plugin dependency detected: {}",
+                    names.join(" -> ")
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the injected keys that are not currently satisfied for a plugin.
+    fn missing_inject(&self, index: usize) -> Vec<String> {
+        self.plugins[index]
+            .manifest
+            .inject
+            .iter()
+            .filter(|key| !self.services.has(key.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Registers every effect declared by a plugin and marks it `Ready`.
+    fn activate(&mut self, index: usize) {
+        let name = self.plugins[index].manifest.name.clone();
+        let (
+            provide,
+            tool_names,
+            command_names,
+            middleware_count,
+            trigger_names,
+            ui_schema,
+            mcp_names,
+        ) = {
+            let record = &self.plugins[index];
+            (
+                record.manifest.provide.clone(),
+                record
+                    .manifest
+                    .tools
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect::<Vec<_>>(),
+                record
+                    .manifest
+                    .commands
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect::<Vec<_>>(),
+                record.manifest.middlewares.len(),
+                record
+                    .manifest
+                    .triggers
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect::<Vec<_>>(),
+                record.manifest.ui_schema.is_some(),
+                record
+                    .manifest
+                    .mcp_bridges
+                    .iter()
+                    .map(|b| b.name.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        self.plugins[index].lifecycle = PluginLifecycleState::Starting;
+        self.plugins[index].effects.clear();
+        self.services.withdraw_by_plugin(&name);
+
+        for key in provide {
+            let descriptor = ServiceDescriptor {
+                key: key.clone(),
+                provider_plugin: Some(name.clone()),
+                description: format!("Service provided by plugin `{name}`"),
+            };
+            self.services.provide(descriptor);
+            self.plugins[index].effects.add_service(key.clone());
+        }
+        for tool in tool_names {
+            self.plugins[index].effects.add_tool(tool);
+        }
+        for command in command_names {
+            self.plugins[index].effects.add_command(command);
+        }
+        self.plugins[index]
+            .effects
+            .add_middlewares(middleware_count);
+        for trigger in trigger_names {
+            self.plugins[index].effects.add_trigger(trigger);
+        }
+        if ui_schema {
+            self.plugins[index].effects.set_ui_schema(true);
+        }
+        for bridge in mcp_names {
+            self.plugins[index].effects.add_mcp_bridge(bridge);
+        }
+
+        self.plugins[index].lifecycle = PluginLifecycleState::Ready;
+    }
+
+    /// Withdraws all effects of a plugin and cascades unmet dependencies.
+    fn teardown(&mut self, name: &str, disabled: bool) -> Result<(), PluginError> {
+        let index = self
+            .index_of(name)
+            .ok_or_else(|| PluginError::NotFound(name.to_string()))?;
+
+        self.plugins[index].lifecycle = PluginLifecycleState::Disposing;
+        self.plugins[index].effects.clear();
+        self.services.withdraw_by_plugin(name);
+        self.plugins[index].lifecycle = PluginLifecycleState::Disposed;
+        if disabled {
+            self.plugins[index].enabled = false;
+        }
+        self.reconcile();
+        Ok(())
+    }
+
+    /// Moves any `Ready` plugin whose dependencies became unmet back into
+    /// `PendingDeps`, unwinding its effects. Repeats until stable.
+    fn reconcile(&mut self) {
+        loop {
+            let mut changed = false;
+            for index in 0..self.plugins.len() {
+                if !self.plugins[index].enabled
+                    || self.plugins[index].lifecycle != PluginLifecycleState::Ready
+                {
+                    continue;
+                }
+                let missing = self.missing_inject(index);
+                if !missing.is_empty() {
+                    let name = self.plugins[index].manifest.name.clone();
+                    self.plugins[index].lifecycle = PluginLifecycleState::Disposing;
+                    self.plugins[index].effects.clear();
+                    self.services.withdraw_by_plugin(&name);
+                    self.plugins[index].lifecycle = PluginLifecycleState::PendingDeps(missing);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// Disables a plugin, withdrawing all of its effects and cascading to
+    /// dependents whose injected services are no longer available.
+    pub fn disable(&mut self, name: &str) -> Result<(), PluginError> {
+        self.teardown(name, true)
+    }
+
+    /// Unloads a plugin completely, withdrawing its effects, cascading to
+    /// dependents, and removing its runtime record.
+    pub fn unload(&mut self, name: &str) -> Result<(), PluginError> {
+        self.teardown(name, true)?;
+        if let Some(index) = self.index_of(name) {
+            self.plugins.remove(index);
+        }
+        Ok(())
+    }
+
+    /// Enables a previously disabled plugin and re-runs the start sequence.
+    pub fn enable(&mut self, name: &str) -> Result<(), PluginError> {
+        let index = self
+            .index_of(name)
+            .ok_or_else(|| PluginError::NotFound(name.to_string()))?;
+        self.plugins[index].enabled = true;
+        self.plugins[index].lifecycle = PluginLifecycleState::Registered;
+        self.start_all()
+    }
+
+    /// Replaces a plugin's manifest, cleanly unwinding the old effects first.
+    pub fn reload(&mut self, name: &str, manifest: PluginManifest) -> Result<(), PluginError> {
+        let index = self
+            .index_of(name)
+            .ok_or_else(|| PluginError::NotFound(name.to_string()))?;
+
+        self.plugins[index].lifecycle = PluginLifecycleState::Disposing;
+        self.plugins[index].effects.clear();
+        self.services.withdraw_by_plugin(name);
+        self.plugins[index].manifest = manifest;
+        self.plugins[index].enabled = true;
+        self.plugins[index].lifecycle = PluginLifecycleState::Registered;
+        self.reconcile();
+        self.start_all()
+    }
+
+    /// Evaluates all active `pre_tool` middlewares for a tool invocation.
+    ///
+    /// The first matching `deny` wins; otherwise the first matching `annotate`
+    /// is returned; otherwise the invocation is allowed.
+    pub fn evaluate_pre_tool(&self, tool_name: &str, args_json: &str) -> MiddlewareDecision {
+        let mut annotation: Option<(String, String)> = None;
+
+        for record in &self.plugins {
+            if record.lifecycle != PluginLifecycleState::Ready {
+                continue;
+            }
+            let plugin = record.manifest.name.clone();
+            for middleware in &record.manifest.middlewares {
+                if middleware.hook != "pre_tool" {
+                    continue;
+                }
+                if !tool_pattern_matches(&middleware.tool_pattern, tool_name) {
+                    continue;
+                }
+                if let Some(needle) = &middleware.arg_contains
+                    && !args_json.contains(needle.as_str())
+                {
+                    continue;
+                }
+                match middleware.action.as_str() {
+                    "deny" => {
+                        return MiddlewareDecision::Deny {
+                            plugin,
+                            reason: middleware.message.clone(),
+                        };
+                    }
+                    "annotate" if annotation.is_none() => {
+                        annotation = Some((plugin.clone(), middleware.message.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        match annotation {
+            Some((plugin, note)) => MiddlewareDecision::Annotate { plugin, note },
+            None => MiddlewareDecision::Allow,
+        }
+    }
+
+    /// Returns all currently active tools keyed by their tool name.
+    pub fn registered_tools(&self) -> Vec<(String, PluginToolDef)> {
+        let mut result = Vec::new();
+        for record in &self.plugins {
+            if record.lifecycle != PluginLifecycleState::Ready {
+                continue;
+            }
+            for tool in &record.manifest.tools {
+                result.push((tool.name.clone(), tool.clone()));
+            }
+        }
+        result
+    }
+
+    /// Returns all currently active commands keyed by their command name.
+    pub fn registered_commands(&self) -> Vec<(String, PluginCommand)> {
+        let mut result = Vec::new();
+        for record in &self.plugins {
+            if record.lifecycle != PluginLifecycleState::Ready {
+                continue;
+            }
+            for command in &record.manifest.commands {
+                result.push((command.name.clone(), command.clone()));
+            }
+        }
+        result
+    }
+
+    /// Returns all currently active UI schemas keyed by tool name.
+    pub fn registered_ui_schemas(&self) -> Vec<(String, serde_json::Value)> {
+        let mut result = Vec::new();
+        for record in &self.plugins {
+            if record.lifecycle != PluginLifecycleState::Ready {
+                continue;
+            }
+            if let Some(schema) = &record.manifest.ui_schema {
+                result.push((record.manifest.name.clone(), schema.clone()));
+            }
+        }
+        result
+    }
+
+    /// Returns all currently active triggers keyed by their trigger name.
+    pub fn registered_triggers(&self) -> Vec<(String, PluginTriggerDef)> {
+        let mut result = Vec::new();
+        for record in &self.plugins {
+            if record.lifecycle != PluginLifecycleState::Ready {
+                continue;
+            }
+            for trigger in &record.manifest.triggers {
+                result.push((trigger.name.clone(), trigger.clone()));
+            }
+        }
+        result
+    }
+
+    /// Returns all currently active MCP bridges keyed by their bridge name.
+    pub fn registered_mcp_bridges(&self) -> Vec<(String, PluginMcpBridgeDef)> {
+        let mut result = Vec::new();
+        for record in &self.plugins {
+            if record.lifecycle != PluginLifecycleState::Ready {
+                continue;
+            }
+            for bridge in &record.manifest.mcp_bridges {
+                result.push((bridge.name.clone(), bridge.clone()));
+            }
+        }
+        result
+    }
+
+    /// Returns a reference to the shared service registry.
+    pub fn service_registry(&self) -> &ServiceRegistry {
+        &self.services
+    }
+
+    /// Builds a point-in-time snapshot of the runtime.
+    pub fn snapshot(&self) -> RuntimeSnapshot {
+        let plugins: Vec<PluginRecordView> = self
+            .plugins
+            .iter()
+            .map(|record| self.record_view(record))
+            .collect();
+        let ready_count = self
+            .plugins
+            .iter()
+            .filter(|p| p.lifecycle == PluginLifecycleState::Ready)
+            .count();
+        let pending_count = self
+            .plugins
+            .iter()
+            .filter(|p| matches!(p.lifecycle, PluginLifecycleState::PendingDeps(_)))
+            .count();
+        let services = self.services.keys();
+
+        RuntimeSnapshot {
+            services,
+            plugins,
+            ready_count,
+            pending_count,
+        }
+    }
+
+    /// Creates the read-only view of a single plugin record.
+    fn record_view(&self, record: &PluginRecord) -> PluginRecordView {
+        let active = record.lifecycle == PluginLifecycleState::Ready;
+        let empty = Vec::new();
+
+        PluginRecordView {
+            name: record.manifest.name.clone(),
+            version: record.manifest.version.clone(),
+            description: record.manifest.description.clone(),
+            scope: record.scope.clone(),
+            path: record.root_path.to_string_lossy().into_owned(),
+            enabled: record.enabled,
+            capabilities: record.manifest.capabilities.clone(),
+            inject: record.manifest.inject.clone(),
+            provide: record.manifest.provide.clone(),
+            lifecycle: record.lifecycle.clone(),
+            commands: if active {
+                record
+                    .manifest
+                    .commands
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect()
+            } else {
+                empty.clone()
+            },
+            tools: if active {
+                record
+                    .manifest
+                    .tools
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect()
+            } else {
+                empty.clone()
+            },
+            middlewares: if active {
+                record.manifest.middlewares.len()
+            } else {
+                0
+            },
+            triggers: if active {
+                record
+                    .manifest
+                    .triggers
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect()
+            } else {
+                empty.clone()
+            },
+            has_ui_schema: active && record.manifest.ui_schema.is_some(),
+            mcp_bridges: if active {
+                record
+                    .manifest
+                    .mcp_bridges
+                    .iter()
+                    .map(|b| b.name.clone())
+                    .collect()
+            } else {
+                empty
+            },
+        }
+    }
+
+    /// Executes a declared command of a `Ready`, `process`-capable plugin.
+    ///
+    /// The executable must be a bare name (no path separators). The child
+    /// process runs in `workspace` with a cleared environment plus a safe
+    /// `PATH` and `HOME`, the manifest arguments and the supplied extra args.
+    pub fn execute_command(
+        &self,
+        plugin_name: &str,
+        command_name: &str,
+        workspace: &Path,
+        extra_args: &[String],
+    ) -> Result<String, PluginError> {
+        let record = self
+            .plugins
+            .iter()
+            .find(|p| p.manifest.name == plugin_name)
+            .ok_or_else(|| PluginError::NotFound(plugin_name.to_string()))?;
+
+        if record.lifecycle != PluginLifecycleState::Ready {
+            return Err(PluginError::Execution(format!(
+                "plugin '{}' is not ready",
+                plugin_name
+            )));
+        }
+        if !record
+            .manifest
+            .capabilities
+            .iter()
+            .any(|capability| capability == "process")
+        {
+            return Err(PluginError::CapabilityDenied {
+                plugin: plugin_name.to_string(),
+                capability: "process".to_string(),
+            });
+        }
+
+        let command = record
+            .manifest
+            .commands
+            .iter()
+            .find(|c| c.name == command_name)
+            .ok_or_else(|| {
+                PluginError::NotFound(format!(
+                    "command '{}' not declared by plugin '{}'",
+                    command_name, plugin_name
+                ))
+            })?;
+
+        let executable = &command.executable;
+        if executable.is_empty()
+            || executable.contains('/')
+            || executable.contains('\\')
+            || executable == "."
+            || executable == ".."
+        {
+            return Err(PluginError::Execution(format!(
+                "invalid bare executable name '{}'",
+                executable
+            )));
+        }
+
+        let mut child = std::process::Command::new(executable);
+        child.current_dir(workspace).env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            child.env("PATH", path);
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            child.env("HOME", home);
+        }
+        child.args(&command.args).args(extra_args);
+
+        let output = child.output().map_err(PluginError::Io)?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(PluginError::Execution(format!(
+                "command '{}' failed: {}",
+                command_name,
+                String::from_utf8_lossy(&output.stderr)
+            )))
+        }
+    }
+}
+
+/// Depth-first search helper that returns the node sequence of a cycle.
+fn dfs_cycle(
+    adjacency: &[Vec<usize>],
+    color: &mut [u8],
+    stack: &mut Vec<usize>,
+    node: usize,
+) -> Option<Vec<usize>> {
+    color[node] = 1;
+    stack.push(node);
+    for &next in &adjacency[node] {
+        if color[next] == 1 {
+            let start = stack.iter().position(|&n| n == next).unwrap_or(0);
+            let mut cycle: Vec<usize> = stack[start..].to_vec();
+            cycle.push(next);
+            return Some(cycle);
+        }
+        if color[next] == 0
+            && let Some(cycle) = dfs_cycle(adjacency, color, stack, next)
+        {
+            return Some(cycle);
+        }
+    }
+    stack.pop();
+    color[node] = 2;
+    None
+}
+
+/// Matches a middleware tool pattern: `*`, `prefix*` or an exact name.
+fn tool_pattern_matches(pattern: &str, tool_name: &str) -> bool {
+    if pattern == "*" {
+        true
+    } else if let Some(prefix) = pattern.strip_suffix('*') {
+        tool_name.starts_with(prefix)
+    } else {
+        pattern == tool_name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PluginMiddlewareDef;
+
+    fn tool(name: &str) -> PluginToolDef {
+        PluginToolDef {
+            name: name.to_string(),
+            description: String::new(),
+            parameters: serde_json::Value::Null,
+            executable: "git".to_string(),
+            args: Vec::new(),
+        }
+    }
+
+    fn middleware(
+        hook: &str,
+        tool_pattern: &str,
+        action: &str,
+        message: &str,
+        arg_contains: Option<&str>,
+    ) -> PluginMiddlewareDef {
+        PluginMiddlewareDef {
+            hook: hook.to_string(),
+            tool_pattern: tool_pattern.to_string(),
+            action: action.to_string(),
+            arg_contains: arg_contains.map(str::to_string),
+            message: message.to_string(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn manifest(
+        name: &str,
+        inject: Vec<&str>,
+        provide: Vec<&str>,
+        tools: Vec<PluginToolDef>,
+        capabilities: Vec<&str>,
+        middlewares: Vec<PluginMiddlewareDef>,
+    ) -> PluginManifest {
+        PluginManifest {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            capabilities: capabilities.into_iter().map(str::to_string).collect(),
+            inject: inject.into_iter().map(str::to_string).collect(),
+            provide: provide.into_iter().map(str::to_string).collect(),
+            commands: Vec::new(),
+            tools,
+            middlewares,
+            triggers: Vec::new(),
+            ui_schema: None,
+            mcp_bridges: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn topological_ordering_b_starts_after_a() {
+        let mut runtime = CordisRuntime::new();
+
+        // Deliberately register B (which injects "svc_a") before A.
+        runtime.register(
+            manifest(
+                "b",
+                vec!["svc_a"],
+                vec![],
+                vec![tool("tool_b")],
+                vec![],
+                vec![],
+            ),
+            PathBuf::from("/plugins/b"),
+            "test",
+            true,
+        );
+        runtime.register(
+            manifest(
+                "a",
+                vec![],
+                vec!["svc_a"],
+                vec![tool("tool_a")],
+                vec![],
+                vec![],
+            ),
+            PathBuf::from("/plugins/a"),
+            "test",
+            true,
+        );
+
+        runtime.start_all().expect("start_all must succeed");
+
+        let snapshot = runtime.snapshot();
+        assert_eq!(snapshot.ready_count, 2);
+        assert_eq!(snapshot.pending_count, 0);
+        assert!(runtime.service_registry().has("svc_a"));
+
+        let mut active_tools: Vec<String> = runtime
+            .registered_tools()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        active_tools.sort();
+        assert_eq!(active_tools, vec!["tool_a", "tool_b"]);
+    }
+
+    #[test]
+    fn cycle_detection_is_rejected() {
+        let mut runtime = CordisRuntime::new();
+        runtime.register(
+            manifest("a", vec!["svc_b"], vec!["svc_a"], vec![], vec![], vec![]),
+            PathBuf::from("/plugins/a"),
+            "test",
+            true,
+        );
+        runtime.register(
+            manifest("b", vec!["svc_a"], vec!["svc_b"], vec![], vec![], vec![]),
+            PathBuf::from("/plugins/b"),
+            "test",
+            true,
+        );
+
+        let result = runtime.start_all();
+        assert!(matches!(result, Err(PluginError::CyclicDependency(_))));
+    }
+
+    #[test]
+    fn unload_is_reversible_and_cascades_without_leaks() {
+        let mut runtime = CordisRuntime::new();
+        runtime.register(
+            manifest(
+                "a",
+                vec![],
+                vec!["svc_a"],
+                vec![tool("tool_a")],
+                vec![],
+                vec![],
+            ),
+            PathBuf::from("/plugins/a"),
+            "test",
+            true,
+        );
+        runtime.register(
+            manifest(
+                "b",
+                vec!["svc_a"],
+                vec!["svc_b"],
+                vec![tool("tool_b")],
+                vec![],
+                vec![],
+            ),
+            PathBuf::from("/plugins/b"),
+            "test",
+            true,
+        );
+        runtime.register(
+            manifest(
+                "c",
+                vec!["svc_b"],
+                vec![],
+                vec![tool("tool_c")],
+                vec![],
+                vec![],
+            ),
+            PathBuf::from("/plugins/c"),
+            "test",
+            true,
+        );
+        runtime.start_all().expect("all plugins should start");
+        assert_eq!(runtime.registered_tools().len(), 3);
+
+        runtime.disable("a").expect("disable should succeed");
+
+        let snapshot = runtime.snapshot();
+        assert_eq!(snapshot.ready_count, 0);
+        assert_eq!(snapshot.pending_count, 2);
+        assert!(runtime.registered_tools().is_empty());
+        assert!(!runtime.service_registry().has("svc_a"));
+        assert!(!runtime.service_registry().has("svc_b"));
+
+        let states: Vec<&PluginLifecycleState> = snapshot
+            .plugins
+            .iter()
+            .map(|view| &view.lifecycle)
+            .collect();
+        assert!(states.contains(&&PluginLifecycleState::Disposed));
+        assert!(states.contains(&&PluginLifecycleState::PendingDeps(vec![
+            "svc_a".to_string()
+        ])));
+
+        runtime
+            .enable("a")
+            .expect("enable should restart the chain");
+        assert_eq!(runtime.registered_tools().len(), 3);
+        assert_eq!(runtime.snapshot().ready_count, 3);
+    }
+
+    #[test]
+    fn evaluate_pre_tool_deny_annotate_allow() {
+        let mut runtime = CordisRuntime::new();
+        runtime.register(
+            manifest(
+                "guard",
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![
+                    middleware("pre_tool", "danger*", "deny", "blocked by policy", None),
+                    middleware("pre_tool", "read*", "annotate", "reviewed", None),
+                    middleware(
+                        "pre_tool",
+                        "read*",
+                        "deny",
+                        "contains secret",
+                        Some("secret"),
+                    ),
+                    middleware("post_tool", "danger*", "deny", "ignored", None),
+                ],
+            ),
+            PathBuf::from("/plugins/guard"),
+            "test",
+            true,
+        );
+        runtime.start_all().expect("guard should start");
+
+        assert_eq!(
+            runtime.evaluate_pre_tool("danger_rm", "{}"),
+            MiddlewareDecision::Deny {
+                plugin: "guard".to_string(),
+                reason: "blocked by policy".to_string(),
+            }
+        );
+
+        assert_eq!(
+            runtime.evaluate_pre_tool("read_file", "{\"path\":\"secret\"}"),
+            MiddlewareDecision::Deny {
+                plugin: "guard".to_string(),
+                reason: "contains secret".to_string(),
+            }
+        );
+
+        assert_eq!(
+            runtime.evaluate_pre_tool("read_file", "{\"path\":\"public\"}"),
+            MiddlewareDecision::Annotate {
+                plugin: "guard".to_string(),
+                note: "reviewed".to_string(),
+            }
+        );
+
+        assert_eq!(
+            runtime.evaluate_pre_tool("other", "{}"),
+            MiddlewareDecision::Allow
+        );
+    }
+
+    #[test]
+    fn bundled_example_plugins_parse_and_start() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let examples_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .join("examples")
+            .join("plugins");
+
+        let mut runtime = CordisRuntime::new();
+        for slug in [
+            "git-guard-plugin",
+            "pr-helper-plugin",
+            "custom-statusline-plugin",
+        ] {
+            let dir = examples_root.join(slug);
+            let raw = std::fs::read_to_string(dir.join("fcode-plugin.toml"))
+                .expect("read example plugin manifest");
+            let manifest = crate::manifest::parse_manifest(&raw).expect("parse example manifest");
+            runtime.register(manifest, dir, "example", true);
+        }
+
+        runtime
+            .start_all()
+            .expect("example plugins should start cleanly");
+        let snap = runtime.snapshot();
+        assert_eq!(snap.plugins.len(), 3);
+        assert_eq!(snap.ready_count, 3);
+        assert_eq!(snap.pending_count, 0);
+        assert_eq!(
+            runtime.evaluate_pre_tool("run_command", "{\"command\":\"git push --force\"}"),
+            MiddlewareDecision::Deny {
+                plugin: "git-guard-plugin".to_string(),
+                reason: "Blocked destructive --force git push/reset by git-guard-plugin"
+                    .to_string(),
+            }
+        );
+    }
+}

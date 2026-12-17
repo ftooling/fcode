@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="fcode-mark-title">
+  <title id="fcode-mark-title">fcode product mark</title>
+  <rect width="512" height="512" rx="92.16" fill="#f3f3f1"/>
+  <g id="fcode-mark" shape-rendering="geometricPrecision">
+    <path d="M 230 64 L 380 64 L 350 136 L 244 136 C 233 136 226 143 226 154 L 226 212 L 306 212 L 284 280 L 226 280 L 226 448 L 146 448 L 146 280 L 92 280 L 92 212 L 146 212 L 146 146 C 146 99 181 64 230 64 Z" fill="#11151B"/>
+    <rect x="316" y="212" width="96" height="68" rx="12" fill="#D92B22"/>
+  </g>
+</svg>

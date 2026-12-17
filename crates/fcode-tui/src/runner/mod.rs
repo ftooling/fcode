@@ -1,0 +1,611 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! `fcode-tui` live Ratatui client.
+
+mod keys;
+mod slash;
+
+use keys::handle_key;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use crossterm::cursor::Hide;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use fcode_tui::client;
+use fcode_tui::{AppState, DaemonClient, Mode, UiEvent};
+use ratatui::Terminal;
+use ratatui::TerminalOptions;
+use ratatui::Viewport;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
+use serde_json::Value;
+
+const HELP: &str = "\
+fcode-tui — live Ratatui client
+
+USAGE:
+    fcode-tui [OPTIONS]
+
+OPTIONS:
+    --daemon <URL>    Daemon base URL (default: FCODE_DAEMON_URL or 127.0.0.1:8899)
+    --session <ID>    Resume a session
+    --model <ROUTE>   Model for a new session
+    --cwd <PATH>      Workspace for a new session
+    --inline          Use the compact inline viewport instead of the full screen
+    --version         Print the version
+    -h, --help        Print this help
+";
+
+/// Zero default bias: no vendor model is hard-coded. The first ready route
+/// reported by the daemon is resolved at startup (see [`first_ready_route`]);
+/// `--model` / `FCODE_MODEL` still win.
+const DEFAULT_MODEL: &str = "";
+
+struct Options {
+    daemon: String,
+    session: Option<String>,
+    model: String,
+    cwd: PathBuf,
+    inline: bool,
+}
+
+pub fn main_entry() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("fcode-tui: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_options() -> Result<Option<Options>, String> {
+    let mut daemon =
+        std::env::var("FCODE_DAEMON_URL").unwrap_or_else(|_| "http://127.0.0.1:8899".to_string());
+    let mut session = None;
+    let mut model = std::env::var("FCODE_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+    let mut cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let mut inline = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--daemon" => daemon = args.next().ok_or("--daemon requires a URL")?,
+            "--session" => session = Some(args.next().ok_or("--session requires an id")?),
+            "--model" => model = args.next().ok_or("--model requires a route")?,
+            "--cwd" => cwd = PathBuf::from(args.next().ok_or("--cwd requires a path")?),
+            "--inline" => inline = true,
+            "--version" => {
+                println!("fcode-tui {}", fcode_protocol::PROTOCOL_VERSION);
+                return Ok(None);
+            }
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return Ok(None);
+            }
+            other => return Err(format!("unknown argument `{other}`; try --help")),
+        }
+    }
+    Ok(Some(Options {
+        daemon,
+        session,
+        model,
+        cwd,
+        inline,
+    }))
+}
+
+fn run() -> Result<(), String> {
+    let Some(options) = parse_options()? else {
+        return Ok(());
+    };
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let client = DaemonClient::new(options.daemon.clone())?;
+    runtime.block_on(client.health()).map_err(|error| {
+        format!(
+            "daemon offline at {} ({error}); start it with `fcode daemon`",
+            options.daemon
+        )
+    })?;
+    let cwd = dunce::canonicalize(&options.cwd)
+        .map_err(|error| format!("cwd {}: {error}", options.cwd.display()))?;
+    let session = options.session;
+    let mut state = AppState {
+        workspace: cwd.display().to_string(),
+        branch: detect_branch(&cwd),
+        model: options.model,
+        session: session.clone(),
+        session_status: if session.is_some() {
+            "loading".to_string()
+        } else {
+            "draft".to_string()
+        },
+        status: if session.is_some() {
+            "connected · Ctrl+P palette · / commands · Tab swarm".to_string()
+        } else {
+            "draft workspace · a session is created on the first message".to_string()
+        },
+        fullscreen: !options.inline,
+        animation: fcode_tui::app::animation::AnimationState::default(),
+        ..AppState::default()
+    };
+    if state.model.trim().is_empty() {
+        match runtime.block_on(client.models()) {
+            Ok(value) => match first_ready_route(&value) {
+                Some(route) => state.model = route,
+                None => {
+                    state.push_system(
+                        "no provider is ready · run `fcode providers add <id>` or `/connect` \
+to connect one, or start with `--model <provider/model>`",
+                    );
+                    state.set_status("no model configured · /connect · fcode providers add <id>");
+                }
+            },
+            Err(error) => state.set_status(format!("model lookup failed: {error}")),
+        }
+    }
+    let active_session = Arc::new(Mutex::new(session));
+    let generation = Arc::new(AtomicU64::new(0));
+    // Bounded to 64 frames: a stalled UI coalesces snapshots instead of
+    // growing memory without bound.
+    let (tx, rx) = mpsc::sync_channel::<UiEvent>(64);
+    runtime.spawn(client::poll_loop(
+        client.clone(),
+        Arc::clone(&active_session),
+        Arc::clone(&generation),
+        tx.clone(),
+    ));
+
+    let mut fullscreen = !options.inline;
+    let mut quit = false;
+    while !quit {
+        let _guard = TerminalGuard::new(fullscreen)?;
+        let terminal = open_terminal(fullscreen)?;
+        match event_loop(
+            terminal,
+            &mut state,
+            &rx,
+            &runtime,
+            &client,
+            &tx,
+            &active_session,
+            &generation,
+        )? {
+            Control::Quit => quit = true,
+            Control::ToggleViewport => fullscreen = !fullscreen,
+        }
+    }
+    Ok(())
+}
+
+pub(super) enum Control {
+    Quit,
+    ToggleViewport,
+}
+
+struct TerminalGuard {
+    fullscreen: bool,
+}
+
+impl TerminalGuard {
+    fn new(fullscreen: bool) -> Result<Self, String> {
+        enable_raw_mode().map_err(|error| error.to_string())?;
+        let guard = Self { fullscreen };
+        let mut stdout = std::io::stdout();
+        if fullscreen {
+            execute!(stdout, EnterAlternateScreen).map_err(|error| error.to_string())?;
+        }
+        execute!(stdout, Hide).map_err(|error| error.to_string())?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\x1b[?2026l");
+        if self.fullscreen {
+            let _ = execute!(out, LeaveAlternateScreen);
+        }
+        let _ = execute!(out, crossterm::cursor::Show);
+        let _ = out.flush();
+        let _ = disable_raw_mode();
+    }
+}
+
+fn open_terminal(fullscreen: bool) -> Result<Terminal<CrosstermBackend<std::io::Stdout>>, String> {
+    let stdout = std::io::stdout();
+    if fullscreen {
+        Terminal::new(CrosstermBackend::new(stdout)).map_err(|error| error.to_string())
+    } else {
+        Terminal::with_options(
+            CrosstermBackend::new(stdout),
+            TerminalOptions {
+                viewport: Viewport::Inline(34),
+            },
+        )
+        .map_err(|error| error.to_string())
+    }
+}
+
+struct SynchronizedFrame<W: Write> {
+    out: W,
+}
+
+impl<W: Write> SynchronizedFrame<W> {
+    fn begin(mut out: W) -> std::io::Result<Self> {
+        out.write_all(b"\x1b[?2026h")?;
+        out.flush()?;
+        Ok(Self { out })
+    }
+}
+
+impl<W: Write> Drop for SynchronizedFrame<W> {
+    fn drop(&mut self) {
+        let _ = self.out.write_all(b"\x1b[?2026l");
+        let _ = self.out.flush();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn event_loop(
+    mut terminal: Terminal<CrosstermBackend<std::io::Stdout>>,
+    state: &mut AppState,
+    rx: &mpsc::Receiver<UiEvent>,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+    tx: &mpsc::SyncSender<UiEvent>,
+    active_session: &Arc<Mutex<Option<String>>>,
+    generation: &Arc<AtomicU64>,
+) -> Result<Control, String> {
+    loop {
+        state.tick_animation();
+        {
+            let _sync = SynchronizedFrame::begin(std::io::stdout()).map_err(|e| e.to_string())?;
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    state.render(
+                        Rect::new(area.x, area.y, area.width, area.height),
+                        frame.buffer_mut(),
+                    );
+                })
+                .map_err(|error| error.to_string())?;
+        }
+        while let Ok(event) = rx.try_recv() {
+            apply_ui_event(state, event, active_session);
+            generation.store(state.selection_generation, Ordering::SeqCst);
+        }
+        if event::poll(Duration::from_millis(80)).map_err(|error| error.to_string())? {
+            match event::read().map_err(|error| error.to_string())? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if let Some(control) =
+                        handle_key(key, state, runtime, client, tx, active_session)?
+                    {
+                        return Ok(control);
+                    }
+                    generation.store(state.selection_generation, Ordering::SeqCst);
+                }
+                Event::Resize(_, _) => {}
+                _ => {}
+            }
+        }
+    }
+}
+
+pub(super) fn apply_ui_event(
+    state: &mut AppState,
+    event: UiEvent,
+    active_session: &Arc<Mutex<Option<String>>>,
+) {
+    match event {
+        UiEvent::Snapshot(snapshot) => {
+            if snapshot.generation != state.selection_generation {
+                return;
+            }
+            if let Some(session_id) = &snapshot.session_id
+                && state.session.as_deref() != Some(session_id.as_str())
+            {
+                return;
+            }
+            state.apply_providers(&snapshot.providers);
+            state.apply_models(&snapshot.models);
+            state.apply_sessions(&snapshot.sessions);
+            state.apply_session_events(&snapshot.events);
+            if let Some(mode) = &snapshot.permission {
+                state.permission_mode = mode.clone();
+            }
+            if let Some(session) = &snapshot.session {
+                state.apply_summary(&session["summary"]);
+                if state.session_status == "active" {
+                    state.pending = true;
+                }
+            }
+            if let Some(swarm) = &snapshot.swarm {
+                state.apply_swarm(swarm);
+            }
+        }
+        UiEvent::PromptDone {
+            ok,
+            session,
+            message,
+        } => {
+            if state.session.as_deref() == Some(session.as_str()) {
+                state.pending = false;
+                state.local_pending = false;
+                state.session_status = "idle".to_string();
+                if ok {
+                    state.set_status("turn completed");
+                } else {
+                    state.push_error(message);
+                    state.set_status("turn failed");
+                }
+            }
+        }
+        UiEvent::ActionDone { message, session } => {
+            state.set_status(message);
+            if let Some(session) = session {
+                state.switch_session(session.clone());
+                if let Ok(mut active) = active_session.lock() {
+                    *active = Some(session);
+                }
+            }
+        }
+        UiEvent::Memory(rows) => {
+            state.memory = rows;
+            state.open_mode(Mode::Memory);
+        }
+        UiEvent::Automations(rows) => {
+            state.automations_rows = rows;
+            state.open_mode(Mode::Automations);
+        }
+        UiEvent::ProvidersManage(rows) => {
+            state.providers_rows = rows;
+            state.open_mode(Mode::Providers);
+        }
+        UiEvent::Plugins(rows) => {
+            state.plugins_rows = rows;
+            state.open_mode(Mode::Plugins);
+        }
+        UiEvent::Usage(rows) => {
+            state.usage_rows = rows;
+            state.open_mode(Mode::Usage);
+        }
+        UiEvent::Error(error) => state.set_status(error),
+    }
+}
+
+pub(super) fn start_draft_session(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+    tx: &mpsc::SyncSender<UiEvent>,
+    active_session: &Arc<Mutex<Option<String>>>,
+) {
+    let previous = state.session.clone();
+    let was_pending = state.pending;
+    state.start_draft();
+    state.close_mode();
+    if let Ok(mut active) = active_session.lock() {
+        *active = None;
+    }
+    if was_pending && let Some(session) = previous {
+        runtime.spawn(client::cancel_turn(client.clone(), session, tx.clone()));
+    }
+}
+
+pub(super) fn ensure_live_session(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+    active_session: &Arc<Mutex<Option<String>>>,
+) -> Result<Option<String>, String> {
+    if let Some(session) = state.session.clone() {
+        return Ok(Some(session));
+    }
+    if state.model.trim().is_empty() {
+        if let Ok(value) = runtime.block_on(client.models())
+            && let Some(route) = first_ready_route(&value)
+        {
+            state.model = route;
+        }
+        if state.model.trim().is_empty() {
+            return Err(
+                "no model configured · run `fcode providers add <id>` or /connect, or set FCODE_MODEL"
+                    .to_string(),
+            );
+        }
+    }
+    let created = runtime.block_on(client.ensure_session(
+        &state.workspace,
+        &state.model,
+        "interactive session",
+        &state.permission_mode,
+        state.session.as_deref(),
+    ))?;
+    let session = created.ok_or("daemon did not return a session id")?;
+    state.switch_session(session.clone());
+    if let Ok(mut active) = active_session.lock() {
+        *active = Some(session.clone());
+    }
+    state.set_status("session created · sending the first message");
+    Ok(Some(session))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn submit_text(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+    tx: &mpsc::SyncSender<UiEvent>,
+    active_session: &Arc<Mutex<Option<String>>>,
+    prompt: String,
+) {
+    let session = match ensure_live_session(state, runtime, client, active_session) {
+        Ok(Some(session)) => session,
+        Ok(None) => return,
+        Err(error) => {
+            state.set_status(format!("session failed: {error}"));
+            return;
+        }
+    };
+    state.pending = true;
+    state.local_pending = true;
+    state.set_status("agent is working");
+    runtime.spawn(client::submit_prompt(
+        client.clone(),
+        session,
+        prompt,
+        tx.clone(),
+    ));
+}
+
+/// First ready chat `provider/model` route in a daemon `/api/v1/models`
+/// payload. Image-only routes are skipped; readiness is the daemon's own
+/// credential view, so the TUI never guesses a vendor default.
+pub(super) fn first_ready_route(value: &Value) -> Option<String> {
+    value["models"]
+        .as_array()?
+        .iter()
+        .filter(|entry| {
+            entry["ready"].as_bool().unwrap_or(false)
+                && entry["capability"].as_str() != Some("image")
+        })
+        .find_map(|entry| entry["route"].as_str())
+        .map(str::to_string)
+}
+
+pub(super) fn mcp_rows() -> Vec<String> {
+    let mut rows = fcode_mcp::Preset::all()
+        .iter()
+        .map(|preset| {
+            format!(
+                "{:<20} on      native  {}",
+                preset.as_str(),
+                preset.description()
+            )
+        })
+        .collect::<Vec<_>>();
+    let path = data_dir().join("mcp.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return rows;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        rows.push("mcp.json is corrupt".to_string());
+        return rows;
+    };
+    rows.extend(
+        value["servers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|server| {
+                format!(
+                    "{}  {}  {:<7}  {}",
+                    server["name"].as_str().unwrap_or(""),
+                    if server["enabled"].as_bool().unwrap_or(false) {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    server["scope"].as_str().unwrap_or("global"),
+                    server["command"].as_str().unwrap_or("")
+                )
+            }),
+    );
+    rows
+}
+
+pub(super) fn data_dir() -> PathBuf {
+    if let Ok(path) = std::env::var("FCODE_DATA_DIR") {
+        return PathBuf::from(path);
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local")
+        .join("share")
+        .join("fcode")
+}
+
+pub(super) fn detect_branch(cwd: &std::path::Path) -> String {
+    let dot_git = cwd.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if let Ok(text) = std::fs::read_to_string(&dot_git) {
+        text.trim()
+            .strip_prefix("gitdir:")
+            .map(|path| cwd.join(path.trim()))
+            .unwrap_or(dot_git)
+    } else {
+        return "not a git repo".to_string();
+    };
+    std::fs::read_to_string(git_dir.join("HEAD"))
+        .ok()
+        .and_then(|head| {
+            head.trim()
+                .strip_prefix("ref: refs/heads/")
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "detached".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_model_carries_no_vendor_bias() {
+        assert!(DEFAULT_MODEL.is_empty());
+    }
+
+    #[test]
+    fn first_ready_route_skips_unready_and_image_models() {
+        let value = serde_json::json!({"models": [
+            {"route": "acme/gpt-vision", "capability": "image", "ready": true},
+            {"route": "beta/not-ready", "capability": "chat", "ready": false},
+            {"route": "beta/chat-model", "capability": "chat", "ready": true},
+        ]});
+        assert_eq!(
+            first_ready_route(&value).as_deref(),
+            Some("beta/chat-model")
+        );
+        assert_eq!(
+            first_ready_route(&serde_json::json!({"models": []})),
+            None,
+            "no ready route resolves to nothing rather than a guessed vendor"
+        );
+    }
+
+    #[test]
+    fn synchronized_frame_always_ends_on_drop() {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("buffer").extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        {
+            let _frame =
+                SynchronizedFrame::begin(Shared(std::sync::Arc::clone(&buffer))).expect("begin");
+        }
+        let bytes = buffer.lock().expect("buffer").clone();
+        let text = String::from_utf8(bytes).expect("utf8");
+        assert!(text.starts_with("\x1b[?2026h"));
+        assert!(text.ends_with("\x1b[?2026l"));
+    }
+}

@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Unified `fcode` CLI submodules.
+
+mod automations;
+mod extensions;
+mod ops;
+mod providers;
+mod session;
+mod statusline;
+mod usage;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use fcode_core::SessionEngine;
+use fcode_provider::ProviderCatalog;
+use fcode_tools::WorktreeManager;
+use serde_json::{Value, json};
+
+use crate::extensions as ext;
+use crate::{EngineAcpExecutor, ProviderBackend, WorkspaceDispatcher, schedule};
+
+/// Zero default bias: no vendor model is hard-coded. Commands resolve the
+/// first ready route reported by the daemon (see [`resolve_model`]) or
+/// require an explicit `--model` / `FCODE_MODEL`.
+pub(super) const DEFAULT_MODEL: &str = "";
+pub(super) const DEFAULT_DAEMON: &str = "http://127.0.0.1:8899";
+
+const HELP: &str = "\
+fcode — native coding-agent harness
+
+USAGE:
+    fcode                        Start the interactive TUI
+    fcode <directory>            Start the TUI in a workspace
+    fcode tui                    Explicit TUI entry point
+    fcode run <prompt>           Run one real agent turn
+    fcode swarm <goal>           Orchestrate a plan/critic/worker swarm
+    fcode daemon [OPTIONS]       Start the daemon
+    fcode acp [--protocol 1|2]   Start the ACP server with the real engine
+    fcode mcp <COMMAND>          Manage MCP servers, native presets and bridges
+    fcode models                 Show the strict model allowlist
+    fcode providers [COMMAND]    list, add, keys, test, reload providers
+    fcode sessions               List sessions
+    fcode memory <COMMAND>       remember, search, list, inspect, prune
+    fcode automations <COMMAND>  list, plan, add, run, toggle, remove
+    fcode schedule <COMMAND>     Alias for automations (add, list, remove, enable, disable)
+    fcode skills <COMMAND>       Discover or install pinned skills
+    fcode plugins <COMMAND>      list, create, inspect, install, enable, disable, reload, run
+    fcode usage [--json|--otlp]  Show local telemetry & usage summary or export OTLP
+    fcode statusline [OPTIONS]   Render compact Clawd-grade companion statusline
+    fcode connectors <COMMAND>   Show one-click connector templates
+    fcode workspaces <COMMAND>   Recent, pinned, and remembered workspaces
+    fcode tree                   List fcode git worktrees
+    fcode bench [--json]         Run reproducible local micro-benchmarks
+    fcode doctor                 Diagnose credentials, daemon, and data dir
+    fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
+    fcode update [--check|--yes] Check and verify GitHub Releases updates
+    --version, -h, --help
+
+RUN OPTIONS:
+    --cwd <PATH>       Workspace (default: current directory)
+    --model <ROUTE>    Provider/model (default: FCODE_MODEL or first ready model)
+    --json             Machine-readable output
+
+SWARM OPTIONS:
+    --cwd <PATH>         Workspace (default: current directory)
+    --plan-model <ROUTE>  --critic-model <ROUTE>  --worker-model <ROUTE>
+    --parallel <1-4>      --no-worktrees
+    --json
+";
+
+/// Entry point invoked by the `fcode` binary.
+pub fn main_entry() -> std::process::ExitCode {
+    let mut args = std::env::args().skip(1);
+    let Some(command) = args.next() else {
+        return exit(run_tui(Vec::new()));
+    };
+    let args = args.collect::<Vec<_>>();
+    match command.as_str() {
+        "run" => exit(run_async(session::cmd_run(args))),
+        "swarm" => exit(run_async(session::cmd_swarm(args))),
+        "daemon" | "serve" => exit(exec_sibling("fcode-daemon", &args)),
+        "acp" => exit(ops::run_acp(args)),
+        "mcp" => exit(extensions::cmd_mcp(args)),
+        "models" => exit(run_async(providers::cmd_models(args))),
+        "providers" => exit(run_async(providers::cmd_providers(args))),
+        "sessions" => exit(run_async(session::cmd_sessions(args))),
+        "memory" => exit(run_async(session::cmd_memory(args))),
+        "automations" | "schedule" => exit(run_async(automations::cmd_automations(args))),
+        "skills" => exit(extensions::cmd_skills(args)),
+        "plugins" => exit(extensions::cmd_plugins(args)),
+        "usage" => exit(run_async(usage::cmd_usage(args))),
+        "statusline" => exit(statusline::cmd_statusline(args)),
+        "connectors" => exit(extensions::cmd_connectors(args)),
+        "workspaces" => exit(extensions::cmd_workspaces(args)),
+        "bench" => exit(ops::cmd_bench(args)),
+        "update" | "upgrade" => exit(run_async(crate::updater::run_cli_update(&args))),
+        "bug-report" => exit(ops::cmd_bug_report(args)),
+        "tree" => exit(ops::cmd_tree(args)),
+        "tui" => exit(run_tui(args)),
+        "doctor" => exit(run_async(ops::cmd_doctor(args))),
+        "--version" | "-V" => {
+            println!("fcode {}", fcode_protocol::PROTOCOL_VERSION);
+            std::process::ExitCode::SUCCESS
+        }
+        "-h" | "--help" => {
+            print!("{HELP}");
+            std::process::ExitCode::SUCCESS
+        }
+        other if Path::new(other).is_dir() => {
+            let mut tui_args = vec!["--cwd".to_string(), other.to_string()];
+            tui_args.extend(args);
+            exit(run_tui(tui_args))
+        }
+        other => {
+            eprintln!("fcode: unknown command `{other}`; try --help");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn exit(result: Result<(), String>) -> std::process::ExitCode {
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("fcode: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+pub(super) fn run_async<F>(future: F) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    runtime.block_on(future)
+}
+
+pub(super) fn data_dir() -> PathBuf {
+    schedule::data_dir()
+}
+
+pub(super) fn sibling(name: &str) -> PathBuf {
+    let file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|parent| parent.join(&file)))
+        .unwrap_or_else(|| PathBuf::from(file))
+}
+
+fn exec_sibling(name: &str, args: &[String]) -> Result<(), String> {
+    let status = Command::new(sibling(name))
+        .args(args)
+        .status()
+        .map_err(|error| format!("cannot start {name}: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{name} exited with {status}"))
+    }
+}
+
+fn run_tui(args: Vec<String>) -> Result<(), String> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let url = runtime.block_on(async { ensure_daemon().await.map(|api| api.base) })?;
+    let mut command = Command::new(sibling("fcode-tui"));
+    command.env("FCODE_DAEMON_URL", &url);
+    command.args(args);
+    let status = command
+        .status()
+        .map_err(|error| format!("cannot start fcode-tui: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("fcode-tui exited with {status}"))
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Api {
+    pub(super) base: String,
+    client: reqwest::Client,
+}
+
+impl Api {
+    pub(super) fn new() -> Result<Self, String> {
+        let base = std::env::var("FCODE_DAEMON_URL").unwrap_or_else(|_| DEFAULT_DAEMON.to_string());
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|error| error.to_string())?;
+        Ok(Self { base, client })
+    }
+
+    pub(super) async fn health(&self) -> bool {
+        let Ok(response) = self
+            .client
+            .get(format!("{}/healthz", self.base))
+            .timeout(Duration::from_millis(600))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        response.status().is_success()
+    }
+
+    pub(super) async fn get(&self, path: &str) -> Result<Value, String> {
+        let response = self
+            .client
+            .get(format!("{}{path}", self.base))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        decode(response).await
+    }
+
+    pub(super) async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
+        let response = self
+            .client
+            .post(format!("{}{path}", self.base))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        decode(response).await
+    }
+
+    pub(super) async fn delete(&self, path: &str) -> Result<Value, String> {
+        let response = self
+            .client
+            .delete(format!("{}{path}", self.base))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        decode(response).await
+    }
+}
+
+async fn decode(response: reqwest::Response) -> Result<Value, String> {
+    let status = response.status();
+    let body = response.text().await.map_err(|error| error.to_string())?;
+    if !status.is_success() {
+        return Err(format!(
+            "daemon HTTP {}: {}",
+            status.as_u16(),
+            truncate(&body, 400)
+        ));
+    }
+    if body.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&body).map_err(|error| format!("invalid daemon JSON: {error}"))
+}
+
+pub(super) async fn ensure_daemon() -> Result<Api, String> {
+    let api = Api::new()?;
+    if api.health().await {
+        return Ok(api);
+    }
+    let data = data_dir();
+    std::fs::create_dir_all(&data).map_err(|error| error.to_string())?;
+    let log = std::fs::File::create(data.join("daemon.log")).map_err(|error| error.to_string())?;
+    let mut command = Command::new(sibling("fcode-daemon"));
+    command
+        .arg("--db")
+        .arg(data.join("fcode.sqlite3"))
+        .arg("--http")
+        .arg("127.0.0.1:8899")
+        .stdout(log.try_clone().map_err(|error| error.to_string())?)
+        .stderr(log);
+    #[cfg(unix)]
+    command
+        .arg("--socket")
+        .arg(data.join("ipc").join("fcode.sock"));
+    command.spawn().map_err(|error| {
+        format!("daemon is offline and cannot be started ({error}); run `fcode-daemon` manually")
+    })?;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if api.health().await {
+            return Ok(api);
+        }
+    }
+    Err("daemon did not become healthy; see ~/.local/share/fcode/daemon.log".to_string())
+}
+
+pub(super) fn urlencode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+pub(super) fn truncate(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        return value.to_string();
+    }
+    let mut text = value.chars().take(max).collect::<String>();
+    text.push('…');
+    text
+}
+
+/// Retained for command parsing tests.
+#[must_use]
+pub fn model_defaults() -> BTreeMap<&'static str, &'static str> {
+    BTreeMap::from([("model", DEFAULT_MODEL), ("daemon", DEFAULT_DAEMON)])
+}
+
+/// First ready chat `provider/model` route in a daemon `/api/v1/models`
+/// payload. Image-only routes are skipped; readiness is the daemon's own
+/// credential view, so the default never guesses a vendor.
+#[must_use]
+pub fn first_ready_route(value: &Value) -> Option<String> {
+    value["models"]
+        .as_array()?
+        .iter()
+        .filter(|entry| {
+            entry["ready"].as_bool().unwrap_or(false)
+                && entry["capability"].as_str() != Some("image")
+        })
+        .find_map(|entry| entry["route"].as_str())
+        .map(str::to_string)
+}
+
+/// Resolve the model route for a command. An empty configured default (zero
+/// vendor bias) resolves to the first ready route reported by the daemon;
+/// without any ready route the error states how to connect a provider.
+pub(super) async fn resolve_model(api: &Api, model: &str) -> Result<String, String> {
+    if !model.trim().is_empty() {
+        return Ok(model.to_string());
+    }
+    let catalog = api.get("/api/v1/models").await?;
+    first_ready_route(&catalog).ok_or_else(|| {
+        "no model configured: set FCODE_MODEL, pass --model, or run `fcode providers add <id>`"
+            .to_string()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_model_carries_no_vendor_bias() {
+        assert!(DEFAULT_MODEL.is_empty());
+        assert_eq!(model_defaults()["model"], "");
+    }
+
+    #[test]
+    fn first_ready_route_skips_unready_and_image_models() {
+        let value = json!({"models": [
+            {"route": "acme/gpt-vision", "capability": "image", "ready": true},
+            {"route": "beta/not-ready", "capability": "chat", "ready": false},
+            {"route": "beta/chat-model", "capability": "chat", "ready": true},
+        ]});
+        assert_eq!(
+            first_ready_route(&value).as_deref(),
+            Some("beta/chat-model")
+        );
+        assert_eq!(
+            first_ready_route(&json!({"models": []})),
+            None,
+            "no ready route resolves to nothing rather than a guessed vendor"
+        );
+    }
+}

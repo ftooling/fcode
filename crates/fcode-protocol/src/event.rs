@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Append-only session journal events.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::EVENT_SCHEMA_VERSION;
+use crate::error::ProtocolError;
+use crate::ids::{ApprovalId, EventId, SessionId, ToolCallId, TurnId};
+
+/// Why a session stopped accepting turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    /// The user closed the session cleanly.
+    Completed,
+    /// The user cancelled the session.
+    Cancelled,
+    /// The daemon stopped the session after an unrecoverable failure.
+    Failed,
+    /// The daemon restarted and ended the stale session.
+    DaemonShutdown,
+}
+
+/// What kind of action is waiting for human approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    /// A file edit that would change the working tree.
+    FileEdit,
+    /// A shell command or process spawn.
+    ShellCommand,
+    /// An outbound network request.
+    NetworkAccess,
+    /// Any other privileged capability.
+    Other,
+}
+
+/// The user's decision on an approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    /// Allow this single request.
+    Approve,
+    /// Allow this and future equivalent requests in the session.
+    ApproveForSession,
+    /// Reject the request and tell the model.
+    Deny,
+}
+
+/// Token accounting reported by a provider for one assistant message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenUsage {
+    /// Prompt/input tokens.
+    pub input_tokens: u64,
+    /// Completion/output tokens.
+    pub output_tokens: u64,
+    /// Reasoning tokens when the provider reports them separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+}
+
+/// One immutable event in a session journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionEvent {
+    /// Event schema version; readers reject unknown major versions.
+    pub schema_version: u32,
+    /// Unique event identifier.
+    pub id: EventId,
+    /// Session this event belongs to.
+    pub session_id: SessionId,
+    /// Strictly increasing per-session sequence number, starting at 1.
+    pub seq: u64,
+    /// Wall-clock creation time in RFC 3339 form.
+    #[schemars(schema_with = "crate::schema::timestamp_schema")]
+    pub at: jiff::Timestamp,
+    /// Event payload.
+    pub kind: SessionEventKind,
+}
+
+impl SessionEvent {
+    /// Build an event stamped with the current protocol schema version.
+    #[must_use]
+    pub fn new(session_id: SessionId, seq: u64, kind: SessionEventKind) -> Self {
+        Self {
+            schema_version: EVENT_SCHEMA_VERSION,
+            id: EventId::new(),
+            session_id,
+            seq,
+            at: jiff::Timestamp::now(),
+            kind,
+        }
+    }
+}
+
+/// Payloads of the append-only session journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", tag = "type", content = "data")]
+pub enum SessionEventKind {
+    /// A new session was created.
+    SessionStarted {
+        /// Working directory the agent is allowed to edit.
+        cwd: String,
+        /// Provider/model pair selected for the session.
+        model: String,
+        /// Human-readable title.
+        title: String,
+    },
+    /// A persisted session was reopened after a daemon restart.
+    SessionResumed {
+        /// Last sequence number known to the client.
+        from_seq: u64,
+    },
+    /// A new session was branched from this session's journal.
+    SessionBranched {
+        /// Source session.
+        parent: SessionId,
+    },
+    /// The provider/model was switched without losing context.
+    ModelChanged {
+        /// Previous route.
+        from: String,
+        /// New route.
+        to: String,
+    },
+    /// The user submitted a prompt.
+    UserMessage {
+        /// Turn that this prompt starts.
+        turn_id: TurnId,
+        /// Prompt text.
+        text: String,
+    },
+    /// The final assistant message for a turn.
+    AssistantMessage {
+        /// Turn this message answers.
+        turn_id: TurnId,
+        /// Answer text.
+        text: String,
+        /// Provider reasoning text, preserved for strict upstreams.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
+        /// Provider/model pair that produced the answer.
+        model: String,
+        /// Token usage when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
+    },
+    /// Streaming assistant text for a turn. Emitted as an IPC notification and
+    /// not persisted token by token; the final `AssistantMessage` is the
+    /// journal source of truth.
+    AssistantDelta {
+        /// Turn that produced the delta.
+        turn_id: TurnId,
+        /// Incremental text.
+        text: String,
+    },
+    /// The model asked to run a tool.
+    ToolCallRequested {
+        /// Turn that requested the call.
+        turn_id: TurnId,
+        /// Stable fcode identifier used to correlate the result.
+        call_id: ToolCallId,
+        /// Upstream provider call identifier, preserved so a later turn can
+        /// replay the exact assistant tool-call message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_call_id: Option<String>,
+        /// Reasoning text attached to the assistant tool-call message. Strict
+        /// DeepSeek-compatible upstreams require it on later turns.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
+        /// Registered tool name.
+        tool: String,
+        /// Validated JSON arguments.
+        arguments: serde_json::Value,
+    },
+    /// A tool call finished successfully or with a captured error.
+    ToolCallCompleted {
+        /// Turn that requested the call.
+        turn_id: TurnId,
+        /// Tool-call identifier from the request.
+        call_id: ToolCallId,
+        /// Whether the tool succeeded.
+        ok: bool,
+        /// Output or error text, already truncated by the producer.
+        output: String,
+        /// Wall-clock duration in milliseconds.
+        duration_ms: u64,
+    },
+    /// A privileged action is waiting for a human decision.
+    ApprovalRequested {
+        /// Turn that triggered the request.
+        turn_id: TurnId,
+        /// Approval identifier used by `ResolveApproval`.
+        approval_id: ApprovalId,
+        /// Capability class being requested.
+        kind: ApprovalKind,
+        /// Short summary safe to render in a card.
+        summary: String,
+        /// Exact tool arguments for the Inspect action.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments: Option<serde_json::Value>,
+    },
+    /// A human resolved an approval request.
+    ApprovalResolved {
+        /// Approval identifier from the request.
+        approval_id: ApprovalId,
+        /// Decision that was applied.
+        decision: ApprovalDecision,
+    },
+    /// The user cancelled the active turn.
+    TurnCancelled {
+        /// Turn that was cancelled.
+        turn_id: TurnId,
+        /// Why the turn was cancelled.
+        reason: String,
+    },
+    /// A recoverable or fatal error was surfaced to the client.
+    Error {
+        /// Structured protocol error.
+        error: ProtocolError,
+    },
+    /// The session is closed.
+    SessionEnded {
+        /// Why the session ended.
+        reason: EndReason,
+    },
+}
+
+/// Validate a batch of events before appending or replaying it.
+///
+/// # Errors
+///
+/// Returns a human-readable reason when the batch is empty, mixes sessions,
+/// uses an unknown schema version, or is not strictly ordered.
+pub fn validate_event_batch(session_id: SessionId, events: &[SessionEvent]) -> Result<(), String> {
+    if events.is_empty() {
+        return Err("event batch is empty".to_string());
+    }
+    let mut previous = None;
+    for event in events {
+        if event.seq == 0 {
+            return Err("event sequence numbers start at 1".to_string());
+        }
+        if event.session_id != session_id {
+            return Err(format!(
+                "event {} belongs to session {} instead of {}",
+                event.seq, event.session_id, session_id
+            ));
+        }
+        if event.schema_version != EVENT_SCHEMA_VERSION {
+            return Err(format!(
+                "event {} uses schema version {} instead of {}",
+                event.seq, event.schema_version, EVENT_SCHEMA_VERSION
+            ));
+        }
+        if let Some(previous) = previous
+            && event.seq <= previous
+        {
+            return Err(format!(
+                "event sequence {} does not follow {}",
+                event.seq, previous
+            ));
+        }
+        previous = Some(event.seq);
+    }
+    Ok(())
+}
+
+/// Whether the event fits both the push envelope and a single-event
+/// `ServerResponse::Events` replay envelope, including trailing newlines.
+/// Replay is the larger envelope, so journal admission must satisfy both.
+///
+/// # Errors
+///
+/// Returns a frame error when the event cannot be encoded.
+pub fn event_fits_in_frame(event: &SessionEvent) -> Result<bool, crate::ipc::FrameError> {
+    use crate::ipc::{IpcFrame, ServerResponse};
+
+    let push_fits = IpcFrame::Event {
+        event: event.clone(),
+    }
+    .fits_in_frame()?;
+    if !push_fits {
+        return Ok(false);
+    }
+    IpcFrame::Response {
+        request_id: 0,
+        response: ServerResponse::Events {
+            session_id: event.session_id,
+            events: vec![event.clone()],
+            next_seq: None,
+            has_more: false,
+        },
+    }
+    .fits_in_frame()
+}

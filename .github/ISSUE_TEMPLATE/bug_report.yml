@@ -1,0 +1,31 @@
+name: Bug report
+description: Report a reproducible bug in fcode CLI, TUI, Desktop, or Daemon
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Describe what you expected versus what happened.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands, inputs, or UI steps. Never paste API keys or tokens.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: fcode version & OS
+      placeholder: "v1.0.0 on Windows 11 / Ubuntu 24.04 / macOS 15"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Scrubbed report (`fcode bug-report`)
+      description: Optional output from `fcode bug-report` (keys and local paths are redacted).

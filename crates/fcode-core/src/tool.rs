@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Write-ahead tool claims and orphan reconciliation.
+
+use async_trait::async_trait;
+use fcode_protocol::{ApprovalDecision, ApprovalId, ApprovalKind, SessionId, ToolCallId, TurnId};
+use serde_json::Value;
+
+use crate::error::CoreError;
+
+/// One persisted tool-call claim.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolClaim {
+    /// Session owning the turn.
+    pub session_id: SessionId,
+    /// Turn that requested the call.
+    pub turn_id: TurnId,
+    /// Claim identifier.
+    pub call_id: ToolCallId,
+    /// Registered tool name.
+    pub tool: String,
+    /// Validated JSON arguments.
+    pub arguments: Value,
+}
+
+/// One tool invocation handed to a dispatcher.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolInvocation {
+    /// Session owning the turn.
+    pub session_id: SessionId,
+    /// Canonical workspace authorized for this invocation.
+    pub cwd: std::path::PathBuf,
+    /// Turn that requested the call.
+    pub turn_id: TurnId,
+    /// Claim identifier.
+    pub call_id: ToolCallId,
+    /// Registered tool name.
+    pub tool: String,
+    /// Validated JSON arguments.
+    pub arguments: Value,
+}
+
+/// One capability that needs a human decision before dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalPrompt {
+    /// Capability class.
+    pub kind: ApprovalKind,
+    /// Short summary rendered in the approval card.
+    pub summary: String,
+}
+
+/// Human approval boundary for privileged tool calls.
+///
+/// The engine journals `ApprovalRequested`, sets the session to
+/// `awaiting_approval`, awaits the decision, and always journals
+/// `ApprovalResolved` before dispatching (or refusing) the tool. Mode policy
+/// lives in the implementation so the core crate stays transport-agnostic.
+#[async_trait]
+pub trait ApprovalGate: Send + Sync + 'static {
+    /// Return a prompt when this call needs a human decision.
+    fn classify(
+        &self,
+        session_id: SessionId,
+        tool: &str,
+        arguments: &Value,
+    ) -> Option<ApprovalPrompt>;
+
+    /// Await the user's decision for a journaled approval id.
+    async fn request(
+        &self,
+        session_id: SessionId,
+        approval_id: ApprovalId,
+        prompt: &ApprovalPrompt,
+    ) -> ApprovalDecision;
+
+    /// Withdraw a request that was cancelled before a human decided.
+    ///
+    /// Implementations must not treat this as an approval or denial; the
+    /// engine journals the denial itself.
+    fn withdraw(&self, _session_id: SessionId, _approval_id: ApprovalId) {}
+}
+
+/// Executes a claimed tool.
+#[async_trait]
+pub trait ToolDispatcher: Send + Sync + 'static {
+    /// Run one tool and return its bounded output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on failure. The engine still journals a failed
+    /// `ToolCallCompleted` before surfacing the error.
+    async fn dispatch(&self, invocation: ToolInvocation) -> Result<String, CoreError>;
+}

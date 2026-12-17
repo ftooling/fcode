@@ -1,0 +1,88 @@
+# Contributing to fcode
+
+Welcome! `fcode` is an open-source native Rust coding-agent harness (AGPL-3.0-or-later) maintained under [`ftooling/fcode`](https://github.com/ftooling/fcode). Contributions follow the same verification gates as the product.
+
+---
+
+## 1. Ground rules
+
+- One atomic change per branch; open a PR rather than pushing directly to `main`.
+- Never commit credentials, API keys, private keys, or local user paths.
+- Every source and script file carries:
+
+```rust
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+```
+
+- Use `jiff` for date/time work (`chrono` is banned in `deny.toml`).
+- MCP uses `rmcp` with schema locks and SSRF validation.
+- Keep the binary native: zero Python or LiteLLM runtime dependencies.
+- Keep tests real: no `#[ignore]` to mask failures, no placeholder assertions, no fabricated screenshots.
+- Preserve `rustfmt.toml` and `.editorconfig`; do not reformat unrelated code.
+
+---
+
+## 2. Local setup
+
+```bash
+rustup toolchain install 1.90.0
+cargo install cargo-nextest cargo-deny cargo-xwin just lefthook
+lefthook install
+
+pnpm --dir apps/desktop install
+```
+
+Unit and integration tests run offline against local mock HTTP transports. To run opt-in live provider smoke tests against any configured provider, set generic test variables in your shell or gitignored `~/.config/fcode/secrets.env`:
+
+```bash
+export FCODE_TEST_PROVIDER=openai
+export FCODE_TEST_MODEL=gpt-5-mini
+export FCODE_TEST_API_KEY=...
+```
+
+---
+
+## 3. Formatting, lint, and documentation standards
+
+- **Rust formatting:** `rustfmt.toml` defines formatting across the workspace; run `cargo fmt --all -- --check` or `just ci`.
+- **Editor defaults:** `.editorconfig` sets UTF-8, LF line endings, and final newlines for Rust, TypeScript, CSS, TOML, Markdown, and shell scripts.
+- **Docstrings:** public crates, modules, types, and functions carry concise `///` comments describing behavior, edge cases, and security boundaries.
+- **Docs match code:** update `README.md`, `docs/`, and any affected ADR when shipped behavior changes. Never document unbuilt features.
+
+---
+
+## 4. Verification gates
+
+Run the full local suite before opening a PR:
+
+```bash
+just ci
+```
+
+This runs:
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo nextest run --workspace`
+- `cargo deny check`
+- `cargo xwin check --workspace --target x86_64-pc-windows-msvc`
+- Desktop `tsc --noEmit`, unit tests, Vite build, and Playwright E2E checks
+- VitePress documentation site build
+- Repository hygiene, brand/alpha, `zizmor`, and `actionlint` checks
+
+For UI changes on Windows, also run headless WebView2 verification (`scripts/verify-windows.ps1`) and deterministic screenshot/geometry checks.
+
+For benchmark-sensitive changes, compare against the committed baseline:
+
+```bash
+scripts/bench-compare.sh benchmarks/results-v1.0.0.json
+```
+
+---
+
+## 5. Commit and PR discipline
+
+- Follow [Conventional Commits](https://www.conventionalcommits.org/) or clear concise commit titles matching `ftooling/fcode` history.
+- Keep commits free of bot trailers or local temporary artifacts.
+- Changes touching the journal schema, provider routing/allowlists, shell/tool boundaries, swarm protocol, or new crates need an ADR under `docs/adr/`.

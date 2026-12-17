@@ -1,0 +1,997 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Event-sourced session loop.
+//!
+//! Every user/assistant/error/cancel transition is appended to the SQLite
+//! journal in one transaction with its session projection. A foreground turn
+//! owns a per-session cancellation gate; the slot is released only after the
+//! terminal event and client-visible outcome are complete. A lock file makes the
+//! engine the exclusive writer of a journal. Recovery reopens stale active
+//! sessions with `SessionResumed` and returns them to idle.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use fcode_memory::{MemoryStore, new_summary};
+use fcode_protocol::{
+    ApprovalDecision, ApprovalId, EndReason, ErrorCode, MAX_PROMPT_BYTES, ProtocolError,
+    SessionEvent, SessionEventKind, SessionId, SessionSnapshot, SessionStatus, SessionSummary,
+    ToolCallId, TurnId, event_fits_in_frame,
+};
+use fs2::FileExt;
+use futures::FutureExt;
+use jiff::Timestamp;
+use serde_json::Value;
+use tokio::sync::{Notify, broadcast};
+use tracing::Instrument;
+
+use crate::backend::{ModelRequest, ModelTurn, SharedBackend};
+use crate::error::CoreError;
+use crate::telemetry;
+use crate::tool::{ApprovalGate, ToolClaim, ToolDispatcher, ToolInvocation};
+
+/// Broadcast capacity for journal updates.
+pub const EVENT_BUS_CAPACITY: usize = 512;
+/// Maximum number of prior messages sent to a backend.
+pub const MAX_HISTORY_MESSAGES: usize = 200;
+/// Maximum inference/tool rounds in one autonomous turn.
+pub const MAX_AGENT_STEPS: usize = 16;
+
+/// One journal update plus the projected summary after the append.
+#[derive(Debug, Clone)]
+pub struct JournalUpdate {
+    /// Appended event.
+    pub event: SessionEvent,
+    /// Session projection after the append.
+    pub summary: SessionSummary,
+}
+
+/// Push messages for daemon/TUI/desktop subscribers.
+#[derive(Debug, Clone)]
+pub enum EngineNotification {
+    /// A journal event was appended.
+    Event(Box<JournalUpdate>),
+    /// Several journal events were appended atomically.
+    EventBatch {
+        /// Ordered events.
+        events: Vec<SessionEvent>,
+        /// Final projection after the batch.
+        summary: SessionSummary,
+    },
+    /// Session metadata changed without a new journal event.
+    Status(SessionSummary),
+}
+
+/// Request to create a session.
+#[derive(Debug, Clone)]
+pub struct StartSessionRequest {
+    /// Workspace directory; must be absolute and exist.
+    pub cwd: String,
+    /// Provider/model pair.
+    pub model: String,
+    /// Optional title.
+    pub title: Option<String>,
+    /// Optional first prompt.
+    pub prompt: Option<String>,
+}
+
+/// Result of creating a session.
+#[derive(Debug, Clone)]
+pub struct StartedSession {
+    /// Projected summary.
+    pub summary: SessionSummary,
+    /// Turn created by the initial prompt, when supplied.
+    pub turn_id: Option<TurnId>,
+}
+
+/// How a turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStop {
+    /// Assistant answer persisted.
+    Completed,
+    /// Client cancelled before an answer persisted.
+    Cancelled,
+}
+
+/// Result of one prompt turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOutcome {
+    /// Turn identifier.
+    pub turn_id: TurnId,
+    /// How the turn ended.
+    pub stop: TurnStop,
+    /// Final assistant text when completed.
+    pub assistant_text: Option<String>,
+}
+
+/// Reserved foreground turn returned by [`SessionEngine::begin_prompt`].
+pub struct PromptTicket {
+    session_id: SessionId,
+    turn_id: TurnId,
+    gate: Arc<CancelGate>,
+    state: Arc<TurnState>,
+    guard: Option<ActiveGuard>,
+}
+
+impl PromptTicket {
+    /// Session owning the turn.
+    #[must_use]
+    pub fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+    /// Reserved turn id.
+    #[must_use]
+    pub fn turn_id(&self) -> TurnId {
+        self.turn_id
+    }
+}
+
+/// Event-sourced session engine.
+#[derive(Clone)]
+pub struct SessionEngine {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    store: Mutex<MemoryStore>,
+    backend: SharedBackend,
+    dispatcher: Option<Arc<dyn ToolDispatcher>>,
+    approvals: Option<Arc<dyn ApprovalGate>>,
+    active: Mutex<HashMap<SessionId, ActiveTurn>>,
+    bus: broadcast::Sender<EngineNotification>,
+    /// Serializes terminal session transitions so `SessionEnded` stays last.
+    transition: Mutex<()>,
+    /// Exclusive journal writer lock, held for the engine's lifetime.
+    _lock: Option<File>,
+}
+
+struct ActiveTurn {
+    turn_id: TurnId,
+    gate: Arc<CancelGate>,
+    state: Arc<TurnState>,
+}
+
+const PHASE_RUNNING: u8 = 0;
+const PHASE_CANCELLED: u8 = 1;
+const PHASE_FINALIZING: u8 = 2;
+
+#[derive(Debug, Default)]
+struct TurnState {
+    phase: AtomicU8,
+}
+
+impl TurnState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn try_cancel(&self) -> bool {
+        self.phase
+            .compare_exchange(
+                PHASE_RUNNING,
+                PHASE_CANCELLED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    fn try_finalize(&self) -> bool {
+        self.phase
+            .compare_exchange(
+                PHASE_RUNNING,
+                PHASE_FINALIZING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    fn phase(&self) -> u8 {
+        self.phase.load(Ordering::SeqCst)
+    }
+}
+
+/// Removes the active-turn slot on every exit path, including cancellation and
+/// backend errors.
+struct ActiveGuard {
+    inner: Arc<Inner>,
+    session_id: SessionId,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.session_id);
+    }
+}
+
+#[derive(Debug, Default)]
+struct CancelGate {
+    cancelled: std::sync::atomic::AtomicBool,
+    notify: Notify,
+}
+
+impl CancelGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+impl SessionEngine {
+    /// Open or create a journal, take exclusive writer ownership, and recover
+    /// stale active sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workspace, lock, store, journal, or recovery error.
+    pub fn open(path: impl AsRef<Path>, backend: SharedBackend) -> Result<Self, CoreError> {
+        Self::open_with_dispatcher(path, backend, None)
+    }
+
+    /// Open an engine with a tool dispatcher for the engine-owned agent loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workspace, lock, store, journal, or recovery error.
+    pub fn open_with_dispatcher(
+        path: impl AsRef<Path>,
+        backend: SharedBackend,
+        dispatcher: Option<Arc<dyn ToolDispatcher>>,
+    ) -> Result<Self, CoreError> {
+        Self::open_with_parts(path, backend, dispatcher, None)
+    }
+
+    /// Open an engine with a dispatcher and a human approval boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workspace, lock, store, journal, or recovery error.
+    pub fn open_with_parts(
+        path: impl AsRef<Path>,
+        backend: SharedBackend,
+        dispatcher: Option<Arc<dyn ToolDispatcher>>,
+        approvals: Option<Arc<dyn ApprovalGate>>,
+    ) -> Result<Self, CoreError> {
+        let path = canonical_db_path(path.as_ref())?;
+        let lock = acquire_writer_lock(&path)?;
+        let store = MemoryStore::open(&path)?;
+        Self::from_parts(store, backend, dispatcher, approvals, Some(lock))
+    }
+
+    fn from_parts(
+        store: MemoryStore,
+        backend: SharedBackend,
+        dispatcher: Option<Arc<dyn ToolDispatcher>>,
+        approvals: Option<Arc<dyn ApprovalGate>>,
+        lock: Option<File>,
+    ) -> Result<Self, CoreError> {
+        let (bus, _) = broadcast::channel(EVENT_BUS_CAPACITY);
+        let engine = Self {
+            inner: Arc::new(Inner {
+                store: Mutex::new(store),
+                backend,
+                dispatcher,
+                approvals,
+                active: Mutex::new(HashMap::new()),
+                bus,
+                transition: Mutex::new(()),
+                _lock: lock,
+            }),
+        };
+        engine.recover()?;
+        Ok(engine)
+    }
+
+    /// Subscribe to journal and status notifications.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineNotification> {
+        self.inner.bus.subscribe()
+    }
+
+    /// Create a session and optionally submit its first prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workspace, journal, or backend error.
+    pub async fn start_session(
+        &self,
+        request: StartSessionRequest,
+    ) -> Result<StartedSession, CoreError> {
+        if request.model.trim().is_empty() {
+            return Err(CoreError::InvalidRequest("model must not be empty".into()));
+        }
+        let cwd = canonical_workspace(&request.cwd)?;
+        let title = request.title.unwrap_or_else(|| {
+            cwd.file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or("session")
+                .to_string()
+        });
+        let mut summary = new_summary(title, cwd.display().to_string(), request.model);
+        summary.status = SessionStatus::Idle;
+        let session_id = summary.id;
+        let event = SessionEvent::new(
+            session_id,
+            1,
+            SessionEventKind::SessionStarted {
+                cwd: summary.cwd.clone(),
+                model: summary.model.clone(),
+                title: summary.title.clone(),
+            },
+        );
+        let fits = event_fits_in_frame(&event)
+            .map_err(|error| CoreError::EventTooLarge(error.to_string()))?;
+        if !fits {
+            return Err(CoreError::EventTooLarge(
+                "SessionStarted exceeds the IPC frame limit".to_string(),
+            ));
+        }
+        summary.last_seq = 1;
+        summary.event_count = 1;
+        summary.updated_at = Timestamp::now();
+        {
+            let _transition = self
+                .inner
+                .transition
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.insert_session_and_event(&summary, &event)?;
+            self.publish_event(JournalUpdate { event, summary })?;
+        }
+
+        let turn_id = if let Some(prompt) = request.prompt {
+            Some(self.submit_prompt(session_id, prompt).await?.turn_id)
+        } else {
+            None
+        };
+        let summary = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.session(session_id)?
+        };
+        Ok(StartedSession { summary, turn_id })
+    }
+
+    /// Submit a prompt and drive one foreground turn.
+    ///
+    /// The turn runs in an engine-owned Tokio task. Dropping the caller's future
+    /// does not abandon the journal transition; cancellation is explicit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::SessionBusy`] for overlapping prompts,
+    /// [`CoreError::SessionClosed`] for terminal sessions, and backend/journal
+    /// errors after the failure has been journaled.
+    pub async fn submit_prompt(
+        &self,
+        session_id: SessionId,
+        text: String,
+    ) -> Result<TurnOutcome, CoreError> {
+        self.submit_prompt_with_turn(session_id, TurnId::new(), text)
+            .await
+    }
+
+    /// Submit a prompt with a client-supplied idempotency turn id.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::begin_prompt`] and [`Self::run_ticket`].
+    pub async fn submit_prompt_with_turn(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        text: String,
+    ) -> Result<TurnOutcome, CoreError> {
+        let ticket = self.begin_prompt(session_id, turn_id, &text)?;
+        self.run_ticket(ticket, text).await
+    }
+
+    /// Validate and reserve a foreground turn synchronously.
+    ///
+    /// The daemon acknowledges the prompt only after this succeeds, so Busy,
+    /// Closed, NotFound, and duplicate-turn errors are correlated and visible.
+    /// The caller must pass the ticket to [`Self::run_ticket`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::SessionBusy`], [`CoreError::SessionClosed`],
+    /// [`CoreError::DuplicateTurn`], or a journal error.
+    pub fn begin_prompt(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        text: &str,
+    ) -> Result<PromptTicket, CoreError> {
+        if text.trim().is_empty() {
+            return Err(CoreError::InvalidRequest("prompt must not be empty".into()));
+        }
+        if text.len() > MAX_PROMPT_BYTES {
+            return Err(CoreError::InvalidRequest(format!(
+                "prompt is {} bytes, limit is {MAX_PROMPT_BYTES}",
+                text.len()
+            )));
+        }
+        let gate = CancelGate::new();
+        let state = TurnState::new();
+        {
+            // Keep the active-slot lock narrow: admission validation and journal
+            // scans must not block cancellation or other session controls.
+            let active = self
+                .inner
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if active.contains_key(&session_id) {
+                return Err(CoreError::SessionBusy(session_id));
+            }
+        }
+        {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.session(session_id)?;
+            if turn_exists(&store, session_id, turn_id)? {
+                return Err(CoreError::DuplicateTurn(turn_id));
+            }
+        }
+        let status = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.session(session_id)?.status
+        };
+        if matches!(
+            status,
+            SessionStatus::Active | SessionStatus::AwaitingApproval
+        ) {
+            let _transition = self
+                .inner
+                .transition
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let update = {
+                let store = self
+                    .inner
+                    .store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut projected = store.session(session_id)?;
+                if projected.status.is_terminal() || projected.status.accepts_prompts() {
+                    None
+                } else {
+                    let from_seq = projected.last_seq;
+                    projected.status = SessionStatus::Idle;
+                    let event = append_locked(
+                        &store,
+                        &mut projected,
+                        SessionEventKind::SessionResumed { from_seq },
+                    )?;
+                    Some(JournalUpdate {
+                        event,
+                        summary: projected,
+                    })
+                }
+            };
+            if let Some(update) = update {
+                self.publish_event(update)?;
+            }
+        }
+        let summary = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.session(session_id)?
+        };
+        if !summary.status.accepts_prompts() {
+            return Err(CoreError::SessionClosed(session_id));
+        }
+        let mut active = self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.contains_key(&session_id) {
+            return Err(CoreError::SessionBusy(session_id));
+        }
+        active.insert(
+            session_id,
+            ActiveTurn {
+                turn_id,
+                gate: Arc::clone(&gate),
+                state: Arc::clone(&state),
+            },
+        );
+        drop(active);
+        let guard = ActiveGuard {
+            inner: Arc::clone(&self.inner),
+            session_id,
+        };
+        Ok(PromptTicket {
+            session_id,
+            turn_id,
+            gate,
+            state,
+            guard: Some(guard),
+        })
+    }
+
+    /// Run a reserved turn in an engine-owned task and await its outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend/journal errors after they are journaled.
+    pub async fn run_ticket(
+        &self,
+        ticket: PromptTicket,
+        text: String,
+    ) -> Result<TurnOutcome, CoreError> {
+        let engine = self.clone();
+        let mut ticket = ticket;
+        let session_id = ticket.session_id;
+        let turn_id = ticket.turn_id;
+        let gate = Arc::clone(&ticket.gate);
+        let state = Arc::clone(&ticket.state);
+        let guard = ticket.guard.take();
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            engine
+                .run_turn(session_id, turn_id, text, gate, state)
+                .await
+        });
+        task.await
+            .map_err(|error| CoreError::Backend(format!("turn task failed: {error}")))?
+    }
+
+    /// Cancel the session's active turn and return its identifier.
+    #[must_use]
+    pub fn cancel_active_turn(&self, session_id: SessionId) -> Option<TurnId> {
+        let active = self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let turn = active.get(&session_id)?;
+        if !turn.state.try_cancel() {
+            return None;
+        }
+        turn.gate.cancel();
+        Some(turn.turn_id)
+    }
+
+    /// Cancel the matching active turn.
+    #[must_use]
+    pub fn cancel_turn(&self, session_id: SessionId, turn_id: TurnId) -> bool {
+        let active = self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(turn) = active.get(&session_id)
+            && turn.turn_id == turn_id
+        {
+            if !turn.state.try_cancel() {
+                return false;
+            }
+            turn.gate.cancel();
+            return true;
+        }
+        false
+    }
+
+    /// Append `SessionEnded`, cancel outstanding work, and close the session.
+    ///
+    /// # Errors
+    ///
+    /// Returns a journal or not-found error.
+    pub fn end_session(&self, session_id: SessionId, reason: EndReason) -> Result<(), CoreError> {
+        let active = self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let batch = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut projected = store.session(session_id)?;
+            if projected.status.is_terminal() {
+                None
+            } else {
+                let mut events = Vec::new();
+                for claim in pending_claims(&store, session_id)? {
+                    let event = next_event(
+                        &mut projected,
+                        SessionEventKind::ToolCallCompleted {
+                            turn_id: claim.turn_id,
+                            call_id: claim.call_id,
+                            ok: false,
+                            output: "indeterminate: session ended while the tool was running; filesystem changes may have occurred".to_string(),
+                            duration_ms: 0,
+                        },
+                    )?;
+                    events.push(event);
+                }
+                if let Some(turn) = active.get(&session_id) {
+                    let latest = store.latest_event(session_id)?;
+                    let persisted_turn = matches!(
+                        latest.as_ref().map(|event| &event.kind),
+                        Some(
+                            SessionEventKind::UserMessage { .. }
+                                | SessionEventKind::ToolCallRequested { .. }
+                                | SessionEventKind::ToolCallCompleted { .. }
+                        )
+                    );
+                    let phase = turn.state.phase();
+                    let cancel_owns = persisted_turn
+                        && (phase == PHASE_CANCELLED
+                            || (phase == PHASE_RUNNING && turn.state.try_cancel()));
+                    if cancel_owns {
+                        turn.gate.cancel();
+                        let event = next_event(
+                            &mut projected,
+                            SessionEventKind::TurnCancelled {
+                                turn_id: turn.turn_id,
+                                reason: "session ended".to_string(),
+                            },
+                        )?;
+                        events.push(event);
+                    } else {
+                        turn.gate.cancel();
+                    }
+                }
+                projected.status = SessionStatus::Ended;
+                let event = next_event(&mut projected, SessionEventKind::SessionEnded { reason })?;
+                events.push(event);
+                store.append_events_and_summary(&events, &projected)?;
+                Some((events, projected))
+            }
+        };
+        if let Some((events, summary)) = batch {
+            self.publish_batch(events, summary)?;
+        }
+        Ok(())
+    }
+
+    /// List sessions, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn list_sessions(&self, limit: u32) -> Result<Vec<SessionSummary>, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.list_sessions(limit.clamp(1, fcode_protocol::MAX_SESSION_PAGE))?)
+    }
+
+    /// Load a journal window.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn events(
+        &self,
+        session_id: SessionId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<SessionEvent>, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.load_events(
+            session_id,
+            after_seq,
+            limit.clamp(1, fcode_protocol::MAX_EVENT_PAGE),
+        )?)
+    }
+
+    /// Whether newer events exist after `seq`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn has_events_after(&self, session_id: SessionId, seq: u64) -> Result<bool, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.has_events_after(session_id, seq)?)
+    }
+
+    /// Switch the provider/model without losing journal context.
+    ///
+    /// # Errors
+    ///
+    /// Returns a journal/session error, or [`CoreError::InvalidRequest`] for an
+    /// empty route or a terminal session.
+    pub fn set_session_model(
+        &self,
+        session_id: SessionId,
+        model: String,
+    ) -> Result<SessionSummary, CoreError> {
+        if model.trim().is_empty() || model.len() > 512 {
+            return Err(CoreError::InvalidRequest(
+                "model route must be 1..=512 bytes".to_string(),
+            ));
+        }
+        if self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&session_id)
+        {
+            return Err(CoreError::SessionBusy(session_id));
+        }
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let update = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut projected = store.session(session_id)?;
+            if projected.status.is_terminal() {
+                return Err(CoreError::SessionClosed(session_id));
+            }
+            let from = projected.model.clone();
+            projected.model = model.clone();
+            let event = append_locked(
+                &store,
+                &mut projected,
+                SessionEventKind::ModelChanged { from, to: model },
+            )?;
+            JournalUpdate {
+                event,
+                summary: projected,
+            }
+        };
+        let summary = update.summary.clone();
+        self.publish_event(update)?;
+        Ok(summary)
+    }
+
+    /// Branch a session: create a new idle session with a copy of the source
+    /// conversation and a visible parent link.
+    ///
+    /// # Errors
+    ///
+    /// Returns a journal/session error.
+    pub fn branch_session(
+        &self,
+        source: SessionId,
+        title: Option<String>,
+    ) -> Result<SessionSummary, CoreError> {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let source_summary = store.session(source)?;
+        let title = title.unwrap_or_else(|| format!("{} · branch", source_summary.title));
+        let mut summary = fcode_memory::new_summary(
+            title,
+            source_summary.cwd.clone(),
+            source_summary.model.clone(),
+        );
+        summary.parent_id = Some(source);
+        summary.status = SessionStatus::Idle;
+        let started = SessionEvent::new(
+            summary.id,
+            1,
+            SessionEventKind::SessionStarted {
+                cwd: summary.cwd.clone(),
+                model: summary.model.clone(),
+                title: summary.title.clone(),
+            },
+        );
+        summary.last_seq = 1;
+        summary.event_count = 1;
+        store.insert_session_and_event(&summary, &started)?;
+        self.publish_event(JournalUpdate {
+            event: started,
+            summary: summary.clone(),
+        })?;
+        let branched = append_locked(
+            &store,
+            &mut summary,
+            SessionEventKind::SessionBranched { parent: source },
+        )?;
+        self.publish_event(JournalUpdate {
+            event: branched,
+            summary: summary.clone(),
+        })?;
+        for event in store.recent_events(source, 200)? {
+            let keep = matches!(
+                event.kind,
+                SessionEventKind::UserMessage { .. }
+                    | SessionEventKind::AssistantMessage { .. }
+                    | SessionEventKind::ToolCallRequested { .. }
+                    | SessionEventKind::ToolCallCompleted { .. }
+                    | SessionEventKind::ModelChanged { .. }
+            );
+            if !keep {
+                continue;
+            }
+            let copied = append_locked(&store, &mut summary, event.kind)?;
+            self.publish_event(JournalUpdate {
+                event: copied,
+                summary: summary.clone(),
+            })?;
+        }
+        Ok(summary)
+    }
+
+    /// Store one user- or agent-authored CoALA memory item.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn remember(
+        &self,
+        layer: fcode_memory::MemoryLayer,
+        content: String,
+    ) -> Result<fcode_memory::MemoryItem, CoreError> {
+        let item = fcode_memory::MemoryItem::new(layer, content);
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.put_memory_item(&item)?;
+        Ok(item)
+    }
+
+    /// List CoALA memory items in one layer, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn memories(
+        &self,
+        layer: fcode_memory::MemoryLayer,
+        limit: u32,
+    ) -> Result<Vec<fcode_memory::MemoryItem>, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.list_memory(layer, limit)?)
+    }
+
+    /// Delete one CoALA memory item.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn forget(&self, id: fcode_memory::MemoryId) -> Result<(), CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.delete_memory_item(id)?;
+        Ok(())
+    }
+
+    /// Full-text search across the durable journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn search_journal(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<fcode_memory::SearchHit>, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.search(query, limit)?)
+    }
+
+    /// Read the CoALA oplog.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn memory_oplog(&self, limit: u32) -> Result<Vec<fcode_memory::OplogEntry>, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.oplog(limit)?)
+    }
+
+    /// Summary plus the newest journal page.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn snapshot(&self, session_id: SessionId) -> Result<SessionSnapshot, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let summary = store.session(session_id)?;
+        let events = store.load_events(session_id, 0, fcode_protocol::DEFAULT_EVENT_PAGE)?;
+        Ok(SessionSnapshot { summary, events })
+    }
+}
+
+mod helpers;
+mod recovery;
+mod tools;
+mod turn;
+
+use helpers::*;

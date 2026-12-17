@@ -1,0 +1,14 @@
+pre-commit:
+  parallel: false
+  commands:
+    git-guard:
+      run: bash scripts/git-guard.sh pre-commit
+commit-msg:
+  commands:
+    git-guard-message:
+      run: bash scripts/git-guard.sh commit-msg {1}
+pre-push:
+  parallel: false
+  commands:
+    local-ci:
+      run: just ci

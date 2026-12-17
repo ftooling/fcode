@@ -1,0 +1,67 @@
+[package]
+name = "fcode-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Native Rust coding-agent harness: CLI, daemon, TUI, MCP/ACP, and swarm engine"
+readme = "../../README.md"
+keywords = ["coding-agent", "cli", "mcp", "acp", "swarm"]
+categories = ["command-line-utilities", "development-tools"]
+
+[lib]
+name = "fcode_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fcode-daemon"
+path = "src/main.rs"
+
+[[bin]]
+name = "fcode"
+path = "src/fcode.rs"
+
+[dependencies]
+fs2 = "0.4"
+dunce = "1"
+glob = "0.3"
+async-trait.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+fcode-acp.workspace = true
+fcode-brand.workspace = true
+fcode-memory.workspace = true
+fcode-plugin.workspace = true
+fcode-provider.workspace = true
+fcode-swarm.workspace = true
+futures = "0.3"
+async-stream = "0.3"
+fcode-tools.workspace = true
+jiff.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+toml = "0.9"
+tokio-util = { version = "0.7", features = ["codec"] }
+url = "2"
+fcode-core.workspace = true
+fcode-protocol.workspace = true
+fcode-mcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tracing = "0.1"
+utoipa = { version = "6", features = ["axum_extras"] }
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

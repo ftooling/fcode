@@ -1,0 +1,779 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Async daemon client and poller for the TUI.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+/// Daemon HTTP client.
+#[derive(Clone)]
+pub struct DaemonClient {
+    /// Base URL.
+    pub base: String,
+    http: reqwest::Client,
+}
+
+impl DaemonClient {
+    /// Build a client for a loopback daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns a client-build error.
+    pub fn new(base: impl Into<String>) -> Result<Self, String> {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            base: base.into(),
+            http,
+        })
+    }
+
+    async fn get(&self, path: &str) -> Result<Value, String> {
+        let response = self
+            .http
+            .get(format!("{}{path}", self.base))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        decode(response).await
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
+        let response = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        decode(response).await
+    }
+
+    async fn patch(&self, path: &str, body: Value) -> Result<Value, String> {
+        let response = self
+            .http
+            .patch(format!("{}{path}", self.base))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        decode(response).await
+    }
+
+    /// Health probe.
+    pub async fn health(&self) -> Result<Value, String> {
+        self.get("/healthz").await
+    }
+
+    /// Providers.
+    pub async fn providers(&self) -> Result<Value, String> {
+        self.get("/api/v1/providers").await
+    }
+
+    /// Model catalog.
+    pub async fn models(&self) -> Result<Value, String> {
+        self.get("/api/v1/models").await
+    }
+
+    /// Session list.
+    pub async fn sessions(&self) -> Result<Value, String> {
+        self.get("/api/v1/sessions").await
+    }
+
+    /// Session snapshot.
+    pub async fn snapshot(&self, session: &str) -> Result<Value, String> {
+        self.get(&format!("/api/v1/sessions/{session}")).await
+    }
+
+    /// Events after a sequence.
+    pub async fn events(&self, session: &str, after: u64, limit: u32) -> Result<Value, String> {
+        self.get(&format!(
+            "/api/v1/sessions/{session}/events?after_seq={after}&limit={limit}"
+        ))
+        .await
+    }
+
+    /// Create a session.
+    pub async fn create_session(
+        &self,
+        cwd: &str,
+        model: &str,
+        title: &str,
+        permission: &str,
+    ) -> Result<Value, String> {
+        self.post(
+            "/api/v1/sessions",
+            json!({"cwd": cwd, "model": model, "title": title, "prompt": null, "permission": permission}),
+        )
+        .await
+    }
+
+    /// Resolve a live session lazily.
+    ///
+    /// A draft workspace passes `current = None`; only then is a session POSTed
+    /// to the daemon. Resuming an explicit session never writes an empty one.
+    pub async fn ensure_session(
+        &self,
+        cwd: &str,
+        model: &str,
+        title: &str,
+        permission: &str,
+        current: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        if let Some(session) = current {
+            return Ok(Some(session.to_string()));
+        }
+        let created = self.create_session(cwd, model, title, permission).await?;
+        let session = created["session"]["id"]
+            .as_str()
+            .ok_or("daemon did not return a session id")?
+            .to_string();
+        Ok(Some(session))
+    }
+
+    /// Submit a prompt and wait for the turn outcome.
+    pub async fn prompt(&self, session: &str, text: &str) -> Result<Value, String> {
+        self.post(
+            &format!("/api/v1/sessions/{session}/prompt"),
+            json!({"text": text}),
+        )
+        .await
+    }
+
+    /// Switch model without losing context.
+    pub async fn set_model(&self, session: &str, model: &str) -> Result<Value, String> {
+        self.post(
+            &format!("/api/v1/sessions/{session}/model"),
+            json!({"model": model}),
+        )
+        .await
+    }
+
+    /// Branch a session.
+    pub async fn branch(&self, session: &str, title: Option<&str>) -> Result<Value, String> {
+        self.post(
+            &format!("/api/v1/sessions/{session}/branch"),
+            json!({"title": title}),
+        )
+        .await
+    }
+
+    /// Read the session permission mode.
+    pub async fn permission(&self, session: &str) -> Result<Value, String> {
+        self.get(&format!("/api/v1/sessions/{session}/permission"))
+            .await
+    }
+
+    /// Set the session permission mode.
+    pub async fn set_permission(&self, session: &str, mode: &str) -> Result<Value, String> {
+        self.post(
+            &format!("/api/v1/sessions/{session}/permission"),
+            json!({"mode": mode}),
+        )
+        .await
+    }
+
+    /// Cancel the active turn.
+    pub async fn cancel_turn(&self, session: &str) -> Result<Value, String> {
+        self.post(&format!("/api/v1/sessions/{session}/cancel"), json!({}))
+            .await
+    }
+
+    /// Resolve a pending engine approval request.
+    pub async fn resolve_approval(
+        &self,
+        session: &str,
+        approval_id: &str,
+        decision: &str,
+    ) -> Result<Value, String> {
+        self.post(
+            &format!("/api/v1/sessions/{session}/approvals"),
+            json!({"approval_id": approval_id, "decision": decision}),
+        )
+        .await
+    }
+
+    /// Revert the newest checkpointed turn.
+    pub async fn undo(&self, session: &str) -> Result<Value, String> {
+        self.post(&format!("/api/v1/sessions/{session}/undo"), json!({}))
+            .await
+    }
+
+    /// Start a swarm.
+    pub async fn start_swarm(&self, goal: &str, cwd: &str) -> Result<Value, String> {
+        self.post(
+            "/api/v1/swarms",
+            json!({"goal": goal, "cwd": cwd, "max_parallel": 2}),
+        )
+        .await
+    }
+
+    /// Swarm list.
+    pub async fn swarms(&self) -> Result<Value, String> {
+        self.get("/api/v1/swarms").await
+    }
+
+    /// Swarm view.
+    pub async fn swarm(&self, id: &str) -> Result<Value, String> {
+        self.get(&format!("/api/v1/swarms/{id}")).await
+    }
+
+    /// Remember a CoALA item.
+    pub async fn remember(&self, layer: &str, content: &str) -> Result<Value, String> {
+        self.post(
+            "/api/v1/memory",
+            json!({"layer": layer, "content": content}),
+        )
+        .await
+    }
+
+    /// List memory.
+    pub async fn memories(&self, layer: &str, limit: u32) -> Result<Value, String> {
+        self.get(&format!("/api/v1/memory?layer={layer}&limit={limit}"))
+            .await
+    }
+
+    /// Search the journal.
+    pub async fn search(&self, query: &str) -> Result<Value, String> {
+        self.get(&format!("/api/v1/memory/search?q={}", urlencode(query)))
+            .await
+    }
+
+    /// List automations and starter suggestions.
+    pub async fn automations(&self) -> Result<Value, String> {
+        self.get("/api/v1/automations").await
+    }
+
+    /// Synthesize a natural-language automation draft.
+    pub async fn plan_automation(
+        &self,
+        description: &str,
+        cwd: &str,
+        model: &str,
+    ) -> Result<Value, String> {
+        self.post(
+            "/api/v1/automations/plan",
+            json!({ "description": description, "cwd": cwd, "model": model }),
+        )
+        .await
+    }
+
+    /// Fetch multi-key provider health overview.
+    pub async fn providers_manage(&self) -> Result<Value, String> {
+        self.get("/api/v1/providers/manage").await
+    }
+
+    /// Fetch Cordis plugin runtime overview.
+    pub async fn plugins_overview(&self) -> Result<Value, String> {
+        self.get("/api/v1/plugins").await
+    }
+
+    /// Fetch local telemetry summary.
+    pub async fn telemetry_summary(&self) -> Result<Value, String> {
+        self.get("/api/v1/telemetry/summary").await
+    }
+
+    /// Persist active locale (`"en"` or `"tr"`).
+    pub async fn patch_locale(&self, locale: &str) -> Result<Value, String> {
+        self.patch_settings(json!({ "locale": locale })).await
+    }
+
+    /// Get settings.
+    pub async fn settings(&self) -> Result<Value, String> {
+        self.get("/api/v1/settings").await
+    }
+
+    /// List git repos discovered under cwd (or server default).
+    pub async fn git_repos(&self, cwd: &str) -> Result<Value, String> {
+        let q = urlencode(cwd);
+        self.get(&format!("/api/v1/git/repos?cwd={q}")).await
+    }
+
+    /// List environments.
+    pub async fn environments(&self) -> Result<Value, String> {
+        self.get("/api/v1/environments").await
+    }
+
+    /// Update status (optionally refresh).
+    pub async fn update_status(&self, refresh: bool) -> Result<Value, String> {
+        if refresh {
+            self.get("/api/v1/update/status?refresh=true").await
+        } else {
+            self.get("/api/v1/update/status").await
+        }
+    }
+
+    /// Apply update.
+    pub async fn update_apply(&self) -> Result<Value, String> {
+        self.post("/api/v1/update/apply", json!({})).await
+    }
+
+    /// Diagnostics status.
+    pub async fn diagnostics_status(&self) -> Result<Value, String> {
+        self.get("/api/v1/telemetry/diagnostics").await
+    }
+
+    /// Set diagnostics enabled/disabled.
+    pub async fn diagnostics_set(&self, enabled: bool) -> Result<Value, String> {
+        self.post(
+            "/api/v1/telemetry/diagnostics",
+            json!({ "enabled": enabled }),
+        )
+        .await
+    }
+
+    /// Send bug report.
+    pub async fn bug_report(&self, title: &str, notes: &str) -> Result<Value, String> {
+        self.post(
+            "/api/v1/telemetry/bug-report",
+            json!({ "title": title, "notes": notes }),
+        )
+        .await
+    }
+
+    /// Scan import sources.
+    pub async fn import_scan(&self) -> Result<Value, String> {
+        self.get("/api/v1/import/scan").await
+    }
+
+    /// Preview import sources.
+    pub async fn import_preview(&self, sources: Value) -> Result<Value, String> {
+        self.post("/api/v1/import/preview", json!({ "sources": sources }))
+            .await
+    }
+
+    /// Apply import sources.
+    pub async fn import_apply(&self, sources: Value) -> Result<Value, String> {
+        self.post("/api/v1/import/apply", json!({ "sources": sources }))
+            .await
+    }
+
+    /// Patch settings.
+    pub async fn patch_settings(&self, patch: Value) -> Result<Value, String> {
+        self.patch("/api/v1/settings", patch).await
+    }
+}
+
+/// One poll snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct PollSnapshot {
+    /// Session this snapshot belongs to.
+    pub session_id: Option<String>,
+    /// Selection generation this snapshot belongs to.
+    pub generation: u64,
+    /// Providers.
+    pub providers: Value,
+    /// Models.
+    pub models: Value,
+    /// Sessions.
+    pub sessions: Value,
+    /// Session snapshot.
+    pub session: Option<Value>,
+    /// New durable events.
+    pub events: Vec<Value>,
+    /// Swarm view.
+    pub swarm: Option<Value>,
+    /// Session permission mode.
+    pub permission: Option<String>,
+}
+
+/// Messages from background tasks to the UI.
+#[derive(Debug)]
+pub enum UiEvent {
+    /// Poller snapshot.
+    Snapshot(Box<PollSnapshot>),
+    /// A prompt finished.
+    PromptDone {
+        /// Whether it completed.
+        ok: bool,
+        /// Session id.
+        session: String,
+        /// Assistant text or error.
+        message: String,
+    },
+    /// A command finished.
+    ActionDone {
+        /// Status message.
+        message: String,
+        /// New active session, when switched.
+        session: Option<String>,
+    },
+    /// Memory rows.
+    Memory(Vec<String>),
+    /// Automations overlay rows.
+    Automations(Vec<String>),
+    /// Multi-key providers overlay rows.
+    ProvidersManage(Vec<String>),
+    /// Cordis plugins overlay rows.
+    Plugins(Vec<String>),
+    /// Telemetry usage overlay rows.
+    Usage(Vec<String>),
+    /// Fatal poller error.
+    Error(String),
+}
+
+/// Deliver one UI event without ever blocking the render loop.
+///
+/// The channel is bounded: snapshots are coalesced and, under extreme
+/// backpressure, a non-critical event is dropped rather than growing memory
+/// without bound. Terminal prompt results retry a few frames first.
+pub async fn push_event(tx: &std::sync::mpsc::SyncSender<UiEvent>, event: UiEvent) {
+    use std::sync::mpsc::TrySendError;
+    match tx.try_send(event) {
+        Ok(()) => {}
+        Err(TrySendError::Full(mut event)) => {
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                match tx.try_send(event) {
+                    Ok(()) => return,
+                    Err(TrySendError::Full(returned)) => event = returned,
+                    Err(TrySendError::Disconnected(_)) => return,
+                }
+            }
+        }
+        Err(TrySendError::Disconnected(_)) => {}
+    }
+}
+
+/// Poll the daemon until the channel closes.
+pub async fn poll_loop(
+    client: DaemonClient,
+    active_session: Arc<Mutex<Option<String>>>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    tx: std::sync::mpsc::SyncSender<UiEvent>,
+) {
+    let mut last_session: Option<String> = None;
+    let mut last_generation = 0u64;
+    let mut last_seq = 0u64;
+    loop {
+        // Capture the selection once. Every cursor reset, event request, and
+        // snapshot tag in this iteration belongs to this same session.
+        let selected = active_session
+            .lock()
+            .ok()
+            .and_then(|session| session.clone());
+        let selected_generation = generation.load(std::sync::atomic::Ordering::SeqCst);
+        if selected != last_session || selected_generation != last_generation {
+            last_session = selected.clone();
+            last_generation = selected_generation;
+            last_seq = 0;
+        }
+        let mut snapshot = PollSnapshot {
+            generation: selected_generation,
+            ..PollSnapshot::default()
+        };
+        if let Ok(providers) = client.providers().await {
+            snapshot.providers = providers;
+        }
+        if let Ok(models) = client.models().await {
+            snapshot.models = models;
+        }
+        if let Ok(sessions) = client.sessions().await {
+            snapshot.sessions = sessions;
+        }
+        if let Some(session) = selected {
+            snapshot.session_id = Some(session.clone());
+            if let Ok(permission) = client.permission(&session).await
+                && let Some(mode) = permission["mode"].as_str()
+            {
+                snapshot.permission = Some(mode.to_string());
+            }
+            if let Ok(view) = client.snapshot(&session).await {
+                snapshot.session = Some(view);
+            }
+            while let Ok(page) = client.events(&session, last_seq, 200).await {
+                let events = page["events"].as_array().cloned().unwrap_or_default();
+                if events.is_empty() {
+                    break;
+                }
+                last_seq = events
+                    .last()
+                    .and_then(|event| event["seq"].as_u64())
+                    .unwrap_or(last_seq);
+                let count = events.len();
+                snapshot.events.extend(events);
+                if count < 200 {
+                    break;
+                }
+            }
+        }
+        if let Ok(list) = client.swarms().await
+            && let Some(id) = list["runs"]
+                .as_array()
+                .and_then(|runs| runs.first())
+                .and_then(|run| run["id"].as_str())
+            && let Ok(view) = client.swarm(id).await
+        {
+            snapshot.swarm = Some(view);
+        }
+        if tx.send(UiEvent::Snapshot(Box::new(snapshot))).is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(650)).await;
+    }
+}
+
+/// Submit a prompt in the background.
+pub async fn submit_prompt(
+    client: DaemonClient,
+    session: String,
+    text: String,
+    tx: std::sync::mpsc::SyncSender<UiEvent>,
+) {
+    match client.prompt(&session, &text).await {
+        Ok(outcome) => {
+            let ok = outcome["stop"].as_str() == Some("completed");
+            let message = outcome["assistantText"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| outcome["stop"].as_str().unwrap_or("turn ended").to_string());
+            push_event(
+                &tx,
+                UiEvent::PromptDone {
+                    ok,
+                    session,
+                    message,
+                },
+            )
+            .await;
+        }
+        Err(error) => {
+            push_event(
+                &tx,
+                UiEvent::PromptDone {
+                    ok: false,
+                    session,
+                    message: error,
+                },
+            )
+            .await;
+        }
+    }
+}
+
+/// Switch model in the background.
+pub async fn switch_model(
+    client: DaemonClient,
+    session: String,
+    model: String,
+    tx: std::sync::mpsc::SyncSender<UiEvent>,
+) {
+    let message = match client.set_model(&session, &model).await {
+        Ok(_) => format!("model switched to {model}"),
+        Err(error) => format!("model switch failed: {error}"),
+    };
+    push_event(
+        &tx,
+        UiEvent::ActionDone {
+            message,
+            session: None,
+        },
+    )
+    .await;
+}
+
+/// Branch a session in the background.
+pub async fn branch_session(
+    client: DaemonClient,
+    session: String,
+    tx: std::sync::mpsc::SyncSender<UiEvent>,
+) {
+    match client.branch(&session, None).await {
+        Ok(value) => {
+            let new_session = value["session"]["id"].as_str().map(str::to_string);
+            let message = new_session
+                .as_ref()
+                .map(|id| format!("branched · {id}"))
+                .unwrap_or_else(|| "branch created".to_string());
+            push_event(
+                &tx,
+                UiEvent::ActionDone {
+                    message,
+                    session: new_session,
+                },
+            )
+            .await;
+        }
+        Err(error) => {
+            push_event(
+                &tx,
+                UiEvent::ActionDone {
+                    message: format!("branch failed: {error}"),
+                    session: None,
+                },
+            )
+            .await;
+        }
+    }
+}
+
+/// Revert the newest checkpointed turn in the background.
+pub async fn undo_session(
+    client: DaemonClient,
+    session: String,
+    tx: std::sync::mpsc::SyncSender<UiEvent>,
+) {
+    let message = match client.undo(&session).await {
+        Ok(value) => {
+            let files = value["reverted"]
+                .as_array()
+                .map(|items| items.len())
+                .unwrap_or(0);
+            format!("undo restored {files} file(s); diff cleared")
+        }
+        Err(error) => format!("undo failed: {error}"),
+    };
+    push_event(
+        &tx,
+        UiEvent::ActionDone {
+            message,
+            session: None,
+        },
+    )
+    .await;
+}
+
+/// Start a swarm in the background.
+pub async fn start_swarm(
+    client: DaemonClient,
+    goal: String,
+    cwd: String,
+    tx: std::sync::mpsc::SyncSender<UiEvent>,
+) {
+    let message = match client.start_swarm(&goal, &cwd).await {
+        Ok(value) => format!(
+            "swarm started · {}",
+            value["swarmId"].as_str().unwrap_or("?")
+        ),
+        Err(error) => format!("swarm failed to start: {error}"),
+    };
+    push_event(
+        &tx,
+        UiEvent::ActionDone {
+            message,
+            session: None,
+        },
+    )
+    .await;
+}
+
+/// Remember a memory item in the background.
+pub async fn remember(
+    client: DaemonClient,
+    layer: String,
+    content: String,
+    tx: std::sync::mpsc::SyncSender<UiEvent>,
+) {
+    let message = match client.remember(&layer, &content).await {
+        Ok(_) => format!("remembered in {layer}"),
+        Err(error) => format!("memory failed: {error}"),
+    };
+    push_event(
+        &tx,
+        UiEvent::ActionDone {
+            message,
+            session: None,
+        },
+    )
+    .await;
+}
+
+/// Load memory rows for the explorer.
+pub async fn load_memory(
+    client: DaemonClient,
+    layer: String,
+    tx: std::sync::mpsc::SyncSender<UiEvent>,
+) {
+    let rows = match client.memories(&layer, 20).await {
+        Ok(value) => value["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| {
+                format!(
+                    "{}  {}",
+                    item["layer"].as_str().unwrap_or(""),
+                    item["content"].as_str().unwrap_or("")
+                )
+            })
+            .collect(),
+        Err(error) => vec![format!("memory error: {error}")],
+    };
+    push_event(&tx, UiEvent::Memory(rows)).await;
+}
+
+/// Resolve an engine approval in the background.
+pub async fn submit_approval(
+    client: DaemonClient,
+    session: String,
+    approval_id: String,
+    decision: String,
+    tx: std::sync::mpsc::SyncSender<UiEvent>,
+) {
+    let message = match client
+        .resolve_approval(&session, &approval_id, &decision)
+        .await
+    {
+        Ok(_) => format!("approval sent · {decision}"),
+        Err(error) => format!("approval failed: {error}"),
+    };
+    push_event(
+        &tx,
+        UiEvent::ActionDone {
+            message,
+            session: None,
+        },
+    )
+    .await;
+}
+
+/// Cancel the active turn in the background.
+pub async fn cancel_turn(
+    client: DaemonClient,
+    session: String,
+    tx: std::sync::mpsc::SyncSender<UiEvent>,
+) {
+    let message = match client.cancel_turn(&session).await {
+        Ok(_) => "cancel requested".to_string(),
+        Err(error) => format!("cancel failed: {error}"),
+    };
+    push_event(
+        &tx,
+        UiEvent::ActionDone {
+            message,
+            session: None,
+        },
+    )
+    .await;
+}
+
+async fn decode(response: reqwest::Response) -> Result<Value, String> {
+    let status = response.status();
+    let body = response.text().await.map_err(|error| error.to_string())?;
+    if !status.is_success() {
+        return Err(format!("daemon HTTP {}: {}", status.as_u16(), body));
+    }
+    if body.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&body).map_err(|error| error.to_string())
+}
+
+fn urlencode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}

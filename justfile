@@ -1,0 +1,87 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+export XWIN_ARCH := "x86_64"
+
+fmt-check:
+    cargo fmt --all -- --check
+
+lint:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+test:
+    cargo nextest run --workspace
+
+deny:
+    cargo deny check
+
+win-check:
+    cargo xwin check --workspace --target x86_64-pc-windows-msvc
+
+win-check-xwin:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cache="${XWIN_CACHE_DIR:-$HOME/.cache/xwin}/xwin"
+    cargo xwin check --workspace --target x86_64-pc-windows-msvc
+    touch "$cache/.fcode-xwin-ready"
+    echo "win-check-xwin: full MSVC CRT gate passed"
+
+desktop-check:
+    pnpm --dir apps/desktop typecheck
+    pnpm --dir apps/desktop test
+    pnpm --dir apps/desktop build
+
+desktop-e2e:
+    pnpm --dir apps/desktop build
+    pnpm --dir apps/desktop test:e2e
+
+docs-check:
+    scripts/check-bench-claims.sh
+
+brand-check:
+    scripts/check-brand-assets.sh
+
+hygiene-check:
+    scripts/check-repo-hygiene.sh
+
+ci-hardening:
+    zizmor .github/workflows
+    actionlint .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/docs.yml .github/workflows/benchmark.yml
+
+website-check:
+    pnpm --dir website install --frozen-lockfile
+    pnpm --dir website build
+
+ci: fmt-check lint test deny win-check desktop-check desktop-e2e docs-check brand-check hygiene-check website-check ci-hardening
+    @echo "ALL LOCAL WSL2 CI GATES PASSED"
+
+win-binaries:
+    cargo xwin build --release --target x86_64-pc-windows-msvc -p fcode-cli -p fcode-tui -p fcode-mcp
+
+win-sidecars:
+    mkdir -p apps/desktop/src-tauri/binaries
+    cp target/x86_64-pc-windows-msvc/release/fcode.exe apps/desktop/src-tauri/binaries/fcode-x86_64-pc-windows-msvc.exe
+    cp target/x86_64-pc-windows-msvc/release/fcode-daemon.exe apps/desktop/src-tauri/binaries/fcode-daemon-x86_64-pc-windows-msvc.exe
+    cp target/x86_64-pc-windows-msvc/release/fcode-tui.exe apps/desktop/src-tauri/binaries/fcode-tui-x86_64-pc-windows-msvc.exe
+    cp target/x86_64-pc-windows-msvc/release/fcode-mcp.exe apps/desktop/src-tauri/binaries/fcode-mcp-x86_64-pc-windows-msvc.exe
+
+desktop-win: win-binaries win-sidecars
+    cd apps/desktop && pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc
+
+stage-win: win-binaries desktop-win
+    mkdir -p /mnt/c/fcode-runtime/bin
+    cp target/x86_64-pc-windows-msvc/release/fcode-daemon.exe /mnt/c/fcode-runtime/bin/
+    cp target/x86_64-pc-windows-msvc/release/fcode-tui.exe /mnt/c/fcode-runtime/bin/
+    cp target/x86_64-pc-windows-msvc/release/fcode.exe /mnt/c/fcode-runtime/bin/
+    cp target/x86_64-pc-windows-msvc/release/fcode-mcp.exe /mnt/c/fcode-runtime/bin/
+    cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/fcode-desktop.exe /mnt/c/fcode-runtime/bin/
+    cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/fcode_1.0.0_x64-setup.exe /mnt/c/fcode-runtime/bin/
+
+visual-verify:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -f /mnt/c/fcode-runtime/bin/fcode-desktop.exe ]; then
+      echo "NOT_READY: fcode-desktop.exe is not staged; run just stage-win."
+      exit 2
+    fi
+    mkdir -p /mnt/c/fcode-runtime/visual
+    cp scripts/visual-windows.ps1 scripts/printwindow.ps1 scripts/cdp-demo.cjs /mnt/c/fcode-runtime/visual/
+    powershell.exe -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File 'C:\fcode-runtime\visual\visual-windows.ps1' </dev/null

@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Durable pre-edit file checkpoints used by `/undo` and Desktop diff review.
+//!
+//! The dispatcher writes the previous file bytes before every mutation. A
+//! checkpoint is scoped by session, turn, and tool call, so reverting is exact
+//! and cannot touch a file that was not edited by that call.
+
+use std::path::{Component, Path, PathBuf};
+
+use fcode_protocol::{SessionId, ToolCallId, TurnId};
+use serde::{Deserialize, Serialize};
+
+/// Maximum checkpointed file size (16 MiB, matching the edit engine).
+pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Meta {
+    path: String,
+    existed: bool,
+    bytes: u64,
+}
+
+/// One checkpointed turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointTurn {
+    /// Turn identifier.
+    pub turn_id: String,
+    /// Number of tool calls that changed files.
+    pub calls: usize,
+    /// Workspace-relative paths touched by this turn.
+    pub files: Vec<String>,
+}
+
+/// Checkpoint root scoped to one data directory.
+#[derive(Debug, Clone)]
+pub struct CheckpointStore {
+    root: PathBuf,
+}
+
+impl CheckpointStore {
+    /// Build a store rooted at `root`.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// Build the default store under the fcode data directory.
+    #[must_use]
+    pub fn default_store() -> Self {
+        Self::new(crate::schedule::data_dir().join("checkpoints"))
+    }
+
+    /// Root directory.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn session_dir(&self, session: SessionId) -> PathBuf {
+        self.root.join(session.to_string())
+    }
+
+    fn turn_dir(&self, session: SessionId, turn: TurnId) -> PathBuf {
+        self.session_dir(session).join(turn.to_string())
+    }
+
+    fn call_dir(&self, session: SessionId, turn: TurnId, call: ToolCallId) -> PathBuf {
+        self.turn_dir(session, turn).join(call.to_string())
+    }
+
+    /// Persist the pre-image before a write. Relative paths are validated so a
+    /// checkpoint can never escape the workspace on revert.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the path is outside the workspace, the file is
+    /// too large, or the checkpoint cannot be written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save(
+        &self,
+        session: SessionId,
+        turn: TurnId,
+        call: ToolCallId,
+        workspace: &Path,
+        path: &Path,
+        existed: bool,
+        old: &[u8],
+    ) -> Result<(), String> {
+        if old.len() > MAX_CHECKPOINT_BYTES {
+            return Err(format!(
+                "checkpoint is {} bytes; limit is {MAX_CHECKPOINT_BYTES}",
+                old.len()
+            ));
+        }
+        let relative = path
+            .strip_prefix(workspace)
+            .map_err(|_| "checkpoint path is outside the workspace".to_string())?;
+        if relative.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err("checkpoint path contains a forbidden component".to_string());
+        }
+        let dir = self.call_dir(session, turn, call);
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let meta = Meta {
+            path: relative.display().to_string(),
+            existed,
+            bytes: old.len() as u64,
+        };
+        std::fs::write(
+            dir.join("meta.json"),
+            serde_json::to_vec_pretty(&meta).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        if existed {
+            let path = dir.join("old.bin");
+            std::fs::write(&path, old).map_err(|error| error.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checkpointed turns for a session, oldest first.
+    #[must_use]
+    pub fn turns(&self, session: SessionId) -> Vec<CheckpointTurn> {
+        let Ok(entries) = std::fs::read_dir(self.session_dir(session)) else {
+            return Vec::new();
+        };
+        let mut turns = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| {
+                let turn_id = entry.file_name().to_string_lossy().to_string();
+                let mut files = Vec::new();
+                let mut calls = 0;
+                if let Ok(calls_dir) = std::fs::read_dir(entry.path()) {
+                    for call in calls_dir.flatten() {
+                        let Ok(meta) = std::fs::read_to_string(call.path().join("meta.json"))
+                        else {
+                            continue;
+                        };
+                        if let Ok(meta) = serde_json::from_str::<Meta>(&meta) {
+                            calls += 1;
+                            files.push(meta.path);
+                        }
+                    }
+                }
+                (calls > 0).then_some(CheckpointTurn {
+                    turn_id,
+                    calls,
+                    files,
+                })
+            })
+            .collect::<Vec<_>>();
+        turns.sort_by(|left, right| left.turn_id.cmp(&right.turn_id));
+        turns
+    }
+
+    /// Restore the selected turn: every call in the reverse of its write order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the turn is unknown, the workspace cannot be
+    /// canonicalized, or a restore write fails.
+    pub fn revert(
+        &self,
+        session: SessionId,
+        turn: Option<TurnId>,
+        call: Option<ToolCallId>,
+        workspace: &Path,
+    ) -> Result<Vec<String>, String> {
+        let workspace = dunce::canonicalize(workspace)
+            .map_err(|error| format!("workspace canonicalize: {error}"))?;
+        let turn = match turn {
+            Some(turn) => turn,
+            None => {
+                let turns = self.turns(session);
+                let last = turns
+                    .last()
+                    .ok_or_else(|| "no checkpointed turn for this session".to_string())?;
+                last.turn_id
+                    .parse::<TurnId>()
+                    .map_err(|error| error.to_string())?
+            }
+        };
+        let turn_dir = self.turn_dir(session, turn);
+        let calls = match call {
+            Some(call) => vec![self.call_dir(session, turn, call)],
+            None => {
+                let mut calls = std::fs::read_dir(&turn_dir)
+                    .map_err(|error| format!("read checkpoints: {error}"))?
+                    .flatten()
+                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .map(|entry| entry.path())
+                    .collect::<Vec<_>>();
+                calls.sort();
+                calls.reverse();
+                calls
+            }
+        };
+        let mut reverted = Vec::new();
+        for dir in calls {
+            let meta_path = dir.join("meta.json");
+            let Ok(text) = std::fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let meta: Meta = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+            let target = workspace.join(&meta.path);
+            let relative = target
+                .strip_prefix(&workspace)
+                .map_err(|_| format!("checkpoint path `{}` is unsafe", meta.path))?;
+            if relative.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            }) {
+                return Err(format!("checkpoint path `{}` is unsafe", meta.path));
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                let canonical_parent = dunce::canonicalize(parent)
+                    .map_err(|error| format!("checkpoint parent: {error}"))?;
+                if !canonical_parent.starts_with(&workspace) {
+                    return Err(format!(
+                        "checkpoint parent `{}` escapes the workspace",
+                        parent.display()
+                    ));
+                }
+            }
+            if let Ok(metadata) = std::fs::symlink_metadata(&target) {
+                if metadata.file_type().is_symlink() {
+                    return Err(format!(
+                        "checkpoint target `{}` is a symlink",
+                        target.display()
+                    ));
+                }
+                if target.exists() {
+                    let canonical_target = dunce::canonicalize(&target)
+                        .map_err(|error| format!("checkpoint target: {error}"))?;
+                    if !canonical_target.starts_with(&workspace) {
+                        return Err(format!(
+                            "checkpoint target `{}` escapes the workspace",
+                            target.display()
+                        ));
+                    }
+                }
+            }
+            if meta.existed {
+                let old = std::fs::read(dir.join("old.bin"))
+                    .map_err(|error| format!("read checkpoint: {error}"))?;
+                std::fs::write(&target, old).map_err(|error| error.to_string())?;
+            } else if target.exists() {
+                std::fs::remove_file(&target).map_err(|error| error.to_string())?;
+            }
+            reverted.push(meta.path);
+        }
+        if reverted.is_empty() {
+            return Err("the selected turn has no file checkpoints".to_string());
+        }
+        Ok(reverted)
+    }
+
+    /// Remove all checkpoints for one session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an IO error when a checkpoint remains.
+    pub fn clear(&self, session: SessionId) -> Result<(), String> {
+        let dir = self.session_dir(session);
+        if dir.exists() {
+            std::fs::remove_dir_all(dir).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids() -> (SessionId, TurnId, ToolCallId) {
+        (SessionId::new(), TurnId::new(), ToolCallId::new())
+    }
+
+    #[test]
+    fn save_and_revert_restores_old_bytes_and_removes_new_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("repo");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::write(workspace.join("edit.txt"), "before\n").expect("seed");
+        let store = CheckpointStore::new(temp.path().join("checkpoints"));
+        let (session, turn, call) = ids();
+        store
+            .save(
+                session,
+                turn,
+                call,
+                &workspace,
+                &workspace.join("edit.txt"),
+                true,
+                b"before\n",
+            )
+            .expect("save");
+        let (_, _, call2) = ids();
+        store
+            .save(
+                session,
+                turn,
+                call2,
+                &workspace,
+                &workspace.join("new.txt"),
+                false,
+                b"",
+            )
+            .expect("save new");
+        std::fs::write(workspace.join("edit.txt"), "after\n").expect("edit");
+        std::fs::write(workspace.join("new.txt"), "created\n").expect("create");
+        let turns = store.turns(session);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].calls, 2);
+        let reverted = store
+            .revert(session, Some(turn), None, &workspace)
+            .expect("revert");
+        assert_eq!(reverted.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("edit.txt")).expect("read"),
+            "before\n"
+        );
+        assert!(!workspace.join("new.txt").exists());
+    }
+
+    #[test]
+    fn paths_outside_the_workspace_are_rejected() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("repo");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let store = CheckpointStore::new(temp.path().join("checkpoints"));
+        let (session, turn, call) = ids();
+        let outside = temp.path().join("outside.txt");
+        let error = store
+            .save(session, turn, call, &workspace, &outside, true, b"x")
+            .expect_err("outside");
+        assert!(error.contains("outside the workspace"));
+    }
+
+    #[test]
+    fn reverting_a_single_call_keeps_sibling_edits() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("repo");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::write(workspace.join("a.txt"), "a0\n").expect("a");
+        std::fs::write(workspace.join("b.txt"), "b0\n").expect("b");
+        let store = CheckpointStore::new(temp.path().join("checkpoints"));
+        let (session, turn, call_a) = ids();
+        let call_b = ToolCallId::new();
+        store
+            .save(
+                session,
+                turn,
+                call_a,
+                &workspace,
+                &workspace.join("a.txt"),
+                true,
+                b"a0\n",
+            )
+            .expect("save a");
+        store
+            .save(
+                session,
+                turn,
+                call_b,
+                &workspace,
+                &workspace.join("b.txt"),
+                true,
+                b"b0\n",
+            )
+            .expect("save b");
+        std::fs::write(workspace.join("a.txt"), "a1\n").expect("edit a");
+        std::fs::write(workspace.join("b.txt"), "b1\n").expect("edit b");
+        store
+            .revert(session, Some(turn), Some(call_a), &workspace)
+            .expect("revert a");
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("a.txt")).expect("a"),
+            "a0\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("b.txt")).expect("b"),
+            "b1\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod symlink_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn revert_rejects_a_symlinked_parent_that_escapes_the_workspace() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("repo");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let outside = temp.path().join("outside.txt");
+        std::fs::write(&outside, "outside\n").expect("outside");
+        std::os::unix::fs::symlink(temp.path(), workspace.join("link")).expect("symlink");
+        let store = CheckpointStore::new(temp.path().join("checkpoints"));
+        let session = SessionId::new();
+        let turn = TurnId::new();
+        let call = ToolCallId::new();
+        let dir = store.call_dir(session, turn, call);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join("meta.json"),
+            serde_json::to_vec(&Meta {
+                path: "link/outside.txt".to_string(),
+                existed: true,
+                bytes: 8,
+            })
+            .expect("meta"),
+        )
+        .expect("meta write");
+        std::fs::write(dir.join("old.bin"), "safe\n").expect("old");
+        let error = store
+            .revert(session, Some(turn), None, &workspace)
+            .expect_err("symlink escape");
+        assert!(error.contains("escapes the workspace"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("outside read"),
+            "outside\n"
+        );
+    }
+}

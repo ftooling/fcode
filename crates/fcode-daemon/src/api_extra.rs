@@ -1,0 +1,1224 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Swarm, model catalog, memory, and streaming API extensions.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::Json;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{delete, get, post};
+use fcode_core::EngineNotification;
+use fcode_mcp::ssrf::SsrfGuard;
+use fcode_memory::{MemoryId, MemoryLayer};
+use fcode_provider::config_store::{get_workspace_override, load_settings};
+use fcode_provider::{ARCEHUB_BASE_URL, ProviderCatalog, VULTR_BASE_URL, XINGCHI_BASE_URL};
+use fcode_swarm::{SwarmConfig, SwarmEvent, SwarmId, SwarmRoutingPolicy, resolve_swarm_config};
+use futures::stream::Stream;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::config_raw::ConfigRoots;
+use crate::schedule;
+use crate::state::DaemonState;
+use crate::swarm_runtime;
+
+/// Router fragment for non-session APIs.
+pub fn router() -> Router<Arc<DaemonState>> {
+    Router::new()
+        .route("/api/v1/models", get(models))
+        .route("/api/v1/providers", get(providers))
+        .route("/api/v1/memory", get(memory_list).post(memory_put))
+        .route("/api/v1/memory/search", get(memory_search))
+        .route("/api/v1/memory/oplog", get(memory_oplog))
+        .route("/api/v1/memory/{id}", delete(memory_delete))
+        .route("/api/v1/swarms", get(swarm_list).post(swarm_start))
+        .route("/api/v1/swarms/{id}", get(swarm_view))
+        .route("/api/v1/swarms/{id}/events", get(swarm_events))
+        .route("/api/v1/swarms/{id}/stream", get(swarm_stream))
+        .route("/api/v1/sessions/{id}/stream", get(session_stream))
+        .route("/api/v1/schedules", get(schedule_list).post(schedule_add))
+        .route("/api/v1/schedules/{id}", delete(schedule_remove))
+        .route("/api/v1/schedules/{id}/toggle", post(schedule_toggle))
+        .route("/api/v1/mcp", get(mcp_list).post(mcp_add))
+        .route("/api/v1/mcp/{name}", delete(mcp_remove))
+        .route("/api/v1/mcp/{name}/toggle", post(mcp_toggle))
+        .route("/api/v1/extensions", get(extensions_list))
+        .route("/api/v1/connectors", post(connector_add))
+        .merge(crate::config_raw::router())
+        .merge(crate::providers_api::router())
+        .merge(crate::automations_api::router())
+        .merge(crate::plugins_api::router())
+        .merge(crate::telemetry_api::router())
+        .merge(crate::posthog::router())
+        .merge(crate::updater::router())
+        .merge(crate::environments::router())
+        .merge(crate::importer::router())
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtensionsQuery {
+    cwd: Option<String>,
+}
+
+async fn extensions_list(
+    roots: Option<Extension<ConfigRoots>>,
+    Query(query): Query<ExtensionsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let roots = ConfigRoots::resolve(roots);
+    let raw_cwd = query.cwd.map_or_else(
+        || std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        std::path::PathBuf::from,
+    );
+    let (skills, plugins, workspaces) = tokio::task::spawn_blocking(move || {
+        let cwd = dunce::canonicalize(&raw_cwd)
+            .map_err(|error| api_error(StatusCode::BAD_REQUEST, "cwd", error.to_string()))?;
+        Ok::<_, (StatusCode, Json<Value>)>((
+            crate::extensions::discover_skills_from(&cwd, &roots.plugins_file),
+            crate::extensions::discover_plugins(&cwd),
+            crate::extensions::load_workspaces(),
+        ))
+    })
+    .await
+    .map_err(|error| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "extensions",
+            error.to_string(),
+        )
+    })??;
+    let connectors = crate::extensions::CONNECTORS
+        .iter()
+        .map(|connector| {
+            json!({
+                "name": connector.name,
+                "description": connector.description,
+                "command": connector.command,
+                "credential_env": connector.env,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({
+        "skills": skills,
+        "plugins": plugins,
+        "connectors": connectors,
+        "workspaces": workspaces,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ConnectorBody {
+    name: String,
+    #[serde(default = "global_scope")]
+    scope: String,
+    #[serde(default)]
+    project: Option<String>,
+}
+
+async fn connector_add(
+    Json(body): Json<ConnectorBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let entry = crate::extensions::add_connector(
+        &body.name,
+        &body.scope,
+        body.project.as_deref().map(std::path::Path::new),
+    )
+    .map_err(|error| api_error(StatusCode::BAD_REQUEST, "connector", error))?;
+    Ok(Json(json!({"connector": entry})))
+}
+
+async fn schedule_list() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = schedule::default_schedules_path();
+    let file = schedule::load(&path).map_err(|error| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "schedule",
+            error.to_string(),
+        )
+    })?;
+    Ok(Json(json!({"jobs": file.jobs})))
+}
+
+#[derive(Debug, Deserialize)]
+struct ScheduleBody {
+    cron: String,
+    prompt: String,
+    cwd: String,
+    model: String,
+}
+
+async fn schedule_add(
+    Json(body): Json<ScheduleBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let cwd = dunce::canonicalize(&body.cwd)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "invalid_cwd", error.to_string()))?;
+    let path = schedule::default_schedules_path();
+    let job = schedule::add(
+        &path,
+        &body.cron,
+        &body.prompt,
+        &cwd.display().to_string(),
+        &body.model,
+    )
+    .map_err(|error| api_error(StatusCode::BAD_REQUEST, "schedule", error.to_string()))?;
+    Ok(Json(json!({"job": job})))
+}
+
+async fn schedule_remove(Path(id): Path<String>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = schedule::default_schedules_path();
+    schedule::remove(&path, &id)
+        .map_err(|error| api_error(StatusCode::NOT_FOUND, "schedule", error.to_string()))?;
+    Ok(Json(json!({"deleted": true})))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ToggleBody {
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+async fn schedule_toggle(
+    Path(id): Path<String>,
+    body: Option<Json<ToggleBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = schedule::default_schedules_path();
+    let enabled = schedule::toggle(&path, &id, body.and_then(|body| body.enabled))
+        .map_err(|error| api_error(StatusCode::NOT_FOUND, "schedule", error.to_string()))?;
+    Ok(Json(json!({"id": id, "enabled": enabled})))
+}
+
+/// Mask replacing every secret value in MCP API responses. Raw credentials
+/// live only in the on-disk registry, which is backed up by the loopback-only
+/// raw config editor.
+const SECRET_MASK: &str = "********";
+
+/// Transport names accepted at registration time.
+const MCP_TRANSPORTS: &[&str] = &["stdio", "streamable_http", "sse"];
+
+/// Auth-mode names accepted at registration time.
+const MCP_AUTH_MODES: &[&str] = &["none", "bearer", "headers", "oauth"];
+
+/// Header names whose values never leave the daemon in cleartext.
+fn is_sensitive_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "authorization"
+        || lower == "proxy-authorization"
+        || lower == "cookie"
+        || lower == "auth"
+        || lower.contains("auth")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("key")
+        || lower.contains("password")
+}
+
+/// Environment variable names whose values are masked in API responses.
+fn is_sensitive_env(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "auth"
+        || lower.contains("auth")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("key")
+        || lower.contains("password")
+        || lower.contains("credential")
+}
+
+fn masked_map(
+    server: &Value,
+    field: &str,
+    is_sensitive: fn(&str) -> bool,
+) -> serde_json::Map<String, Value> {
+    server
+        .get(field)
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .map(|(key, value)| {
+                    (
+                        key.clone(),
+                        if is_sensitive(key) {
+                            json!(SECRET_MASK)
+                        } else {
+                            value.clone()
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Response shape for one MCP server: transport, url, auth mode, status and
+/// `has_auth` are always exposed; raw bearer tokens are stripped entirely and
+/// sensitive header/env values are masked.
+fn scrub_mcp_server(server: &Value) -> Value {
+    let enabled = server["enabled"].as_bool().unwrap_or(true);
+    let transport = match server["transport"].as_str() {
+        Some("streamable_http") => "streamable_http",
+        Some("sse") => "sse",
+        _ => "stdio",
+    };
+    let auth_mode = match server["auth_mode"].as_str() {
+        Some("bearer") => "bearer",
+        Some("headers") => "headers",
+        Some("oauth") => "oauth",
+        _ => "none",
+    };
+    let bearer_present = server["bearer_token"]
+        .as_str()
+        .is_some_and(|token| !token.is_empty());
+    let headers = masked_map(server, "headers", is_sensitive_header);
+    let env = masked_map(server, "env", is_sensitive_env);
+    let has_auth = auth_mode != "none" || bearer_present || !headers.is_empty();
+    json!({
+        "name": server["name"],
+        "transport": transport,
+        "command": server.get("command").cloned().unwrap_or_else(|| json!("")),
+        "args": server.get("args").cloned().unwrap_or_else(|| json!([])),
+        "url": server.get("url").cloned().unwrap_or(Value::Null),
+        "env": env,
+        "auth_mode": auth_mode,
+        "has_auth": has_auth,
+        "headers": headers,
+        "oauth_client_id": server.get("oauth_client_id").cloned().unwrap_or(Value::Null),
+        "scope": server.get("scope").cloned().unwrap_or_else(|| json!("global")),
+        "project": server.get("project").cloned().unwrap_or(Value::Null),
+        "enabled": enabled,
+        "builtin": server.get("builtin").cloned().unwrap_or(json!(false)),
+        "description": server.get("description").cloned().unwrap_or(Value::Null),
+        "credential_env": server.get("credential_env").cloned().unwrap_or(Value::Null),
+        "status": if enabled { "ready" } else { "disabled" },
+    })
+}
+
+fn default_internal_mcp_servers() -> Vec<Value> {
+    fcode_mcp::Preset::all()
+        .into_iter()
+        .map(|preset| {
+            json!({
+                "name": preset.as_str(),
+                "transport": "stdio",
+                "command": format!("fcode-mcp --preset {}", preset.as_str()),
+                "scope": "builtin",
+                "project": null,
+                "enabled": true,
+                "builtin": true,
+                "auth_mode": "none",
+                "url": null,
+                "description": preset.description(),
+                "credential_env": null,
+            })
+        })
+        .collect()
+}
+
+fn load_mcp_servers_raw(roots: &ConfigRoots) -> Result<Vec<Value>, String> {
+    let path = &roots.mcp_file;
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    Ok(value["servers"].as_array().cloned().unwrap_or_default())
+}
+
+fn load_mcp_servers(roots: &ConfigRoots) -> Result<Vec<Value>, String> {
+    let stored = load_mcp_servers_raw(roots)?;
+    let mut merged = default_internal_mcp_servers();
+    for entry in stored {
+        let Some(name) = entry["name"].as_str() else {
+            continue;
+        };
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|item| item["name"].as_str() == Some(name))
+        {
+            if let Some(enabled) = entry["enabled"].as_bool() {
+                existing["enabled"] = json!(enabled);
+            }
+            if let Some(cmd) = entry["command"].as_str()
+                && !cmd.trim().is_empty()
+            {
+                existing["command"] = json!(cmd);
+            }
+        } else {
+            merged.push(entry);
+        }
+    }
+    Ok(merged)
+}
+
+fn public_mcp_servers(roots: &ConfigRoots) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
+    let merged = load_mcp_servers(roots)
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, "mcp", error))?;
+    Ok(merged.iter().map(scrub_mcp_server).collect())
+}
+
+fn save_mcp_servers(roots: &ConfigRoots, servers: &[Value]) -> Result<(), String> {
+    let path = &roots.mcp_file;
+    let text = serde_json::to_string_pretty(&json!({"servers": servers}))
+        .map_err(|error| error.to_string())?;
+    crate::config_raw::atomic_write(path, &text)
+}
+
+async fn mcp_list(
+    roots: Option<Extension<ConfigRoots>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let roots = ConfigRoots::resolve(roots);
+    Ok(Json(json!({"servers": public_mcp_servers(&roots)?})))
+}
+
+#[derive(Debug, Deserialize)]
+struct McpBody {
+    name: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    env: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    transport: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    auth_mode: Option<String>,
+    #[serde(default)]
+    bearer_token: Option<String>,
+    #[serde(default)]
+    headers: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    oauth_client_id: Option<String>,
+    #[serde(default = "global_scope")]
+    scope: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+fn global_scope() -> String {
+    "global".to_string()
+}
+
+fn yes() -> bool {
+    true
+}
+
+async fn mcp_add(
+    roots: Option<Extension<ConfigRoots>>,
+    Json(body): Json<McpBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let roots = ConfigRoots::resolve(roots);
+    if body.name.trim().is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "mcp_name",
+            "server name must not be empty",
+        ));
+    }
+    if body.scope != "global" && body.scope != "project" {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "mcp_scope",
+            "scope must be global or project",
+        ));
+    }
+    if body.scope == "project" && body.project.is_none() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "mcp_scope",
+            "project scope requires a project path",
+        ));
+    }
+    let transport = body.transport.as_deref().unwrap_or("stdio");
+    if !MCP_TRANSPORTS.contains(&transport) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "mcp_transport",
+            "transport must be stdio, streamable_http or sse",
+        ));
+    }
+    let auth_mode = body.auth_mode.as_deref().unwrap_or("none");
+    if !MCP_AUTH_MODES.contains(&auth_mode) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "mcp_auth_mode",
+            "auth_mode must be none, bearer, headers or oauth",
+        ));
+    }
+    let command = body.command.filter(|command| !command.trim().is_empty());
+    let url = body.url.filter(|url| !url.trim().is_empty());
+    let bearer = body.bearer_token.filter(|token| !token.trim().is_empty());
+    let headers = body.headers.filter(|headers| !headers.is_empty());
+    let mut entry = json!({
+        "name": body.name,
+        "transport": transport,
+        "scope": body.scope,
+        "project": body.project,
+        "enabled": body.enabled,
+        "auth_mode": auth_mode,
+    });
+    match transport {
+        "streamable_http" | "sse" => {
+            let Some(raw_url) = url else {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "mcp_url",
+                    format!("{transport} transport requires a url"),
+                ));
+            };
+            if command.is_some() {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "mcp_command",
+                    "command is only valid for the stdio transport",
+                ));
+            }
+            let parsed = Url::parse(&raw_url).map_err(|error| {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    "mcp_url",
+                    format!("invalid url: {error}"),
+                )
+            })?;
+            // Every remote endpoint passes the same guard as OAuth metadata:
+            // https-only, no embedded credentials, no metadata hosts, and no
+            // private/loopback/link-local literal addresses. Never weakened.
+            if let Err(error) = SsrfGuard::new(&parsed) {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "mcp_ssrf",
+                    format!("remote MCP url rejected: {error}"),
+                ));
+            }
+            entry["url"] = json!(parsed.as_str());
+        }
+        _ => {
+            let Some(command) = command else {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "mcp_command",
+                    "stdio transport requires a non-empty command",
+                ));
+            };
+            if url.is_some() {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "mcp_url",
+                    "url is only valid for streamable_http and sse transports",
+                ));
+            }
+            entry["command"] = json!(command);
+            if let Some(args) = body.args.filter(|args| !args.is_empty()) {
+                entry["args"] = json!(args);
+            }
+            if let Some(env) = body.env.filter(|env| !env.is_empty()) {
+                entry["env"] = json!(env);
+            }
+        }
+    }
+    if auth_mode != "none" {
+        if let Some(values) = headers.as_ref() {
+            entry["headers"] = json!(values);
+        }
+        match auth_mode {
+            "bearer" => {
+                let Some(token) = bearer else {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "mcp_auth",
+                        "auth_mode `bearer` requires a bearer_token",
+                    ));
+                };
+                entry["bearer_token"] = json!(token);
+            }
+            "headers" => {
+                if headers.is_none() {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "mcp_auth",
+                        "auth_mode `headers` requires a non-empty headers map",
+                    ));
+                }
+            }
+            "oauth" => {
+                if let Some(client_id) = body
+                    .oauth_client_id
+                    .filter(|client_id| !client_id.trim().is_empty())
+                {
+                    entry["oauth_client_id"] = json!(client_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut stored = load_mcp_servers_raw(&roots)
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, "mcp", error))?;
+    stored.retain(|server| server["name"].as_str() != Some(body.name.as_str()));
+    stored.push(entry);
+    save_mcp_servers(&roots, &stored)
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, "mcp", error))?;
+    Ok(Json(json!({"servers": public_mcp_servers(&roots)?})))
+}
+
+async fn mcp_remove(
+    roots: Option<Extension<ConfigRoots>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let roots = ConfigRoots::resolve(roots);
+    let mut stored = load_mcp_servers_raw(&roots)
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, "mcp", error))?;
+    let before = stored.len();
+    stored.retain(|server| server["name"].as_str() != Some(name.as_str()));
+    if stored.len() == before {
+        return Err(api_error(StatusCode::NOT_FOUND, "mcp", "unknown server"));
+    }
+    save_mcp_servers(&roots, &stored)
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, "mcp", error))?;
+    Ok(Json(json!({"deleted": true})))
+}
+
+async fn mcp_toggle(
+    roots: Option<Extension<ConfigRoots>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let roots = ConfigRoots::resolve(roots);
+    let mut stored = load_mcp_servers_raw(&roots)
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, "mcp", error))?;
+    if let Some(target) = stored
+        .iter_mut()
+        .find(|server| server["name"].as_str() == Some(name.as_str()))
+    {
+        let next_enabled = !target["enabled"].as_bool().unwrap_or(true);
+        target["enabled"] = json!(next_enabled);
+        save_mcp_servers(&roots, &stored)
+            .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, "mcp", error))?;
+        return Ok(Json(
+            json!({"id": name, "enabled": next_enabled, "servers": public_mcp_servers(&roots)?}),
+        ));
+    }
+    if default_internal_mcp_servers()
+        .iter()
+        .any(|server| server["name"].as_str() == Some(name.as_str()))
+    {
+        stored.push(json!({"name": name, "enabled": false}));
+        save_mcp_servers(&roots, &stored)
+            .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, "mcp", error))?;
+        return Ok(Json(
+            json!({"id": name, "enabled": false, "servers": public_mcp_servers(&roots)?}),
+        ));
+    }
+    Err(api_error(StatusCode::NOT_FOUND, "mcp", "unknown server"))
+}
+
+fn api_error(
+    status: StatusCode,
+    code: &str,
+    message: impl Into<String>,
+) -> (StatusCode, Json<Value>) {
+    (
+        status,
+        Json(json!({"code": code, "message": message.into()})),
+    )
+}
+
+async fn models(State(state): State<Arc<DaemonState>>) -> Json<Value> {
+    let catalog = ProviderCatalog::builtin().ok();
+    let ready = state
+        .provider
+        .as_ref()
+        .map(|provider| provider.ready_providers())
+        .unwrap_or_default();
+    let mut entries = Vec::new();
+    if let Some(catalog) = catalog {
+        for entry in catalog.entries() {
+            for model in &entry.models {
+                let capability = match model.capability {
+                    fcode_provider::ModelCapability::Chat => "chat",
+                    fcode_provider::ModelCapability::Image => "image",
+                };
+                entries.push(json!({
+                    "provider": entry.provider.as_str(),
+                    "model": model.model,
+                    "route": format!("{}/{}", entry.provider.as_str(), model.model),
+                    "capability": capability,
+                    "allowlisted": true,
+                    "ready": ready.iter().any(|id| id == entry.provider.as_str()),
+                }));
+            }
+        }
+    }
+    if let Some(provider) = &state.provider {
+        for route in provider.custom_routes() {
+            let provider_name = route.split_once('/').map_or("custom", |(name, _)| name);
+            entries.push(json!({
+                "provider": provider_name,
+                "model": route.split_once('/').map_or(route.as_str(), |(_, model)| model),
+                "route": route,
+                "capability": "chat",
+                "allowlisted": true,
+                "ready": ready.iter().any(|id| id == provider_name),
+                "custom": true,
+            }));
+        }
+    }
+    Json(json!({
+        "allowlist_revision": fcode_provider::ALLOWLIST_REVISION,
+        "ready_providers": ready,
+        "models": entries,
+    }))
+}
+
+async fn providers(State(state): State<Arc<DaemonState>>) -> Json<Value> {
+    let ready = state
+        .provider
+        .as_ref()
+        .map(|provider| provider.ready_providers())
+        .unwrap_or_default();
+    let builtins = [
+        ("vultr", VULTR_BASE_URL),
+        ("arcehub", ARCEHUB_BASE_URL),
+        ("xingchi", XINGCHI_BASE_URL),
+    ]
+    .into_iter()
+    .map(|(id, base_url)| {
+        json!({
+            "id": id,
+            "base_url": base_url,
+            "builtin": true,
+            "ready": ready.iter().any(|name| name == id),
+        })
+    })
+    .collect::<Vec<_>>();
+    let custom = state
+        .provider
+        .as_ref()
+        .map(|provider| {
+            provider
+                .custom_details()
+                .into_iter()
+                .map(|(name, base_url, wire, local)| {
+                    json!({
+                        "id": name,
+                        "base_url": base_url,
+                        "wire": wire.as_str(),
+                        "local": local,
+                        "builtin": false,
+                        "ready": ready.iter().any(|ready_name| ready_name == &name),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let presets = fcode_provider::PRESETS
+        .iter()
+        .map(|preset| {
+            json!({
+                "id": preset.id,
+                "name": preset.name,
+                "description": preset.description,
+                "base_url": preset.base_url,
+                "api_key_env": preset.api_key_env,
+                "wire": preset.wire.as_str(),
+                "local": preset.local,
+                "models": preset.models,
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({"builtin": builtins, "custom": custom, "presets": presets}))
+}
+
+#[derive(Debug, Deserialize)]
+struct MemoryQuery {
+    #[serde(default)]
+    layer: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+async fn memory_list(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<MemoryQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let layer = query.layer.unwrap_or_else(|| "semantic".to_string());
+    let layer = MemoryLayer::from_str(&layer)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "invalid_layer", error.to_string()))?;
+    let items = state
+        .engine
+        .memories(layer, query.limit.unwrap_or(50).min(500))
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "memory",
+                error.to_string(),
+            )
+        })?;
+    Ok(Json(json!({"layer": layer.as_str(), "items": items})))
+}
+
+#[derive(Debug, Deserialize)]
+struct MemoryPutBody {
+    #[serde(default = "default_layer")]
+    layer: String,
+    content: String,
+}
+
+fn default_layer() -> String {
+    "semantic".to_string()
+}
+
+async fn memory_put(
+    State(state): State<Arc<DaemonState>>,
+    Json(body): Json<MemoryPutBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if body.content.trim().is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "empty_memory",
+            "memory content must not be empty",
+        ));
+    }
+    let layer = MemoryLayer::from_str(&body.layer)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "invalid_layer", error.to_string()))?;
+    let item = state
+        .engine
+        .remember(layer, body.content)
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "memory",
+                error.to_string(),
+            )
+        })?;
+    Ok(Json(json!({"item": item})))
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchQuery {
+    q: String,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+async fn memory_search(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let hits = state
+        .engine
+        .search_journal(&query.q, query.limit.unwrap_or(50).min(200))
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "search",
+                error.to_string(),
+            )
+        })?;
+    Ok(Json(json!({"hits": hits})))
+}
+
+async fn memory_oplog(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<MemoryQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let entries = state
+        .engine
+        .memory_oplog(query.limit.unwrap_or(100).min(1000))
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "memory",
+                error.to_string(),
+            )
+        })?;
+    Ok(Json(json!({"entries": entries})))
+}
+
+async fn memory_delete(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let id = MemoryId::from_str(&id).map_err(|error| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_memory_id",
+            error.to_string(),
+        )
+    })?;
+    state
+        .engine
+        .forget(id)
+        .map_err(|error| api_error(StatusCode::NOT_FOUND, "memory", error.to_string()))?;
+    Ok(Json(json!({"deleted": true})))
+}
+
+#[derive(Debug, Deserialize)]
+struct StartSwarmBody {
+    goal: String,
+    cwd: String,
+    #[serde(default)]
+    plan_model: Option<String>,
+    #[serde(default)]
+    critic_model: Option<String>,
+    #[serde(default)]
+    worker_model: Option<String>,
+    #[serde(default)]
+    max_parallel: Option<usize>,
+    #[serde(default)]
+    worktrees: Option<bool>,
+}
+
+async fn swarm_start(
+    State(state): State<Arc<DaemonState>>,
+    Json(body): Json<StartSwarmBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if body.goal.trim().is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "empty_goal",
+            "swarm goal must not be empty",
+        ));
+    }
+    let cwd = dunce::canonicalize(&body.cwd).map_err(|error| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_cwd",
+            format!("workspace: {error}"),
+        )
+    })?;
+    let mut policy = SwarmRoutingPolicy::default();
+    if let Ok(settings) = load_settings() {
+        policy.auto_routing = settings.swarm_auto_routing;
+        policy.role_overrides.extend(settings.swarm_role_overrides);
+    }
+    if let Ok(Some(wo)) = get_workspace_override(&cwd) {
+        policy.role_overrides.extend(wo.swarm_role_overrides);
+    }
+    if let Some(provider) = &state.provider {
+        let ready = provider.ready_providers();
+        if let Ok(catalog) = ProviderCatalog::builtin() {
+            for entry in catalog.entries() {
+                if ready.iter().any(|r| r == entry.provider.as_str()) {
+                    for model in &entry.models {
+                        if model.capability == fcode_provider::ModelCapability::Chat {
+                            policy.ready_models.push(format!(
+                                "{}/{}",
+                                entry.provider.as_str(),
+                                model.model
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for route in provider.custom_routes() {
+            let p_name = route.split_once('/').map_or("", |(p, _)| p);
+            if ready.iter().any(|r| r == p_name) {
+                policy.ready_models.push(route);
+            }
+        }
+    }
+    if let Some(model) = body.plan_model {
+        policy
+            .role_overrides
+            .insert("orchestrator".to_string(), model.clone());
+        policy.role_overrides.insert("planner".to_string(), model);
+    }
+    if let Some(model) = body.critic_model {
+        policy
+            .role_overrides
+            .insert("critic".to_string(), model.clone());
+        policy.role_overrides.insert("reviewer".to_string(), model);
+    }
+    if let Some(model) = body.worker_model {
+        policy.role_overrides.insert("coder".to_string(), model);
+    }
+    let mut config = resolve_swarm_config(SwarmConfig::default(), &policy);
+    if let Some(max_parallel) = body.max_parallel {
+        config.max_parallel = max_parallel.clamp(1, 4);
+    }
+    let worktrees = body.worktrees.unwrap_or(true);
+    let engine = swarm_runtime::engine_for(
+        state.engine.as_ref().clone(),
+        state.swarm.clone(),
+        state.read_only.clone(),
+        Some(std::sync::Arc::clone(&state.permissions)),
+        config,
+        worktrees,
+        &cwd,
+    )
+    .map_err(|error| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "swarm",
+            error.to_string(),
+        )
+    })?;
+    let swarm = Arc::new(engine);
+    let (id, handle) = swarm.start(body.goal, cwd);
+    tokio::spawn(async move {
+        match handle.await {
+            Ok(Ok(report)) => {
+                tracing::info!(run = %report.run_id, workers = report.workers.len(), "swarm completed");
+            }
+            Ok(Err(error)) => tracing::warn!(%error, "swarm failed"),
+            Err(error) => tracing::warn!(%error, "swarm task failed"),
+        }
+    });
+    Ok(Json(json!({"swarmId": id})))
+}
+
+async fn swarm_list(State(state): State<Arc<DaemonState>>) -> Json<Value> {
+    Json(json!({"runs": state.swarm.list()}))
+}
+
+async fn swarm_view(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let id = SwarmId::from_str(&id).map_err(|error| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_swarm_id",
+            error.to_string(),
+        )
+    })?;
+    let view = state.swarm.get(id).ok_or_else(|| {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "swarm_not_found",
+            "unknown swarm run",
+        )
+    })?;
+    Ok(Json(json!(view)))
+}
+
+#[derive(Debug, Deserialize)]
+struct SwarmEventsQuery {
+    #[serde(default)]
+    after_seq: Option<u64>,
+}
+
+async fn swarm_events(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Query(query): Query<SwarmEventsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let id = SwarmId::from_str(&id).map_err(|error| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_swarm_id",
+            error.to_string(),
+        )
+    })?;
+    let view = state.swarm.get(id).ok_or_else(|| {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "swarm_not_found",
+            "unknown swarm run",
+        )
+    })?;
+    let after = query.after_seq.unwrap_or(0);
+    let events = view
+        .events
+        .into_iter()
+        .filter(|event| event.seq > after)
+        .collect::<Vec<_>>();
+    Ok(Json(json!({"events": events})))
+}
+
+async fn swarm_stream(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
+    let id = SwarmId::from_str(&id).map_err(|error| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_swarm_id",
+            error.to_string(),
+        )
+    })?;
+    // Subscribe before reading the replay snapshot so no event can fall
+    // between the two operations.
+    let receiver = state.swarm.subscribe(id).ok_or_else(|| {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "swarm_not_found",
+            "unknown swarm run",
+        )
+    })?;
+    let view = state.swarm.get(id).ok_or_else(|| {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "swarm_not_found",
+            "unknown swarm run",
+        )
+    })?;
+    let replay = view.events;
+    let last = replay.last().map_or(0, |event| event.seq);
+    let hub = state.swarm.clone();
+    let stream = async_stream::stream! {
+        for event in replay {
+            yield Ok(swarm_sse(&event));
+        }
+        let mut receiver = receiver;
+        let mut last = last;
+        loop {
+            match receiver.recv().await {
+                Ok(event) if event.seq > last => {
+                    last = event.seq;
+                    yield Ok(swarm_sse(&event));
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    yield Ok(Event::default()
+                        .event("lag")
+                        .data(json!({"skipped": skipped}).to_string()));
+                    if let Some(view) = hub.get(id) {
+                        for event in view.events {
+                            if event.seq > last {
+                                last = event.seq;
+                                yield Ok(swarm_sse(&event));
+                            }
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    ))
+}
+
+fn swarm_sse(event: &SwarmEvent) -> Event {
+    Event::default()
+        .id(event.seq.to_string())
+        .event("swarm")
+        .data(serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string()))
+}
+
+async fn session_stream(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Query(query): Query<SwarmEventsQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
+    let session_id = fcode_protocol::SessionId::from_str(&id).map_err(|error| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_session_id",
+            error.to_string(),
+        )
+    })?;
+    let after = query.after_seq.unwrap_or(0);
+    // Subscribe first, then paginate the durable replay to the caught-up
+    // watermark. A concurrent end/cancel batch can no longer be missed.
+    let receiver = state.engine.subscribe();
+    let engine = Arc::clone(&state.engine);
+    let summary = engine
+        .snapshot(session_id)
+        .map_err(|error| api_error(StatusCode::NOT_FOUND, "session", error.to_string()))?
+        .summary;
+    let stream = async_stream::stream! {
+        // Lazy, page-by-page replay through the captured watermark. No fixed
+        // event cap and no gap between replay and the live subscription.
+        let mut last = after;
+        let mut cursor = after;
+        while cursor < summary.last_seq {
+            let page = match engine.events(session_id, cursor, 500) {
+                Ok(page) => page,
+                Err(error) => {
+                    yield Ok(Event::default()
+                        .event("error")
+                        .data(json!({"code": "replay_failed", "message": error.to_string()}).to_string()));
+                    return;
+                }
+            };
+            if page.is_empty() {
+                yield Ok(Event::default()
+                    .event("error")
+                    .data(json!({"code": "replay_gap", "message": "journal page is empty before the watermark"}).to_string()));
+                return;
+            }
+            for event in page {
+                cursor = event.seq;
+                if event.seq > last {
+                    last = event.seq;
+                    yield Ok(session_sse(&event));
+                }
+            }
+        }
+        let mut receiver = receiver;
+        loop {
+            match receiver.recv().await {
+                Ok(EngineNotification::Event(update)) => {
+                    if update.event.session_id == session_id && update.event.seq > last {
+                        last = update.event.seq;
+                        yield Ok(session_sse(&update.event));
+                    }
+                }
+                Ok(EngineNotification::EventBatch { events, .. }) => {
+                    for event in events {
+                        if event.session_id == session_id && event.seq > last {
+                            last = event.seq;
+                            yield Ok(session_sse(&event));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    yield Ok(Event::default()
+                        .event("lag")
+                        .data(json!({"skipped": skipped}).to_string()));
+                    // Catch up to the actual journal tail, not one page.
+                    loop {
+                        let page = match engine.events(session_id, last, 500) {
+                            Ok(page) => page,
+                            Err(error) => {
+                                yield Ok(Event::default()
+                                    .event("error")
+                                    .data(json!({"code": "lag_replay_failed", "message": error.to_string()}).to_string()));
+                                return;
+                            }
+                        };
+                        if page.is_empty() {
+                            break;
+                        }
+                        for event in page {
+                            if event.seq > last {
+                                last = event.seq;
+                                yield Ok(session_sse(&event));
+                            }
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    ))
+}
+
+fn session_sse(event: &fcode_protocol::SessionEvent) -> Event {
+    Event::default()
+        .id(event.seq.to_string())
+        .event("session")
+        .data(serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string()))
+}

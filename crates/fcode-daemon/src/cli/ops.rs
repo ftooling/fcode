@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+use super::*;
+use ext as extensions;
+
+pub(super) fn cmd_bench(args: Vec<String>) -> Result<(), String> {
+    let json = args.iter().any(|arg| arg == "--json");
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let results = extensions::run_micro_bench(&cwd)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "version": fcode_protocol::PROTOCOL_VERSION,
+                "workspace": cwd.display().to_string(),
+                "results": results,
+            }))
+            .map_err(|error| error.to_string())?
+        );
+    } else {
+        println!(
+            "fcode {} · local micro-benchmarks",
+            fcode_protocol::PROTOCOL_VERSION
+        );
+        println!("{:<26} {:>12}  unit", "metric", "value");
+        for result in results {
+            println!(
+                "{:<26} {:>12.3}  {}",
+                result.name, result.value, result.unit
+            );
+        }
+        println!(
+            "methodology: 20k-line fixture, 200 atomic LINE#HASH edits, 5 nucleo searches; \
+             run scripts/bench.sh for startup and RSS"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn cmd_bug_report(args: Vec<String>) -> Result<(), String> {
+    let json = args.iter().any(|arg| arg == "--json");
+    let mut title = None;
+    let mut notes = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--title" => {
+                i += 1;
+                title = Some(args.get(i).ok_or("--title requires a value")?.as_str());
+            }
+            "--notes" => {
+                i += 1;
+                notes = Some(args.get(i).ok_or("--notes requires a value")?.as_str());
+            }
+            "--json" => {}
+            other => return Err(format!("unknown bug-report flag `{other}`")),
+        }
+        i += 1;
+    }
+    let report = crate::posthog::build_bug_report(title, notes);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "title": report.title,
+                "markdown": report.markdown,
+                "github_url": report.github_url,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("Title: {}\n", report.title);
+        println!("{}\n", report.markdown);
+        println!("Open in browser: {}", report.github_url);
+    }
+    Ok(())
+}
+
+pub(super) fn cmd_tree(_args: Vec<String>) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let manager = WorktreeManager::open(&cwd).map_err(|error| error.to_string())?;
+    println!("repository {}", manager.root().display());
+    for worktree in manager.list().map_err(|error| error.to_string())? {
+        println!(
+            "{}  {}  {}",
+            worktree.name,
+            worktree.branch,
+            worktree.path.display()
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn cmd_doctor(_args: Vec<String>) -> Result<(), String> {
+    let mut failures = 0;
+    println!("fcode doctor");
+    let data = data_dir();
+    match std::fs::create_dir_all(&data).and_then(|()| {
+        let probe = data.join(".doctor");
+        std::fs::write(&probe, b"ok")?;
+        std::fs::remove_file(probe)
+    }) {
+        Ok(()) => println!("  ✓ data dir {}", data.display()),
+        Err(error) => {
+            failures += 1;
+            println!("  ✗ data dir {}: {error}", data.display());
+        }
+    }
+    match ensure_daemon().await {
+        Ok(api) => println!("  ✓ daemon {}", api.base),
+        Err(error) => {
+            failures += 1;
+            println!("  ✗ daemon: {error}");
+        }
+    }
+    match ProviderBackend::from_env() {
+        Ok(provider) => {
+            let ready = provider.ready_providers();
+            println!(
+                "  {} credentials: {}",
+                if ready.is_empty() { "!" } else { "✓" },
+                if ready.is_empty() {
+                    "none (run `fcode providers add <id>` or set an API key env var)".to_string()
+                } else {
+                    ready.join(", ")
+                }
+            );
+            if ready.is_empty() {
+                failures += 1;
+            }
+        }
+        Err(error) => {
+            failures += 1;
+            println!("  ✗ provider config: {error}");
+        }
+    }
+    for name in ["fcode-daemon", "fcode-tui"] {
+        let path = sibling(name);
+        if path.exists() {
+            println!("  ✓ {} {}", name, path.display());
+        } else {
+            println!("  ! {} not found next to fcode", name);
+        }
+    }
+    if failures == 0 {
+        println!("doctor: OK");
+        Ok(())
+    } else {
+        Err(format!("doctor: {failures} check(s) failed"))
+    }
+}
+
+pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
+    let mut protocol = fcode_acp::AcpProtocol::V1;
+    let mut iter = args.drain(..);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--protocol" => {
+                let value = iter.next().ok_or("--protocol requires 1 or 2")?;
+                protocol = value.parse()?;
+            }
+            other => return Err(format!("unknown acp option `{other}`")),
+        }
+    }
+    let data = data_dir();
+    std::fs::create_dir_all(&data).map_err(|error| error.to_string())?;
+    let backend = ProviderBackend::from_env().map_err(|error| error.to_string())?;
+    let model = std::env::var("FCODE_MODEL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| (!DEFAULT_MODEL.trim().is_empty()).then(|| DEFAULT_MODEL.to_string()))
+        .or_else(|| local_first_ready_route(&backend))
+        .ok_or_else(|| {
+            "no model configured: set FCODE_MODEL or run `fcode providers add <id>`".to_string()
+        })?;
+    let dispatcher = WorkspaceDispatcher::new();
+    let engine = SessionEngine::open_with_dispatcher(
+        data.join("fcode-acp.sqlite3"),
+        std::sync::Arc::new(backend),
+        Some(std::sync::Arc::new(dispatcher)),
+    )
+    .map_err(|error| error.to_string())?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let executor =
+        runtime.block_on(async { std::sync::Arc::new(EngineAcpExecutor::new(engine, model)) });
+    runtime
+        .block_on(fcode_acp::serve_stdio(protocol, executor))
+        .map_err(|error| error.to_string())
+}
+
+/// First ready `provider/model` chat route for standalone hosts (ACP) that
+/// have no daemon to ask, mirroring the daemon catalog order: built-in
+/// allowlist first, then custom providers.
+fn local_first_ready_route(backend: &ProviderBackend) -> Option<String> {
+    let ready = backend.ready_providers();
+    if let Ok(catalog) = ProviderCatalog::builtin() {
+        for entry in catalog.entries() {
+            if !ready.iter().any(|id| id == entry.provider.as_str()) {
+                continue;
+            }
+            if let Some(model) = entry
+                .models
+                .iter()
+                .find(|model| model.capability == fcode_provider::ModelCapability::Chat)
+            {
+                return Some(format!("{}/{}", entry.provider.as_str(), model.model));
+            }
+        }
+    }
+    backend.custom_routes().into_iter().find(|route| {
+        route
+            .split_once('/')
+            .is_some_and(|(name, _)| ready.iter().any(|id| id == name))
+    })
+}

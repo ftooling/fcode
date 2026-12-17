@@ -1,0 +1,553 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+use super::*;
+use ext as extensions;
+
+pub(super) fn cmd_skills(mut args: Vec<String>) -> Result<(), String> {
+    let command = args.first().cloned().unwrap_or_else(|| "list".to_string());
+    if !args.is_empty() {
+        args.remove(0);
+    }
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    match command.as_str() {
+        "list" => {
+            let json = args.iter().any(|arg| arg == "--json");
+            let skills = extensions::discover_skills(&cwd);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"skills": skills}))
+                        .map_err(|error| error.to_string())?
+                );
+            } else if skills.is_empty() {
+                println!("no skills found · add .agents/skills/<name>/SKILL.md");
+            } else {
+                for skill in skills {
+                    println!(
+                        "{}  {:<9}  {}\n  {}",
+                        skill.name, skill.scope, skill.description, skill.path
+                    );
+                }
+            }
+        }
+        "install" => {
+            let url = args
+                .first()
+                .filter(|arg| !arg.starts_with("--"))
+                .cloned()
+                .ok_or("skills install requires an https Git URL")?;
+            let mut pin = None;
+            let mut workspace = false;
+            let mut iter = args.into_iter().skip(1);
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--pin" => pin = Some(iter.next().ok_or("--pin requires a commit SHA")?),
+                    "--workspace" => workspace = true,
+                    other => return Err(format!("unknown skills install option `{other}`")),
+                }
+            }
+            let pin = pin.ok_or("skills install requires --pin <40-char SHA>")?;
+            let path = extensions::install_skill(&url, &pin, workspace.then_some(cwd.as_path()))?;
+            println!("installed {} at {}", pin, path.display());
+        }
+        "paths" => {
+            for root in extensions::skill_roots(&cwd) {
+                println!("{:<9} {}", root.scope, root.path.display());
+            }
+        }
+        other => return Err(format!("unknown skills command `{other}`")),
+    }
+    Ok(())
+}
+
+pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
+    let command = args.first().cloned().unwrap_or_else(|| "list".to_string());
+    if !args.is_empty() {
+        args.remove(0);
+    }
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    match command.as_str() {
+        "list" => {
+            let json = args.iter().any(|arg| arg == "--json");
+            let plugins = extensions::discover_plugins(&cwd);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"plugins": plugins}))
+                        .map_err(|error| error.to_string())?
+                );
+            } else if plugins.is_empty() {
+                println!("no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml");
+            } else {
+                for plugin in plugins {
+                    println!(
+                        "{}  {:<9}  {:<3}  {}  {}",
+                        plugin.manifest.name,
+                        plugin.scope,
+                        if plugin.enabled { "on" } else { "off" },
+                        plugin.manifest.version,
+                        plugin.manifest.description
+                    );
+                }
+            }
+        }
+        "install" => {
+            let url = args
+                .first()
+                .filter(|arg| !arg.starts_with("--"))
+                .cloned()
+                .ok_or("plugins install requires an https Git URL")?;
+            let mut pin = None;
+            let mut workspace = false;
+            let mut iter = args.into_iter().skip(1);
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--pin" => pin = Some(iter.next().ok_or("--pin requires a commit SHA")?),
+                    "--workspace" => workspace = true,
+                    other => return Err(format!("unknown plugins install option `{other}`")),
+                }
+            }
+            let pin = pin.ok_or("plugins install requires --pin <40-char SHA>")?;
+            let path = extensions::install_plugin(&url, &pin, workspace.then_some(cwd.as_path()))?;
+            println!("installed plugin at {}", path.display());
+        }
+        "create" => {
+            let name = args
+                .first()
+                .filter(|arg| !arg.starts_with("--"))
+                .cloned()
+                .ok_or("plugins create requires a name")?;
+            let mut template = "statusline".to_string();
+            let mut iter = args.into_iter().skip(1);
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--template" => {
+                        template = iter
+                            .next()
+                            .ok_or("--template requires tool|middleware|statusline")?
+                    }
+                    other => return Err(format!("unknown plugins create option `{other}`")),
+                }
+            }
+            let root = fcode_provider::config_store::config_dir().join("plugins");
+            let path = fcode_plugin::scaffold_plugin(&root, &name, &template)
+                .map_err(|e| e.to_string())?;
+            println!("scaffolded plugin `{name}` at {}", path.display());
+        }
+        "reload" => {
+            let name = args
+                .first()
+                .ok_or("plugins reload requires a name")?
+                .clone();
+            run_async(async move {
+                let api = ensure_daemon().await?;
+                let res = api
+                    .post(&format!("/api/v1/plugins/{name}/reload"), json!({}))
+                    .await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            })?;
+        }
+        "run" => {
+            let name = args
+                .first()
+                .ok_or("plugins run requires <plugin> <command>")?
+                .clone();
+            let cmd = args
+                .get(1)
+                .ok_or("plugins run requires <plugin> <command>")?
+                .clone();
+            let extra = args.iter().skip(2).cloned().collect::<Vec<_>>();
+            let cwd_str = cwd.display().to_string();
+            run_async(async move {
+                let api = ensure_daemon().await?;
+                let res = api
+                    .post(
+                        &format!("/api/v1/plugins/{name}/execute"),
+                        json!({ "command": cmd, "cwd": cwd_str, "args": extra }),
+                    )
+                    .await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            })?;
+        }
+        "enable" | "disable" => {
+            let name = args
+                .first()
+                .ok_or("plugins enable/disable requires a name")?;
+            extensions::set_plugin_enabled(&cwd, name, command == "enable")?;
+            println!("{command}d {name}");
+        }
+        "inspect" => {
+            let name = args.first().ok_or("plugins inspect requires a name")?;
+            let plugin = extensions::discover_plugins(&cwd)
+                .into_iter()
+                .find(|plugin| plugin.manifest.name == *name)
+                .ok_or_else(|| format!("plugin `{name}` is not installed"))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&plugin).map_err(|error| error.to_string())?
+            );
+        }
+        other => return Err(format!("unknown plugins command `{other}`")),
+    }
+    Ok(())
+}
+
+pub(super) fn cmd_connectors(mut args: Vec<String>) -> Result<(), String> {
+    let command = args.first().cloned().unwrap_or_else(|| "list".to_string());
+    if !args.is_empty() {
+        args.remove(0);
+    }
+    match command.as_str() {
+        "list" => {
+            if args.iter().any(|arg| arg == "--json") {
+                let rows = extensions::CONNECTORS
+                    .iter()
+                    .map(|entry| {
+                        json!({
+                            "name": entry.name,
+                            "description": entry.description,
+                            "command": entry.command,
+                            "credential_env": entry.env,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"connectors": rows}))
+                        .map_err(|error| error.to_string())?
+                );
+            } else {
+                for entry in extensions::CONNECTORS {
+                    println!(
+                        "{:<11} {:<52} {}",
+                        entry.name,
+                        entry.description,
+                        if entry.env.is_empty() {
+                            "no key".to_string()
+                        } else {
+                            entry.env.to_string()
+                        }
+                    );
+                }
+            }
+        }
+        "add" => {
+            let name = args
+                .first()
+                .cloned()
+                .ok_or("connectors add requires a name")?;
+            let mut scope = "global".to_string();
+            let mut project = None;
+            let mut iter = args.into_iter().skip(1);
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--scope" => scope = iter.next().ok_or("--scope requires global|project")?,
+                    "--project" => project = Some(iter.next().ok_or("--project requires a path")?),
+                    other => return Err(format!("unknown connectors add option `{other}`")),
+                }
+            }
+            let project_path = project.as_deref().map(Path::new);
+            let entry = extensions::add_connector(&name, &scope, project_path)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&entry).map_err(|error| error.to_string())?
+            );
+        }
+        other => return Err(format!("unknown connectors command `{other}`")),
+    }
+    Ok(())
+}
+
+pub(super) fn cmd_workspaces(mut args: Vec<String>) -> Result<(), String> {
+    let command = args.first().cloned().unwrap_or_else(|| "list".to_string());
+    if !args.is_empty() {
+        args.remove(0);
+    }
+    match command.as_str() {
+        "list" => {
+            if args.iter().any(|arg| arg == "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "workspaces": extensions::load_workspaces()
+                    }))
+                    .map_err(|error| error.to_string())?
+                );
+            } else {
+                for (index, entry) in extensions::load_workspaces().iter().enumerate() {
+                    println!(
+                        "{:>2}. {:<3} {}  {}",
+                        index + 1,
+                        if entry.pinned { "pin" } else { "" },
+                        entry.name,
+                        entry.path
+                    );
+                }
+            }
+        }
+        "add" => {
+            let path = args
+                .first()
+                .ok_or("workspaces add requires a path")?
+                .clone();
+            extensions::remember_workspace(
+                Path::new(&path),
+                args.iter().any(|arg| arg == "--pin"),
+            )?;
+            println!("remembered {path}");
+        }
+        "open" => {
+            let target = args
+                .first()
+                .ok_or("workspaces open requires an index or path")?;
+            let path = target
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| {
+                    extensions::load_workspaces()
+                        .get(index.saturating_sub(1))
+                        .cloned()
+                })
+                .map(|entry| PathBuf::from(entry.path))
+                .unwrap_or_else(|| PathBuf::from(target));
+            return run_tui(vec!["--cwd".to_string(), path.display().to_string()]);
+        }
+        other => return Err(format!("unknown workspaces command `{other}`")),
+    }
+    Ok(())
+}
+
+pub(super) fn cmd_mcp(mut args: Vec<String>) -> Result<(), String> {
+    let path = data_dir().join("mcp.json");
+    let Some(command) = args.first().cloned() else {
+        return Err(
+            "mcp requires list|presets|bridges|install|add|remove|toggle|inspect|serve".to_string(),
+        );
+    };
+    args.remove(0);
+    if command == "serve" || command == "--preset" || command == "--list-presets" {
+        let mut forwarded = args;
+        if command != "serve" {
+            forwarded.insert(0, command);
+        }
+        return exec_sibling("fcode-mcp", &forwarded);
+    }
+    let mut servers = load_mcp(&path)?;
+    match command.as_str() {
+        "presets" => {
+            for preset in fcode_mcp::Preset::all() {
+                println!("{:<20} {}", preset.as_str(), preset.description());
+            }
+        }
+        "bridges" => {
+            println!("planned companion repositories (NOT shipped with fcode):");
+            for bridge in fcode_mcp::planned_bridges() {
+                println!(
+                    "{:<16} {:<8} {}",
+                    bridge.name,
+                    format!("{:?}", bridge.status).to_ascii_lowercase(),
+                    bridge.command_line().unwrap_or_default()
+                );
+            }
+            println!(
+                "install a validated third-party manifest with `fcode mcp install --manifest <path>`"
+            );
+        }
+        "install" => {
+            let mut preset = None;
+            let mut manifest = None;
+            let mut iter = args.into_iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--preset" => preset = Some(iter.next().ok_or("--preset requires a name")?),
+                    "--manifest" => {
+                        manifest = Some(iter.next().ok_or("--manifest requires a path")?)
+                    }
+                    other if preset.is_none() && manifest.is_none() => {
+                        preset = Some(other.to_string())
+                    }
+                    other => return Err(format!("unknown mcp install option `{other}`")),
+                }
+            }
+            let (name, command_line) = if let Some(manifest_path) = manifest {
+                let bridge = fcode_mcp::load_manifest(Path::new(&manifest_path))?;
+                let name = bridge.name.clone();
+                (name, bridge.command_line()?)
+            } else {
+                let name = preset.ok_or(
+                    "mcp install requires a native preset name or --manifest <path>; companion bridge repositories are planned, not bundled",
+                )?;
+                let preset = name.parse::<fcode_mcp::Preset>()?;
+                (
+                    preset.as_str().to_string(),
+                    format!(
+                        "fcode-mcp --preset {} --root {}",
+                        preset.as_str(),
+                        std::env::current_dir()
+                            .map_err(|error| error.to_string())?
+                            .display()
+                    ),
+                )
+            };
+            servers.retain(|server| server["name"].as_str() != Some(name.as_str()));
+            servers.push(json!({
+                "name": name,
+                "command": command_line,
+                "scope": "global",
+                "project": null,
+                "enabled": true,
+            }));
+            save_mcp(&path, &servers)?;
+            println!("installed {name}");
+        }
+        "list" => {
+            for preset in fcode_mcp::Preset::all() {
+                let name = preset.as_str();
+                let overridden = servers.iter().find(|s| s["name"].as_str() == Some(name));
+                let enabled = overridden
+                    .and_then(|s| s["enabled"].as_bool())
+                    .unwrap_or(true);
+                println!(
+                    "{}  {:<3}  {:<7}  fcode-mcp --preset {}",
+                    name,
+                    if enabled { "on" } else { "off" },
+                    "builtin",
+                    name,
+                );
+            }
+            for server in &servers {
+                let name = server["name"].as_str().unwrap_or("");
+                if fcode_mcp::Preset::all().iter().any(|p| p.as_str() == name) {
+                    continue;
+                }
+                println!(
+                    "{}  {:<3}  {:<7}  {}",
+                    name,
+                    if server["enabled"].as_bool().unwrap_or(false) {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    server["scope"].as_str().unwrap_or("global"),
+                    server["command"].as_str().unwrap_or("")
+                );
+            }
+        }
+        "add-connector" => {
+            let name = args
+                .first()
+                .cloned()
+                .ok_or("mcp add-connector requires a connector name")?;
+            let mut scope = "global".to_string();
+            let mut project = None;
+            let mut iter = args.into_iter().skip(1);
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--scope" => scope = iter.next().ok_or("--scope requires global|project")?,
+                    "--project" => project = Some(iter.next().ok_or("--project requires a path")?),
+                    other => return Err(format!("unknown add-connector option `{other}`")),
+                }
+            }
+            let entry =
+                extensions::add_connector(&name, &scope, project.as_deref().map(Path::new))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&entry).map_err(|error| error.to_string())?
+            );
+        }
+        "add" => {
+            let name = args.first().cloned().ok_or("mcp add requires a name")?;
+            let mut command = None;
+            let mut scope = "global".to_string();
+            let mut project = None;
+            let mut iter = args.into_iter().skip(1);
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--command" => command = Some(iter.next().ok_or("--command requires a value")?),
+                    "--scope" => scope = iter.next().ok_or("--scope requires global|project")?,
+                    "--project" => project = Some(iter.next().ok_or("--project requires a path")?),
+                    other => return Err(format!("unknown mcp add option `{other}`")),
+                }
+            }
+            if scope == "project" && project.is_none() {
+                return Err("project-scoped MCP servers require --project".to_string());
+            }
+            servers.retain(|server| server["name"].as_str() != Some(name.as_str()));
+            servers.push(json!({
+                "name": name,
+                "command": command.ok_or("--command is required")?,
+                "scope": scope,
+                "project": project,
+                "enabled": true,
+            }));
+            save_mcp(&path, &servers)?;
+            println!("added {name}");
+        }
+        "remove" => {
+            let name = args.first().ok_or("mcp remove requires a name")?;
+            let before = servers.len();
+            servers.retain(|server| server["name"].as_str() != Some(name.as_str()));
+            if servers.len() == before {
+                return Err(format!("unknown MCP server `{name}`"));
+            }
+            save_mcp(&path, &servers)?;
+            println!("removed {name}");
+        }
+        "toggle" => {
+            let name = args.first().ok_or("mcp toggle requires a name")?;
+            let mut found = false;
+            for server in &mut servers {
+                if server["name"].as_str() == Some(name.as_str()) {
+                    let enabled = !server["enabled"].as_bool().unwrap_or(false);
+                    server["enabled"] = json!(enabled);
+                    found = true;
+                    println!("{} {}", if enabled { "enabled" } else { "disabled" }, name);
+                }
+            }
+            if !found {
+                return Err(format!("unknown MCP server `{name}`"));
+            }
+            save_mcp(&path, &servers)?;
+        }
+        "inspect" => {
+            let name = args.first().ok_or("mcp inspect requires a name")?;
+            let server = servers
+                .iter()
+                .find(|server| server["name"].as_str() == Some(name.as_str()))
+                .ok_or_else(|| format!("unknown MCP server `{name}`"))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(server).unwrap_or_default()
+            );
+        }
+        other => return Err(format!("unknown mcp command `{other}`")),
+    }
+    Ok(())
+}
+
+fn load_mcp(path: &Path) -> Result<Vec<Value>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    Ok(value["servers"].as_array().cloned().unwrap_or_default())
+}
+
+fn save_mcp(path: &Path, servers: &[Value]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(&json!({"servers": servers}))
+        .map_err(|error| error.to_string())?;
+    std::fs::write(path, text).map_err(|error| error.to_string())
+}

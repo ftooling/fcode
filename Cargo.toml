@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Furkan Köykıran
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Native Rust coding-agent harness with CLI, TUI, Desktop, swarm and MCP/ACP"
+repository = "https://github.com/ftooling/fcode"
+rust-version = "1.90"
+
+[workspace.dependencies]
+fcode-protocol = { path = "crates/fcode-protocol" }
+fcode-brand = { path = "crates/fcode-brand" }
+fcode-plugin = { path = "crates/fcode-plugin" }
+fcode-provider = { path = "crates/fcode-provider" }
+fcode-swarm = { path = "crates/fcode-swarm" }
+fcode-tools = { path = "crates/fcode-tools" }
+fcode-memory = { path = "crates/fcode-memory" }
+fcode-core = { path = "crates/fcode-core" }
+fcode-acp = { path = "crates/fcode-acp" }
+fcode-mcp = { path = "crates/fcode-mcp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = { version = "1", features = ["derive"] }
+jiff = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["serde", "v7"] }
+thiserror = "2"
+async-trait = "0.1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+tempfile = "3"
+sha2 = "0.10"

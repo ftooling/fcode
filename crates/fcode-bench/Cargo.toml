@@ -1,0 +1,20 @@
+[package]
+name = "fcode-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hermes-inspired native Harness-Bench evaluation suite for fcode"
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fcode-brand.workspace = true
+fcode-tools.workspace = true
+fcode-swarm.workspace = true
+fcode-memory.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

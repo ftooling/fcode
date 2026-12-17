@@ -1,0 +1,20 @@
+{
+  "lock_version": 1,
+  "tools": {
+    "fcode_diagnostics": "4f1e8bb90fe382b93daca02704a716218e7421467c9c33605b9ac48057e902c7",
+    "fcode_docs": "0326c11773eb043f96469ada2785b15676da73a4b450f8244c1d93fd4cb61566",
+    "fcode_edit": "9050d15592a5a5d16cc59dd2ffc2a30a41035f7fe22e27b039c72816eaa837f8",
+    "fcode_git_diff": "28ab62e590c97698f7c3761d36f66362b9d191448e4beb49d36dda7c3eecee12",
+    "fcode_git_status": "2dd2e5b16758706a14d7373c6c1996aa364ab484140fc8b0cf069f97809b4d00",
+    "fcode_memory_put": "cac20b8a6e56a797eff98cf2d2a0c3bc1c45ac52a91d59ae15e125b870f4d870",
+    "fcode_memory_search": "fda08ec3d233436c179856673d7f2f3c614205c24f907bea1fac3b0644022d6f",
+    "fcode_policy_check": "8d4f257055ce128b59547352d11a7481fb60fffbbf5775e23368899c079ca431",
+    "fcode_read": "f1e5ab3d969f5110884018822713b0d43fc8e6a1f4406591055618cf0ff78998",
+    "fcode_search": "84bb542b1bd7e30365df2380113e519e91bd4327614100ebcf3444e0d779bb65",
+    "fcode_tool_search": "838a66705fd5fcd72950974673cd4996e7b777f51649b399809fcb3800dd518a",
+    "fcode_web_fetch": "8c5a94fbdd61a63d09f08a0a573fd7133602192474b42d26103cce4be26ace76",
+    "fcode_worktree_create": "e1956f06f722c59c467f2abef5c9af65755fe806ae0507a8b0574501ee2e318e",
+    "fcode_worktree_list": "2e821a85a9d92ee0632a33149df30a5801db9755ebbfca41184f72e27dd41ba1",
+    "fcode_worktree_remove": "8165ab912cc217dfc4e6f6481b07f25fcf8b2e406ed786a67212d9d456e9fa22"
+  }
+}

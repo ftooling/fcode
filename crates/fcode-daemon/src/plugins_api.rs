@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! HTTP API for discovering, inspecting and managing Cordis plugins.
+
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
+
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::config_raw::ConfigRoots;
+use crate::state::DaemonState;
+
+type ApiResult = Result<Json<Value>, ApiError>;
+
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({ "ok": false, "error": self.message })),
+        )
+            .into_response()
+    }
+}
+
+fn plugins_root() -> PathBuf {
+    fcode_provider::config_store::config_dir().join("plugins")
+}
+
+/// The on-disk `<repo-or-exe>/examples/plugins` directory, when it exists.
+fn examples_plugins_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let candidate = parent.join("examples").join("plugins");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("examples")
+        .join("plugins");
+    if candidate.is_dir() {
+        return Some(candidate);
+    }
+    None
+}
+
+/// Discover plugins from built-in examples, the (read-only) workspace scope and
+/// the user config scope, then start everything that was registered.
+pub fn discover_and_load_runtime(workspace: Option<&FsPath>) -> fcode_plugin::CordisRuntime {
+    let mut runtime = fcode_plugin::CordisRuntime::new();
+
+    // (root, scope). Later entries override earlier ones by manifest name.
+    let mut sources: Vec<(PathBuf, &'static str)> = Vec::new();
+    if let Some(dir) = examples_plugins_dir() {
+        sources.push((dir, "builtin"));
+    }
+    if let Some(ws) = workspace {
+        // Never create `workspace/.fcode/`; only inspect an existing directory.
+        let dir = ws.join(".fcode").join("plugins");
+        if dir.is_dir() {
+            sources.push((dir, "workspace"));
+        }
+    }
+    sources.push((plugins_root(), "user"));
+
+    // Collect every manifest, keeping the LAST registration of a given name.
+    let mut records: Vec<(String, fcode_plugin::PluginManifest, PathBuf, &'static str)> =
+        Vec::new();
+    for (root, scope) in sources {
+        if !root.is_dir() {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(err) => {
+                tracing::warn!(%err, path = %root.display(), "cannot read plugin directory");
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let manifest_path = dir.join("fcode-plugin.toml");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let raw = match std::fs::read_to_string(&manifest_path) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    tracing::warn!(%err, path = %manifest_path.display(), "cannot read plugin manifest");
+                    continue;
+                }
+            };
+            let manifest = match fcode_plugin::parse_manifest(&raw) {
+                Ok(manifest) => manifest,
+                Err(err) => {
+                    tracing::warn!(%err, path = %manifest_path.display(), "invalid plugin manifest");
+                    continue;
+                }
+            };
+            let name = manifest.name.clone();
+            records.retain(|(existing, _, _, _)| existing != &name);
+            records.push((name, manifest, dir, scope));
+        }
+    }
+
+    for (_, manifest, root, scope) in records {
+        // Treat workspace plugins as untrusted until explicitly enabled by the user.
+        let enabled = scope != "workspace";
+        runtime.register(manifest, root, scope, enabled);
+    }
+
+    if let Err(err) = runtime.start_all() {
+        tracing::warn!(%err, "one or more plugins failed to start");
+    }
+
+    runtime
+}
+
+/// A single JSON object describing everything the runtime currently exposes.
+fn overview(runtime: &fcode_plugin::CordisRuntime, plugins_json: &FsPath) -> Value {
+    json!({
+        "snapshot": runtime.snapshot(),
+        "builtin_plugins": [crate::extensions::builtin_swarm_plugin(plugins_json)],
+        "commands": runtime.registered_commands().into_iter()
+            .map(|(name, definition)| json!({ "name": name, "definition": definition }))
+            .collect::<Vec<_>>(),
+        "tools": runtime.registered_tools().into_iter()
+            .map(|(name, definition)| json!({ "name": name, "definition": definition }))
+            .collect::<Vec<_>>(),
+        "triggers": runtime.registered_triggers().into_iter()
+            .map(|(name, definition)| json!({ "name": name, "definition": definition }))
+            .collect::<Vec<_>>(),
+        "mcp_bridges": runtime.registered_mcp_bridges().into_iter()
+            .map(|(name, definition)| json!({ "name": name, "definition": definition }))
+            .collect::<Vec<_>>(),
+        "ui_schemas": runtime.registered_ui_schemas().into_iter()
+            .map(|(name, schema)| json!({ "name": name, "schema": schema }))
+            .collect::<Vec<_>>(),
+        "services": format!("{:?}", runtime.service_registry()),
+    })
+}
+
+fn root_path_of(runtime: &fcode_plugin::CordisRuntime, name: &str) -> Option<PathBuf> {
+    runtime
+        .snapshot()
+        .plugins
+        .into_iter()
+        .find(|plugin| plugin.name == name)
+        .map(|plugin| PathBuf::from(plugin.path))
+}
+
+async fn list_plugins(
+    State(state): State<Arc<DaemonState>>,
+    roots: Option<Extension<ConfigRoots>>,
+) -> Json<Value> {
+    let roots = ConfigRoots::resolve(roots);
+    let runtime = lock_plugins_read(&state);
+    Json(overview(&runtime, &roots.plugins_file))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateBody {
+    name: String,
+    #[serde(default = "default_template")]
+    template: String,
+}
+
+fn default_template() -> String {
+    "statusline".to_string()
+}
+
+fn lock_plugins_read(
+    state: &DaemonState,
+) -> std::sync::RwLockReadGuard<'_, fcode_plugin::CordisRuntime> {
+    state
+        .plugins
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn lock_plugins_write(
+    state: &DaemonState,
+) -> std::sync::RwLockWriteGuard<'_, fcode_plugin::CordisRuntime> {
+    state
+        .plugins
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+async fn create_plugin(
+    State(state): State<Arc<DaemonState>>,
+    Extension(root): Extension<PathBuf>,
+    Json(body): Json<CreateBody>,
+) -> ApiResult {
+    let template = match body.template.trim().to_ascii_lowercase().as_str() {
+        "command" | "statusline" => "statusline",
+        "middleware" => "middleware",
+        _ => "tool",
+    };
+    let path = fcode_plugin::scaffold_plugin(&root, &body.name, template)
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+
+    let raw = std::fs::read_to_string(path.join("fcode-plugin.toml"))
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let manifest =
+        fcode_plugin::parse_manifest(&raw).map_err(|err| ApiError::bad_request(err.to_string()))?;
+
+    {
+        let mut runtime = lock_plugins_write(&state);
+        runtime.register(manifest, path.clone(), "user", true);
+        if let Err(err) = runtime.start_all() {
+            tracing::warn!(%err, "scaffolded plugin failed to start");
+        }
+    }
+
+    let runtime = lock_plugins_read(&state);
+    Ok(Json(json!({
+        "ok": true,
+        "path": path,
+        "snapshot": runtime.snapshot(),
+    })))
+}
+
+async fn enable_plugin(
+    State(state): State<Arc<DaemonState>>,
+    Path(name): Path<String>,
+) -> ApiResult {
+    {
+        let mut runtime = lock_plugins_write(&state);
+        runtime
+            .enable(&name)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+    }
+    let runtime = lock_plugins_read(&state);
+    Ok(Json(json!({ "ok": true, "snapshot": runtime.snapshot() })))
+}
+
+async fn disable_plugin(
+    State(state): State<Arc<DaemonState>>,
+    Path(name): Path<String>,
+) -> ApiResult {
+    {
+        let mut runtime = lock_plugins_write(&state);
+        runtime
+            .disable(&name)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+    }
+    let runtime = lock_plugins_read(&state);
+    Ok(Json(json!({ "ok": true, "snapshot": runtime.snapshot() })))
+}
+
+async fn reload_plugin(
+    State(state): State<Arc<DaemonState>>,
+    Path(name): Path<String>,
+) -> ApiResult {
+    let root_path = {
+        let runtime = lock_plugins_read(&state);
+        root_path_of(&runtime, &name).ok_or_else(|| ApiError::not_found("unknown plugin"))?
+    };
+    let raw = std::fs::read_to_string(root_path.join("fcode-plugin.toml"))
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let manifest =
+        fcode_plugin::parse_manifest(&raw).map_err(|err| ApiError::bad_request(err.to_string()))?;
+
+    {
+        let mut runtime = lock_plugins_write(&state);
+        runtime
+            .reload(&name, manifest)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+    }
+    let runtime = lock_plugins_read(&state);
+    Ok(Json(json!({ "ok": true, "snapshot": runtime.snapshot() })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecuteBody {
+    #[serde(default)]
+    command: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+async fn execute_command(
+    State(state): State<Arc<DaemonState>>,
+    Path(name): Path<String>,
+    Json(body): Json<ExecuteBody>,
+) -> ApiResult {
+    let raw_cwd = body
+        .cwd
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let workspace = dunce::canonicalize(&raw_cwd)
+        .map_err(|err| ApiError::bad_request(format!("invalid workspace cwd: {err}")))?;
+    if !workspace.is_dir() {
+        return Err(ApiError::bad_request("workspace cwd is not a directory"));
+    }
+    let runtime = lock_plugins_read(&state);
+    let command = if body.command.trim().is_empty() {
+        runtime
+            .snapshot()
+            .plugins
+            .into_iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.commands.into_iter().next())
+            .unwrap_or_else(|| name.clone())
+    } else {
+        body.command
+    };
+    let output = runtime
+        .execute_command(&name, &command, &workspace, &body.args)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(json!({ "ok": true, "output": output })))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteQuery {
+    #[serde(default)]
+    delete_files: bool,
+}
+
+async fn delete_plugin(
+    State(state): State<Arc<DaemonState>>,
+    Path(name): Path<String>,
+    Query(query): Query<DeleteQuery>,
+) -> ApiResult {
+    let root_path = {
+        let runtime = lock_plugins_read(&state);
+        root_path_of(&runtime, &name).ok_or_else(|| ApiError::not_found("unknown plugin"))?
+    };
+
+    {
+        let mut runtime = lock_plugins_write(&state);
+        runtime
+            .unload(&name)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+    }
+
+    // Only remove user-scoped plugin directories, and only on explicit request.
+    if query.delete_files && root_path.starts_with(plugins_root()) {
+        let _ = std::fs::remove_dir_all(&root_path);
+    }
+
+    Ok(Json(json!({ "ok": true, "unloaded": name })))
+}
+
+/// Build the plugin management router.
+pub fn router() -> Router<Arc<DaemonState>> {
+    router_with_root(plugins_root())
+}
+
+/// Testable variant that lets callers scope where new plugins are scaffolded.
+fn router_with_root(root: PathBuf) -> Router<Arc<DaemonState>> {
+    Router::new()
+        .route("/api/v1/plugins", get(list_plugins))
+        .route("/api/v1/plugins/create", post(create_plugin))
+        .route("/api/v1/plugins/{name}/enable", post(enable_plugin))
+        .route("/api/v1/plugins/{name}/disable", post(disable_plugin))
+        .route("/api/v1/plugins/{name}/reload", post(reload_plugin))
+        .route("/api/v1/plugins/{name}/execute", post(execute_command))
+        .route("/api/v1/plugins/{name}", delete(delete_plugin))
+        .layer(Extension(root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    struct DummyBackend;
+
+    #[async_trait::async_trait]
+    impl fcode_core::ModelBackend for DummyBackend {
+        async fn complete(
+            &self,
+            _request: fcode_core::ModelRequest,
+        ) -> Result<fcode_core::ModelReply, fcode_core::CoreError> {
+            Ok(fcode_core::ModelReply {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+            })
+        }
+
+        async fn step(
+            &self,
+            _request: fcode_core::ModelRequest,
+        ) -> Result<fcode_core::ModelStep, fcode_core::CoreError> {
+            Ok(fcode_core::ModelStep {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+                calls: Vec::new(),
+            })
+        }
+    }
+
+    fn test_state(dir: &FsPath) -> Arc<DaemonState> {
+        let engine = fcode_core::SessionEngine::open(
+            dir.join("plugins-test.sqlite3"),
+            Arc::new(DummyBackend),
+        )
+        .expect("open test engine");
+        Arc::new(DaemonState::new(engine))
+    }
+
+    async fn json_response(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn get_plugins_returns_full_overview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = router().with_state(test_state(tmp.path()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/plugins")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+        for key in [
+            "snapshot",
+            "commands",
+            "tools",
+            "triggers",
+            "mcp_bridges",
+            "ui_schemas",
+            "services",
+        ] {
+            assert!(body.get(key).is_some(), "missing key: {key}");
+        }
+        assert!(body["snapshot"]["plugins"].as_array().is_some());
+    }
+
+    #[tokio::test]
+    async fn create_then_enable_disable_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = router_with_root(tmp.path().to_path_buf()).with_state(test_state(tmp.path()));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/create")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"demo","template":"statusline"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["ok"], json!(true));
+        assert!(body.get("path").is_some());
+        assert!(tmp.path().join("demo").exists());
+
+        for action in ["enable", "disable"] {
+            let uri = format!("/api/v1/plugins/demo/{action}");
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (status, body) = json_response(response).await;
+            assert_eq!(status, StatusCode::OK, "body: {body}");
+            assert_eq!(body["ok"], json!(true));
+            assert!(body.get("snapshot").is_some());
+        }
+
+        // The scaffolded manifest must remain on disk after the lifecycle.
+        assert!(tmp.path().join("demo").join("fcode-plugin.toml").is_file());
+    }
+}

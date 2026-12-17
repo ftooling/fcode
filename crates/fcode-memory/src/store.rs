@@ -1,0 +1,1347 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! SQLite WAL store for session summaries and the append-only journal.
+
+use std::path::Path;
+use std::sync::Once;
+use std::time::Duration;
+
+use fcode_protocol::{EventId, SessionEvent, SessionId, SessionStatus, SessionSummary, TurnId};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+
+use crate::error::MemoryError;
+use crate::text::{fts_query, searchable_text};
+
+/// Current schema version.
+pub const SCHEMA_VERSION: i64 = 4;
+
+/// Embedding dimension used by the sqlite-vec index.
+pub const EMBEDDING_DIM: usize = 384;
+
+/// Reciprocal-rank-fusion smoothing constant.
+pub const RRF_K: u32 = 60;
+
+/// One FTS hit with its BM25 rank (lower is better).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SearchHit {
+    /// Matching event.
+    pub event: SessionEvent,
+    /// SQLite `bm25` rank.
+    pub rank: f64,
+}
+
+/// SQLite-backed session store.
+#[derive(Debug)]
+pub struct MemoryStore {
+    pub(crate) conn: Connection,
+}
+
+impl MemoryStore {
+    /// Open a file-backed store, enable WAL, and migrate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error or a migration failure.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, MemoryError> {
+        register_sqlite_vec();
+        let conn = Connection::open(path)?;
+        let store = Self { conn };
+        store.configure()?;
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// Open an in-memory store for tests. WAL is reported as `memory` by
+    /// SQLite; the same migrations and pragmas are applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error or a migration failure.
+    pub fn open_in_memory() -> Result<Self, MemoryError> {
+        register_sqlite_vec();
+        let conn = Connection::open_in_memory()?;
+        let store = Self { conn };
+        store.configure()?;
+        store.migrate()?;
+        Ok(store)
+    }
+
+    fn configure(&self) -> Result<(), MemoryError> {
+        self.conn.busy_timeout(Duration::from_secs(5))?;
+        let _mode: String = self
+            .conn
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        self.conn.pragma_update(None, "synchronous", "NORMAL")?;
+        self.conn.pragma_update(None, "foreign_keys", "ON")?;
+        self.conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
+        Ok(())
+    }
+
+    fn migrate(&self) -> Result<(), MemoryError> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        if version < 1 {
+            let transaction = self.conn.unchecked_transaction()?;
+            transaction.execute_batch(MIGRATION_001)?;
+            transaction.pragma_update(None, "user_version", 1)?;
+            transaction.commit()?;
+        }
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 2 {
+            let transaction = self.conn.unchecked_transaction()?;
+            transaction.execute_batch(MIGRATION_002)?;
+            transaction.pragma_update(None, "user_version", 2)?;
+            transaction.commit()?;
+        }
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 3 {
+            let transaction = self.conn.unchecked_transaction()?;
+            transaction.execute_batch(MIGRATION_003)?;
+            transaction.pragma_update(None, "user_version", 3)?;
+            transaction.commit()?;
+        }
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 4 {
+            let transaction = self.conn.unchecked_transaction()?;
+            transaction.execute_batch(MIGRATION_004)?;
+            transaction.pragma_update(None, "user_version", 4)?;
+            transaction.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Current `journal_mode` pragma value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error.
+    pub fn journal_mode(&self) -> Result<String, MemoryError> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))?)
+    }
+
+    /// Current schema version.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error.
+    pub fn schema_version(&self) -> Result<i64, MemoryError> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
+    /// Insert or update a session summary.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite or JSON error.
+    pub fn upsert_session(&self, summary: &SessionSummary) -> Result<(), MemoryError> {
+        let status = serde_json::to_string(&summary.status)?;
+        self.conn.execute(
+            "INSERT INTO sessions
+                (id, title, cwd, model, status, created_at, updated_at, last_seq,
+                 event_count, parent_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                cwd = excluded.cwd,
+                model = excluded.model,
+                status = excluded.status,
+                updated_at = excluded.updated_at,
+                last_seq = MAX(sessions.last_seq, excluded.last_seq),
+                event_count = MAX(sessions.event_count, excluded.event_count),
+                parent_id = COALESCE(sessions.parent_id, excluded.parent_id)",
+            params![
+                summary.id.to_string(),
+                summary.title,
+                summary.cwd,
+                summary.model,
+                status,
+                summary.created_at.to_string(),
+                summary.updated_at.to_string(),
+                summary.last_seq.cast_signed(),
+                summary.event_count.cast_signed(),
+                summary.parent_id.map(|id| id.to_string()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load one session summary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::SessionNotFound`] or a SQLite/JSON error.
+    pub fn session(&self, session_id: SessionId) -> Result<SessionSummary, MemoryError> {
+        self.conn
+            .query_row(
+                "SELECT id, title, cwd, model, status, created_at, updated_at, last_seq,
+                        event_count, parent_id
+                 FROM sessions WHERE id = ?1",
+                [session_id.to_string()],
+                row_to_summary,
+            )
+            .optional()?
+            .ok_or_else(|| MemoryError::SessionNotFound(session_id.to_string()))
+    }
+
+    /// List sessions, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite or JSON error.
+    pub fn list_sessions(&self, limit: u32) -> Result<Vec<SessionSummary>, MemoryError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, title, cwd, model, status, created_at, updated_at, last_seq,
+                    event_count, parent_id
+             FROM sessions ORDER BY updated_at DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit.cast_signed()], row_to_summary)?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            sessions.push(row?);
+        }
+        Ok(sessions)
+    }
+
+    /// Append one event and its FTS projection atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::SessionNotFound`] for an unknown session and
+    /// [`MemoryError::EventConflict`] for a duplicate id or sequence.
+    pub fn append_event(&self, event: &SessionEvent) -> Result<(), MemoryError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let exists: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+            [event.session_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            return Err(MemoryError::SessionNotFound(event.session_id.to_string()));
+        }
+        let kind_json = serde_json::to_string(&event.kind)?;
+        let inserted = transaction.execute(
+            "INSERT INTO events
+                (id, session_id, seq, at, schema_version, kind_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                event.id.to_string(),
+                event.session_id.to_string(),
+                event.seq.cast_signed(),
+                event.at.to_string(),
+                event.schema_version.cast_signed(),
+                kind_json,
+            ],
+        );
+        match inserted {
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == ErrorCode::ConstraintViolation =>
+            {
+                return Err(MemoryError::EventConflict(format!(
+                    "session {} seq {} already exists",
+                    event.session_id, event.seq
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        transaction.execute(
+            "INSERT INTO events_fts (event_id, session_id, text) VALUES (?1, ?2, ?3)",
+            params![
+                event.id.to_string(),
+                event.session_id.to_string(),
+                searchable_text(event),
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE sessions
+             SET last_seq = MAX(last_seq, ?2), updated_at = ?3
+             WHERE id = ?1",
+            params![
+                event.session_id.to_string(),
+                event.seq.cast_signed(),
+                event.at.to_string(),
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Insert a new session and its first event in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::EventConflict`] for duplicate ids/sequences and a
+    /// SQLite/JSON error otherwise. Nothing is committed on failure.
+    pub fn insert_session_and_event(
+        &self,
+        summary: &SessionSummary,
+        event: &SessionEvent,
+    ) -> Result<(), MemoryError> {
+        if event.session_id != summary.id || event.seq != 1 {
+            return Err(MemoryError::InvalidData(
+                "first event must match the new session and start at seq 1".to_string(),
+            ));
+        }
+        let transaction = self.conn.unchecked_transaction()?;
+        let status = serde_json::to_string(&summary.status)?;
+        transaction.execute(
+            "INSERT INTO sessions
+                (id, title, cwd, model, status, created_at, updated_at, last_seq, event_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                summary.id.to_string(),
+                summary.title,
+                summary.cwd,
+                summary.model,
+                status,
+                summary.created_at.to_string(),
+                summary.updated_at.to_string(),
+                summary.last_seq.cast_signed(),
+                summary.event_count.cast_signed(),
+            ],
+        )?;
+        let kind_json = serde_json::to_string(&event.kind)?;
+        transaction.execute(
+            "INSERT INTO events
+                (id, session_id, seq, at, schema_version, kind_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                event.id.to_string(),
+                event.session_id.to_string(),
+                event.seq.cast_signed(),
+                event.at.to_string(),
+                event.schema_version.cast_signed(),
+                kind_json,
+            ],
+        )?;
+        transaction.execute(
+            "INSERT INTO events_fts (event_id, session_id, text) VALUES (?1, ?2, ?3)",
+            params![
+                event.id.to_string(),
+                event.session_id.to_string(),
+                searchable_text(event),
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Append several ordered events and persist the final session projection
+    /// in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::SessionNotFound`], [`MemoryError::EventConflict`],
+    /// or a SQLite/JSON error. Nothing is committed on failure.
+    pub fn append_events_and_summary(
+        &self,
+        events: &[SessionEvent],
+        summary: &SessionSummary,
+    ) -> Result<(), MemoryError> {
+        if events.is_empty() {
+            return Err(MemoryError::InvalidData(
+                "at least one event is required".to_string(),
+            ));
+        }
+        if events.iter().any(|event| event.session_id != summary.id) {
+            return Err(MemoryError::InvalidData(
+                "event and summary belong to different sessions".to_string(),
+            ));
+        }
+        let transaction = self.conn.unchecked_transaction()?;
+        let exists: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+            [summary.id.to_string()],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            return Err(MemoryError::SessionNotFound(summary.id.to_string()));
+        }
+        for event in events {
+            let kind_json = serde_json::to_string(&event.kind)?;
+            let inserted = transaction.execute(
+                "INSERT INTO events
+                    (id, session_id, seq, at, schema_version, kind_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    event.id.to_string(),
+                    event.session_id.to_string(),
+                    event.seq.cast_signed(),
+                    event.at.to_string(),
+                    event.schema_version.cast_signed(),
+                    kind_json,
+                ],
+            );
+            match inserted {
+                Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == ErrorCode::ConstraintViolation =>
+                {
+                    return Err(MemoryError::EventConflict(format!(
+                        "session {} seq {} already exists",
+                        event.session_id, event.seq
+                    )));
+                }
+                Err(error) => return Err(error.into()),
+            }
+            transaction.execute(
+                "INSERT INTO events_fts (event_id, session_id, text) VALUES (?1, ?2, ?3)",
+                params![
+                    event.id.to_string(),
+                    event.session_id.to_string(),
+                    searchable_text(event),
+                ],
+            )?;
+        }
+        let status = serde_json::to_string(&summary.status)?;
+        let updated = transaction.execute(
+            "UPDATE sessions
+             SET title = ?2, cwd = ?3, model = ?4, status = ?5, updated_at = ?6,
+                 last_seq = ?7, event_count = ?8
+             WHERE id = ?1",
+            params![
+                summary.id.to_string(),
+                summary.title,
+                summary.cwd,
+                summary.model,
+                status,
+                summary.updated_at.to_string(),
+                summary.last_seq.cast_signed(),
+                summary.event_count.cast_signed(),
+            ],
+        )?;
+        if updated != 1 {
+            return Err(MemoryError::SessionNotFound(summary.id.to_string()));
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Append one event and persist its session projection in a single
+    /// transaction.
+    ///
+    /// Unlike [`Self::append_event`], this sets the summary's status, sequence,
+    /// and event count exactly, so a crash cannot leave a committed turn event
+    /// with an idle projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::SessionNotFound`], [`MemoryError::EventConflict`],
+    /// or a SQLite/JSON error. Nothing is committed on failure.
+    pub fn append_event_and_summary(
+        &self,
+        event: &SessionEvent,
+        summary: &SessionSummary,
+    ) -> Result<(), MemoryError> {
+        if event.session_id != summary.id {
+            return Err(MemoryError::InvalidData(
+                "event and summary belong to different sessions".to_string(),
+            ));
+        }
+        let transaction = self.conn.unchecked_transaction()?;
+        let exists: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+            [event.session_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            return Err(MemoryError::SessionNotFound(event.session_id.to_string()));
+        }
+        let kind_json = serde_json::to_string(&event.kind)?;
+        let inserted = transaction.execute(
+            "INSERT INTO events
+                (id, session_id, seq, at, schema_version, kind_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                event.id.to_string(),
+                event.session_id.to_string(),
+                event.seq.cast_signed(),
+                event.at.to_string(),
+                event.schema_version.cast_signed(),
+                kind_json,
+            ],
+        );
+        match inserted {
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == ErrorCode::ConstraintViolation =>
+            {
+                return Err(MemoryError::EventConflict(format!(
+                    "session {} seq {} already exists",
+                    event.session_id, event.seq
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        transaction.execute(
+            "INSERT INTO events_fts (event_id, session_id, text) VALUES (?1, ?2, ?3)",
+            params![
+                event.id.to_string(),
+                event.session_id.to_string(),
+                searchable_text(event),
+            ],
+        )?;
+        let status = serde_json::to_string(&summary.status)?;
+        let updated = transaction.execute(
+            "UPDATE sessions
+             SET title = ?2, cwd = ?3, model = ?4, status = ?5, updated_at = ?6,
+                 last_seq = ?7, event_count = ?8
+             WHERE id = ?1",
+            params![
+                summary.id.to_string(),
+                summary.title,
+                summary.cwd,
+                summary.model,
+                status,
+                summary.updated_at.to_string(),
+                summary.last_seq.cast_signed(),
+                summary.event_count.cast_signed(),
+            ],
+        )?;
+        if updated != 1 {
+            return Err(MemoryError::SessionNotFound(summary.id.to_string()));
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Newest event in a session, without loading the whole journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite or schema error.
+    pub fn latest_event(&self, session_id: SessionId) -> Result<Option<SessionEvent>, MemoryError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, session_id, seq, at, schema_version, kind_json
+                 FROM events WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+                [session_id.to_string()],
+                row_to_event,
+            )
+            .optional()?)
+    }
+
+    /// Whether any event exists after `seq`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error.
+    pub fn has_events_after(&self, session_id: SessionId, seq: u64) -> Result<bool, MemoryError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND seq > ?2 LIMIT 1",
+            params![session_id.to_string(), seq.cast_signed()],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Most recent events, returned oldest-first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite or schema error.
+    pub fn recent_events(
+        &self,
+        session_id: SessionId,
+        limit: u32,
+    ) -> Result<Vec<SessionEvent>, MemoryError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, session_id, seq, at, schema_version, kind_json
+             FROM events WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(
+            params![session_id.to_string(), limit.cast_signed()],
+            row_to_event,
+        )?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        events.reverse();
+        Ok(events)
+    }
+
+    /// Load a contiguous journal window.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite or schema error.
+    pub fn load_events(
+        &self,
+        session_id: SessionId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<SessionEvent>, MemoryError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, session_id, seq, at, schema_version, kind_json
+             FROM events WHERE session_id = ?1 AND seq > ?2
+             ORDER BY seq ASC LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![
+                session_id.to_string(),
+                after_seq.cast_signed(),
+                limit.cast_signed()
+            ],
+            row_to_event,
+        )?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        Ok(events)
+    }
+
+    /// Full-text search across journal events.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite or schema error.
+    pub fn search(&self, query: &str, limit: u32) -> Result<Vec<SearchHit>, MemoryError> {
+        let Some(query) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let mut statement = self.conn.prepare(
+            "SELECT e.id, e.session_id, e.seq, e.at, e.schema_version, e.kind_json,
+                    bm25(events_fts) AS rank
+             FROM events_fts
+             JOIN events e ON e.id = events_fts.event_id
+             WHERE events_fts MATCH ?1
+             ORDER BY rank ASC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![query, limit.cast_signed()], |row| {
+            Ok(SearchHit {
+                event: row_to_event(row)?,
+                rank: row.get(6)?,
+            })
+        })?;
+        let mut hits = Vec::new();
+        for row in rows {
+            hits.push(row?);
+        }
+        Ok(hits)
+    }
+
+    /// The sqlite-vec extension version.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error.
+    pub fn vec_version(&self) -> Result<String, MemoryError> {
+        Ok(self
+            .conn
+            .query_row("SELECT vec_version()", [], |row| row.get(0))?)
+    }
+
+    /// Insert or replace one event embedding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::InvalidData`] for a wrong dimension, or a SQLite
+    /// error.
+    pub fn upsert_embedding(
+        &self,
+        event_id: EventId,
+        embedding: &[f32],
+    ) -> Result<(), MemoryError> {
+        if embedding.len() != EMBEDDING_DIM {
+            return Err(MemoryError::InvalidData(format!(
+                "embedding has {} dimensions, expected {EMBEDDING_DIM}",
+                embedding.len()
+            )));
+        }
+        let json = serde_json::to_string(embedding)?;
+        let transaction = self.conn.unchecked_transaction()?;
+        transaction.execute(
+            "DELETE FROM memory_vectors WHERE event_id = ?1",
+            [event_id.to_string()],
+        )?;
+        transaction.execute(
+            "INSERT INTO memory_vectors (event_id, embedding) VALUES (?1, ?2)",
+            params![event_id.to_string(), json],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Nearest-neighbor search through sqlite-vec.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::InvalidData`] for a wrong dimension, or a SQLite
+    /// error.
+    pub fn vector_search(
+        &self,
+        embedding: &[f32],
+        limit: u32,
+    ) -> Result<Vec<VectorHit>, MemoryError> {
+        if embedding.len() != EMBEDDING_DIM {
+            return Err(MemoryError::InvalidData(format!(
+                "query embedding has {} dimensions, expected {EMBEDDING_DIM}",
+                embedding.len()
+            )));
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT event_id, distance FROM memory_vectors
+             WHERE embedding MATCH ?1 AND k = ?2
+             ORDER BY distance ASC",
+        )?;
+        let rows = statement.query_map(
+            params![serde_json::to_string(embedding)?, limit.cast_signed()],
+            |row| {
+                let event_id: String = row.get(0)?;
+                Ok(VectorHit {
+                    event_id: event_id.parse().map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?,
+                    distance: row.get(1)?,
+                })
+            },
+        )?;
+        let mut hits = Vec::new();
+        for row in rows {
+            hits.push(row?);
+        }
+        Ok(hits)
+    }
+
+    /// Combined FTS5 + sqlite-vec search with reciprocal-rank fusion (k=60).
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite or schema error.
+    pub fn hybrid_search(
+        &self,
+        query: &str,
+        embedding: &[f32],
+        limit: u32,
+    ) -> Result<Vec<HybridHit>, MemoryError> {
+        let candidate_limit = limit.saturating_mul(4).max(1);
+        let fts = self.search(query, candidate_limit)?;
+        let vectors = self.vector_search(embedding, candidate_limit)?;
+        let fts_ids: Vec<EventId> = fts.iter().map(|hit| hit.event.id).collect();
+        let vector_ids: Vec<EventId> = vectors.iter().map(|hit| hit.event_id).collect();
+        let fused = rrf_fuse(&fts_ids, &vector_ids, RRF_K, limit as usize);
+        let mut results = Vec::new();
+        for rank in fused {
+            results.push(HybridHit {
+                event: self.event(rank.event_id)?,
+                score: rank.score,
+                fts_rank: rank.fts_rank,
+                vector_rank: rank.vector_rank,
+            });
+        }
+        Ok(results)
+    }
+
+    /// Load one event by id.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite or schema error.
+    pub fn event(&self, event_id: EventId) -> Result<SessionEvent, MemoryError> {
+        self.conn
+            .query_row(
+                "SELECT id, session_id, seq, at, schema_version, kind_json
+                 FROM events WHERE id = ?1",
+                [event_id.to_string()],
+                row_to_event,
+            )
+            .optional()?
+            .ok_or_else(|| MemoryError::InvalidData(format!("event not found: {event_id}")))
+    }
+
+    /// Force a WAL checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error.
+    pub fn checkpoint(&self) -> Result<(), MemoryError> {
+        let _: (i64, i64, i64) =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+        Ok(())
+    }
+}
+
+/// One vector search hit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VectorHit {
+    /// Event id stored in the vector index.
+    pub event_id: EventId,
+    /// Cosine distance (lower is closer).
+    pub distance: f64,
+}
+
+/// One fused hybrid hit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HybridHit {
+    /// Matching event.
+    pub event: SessionEvent,
+    /// RRF score.
+    pub score: f64,
+    /// 1-based FTS rank, when present.
+    pub fts_rank: Option<u32>,
+    /// 1-based vector rank, when present.
+    pub vector_rank: Option<u32>,
+}
+
+/// One fused rank entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FusedRank {
+    /// Event id.
+    pub event_id: EventId,
+    /// RRF score.
+    pub score: f64,
+    /// 1-based FTS rank, when present.
+    pub fts_rank: Option<u32>,
+    /// 1-based vector rank, when present.
+    pub vector_rank: Option<u32>,
+}
+
+/// Reciprocal-rank fusion with the standard k constant.
+#[must_use]
+pub fn rrf_fuse(fts: &[EventId], vectors: &[EventId], k: u32, limit: usize) -> Vec<FusedRank> {
+    let mut fused: std::collections::BTreeMap<EventId, FusedRank> =
+        std::collections::BTreeMap::new();
+    for (index, event_id) in fts.iter().enumerate() {
+        let rank = (index + 1) as u32;
+        let entry = fused.entry(*event_id).or_insert(FusedRank {
+            event_id: *event_id,
+            score: 0.0,
+            fts_rank: None,
+            vector_rank: None,
+        });
+        entry.score += 1.0 / f64::from(k + rank);
+        entry.fts_rank = Some(rank);
+    }
+    for (index, event_id) in vectors.iter().enumerate() {
+        let rank = (index + 1) as u32;
+        let entry = fused.entry(*event_id).or_insert(FusedRank {
+            event_id: *event_id,
+            score: 0.0,
+            fts_rank: None,
+            vector_rank: None,
+        });
+        entry.score += 1.0 / f64::from(k + rank);
+        entry.vector_rank = Some(rank);
+    }
+    let mut ranked: Vec<FusedRank> = fused.into_values().collect();
+    ranked.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.event_id.cmp(&right.event_id))
+    });
+    ranked.truncate(limit);
+    ranked
+}
+
+fn register_sqlite_vec() {
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        // SAFETY: `sqlite3_vec_init` is the sqlite-vec extension entry point
+        // linked into this binary by the `sqlite-vec` crate. Registration is
+        // process-wide, idempotent, and required before creating `vec0`
+        // virtual tables. This is the only unsafe call in the crate.
+        type ExtensionInit = unsafe extern "C" fn(
+            *mut rusqlite::ffi::sqlite3,
+            *mut *mut std::os::raw::c_char,
+            *const rusqlite::ffi::sqlite3_api_routines,
+        ) -> std::os::raw::c_int;
+        unsafe {
+            rusqlite::ffi::sqlite3_auto_extension(Some(std::mem::transmute::<
+                *const (),
+                ExtensionInit,
+            >(
+                sqlite_vec::sqlite3_vec_init as *const (),
+            )));
+        }
+    });
+}
+
+fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+    let status_json: String = row.get(4)?;
+    let status: SessionStatus = serde_json::from_str(&status_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let created_at: String = row.get(5)?;
+    let updated_at: String = row.get(6)?;
+    let parent_id: Option<String> = row.get(9)?;
+    Ok(SessionSummary {
+        id: parse_column(row, 0)?,
+        parent_id: parent_id
+            .map(|value| {
+                value.parse().map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        9,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .transpose()?,
+        title: row.get(1)?,
+        cwd: row.get(2)?,
+        model: row.get(3)?,
+        status,
+        created_at: parse_timestamp(&created_at, 5)?,
+        updated_at: parse_timestamp(&updated_at, 6)?,
+        last_seq: row.get::<_, i64>(7)?.cast_unsigned(),
+        event_count: row.get::<_, i64>(8)?.cast_unsigned(),
+    })
+}
+
+fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionEvent> {
+    let kind_json: String = row.get(5)?;
+    let kind = serde_json::from_str(&kind_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let at: String = row.get(3)?;
+    Ok(SessionEvent {
+        id: parse_column(row, 0)?,
+        session_id: parse_column(row, 1)?,
+        seq: row.get::<_, i64>(2)?.cast_unsigned(),
+        at: parse_timestamp(&at, 3)?,
+        schema_version: row.get::<_, i64>(4)? as u32,
+        kind,
+    })
+}
+
+fn parse_column<T: std::str::FromStr>(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<T>
+where
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    let value: String = row.get(index)?;
+    value.parse().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+fn parse_timestamp(value: &str, index: usize) -> rusqlite::Result<jiff::Timestamp> {
+    value.parse().map_err(|error: jiff::Error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+const MIGRATION_001: &str = r"
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY NOT NULL,
+    title TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    model TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_seq INTEGER NOT NULL DEFAULT 0,
+    event_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    kind_json TEXT NOT NULL,
+    UNIQUE(session_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS events_session_seq ON events(session_id, seq);
+CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+    event_id UNINDEXED,
+    session_id UNINDEXED,
+    text,
+    tokenize = 'unicode61'
+);
+";
+
+const MIGRATION_002: &str = r"
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_vectors USING vec0(
+    event_id TEXT PRIMARY KEY,
+    embedding float[384]
+);
+";
+
+const MIGRATION_003: &str = r"
+CREATE TABLE IF NOT EXISTS memory_items (
+    id TEXT PRIMARY KEY NOT NULL,
+    layer TEXT NOT NULL,
+    content TEXT NOT NULL,
+    source_event_id TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS memory_items_layer ON memory_items(layer, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS memory_oplog (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    op TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    layer TEXT,
+    payload_json TEXT NOT NULL,
+    at TEXT NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS memory_oplog_no_update
+BEFORE UPDATE ON memory_oplog
+BEGIN
+    SELECT RAISE(ABORT, 'memory_oplog is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_oplog_no_delete
+BEFORE DELETE ON memory_oplog
+BEGIN
+    SELECT RAISE(ABORT, 'memory_oplog is append-only');
+END;
+
+CREATE TABLE IF NOT EXISTS memory_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    up_to_oplog_seq INTEGER NOT NULL,
+    item_count INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS memory_snapshots_no_update
+BEFORE UPDATE ON memory_snapshots
+BEGIN
+    SELECT RAISE(ABORT, 'memory snapshots are frozen');
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_snapshots_no_delete
+BEFORE DELETE ON memory_snapshots
+BEGIN
+    SELECT RAISE(ABORT, 'memory snapshots are frozen');
+END;
+";
+
+const MIGRATION_004: &str = r"
+ALTER TABLE sessions ADD COLUMN parent_id TEXT;
+";
+
+/// Build a summary for tests and the daemon.
+#[must_use]
+pub fn new_summary(
+    title: impl Into<String>,
+    cwd: impl Into<String>,
+    model: impl Into<String>,
+) -> SessionSummary {
+    let now = jiff::Timestamp::now();
+    SessionSummary {
+        id: SessionId::new(),
+        parent_id: None,
+        title: title.into(),
+        cwd: cwd.into(),
+        model: model.into(),
+        status: SessionStatus::Active,
+        created_at: now,
+        updated_at: now,
+        last_seq: 0,
+        event_count: 0,
+    }
+}
+
+/// Build a user-message event for tests and daemon helpers.
+#[must_use]
+pub fn user_event(session_id: SessionId, seq: u64, text: impl Into<String>) -> SessionEvent {
+    SessionEvent::new(
+        session_id,
+        seq,
+        fcode_protocol::SessionEventKind::UserMessage {
+            turn_id: TurnId::new(),
+            text: text.into(),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store() -> (tempfile::TempDir, MemoryStore) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = MemoryStore::open(dir.path().join("fcode.sqlite3")).expect("store");
+        (dir, store)
+    }
+
+    #[test]
+    fn migrations_enable_wal_and_fts5() {
+        let (_dir, store) = temp_store();
+        assert_eq!(store.journal_mode().expect("journal mode"), "wal");
+        assert_eq!(
+            store.schema_version().expect("schema version"),
+            SCHEMA_VERSION
+        );
+        let fts: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM events_fts", [], |row| row.get(0))
+            .expect("fts5 table");
+        assert_eq!(fts, 0);
+        assert!(
+            store
+                .vec_version()
+                .expect("sqlite-vec version")
+                .starts_with('v')
+        );
+    }
+
+    #[test]
+    fn session_upsert_round_trips_and_lists_newest_first() {
+        let (_dir, store) = temp_store();
+        let first = new_summary("first", "/one", "mock-provider/a");
+        let mut second = new_summary("second", "/two", "mock-provider/b");
+        second.status = SessionStatus::Idle;
+        second.updated_at = first.updated_at + jiff::SignedDuration::from_secs(5);
+        store.upsert_session(&first).expect("first");
+        store.upsert_session(&second).expect("second");
+
+        let loaded = store.session(second.id).expect("load");
+        assert_eq!(loaded, second);
+        let listed = store.list_sessions(10).expect("list");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, second.id);
+
+        let mut updated = first.clone();
+        updated.title = "renamed".to_string();
+        updated.last_seq = 7;
+        store.upsert_session(&updated).expect("update");
+        assert_eq!(store.session(first.id).expect("first").title, "renamed");
+        assert!(matches!(
+            store.session(SessionId::new()),
+            Err(MemoryError::SessionNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn events_round_trip_and_conflicts_are_rejected() {
+        let (_dir, store) = temp_store();
+        let summary = new_summary("journal", "/repo", "mock-provider/model");
+        store.upsert_session(&summary).expect("session");
+        let first = user_event(summary.id, 1, "find the memory leak");
+        let second = SessionEvent::new(
+            summary.id,
+            2,
+            fcode_protocol::SessionEventKind::AssistantMessage {
+                turn_id: TurnId::new(),
+                text: "use the profiler".to_string(),
+                reasoning: Some("heap grows".to_string()),
+                model: "mock-provider/model".to_string(),
+                usage: None,
+            },
+        );
+        store.append_event(&first).expect("first");
+        store.append_event(&second).expect("second");
+        let loaded = store.load_events(summary.id, 0, 10).expect("load");
+        assert_eq!(loaded, vec![first.clone(), second]);
+        assert_eq!(
+            store.load_events(summary.id, 1, 10).expect("after").len(),
+            1
+        );
+        assert_eq!(store.session(summary.id).expect("summary").last_seq, 2);
+
+        assert!(matches!(
+            store.append_event(&first),
+            Err(MemoryError::EventConflict(_))
+        ));
+        assert!(matches!(
+            store.append_event(&user_event(SessionId::new(), 1, "orphan")),
+            Err(MemoryError::SessionNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn fts5_search_finds_events_and_quotes_special_terms() {
+        let (_dir, store) = temp_store();
+        let summary = new_summary("search", "/repo", "mock-provider/model");
+        store.upsert_session(&summary).expect("session");
+        store
+            .append_event(&user_event(summary.id, 1, "find the memory leak"))
+            .expect("user");
+        let tool = SessionEvent::new(
+            summary.id,
+            2,
+            fcode_protocol::SessionEventKind::ToolCallCompleted {
+                turn_id: TurnId::new(),
+                call_id: fcode_protocol::ToolCallId::new(),
+                ok: true,
+                output: "valgrind reports no heap growth".to_string(),
+                duration_ms: 12,
+            },
+        );
+        store.append_event(&tool).expect("tool");
+
+        let hits = store.search("memory", 10).expect("search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].event.seq, 1);
+        let hits = store.search("valgrind", 10).expect("search tool");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].event.id, tool.id);
+        assert!(store.search("a\"b", 10).expect("quoted").is_empty());
+        assert!(store.search("   ", 10).expect("empty").is_empty());
+        assert!(store.search("memory", 0).expect("zero").is_empty());
+    }
+
+    fn unit_vector(index: usize) -> Vec<f32> {
+        let mut embedding = vec![0.0; EMBEDDING_DIM];
+        embedding[index] = 1.0;
+        embedding
+    }
+
+    #[test]
+    fn vector_index_returns_nearest_event_and_rejects_wrong_dimensions() {
+        let (_dir, store) = temp_store();
+        let summary = new_summary("vectors", "/repo", "mock-provider/model");
+        store.upsert_session(&summary).expect("session");
+        let first = user_event(summary.id, 1, "first memory");
+        let second = user_event(summary.id, 2, "second memory");
+        store.append_event(&first).expect("first");
+        store.append_event(&second).expect("second");
+        store
+            .upsert_embedding(first.id, &unit_vector(0))
+            .expect("first embedding");
+        store
+            .upsert_embedding(second.id, &unit_vector(1))
+            .expect("second embedding");
+        // Replacing the same event must not duplicate it.
+        store
+            .upsert_embedding(second.id, &unit_vector(1))
+            .expect("replace embedding");
+
+        let hits = store.vector_search(&unit_vector(0), 2).expect("search");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].event_id, first.id);
+        assert_eq!(hits[1].event_id, second.id);
+        assert!(matches!(
+            store.upsert_embedding(first.id, &[1.0, 0.0]),
+            Err(MemoryError::InvalidData(_))
+        ));
+        assert!(matches!(
+            store.vector_search(&[1.0], 2),
+            Err(MemoryError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn rrf_fusion_scores_overlap_higher_and_respects_limit() {
+        let a = EventId::new();
+        let b = EventId::new();
+        let c = EventId::new();
+        let fused = rrf_fuse(&[a, b], &[b, c], 60, 10);
+        assert_eq!(fused.len(), 3);
+        assert_eq!(fused[0].event_id, b);
+        assert_eq!(fused[0].fts_rank, Some(2));
+        assert_eq!(fused[0].vector_rank, Some(1));
+        assert_eq!(fused[1].event_id, a);
+        assert_eq!(fused[2].event_id, c);
+        let limited = rrf_fuse(&[a, b], &[b, c], 60, 1);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].event_id, b);
+    }
+
+    #[test]
+    fn hybrid_search_combines_fts_and_vector_ranks() {
+        let (_dir, store) = temp_store();
+        let summary = new_summary("hybrid", "/repo", "mock-provider/model");
+        store.upsert_session(&summary).expect("session");
+        let first = user_event(summary.id, 1, "memory leak in the allocator");
+        let second = user_event(summary.id, 2, "valgrind shows heap growth");
+        store.append_event(&first).expect("first");
+        store.append_event(&second).expect("second");
+        store
+            .upsert_embedding(first.id, &unit_vector(0))
+            .expect("first embedding");
+        store
+            .upsert_embedding(second.id, &unit_vector(1))
+            .expect("second embedding");
+
+        let hits = store
+            .hybrid_search("memory", &unit_vector(0), 10)
+            .expect("hybrid");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].event.id, first.id);
+        assert_eq!(hits[0].fts_rank, Some(1));
+        assert_eq!(hits[0].vector_rank, Some(1));
+        assert_eq!(hits[1].event.id, second.id);
+        assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn reopen_persists_events_and_search_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fcode.sqlite3");
+        let session_id;
+        {
+            let store = MemoryStore::open(&path).expect("open");
+            let summary = new_summary("persist", "/repo", "mock-provider/model");
+            session_id = summary.id;
+            store.upsert_session(&summary).expect("session");
+            store
+                .append_event(&user_event(summary.id, 1, "durable wal memory"))
+                .expect("event");
+            store.checkpoint().expect("checkpoint");
+        }
+        let store = MemoryStore::open(&path).expect("reopen");
+        assert_eq!(
+            store.load_events(session_id, 0, 10).expect("events").len(),
+            1
+        );
+        assert_eq!(store.search("durable", 10).expect("search")[0].event.seq, 1);
+    }
+
+    #[test]
+    fn assistant_message_reasoning_is_searchable_and_round_trips() {
+        let (_dir, store) = temp_store();
+        let summary = new_summary("reasoning", "/repo", "mock-provider/mock-model");
+        store.upsert_session(&summary).expect("session");
+        let event = SessionEvent::new(
+            summary.id,
+            1,
+            fcode_protocol::SessionEventKind::AssistantMessage {
+                turn_id: TurnId::new(),
+                text: "answer".to_string(),
+                reasoning: Some("hidden chain".to_string()),
+                model: "mock-provider/mock-model".to_string(),
+                usage: None,
+            },
+        );
+        store.append_event(&event).expect("event");
+        assert_eq!(store.search("hidden", 10).expect("search")[0].event, event);
+        let loaded = store.load_events(summary.id, 0, 1).expect("load");
+        assert_eq!(loaded[0], event);
+    }
+}

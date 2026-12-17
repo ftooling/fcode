@@ -1,0 +1,665 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Server-Sent Events parser and OpenAI streaming-chunk merger.
+//!
+//! Gateways may answer with `text/event-stream` even when the request omits
+//! `stream: true`. The driver calls this module whenever the response looks
+//! like SSE and returns one merged [`ChatResponse`] to the caller.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+
+use crate::error::ProviderError;
+use crate::wire::{ChatChoice, ChatMessage, ChatResponse, ChatRole, ToolCall, Usage};
+
+/// SSE media type.
+pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
+/// OpenAI terminator frame.
+pub const SSE_DONE: &str = "[DONE]";
+
+/// One dispatched SSE event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseEvent {
+    /// Optional `event:` name.
+    pub event: Option<String>,
+    /// Optional `id:` value.
+    pub id: Option<String>,
+    /// Joined `data:` lines.
+    pub data: String,
+}
+
+/// Parse an SSE byte stream. Invalid UTF-8 is rejected by the caller.
+#[must_use]
+pub fn parse_sse(input: &str) -> Vec<SseEvent> {
+    let mut events = Vec::new();
+    let mut data = Vec::new();
+    let mut event = None;
+    let mut id = None;
+
+    for raw_line in input.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            if !data.is_empty() {
+                events.push(SseEvent {
+                    event: event.take(),
+                    id: id.take(),
+                    data: data.join("\n"),
+                });
+                data.clear();
+            }
+            event = None;
+            id = None;
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        let (field, raw_value) = line.split_once(':').unwrap_or((line, ""));
+        let value = raw_value.strip_prefix(' ').unwrap_or(raw_value);
+        match field {
+            "data" => data.push(value.to_string()),
+            "event" => event = Some(value.to_string()),
+            "id" => id = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    if !data.is_empty() {
+        events.push(SseEvent {
+            event,
+            id,
+            data: data.join("\n"),
+        });
+    }
+    events
+}
+
+/// Whether a response should be decoded as SSE.
+#[must_use]
+pub fn is_event_stream(content_type: Option<&str>, body: &[u8]) -> bool {
+    if let Some(content_type) = content_type {
+        let media_type = content_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if media_type == SSE_CONTENT_TYPE {
+            return true;
+        }
+    }
+    let prefix = body
+        .iter()
+        .skip_while(|byte| byte.is_ascii_whitespace())
+        .take(6)
+        .copied()
+        .collect::<Vec<u8>>();
+    prefix.starts_with(b"data:") || prefix.starts_with(b"event:")
+}
+
+/// Merge an SSE body into one non-streaming chat response.
+///
+/// # Errors
+///
+/// Returns [`ProviderError::InvalidResponse`] for malformed JSON, an upstream
+/// error frame, or a stream that contains no completion chunks.
+pub fn merge_sse_chat(body: &str) -> Result<ChatResponse, ProviderError> {
+    let events = parse_sse(body);
+    let mut merger = ChunkMerger::default();
+    let mut saw_chunk = false;
+    let mut saw_done = false;
+    for event in events {
+        if let Some(name) = event.event.as_deref()
+            && name.eq_ignore_ascii_case("error")
+        {
+            return Err(ProviderError::InvalidResponse(
+                "SSE emitted a named error event".to_string(),
+            ));
+        }
+        let data = event.data.trim();
+        if data.is_empty() {
+            continue;
+        }
+        if data == SSE_DONE {
+            saw_done = true;
+            break;
+        }
+        let chunk: ChatChunk = serde_json::from_str(data).map_err(|_| {
+            ProviderError::InvalidResponse("SSE data is not a valid chat chunk".to_string())
+        })?;
+        if chunk.error.is_some() {
+            return Err(ProviderError::InvalidResponse(
+                "SSE emitted an error frame".to_string(),
+            ));
+        }
+        merger.merge(chunk);
+        saw_chunk = true;
+    }
+    if !saw_chunk {
+        return Err(ProviderError::InvalidResponse(
+            "SSE body contained no completion chunks".to_string(),
+        ));
+    }
+    merger.finish(saw_done)
+}
+
+#[derive(Debug, Default)]
+struct ChunkMerger {
+    id: Option<String>,
+    model: Option<String>,
+    model_conflict: bool,
+    created: Option<i64>,
+    usage: Option<Usage>,
+    choices: BTreeMap<u32, PartialChoice>,
+}
+
+#[derive(Debug, Default)]
+struct PartialChoice {
+    role: Option<ChatRole>,
+    content: String,
+    reasoning: String,
+    reasoning_seen: bool,
+    tool_calls: BTreeMap<u32, PartialToolCall>,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct PartialToolCall {
+    id: String,
+    kind: String,
+    name: String,
+    arguments: String,
+}
+
+impl PartialToolCall {
+    fn finish(self) -> ToolCall {
+        ToolCall {
+            id: self.id,
+            kind: if self.kind.is_empty() {
+                "function".to_string()
+            } else {
+                self.kind
+            },
+            function: crate::wire::FunctionCall {
+                name: self.name,
+                arguments: self.arguments,
+            },
+        }
+    }
+}
+
+impl ChunkMerger {
+    fn merge(&mut self, chunk: ChatChunk) {
+        if chunk.id.is_some() {
+            self.id = chunk.id;
+        }
+        if let Some(model) = chunk.model.filter(|model| !model.is_empty()) {
+            match &self.model {
+                Some(existing) if existing != &model => self.model_conflict = true,
+                None => self.model = Some(model),
+                Some(_) => {}
+            }
+        }
+        if chunk.created.is_some() {
+            self.created = chunk.created;
+        }
+        if chunk.usage.is_some() {
+            self.usage = chunk.usage;
+        }
+        for choice in chunk.choices {
+            let partial = self.choices.entry(choice.index).or_default();
+            if let Some(delta) = choice.delta {
+                if delta.role.is_some() {
+                    partial.role = delta.role;
+                }
+                if let Some(content) = delta.content {
+                    append_fragment(&mut partial.content, &content);
+                }
+                if let Some(reasoning) = delta.reasoning_content {
+                    partial.reasoning_seen = true;
+                    append_fragment(&mut partial.reasoning, &reasoning);
+                }
+                for (fallback_index, tool_call) in delta.tool_calls.into_iter().enumerate() {
+                    let index = tool_call.index.unwrap_or(fallback_index as u32);
+                    let partial_call = partial.tool_calls.entry(index).or_default();
+                    if let Some(id) = tool_call.id {
+                        append_fragment(&mut partial_call.id, &id);
+                    }
+                    if let Some(kind) = tool_call.kind {
+                        append_fragment(&mut partial_call.kind, &kind);
+                    }
+                    if let Some(function) = tool_call.function {
+                        if let Some(name) = function.name {
+                            append_fragment(&mut partial_call.name, &name);
+                        }
+                        if let Some(arguments) = &function.arguments {
+                            append_fragment(&mut partial_call.arguments, arguments);
+                        }
+                    }
+                }
+            }
+            if choice.finish_reason.is_some() {
+                partial.finish_reason = choice.finish_reason;
+            }
+        }
+    }
+
+    fn finish(self, saw_done: bool) -> Result<ChatResponse, ProviderError> {
+        if self.model_conflict {
+            return Err(ProviderError::InvalidResponse(
+                "SSE chunks reported conflicting models".to_string(),
+            ));
+        }
+        let model = self
+            .model
+            .filter(|model| !model.is_empty())
+            .ok_or_else(|| {
+                ProviderError::InvalidResponse("SSE chunks never reported a model".to_string())
+            })?;
+        if self.choices.is_empty() {
+            return Err(ProviderError::InvalidResponse(
+                "SSE chunks never reported a choice".to_string(),
+            ));
+        }
+        let choices = self
+            .choices
+            .into_iter()
+            .map(|(index, partial)| {
+                if !saw_done && partial.finish_reason.is_none() {
+                    return Err(ProviderError::InvalidResponse(
+                        "SSE stream ended before a completion signal".to_string(),
+                    ));
+                }
+                let mut tool_calls = Vec::new();
+                for partial_call in partial.tool_calls.into_values() {
+                    if partial_call.id.is_empty() || partial_call.name.is_empty() {
+                        return Err(ProviderError::InvalidResponse(
+                            "SSE stream left a tool call without an id or name".to_string(),
+                        ));
+                    }
+                    if serde_json::from_str::<serde_json::Value>(&partial_call.arguments).is_err() {
+                        return Err(ProviderError::InvalidResponse(
+                            "SSE tool call arguments are incomplete or invalid JSON".to_string(),
+                        ));
+                    }
+                    tool_calls.push(partial_call.finish());
+                }
+                Ok(ChatChoice {
+                    index,
+                    message: Some(ChatMessage {
+                        role: partial.role.unwrap_or(ChatRole::Assistant),
+                        content: if partial.content.is_empty() {
+                            None
+                        } else {
+                            Some(partial.content)
+                        },
+                        reasoning_content: if partial.reasoning_seen {
+                            Some(partial.reasoning)
+                        } else {
+                            None
+                        },
+                        tool_calls,
+                        tool_call_id: None,
+                        name: None,
+                    }),
+                    finish_reason: partial.finish_reason,
+                })
+            })
+            .collect::<Result<Vec<_>, ProviderError>>()?;
+        Ok(ChatResponse {
+            id: self.id,
+            model,
+            choices,
+            usage: self.usage,
+            created: self.created,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChunk {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    created: Option<i64>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    choices: Vec<ChunkChoice>,
+    #[serde(default)]
+    usage: Option<Usage>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChunkChoice {
+    #[serde(default)]
+    index: u32,
+    #[serde(default)]
+    delta: Option<ChatDelta>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatDelta {
+    #[serde(default, deserialize_with = "null_role")]
+    role: Option<ChatRole>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    tool_calls: Vec<ToolCallDelta>,
+}
+
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn null_role<'de, D>(deserializer: D) -> Result<Option<ChatRole>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| match value.as_str() {
+        "system" => Some(ChatRole::System),
+        "user" => Some(ChatRole::User),
+        "assistant" => Some(ChatRole::Assistant),
+        "tool" => Some(ChatRole::Tool),
+        _ => None,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolCallDelta {
+    #[serde(default)]
+    index: Option<u32>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    function: Option<FunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+fn append_fragment(target: &mut String, fragment: &str) {
+    if fragment.is_empty() {
+        return;
+    }
+    if target.is_empty() {
+        target.push_str(fragment);
+    } else if fragment == target {
+        // Some gateways repeat the complete value in every chunk.
+    } else if fragment.starts_with(target.as_str()) {
+        // A complete replay of a longer prefix replaces the partial value.
+        *target = fragment.to_string();
+    } else if target.ends_with(fragment) {
+        // A repeated tail fragment is a duplicate, not new content.
+    } else {
+        target.push_str(fragment);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_single_and_multi_line_data() {
+        let events =
+            parse_sse("event: message\ndata: {\"a\":1}\n\n: comment\ndata: line1\ndata: line2\n\n");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event.as_deref(), Some("message"));
+        assert_eq!(events[0].data, "{\"a\":1}");
+        assert_eq!(events[1].data, "line1\nline2");
+    }
+
+    #[test]
+    fn parse_handles_crlf_and_missing_final_blank_line() {
+        let events = parse_sse("data: one\r\n\r\ndata: two\r\n");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].data, "one");
+        assert_eq!(events[1].data, "two");
+    }
+
+    #[test]
+    fn detects_sse_by_content_type_or_body_prefix() {
+        assert!(is_event_stream(
+            Some("text/event-stream; charset=utf-8"),
+            b""
+        ));
+        assert!(is_event_stream(None, b"\n data: {}"));
+        assert!(!is_event_stream(Some("application/json"), br#"{"a":1}"#));
+    }
+
+    #[test]
+    fn merges_text_reasoning_and_tool_call_fragments() {
+        let body = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"opencode/iceman-free\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"think \",\"content\":\"Hel\"}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"opencode/iceman-free\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hard\",\"content\":\"lo\"}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"opencode/iceman-free\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"opencode/iceman-free\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"README.md\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let response = merge_sse_chat(body).expect("merge");
+        assert_eq!(response.id.as_deref(), Some("c1"));
+        assert_eq!(response.model, "opencode/iceman-free");
+        let message = response.first_message().expect("message");
+        assert_eq!(message.content.as_deref(), Some("Hello"));
+        assert_eq!(message.reasoning_content.as_deref(), Some("think hard"));
+        assert_eq!(message.tool_calls.len(), 1);
+        assert_eq!(message.tool_calls[0].function.name, "read_file");
+        assert_eq!(
+            message.tool_calls[0]
+                .arguments_json()
+                .expect("arguments json"),
+            serde_json::json!({"path": "README.md"})
+        );
+        assert_eq!(response.usage.expect("usage").total_tokens, 7);
+        assert_eq!(
+            response.choices[0].finish_reason.as_deref(),
+            Some("tool_calls")
+        );
+    }
+
+    #[test]
+    fn merges_multiple_choices_by_index() {
+        let body = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}},{\"index\":1,\"delta\":{\"content\":\"b\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let response = merge_sse_chat(body).expect("merge");
+        assert_eq!(response.choices.len(), 2);
+        assert_eq!(
+            response.choices[0]
+                .message
+                .as_ref()
+                .and_then(|message| message.content.as_deref()),
+            Some("a")
+        );
+        assert_eq!(
+            response.choices[1]
+                .message
+                .as_ref()
+                .and_then(|message| message.content.as_deref()),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn named_error_events_are_rejected_after_valid_content() {
+        let body = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            "event: error\ndata: {\"message\":\"authorization: Bearer secret\"}\n\n"
+        );
+        let error = merge_sse_chat(body).expect_err("named error");
+        assert!(matches!(error, ProviderError::InvalidResponse(_)));
+        assert!(!format!("{error}").contains("secret"));
+        assert!(!format!("{error:?}").contains("secret"));
+    }
+
+    #[test]
+    fn top_level_error_frames_are_rejected_without_echoing_the_body() {
+        let body = "data: {\"error\":{\"message\":\"authorization: Bearer secret\"}}\n\n";
+        let error = merge_sse_chat(body).expect_err("error frame");
+        assert!(matches!(error, ProviderError::InvalidResponse(_)));
+        assert!(!format!("{error}").contains("secret"));
+        assert!(!format!("{error:?}").contains("secret"));
+    }
+
+    #[test]
+    fn conflicting_models_are_rejected() {
+        let body = concat!(
+            "data: {\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
+            "data: {\"model\":\"model-b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(matches!(
+            merge_sse_chat(body),
+            Err(ProviderError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn truncated_streams_and_incomplete_tool_calls_are_rejected() {
+        let truncated = "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n";
+        assert!(matches!(
+            merge_sse_chat(truncated),
+            Err(ProviderError::InvalidResponse(_))
+        ));
+
+        let incomplete_tool = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(matches!(
+            merge_sse_chat(incomplete_tool),
+            Err(ProviderError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn fragmented_tool_call_identifiers_and_names_are_assembled() {
+        let body = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_\",\"function\":{\"name\":\"read_\",\"arguments\":\"{\\\"pa\"}},{\"index\":1,\"id\":\"call_\",\"function\":{\"name\":\"write_\",\"arguments\":\"{\\\"pa\"}}]}}]}\n\n",
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"1\",\"function\":{\"name\":\"file\",\"arguments\":\"th\\\":\\\"README.md\\\"}\"}},{\"index\":1,\"id\":\"2\",\"function\":{\"name\":\"file\",\"arguments\":\"th\\\":\\\"OUT.md\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let response = merge_sse_chat(body).expect("merge fragmented calls");
+        let message = response.first_message().expect("message");
+        assert_eq!(message.tool_calls.len(), 2);
+        assert_eq!(message.tool_calls[0].id, "call_1");
+        assert_eq!(message.tool_calls[0].function.name, "read_file");
+        assert_eq!(
+            message.tool_calls[0].arguments_json().expect("args"),
+            serde_json::json!({"path": "README.md"})
+        );
+        assert_eq!(message.tool_calls[1].id, "call_2");
+        assert_eq!(message.tool_calls[1].function.name, "write_file");
+    }
+
+    #[test]
+    fn null_tool_calls_and_usage_only_frames_merge() {
+        let body = concat!(
+            "data: {\"id\":\"x\",\"model\":\"mock-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"hi\",\"tool_calls\":null}}],\"usage\":null}\n\n",
+            "data: {\"id\":\"x\",\"model\":\"mock-model\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{\"role\":null,\"content\":\"hello\",\"tool_calls\":null}}],\"usage\":null}\n\n",
+            "data: {\"id\":\"x\",\"model\":\"mock-model\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let merged = merge_sse_chat(body).expect("merge");
+        let message = merged.first_message().expect("message");
+        assert_eq!(message.content.as_deref(), Some("hello"));
+        assert_eq!(message.reasoning_content.as_deref(), Some("hi"));
+        assert_eq!(merged.usage.expect("usage").total_tokens, 5);
+    }
+
+    #[test]
+    fn empty_reasoning_presence_is_preserved_on_the_next_turn() {
+        let body = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let response = merge_sse_chat(body).expect("merge");
+        let message = response.assistant_message().expect("assistant");
+        assert_eq!(message.reasoning_content.as_deref(), Some(""));
+        let json = serde_json::to_value(&message).expect("serialize");
+        assert_eq!(json["reasoning_content"], "");
+    }
+
+    #[test]
+    fn empty_or_malformed_streams_are_rejected() {
+        assert!(matches!(
+            merge_sse_chat("data: [DONE]\n\n"),
+            Err(ProviderError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            merge_sse_chat("data: not json\n\n"),
+            Err(ProviderError::InvalidResponse(_))
+        ));
+        let without_model = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n";
+        assert!(matches!(
+            merge_sse_chat(without_model),
+            Err(ProviderError::InvalidResponse(_))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod duplicate_fragment_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_full_content_and_tail_fragments_do_not_duplicate_text() {
+        let body = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let response = merge_sse_chat(body).expect("merge");
+        let message = response.assistant_message().expect("message");
+        assert_eq!(message.content.as_deref(), Some("Hello"));
+
+        let tail = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let response = merge_sse_chat(tail).expect("merge tail");
+        assert_eq!(
+            response
+                .assistant_message()
+                .expect("message")
+                .content
+                .as_deref(),
+            Some("Hello")
+        );
+    }
+
+    #[test]
+    fn duplicate_tool_call_arguments_remain_valid_json() {
+        let body = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]}}]}\n\n",
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let response = merge_sse_chat(body).expect("merge tool call");
+        let message = response.assistant_message().expect("message");
+        assert_eq!(message.tool_calls.len(), 1);
+        assert_eq!(message.tool_calls[0].function.arguments, "{\"path\":\"a\"}");
+    }
+}

@@ -1,0 +1,1481 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Event-sourced session-loop integration tests.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use fcode_core::{
+    CoreError, EngineNotification, ModelBackend, ModelReply, ModelRequest, ModelRole,
+    SessionEngine, StartSessionRequest, TurnStop,
+};
+use fcode_memory::{MemoryStore, new_summary};
+use fcode_protocol::{
+    EndReason, MAX_PROMPT_BYTES, SessionEvent, SessionEventKind, SessionId, SessionStatus,
+    TokenUsage, TurnId,
+};
+use tokio::sync::Notify;
+
+struct ScriptedBackend {
+    replies: Mutex<VecDeque<ModelReply>>,
+    requests: Mutex<Vec<ModelRequest>>,
+}
+
+impl ScriptedBackend {
+    fn new(replies: Vec<ModelReply>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into()),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn requests(&self) -> Vec<ModelRequest> {
+        self.requests.lock().expect("requests").clone()
+    }
+}
+
+#[async_trait]
+impl ModelBackend for ScriptedBackend {
+    async fn complete(&self, request: ModelRequest) -> Result<ModelReply, CoreError> {
+        self.requests.lock().expect("requests").push(request);
+        self.replies
+            .lock()
+            .expect("replies")
+            .pop_front()
+            .ok_or_else(|| CoreError::Backend("no scripted reply".into()))
+    }
+}
+
+struct FailingBackend;
+
+#[async_trait]
+impl ModelBackend for FailingBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Err(CoreError::Backend("provider unavailable".into()))
+    }
+}
+
+struct BlockingBackend {
+    started: Arc<Notify>,
+}
+
+#[async_trait]
+impl ModelBackend for BlockingBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        self.started.notify_waiters();
+        std::future::pending::<()>().await;
+        Ok(ModelReply {
+            text: "never".into(),
+            reasoning: None,
+            usage: None,
+        })
+    }
+}
+
+fn reply(text: &str) -> ModelReply {
+    ModelReply {
+        text: text.to_string(),
+        reasoning: Some("reasoning".to_string()),
+        usage: Some(TokenUsage {
+            input_tokens: 3,
+            output_tokens: 2,
+            reasoning_tokens: Some(1),
+        }),
+    }
+}
+
+fn request(dir: &std::path::Path) -> StartSessionRequest {
+    StartSessionRequest {
+        cwd: dir.display().to_string(),
+        model: "mock-alpha/model-fast".to_string(),
+        title: Some("test".to_string()),
+        prompt: None,
+    }
+}
+
+fn engine(dir: &std::path::Path, backend: Arc<dyn ModelBackend>) -> SessionEngine {
+    SessionEngine::open(dir.join("fcode.sqlite3"), backend).expect("engine")
+}
+
+#[tokio::test]
+async fn session_lifecycle_journals_prompt_and_reply_with_history() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = ScriptedBackend::new(vec![reply("first answer"), reply("second answer")]);
+    let engine = engine(dir.path(), backend.clone());
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    assert_eq!(started.summary.status, SessionStatus::Idle);
+    assert_eq!(started.summary.last_seq, 1);
+    assert_eq!(started.summary.event_count, 1);
+
+    let outcome = engine
+        .submit_prompt(started.summary.id, "first prompt".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(outcome.assistant_text.as_deref(), Some("first answer"));
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+    assert_eq!(snapshot.summary.last_seq, 3);
+    let kinds: Vec<&str> = snapshot
+        .events
+        .iter()
+        .map(|event| match &event.kind {
+            SessionEventKind::SessionStarted { .. } => "started",
+            SessionEventKind::UserMessage { .. } => "user",
+            SessionEventKind::AssistantMessage { text, usage, .. } => {
+                assert_eq!(text, "first answer");
+                assert_eq!(usage.expect("usage").reasoning_tokens, Some(1));
+                "assistant"
+            }
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, vec!["started", "user", "assistant"]);
+
+    let second = engine
+        .submit_prompt(started.summary.id, "second prompt".into())
+        .await
+        .expect("second prompt");
+    assert_eq!(second.assistant_text.as_deref(), Some("second answer"));
+    let requests = backend.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].history.is_empty());
+    assert_eq!(requests[1].history.len(), 2);
+    assert_eq!(requests[1].history[0].role, ModelRole::User);
+    assert_eq!(requests[1].history[0].text, "first prompt");
+    assert_eq!(requests[1].history[1].role, ModelRole::Assistant);
+    assert_eq!(
+        requests[1].history[1].reasoning.as_deref(),
+        Some("reasoning")
+    );
+}
+
+#[tokio::test]
+async fn overlapping_prompts_are_rejected_and_cancel_returns_to_idle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started_gate = Arc::new(Notify::new());
+    let backend = Arc::new(BlockingBackend {
+        started: Arc::clone(&started_gate),
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let id = started.summary.id;
+
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.submit_prompt(id, "slow".into()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), started_gate.notified())
+        .await
+        .expect("backend starts");
+    let busy = engine.submit_prompt(id, "overlap".into()).await;
+    assert!(matches!(busy, Err(CoreError::SessionBusy(_))));
+
+    assert!(engine.cancel_active_turn(id).is_some());
+    let outcome = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("turn finishes")
+        .expect("task");
+    let outcome = outcome.expect("cancel outcome");
+    assert_eq!(outcome.stop, TurnStop::Cancelled);
+    let snapshot = engine.snapshot(id).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+    assert!(matches!(
+        snapshot.events.last().expect("event").kind,
+        SessionEventKind::TurnCancelled { .. }
+    ));
+}
+
+#[tokio::test]
+async fn backend_errors_are_journaled_and_return_to_idle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), Arc::new(FailingBackend));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let error = engine
+        .submit_prompt(started.summary.id, "fail".into())
+        .await
+        .expect_err("backend failure");
+    assert!(error.to_string().contains("provider unavailable"));
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+    assert!(matches!(
+        snapshot.events.last().expect("event").kind,
+        SessionEventKind::Error { .. }
+    ));
+}
+
+#[tokio::test]
+async fn recovery_resumes_a_stale_active_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("fcode.sqlite3");
+    let id = SessionId::new();
+    let turn_id = TurnId::new();
+    {
+        let store = MemoryStore::open(&db).expect("store");
+        let mut summary = new_summary("stale", dir.path().display().to_string(), "model");
+        summary.id = id;
+        summary.status = SessionStatus::Active;
+        store.upsert_session(&summary).expect("summary");
+        let event = SessionEvent::new(
+            id,
+            1,
+            SessionEventKind::UserMessage {
+                turn_id,
+                text: "unfinished".into(),
+            },
+        );
+        store.append_event(&event).expect("event");
+    }
+    let engine = engine(dir.path(), ScriptedBackend::new(Vec::new()));
+    let snapshot = engine.snapshot(id).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+    assert_eq!(snapshot.summary.last_seq, 2);
+    match &snapshot.events.last().expect("resume").kind {
+        SessionEventKind::SessionResumed { from_seq } => assert_eq!(*from_seq, 1),
+        other => panic!("expected SessionResumed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn end_session_is_terminal_and_oversized_prompts_are_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), ScriptedBackend::new(Vec::new()));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let too_big = "x".repeat(MAX_PROMPT_BYTES + 1);
+    assert!(matches!(
+        engine.submit_prompt(started.summary.id, too_big).await,
+        Err(CoreError::InvalidRequest(_))
+    ));
+    engine
+        .end_session(started.summary.id, EndReason::Completed)
+        .expect("end");
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Ended);
+    assert!(matches!(
+        engine
+            .submit_prompt(started.summary.id, "after".into())
+            .await,
+        Err(CoreError::SessionClosed(_))
+    ));
+
+    let mut receiver = engine.subscribe();
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("second session");
+    let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("event timeout")
+        .expect("event");
+    match event {
+        EngineNotification::Event(update) => {
+            assert_eq!(update.summary.id, started.summary.id);
+            assert!(matches!(
+                update.event.kind,
+                SessionEventKind::SessionStarted { .. }
+            ));
+        }
+        other => panic!("unexpected notification: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn journal_has_one_exclusive_writer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("fcode.sqlite3");
+    let first = SessionEngine::open(&db, ScriptedBackend::new(Vec::new())).expect("first engine");
+    let second = SessionEngine::open(&db, ScriptedBackend::new(Vec::new()));
+    assert!(second.is_err(), "a second writer must be rejected");
+    drop(first);
+    SessionEngine::open(&db, ScriptedBackend::new(Vec::new())).expect("lock released");
+}
+
+#[tokio::test]
+async fn dropping_the_caller_future_does_not_leak_an_active_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started_gate = Arc::new(Notify::new());
+    let backend = Arc::new(BlockingBackend {
+        started: Arc::clone(&started_gate),
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let mut receiver = engine.subscribe();
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(started.summary.id, "detached".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), started_gate.notified())
+        .await
+        .expect("backend starts");
+    drop(running);
+    assert!(engine.cancel_active_turn(started.summary.id).is_some());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+        if matches!(
+            snapshot.events.last().map(|event| &event.kind),
+            Some(SessionEventKind::TurnCancelled { .. })
+        ) {
+            assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn did not finish"
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(20), receiver.recv()).await;
+    }
+}
+
+#[tokio::test]
+async fn oversized_backend_output_is_replaced_by_a_bounded_error_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = ScriptedBackend::new(vec![ModelReply {
+        text: "x".repeat(5 * 1024 * 1024),
+        reasoning: None,
+        usage: None,
+    }]);
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let error = engine
+        .submit_prompt(started.summary.id, "huge".into())
+        .await
+        .expect_err("frame limit");
+    assert!(matches!(error, CoreError::EventTooLarge(_)));
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+    assert!(matches!(
+        snapshot.events.last().expect("event").kind,
+        SessionEventKind::Error { .. }
+    ));
+}
+
+#[tokio::test]
+async fn ending_a_session_while_a_turn_runs_keeps_session_ended_last() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started_gate = Arc::new(Notify::new());
+    let backend = Arc::new(BlockingBackend {
+        started: Arc::clone(&started_gate),
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(started.summary.id, "running".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), started_gate.notified())
+        .await
+        .expect("backend starts");
+    engine
+        .end_session(started.summary.id, EndReason::DaemonShutdown)
+        .expect("end");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("turn ends")
+        .expect("task")
+        .expect("outcome");
+    assert_eq!(outcome.stop, TurnStop::Cancelled);
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Ended);
+    let mut kinds = snapshot.events.iter().rev().map(|event| &event.kind);
+    assert!(matches!(
+        kinds.next().expect("last"),
+        SessionEventKind::SessionEnded { .. }
+    ));
+    assert!(
+        matches!(
+            kinds.next().expect("cancel before end"),
+            SessionEventKind::TurnCancelled { .. }
+        ),
+        "a running turn must journal TurnCancelled before SessionEnded"
+    );
+}
+
+struct PanickingBackend;
+
+#[async_trait]
+impl ModelBackend for PanickingBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        panic!("backend panic");
+    }
+}
+
+#[tokio::test]
+async fn backend_panics_are_journaled_and_return_to_idle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), Arc::new(PanickingBackend));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let error = engine
+        .submit_prompt(started.summary.id, "panic".into())
+        .await
+        .expect_err("panic becomes backend error");
+    assert!(
+        error.to_string().contains("panicked"),
+        "unexpected: {error}"
+    );
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+    assert!(matches!(
+        snapshot.events.last().expect("event").kind,
+        SessionEventKind::Error { .. }
+    ));
+}
+
+#[tokio::test]
+async fn oversized_start_metadata_never_creates_a_ghost_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), ScriptedBackend::new(Vec::new()));
+    let mut oversized = request(dir.path());
+    oversized.title = Some("x".repeat(5 * 1024 * 1024));
+    let error = engine
+        .start_session(oversized)
+        .await
+        .expect_err("frame limit");
+    assert!(matches!(error, CoreError::EventTooLarge(_)));
+    assert!(engine.list_sessions(10).expect("list").is_empty());
+}
+
+#[tokio::test]
+async fn stale_active_projection_is_healed_before_the_next_prompt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("fcode.sqlite3");
+    let backend = ScriptedBackend::new(vec![reply("healed answer")]);
+    let engine = SessionEngine::open(&db, backend).expect("engine");
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+
+    {
+        let side = MemoryStore::open(&db).expect("side store");
+        let mut summary = side.session(started.summary.id).expect("summary");
+        summary.status = SessionStatus::Active;
+        side.upsert_session(&summary).expect("stale status");
+    }
+
+    let outcome = engine
+        .submit_prompt(started.summary.id, "after failure".into())
+        .await
+        .expect("prompt heals stale state");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+    assert!(
+        snapshot
+            .events
+            .iter()
+            .any(|event| matches!(event.kind, SessionEventKind::SessionResumed { .. }))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_journal_alias_cannot_bypass_the_writer_lock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("fcode.sqlite3");
+    let engine = SessionEngine::open(&db, ScriptedBackend::new(Vec::new())).expect("first");
+    let alias = dir.path().join("alias.sqlite3");
+    std::os::unix::fs::symlink(&db, &alias).expect("symlink");
+    assert!(SessionEngine::open(&alias, ScriptedBackend::new(Vec::new())).is_err());
+    drop(engine);
+    SessionEngine::open(&alias, ScriptedBackend::new(Vec::new())).expect("alias works after drop");
+}
+
+#[tokio::test]
+async fn explicit_cancel_followed_by_end_still_journals_cancellation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started_gate = Arc::new(Notify::new());
+    let backend = Arc::new(BlockingBackend {
+        started: Arc::clone(&started_gate),
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(started.summary.id, "cancel then end".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), started_gate.notified())
+        .await
+        .expect("backend starts");
+    assert!(engine.cancel_active_turn(started.summary.id).is_some());
+    engine
+        .end_session(started.summary.id, EndReason::DaemonShutdown)
+        .expect("end");
+    let _ = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("turn ends");
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    let kinds: Vec<&SessionEventKind> = snapshot.events.iter().map(|event| &event.kind).collect();
+    assert!(matches!(
+        kinds[kinds.len() - 2],
+        SessionEventKind::TurnCancelled { .. }
+    ));
+    assert!(matches!(
+        kinds[kinds.len() - 1],
+        SessionEventKind::SessionEnded { .. }
+    ));
+}
+
+struct ProbeTool {
+    engine: SessionEngine,
+    session_id: SessionId,
+    inspected: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl fcode_core::ToolDispatcher for ProbeTool {
+    async fn dispatch(&self, invocation: fcode_core::ToolInvocation) -> Result<String, CoreError> {
+        let pending = self
+            .engine
+            .pending_tool_calls(self.session_id)
+            .expect("pending");
+        assert!(
+            pending
+                .iter()
+                .any(|claim| claim.call_id == invocation.call_id),
+            "the claim must be journaled before dispatch"
+        );
+        self.inspected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok("probed".into())
+    }
+}
+
+struct PanickingTool;
+
+#[async_trait]
+impl fcode_core::ToolDispatcher for PanickingTool {
+    async fn dispatch(&self, _invocation: fcode_core::ToolInvocation) -> Result<String, CoreError> {
+        panic!("tool panic");
+    }
+}
+
+struct FailTool;
+
+#[async_trait]
+impl fcode_core::ToolDispatcher for FailTool {
+    async fn dispatch(&self, _invocation: fcode_core::ToolInvocation) -> Result<String, CoreError> {
+        Err(CoreError::Backend("tool failed".into()))
+    }
+}
+
+#[tokio::test]
+async fn write_ahead_claims_surround_tool_execution() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), ScriptedBackend::new(Vec::new()));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let turn_id = TurnId::new();
+    let inspected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let output = engine
+        .execute_tool(
+            started.summary.id,
+            turn_id,
+            "echo".into(),
+            serde_json::json!({"value": 7}),
+            Arc::new(ProbeTool {
+                engine: engine.clone(),
+                session_id: started.summary.id,
+                inspected: Arc::clone(&inspected),
+            }),
+        )
+        .await
+        .expect("execute");
+    assert_eq!(output, "probed");
+    assert!(inspected.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        engine
+            .pending_tool_calls(started.summary.id)
+            .expect("pending")
+            .is_empty()
+    );
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    let requested = snapshot
+        .events
+        .iter()
+        .position(|event| matches!(event.kind, SessionEventKind::ToolCallRequested { .. }))
+        .expect("requested");
+    let completed = snapshot
+        .events
+        .iter()
+        .position(|event| matches!(event.kind, SessionEventKind::ToolCallCompleted { .. }))
+        .expect("completed");
+    assert!(requested < completed, "claim must precede completion");
+}
+
+#[tokio::test]
+async fn panicking_dispatcher_journals_a_failed_completion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), ScriptedBackend::new(Vec::new()));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let error = engine
+        .execute_tool(
+            started.summary.id,
+            TurnId::new(),
+            "panic".into(),
+            serde_json::json!({}),
+            Arc::new(PanickingTool),
+        )
+        .await
+        .expect_err("panic becomes error");
+    assert!(
+        error.to_string().contains("panicked"),
+        "unexpected: {error}"
+    );
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    match &snapshot.events.last().expect("completion").kind {
+        SessionEventKind::ToolCallCompleted { ok, output, .. } => {
+            assert!(!ok);
+            assert!(output.contains("panicked"));
+        }
+        other => panic!("expected failed completion, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn failed_tool_calls_journal_a_failed_completion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), ScriptedBackend::new(Vec::new()));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let error = engine
+        .execute_tool(
+            started.summary.id,
+            TurnId::new(),
+            "fail".into(),
+            serde_json::json!({}),
+            Arc::new(FailTool),
+        )
+        .await
+        .expect_err("dispatcher failure");
+    assert!(error.to_string().contains("tool failed"));
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    match &snapshot.events.last().expect("completion").kind {
+        SessionEventKind::ToolCallCompleted { ok, output, .. } => {
+            assert!(!ok);
+            assert!(output.contains("tool failed"));
+        }
+        other => panic!("expected ToolCallCompleted, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn recovery_reconciles_orphaned_tool_claims_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("fcode.sqlite3");
+    let id = SessionId::new();
+    {
+        let store = MemoryStore::open(&db).expect("store");
+        let mut summary = new_summary("orphan", dir.path().display().to_string(), "model");
+        summary.id = id;
+        summary.status = SessionStatus::Idle;
+        summary.last_seq = 1;
+        summary.event_count = 1;
+        store.upsert_session(&summary).expect("summary");
+        let event = SessionEvent::new(
+            id,
+            1,
+            SessionEventKind::ToolCallRequested {
+                turn_id: TurnId::new(),
+                call_id: fcode_protocol::ToolCallId::new(),
+                provider_call_id: None,
+                reasoning: None,
+                tool: "edit".into(),
+                arguments: serde_json::json!({"path": "x"}),
+            },
+        );
+        store.append_event(&event).expect("claim");
+    }
+    let engine = SessionEngine::open(&db, ScriptedBackend::new(Vec::new())).expect("engine");
+    assert!(engine.pending_tool_calls(id).expect("pending").is_empty());
+    let snapshot = engine.snapshot(id).expect("snapshot");
+    let completions = snapshot
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                SessionEventKind::ToolCallCompleted { ok: false, .. }
+            )
+        })
+        .count();
+    assert_eq!(
+        completions, 1,
+        "recovery must synthesize exactly one completion"
+    );
+    assert!(matches!(
+        snapshot.events.last().expect("last").kind,
+        SessionEventKind::ToolCallCompleted { ok: false, .. }
+    ));
+    let count = snapshot.summary.event_count;
+    drop(engine);
+    let engine = SessionEngine::open(&db, ScriptedBackend::new(Vec::new())).expect("reopen");
+    let snapshot = engine.snapshot(id).expect("snapshot");
+    assert_eq!(
+        snapshot.summary.event_count, count,
+        "reconciliation is idempotent"
+    );
+}
+
+struct BlockingTool {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl fcode_core::ToolDispatcher for BlockingTool {
+    async fn dispatch(&self, _invocation: fcode_core::ToolInvocation) -> Result<String, CoreError> {
+        self.started.notify_waiters();
+        self.release.notified().await;
+        Ok("late result".into())
+    }
+}
+
+#[tokio::test]
+async fn end_session_resolves_in_flight_tool_claims_exactly_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), ScriptedBackend::new(Vec::new()));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let tool_started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let task = tokio::spawn({
+        let engine = engine.clone();
+        let tool_started = Arc::clone(&tool_started);
+        let release = Arc::clone(&release);
+        async move {
+            engine
+                .execute_tool(
+                    started.summary.id,
+                    TurnId::new(),
+                    "block".into(),
+                    serde_json::json!({}),
+                    Arc::new(BlockingTool {
+                        started: tool_started,
+                        release: Arc::clone(&release),
+                    }),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), tool_started.notified())
+        .await
+        .expect("tool starts");
+    engine
+        .end_session(started.summary.id, EndReason::DaemonShutdown)
+        .expect("end");
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Ended);
+    let completions = snapshot
+        .events
+        .iter()
+        .filter(|event| matches!(event.kind, SessionEventKind::ToolCallCompleted { .. }))
+        .count();
+    assert_eq!(completions, 1, "termination resolves the claim once");
+    assert!(matches!(
+        snapshot.events.last().expect("last").kind,
+        SessionEventKind::SessionEnded { .. }
+    ));
+
+    release.notify_waiters();
+    let late = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("task ends")
+        .expect("join");
+    assert!(matches!(late, Err(CoreError::SessionClosed(_))));
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    let completions = snapshot
+        .events
+        .iter()
+        .filter(|event| matches!(event.kind, SessionEventKind::ToolCallCompleted { .. }))
+        .count();
+    assert_eq!(
+        completions, 1,
+        "late dispatcher must not append a second completion"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_client_turn_ids_are_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), ScriptedBackend::new(vec![reply("once")]));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let turn = TurnId::new();
+    engine
+        .submit_prompt_with_turn(started.summary.id, turn, "first".into())
+        .await
+        .expect("first");
+    let duplicate = engine
+        .submit_prompt_with_turn(started.summary.id, turn, "retry".into())
+        .await;
+    assert!(matches!(duplicate, Err(CoreError::DuplicateTurn(_))));
+}
+
+#[tokio::test]
+async fn dropping_an_unused_prompt_ticket_releases_the_slot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), ScriptedBackend::new(Vec::new()));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let ticket = engine
+        .begin_prompt(started.summary.id, TurnId::new(), "reserved")
+        .expect("ticket");
+    drop(ticket);
+    engine
+        .begin_prompt(started.summary.id, TurnId::new(), "second")
+        .expect("slot released");
+}
+
+struct ToolStepBackend {
+    steps: Mutex<VecDeque<fcode_core::ModelStep>>,
+    requests: Mutex<Vec<ModelRequest>>,
+}
+
+#[async_trait]
+impl ModelBackend for ToolStepBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Err(CoreError::Backend(
+            "step backend must be driven by the engine".into(),
+        ))
+    }
+
+    async fn step(&self, request: ModelRequest) -> Result<fcode_core::ModelStep, CoreError> {
+        self.requests.lock().expect("requests").push(request);
+        self.steps
+            .lock()
+            .expect("steps")
+            .pop_front()
+            .ok_or_else(|| CoreError::Backend("no scripted step".into()))
+    }
+}
+
+struct EchoDispatcher {
+    calls: Mutex<Vec<(String, serde_json::Value)>>,
+}
+
+#[async_trait]
+impl fcode_core::ToolDispatcher for EchoDispatcher {
+    async fn dispatch(&self, invocation: fcode_core::ToolInvocation) -> Result<String, CoreError> {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push((invocation.tool, invocation.arguments));
+        Ok("tool output".to_string())
+    }
+}
+
+#[tokio::test]
+async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
+    use fcode_core::ModelStep;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(ToolStepBackend {
+        steps: Mutex::new(
+            vec![
+                ModelStep {
+                    text: "reading".to_string(),
+                    reasoning: Some("need the file".to_string()),
+                    usage: None,
+                    calls: vec![fcode_core::ModelToolCall {
+                        provider_call_id: "call_1".to_string(),
+                        tool: "read_file".to_string(),
+                        arguments: serde_json::json!({"path": "README.md"}),
+                    }],
+                },
+                ModelStep {
+                    text: "final answer".to_string(),
+                    reasoning: Some("done".to_string()),
+                    usage: Some(TokenUsage {
+                        input_tokens: 5,
+                        output_tokens: 2,
+                        reasoning_tokens: None,
+                    }),
+                    calls: Vec::new(),
+                },
+            ]
+            .into(),
+        ),
+        requests: Mutex::new(Vec::new()),
+    });
+    let dispatcher = Arc::new(EchoDispatcher {
+        calls: Mutex::new(Vec::new()),
+    });
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("loop.sqlite3"),
+        backend.clone(),
+        Some(dispatcher.clone()),
+    )
+    .expect("engine");
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let outcome = engine
+        .submit_prompt(started.summary.id, "read then answer".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(outcome.assistant_text.as_deref(), Some("final answer"));
+    assert_eq!(dispatcher.calls.lock().expect("calls").len(), 1);
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    let kinds: Vec<&str> = snapshot
+        .events
+        .iter()
+        .map(|event| match &event.kind {
+            SessionEventKind::SessionStarted { .. } => "started",
+            SessionEventKind::UserMessage { .. } => "user",
+            SessionEventKind::ToolCallRequested {
+                provider_call_id, ..
+            } => {
+                assert_eq!(provider_call_id.as_deref(), Some("call_1"));
+                "requested"
+            }
+            SessionEventKind::ToolCallCompleted { ok, output, .. } => {
+                assert!(*ok);
+                assert_eq!(output, "tool output");
+                "completed"
+            }
+            SessionEventKind::AssistantMessage { text, .. } => {
+                assert_eq!(text, "final answer");
+                "assistant"
+            }
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["started", "user", "requested", "completed", "assistant"]
+    );
+
+    let requests = backend.requests.lock().expect("requests").clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].tool_context.len(), 2);
+    assert_eq!(
+        requests[1].tool_context[0].role,
+        fcode_core::ModelRole::Assistant
+    );
+    assert_eq!(
+        requests[1].tool_context[0].tool_calls[0].provider_call_id,
+        "call_1"
+    );
+    assert_eq!(
+        requests[1].tool_context[1].role,
+        fcode_core::ModelRole::Tool
+    );
+    assert_eq!(requests[1].tool_context[1].text, "tool output");
+}
+
+#[tokio::test]
+async fn model_switch_and_branch_preserve_context() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = ScriptedBackend::new(vec![reply("source answer"), reply("branch answer")]);
+    let engine = engine(dir.path(), backend.clone());
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let source = started.summary.id;
+    engine
+        .submit_prompt(source, "source prompt".into())
+        .await
+        .expect("prompt");
+    let summary = engine
+        .set_session_model(source, "mock-gamma/model-critic".to_string())
+        .expect("model switch");
+    assert_eq!(summary.model, "mock-gamma/model-critic");
+    let snapshot = engine.snapshot(source).expect("snapshot");
+    assert!(snapshot.events.iter().any(|event| matches!(
+        &event.kind,
+        SessionEventKind::ModelChanged { from, to }
+            if from == "mock-alpha/model-fast" && to == "mock-gamma/model-critic"
+    )));
+
+    let branch = engine
+        .branch_session(source, Some("branch title".to_string()))
+        .expect("branch");
+    assert_eq!(branch.parent_id, Some(source));
+    assert_eq!(branch.status, SessionStatus::Idle);
+    let branch_snapshot = engine.snapshot(branch.id).expect("branch snapshot");
+    assert!(branch_snapshot.events.iter().any(|event| matches!(
+        &event.kind,
+        SessionEventKind::SessionBranched { parent } if *parent == source
+    )));
+    assert!(branch_snapshot.events.iter().any(|event| matches!(
+        &event.kind,
+        SessionEventKind::UserMessage { text, .. } if text == "source prompt"
+    )));
+    let outcome = engine
+        .submit_prompt(branch.id, "branch prompt".into())
+        .await
+        .expect("branch prompt");
+    assert_eq!(outcome.assistant_text.as_deref(), Some("branch answer"));
+    let requests = backend.requests();
+    let last = requests.last().expect("request");
+    assert_eq!(last.model, "mock-gamma/model-critic");
+    assert!(last.history.iter().any(|turn| turn.text == "source prompt"));
+}
+
+struct BlockingDispatcher {
+    started: Arc<Notify>,
+}
+
+#[async_trait]
+impl fcode_core::ToolDispatcher for BlockingDispatcher {
+    async fn dispatch(&self, _invocation: fcode_core::ToolInvocation) -> Result<String, CoreError> {
+        self.started.notify_waiters();
+        std::future::pending::<()>().await;
+        Ok("never".to_string())
+    }
+}
+
+struct OneToolStepBackend {
+    step: Mutex<Option<fcode_core::ModelStep>>,
+}
+
+#[async_trait]
+impl ModelBackend for OneToolStepBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Err(CoreError::Backend("step backend".into()))
+    }
+
+    async fn step(&self, _request: ModelRequest) -> Result<fcode_core::ModelStep, CoreError> {
+        self.step
+            .lock()
+            .expect("step")
+            .take()
+            .ok_or_else(|| CoreError::Backend("no step".into()))
+    }
+}
+
+#[tokio::test]
+async fn cancelled_turn_closes_its_claimed_tool_exactly_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started = Arc::new(Notify::new());
+    let backend = Arc::new(OneToolStepBackend {
+        step: Mutex::new(Some(fcode_core::ModelStep {
+            text: String::new(),
+            reasoning: None,
+            usage: None,
+            calls: vec![fcode_core::ModelToolCall {
+                provider_call_id: "call_cancel".to_string(),
+                tool: "read_file".to_string(),
+                arguments: serde_json::json!({"path": "README.md"}),
+            }],
+        })),
+    });
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("cancel.sqlite3"),
+        backend,
+        Some(Arc::new(BlockingDispatcher {
+            started: Arc::clone(&started),
+        })),
+    )
+    .expect("engine");
+    let started_session = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let ticket = engine
+        .begin_prompt(started_session.summary.id, TurnId::new(), "cancel me")
+        .expect("ticket");
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.run_ticket(ticket, "cancel me".into()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("dispatcher starts");
+    assert!(engine.cancel_turn(started_session.summary.id, {
+        let snapshot = engine
+            .snapshot(started_session.summary.id)
+            .expect("snapshot");
+        snapshot
+            .events
+            .iter()
+            .find_map(|event| match &event.kind {
+                SessionEventKind::ToolCallRequested { turn_id, .. } => Some(*turn_id),
+                _ => None,
+            })
+            .expect("tool turn")
+    }));
+    let _ = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("turn ends");
+    let snapshot = engine
+        .snapshot(started_session.summary.id)
+        .expect("snapshot");
+    let requested = snapshot
+        .events
+        .iter()
+        .filter(|event| matches!(event.kind, SessionEventKind::ToolCallRequested { .. }))
+        .count();
+    let completed = snapshot
+        .events
+        .iter()
+        .filter(|event| matches!(event.kind, SessionEventKind::ToolCallCompleted { .. }))
+        .count();
+    assert_eq!(requested, 1);
+    assert_eq!(completed, 1, "the claimed tool must be closed");
+    assert!(
+        engine
+            .pending_tool_calls(started_session.summary.id)
+            .expect("pending")
+            .is_empty()
+    );
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+}
+
+struct GateBackend {
+    steps: Mutex<VecDeque<fcode_core::ModelStep>>,
+}
+
+#[async_trait]
+impl ModelBackend for GateBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Err(CoreError::Backend("step backend".into()))
+    }
+
+    async fn step(&self, _request: ModelRequest) -> Result<fcode_core::ModelStep, CoreError> {
+        self.steps
+            .lock()
+            .expect("steps")
+            .pop_front()
+            .ok_or_else(|| CoreError::Backend("no scripted step".into()))
+    }
+}
+
+struct TestGate {
+    requested: tokio::sync::mpsc::UnboundedSender<fcode_protocol::ApprovalId>,
+    decisions:
+        tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<fcode_protocol::ApprovalDecision>>,
+}
+
+#[async_trait]
+impl fcode_core::ApprovalGate for TestGate {
+    fn classify(
+        &self,
+        _session_id: SessionId,
+        tool: &str,
+        _arguments: &serde_json::Value,
+    ) -> Option<fcode_core::ApprovalPrompt> {
+        (tool == "edit_file").then(|| fcode_core::ApprovalPrompt {
+            kind: fcode_protocol::ApprovalKind::FileEdit,
+            summary: "edit_file · src/lib.rs".to_string(),
+        })
+    }
+
+    async fn request(
+        &self,
+        _session_id: SessionId,
+        approval_id: fcode_protocol::ApprovalId,
+        _prompt: &fcode_core::ApprovalPrompt,
+    ) -> fcode_protocol::ApprovalDecision {
+        let _ = self.requested.send(approval_id);
+        self.decisions
+            .lock()
+            .await
+            .recv()
+            .await
+            .unwrap_or(fcode_protocol::ApprovalDecision::Deny)
+    }
+}
+
+fn gate_engine(
+    dir: &std::path::Path,
+) -> (
+    SessionEngine,
+    Arc<EchoDispatcher>,
+    tokio::sync::mpsc::UnboundedReceiver<fcode_protocol::ApprovalId>,
+    tokio::sync::mpsc::UnboundedSender<fcode_protocol::ApprovalDecision>,
+    Arc<GateBackend>,
+) {
+    let backend = Arc::new(GateBackend {
+        steps: Mutex::new(
+            vec![
+                fcode_core::ModelStep {
+                    text: "editing".to_string(),
+                    reasoning: None,
+                    usage: None,
+                    calls: vec![fcode_core::ModelToolCall {
+                        provider_call_id: "call_gate".to_string(),
+                        tool: "edit_file".to_string(),
+                        arguments: serde_json::json!({"path": "src/lib.rs"}),
+                    }],
+                },
+                fcode_core::ModelStep {
+                    text: "final".to_string(),
+                    reasoning: None,
+                    usage: None,
+                    calls: Vec::new(),
+                },
+            ]
+            .into(),
+        ),
+    });
+    let dispatcher = Arc::new(EchoDispatcher {
+        calls: Mutex::new(Vec::new()),
+    });
+    let (requested_tx, requested_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (decision_tx, decision_rx) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(TestGate {
+        requested: requested_tx,
+        decisions: tokio::sync::Mutex::new(decision_rx),
+    });
+    let engine = SessionEngine::open_with_parts(
+        dir.join("approval.sqlite3"),
+        backend.clone(),
+        Some(dispatcher.clone()),
+        Some(gate),
+    )
+    .expect("engine");
+    (engine, dispatcher, requested_rx, decision_tx, backend)
+}
+
+#[tokio::test]
+async fn engine_suspends_for_approval_and_resumes_after_allow() {
+    use fcode_protocol::ApprovalDecision;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, dispatcher, mut requested, decisions, _) = gate_engine(dir.path());
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let session = started.summary.id;
+    let handle = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.submit_prompt(session, "apply the edit".into()).await })
+    };
+    let approval = tokio::time::timeout(Duration::from_secs(5), requested.recv())
+        .await
+        .expect("approval requested")
+        .expect("approval id");
+    let snapshot = engine.snapshot(session).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::AwaitingApproval);
+    assert!(snapshot.events.iter().any(|event| matches!(
+        &event.kind,
+        SessionEventKind::ApprovalRequested { approval_id, arguments: Some(_), .. }
+            if *approval_id == approval
+    )));
+    assert_eq!(dispatcher.calls.lock().expect("calls").len(), 0);
+
+    decisions.send(ApprovalDecision::Approve).expect("decision");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("turn finished")
+        .expect("join")
+        .expect("outcome");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(outcome.assistant_text.as_deref(), Some("final"));
+    assert_eq!(dispatcher.calls.lock().expect("calls").len(), 1);
+    let snapshot = engine.snapshot(session).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+    assert!(snapshot.events.iter().any(|event| matches!(
+        &event.kind,
+        SessionEventKind::ApprovalResolved { approval_id, decision }
+            if *approval_id == approval && *decision == ApprovalDecision::Approve
+    )));
+}
+
+#[tokio::test]
+async fn engine_denies_the_tool_without_dispatch_and_tells_the_model() {
+    use fcode_protocol::ApprovalDecision;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, dispatcher, mut requested, decisions, _) = gate_engine(dir.path());
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let session = started.summary.id;
+    let handle = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.submit_prompt(session, "apply the edit".into()).await })
+    };
+    let approval = tokio::time::timeout(Duration::from_secs(5), requested.recv())
+        .await
+        .expect("approval requested")
+        .expect("approval id");
+    decisions.send(ApprovalDecision::Deny).expect("decision");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("turn finished")
+        .expect("join")
+        .expect("outcome");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(outcome.assistant_text.as_deref(), Some("final"));
+    assert_eq!(dispatcher.calls.lock().expect("calls").len(), 0);
+    let snapshot = engine.snapshot(session).expect("snapshot");
+    assert!(snapshot.events.iter().any(|event| matches!(
+        &event.kind,
+        SessionEventKind::ApprovalResolved { approval_id, decision }
+            if *approval_id == approval && *decision == ApprovalDecision::Deny
+    )));
+    assert!(snapshot.events.iter().any(|event| matches!(
+        &event.kind,
+        SessionEventKind::ToolCallCompleted { ok: false, output, .. }
+            if output.contains("denied by the user")
+    )));
+}
+
+#[tokio::test]
+async fn restart_denies_an_orphaned_approval_request() {
+    use fcode_protocol::ApprovalDecision;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("orphan.sqlite3");
+    let mut summary = new_summary(
+        "orphan".to_string(),
+        dir.path().display().to_string(),
+        "mock-alpha/model-fast".to_string(),
+    );
+    summary.status = SessionStatus::AwaitingApproval;
+    let session = summary.id;
+    let turn = TurnId::new();
+    let started = SessionEvent::new(
+        session,
+        1,
+        SessionEventKind::SessionStarted {
+            cwd: summary.cwd.clone(),
+            model: summary.model.clone(),
+            title: summary.title.clone(),
+        },
+    );
+    summary.last_seq = 1;
+    summary.event_count = 1;
+    let approval = fcode_protocol::ApprovalId::new();
+    {
+        let store = MemoryStore::open(&db).expect("store");
+        store
+            .insert_session_and_event(&summary, &started)
+            .expect("session");
+        let events = vec![
+            SessionEvent::new(
+                session,
+                2,
+                SessionEventKind::UserMessage {
+                    turn_id: turn,
+                    text: "edit the file".to_string(),
+                },
+            ),
+            SessionEvent::new(
+                session,
+                3,
+                SessionEventKind::ApprovalRequested {
+                    turn_id: turn,
+                    approval_id: approval,
+                    kind: fcode_protocol::ApprovalKind::FileEdit,
+                    summary: "edit_file · src/lib.rs".to_string(),
+                    arguments: Some(serde_json::json!({"path": "src/lib.rs"})),
+                },
+            ),
+        ];
+        summary.last_seq = 3;
+        summary.event_count = 3;
+        store
+            .append_events_and_summary(&events, &summary)
+            .expect("events");
+    }
+
+    let backend: Arc<dyn ModelBackend> = ScriptedBackend::new(Vec::new());
+    let reopened = SessionEngine::open(&db, backend).expect("reopen");
+    let snapshot = reopened.snapshot(session).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+    assert!(snapshot.events.iter().any(|event| matches!(
+        &event.kind,
+        SessionEventKind::ApprovalResolved { approval_id, decision }
+            if *approval_id == approval && *decision == ApprovalDecision::Deny
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_submit_prompt_and_end_session_never_deadlocks() {
+    for _ in 0..25 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("fcode.sqlite3");
+        let replies = vec![reply("ok")];
+        let backend: Arc<dyn ModelBackend> = ScriptedBackend::new(replies);
+        let engine = SessionEngine::open(&db, backend).expect("open");
+        let started = engine
+            .start_session(StartSessionRequest {
+                cwd: dir.path().display().to_string(),
+                model: "mock-alpha/model-fast".to_string(),
+                title: None,
+                prompt: None,
+            })
+            .await
+            .expect("start");
+        let sid = started.summary.id;
+        let e1 = engine.clone();
+        let e2 = engine.clone();
+        let h1 = tokio::spawn(async move {
+            let _ = e1.submit_prompt(sid, "hello".to_string()).await;
+        });
+        let h2 = tokio::task::spawn_blocking(move || {
+            let _ = e2.end_session(sid, EndReason::Completed);
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await
+        .expect("begin_prompt and end_session must not deadlock");
+    }
+}
