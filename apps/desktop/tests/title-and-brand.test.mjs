@@ -102,7 +102,7 @@ function titleFor(title, cwd) {
   return computeWindowTitle();
 }
 
-const WEBSITES = "/home/furkan/sites/Websites";
+const WEBSITES = "/workspace/sites/Websites";
 
 // --- computeWindowTitle ------------------------------------------------------
 test("computeWindowTitle: empty state collapses to the bare product name", () => {

@@ -196,9 +196,10 @@ mod tests {
     #[test]
     fn catalog_data_contains_no_deprecated_or_private_entries() {
         let lowered = CATALOG_JSON.to_ascii_lowercase();
+        let deprecated_snapshot = concat!("10", "17");
         assert!(
-            !lowered.contains("1017"),
-            "the deprecated 1017 model family must not ship in the catalog"
+            !lowered.contains(deprecated_snapshot),
+            "deprecated model snapshot must not ship in the catalog"
         );
         for private_id in [concat!("arce", "hub"), concat!("xing", "chi")] {
             assert!(

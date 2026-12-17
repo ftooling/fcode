@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Furkan Köykıran
+PackageIdentifier: FurkanKoykiran.fcode
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: ftooling
+PublisherUrl: https://ftooling.dev
+PublisherSupportUrl: https://github.com/ftooling/fcode/issues
+PackageUrl: https://github.com/ftooling/fcode
+Repository: https://github.com/ftooling/fcode
+PackageName: fcode
+License: AGPL-3.0-or-later
+ShortDescription: Native Rust coding-agent harness
+ManifestType: locale
+ManifestVersion: 1.10.0

@@ -1,0 +1,101 @@
+﻿{
+    "schema_version":  1,
+    "release":  "1.0.0",
+    "generated_at":  "2026-12-17T20:24:49Z",
+    "commit":  {
+
+               },
+    "environment":  {
+                        "powershell":  "5.1.26100.10248",
+                        "cpu":  "AMD Ryzen 5 3550H with Radeon Vega Mobile Gfx  ",
+                        "os":  "Microsoft Windows NT 10.0.26300.0",
+                        "memory_gib":  13.9
+                    },
+    "competitors":  {
+                        "claude":  {
+                                       "installed":  false
+                                   },
+                        "codex":  {
+                                      "installed":  false
+                                  },
+                        "cline":  {
+                                      "installed":  false
+                                  },
+                        "opencode":  {
+                                         "installed":  false
+                                     },
+                        "continue":  {
+                                         "installed":  false
+                                     },
+                        "aider":  {
+                                      "installed":  false
+                                  },
+                        "zed":  {
+                                    "installed":  false
+                                }
+                    },
+    "startup":  {
+                    "fcode --version":  {
+                                            "median_ms":  112.6983,
+                                            "mean_ms":  112.67007000000001,
+                                            "p95_ms":  120.75370000000001,
+                                            "max_ms":  120.75370000000001,
+                                            "stddev_ms":  3.8077281404037011,
+                                            "peak_rss_bytes":  0
+                                        },
+                    "fcode doctor":  {
+                                         "median_ms":  133.2935,
+                                         "mean_ms":  130.21868999999998,
+                                         "p95_ms":  141.982,
+                                         "max_ms":  141.982,
+                                         "stddev_ms":  8.9171074523387652,
+                                         "peak_rss_bytes":  0
+                                     },
+                    "fcode --help":  {
+                                         "median_ms":  112.75750000000001,
+                                         "mean_ms":  112.31053000000001,
+                                         "p95_ms":  115.858,
+                                         "max_ms":  115.858,
+                                         "stddev_ms":  2.4104916856894127,
+                                         "peak_rss_bytes":  0
+                                     }
+                },
+    "fcode_binary_bytes":  {
+                               "desktop":  14766592,
+                               "daemon":  18717184,
+                               "tui":  6738432,
+                               "fcode":  16897536,
+                               "mcp":  10996224
+                           },
+    "internal":  {
+                     "version":  "1.0.0",
+                     "workspace":  "\u003cisolated-ntfs-workspace\u003e",
+                     "results":  [
+                                     {
+                                         "name":  "hash_read_20k_lines",
+                                         "value":  4.188899999999999,
+                                         "unit":  "ms"
+                                     },
+                                     {
+                                         "name":  "hash_edit_200_atomic",
+                                         "value":  10.25,
+                                         "unit":  "ms"
+                                     },
+                                     {
+                                         "name":  "hash_edit_throughput",
+                                         "value":  19512.19512195122,
+                                         "unit":  "edits/s"
+                                     },
+                                     {
+                                         "name":  "repo_search_median",
+                                         "value":  9.1,
+                                         "unit":  "ms"
+                                     }
+                                 ]
+                 },
+    "reproduction":  "powershell -File scripts\\bench-compare-windows.ps1",
+    "notes":  [
+                  "Windows process peak working set is reported per version/help probe in an isolated temp USERPROFILE.",
+                  "Competitors are measured live; absent tools are marked installed:false."
+              ]
+}

@@ -1,0 +1,134 @@
+﻿# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Furkan Köykıran
+#
+# Native Windows same-machine benchmark. Uses .NET Stopwatch instead of
+# hyperfine so it runs on a stock Windows host. Missing competitors are marked
+# installed:false, never replaced with guessed values.
+
+$ErrorActionPreference = "Stop"
+$root = (Resolve-Path "$PSScriptRoot\..").Path
+$out = Join-Path $root "benchmarks\results-v1.0.0-windows.json"
+$bin = "C:\fcode-runtime\bin"
+if (-not (Test-Path "$bin\fcode.exe")) { throw "missing $bin\fcode.exe; run just stage-win" }
+
+function Scrub-UserProfile([string]$PathValue) {
+  if (-not [string]::IsNullOrEmpty($origHome) -and $PathValue.StartsWith($origHome, [System.StringComparison]::OrdinalIgnoreCase)) {
+    return "~" + $PathValue.Substring($origHome.Length)
+  }
+  return $PathValue
+}
+
+$isolatedRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("fcode-bench-" + [System.Guid]::NewGuid().ToString("N"))
+$origHome = $env:USERPROFILE
+New-Item -ItemType Directory -Force -Path $isolatedRoot | Out-Null
+$origAppData = $env:APPDATA
+$origLocalAppData = $env:LOCALAPPDATA
+$origNoUpdate = $env:FCODE_NO_UPDATE_CHECK
+$origDnt = $env:DO_NOT_TRACK
+$origTele = $env:FCODE_TELEMETRY
+
+try {
+  $env:USERPROFILE = $isolatedRoot
+  $env:APPDATA = Join-Path $isolatedRoot "AppData\Roaming"
+  $env:LOCALAPPDATA = Join-Path $isolatedRoot "AppData\Local"
+  New-Item -ItemType Directory -Force -Path $env:APPDATA, $env:LOCALAPPDATA | Out-Null
+  $env:FCODE_NO_UPDATE_CHECK = "1"
+  $env:DO_NOT_TRACK = "1"
+  $env:FCODE_TELEMETRY = "0"
+
+  function Measure-CommandMedian([string]$File, [string[]]$Arguments, [int]$Runs = 10) {
+    $times = @()
+    $rss = @()
+    for ($i = 0; $i -lt $Runs; $i += 1) {
+      $watch = [System.Diagnostics.Stopwatch]::StartNew()
+      $process = Start-Process -FilePath $File -ArgumentList $Arguments -NoNewWindow -PassThru
+      $null = $process.Handle
+      $process.WaitForExit()
+      $watch.Stop()
+      if ($process.ExitCode -ne 0 -and $Arguments -notcontains "doctor") {
+        throw "$File $Arguments exited $($process.ExitCode)"
+      }
+      $times += $watch.Elapsed.TotalMilliseconds
+      if ($null -ne $process.PeakWorkingSet64 -and $process.PeakWorkingSet64 -gt 0) {
+        $rss += $process.PeakWorkingSet64
+      }
+    }
+    $sorted = @($times | Sort-Object)
+    $median = $sorted[[Math]::Floor($sorted.Count / 2)]
+    $mean = ($times | Measure-Object -Average).Average
+    $stddev = if ($times.Count -gt 1) {
+      [Math]::Sqrt((($times | ForEach-Object { ($_ - $mean) * ($_ - $mean) } | Measure-Object -Sum).Sum) / ($times.Count - 1))
+    } else { 0 }
+    $p95 = $sorted[[Math]::Ceiling($sorted.Count * 0.95) - 1]
+    $rssSorted = @($rss | Sort-Object)
+    $peakRss = if ($rssSorted.Count -gt 0) { $rssSorted[[Math]::Floor($rssSorted.Count / 2)] } else { 0 }
+    [pscustomobject]@{ median_ms = $median; mean_ms = $mean; p95_ms = $p95; max_ms = ($sorted | Select-Object -Last 1); stddev_ms = $stddev; peak_rss_bytes = $peakRss }
+  }
+
+  $competitors = @{}
+  foreach ($tool in @("opencode", "claude", "codex", "cline", "continue", "zed", "aider")) {
+    $found = Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue
+    if ($found) {
+      $competitors[$tool] = @{ installed = $true; path = (Scrub-UserProfile $found.Source); version = (& $found.Source --version 2>$null | Select-Object -First 1) }
+    } else {
+      $competitors[$tool] = @{ installed = $false }
+    }
+  }
+
+  $fcode = Measure-CommandMedian "$bin\fcode.exe" @("--version")
+  $help = Measure-CommandMedian "$bin\fcode.exe" @("--help")
+  $doctor = Measure-CommandMedian "$bin\fcode.exe" @("doctor")
+  New-Item -ItemType Directory -Force -Path $isolatedRoot | Out-Null
+  $benchWs = Join-Path $isolatedRoot "workspace"
+  New-Item -ItemType Directory -Force -Path $benchWs | Out-Null
+  for ($k = 1; $k -le 25; $k += 1) {
+    Set-Content -Path (Join-Path $benchWs "file_$k.rs") -Value "pub fn sample_$k() -> usize { $k }"
+  }
+  Push-Location $benchWs
+  try {
+    $micro = & "$bin\fcode.exe" bench --json | ConvertFrom-Json
+  } finally {
+    Pop-Location
+  }
+  if ($micro -and $micro.PSObject.Properties["workspace"]) {
+    $micro.workspace = "<isolated-ntfs-workspace>"
+  }
+  $os = [System.Environment]::OSVersion.VersionString
+  $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)
+  $memory = [Math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
+  $commit = (git -C $root rev-parse HEAD)
+
+  $result = [ordered]@{
+    schema_version = 1
+    release = "1.0.0"
+    generated_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    commit = $commit
+    environment = @{ os = $os; cpu = $cpu; memory_gib = $memory; powershell = $PSVersionTable.PSVersion.ToString() }
+    competitors = $competitors
+    startup = @{
+      "fcode --version" = $fcode
+      "fcode --help" = $help
+      "fcode doctor" = $doctor
+    }
+    fcode_binary_bytes = @{
+      fcode = (Get-Item "$bin\fcode.exe").Length
+      daemon = (Get-Item "$bin\fcode-daemon.exe").Length
+      tui = (Get-Item "$bin\fcode-tui.exe").Length
+      mcp = (Get-Item "$bin\fcode-mcp.exe").Length
+      desktop = (Get-Item "$bin\fcode-desktop.exe").Length
+    }
+    internal = $micro
+    reproduction = "powershell -File scripts\bench-compare-windows.ps1"
+    notes = @("Windows process peak working set is reported per version/help probe in an isolated temp USERPROFILE.", "Competitors are measured live; absent tools are marked installed:false.")
+  }
+  $result | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 $out
+  Write-Output "wrote $out"
+} finally {
+  $env:USERPROFILE = $origHome
+  $env:APPDATA = $origAppData
+  $env:LOCALAPPDATA = $origLocalAppData
+  $env:FCODE_NO_UPDATE_CHECK = $origNoUpdate
+  $env:DO_NOT_TRACK = $origDnt
+  $env:FCODE_TELEMETRY = $origTele
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $isolatedRoot
+}

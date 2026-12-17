@@ -1,0 +1,226 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUST_TOOLCHAIN: "stable"
+
+jobs:
+  linux-x64:
+    name: Linux x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build
+        run: cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp
+      - name: Package
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          dir="fcode-v${version}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/${dir}"
+          cp target/release/fcode target/release/fcode-daemon target/release/fcode-tui target/release/fcode-mcp "dist/${dir}/"
+          cp README.md LICENSE "dist/${dir}/"
+          tar -C dist -czf "dist/${dir}.tar.gz" "${dir}"
+          rm -rf "dist/${dir}"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: linux-x64
+          path: dist/*
+          if-no-files-found: error
+
+
+  linux-arm64:
+    name: Linux arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build
+        run: cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp
+      - name: Package
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          dir="fcode-v${version}-aarch64-unknown-linux-gnu"
+          mkdir -p "dist/${dir}"
+          cp target/release/fcode target/release/fcode-daemon target/release/fcode-tui target/release/fcode-mcp "dist/${dir}/"
+          cp README.md LICENSE "dist/${dir}/"
+          tar -C dist -czf "dist/${dir}.tar.gz" "${dir}"
+          rm -rf "dist/${dir}"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: linux-arm64
+          path: dist/*
+          if-no-files-found: error
+
+  windows-x64:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Enable pnpm
+        shell: bash
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.15.0 --activate
+      - name: Build CLI binaries
+        shell: bash
+        run: cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp
+      - name: Stage Tauri sidecars
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop/src-tauri/binaries
+          for name in fcode fcode-daemon fcode-tui fcode-mcp; do
+            cp "target/release/${name}.exe" "apps/desktop/src-tauri/binaries/${name}-x86_64-pc-windows-msvc.exe"
+          done
+      - name: Install desktop dependencies
+        shell: bash
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+      - name: Build NSIS installer
+        shell: bash
+        run: pnpm --dir apps/desktop tauri build --bundles nsis
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          dir="fcode-v${version}-x86_64-pc-windows-msvc"
+          mkdir -p "dist/${dir}"
+          cp target/release/fcode.exe target/release/fcode-daemon.exe target/release/fcode-tui.exe target/release/fcode-mcp.exe "dist/${dir}/"
+          cp README.md LICENSE "dist/${dir}/"
+          (cd dist && 7z a "${dir}.zip" "${dir}")
+          rm -rf "dist/${dir}"
+          find apps/desktop/src-tauri/target -path '*bundle/nsis/*-setup.exe' -exec cp {} dist/ \;
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: macos-14
+            triple: aarch64-apple-darwin
+          - arch: x86_64
+            runner: macos-15-intel
+            triple: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "${{ matrix.triple }}"
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Enable pnpm
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.15.0 --activate
+      - name: Build CLI binaries
+        run: cargo build --release --target "${{ matrix.triple }}" -p fcode-cli -p fcode-tui -p fcode-mcp
+      - name: Stage Tauri sidecars
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop/src-tauri/binaries
+          for name in fcode fcode-daemon fcode-tui fcode-mcp; do
+            cp "target/${{ matrix.triple }}/release/${name}" "apps/desktop/src-tauri/binaries/${name}-${{ matrix.triple }}"
+          done
+      - name: Install desktop dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+      - name: Build DMG
+        run: pnpm --dir apps/desktop tauri build --target "${{ matrix.triple }}" --bundles dmg
+      - name: Package
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          dir="fcode-v${version}-${{ matrix.triple }}"
+          mkdir -p "dist/${dir}"
+          cp "target/${{ matrix.triple }}/release/fcode" "target/${{ matrix.triple }}/release/fcode-daemon" "target/${{ matrix.triple }}/release/fcode-tui" "target/${{ matrix.triple }}/release/fcode-mcp" "dist/${dir}/"
+          cp README.md LICENSE "dist/${dir}/"
+          tar -C dist -czf "dist/${dir}.tar.gz" "${dir}"
+          rm -rf "dist/${dir}"
+          find apps/desktop/src-tauri/target -path '*bundle/dmg/*.dmg' -exec cp {} dist/ \;
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [linux-x64, linux-arm64, windows-x64, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd artifacts
+          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" artifacts/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" artifacts/* --verify-tag \
+              --title "fcode $GITHUB_REF_NAME" \
+              --generate-notes
+          fi
