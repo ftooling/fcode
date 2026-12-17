@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! OpenCode-style bottom-left activity scanner.
+
+const COLORS = ["#5cc8c2", "#b48ead", "#ff7a59", "#f5c451"];
+let timer = 0;
+let started = 0;
+let active = false;
+let label = "thinking";
+let tokens = 0;
+
+function reduced(): boolean {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    || document.body.classList.contains("reduce-motion");
+}
+
+function paint(): void {
+  const bar = document.querySelector<HTMLElement>("#working-bar");
+  const scanner = document.querySelector<HTMLElement>("#working-scanner");
+  const labelNode = document.querySelector<HTMLElement>("#working-label");
+  const timerNode = document.querySelector<HTMLElement>("#working-timer");
+  const speed = document.querySelector<HTMLElement>("#working-speed");
+  if (!bar || !scanner || !labelNode || !timerNode || !speed) return;
+  bar.hidden = !active;
+  if (!active) return;
+  if (reduced()) {
+    scanner.textContent = "▪▪▪▪";
+    scanner.style.color = "var(--text-faint)";
+  } else {
+    const tick = Math.floor(performance.now() / 110);
+    scanner.replaceChildren(...Array.from({ length: 6 }, (_, index) => {
+      const lit = Math.abs(index - (tick % 10)) <= 1;
+      const span = document.createElement("span");
+      span.textContent = lit ? "■" : "▪";
+      span.style.color = lit ? COLORS[(index + Math.floor(tick / 2)) % COLORS.length] : "var(--text-faint)";
+      return span;
+    }));
+  }
+  labelNode.textContent = `Working · ${label}`;
+  const seconds = Math.max(0, (performance.now() - started) / 1000);
+  timerNode.textContent = seconds >= 60
+    ? `${Math.floor(seconds / 60)}m ${String(Math.floor(seconds % 60)).padStart(2, "0")}s`
+    : `${seconds.toFixed(1)}s`;
+  speed.textContent = tokens > 0 && seconds > 0.25 ? `${(tokens / seconds).toFixed(1)} tok/s` : "";
+}
+
+/** Begin or update the scanner. */
+export function startWorking(nextLabel: string, nextTokens = 0): void {
+  if (!active) started = performance.now();
+  active = true;
+  label = nextLabel.trim() || "thinking";
+  tokens = nextTokens;
+  window.clearInterval(timer);
+  timer = window.setInterval(paint, 100);
+  paint();
+}
+
+/** Update the phase without resetting the timer. */
+export function updateWorking(nextLabel: string, nextTokens = 0): void {
+  label = nextLabel.trim() || label;
+  tokens = nextTokens;
+  paint();
+}
+
+/** Stop the scanner and hide the bar. */
+export function stopWorking(): void {
+  active = false;
+  window.clearInterval(timer);
+  timer = 0;
+  const bar = document.querySelector<HTMLElement>("#working-bar");
+  if (bar) bar.hidden = true;
+}

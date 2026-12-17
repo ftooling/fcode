@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+// Behavioural tests for the static brand lockup / wordmark and the window
+// title composer. The TypeScript sources under test are transpiled in memory
+// with the project's own typescript package (no build step, no DOM library):
+// `./store` and `../api/client` are stubbed and `workspaceName` comes from
+// the real `src/lib/format.ts`.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+
+const desktopRoot = new URL("..", import.meta.url);
+const readSrc = (rel) => readFileSync(new URL(rel, desktopRoot), "utf8");
+
+// --- Transpile the TS modules under test -----------------------------------
+const require = createRequire(new URL("package.json", desktopRoot).href);
+const ts = require("typescript");
+
+function installGlobal(name, value) {
+  Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+}
+
+function extractExportNames(source) {
+  const names = new Set();
+  for (const match of source.matchAll(/export\s+(?:function|const|let|class)\s+([A-Za-z_$][\w$]*)/g)) {
+    names.add(match[1]);
+  }
+  for (const match of source.matchAll(/export\s*\{([^}]+)\}/g)) {
+    for (const part of match[1].split(",")) {
+      const name = part.trim().split(/\s+as\s+/).pop()?.trim();
+      if (name) names.add(name);
+    }
+  }
+  return [...names];
+}
+
+/**
+ * Load a TS module with every static import replaced by bindings pulled from
+ * `stubs`, keyed by the exact import specifier (unlisted specifiers are
+ * dropped, mirroring tests/markdown-and-chat.test.mjs).
+ */
+function loadTsModule(rel, stubs = {}) {
+  const source = readSrc(rel);
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+    },
+    fileName: rel,
+  });
+  const transformed = outputText
+    .replace(/import\s[^;\n]*?from\s+["']([^"']+)["'];?/g, (statement, spec) => {
+      if (!(spec in stubs)) return "";
+      const names = /\{([^}]+)\}/.exec(statement)?.[1] ?? "";
+      const bound = names
+        .split(",")
+        .map((part) => part.trim().split(/\s+as\s+/).pop()?.trim())
+        .filter(Boolean)
+        .join(", ");
+      return `const { ${bound} } = globalThis.__titleBrandStubs[${JSON.stringify(spec)}];`;
+    })
+    .replace(/export\s+(?=(function|const|let|class)\s)/g, "")
+    .replace(/export\s*\{[^}]*\};?/g, "");
+  const body = `"use strict";\n${transformed}\nreturn { ${extractExportNames(source).join(", ")} };`;
+  const factory = new Function(body);
+  const previous = globalThis.__titleBrandStubs;
+  globalThis.__titleBrandStubs = stubs;
+  try {
+    return factory();
+  } finally {
+    globalThis.__titleBrandStubs = previous;
+  }
+}
+
+const markdownModule = loadTsModule("src/lib/markdown.ts");
+const formatModule = loadTsModule("src/lib/format.ts", {
+  "./markdown": {
+    escapeHtml: markdownModule.escapeHtml,
+    inlineMarkdown: markdownModule.inlineMarkdown,
+    renderMarkdown: markdownModule.renderMarkdown,
+  },
+});
+
+const testState = { title: "new session", cwd: "" };
+const contextModule = loadTsModule("src/state/actions-context.ts", {
+  "../api/client": { isTauri: () => false },
+  "../lib/format": { workspaceName: formatModule.workspaceName },
+  "./store": { state: testState },
+});
+
+const brandLockupModule = loadTsModule("src/components/brand-lockup.ts");
+
+const { computeWindowTitle } = contextModule;
+const { renderBrandLockup } = brandLockupModule;
+
+function titleFor(title, cwd) {
+  testState.title = title;
+  testState.cwd = cwd;
+  return computeWindowTitle();
+}
+
+const WEBSITES = "/home/furkan/sites/Websites";
+
+// --- computeWindowTitle ------------------------------------------------------
+test("computeWindowTitle: empty state collapses to the bare product name", () => {
+  assert.equal(titleFor("", ""), "fcode");
+  assert.equal(titleFor("new session", ""), "fcode");
+  assert.equal(titleFor("yeni oturum", ""), "fcode");
+});
+
+test("computeWindowTitle: workspace only shows `<workspace> — fcode`", () => {
+  assert.equal(titleFor("", WEBSITES), "Websites — fcode");
+  assert.equal(titleFor("new session", WEBSITES), "Websites — fcode");
+  assert.equal(titleFor("yeni oturum", WEBSITES), "Websites — fcode");
+});
+
+test("computeWindowTitle: legacy `desktop · ` prefix is stripped, never duplicated", () => {
+  assert.equal(titleFor("desktop · Websites", WEBSITES), "Websites — fcode");
+  assert.equal(titleFor("desktop·websites", WEBSITES), "Websites — fcode");
+});
+
+test("computeWindowTitle: raw UUIDs and hex prefixes never reach the title", () => {
+  assert.equal(titleFor("01a2842c-", WEBSITES), "Websites — fcode");
+  assert.equal(titleFor("01a2842c-1234-5678-9abc-def012345678", WEBSITES), "Websites — fcode");
+  assert.equal(titleFor("desktop · 01a2842c-", WEBSITES), "Websites — fcode");
+});
+
+test("computeWindowTitle: clean title in workspace gets the full three-part title", () => {
+  assert.equal(titleFor("Fix login", WEBSITES), "Fix login — Websites — fcode");
+});
+
+test("computeWindowTitle: clean title without a workspace", () => {
+  assert.equal(titleFor("Fix login", ""), "Fix login — fcode");
+});
+
+test("computeWindowTitle: a title equal to the workspace collapses case-insensitively", () => {
+  assert.equal(titleFor("websites", WEBSITES), "Websites — fcode");
+  assert.equal(titleFor("WEBSITES", WEBSITES), "Websites — fcode");
+});
+
+test("computeWindowTitle: no output ever repeats `desktop ·` or leaks UUID fragments", () => {
+  const samples = [
+    ["", ""],
+    ["", WEBSITES],
+    ["desktop · Websites", WEBSITES],
+    ["01a2842c-", WEBSITES],
+    ["01a2842c-1234-5678-9abc-def012345678", ""],
+    ["Fix login", WEBSITES],
+    ["new session", WEBSITES],
+  ];
+  for (const [title, cwd] of samples) {
+    const rendered = titleFor(title, cwd);
+    assert.doesNotMatch(rendered, /desktop\s*·/i, `legacy prefix leaked in: ${rendered}`);
+    assert.doesNotMatch(rendered, /[0-9a-f]{8}-[0-9a-f]{4}/i, `uuid leaked in: ${rendered}`);
+    assert.ok(
+      rendered === "fcode" || rendered.endsWith(" — fcode"),
+      `title must end with the product suffix: ${rendered}`,
+    );
+  }
+});
+
+// --- renderBrandLockup -------------------------------------------------------
+test("renderBrandLockup renders the clean integrated fcode mark + wordmark", () => {
+  const lockup = renderBrandLockup("fcode");
+  assert.match(lockup, /\/fcode-mark\.svg/, "dark integrated mark");
+  assert.match(lockup, /\/fcode-mark-light\.svg/, "light integrated mark");
+  assert.match(lockup, /id="wordmark"/);
+  assert.match(lockup, /aria-label="fcode"/);
+  assert.match(lockup, /native coding-agent harness/, "tagline present");
+  assert.equal((lockup.match(/id="wordmark"/g) ?? []).length, 1, "one static wordmark");
+  assert.equal((lockup.match(/<img/g) ?? []).length, 2, "dark + light mark only, no emblems");
+});
+
+test("renderBrandLockup has no tool emblem, generic mark or glitch artifacts", () => {
+  const lockup = renderBrandLockup("fcode");
+  for (const banned of [
+    "fcode-tool-emblem",
+    "f-generic-mark",
+    "brand-emblem",
+    "f*code",
+    "f*ccode",
+    "f*ckcode",
+    "▏",
+  ]) {
+    assert.ok(!lockup.includes(banned), `lockup must not contain ${banned}`);
+  }
+});
+
+// --- brand.ts static wordmark ------------------------------------------------
+test("brand.ts is static: no morph timer, glitch wordmarks or blinking caret", () => {
+  const source = readSrc("src/components/brand.ts");
+  for (const banned of ["setInterval", "f*code", "f*ccode", "f*ckcode", "▏"]) {
+    assert.ok(!source.includes(banned), `brand.ts must not contain ${banned}`);
+  }
+  assert.match(source, /export function startWordmark/);
+  assert.match(source, /export function refreshWordmark/);
+  assert.match(source, /export function setActivity/, "shell activity state stays intact");
+});
+
+test("startWordmark paints a static crisp fcode with an accessible label", () => {
+  const brandModule = loadTsModule("src/components/brand.ts");
+  const previousDocument = globalThis.document;
+  const target = {
+    textContent: "",
+    attributes: {},
+    setAttribute(name, value) {
+      this.attributes[name] = value;
+    },
+  };
+  try {
+    installGlobal("document", { querySelector: () => null });
+    brandModule.startWordmark([target], () => false);
+    brandModule.refreshWordmark();
+  } finally {
+    installGlobal("document", previousDocument);
+  }
+  assert.equal(target.textContent, "fcode");
+  assert.equal(target.attributes["aria-label"], "fcode");
+});

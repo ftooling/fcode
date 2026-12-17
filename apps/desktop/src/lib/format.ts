@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Pure formatting helpers shared by the desktop views.
+//!
+//! Markdown rendering (including `escapeHtml` / `inlineMarkdown`) lives in
+//! `./markdown`; this module re-exports it so every existing
+//! `from "../lib/format"` import keeps working unchanged.
+
+import { escapeHtml, inlineMarkdown, renderMarkdown } from "./markdown";
+
+export type Json = Record<string, any>;
+
+export { escapeHtml, inlineMarkdown };
+
+export function markdown(value: string): string {
+  return renderMarkdown(value);
+}
+
+export function formatId(id: string | null | undefined): string {
+  if (!id) return "no session";
+  return id.slice(0, 13);
+}
+
+export function statusClass(status: string): string {
+  if (["ready", "idle", "completed", "ok", "verified"].includes(status)) return "ready";
+  if (["running", "active", "pending", "waiting", "awaiting_approval", "planning"].includes(status)) return "running";
+  if (["failed", "ended", "cancelled", "error", "denied"].includes(status)) return "failed";
+  return "";
+}
+
+export function workspaceName(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts.at(-1) ?? path;
+}
+
+export function modelWithEffort(route: string, effort: string): string {
+  return route.includes("#") ? route : `${route}#${effort}`;
+}
+
+export function humanStatus(status: string): string {
+  return status.replaceAll("_", " ");
+}
+
+export function relativeTime(timestamp: number | null | undefined): string {
+  if (!timestamp) return "";
+  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (seconds < 60) return `${Math.max(1, seconds)}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h`;
+  return `${Math.floor(seconds / 86400)}d`;
+}

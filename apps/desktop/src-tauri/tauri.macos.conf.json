@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "externalBin": [
+      "binaries/fcode",
+      "binaries/fcode-daemon",
+      "binaries/fcode-tui",
+      "binaries/fcode-mcp"
+    ]
+  }
+}

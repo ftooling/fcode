@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 Furkan Köykıran */
+
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes float-in { from { opacity: 0; transform: translateY(5px); } }
+@keyframes mascot-breathe {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-2px) scale(1.008); }
+}
+@keyframes visor-pulse {
+  0%, 100% { opacity: 0.65; }
+  50% { opacity: 1; }
+}
+@keyframes scanner-move {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(4px); }
+}
+@keyframes activity-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--green) 55%, transparent); }
+  50% { box-shadow: 0 0 0 3px transparent; }
+}
+@keyframes wordmark-glow {
+  0%, 100% { filter: saturate(0.9) brightness(1); }
+  50% { filter: saturate(1.25) brightness(1.08); }
+}
+.mascot, .hero-mascot { animation: mascot-breathe 5.2s ease-in-out infinite; transform-origin: center bottom; }
+body.activity-thinking .hero-mascot { animation: mascot-breathe 2.8s ease-in-out infinite; }
+body.activity-working .hero-mascot { animation: mascot-breathe 1.8s ease-in-out infinite; }
+body.activity-swarm .hero-mascot { animation: mascot-breathe 2.4s ease-in-out infinite, visor-pulse 1.6s ease-in-out infinite; }
+body.activity-error .hero-mascot { animation: none; filter: saturate(1.35); }
+.activity-dot.active { animation: activity-pulse 2.2s ease-out infinite; }
+.scanner.char-wave { animation: wordmark-glow 1.4s ease-in-out infinite; }
+.wordmark-char { display: inline-block; transition: color 120ms linear; }
+.wordmark-char.inserted { font-weight: 700; }
+body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

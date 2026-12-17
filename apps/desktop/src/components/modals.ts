@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Modal overlay manager, focus restoration, and workspace/swarm/help dialogs.
+
+import { apiPost } from "../api/client";
+import { t } from "../i18n";
+import { escapeHtml, type Json } from "../lib/format";
+import { closeManagedLayer, ensureManagedLayer } from "../ui/overlay";
+import { state } from "../state/store";
+
+let modalReturnFocus: HTMLElement | null = null;
+
+function getNestedModal(): HTMLElement {
+  let el = document.querySelector<HTMLElement>("#modal-nested");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "modal-nested";
+    el.className = "modal modal-nested";
+    el.hidden = true;
+    el.innerHTML = `<div class="modal-card" id="modal-nested-card" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("modal.ariaLabel"))}"></div>`;
+    document.body.appendChild(el);
+    el.addEventListener("click", (event) => { if (event.target === el) closeNestedModal(); });
+  }
+  return el;
+}
+
+export function ensureNestedModal(): HTMLElement {
+  return getNestedModal();
+}
+
+function $<T extends HTMLElement = HTMLElement>(selector: string): T {
+  const el = document.querySelector<T>(selector);
+  if (!el) throw new Error(`missing element ${selector}`);
+  return el;
+}
+
+export function visibleFocusable(container: HTMLElement): HTMLElement[] {
+  return [
+    ...container.querySelectorAll<HTMLElement>(
+      "button, [href], input, textarea, select, [tabindex]:not([tabindex='-1'])",
+    ),
+  ].filter((element) => !element.hasAttribute("disabled") && element.getClientRects().length > 0);
+}
+
+export function trapFocus(container: HTMLElement, event: KeyboardEvent): void {
+  const focusable = visibleFocusable(container);
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  const active = document.activeElement as HTMLElement | null;
+  if (!active || !container.contains(active)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+    return;
+  }
+  if (event.shiftKey && active === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && active === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+/** Markers identifying the dialog content of the long-lived hub dialogs. */
+export const SETTINGS_HUB_MARKER = "[data-settings-hub-modal]";
+export const AUTOMATIONS_STUDIO_MARKER = ".automation-studio-modal";
+
+function wireModalCloseButtons(card: HTMLElement, onClose: () => void): void {
+  card.querySelectorAll<HTMLElement>("[data-close-modal]").forEach((button) => {
+    button.addEventListener("click", onClose);
+  });
+}
+
+/** Swap the card content, re-wire close buttons, and optionally refocus. */
+function renderModalCard(
+  card: HTMLElement,
+  html: string,
+  wide: boolean,
+  onClose: () => void,
+  autoFocus: boolean,
+): void {
+  card.classList.toggle("modal-card-wide", wide);
+  card.innerHTML = html;
+  wireModalCloseButtons(card, onClose);
+  if (autoFocus) {
+    card.querySelector<HTMLElement>(
+      "input, textarea, select, [data-settings], [data-wizard-preset], button:not([data-close-modal]), button",
+    )?.focus();
+  }
+}
+
+export function showModal(html: string, wide = false): void {
+  const baseModal = $("#modal");
+  // If the base modal is already visible (e.g. Settings hub open) or an onboarding
+  // dialog is present and we need to stack, open into the nested layer so the
+  // underlying dialog remains intact (Onboarding Step 2 -> Provider Connect).
+  const onboardingOpen = !!document.querySelector<HTMLElement>(".onboarding-modal");
+  if (!baseModal.hidden || onboardingOpen) {
+    const trigger = document.activeElement as HTMLElement | null;
+    const nested = getNestedModal();
+    const card = nested.querySelector<HTMLElement>("#modal-nested-card")!;
+    nested.hidden = false;
+    renderModalCard(card, html, wide, closeNestedModal, true);
+    ensureManagedLayer(nested, card, trigger);
+    return;
+  }
+  modalReturnFocus = document.activeElement as HTMLElement | null;
+  baseModal.hidden = false;
+  renderModalCard($("#modal-card"), html, wide, closeModal, true);
+}
+
+/**
+ * Re-render the currently open dialog **in place** instead of stacking a
+ * duplicate copy on top of it. Data refreshes while a dialog is open used to
+ * route through `showModal`, which re-rendered the whole hub into
+ * `#modal-nested` and left a stale base dialog underneath (Esc closed only
+ * the copy). Same-dialog navigation and data refreshes use this instead;
+ * genuinely new dialogs keep using `showModal`/`ensureNestedModal`.
+ */
+export function refreshModal(html: string, wide = false): boolean {
+  const nested = document.querySelector<HTMLElement>("#modal-nested");
+  const activeCard = nested && !nested.hidden
+    ? nested.querySelector<HTMLElement>("#modal-nested-card")
+    : null;
+  if (activeCard) {
+    const keepFocus = activeCard.contains(document.activeElement);
+    renderModalCard(activeCard, html, wide, closeNestedModal, !keepFocus);
+    return true;
+  }
+  const baseModal = document.querySelector<HTMLElement>("#modal");
+  if (!baseModal || baseModal.hidden) return false;
+  const card = document.querySelector<HTMLElement>("#modal-card");
+  if (!card) return false;
+  const keepFocus = card.contains(document.activeElement);
+  renderModalCard(card, html, wide, closeModal, !keepFocus);
+  return true;
+}
+
+/** The card of whichever dialog layer is currently visible (nested wins). */
+export function activeModalCard(): HTMLElement | null {
+  const nested = document.querySelector<HTMLElement>("#modal-nested");
+  if (nested && !nested.hidden) {
+    return nested.querySelector<HTMLElement>("#modal-nested-card");
+  }
+  const baseModal = document.querySelector<HTMLElement>("#modal");
+  if (baseModal && !baseModal.hidden) {
+    return document.querySelector<HTMLElement>("#modal-card");
+  }
+  return null;
+}
+
+export function closeNestedModal(): void {
+  const modal = document.querySelector<HTMLElement>("#modal-nested");
+  if (!modal || modal.hidden) return;
+  if (closeManagedLayer(modal)) {
+    const card = document.querySelector<HTMLElement>("#modal-nested-card");
+    if (card) card.classList.remove("modal-card-wide");
+    return;
+  }
+  modal.hidden = true;
+  const card = document.querySelector<HTMLElement>("#modal-nested-card");
+  if (card) card.classList.remove("modal-card-wide");
+}
+
+/**
+ * Shared confirmation dialog for destructive actions (remove MCP server,
+ * delete plugin, delete provider key, remove routine). Routes through
+ * `showModal`, so it correctly stacks on top of an open settings hub.
+ */
+export function showConfirmModal(options: {
+  title: string;
+  message: string;
+  confirmLabel?: string;
+  onConfirm: () => void | Promise<void>;
+  onError?: (error: unknown) => void;
+}): void {
+  showModal(`<h2>${escapeHtml(options.title)}</h2>
+    <p>${escapeHtml(options.message)}</p>
+    <div class="modal-actions">
+      <button type="button" class="ghost-button" data-close-modal="1">${escapeHtml(t("common.cancel"))}</button>
+      <button type="button" class="primary-button danger" data-confirm-modal="1">${escapeHtml(options.confirmLabel ?? t("common.confirm"))}</button>
+    </div>`);
+  const card = activeModalCard();
+  card?.querySelector<HTMLElement>("[data-confirm-modal]")?.addEventListener("click", () => {
+    closeTopDialog();
+    void Promise.resolve(options.onConfirm()).catch((error: unknown) => {
+      if (options.onError) options.onError(error);
+      else console.error(error);
+    });
+  });
+}
+
+/** Close whichever dialog layer is on top. */
+export function closeTopDialog(): void {
+  const nested = document.querySelector<HTMLElement>("#modal-nested");
+  if (nested && !nested.hidden) closeNestedModal();
+  else closeModal();
+}
+
+export function closeModal(): void {
+  // If a nested modal is open, close it first (Escape / backdrop).
+  const nested = document.querySelector<HTMLElement>("#modal-nested");
+  if (nested && !nested.hidden) {
+    closeNestedModal();
+    return;
+  }
+  const modal = $("#modal");
+  if (modal.hidden) return;
+  modal.hidden = true;
+  state.settingsHubOpen = false;
+  state.automationsStudioOpen = false;
+  $("#modal-card").classList.remove("modal-card-wide");
+  modalReturnFocus?.focus();
+  modalReturnFocus = null;
+}
+
+export function showHelpModal(): void {
+  showModal(`
+    <h2>${escapeHtml(t("nav.sessions"))} &amp; Commands</h2>
+    <p>${escapeHtml(t("welcome.heroSubtitle"))}</p>
+    <div class="memory-item"><div class="content">
+      <code>/help</code> · command guide<br/>
+      <code>/plan</code> · <code>/ask</code> · <code>/auto</code> · <code>/swarm</code> · mode switch<br/>
+      <code>/automations</code> · natural-language automation planner<br/>
+      <code>/providers</code> · multi-key provider wizard<br/>
+      <code>/plugins</code> · Cordis plugin manager<br/>
+      <code>/usage</code> · local telemetry dashboard<br/>
+      <code>/language en|tr</code> · switch interface language<br/>
+      <code>/memory &lt;text&gt;</code> · remember in semantic store<br/>
+      <code>/undo</code> · revert last checkpointed edit
+    </div></div>
+    <div class="modal-actions"><button class="primary-button" data-close-modal="1">${escapeHtml(t("common.close"))}</button></div>
+  `);
+}
+
+export function showManualPathModal(onOpen: (path: string) => Promise<void>): void {
+  showModal(`
+    <h2>${escapeHtml(t("workspace.switcher.title"))}</h2>
+    <p>Enter an absolute workspace path.</p>
+    <form id="manual-path-form">
+      <label for="manual-path-input">Folder path</label>
+      <input id="manual-path-input" value="${escapeHtml(state.cwd)}" />
+      <div class="modal-actions">
+        <button class="ghost-button" type="button" data-close-modal="1">${escapeHtml(t("common.cancel"))}</button>
+        <button class="primary-button" type="submit">${escapeHtml(t("common.open"))}</button>
+      </div>
+    </form>`);
+  $("#manual-path-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const path = ($("#manual-path-input") as HTMLInputElement).value.trim();
+    if (!path) return;
+    closeModal();
+    void onOpen(path);
+  });
+}
+
+export function showCloneRepoModal(
+  onOpen: (path: string) => Promise<void>,
+  onNotify: (msg: string) => void,
+): void {
+  showModal(`
+    <h2>Clone Git repository</h2>
+    <p>Uses local git (no credential bypass) and opens the cloned folder cleanly.</p>
+    <form id="clone-repo-form">
+      <label for="clone-url">Repository URL</label>
+      <input id="clone-url" placeholder="https://github.com/org/repo.git" />
+      <label for="clone-dest">Destination folder</label>
+      <input id="clone-dest" value="${escapeHtml(state.cwd ? `${state.cwd}/../repo` : "")}" />
+      <div class="modal-actions">
+        <button class="ghost-button" type="button" data-close-modal="1">${escapeHtml(t("common.cancel"))}</button>
+        <button class="primary-button" type="submit">Clone</button>
+      </div>
+    </form>`);
+  $("#clone-repo-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const url = ($("#clone-url") as HTMLInputElement).value.trim();
+    const dest = ($("#clone-dest") as HTMLInputElement).value.trim();
+    if (!url || !dest) return;
+    try {
+      const res = await apiPost<Json>("/api/v1/workspaces/clone", { url, path: dest });
+      closeModal();
+      await onOpen(String(res.path ?? dest));
+      onNotify("Repository cloned");
+    } catch (error) {
+      onNotify(`Clone failed: ${String(error)}`);
+    }
+  });
+}
+
+export function showNewWorktreeModal(
+  onOpen: (path: string) => Promise<void>,
+  onNotify: (msg: string) => void,
+): void {
+  showModal(`
+    <h2>Create Git worktree</h2>
+    <p>Branches cleanly from the current workspace into an isolated directory.</p>
+    <form id="worktree-form">
+      <label for="worktree-branch">Branch name</label>
+      <input id="worktree-branch" placeholder="feat/my-task" />
+      <label for="worktree-path">Target path</label>
+      <input id="worktree-path" value="${escapeHtml(state.cwd ? `${state.cwd}-wt` : "")}" />
+      <div class="modal-actions">
+        <button class="ghost-button" type="button" data-close-modal="1">${escapeHtml(t("common.cancel"))}</button>
+        <button class="primary-button" type="submit">Create worktree</button>
+      </div>
+    </form>`);
+  $("#worktree-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const branch = ($("#worktree-branch") as HTMLInputElement).value.trim();
+    const path = ($("#worktree-path") as HTMLInputElement).value.trim();
+    if (!branch || !path) return;
+    try {
+      const res = await apiPost<Json>("/api/v1/workspaces/worktree", { cwd: state.cwd, branch, path });
+      closeModal();
+      await onOpen(String(res.path ?? path));
+      onNotify(`Worktree ready on ${branch}`);
+    } catch (error) {
+      onNotify(`Worktree failed: ${String(error)}`);
+    }
+  });
+}
+
+export function showSwarmModal(onStart: (goal: string) => Promise<void>): void {
+  showModal(`
+    <h2>${escapeHtml(t("swarm.start"))}</h2>
+    <p>${escapeHtml(t("settings.swarmAutoDesc"))} (${escapeHtml(state.orchestratorMode)})</p>
+    <form id="swarm-modal-form">
+      <label for="swarm-goal-input">Mission goal</label>
+      <textarea id="swarm-goal-input" rows="3" placeholder="Audit auth module, write regression tests, and summarize findings."></textarea>
+      <div class="modal-actions">
+        <button class="ghost-button" type="button" data-close-modal="1">${escapeHtml(t("common.cancel"))}</button>
+        <button class="primary-button" type="submit">${escapeHtml(t("swarm.start"))}</button>
+      </div>
+    </form>`);
+  $("#swarm-modal-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const goal = ($("#swarm-goal-input") as HTMLTextAreaElement).value.trim();
+    if (!goal) return;
+    closeModal();
+    void onStart(goal);
+  });
+}

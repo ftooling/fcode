@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+//
+// FULL-STACK, REAL-DAEMON E2E SUITE
+// ----------------------------------
+// This suite does NOT use mock-daemon.mjs. It spawns the actual
+// `target/debug/fcode-daemon` binary, an OpenAI-compatible upstream stub, and a
+// same-origin HTTP server that serves `dist/` while reverse-proxying
+// `/healthz` and `/api/*` straight to the real daemon (exactly like production).
+// All provider secrets are stripped from the daemon environment so every test
+// is 100% offline and deterministic.
+import { test, expect } from "playwright/test";
+import { createServer } from "node:http";
+import { spawn, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+
+const REPO_ROOT = path.resolve(process.cwd(), "../..");
+const DIST_DIR = path.resolve(process.cwd(), "dist");
+const DAEMON_BIN = path.join(REPO_ROOT, "target/debug/fcode-daemon");
+
+// Populated in beforeAll and shared by every test in this file.
+let tmpDir;
+let tmpWorkspace;
+let tmpConfig;
+let stubServer;
+let stubPort;
+let daemon;
+let daemonPort;
+let proxyServer;
+let baseURL;
+
+const STUB_MODEL = "local-test-model";
+const STUB_REPLY = "Hello from the local echo model.";
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function contentType(filePath) {
+  switch (path.extname(filePath).toLowerCase()) {
+    case ".html": return "text/html; charset=utf-8";
+    case ".js":
+    case ".mjs": return "text/javascript; charset=utf-8";
+    case ".css": return "text/css; charset=utf-8";
+    case ".json": return "application/json; charset=utf-8";
+    case ".svg": return "image/svg+xml";
+    case ".png": return "image/png";
+    case ".ico": return "image/x-icon";
+    case ".woff2": return "font/woff2";
+    case ".wasm": return "application/wasm";
+    default: return "application/octet-stream";
+  }
+}
+
+function startStubServer() {
+  const server = createServer((req, res) => {
+    const url = (req.url || "").split("?")[0];
+
+    if (req.method === "GET" && url === "/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: STUB_MODEL }] }));
+      return;
+    }
+
+    if (req.method === "POST" && url === "/v1/chat/completions") {
+      readBody(req)
+        .then((raw) => {
+          let parsed = {};
+          try {
+            parsed = JSON.parse(raw.toString() || "{}");
+          } catch {
+            parsed = {};
+          }
+
+          const created = Math.floor(Date.now() / 1000);
+
+          if (parsed.stream) {
+            res.writeHead(200, {
+              "content-type": "text/event-stream; charset=utf-8",
+              "cache-control": "no-cache",
+              connection: "keep-alive",
+            });
+            const chunk = (content, finishReason) =>
+              `data: ${JSON.stringify({
+                id: "chatcmpl-local",
+                object: "chat.completion.chunk",
+                created,
+                model: STUB_MODEL,
+                choices: [
+                  {
+                    index: 0,
+                    delta: content ? { content } : {},
+                    finish_reason: finishReason ?? null,
+                  },
+                ],
+              })}\n\n`;
+            res.write(chunk(STUB_REPLY, null));
+            res.write(chunk("", "stop"));
+            res.write("data: [DONE]\n\n");
+            res.end();
+            return;
+          }
+
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: "chatcmpl-local",
+              object: "chat.completion",
+              created,
+              model: STUB_MODEL,
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant", content: STUB_REPLY },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+            }),
+          );
+        })
+        .catch((err) => {
+          res.writeHead(500);
+          res.end(String(err));
+        });
+      return;
+    }
+
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+  return server;
+}
+
+async function proxyToDaemon(req, res) {
+  try {
+    const body = ["GET", "HEAD"].includes(req.method)
+      ? undefined
+      : await readBody(req);
+    const headers = { ...req.headers };
+    delete headers.host;
+    delete headers.connection;
+    delete headers["content-length"];
+
+    const upstream = await fetch(
+      `http://127.0.0.1:${daemonPort}${req.url || "/"}`,
+      { method: req.method, headers, body },
+    );
+
+    const responseHeaders = {};
+    upstream.headers.forEach((value, key) => {
+      if (key !== "connection" && key !== "transfer-encoding") {
+        responseHeaders[key] = value;
+      }
+    });
+    res.writeHead(upstream.status, responseHeaders);
+    if (upstream.body) {
+      for await (const chunk of upstream.body) {
+        if (!res.writableEnded) res.write(chunk);
+      }
+      if (!res.writableEnded) res.end();
+    } else {
+      res.end(Buffer.from(await upstream.arrayBuffer()));
+    }
+  } catch (err) {
+    if (!res.headersSent) {
+      res.writeHead(502, { "content-type": "text/plain" });
+      res.end(`bad gateway: ${String(err)}`);
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  }
+}
+
+function serveStatic(req, res) {
+  let urlPath;
+  try {
+    urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+  } catch {
+    urlPath = "/";
+  }
+  if (urlPath === "" || urlPath === "/") urlPath = "/index.html";
+
+  const resolved = path.resolve(DIST_DIR, `.${urlPath}`);
+  const root = path.resolve(DIST_DIR);
+  if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) {
+    res.writeHead(403);
+    res.end("forbidden");
+    return;
+  }
+
+  fs.readFile(resolved, (err, data) => {
+    if (!err) {
+      res.writeHead(200, { "content-type": contentType(resolved) });
+      res.end(data);
+      return;
+    }
+    // SPA fallback so client-side routes work.
+    fs.readFile(path.join(DIST_DIR, "index.html"), (fallbackErr, index) => {
+      if (fallbackErr) {
+        res.writeHead(404);
+        res.end("not found");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(index);
+    });
+  });
+}
+
+function startSameOriginServer() {
+  const server = createServer((req, res) => {
+    const urlPath = (req.url || "").split("?")[0];
+    if (urlPath === "/healthz" || urlPath.startsWith("/api/")) {
+      proxyToDaemon(req, res);
+    } else {
+      serveStatic(req, res);
+    }
+  });
+  return server;
+}
+
+async function waitForHealthz(url, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${url}/healthz`);
+      if (res.status === 200) return;
+      lastError = new Error(`/healthz returned ${res.status}`);
+    } catch (err) {
+      lastError = err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error(`real daemon did not become healthy: ${String(lastError)}`);
+}
+
+function appUrl() {
+  return `${baseURL}/?daemon=same-origin&cwd=${encodeURIComponent(tmpWorkspace)}`;
+}
+
+async function openApp(page) {
+  await page.goto(appUrl());
+  await page.locator("#side-tabs").waitFor({ state: "attached" });
+  const skip = page.locator("[data-onboarding-skip]");
+  if (await skip.isVisible().catch(() => false)) {
+    await skip.click();
+    await page.locator(".onboarding-modal").waitFor({ state: "detached" }).catch(() => {});
+  } else {
+    // Wait briefly in case settings fetch finishes asynchronously on cold load.
+    try {
+      await skip.waitFor({ state: "visible", timeout: 1500 });
+      await skip.click();
+      await page.locator(".onboarding-modal").waitFor({ state: "detached" }).catch(() => {});
+    } catch {
+      // Onboarding already completed or dismissed.
+    }
+  }
+}
+
+function attachDiagnostics(page) {
+  const errors = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+  page.on("pageerror", (err) => errors.push(err.message));
+  page.on("dialog", (dialog) => dialog.accept());
+  return errors;
+}
+
+async function closeModal(page) {
+  const closeBtn = page.locator(
+    "#modal [data-action='close-modal'], #modal [aria-label='Close'], #modal button.modal-close",
+  );
+  if (await closeBtn.count()) await closeBtn.first().click();
+  else await page.keyboard.press("Escape");
+  await expect(page.locator("#modal")).toBeHidden();
+}
+
+async function setLanguage(page, lang) {
+  const hub = page.locator("[data-action='open-settings-hub']");
+  if (await hub.count()) await hub.first().click();
+
+  await page.locator("#modal .settings-hub").waitFor({ state: "visible" });
+  const general = page.locator(".settings-hub-nav [data-settings='general']");
+  if (await general.count()) await general.first().click();
+
+  const btn = page.locator(`#modal [data-set-locale='${lang}']`);
+  await expect(btn).toBeVisible();
+  await btn.click();
+  await expect(page.locator("html")).toHaveAttribute("lang", lang);
+  await closeModal(page);
+}
+
+async function setTheme(page, desired) {
+  const toggle = page.locator("#theme-toggle");
+  if (!(await toggle.count())) return;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const isLight = await page.evaluate(() => document.body.classList.contains("light"));
+    if ((desired === "light") === isLight) return;
+    await toggle.click();
+  }
+}
+
+async function assertGeometry(page, viewport) {
+  const result = await page.evaluate(() => {
+    const de = document.documentElement;
+    const small = [];
+    for (const el of document.querySelectorAll(
+      "button, input, select, textarea, [role='button']",
+    )) {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      const visible =
+        rect.width > 0 &&
+        rect.height > 0 &&
+        style.visibility !== "hidden" &&
+        style.display !== "none";
+      if (!visible) continue;
+      if (rect.width < 28 || rect.height < 28) {
+        small.push({
+          tag: el.tagName,
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          label: (el.textContent || "").trim().slice(0, 40),
+        });
+      }
+    }
+    return {
+      scrollWidth: de.scrollWidth,
+      clientWidth: de.clientWidth,
+      small,
+    };
+  });
+
+  expect(
+    result.scrollWidth <= result.clientWidth,
+    `horizontal overflow at ${viewport.width}x${viewport.height}: ` +
+      `scrollWidth=${result.scrollWidth} clientWidth=${result.clientWidth}`,
+  ).toBe(true);
+  expect(
+    result.small,
+    `visible controls smaller than 28px at ${viewport.width}x${viewport.height}: ` +
+      JSON.stringify(result.small),
+  ).toEqual([]);
+}
+
+// ---------------------------------------------------------------------------
+// Real infrastructure lifecycle
+// ---------------------------------------------------------------------------
+
+test.beforeAll(async () => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fcode-real-e2e-"));
+  tmpWorkspace = path.join(tmpDir, "workspace");
+  tmpConfig = path.join(tmpDir, "config");
+  fs.mkdirSync(tmpWorkspace, { recursive: true });
+  fs.mkdirSync(tmpConfig, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: tmpWorkspace });
+
+  // OpenAI-compatible upstream stub on an ephemeral port.
+  stubServer = startStubServer();
+  await new Promise((resolve) => stubServer.listen(0, "127.0.0.1", resolve));
+  stubPort = stubServer.address().port;
+
+  // Reserve a free ephemeral port for the real daemon HTTP API.
+  daemonPort = await getFreePort();
+
+  // Strip every external provider credential so nothing can phone home.
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (
+      key.includes("API_KEY") ||
+      key.includes("TOKEN") ||
+      key.includes("SECRET") ||
+      key.startsWith("FCODE_TEST_")
+    ) {
+      delete env[key];
+    }
+  }
+  env.FCODE_CONFIG_DIR = tmpConfig;
+  env.FCODE_DATA_DIR = tmpDir;
+  env.XDG_DATA_HOME = tmpDir;
+  env.XDG_STATE_HOME = tmpDir;
+
+  daemon = spawn(
+    DAEMON_BIN,
+    [
+      "--db",
+      path.join(tmpDir, "fcode.sqlite3"),
+      "--socket",
+      path.join(tmpDir, "fcode.sock"),
+      "--http",
+      `127.0.0.1:${daemonPort}`,
+    ],
+    { env, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  daemon.stderr.on("data", () => {
+    // Drain stderr so the child never blocks on a full pipe buffer.
+  });
+
+  // Static site + same-origin proxy, exactly like production.
+  proxyServer = startSameOriginServer();
+  await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+  baseURL = `http://127.0.0.1:${proxyServer.address().port}`;
+
+  await waitForHealthz(baseURL);
+});
+
+test.afterAll(async () => {
+  if (proxyServer) await new Promise((resolve) => proxyServer.close(resolve));
+  if (stubServer) await new Promise((resolve) => stubServer.close(resolve));
+  if (daemon && !daemon.killed) daemon.kill("SIGTERM");
+  if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test("lazy launch + provider wizard multi-key + zero workspace .fcode clutter", async ({
+  page,
+}) => {
+  const errors = attachDiagnostics(page);
+
+  await openApp(page);
+
+  // Fresh workspace: the real daemon reports zero sessions on initial load.
+  const sessionsResponse = await page.request.get(`${baseURL}/api/v1/sessions`);
+  expect(sessionsResponse.ok()).toBeTruthy();
+  const sessionsBody = await sessionsResponse.json();
+  const sessions = Array.isArray(sessionsBody)
+    ? sessionsBody
+    : (sessionsBody.sessions ?? sessionsBody.data ?? []);
+  expect(sessions.length).toBe(0);
+
+  // First provider + first key.
+  await page.locator("[data-action='custom-provider']").click();
+  await page
+    .locator("[data-wizard-provider-name]")
+    .fill("local-echo");
+  await page
+    .locator("[data-wizard-base-url]")
+    .fill(`http://127.0.0.1:${stubPort}/v1`);
+  await page.locator("[data-wizard-new-key-name]").fill("k1");
+  await page
+    .locator("[data-wizard-new-key-secret]")
+    .fill("tk-real-test-0001");
+  await page.locator("[data-wizard-discover]").click();
+  await page.locator("[data-wizard-save]").click();
+  await page.locator("#modal[hidden]").waitFor({ state: "attached" });
+
+  // Reopen and add a second key to local-echo.
+  await page.locator("[data-action='custom-provider']").click();
+  await page.locator("[data-wizard-preset='local-echo']").click();
+  await page.locator("[data-wizard-new-key-name]").fill("k2");
+  await page.locator("[data-wizard-new-key-secret]").fill("tk-real-test-0002");
+  await page.locator("[data-wizard-add-key]").click();
+
+  await expect(page.locator("[data-wizard-key-name]")).toHaveCount(2);
+  const keyNames = await page.locator("[data-wizard-key-name]").evaluateAll((els) => els.map((e) => e.value));
+  expect(keyNames).toContain("k2");
+  const placeholders = await page.locator("[data-wizard-key-secret]").evaluateAll((els) => els.map((e) => e.getAttribute("placeholder") || ""));
+  expect(placeholders.some((p) => p.length > 0 && p !== "tk-example")).toBe(true);
+
+  // Raw secrets must never leak back through the management API.
+  const manageResponse = await page.request.get(
+    `${baseURL}/api/v1/providers/manage`,
+  );
+  expect(manageResponse.ok()).toBeTruthy();
+  expect(await manageResponse.text()).not.toContain("tk-real-test");
+
+  await closeModal(page);
+
+  // Config lives under FCODE_CONFIG_DIR, never in the workspace.
+  expect(fs.existsSync(path.join(tmpWorkspace, ".fcode"))).toBe(false);
+
+  expect(errors).toEqual([]);
+});
+
+test("welcome starter card creates 1 session & streams reply with zero errors", async ({
+  page,
+}) => {
+  const errors = attachDiagnostics(page);
+
+  await openApp(page);
+  await expect(page.locator("#model-button-label")).toContainText("local-echo/", {
+    timeout: 10_000,
+  });
+  await page.locator(".welcome-card[data-example]").first().click();
+
+  await expect(page.locator("#session-id")).not.toHaveText("draft", {
+    timeout: 20_000,
+  });
+
+  const assistant = page.locator(".message.assistant");
+  await expect(assistant.first()).toBeVisible({ timeout: 20_000 });
+  await expect(assistant.first()).toContainText(STUB_REPLY, { timeout: 20_000 });
+
+  expect(errors).toEqual([]);
+});
+
+test("NL automation planner creates, applies, triggers, and deletes routine", async ({
+  page,
+}) => {
+  const errors = attachDiagnostics(page);
+
+  await openApp(page);
+  await page.locator("#side-tabs [data-tab='schedules']").click();
+  await page.locator("#automation-studio-input").waitFor({ state: "visible" });
+
+  await page
+    .locator("#automation-studio-input")
+    .fill("Every weekday morning summarize failing tests");
+  await page
+    .locator("#automation-studio-nl-form [data-action='plan-automation']")
+    .click();
+  await page.locator("#automation-studio-draft").waitFor({
+    state: "visible",
+    timeout: 20_000,
+  });
+
+  await page.locator("[data-action='automation-apply']").click();
+  await page.locator("#modal [data-action='schedule-run']").last().waitFor({
+    state: "visible",
+    timeout: 20_000,
+  });
+  await page.locator("#modal [data-action='schedule-run']").last().click();
+  await page.locator("#modal [data-action='schedule-remove']").last().click();
+  await page.locator("[data-confirm-modal='1']").click();
+
+  await closeModal(page);
+  expect(errors).toEqual([]);
+});
+
+test("Cordis plugin scaffold, execute, toggle, remove", async ({ page }) => {
+  const errors = attachDiagnostics(page);
+
+  await openApp(page);
+  await page.locator("[data-action='open-settings-hub']").click();
+  await page
+    .locator("#modal [data-settings='plugins']")
+    .click();
+
+  await page
+    .locator("#plugin-create-form input[name='name']")
+    .fill("ws5-check");
+  const createBtn = page.locator(
+    "#plugin-create-form button[type='submit'], #plugin-create-form [data-action='plugin-create']",
+  );
+  if (await createBtn.count()) await createBtn.first().click();
+  else await page.locator("#plugin-create-form input[name='name']").press("Enter");
+
+  await page
+    .locator("[data-plugin-reload][data-plugin-name='ws5-check']")
+    .click();
+  await page
+    .locator("[data-plugin-toggle][data-plugin-name='ws5-check']")
+    .click();
+  const anyExec = page.locator("[data-plugin-execute]");
+  if (await anyExec.count()) {
+    await anyExec.first().click();
+  }
+  await page
+    .locator("[data-plugin-delete][data-plugin-name='ws5-check']")
+    .click();
+  await page.locator("[data-confirm-modal='1']").click();
+
+  await closeModal(page);
+  expect(errors).toEqual([]);
+});
+
+test("EN/TR i18n & Dark/Light geometry check across 4 viewports against real daemon", async ({
+  page,
+}) => {
+  const errors = attachDiagnostics(page);
+
+  await openApp(page);
+
+  const viewports = [
+    { width: 960, height: 700 },
+    { width: 1280, height: 800 },
+    { width: 1440, height: 900 },
+    { width: 1920, height: 1080 },
+  ];
+
+  for (const viewport of viewports) {
+    await page.setViewportSize(viewport);
+
+    // EN + Light
+    await setLanguage(page, "en");
+    await setTheme(page, "light");
+    await assertGeometry(page, viewport);
+
+    // TR + Dark
+    await setLanguage(page, "tr");
+    await setTheme(page, "dark");
+    await expect(page.locator("#side-tabs [data-tab='sessions']")).toContainText("Oturumlar");
+    await expect(page.locator("#side-tabs [data-tab='settings']")).toContainText("Ayarlar");
+    await assertGeometry(page, viewport);
+  }
+
+  expect(errors).toEqual([]);
+});

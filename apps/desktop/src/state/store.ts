@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Central reactive store and state helpers for the desktop shell.
+
+import { setLocale, type Locale } from "../i18n";
+import { workspaceName } from "../lib/format";
+import { THEME_OPTIONS } from "../lib/themes";
+import {
+  isOrchestratorMode,
+  isPermissionMode,
+  isReasoningEffort,
+  type QueuedPrompt,
+  type ThemeId,
+  type UiState,
+  type WorkspaceEntry,
+} from "./types";
+
+const WORKSPACE_STORAGE = "fcode-workspaces";
+const LOCALE_STORAGE = "fcode-locale";
+const DEFAULT_MODEL = "";
+
+const THEME_IDS: readonly ThemeId[] = THEME_OPTIONS.map((option) => option.id);
+
+function isStoredThemeId(value: unknown): value is ThemeId {
+  return typeof value === "string" && THEME_IDS.includes(value as ThemeId);
+}
+
+/**
+ * Read a stored union value safely: a stale or hand-edited localStorage key
+ * must never inject an invalid union member into the live state (F-11).
+ */
+function storedUnion<T extends string>(
+  raw: string | null,
+  validate: (value: unknown) => value is T,
+  fallback: T,
+): T {
+  return validate(raw) ? raw : fallback;
+}
+
+export function loadWorkspaces(): WorkspaceEntry[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(WORKSPACE_STORAGE) ?? "[]") as WorkspaceEntry[];
+    return Array.isArray(parsed)
+      ? parsed.filter((entry) => typeof entry.path === "string").slice(0, 12)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveWorkspaces(): void {
+  localStorage.setItem(WORKSPACE_STORAGE, JSON.stringify(state.workspaces.slice(0, 12)));
+}
+
+export function loadStoredLocale(): Locale {
+  const saved = localStorage.getItem(LOCALE_STORAGE);
+  const initial: Locale = saved === "tr" ? "tr" : "en";
+  setLocale(initial);
+  return initial;
+}
+
+export function persistLocale(locale: Locale): void {
+  state.locale = locale;
+  localStorage.setItem(LOCALE_STORAGE, locale);
+  setLocale(locale);
+  document.documentElement.lang = locale;
+}
+
+export const collapsedProjects = new Set<string>();
+
+export const state: UiState = {
+  cwd: "",
+  branch: "",
+  daemon: "",
+  version: "1.0.0",
+  daemonOnline: false,
+  locale: loadStoredLocale(),
+  session: null,
+  sessionSummary: null,
+  sessionStatus: "idle",
+  title: "new session",
+  model: DEFAULT_MODEL,
+  models: [],
+  modelProfiles: [],
+  providers: [],
+  providerManage: [],
+  providerCatalog: [],
+  presets: [],
+  sessions: [],
+  messages: [],
+  events: [],
+  lastSeq: 0,
+  selectionEpoch: 0,
+  pending: false,
+  creating: false,
+  diff: [],
+  diffMode: "unified",
+  diffCall: null,
+  diffPath: null,
+  diffFilter: "",
+  extensions: null,
+  pluginsRuntime: null,
+  settingsSection: "providers",
+  settingsHubOpen: false,
+  automationsStudioOpen: false,
+  automationSuggestions: [],
+  automationDraft: null,
+  telemetrySummary: null,
+  telemetryOtlpEndpoint: "",
+  telemetryEnabled: false,
+  diagnosticsEnabled: false,
+  updateCheckEnabled: true,
+  onboardingCompleted: localStorage.getItem("fcode-onboarding-done") === "1",
+  updateStatus: null,
+  discoveredRepos: [],
+  selectedRepoPath: null,
+  discoveredEnvironments: [],
+  activeEnvironmentId: "local",
+  artifacts: [],
+  activeArtifactId: null,
+  artifactsOpen: false,
+  swarm: null,
+  swarmRuns: [],
+  orchestratorMode: storedUnion(localStorage.getItem("fcode-orchestrator"), isOrchestratorMode, "auto"),
+  swarmRoleOverrides: {},
+  schedules: [],
+  mcp: [],
+  memory: [],
+  sideTab: "sessions",
+  inspector: "swarm",
+  polling: false,
+  loadingMemory: false,
+  terminalTab: "pty",
+  theme: storedUnion(localStorage.getItem("fcode-theme"), isStoredThemeId, "dark"),
+  permissionMode: storedUnion(localStorage.getItem("fcode-permission"), isPermissionMode, "auto-edit"),
+  reasoning: storedUnion(localStorage.getItem("fcode-reasoning"), isReasoningEffort, "high"),
+  workspaces: loadWorkspaces(),
+  attachments: [],
+  queuedPrompt: null,
+  queuedPrompts: [],
+  commandSelection: 0,
+  approval: null,
+  approvalInspect: false,
+  formal: localStorage.getItem("fcode-formal") === "1",
+  activeView: "chat",
+  activity: "idle",
+  modelCatalogFilter: "",
+  modelCatalogReadyOnly: false,
+  providerCatalogFilter: "",
+  viewSequence: 0,
+};
+
+/** Normalize model route strings by stripping any appended `#effort` suffix. */
+export function stripEffort(route: string | null | undefined): string {
+  return String(route ?? "").split("#")[0].trim();
+}
+
+/** Update the active base model cleanly without leaking `#effort`. */
+export function setBaseModel(route: string | null | undefined): void {
+  const clean = stripEffort(route);
+  if (clean) state.model = clean;
+}
+
+/**
+ * Keep the selected model if it is ready (or if no ready model exists yet);
+ * otherwise switch automatically to the first ready chat model.
+ */
+export function pickReadyChatModel(): void {
+  const chatModels = state.models.filter((item) => item.capability === "chat" && Boolean(item.route));
+  if (chatModels.length === 0) {
+    if (!state.model) state.model = "";
+    return;
+  }
+  if (!state.model) {
+    const firstReady = chatModels.find((item) => Boolean(item.ready));
+    state.model = firstReady?.route ? stripEffort(String(firstReady.route)) : "";
+    return;
+  }
+  const current = chatModels.find((item) => stripEffort(item.route) === state.model);
+  if (current?.ready) return;
+  const firstReady = chatModels.find((item) => Boolean(item.ready));
+  if (firstReady?.route) {
+    setBaseModel(String(firstReady.route));
+  } else {
+    state.model = "";
+  }
+}
+
+export function hasReadyChatModel(): boolean {
+  return state.models.some((item) => item.capability === "chat" && Boolean(item.ready));
+}
+
+export function rememberWorkspace(path: string, pinned = false): void {
+  if (!path) return;
+  const name = workspaceName(path);
+  const existing = state.workspaces.find((entry) => entry.path === path);
+  state.workspaces = [
+    { path, name, pinned: pinned || existing?.pinned || false, lastUsed: Date.now() },
+    ...state.workspaces.filter((entry) => entry.path !== path),
+  ].slice(0, 12);
+  saveWorkspaces();
+}
+
+export function togglePinnedWorkspace(path: string): void {
+  const entry = state.workspaces.find((item) => item.path === path);
+  if (!entry) return;
+  entry.pinned = !entry.pinned;
+  saveWorkspaces();
+}
+
+export function enqueuePrompt(text: string, kind: QueuedPrompt["kind"] = "follow-up"): void {
+  const clean = text.trim();
+  if (!clean) return;
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  if (kind === "steer") {
+    state.queuedPrompts.unshift({ id, text: clean, kind });
+  } else {
+    state.queuedPrompts.push({ id, text: clean, kind });
+  }
+  state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+}
+
+export function dequeuePrompt(): QueuedPrompt | null {
+  const next = state.queuedPrompts.shift() ?? null;
+  state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+  return next;
+}
+
+export function removeQueuedPrompt(id: string): void {
+  state.queuedPrompts = state.queuedPrompts.filter((item) => item.id !== id);
+  state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+}
+
+export function resolvedThemeId(): Exclude<ThemeId, "system"> {
+  if (state.theme === "system") {
+    return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  }
+  return state.theme;
+}
+
+export function resolvedTheme(): "dark" | "light" {
+  const id = resolvedThemeId();
+  return id === "light" || id === "solarized-light" ? "light" : "dark";
+}
+
+export function activityForState(): UiState["activity"] {
+  if (state.swarm?.status === "running") return "swarm";
+  if (state.approval?.state === "pending") return "thinking";
+  if (state.pending) return state.messages.some((m) => m.tools.some((t) => t.ok === undefined)) ? "working" : "thinking";
+  const last = state.messages.at(-1);
+  if (last?.role === "error") return "error";
+  if (last?.role === "assistant" && state.messages.length > 0) return "success";
+  return "idle";
+}

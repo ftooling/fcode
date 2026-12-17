@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Catalog, settings sync, locale, telemetry, diagnostics, bug reports and
+//! update-management actions.
+
+import { apiGet, apiPatch, apiPost } from "../api/client";
+import { t, type Locale } from "../i18n";
+import type { Json } from "../lib/format";
+import { THEME_OPTIONS } from "../lib/themes";
+import { pickReadyChatModel, persistLocale, state } from "./store";
+import { el, hooks } from "./actions-context";
+import type { SessionRow, ThemeId, UpdateStatus } from "./types";
+
+const THEME_IDS: readonly ThemeId[] = THEME_OPTIONS.map((option) => option.id);
+
+export function isThemeId(value: unknown): value is ThemeId {
+  return THEME_IDS.includes(value as ThemeId);
+}
+
+export async function refreshCatalog(): Promise<void> {
+  try {
+    const [providers, models, sessions] = await Promise.all([
+      apiGet<Json>("/api/v1/providers"),
+      apiGet<Json>("/api/v1/models"),
+      apiGet<{ sessions: SessionRow[] }>("/api/v1/sessions"),
+    ]);
+    state.providers = [...(providers.builtin ?? []), ...(providers.custom ?? [])];
+    state.presets = providers.presets ?? [];
+    state.models = models.models ?? [];
+    state.sessions = sessions.sessions ?? [];
+    state.daemonOnline = true;
+    pickReadyChatModel();
+    hooks.renderChat();
+    if (state.sideTab === "sessions" || state.sideTab === "settings") hooks.renderSidePanel();
+    el("#daemon-dot")?.classList.add("ready");
+    const envEl = el("#environment");
+    if (envEl) {
+      envEl.textContent = navigator.userAgent.includes("Windows")
+        ? t("sidebar.thisComputer")
+        : t("sidebar.local");
+    }
+  } catch {
+    state.daemonOnline = false;
+    el("#daemon-dot")?.classList.remove("ready");
+    const envEl = el("#environment");
+    if (envEl) envEl.textContent = t("sidebar.daemonOffline");
+  }
+}
+
+export async function loadProvidersManage(): Promise<void> {
+  try {
+    const res = await apiGet<{ providers?: Json[] }>("/api/v1/providers/manage");
+    if (Array.isArray(res.providers)) {
+      state.providerManage = res.providers;
+      state.providers = res.providers;
+    }
+  } catch {
+    // Real daemon may be unavailable under mockDaemon; keep baseline list.
+  }
+  if (state.settingsHubOpen) hooks.openSettingsHub();
+}
+
+export async function loadProviderCatalog(query = ""): Promise<void> {
+  try {
+    const res = await apiGet<{ providers?: Json[] }>(
+      `/api/v1/providers/catalog${query ? `?q=${encodeURIComponent(query)}` : ""}`,
+    );
+    state.providerCatalog = Array.isArray(res.providers) ? res.providers : [];
+  } catch {
+    // Graceful under mock/offline mode.
+  }
+}
+
+export async function syncSettingsFromDaemon(): Promise<void> {
+  try {
+    const res = await apiGet<Json>(`/api/v1/settings?cwd=${encodeURIComponent(state.cwd)}`);
+    if (res.locale === "en" || res.locale === "tr") {
+      persistLocale(res.locale);
+      hooks.applyLocaleToChrome();
+    }
+    if (isThemeId(res.theme)) {
+      state.theme = res.theme;
+      localStorage.setItem("fcode-theme", state.theme);
+      hooks.applyTheme();
+    }
+    if (typeof res.formal_mascot === "boolean") {
+      state.formal = res.formal_mascot;
+      localStorage.setItem("fcode-formal", state.formal ? "1" : "0");
+    }
+    if (typeof res.swarm_auto_routing === "boolean") {
+      state.orchestratorMode = res.swarm_auto_routing ? "auto" : "manual";
+      localStorage.setItem("fcode-orchestrator", state.orchestratorMode);
+    }
+    if (res.swarm_role_overrides && typeof res.swarm_role_overrides === "object") {
+      state.swarmRoleOverrides = res.swarm_role_overrides as Record<string, string>;
+    }
+    if (typeof res.telemetry_otlp_endpoint === "string" || typeof res.otlp_endpoint === "string") {
+      state.telemetryOtlpEndpoint = String(res.telemetry_otlp_endpoint ?? res.otlp_endpoint ?? "");
+    }
+    if (typeof res.telemetry_enabled === "boolean") {
+      state.telemetryEnabled = res.telemetry_enabled;
+    }
+    if (typeof res.diagnostics_enabled === "boolean") {
+      state.diagnosticsEnabled = res.diagnostics_enabled;
+    }
+    if (typeof res.update_check_enabled === "boolean") {
+      state.updateCheckEnabled = res.update_check_enabled;
+    }
+    if (typeof res.onboarding_completed === "boolean") {
+      state.onboardingCompleted = res.onboarding_completed;
+      localStorage.setItem("fcode-onboarding-done", res.onboarding_completed ? "1" : "0");
+    }
+  } catch {
+    // Graceful under older mocks.
+  }
+}
+
+export async function patchSettings(patch: Json): Promise<void> {
+  if (isThemeId(patch.theme)) {
+    state.theme = patch.theme;
+    localStorage.setItem("fcode-theme", state.theme);
+    hooks.applyTheme();
+  }
+  if (typeof patch.diagnostics_enabled === "boolean") {
+    state.diagnosticsEnabled = patch.diagnostics_enabled;
+  }
+  if (typeof patch.update_check_enabled === "boolean") {
+    state.updateCheckEnabled = patch.update_check_enabled;
+  }
+  if (typeof patch.onboarding_completed === "boolean") {
+    state.onboardingCompleted = patch.onboarding_completed;
+    localStorage.setItem("fcode-onboarding-done", patch.onboarding_completed ? "1" : "0");
+  }
+  try {
+    await apiPatch(`/api/v1/settings?cwd=${encodeURIComponent(state.cwd)}`, patch);
+  } catch {
+    // Local persistence still updated cleanly.
+  }
+}
+
+/** Apply one of the nine shipped themes locally and persist it to the daemon. */
+export async function setTheme(theme: string): Promise<boolean> {
+  if (!isThemeId(theme)) return false;
+  await patchSettings({ theme });
+  return true;
+}
+
+export async function switchLocale(locale: Locale): Promise<void> {
+  persistLocale(locale);
+  hooks.applyLocaleToChrome();
+  hooks.renderChat();
+  hooks.renderSidePanel();
+  hooks.renderInspector();
+  if (state.settingsHubOpen) hooks.openSettingsHub();
+  if (state.automationsStudioOpen) hooks.openAutomationsStudio();
+  await patchSettings({ locale });
+  hooks.toast(t("toast.settingsSaved"));
+}
+
+export async function loadTelemetrySummary(): Promise<void> {
+  try {
+    state.telemetrySummary = await apiGet<Json>("/api/v1/telemetry/summary");
+    if (state.sideTab === "settings") hooks.renderSidePanel();
+    if (state.settingsHubOpen) hooks.openSettingsHub();
+  } catch {
+    // Keep previous summary under mock.
+  }
+}
+
+export async function updateDiagnostics(enabled: boolean): Promise<void> {
+  try {
+    const res = await apiPost<Json>("/api/v1/telemetry/diagnostics", {
+      diagnostics_enabled: enabled,
+    });
+    state.diagnosticsEnabled = Boolean(res.diagnostics_enabled ?? enabled);
+    hooks.toast(`diagnostics · ${state.diagnosticsEnabled ? "on" : "off"}`);
+    if (state.sideTab === "settings") hooks.renderSidePanel();
+    if (state.settingsHubOpen) hooks.openSettingsHub();
+  } catch (error) {
+    hooks.toast(`diagnostics failed: ${String(error)}`);
+  }
+}
+
+export async function buildBugReport(title?: string, notes?: string): Promise<void> {
+  try {
+    const res = await apiPost<{ title?: string; github_url?: string }>(
+      "/api/v1/telemetry/bug-report",
+      { title: title || null, notes: notes || null },
+    );
+    hooks.toast(res.github_url ? `bug report · ${res.github_url}` : "bug report drafted");
+  } catch (error) {
+    hooks.toast(`bug report failed: ${String(error)}`);
+  }
+}
+
+export async function fetchUpdateStatus(refresh = false): Promise<void> {
+  try {
+    const res = await apiGet<Json>(`/api/v1/update/status${refresh ? "?refresh=1" : ""}`);
+    state.updateStatus = (res.update ?? res) as UpdateStatus;
+    if (state.sideTab === "settings") hooks.renderSidePanel();
+    if (state.settingsHubOpen && state.settingsSection === "updates") hooks.openSettingsHub();
+  } catch {
+    // Keep the last known status under offline or older daemons.
+  }
+}
+
+export async function applyUpdate(): Promise<void> {
+  try {
+    const res = await apiPost<Json>("/api/v1/update/apply", {});
+    if (res.ok === false) hooks.toast(`update failed: ${String(res.error ?? "unknown")}`);
+    else hooks.toast(String(res.message ?? "update downloaded · sha256 verified"));
+    await fetchUpdateStatus(true);
+  } catch (error) {
+    hooks.toast(`update failed: ${String(error)}`);
+  }
+}
+
+/** Slash commands owned by the settings surface. */
+export async function handleSettingsSlash(command: string, arg: string): Promise<boolean> {
+  if (command === "/language") {
+    const next = arg === "tr" ? "tr" : arg === "en" ? "en" : state.locale === "en" ? "tr" : "en";
+    await switchLocale(next);
+    return true;
+  }
+  if (command === "/usage" || command === "/telemetry") {
+    state.sideTab = "settings";
+    state.settingsSection = "telemetry";
+    await loadTelemetrySummary();
+    hooks.openSettingsHub();
+    return true;
+  }
+  if (command === "/theme") {
+    if (!arg) {
+      hooks.toast(`theme · ${state.theme}`);
+      return true;
+    }
+    if (await setTheme(arg)) hooks.toast(`theme · ${arg}`);
+    else hooks.toast(`unknown theme · ${THEME_IDS.join(", ")}`);
+    return true;
+  }
+  if (command === "/update") {
+    await fetchUpdateStatus(true);
+    hooks.toast(state.updateStatus ? `update · ${state.updateStatus.status}` : "update status unavailable");
+    return true;
+  }
+  if (command === "/bug-report") {
+    await buildBugReport(arg || undefined);
+    return true;
+  }
+  return false;
+}

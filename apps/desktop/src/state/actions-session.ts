@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Session lifecycle, event journal, prompting, slash dispatch, approvals,
+//! undo and swarm actions.
+
+import { apiGet, apiPost, isTauri, openSseStream } from "../api/client";
+import type { ApprovalDecision } from "../components/approval";
+import { parseDiff } from "../components/chat";
+import { t } from "../i18n";
+import { formatId, humanStatus, modelWithEffort, statusClass, workspaceName, type Json } from "../lib/format";
+import { dequeuePrompt, enqueuePrompt, setBaseModel, state } from "./store";
+import { el, hooks, pushSystemNote, syncWindowTitle } from "./actions-context";
+import { handleSettingsSlash, refreshCatalog } from "./actions-settings";
+import { handleWorkspaceSlash } from "./actions-workspace";
+import type { PermissionMode, ToolView } from "./types";
+
+let closeSse: (() => void) | null = null;
+let createInFlight: Promise<void> | null = null;
+
+export function applyEvents(incoming: Json[]): void {
+  for (const event of incoming) {
+    const seq = Number(event.seq ?? state.lastSeq);
+    if (seq <= state.lastSeq) continue;
+    state.lastSeq = seq;
+    state.events.push(event);
+    const kind = event.kind?.type;
+    const data = event.kind?.data ?? {};
+    switch (kind) {
+      case "session_started":
+        state.title = data.title ?? state.title;
+        if (data.model) setBaseModel(String(data.model));
+        state.cwd = data.cwd ?? state.cwd;
+        syncWindowTitle();
+        break;
+      case "user_message":
+        state.messages.push({ role: "user", text: String(data.text ?? ""), tools: [] });
+        break;
+      case "assistant_message": {
+        const usage = data.usage
+          ? `${data.usage.input_tokens ?? 0} in · ${data.usage.output_tokens ?? 0} out`
+          : undefined;
+        const message = {
+          role: "assistant" as const,
+          text: String(data.text ?? ""),
+          reasoning: data.reasoning,
+          tools: [] as ToolView[],
+          model: data.model,
+          usage,
+        };
+        const last = state.messages.at(-1);
+        if (last?.role === "assistant" && last.text === "") {
+          Object.assign(last, message, { tools: last.tools });
+        } else {
+          state.messages.push(message);
+        }
+        break;
+      }
+      case "tool_call_requested": {
+        const args = data.arguments ?? {};
+        const target = String(args.path ?? args.query ?? args.program ?? "");
+        let message = state.messages.at(-1);
+        if (!message || message.role !== "assistant") {
+          message = { role: "assistant", text: "", tools: [] };
+          state.messages.push(message);
+        }
+        message.tools.push({
+          callId: String(data.call_id ?? ""),
+          tool: String(data.tool ?? "tool"),
+          target,
+          output: "",
+        });
+        break;
+      }
+      case "tool_call_completed": {
+        const output = String(data.output ?? "");
+        for (const message of [...state.messages].reverse()) {
+          const tool = [...message.tools]
+            .reverse()
+            .find((item) => item.callId === String(data.call_id ?? ""));
+          if (tool) {
+            tool.ok = Boolean(data.ok);
+            tool.output = output;
+            if (tool.tool === "edit_file" || tool.tool === "write_file") {
+              state.diff = parseDiff(output);
+              state.diffCall = tool.callId;
+              state.diffPath = tool.target;
+            }
+            break;
+          }
+        }
+        break;
+      }
+      case "model_changed":
+        setBaseModel(String(data.to ?? state.model));
+        pushSystemNote(`model switched · ${data.from} → ${data.to}`);
+        break;
+      case "session_branched":
+        pushSystemNote(`branched from ${formatId(data.parent)}`);
+        break;
+      case "error":
+        state.messages.push({
+          role: "error",
+          text: String(data.error?.message ?? "agent error"),
+          tools: [],
+        });
+        break;
+      case "approval_requested":
+        state.approval = {
+          approval_id: String(data.approval_id ?? ""),
+          kind: String(data.kind ?? "other"),
+          summary: String(data.summary ?? ""),
+          arguments: data.arguments ?? {},
+          state: "pending",
+        };
+        state.sessionStatus = "awaiting_approval";
+        state.approvalInspect = false;
+        break;
+      case "approval_resolved":
+        if (state.approval && String(state.approval.approval_id) === String(data.approval_id ?? "")) {
+          state.approval.state =
+            data.decision === "approve"
+              ? "approved"
+              : data.decision === "approve_for_session"
+                ? "approved_for_session"
+                : "denied";
+        }
+        if (state.sessionStatus === "awaiting_approval") {
+          state.sessionStatus = state.pending ? "active" : "idle";
+        }
+        break;
+      case "session_ended":
+        state.sessionStatus = "ended";
+        break;
+    }
+  }
+  hooks.renderChat();
+  if (state.inspector === "diff") hooks.renderInspector();
+}
+
+export async function loadEvents(reset = false): Promise<void> {
+  const session = state.session;
+  const epoch = state.selectionEpoch;
+  if (!session) return;
+  if (reset) {
+    state.events = [];
+    state.messages = [];
+    state.lastSeq = 0;
+    state.diff = [];
+    state.diffCall = null;
+    state.diffPath = null;
+  }
+  const page = await apiGet<{ events: Json[] }>(
+    `/api/v1/sessions/${session}/events?after_seq=${state.lastSeq}&limit=200`,
+  );
+  if (state.session !== session || state.selectionEpoch !== epoch) return;
+  if (page.events?.length) applyEvents(page.events);
+  else if (reset) hooks.renderChat();
+}
+
+export async function loadSessionSummary(): Promise<void> {
+  const session = state.session;
+  const epoch = state.selectionEpoch;
+  if (!session) return;
+  const snapshot = await apiGet<Json>(`/api/v1/sessions/${session}`);
+  if (state.session !== session || state.selectionEpoch !== epoch) return;
+  state.sessionSummary = snapshot.summary ?? snapshot.session?.summary ?? snapshot.session ?? null;
+  const summary = state.sessionSummary;
+  if (summary) {
+    state.title = summary.title ?? state.title;
+    state.sessionStatus = summary.status ?? state.sessionStatus;
+    if (summary.model) setBaseModel(String(summary.model));
+    state.cwd = summary.cwd ?? state.cwd;
+  }
+  const titleEl = el("#session-title");
+  if (titleEl) titleEl.textContent = state.title;
+  const idEl = el("#session-id");
+  if (idEl) {
+    // Human-readable chrome only: never leak a raw session UUID (or hex
+    // prefix) into the title bar area.
+    const workspace = state.cwd ? workspaceName(state.cwd).trim() : "";
+    idEl.textContent = workspace ? `session · ${workspace}` : "session active";
+  }
+  const statusEl = el("#session-status");
+  if (statusEl) {
+    const label = state.pending ? "active" : humanStatus(state.sessionStatus);
+    statusEl.textContent = label;
+    statusEl.className = `badge ${statusClass(state.pending ? "active" : state.sessionStatus)}`;
+  }
+  hooks.renderChat();
+}
+
+export async function loadSwarm(): Promise<void> {
+  try {
+    const list = await apiGet<{ runs: Json[] }>("/api/v1/swarms");
+    state.swarmRuns = list.runs ?? [];
+    if (state.swarm?.id) {
+      state.swarm = await apiGet<Json>(`/api/v1/swarms/${state.swarm.id}`);
+    } else if (state.swarmRuns.length > 0) {
+      state.swarm = await apiGet<Json>(`/api/v1/swarms/${state.swarmRuns[0].id}`);
+    }
+    if (state.inspector === "swarm") hooks.renderInspector();
+    if (state.sideTab === "swarm") hooks.renderSidePanel();
+    hooks.renderChat();
+  } catch {
+    // Daemon may be restarting; retry on next cycle.
+  }
+}
+
+export function newDraft(): void {
+  closeSse?.();
+  closeSse = null;
+  state.selectionEpoch += 1;
+  state.session = null;
+  state.sessionSummary = null;
+  state.sessionStatus = "idle";
+  state.title = "new session";
+  state.messages = [];
+  state.events = [];
+  state.lastSeq = 0;
+  state.diff = [];
+  state.diffCall = null;
+  state.diffPath = null;
+  state.approval = null;
+  state.approvalInspect = false;
+  state.pending = false;
+  syncWindowTitle();
+  hooks.renderChat();
+  hooks.renderInspector();
+  hooks.renderSidePanel();
+  el<HTMLTextAreaElement>("#prompt")?.focus();
+}
+
+export async function createSession(): Promise<void> {
+  const created = await apiPost<Json>("/api/v1/sessions", {
+    cwd: state.cwd,
+    // `null` lets the daemon derive one clean human title from the first
+    // prompt; the old `desktop · <workspace>` label only produced duplicate,
+    // mechanical titles in the session list and window chrome.
+    title: null,
+    prompt: null,
+    model: modelWithEffort(state.model, state.reasoning),
+    permission: state.permissionMode,
+  });
+  const sessionId = String(
+    created.session?.id ?? created.session?.summary?.id ?? created.summary?.id ?? created.id ?? "",
+  ).trim();
+  if (!sessionId || sessionId === "undefined") {
+    throw new Error("daemon returned no session id");
+  }
+  const epoch = ++state.selectionEpoch;
+  state.session = sessionId;
+  state.events = [];
+  state.messages = [];
+  state.lastSeq = 0;
+  state.approval = null;
+  if (state.model) {
+    try {
+      await apiPost(`/api/v1/sessions/${sessionId}/model`, {
+        model: modelWithEffort(state.model, state.reasoning),
+      });
+    } catch {
+      // Daemon may validate lazily on prompt.
+    }
+  }
+  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  await refreshCatalog();
+  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  await loadEvents(true);
+  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  await loadSessionSummary();
+  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  attachSessionStream(sessionId);
+}
+
+export async function ensureSession(): Promise<void> {
+  if (state.session) return;
+  if (createInFlight) {
+    await createInFlight;
+    return;
+  }
+  state.creating = true;
+  createInFlight = createSession().finally(() => {
+    state.creating = false;
+    createInFlight = null;
+  });
+  await createInFlight;
+}
+
+export function attachSessionStream(sessionId: string): void {
+  closeSse?.();
+  closeSse = null;
+  if (isTauri()) return;
+  closeSse = openSseStream(`/api/v1/sessions/${sessionId}/stream`, (event) => {
+    if (state.session === sessionId) applyEvents([event]);
+  });
+}
+
+export async function switchSession(id: string): Promise<void> {
+  const epoch = ++state.selectionEpoch;
+  state.session = id;
+  state.events = [];
+  state.messages = [];
+  state.lastSeq = 0;
+  state.diff = [];
+  state.diffCall = null;
+  state.diffPath = null;
+  state.approval = null;
+  state.approvalInspect = false;
+  hooks.renderChat();
+  await loadEvents(true);
+  if (state.selectionEpoch !== epoch || state.session !== id) return;
+  await loadSessionSummary();
+  if (state.selectionEpoch !== epoch || state.session !== id) return;
+  syncWindowTitle();
+  attachSessionStream(id);
+  hooks.renderSidePanel();
+  hooks.renderInspector();
+}
+
+export async function sendPrompt(text: string): Promise<void> {
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  if (state.pending) {
+    enqueuePrompt(trimmed, "follow-up");
+    hooks.renderChat();
+    hooks.toast(t("status.queued"));
+    return;
+  }
+  if (trimmed.startsWith("/")) {
+    await handleSlash(trimmed);
+    return;
+  }
+  if (state.creating) {
+    enqueuePrompt(trimmed, "follow-up");
+    hooks.renderChat();
+    hooks.toast(t("status.queued"));
+    return;
+  }
+  if (!state.session) {
+    try {
+      await ensureSession();
+    } catch (error) {
+      hooks.toast(`session failed: ${String(error)}`);
+      return;
+    }
+  }
+  if (!state.session) return;
+  await submitPromptText(trimmed);
+}
+
+/** Deliver a prompt to the active session; never re-routes slash input. */
+async function submitPromptText(trimmed: string): Promise<void> {
+  const session = state.session!;
+  const attachmentContext = state.attachments.length
+    ? `\n\nAttached files (read them before acting):\n${state.attachments.map((a) => `- ${a.path}`).join("\n")}`
+    : "";
+  state.attachments = [];
+  state.pending = true;
+  hooks.renderChat();
+  try {
+    const outcome = await apiPost<Json>(`/api/v1/sessions/${session}/prompt`, {
+      text: `${trimmed}${attachmentContext}`,
+    });
+    if (outcome.stop && outcome.stop !== "completed") {
+      hooks.toast(`turn ended: ${outcome.stop}`);
+    }
+  } catch (error) {
+    hooks.toast(`turn failed: ${String(error)}`);
+    if (state.session === session) {
+      state.messages.push({ role: "error", text: String(error), tools: [] });
+    }
+  } finally {
+    state.pending = false;
+    try {
+      await loadEvents();
+      await loadSessionSummary();
+    } catch (error) {
+      hooks.toast(`refresh failed: ${String(error)}`);
+    }
+    hooks.renderChat();
+    hooks.renderInspector();
+    const next = dequeuePrompt();
+    if (next) void sendPrompt(next.text);
+  }
+}
+
+export async function handleSlash(line: string): Promise<void> {
+  const [command, ...rest] = line.trim().split(/\s+/);
+  const arg = rest.join(" ").trim();
+  if (command === "/help") {
+    hooks.showHelp();
+    return;
+  }
+  if (command === "/clear") {
+    state.messages = [];
+    state.diff = [];
+    hooks.renderChat();
+    hooks.toast("local transcript cleared");
+    return;
+  }
+  if (command === "/automations") {
+    hooks.openAutomationsStudio();
+    return;
+  }
+  if (command === "/providers") {
+    hooks.openProviderWizard();
+    return;
+  }
+  if (command === "/ask" || command === "/plan" || command === "/auto") {
+    const mapped: Record<string, PermissionMode> = {
+      "/ask": "ask",
+      "/plan": "plan",
+      "/auto": "auto-edit",
+    };
+    state.permissionMode = mapped[command];
+    localStorage.setItem("fcode-permission", state.permissionMode);
+    if (state.session) {
+      try {
+        await apiPost(`/api/v1/sessions/${state.session}/permission`, { mode: state.permissionMode });
+      } catch (error) {
+        hooks.toast(String(error));
+      }
+    }
+    hooks.renderChat();
+    hooks.toast(`permission · ${state.permissionMode}`);
+    return;
+  }
+  if (command === "/model") {
+    if (arg) await switchModel(arg);
+    else el<HTMLButtonElement>("#model-button")?.click();
+    return;
+  }
+  if (command === "/swarm") {
+    if (arg) await startSwarm(arg);
+    else hooks.showSwarmModal();
+    return;
+  }
+  if (command === "/undo") {
+    await revertEdit();
+    return;
+  }
+  if (await handleWorkspaceSlash(command, arg)) return;
+  if (await handleSettingsSlash(command, arg)) return;
+  // Unknown slash lines are delivered to the agent as ordinary prompt text.
+  if (!state.session) await ensureSession();
+  if (!state.session) return;
+  await submitPromptText(line.trim());
+}
+
+export async function switchModel(model: string): Promise<void> {
+  const base = model.split("#")[0].trim();
+  if (!base) return;
+  if (!state.session) {
+    setBaseModel(base);
+    hooks.renderChat();
+    return;
+  }
+  const session = state.session;
+  try {
+    await apiPost(`/api/v1/sessions/${session}/model`, {
+      model: modelWithEffort(base, state.reasoning),
+    });
+    if (state.session === session) {
+      setBaseModel(base);
+      hooks.toast(`model · ${base} · ${state.reasoning}`);
+      hooks.renderChat();
+      await loadEvents();
+    }
+  } catch (error) {
+    hooks.toast(`model switch failed: ${String(error)}`);
+  }
+}
+
+export async function resolveApproval(decision: ApprovalDecision): Promise<void> {
+  const approval = state.approval;
+  if (!approval || approval.state !== "pending") return;
+  if (!state.session) {
+    hooks.toast("no active session for approval");
+    return;
+  }
+  const approvalId = String(approval.approval_id ?? "");
+  const humanDecision =
+    decision === "deny"
+      ? "denied"
+      : decision === "approve_for_session"
+        ? "approved for session"
+        : "allowed once";
+  state.approval = {
+    ...approval,
+    state:
+      decision === "deny"
+        ? "denied"
+        : decision === "approve_for_session"
+          ? "approved_for_session"
+          : "approved",
+  };
+  state.approvalInspect = false;
+  hooks.renderChat();
+  try {
+    await apiPost(`/api/v1/sessions/${state.session}/approvals`, {
+      approval_id: approvalId,
+      decision,
+    });
+    // The banner must never linger above the composer once the daemon
+    // accepted the decision; leave a quiet note in the timeline instead.
+    state.approval = null;
+    state.approvalInspect = false;
+    if (state.sessionStatus === "awaiting_approval") {
+      state.sessionStatus = state.pending ? "active" : "idle";
+    }
+    pushSystemNote(`approval ${humanDecision}`);
+    hooks.toast(`approval sent · ${humanDecision}`);
+    hooks.renderChat();
+    await loadEvents();
+  } catch (error) {
+    state.approval = { ...approval, state: "pending" };
+    hooks.toast(`approval failed: ${String(error)}`);
+    hooks.renderChat();
+  }
+}
+
+export async function revertEdit(): Promise<void> {
+  if (!state.session || !state.diffCall) {
+    hooks.toast("no checkpointed edit to undo");
+    return;
+  }
+  try {
+    await apiPost(`/api/v1/sessions/${state.session}/undo`, { call_id: state.diffCall });
+    state.diff = [];
+    state.diffCall = null;
+    await loadEvents();
+    hooks.renderInspector();
+    hooks.toast("checkpoint restored");
+  } catch (error) {
+    hooks.toast(`undo failed: ${String(error)}`);
+  }
+}
+
+export async function startSwarm(goal: string): Promise<void> {
+  try {
+    const res = await apiPost<Json>("/api/v1/swarms", {
+      goal,
+      cwd: state.cwd,
+      model: modelWithEffort(state.model, state.reasoning),
+      auto_route: state.orchestratorMode === "auto",
+      role_overrides: state.swarmRoleOverrides,
+    });
+    state.swarm = res;
+    state.inspector = "swarm";
+    await loadSwarm();
+    hooks.toast("Swarm launched");
+  } catch (error) {
+    hooks.toast(`Swarm failed: ${String(error)}`);
+  }
+}
+
+export async function stopTurn(): Promise<void> {
+  if (!state.session) return;
+  try {
+    await apiPost(`/api/v1/sessions/${state.session}/cancel`, {});
+    hooks.toast("stop requested");
+  } catch (error) {
+    hooks.toast(`stop failed: ${String(error)}`);
+  }
+}

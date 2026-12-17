@@ -1,0 +1,69 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 Furkan Köykıran */
+
+/* ---------- shared controls ---------- */
+.badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 20px; padding: 0 7px;
+  border-radius: 99px; border: 1px solid var(--hairline);
+  color: var(--text-secondary); font-size: 10.5px; white-space: nowrap;
+}
+.badge.ready { color: var(--green); border-color: color-mix(in srgb, var(--green) 36%, transparent); background: var(--green-soft); }
+.badge.running, .badge.active { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 36%, transparent); background: var(--amber-soft); }
+.badge.failed { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 36%, transparent); background: var(--danger-soft); }
+.branch-chip {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 6px;
+  border-radius: 5px; color: var(--violet); background: var(--violet-soft);
+  font-family: var(--mono); font-size: 9.5px; white-space: nowrap;
+}
+.branch-chip.subtle { background: transparent; border: 1px solid var(--hairline); }
+.ghost-button {
+  min-height: 28px; min-width: 28px; padding: 4px 9px;
+  border-radius: var(--radius-sm); border: 1px solid var(--hairline);
+  background: transparent; color: var(--text-secondary);
+  transition: color var(--motion) var(--ease), border-color var(--motion) var(--ease), background var(--motion) var(--ease);
+}
+.ghost-button:hover { color: var(--text); border-color: var(--hairline-strong); background: var(--elevated-2); }
+.ghost-button.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 32%, transparent); }
+.ghost-button.active { color: var(--text); border-color: var(--hairline-strong); background: var(--elevated-2); }
+.ghost-button.small { min-height: 28px; height: 28px; padding: 0 7px; font-size: 10.5px; }
+.primary-button {
+  min-height: 30px; min-width: 28px; padding: 5px 12px;
+  border-radius: var(--radius-sm); background: var(--text); color: var(--canvas);
+  font-weight: 600;
+  transition: filter var(--motion) var(--ease), transform 80ms ease;
+}
+.primary-button:hover { filter: brightness(0.94); }
+body.light .primary-button:hover { filter: brightness(0.97); }
+.primary-button:active { transform: translateY(1px); }
+.icon-button {
+  width: 30px; height: 30px; min-width: 28px; min-height: 28px;
+  display: inline-grid; place-items: center;
+  border-radius: var(--radius-sm); border: 1px solid transparent;
+  background: transparent; color: var(--text-secondary);
+  transition: color var(--motion), background var(--motion), border-color var(--motion);
+}
+.icon-button:hover { color: var(--text); background: var(--elevated-2); border-color: var(--hairline); }
+.icon-button.small { width: 28px; height: 28px; min-width: 28px; min-height: 28px; }
+.icon-button.compact-only { display: none; }
+
+/* ---------- topbar ---------- */
+.mode-pill {
+  min-height: 28px; padding: 3px 9px; border-radius: 99px;
+  border: 1px solid color-mix(in srgb, var(--coral) 28%, var(--hairline));
+  color: var(--coral); background: transparent; font-size: 10px;
+}
+.mode-pill[data-mode="ask"] { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 32%, var(--hairline)); }
+.mode-pill[data-mode="plan"] { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 32%, var(--hairline)); }
+.mode-pill[data-mode="swarm-auto"] { color: var(--teal); border-color: color-mix(in srgb, var(--teal) 32%, var(--hairline)); }
+.mode-pill.subtle { color: var(--text-secondary); border-color: var(--hairline); }
+.swarm-pill {
+  display: inline-flex; align-items: center; min-height: 28px; height: 28px; padding: 0 9px;
+  border-radius: 99px; border: 1px solid var(--hairline);
+  color: var(--violet); font-size: 10px; cursor: pointer;
+}
+.swarm-pill.running { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 32%, transparent); background: var(--amber-soft); }
+.inspector-toggle { border: 1px solid var(--hairline); }
+#app.inspector-open .inspector-toggle { color: var(--teal); border-color: color-mix(in srgb, var(--teal) 40%, transparent); background: var(--teal-soft); }
+
+.spinner { width: 11px; height: 11px; border-radius: 99px; border: 2px solid var(--amber-soft); border-top-color: var(--amber); animation: spin 0.8s linear infinite; }

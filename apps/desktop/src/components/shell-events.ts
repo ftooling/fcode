@@ -1,0 +1,753 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+//! Shell event wiring: mode/repo/env pickers, sidebar tabs, inspector,
+//! workspace, model, palette, terminal and global shortcuts.
+import { apiDelete, apiGet, apiPost, apiPut } from "../api/client";
+import type { ApprovalDecision } from "./approval";
+import { extractArtifactsFromMarkdown } from "./artifacts-panel";
+import { bindChatInteractions } from "./chat";
+import { closeCommandPalette, openCommandPalette, renderCommandPalette, runPaletteSelection } from "./command-palette";
+import { renderModelMenuMarkup } from "./composer";
+import { bindModalInteractions, handleSharedFormSubmit, handleSharedShellAction, openWizardDialog, renderInspectorView } from "./inspector-and-admin";
+import { closeModal, showCloneRepoModal, showConfirmModal, showManualPathModal, showModal, showNewWorktreeModal, showSwarmModal } from "./modals";
+import { switchTerminalTab, toggleTerminal } from "./terminal";
+import { handleStarterPrompt } from "./welcome";
+import { openImporterModal } from "./importer-modal";
+import { t } from "../i18n";
+import { escapeHtml, type Json } from "../lib/format";
+import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
+import { bindGlobalKeymap } from "../shortcuts/keymap";
+import { applyUpdate, fetchEnvironments, fetchUpdateStatus, loadExtensions, loadMemory, loadProvidersManage, loadTelemetrySummary, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, resolveApproval, revertEdit, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
+import { collapsedProjects, state, togglePinnedWorkspace } from "../state/store";
+import { PERMISSION_MODES, SETTINGS_SECTIONS, type PermissionMode, type ReasoningEffort, type SettingsSection } from "../state/types";
+import { $, applyTheme, renderArtifactsDrawer, renderChat, renderModeMenu, renderModelButton, renderSidePanel, renderWorkspaceTabs, setInspector, toast } from "./shell-chrome";
+import { bindComposerEvents } from "./shell-composer";
+import { closeAllFloatingSurfaces, closeFloatingSurface, openFloatingSurface } from "../ui/floating";
+import { mountSearchablePicker } from "../ui/picker";
+import type { ShellView } from "../ui/app-shell";
+function closeModeMenu(focusPill = false): void {
+  const menu = document.querySelector<HTMLElement>("#mode-menu");
+  if (menu) closeFloatingSurface(menu, false);
+  document.querySelector("#permission-pill")?.setAttribute("aria-expanded", "false");
+  if (focusPill) document.querySelector<HTMLElement>("#permission-pill")?.focus();
+}
+function openModeMenu(): void {
+  renderModeMenu();
+  const menu = $("#mode-menu");
+  const anchor = $("#permission-pill");
+  menu.hidden = false;
+  anchor.setAttribute("aria-expanded", "true");
+  openFloatingSurface({ anchor, surface: menu, placement: "bottom-end", margin: 8, onClose: () => { anchor.setAttribute("aria-expanded", "false"); } });
+  menu.querySelector<HTMLElement>(".mode-option.active")?.focus();
+}
+function applyPermissionMode(mode: PermissionMode): void {
+  state.permissionMode = mode; localStorage.setItem("fcode-permission", mode);
+  if (state.session) {
+    void apiPost(`/api/v1/sessions/${state.session}/permission`, { mode }).catch((error) => toast(String(error)));
+  }
+  renderChat();
+}
+function cyclePermission(): void {
+  const modes: PermissionMode[] = ["ask", "plan", "auto-edit", "swarm-auto"];
+  applyPermissionMode(modes[(modes.indexOf(state.permissionMode) + 1) % modes.length]);
+  toast(`permission · ${state.permissionMode}`);
+}
+function cycleReasoning(): void {
+  const efforts: ReasoningEffort[] = ["low", "medium", "high", "max", "ultra"];
+  state.reasoning = efforts[(efforts.indexOf(state.reasoning) + 1) % efforts.length];
+  localStorage.setItem("fcode-reasoning", state.reasoning);
+  if (state.session) void switchModel(state.model);
+  toast(`effort · ${state.reasoning}`); renderChat();
+}
+function toggleSidebar(): void {
+  const app = $("#app"); app.classList.toggle("sidebar-collapsed");
+  $("#sidebar-toggle").setAttribute("aria-expanded", String(!app.classList.contains("sidebar-collapsed")));
+}
+function openDiff(): void { state.inspector = "diff"; renderInspectorView(startSwarm); setInspector(true); }
+function bindModePicker(): void {
+  $("#permission-pill").addEventListener("click", () => { if ($("#mode-menu").hidden) openModeMenu(); else closeModeMenu(); });
+  $("#permission-pill").addEventListener("keydown", (event) => { if (event.key !== "ArrowDown" && event.key !== "Enter" && event.key !== " ") return; event.preventDefault(); openModeMenu(); });
+  $("#mode-menu").addEventListener("click", (event) => {
+    const rawMode = (event.target as HTMLElement).closest<HTMLElement>("[data-mode-option]")?.dataset.modeOption;
+    if (!rawMode || !PERMISSION_MODES.includes(rawMode as PermissionMode)) return;
+    const mode = rawMode as PermissionMode;
+    applyPermissionMode(mode); closeModeMenu(true); toast(`permission · ${mode}`);
+  });
+  $("#mode-menu").addEventListener("keydown", (event) => {
+    const options = [...document.querySelectorAll<HTMLButtonElement>("#mode-menu [data-mode-option]")];
+    if (options.length === 0) return;
+    const index = options.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); options[event.key === "ArrowDown" ? (index + 1) % options.length : (index - 1 + options.length) % options.length]?.focus(); }
+    else if (event.key === "Enter") { event.preventDefault(); (document.activeElement as HTMLElement | null)?.click(); }
+    else if (event.key === "Escape") { event.preventDefault(); closeModeMenu(true); }
+  });
+}
+function bindRepoPicker(): void {
+  const toggle = (anchor: HTMLElement, placement: "bottom-start" | "top-start") => {
+    if (state.discoveredRepos.length === 0) { openDiff(); return; }
+    const menu = $("#repo-menu");
+    if (!menu.hidden) { closeFloatingSurface(menu, false); return; }
+    menu.hidden = false;
+    openFloatingSurface({ anchor, surface: menu, placement, margin: 8 });
+    const repos = state.discoveredRepos;
+    const selected = repos.find((repo) => repo.path === state.selectedRepoPath) ?? repos.find((repo) => repo.is_root) ?? repos[0];
+    mountSearchablePicker(menu, {
+      title: t("repos.switchRepo"),
+      searchPlaceholder: "Search repositories…",
+      items: repos.map((repo) => ({
+        id: repo.path,
+        label: repo.name,
+        subtitle: `${repo.relative_path || repo.path} · ${repo.branch || state.branch || "main"}`,
+        badge: t(repo.dirty ? "repos.dirty" : "repos.clean"),
+        badgeTone: repo.dirty ? "dirty" : "clean",
+        active: repo.path === selected?.path,
+        meta: { path: repo.path },
+      })),
+      onSelect: (item) => {
+        selectRepo(item.id);
+        menu.hidden = true;
+        closeAllFloatingSurfaces();
+        renderChat();
+      },
+      onEscape: () => { menu.hidden = true; closeAllFloatingSurfaces(); anchor.focus(); },
+    });
+    menu.querySelector<HTMLInputElement>("[data-picker-search]")?.focus();
+  };
+  document.querySelector("#branch")?.addEventListener("click", (e) => toggle(e.currentTarget as HTMLElement, "bottom-start"));
+  document.querySelector("#deck-branch")?.addEventListener("click", (e) => toggle(e.currentTarget as HTMLElement, "top-start"));
+}
+function bindEnvPicker(): void {
+  const anchor = $("#environment-pill");
+  const menu = $("#env-menu");
+  const show = () => {
+    menu.hidden = false;
+    openFloatingSurface({ anchor, surface: menu, placement: "top-start", margin: 8 });
+    const envs = [...state.discoveredEnvironments];
+    if (!envs.some((env) => env.id === "local" || env.kind === "local")) {
+      envs.unshift({ id: "local", name: t("env.local"), kind: "local", source: "local" });
+    }
+    mountSearchablePicker(menu, {
+      title: t("env.pickerTitle"),
+      searchPlaceholder: "Search environments…",
+      items: envs.map((env) => {
+        const detail = env.kind === "wsl" ? (env.distro || t("env.wsl")) : env.kind === "ssh" ? ([env.user, env.host].filter(Boolean).join("@") || t("env.ssh")) : t("env.local");
+        return { id: env.id, label: env.name, subtitle: detail, badge: env.kind, badgeTone: env.kind === "local" ? "ready" : "neutral", active: env.id === state.activeEnvironmentId };
+      }),
+      onSelect: (item) => { selectEnvironment(item.id); menu.hidden = true; closeAllFloatingSurfaces(); },
+      onEscape: () => { menu.hidden = true; closeAllFloatingSurfaces(); anchor.focus(); },
+    });
+    menu.querySelector<HTMLInputElement>("[data-picker-search]")?.focus();
+  };
+  anchor.addEventListener("click", () => {
+    if (!menu.hidden) { closeFloatingSurface(menu, false); return; }
+    if (state.discoveredEnvironments.length === 0) void fetchEnvironments().then(show);
+    else show();
+  });
+}
+function bindSidebarTabs(showShellView: (view: ShellView) => void): void {
+  $("#side-tabs").addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    if (target.closest("[data-action='search']")) { openCommandPalette(); return; }
+    const button = target.closest<HTMLButtonElement>("[data-tab]");
+    if (!button) return;
+    const tab = button.dataset.tab ?? "sessions";
+    state.sideTab = tab;
+    if (tab === "sessions") showShellView("chat");
+    else if (tab === "schedules") showShellView("automations");
+    else if (tab === "mcp") { state.settingsSection = "mcp"; showShellView("mcp"); }
+    else if (tab === "plugins") { state.settingsSection = "plugins"; showShellView("plugins"); }
+    else if (tab === "models") { state.settingsSection = "models"; showShellView("models"); }
+    else if (tab === "memory") { state.inspector = "memory"; showShellView("memory"); }
+    else if (tab === "settings") { state.settingsSection = "general"; showShellView("settings"); }
+    renderSidePanel();
+  });
+  $("#side-panel").addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const actionButton = target.closest<HTMLElement>("[data-action]");
+    const action = actionButton?.dataset.action, id = actionButton?.dataset.id ?? "";
+    if (action === "session") void switchSession(id).catch((error) => toast(String(error)));
+  });
+}
+function bindModelPicker(): void {
+  const button = $("#model-button");
+  const menu = $("#model-menu");
+  const list = $("#model-list");
+  const search = $<HTMLInputElement>("#model-search");
+  const modelItems = () => [...list.querySelectorAll<HTMLButtonElement>("[data-model]")];
+
+  button.addEventListener("click", () => {
+    if (!menu.hidden) { closeFloatingSurface(menu, false); button.setAttribute("aria-expanded", "false"); return; }
+    menu.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    openFloatingSurface({ anchor: button, surface: menu, placement: "top-start", margin: 8, onClose: () => button.setAttribute("aria-expanded", "false") });
+    list.innerHTML = renderModelMenuMarkup(state);
+    search.value = "";
+    search.focus();
+  });
+  search.addEventListener("input", () => { list.innerHTML = renderModelMenuMarkup(state, search.value); });
+  menu.addEventListener("keydown", (event) => {
+    const options = modelItems();
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeFloatingSurface(menu, true);
+      button.setAttribute("aria-expanded", "false");
+      return;
+    }
+    if (options.length === 0) return;
+    const active = document.activeElement as HTMLElement | null;
+    const idx = active ? options.indexOf(active as HTMLButtonElement) : -1;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      const next = idx < 0 ? 0 : (idx + 1) % options.length;
+      options[next]?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (idx <= 0) search.focus();
+      else options[idx - 1]?.focus();
+    } else if (event.key === "Home" && active !== search) {
+      event.preventDefault();
+      options[0]?.focus();
+    } else if (event.key === "End" && active !== search) {
+      event.preventDefault();
+      options[options.length - 1]?.focus();
+    } else if (event.key === "Enter" && active === search) {
+      const first = options[0];
+      if (first) {
+        event.preventDefault();
+        first.click();
+      }
+    }
+  });
+  list.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const orchestrator = target.closest<HTMLElement>("[data-orchestrator-mode]")?.dataset.orchestratorMode;
+    if (orchestrator === "auto" || orchestrator === "manual") {
+      state.orchestratorMode = orchestrator;
+      localStorage.setItem("fcode-orchestrator", orchestrator);
+      void patchSettings({ swarm_auto_routing: orchestrator === "auto" });
+      list.innerHTML = renderModelMenuMarkup(state, search.value);
+      renderModelButton(); return;
+    }
+    const model = target.closest<HTMLElement>("[data-model]")?.dataset.model;
+    if (model) { closeFloatingSurface(menu, false); closeAllFloatingSurfaces(); void switchModel(model); }
+  });
+}
+function bindWorkspaceChrome(): void {
+  $("#new-session").addEventListener("click", newDraft);
+  $("#workspace-open").addEventListener("click", () => void pickWorkspace());
+  $("#tree-open").addEventListener("click", () => void pickWorkspace());
+  $("#deck-workspace").addEventListener("click", () => void pickWorkspace());
+  const wsButton = $("#workspace-menu-button");
+  const wsMenu = $("#workspace-menu");
+  const openWs = () => {
+    wsMenu.hidden = false;
+    wsButton.setAttribute("aria-expanded", "true");
+    openFloatingSurface({ anchor: wsButton, surface: wsMenu, placement: "bottom-start", margin: 8, onClose: () => wsButton.setAttribute("aria-expanded", "false") });
+    mountSearchablePicker(wsMenu, {
+      title: t("workspace.switcher.title"),
+      searchPlaceholder: t("workspace.switcher.search") || "Search workspaces…",
+      items: state.workspaces.map((e) => ({
+        id: e.path,
+        label: `${e.pinned ? "★ " : ""}${e.name}`,
+        subtitle: e.path,
+        active: e.path === state.cwd,
+        badge: e.pinned ? "pinned" : undefined,
+      })),
+      headerHtml: `<div class="picker-quick-actions">
+        <button type="button" class="ghost-button small" data-action="clone-repo">${t("chrome.cloneRepo")}</button>
+        <button type="button" class="ghost-button small" data-action="new-worktree">${t("chrome.newWorktree")}</button>
+        <button type="button" class="ghost-button small" data-action="manual-path">${t("chrome.enterPath")}</button>
+        <button type="button" class="ghost-button small" data-action="pick-folder">${t("chrome.openFolderMenu")}</button>
+      </div>`,
+      onSelect: (item) => { wsMenu.hidden = true; closeAllFloatingSurfaces(); void openWorkspace(item.id); },
+      onEscape: () => { wsMenu.hidden = true; closeAllFloatingSurfaces(); wsButton.focus(); },
+    });
+    wsMenu.querySelector<HTMLInputElement>("[data-picker-search]")?.focus();
+  };
+  wsButton.addEventListener("click", () => { if (wsMenu.hidden) openWs(); else closeFloatingSurface(wsMenu, false); });
+  wsMenu.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const pin = target.closest<HTMLElement>("[data-pin]")?.dataset.pin;
+    if (pin) { togglePinnedWorkspace(pin); renderWorkspaceTabs(); openWs(); return; }
+    const action = target.closest<HTMLElement>("[data-action]")?.dataset.action;
+    if (action === "pick-folder") { wsMenu.hidden = true; closeAllFloatingSurfaces(); void pickWorkspace(); }
+    else if (action === "manual-path") { wsMenu.hidden = true; closeAllFloatingSurfaces(); showManualPathModal(openWorkspace); }
+    else if (action === "clone-repo") { wsMenu.hidden = true; closeAllFloatingSurfaces(); showCloneRepoModal(openWorkspace, toast); }
+    else if (action === "new-worktree") { wsMenu.hidden = true; closeAllFloatingSurfaces(); showNewWorktreeModal(openWorkspace, toast); }
+  });
+  $("#workspace-tabs").addEventListener("click", (event) => {
+    const path = (event.target as HTMLElement).closest<HTMLElement>("[data-workspace]")?.dataset.workspace;
+    if (path) void openWorkspace(path);
+  });
+  $("#project-tree").addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const session = target.closest<HTMLElement>("[data-tree-session]")?.dataset.treeSession;
+    if (session) { void switchSession(session).catch((error) => toast(String(error))); setInspector(false); return; }
+    const project = target.closest<HTMLElement>("[data-tree-project]")?.dataset.treeProject;
+    if (!project) return;
+    if (project !== state.cwd) { void openWorkspace(project); return; }
+    if (collapsedProjects.has(project)) collapsedProjects.delete(project); else collapsedProjects.add(project);
+    renderChat();
+  });
+}
+function bindChatChrome(showShellView: (view: ShellView) => void): void {
+  $("#chat").addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const example = target.closest<HTMLElement>("[data-example]")?.dataset.example;
+    if (example) { void handleStarterPrompt(example, state, { onSend: sendPrompt, onOpenProviderWizard: () => { void loadProvidersManage().then(() => openWizardDialog()); }, onNotify: toast }); return; }
+    const action = target.closest<HTMLElement>("[data-action]")?.dataset.action;
+    if (action === "custom-provider") void loadProvidersManage().then(() => openWizardDialog());
+    else if (action === "open-automations-studio") showShellView("automations");
+    else if (action === "open-settings-hub") showShellView("settings");
+    else if (action === "open-swarm-inspector") { state.inspector = "swarm"; renderInspectorView(startSwarm); setInspector(true); }
+  });
+  bindChatInteractions($("#chat"), {
+    onOpenArtifact: (kind, code) => {
+      try { extractArtifactsFromMarkdown(`\`\`\`${kind}\n${code}\n\`\`\``); } catch { /* keep preview resilient */ }
+      state.artifactsOpen = true; renderArtifactsDrawer();
+    },
+  });
+  $("#artifacts-pill").addEventListener("click", () => { state.artifactsOpen = true; renderArtifactsDrawer(); });
+}
+function bindInspectorChrome(): void {
+  $("#approval-slot").addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const decision = target.closest<HTMLElement>("[data-approval]")?.dataset.approval as ApprovalDecision | undefined;
+    if (decision) void resolveApproval(decision);
+    else if (target.closest("[data-approval-inspect]")) { state.approvalInspect = !state.approvalInspect; renderChat(); }
+  });
+  $("#inspector-toggle").addEventListener("click", () => setInspector(!$("#app").classList.contains("inspector-open")));
+  $("#inspector-close").addEventListener("click", () => setInspector(false));
+  $("#inspector-scrim").addEventListener("click", () => setInspector(false));
+  $("#inspector-tabs").addEventListener("click", (event) => {
+    const panel = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-panel]")?.dataset.panel;
+    if (!panel) return;
+    state.inspector = panel;
+    if (panel === "memory") void loadMemory();
+    renderInspectorView(startSwarm); setInspector(true);
+  });
+  $("#inspector-tabs").addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const tabs = [...document.querySelectorAll<HTMLButtonElement>("#inspector-tabs [data-panel]")];
+    const next = tabs[(tabs.findIndex((tab) => tab.dataset.panel === state.inspector) + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+    next?.click(); next?.focus();
+  });  $("#inspector-body").addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const mode = target.closest<HTMLElement>("[data-diff-mode]")?.dataset.diffMode;
+    if (mode) { state.diffMode = mode as "unified" | "split"; renderInspectorView(startSwarm); return; }
+    if (target.closest("[data-diff-copy]")) { void navigator.clipboard.writeText(state.diff.map((line) => `${line.marker} ${line.text}`).join("\n")); toast(t("toast.copied")); return; }
+    if (target.closest("[data-diff-revert]")) { void revertEdit(); return; }
+    if (target.closest("[data-action='start-swarm']")) showSwarmModal(startSwarm);
+  });
+  $("#inspector-body").addEventListener("input", (event) => {
+    const input = event.target as HTMLInputElement;
+    if (input.id !== "diff-filter") return;
+    state.diffFilter = input.value; renderInspectorView(startSwarm); document.querySelector<HTMLInputElement>("#diff-filter")?.focus();
+  });
+  $("#inspector-body").addEventListener("submit", async (event) => {
+    const form = event.target as HTMLFormElement;
+    event.preventDefault();
+    try {
+      await handleSharedFormSubmit(form, {
+        toast,
+        onAfterChange: () => renderInspectorView(startSwarm),
+      });
+    } catch (error) {
+      toast(String(error));
+    }
+  });
+}
+function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
+  $("#sidebar-toggle").addEventListener("click", toggleSidebar);
+  $("#reasoning-pill").addEventListener("click", cycleReasoning);
+  $("#theme-toggle").addEventListener("click", () => {
+    state.theme = state.theme === "dark" ? "light" : state.theme === "light" ? "system" : "dark";
+    applyTheme(); void patchSettings({ theme: state.theme }); toast(`theme · ${state.theme}`);
+  });
+  $("#modal").addEventListener("click", (event) => { if (event.target === $("#modal")) closeModal(); });
+  $("#command-input").addEventListener("input", renderCommandPalette);
+  $("#command-input").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); void runPaletteSelection(); }
+    if (event.key === "ArrowDown") { state.commandSelection += 1; renderCommandPalette(); }
+    if (event.key === "ArrowUp") { state.commandSelection = Math.max(0, state.commandSelection - 1); renderCommandPalette(); }
+  });
+  $("#command-list").addEventListener("click", (event) => { const index = (event.target as HTMLElement).closest<HTMLElement>("[data-command-index]")?.dataset.commandIndex; if (index !== undefined) { state.commandSelection = Number(index); void runPaletteSelection(); } });
+  $("#command-palette").addEventListener("click", (event) => { if (event.target === $("#command-palette")) closeCommandPalette(); });
+  $("#terminal-button").addEventListener("click", () => void toggleTerminal(undefined, toast));
+  $("#terminal-close").addEventListener("click", () => void toggleTerminal(false, toast));
+  $("#terminal-drawer").addEventListener("click", (event) => { const tab = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-terminal]")?.dataset.terminal as "pty" | "log" | undefined; if (tab) switchTerminalTab(tab); });
+  $("#terminal-drawer").addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const tabs = [...document.querySelectorAll<HTMLButtonElement>("#terminal-drawer [data-terminal]")];
+    const next = tabs[(tabs.findIndex((tab) => tab.dataset.terminal === state.terminalTab) + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+    next?.click(); next?.focus();
+  });
+
+  // Main view interactive controls (MCP/Plugins/Models/Settings pages)
+  const mainViews = $("#main-views");
+  const rerenderActive = () => {
+    const v = (state.activeView as ShellView) || "chat";
+    if (v !== "chat") (window as unknown as { __fcodeRenderShellView?: () => void }).__fcodeRenderShellView?.();
+  };
+  const rerenderActivePreservingInput = (activeEl: HTMLInputElement | HTMLTextAreaElement | null) => {
+    const selStart = activeEl?.selectionStart ?? null;
+    const selEnd = activeEl?.selectionEnd ?? null;
+    const id = activeEl?.id || "";
+    const name = (activeEl as HTMLInputElement | null)?.name || "";
+    const datasetKey = (activeEl as HTMLElement | null)?.dataset?.modelsSearch !== undefined ? "data-models-search" : (activeEl as HTMLElement | null)?.dataset?.providerCatalogSearch !== undefined ? "data-provider-catalog-search" : "";
+    rerenderActive();
+    let next: HTMLInputElement | HTMLTextAreaElement | null = null;
+    if (id) next = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(`#${CSS.escape(id)}`);
+    if (!next && datasetKey) next = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[${datasetKey}]`);
+    if (!next && name) next = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[name="${CSS.escape(name)}"]`);
+    if (next) {
+      next.focus({ preventScroll: true });
+      if (selStart !== null && selEnd !== null) {
+        try { next.setSelectionRange(selStart, selEnd); } catch { /* ignore */ }
+      }
+    }
+  };
+
+  mainViews.addEventListener("click", async (event) => {
+    try {
+    const target = event.target as HTMLElement;
+    const actionEl = target.closest<HTMLElement>("[data-action]");
+    const action = actionEl?.dataset.action;
+
+    // Handle MCP toggle/remove even when no data-action wrapper is used.
+    if (action === "mcp-toggle" || (!action && target.closest<HTMLElement>("[data-mcp-toggle]"))) {
+      const mcpToggle = target.closest<HTMLElement>("[data-mcp-toggle], [data-action='mcp-toggle']");
+      const id = mcpToggle?.dataset.id ?? mcpToggle?.dataset.mcpToggle;
+      if (id) { await apiPost(`/api/v1/mcp/${encodeURIComponent(id)}/toggle`, {}); await refreshMcp(); rerenderActive(); }
+      return;
+    }
+    if (action === "mcp-remove" || (!action && target.closest<HTMLElement>("[data-mcp-remove]"))) {
+      const mcpRemove = target.closest<HTMLElement>("[data-action='mcp-remove'], [data-mcp-remove]");
+      const mcpId = (mcpRemove?.dataset.id ?? target.closest<HTMLElement>("[data-id]")?.dataset.id);
+      if (mcpId) {
+        showConfirmModal({
+          title: t("common.delete"),
+          message: `Remove MCP server "${mcpId}"?`,
+          confirmLabel: t("common.delete"),
+          onError: (err) => toast(String(err)),
+          onConfirm: async () => {
+            await apiDelete(`/api/v1/mcp/${encodeURIComponent(mcpId)}`);
+            await refreshMcp();
+            rerenderActive();
+          },
+        });
+      }
+      return;
+    }
+
+    // Plugin actions (work from cards inside #main-views)
+    const pluginAction = target.closest<HTMLElement>("[data-plugin-toggle], [data-plugin-reload], [data-plugin-execute], [data-plugin-delete]");
+    if (pluginAction) {
+      const name = pluginAction.dataset.pluginName ?? "";
+      if (name) {
+        if (pluginAction.hasAttribute("data-plugin-toggle")) {
+          const enable = pluginAction.dataset.enabled !== "1";
+          await apiPost(`/api/v1/plugins/${encodeURIComponent(name)}/${enable ? "enable" : "disable"}`, {});
+        } else if (pluginAction.hasAttribute("data-plugin-reload")) {
+          await apiPost(`/api/v1/plugins/${encodeURIComponent(name)}/reload`, {});
+        } else if (pluginAction.hasAttribute("data-plugin-execute")) {
+          const plugins = state.pluginsRuntime?.snapshot?.plugins as Json[] | undefined;
+          const pluginRow = plugins?.find((p) => p.name === name);
+          const cmds = Array.isArray(pluginRow?.commands) ? pluginRow.commands : [];
+          const cmd = cmds[0] ? String(cmds[0]) : name;
+          const res = await apiPost<Json>(`/api/v1/plugins/${encodeURIComponent(name)}/execute`, { command: cmd, cwd: state.cwd, args: [] });
+          toast(String(res.output ?? `Executed ${name}`));
+        } else if (pluginAction.hasAttribute("data-plugin-delete")) {
+          showConfirmModal({
+            title: t("common.delete"),
+            message: `Delete plugin "${name}"?`,
+            confirmLabel: t("common.delete"),
+            onError: (err) => toast(String(err)),
+            onConfirm: async () => {
+              await apiDelete(`/api/v1/plugins/${encodeURIComponent(name)}`);
+              await loadExtensions();
+              rerenderActive();
+            },
+          });
+          return;
+        }
+        await loadExtensions(); rerenderActive();
+      }
+      return;
+    }
+
+    const preset = target.closest<HTMLElement>("[data-mcp-preset]")?.dataset.mcpPreset;
+    if (preset) {
+      // Prefill the MCP add form with the selected preset.
+      const form = document.querySelector<HTMLFormElement>("#mcp-form");
+      if (form) {
+        const nameInput = form.querySelector<HTMLInputElement>("#mcp-name, [name='name']");
+        const cmdInput = form.querySelector<HTMLInputElement>("#mcp-command, [name='command']");
+        const transportSel = form.querySelector<HTMLSelectElement>("#mcp-transport, [name='transport']");
+        if (nameInput) nameInput.value = preset;
+        if (transportSel) { transportSel.value = "stdio"; transportSel.dispatchEvent(new Event("change", { bubbles: true })); }
+        if (cmdInput) cmdInput.value = `fcode internal-mcp ${preset.replace(/^fcode-/, "")}`;
+        form.scrollIntoView({ block: "nearest" });
+        nameInput?.focus();
+      }
+      return;
+    }
+
+    const localeBtn = target.closest<HTMLElement>("[data-set-locale]")?.dataset.setLocale;
+    if (localeBtn === "en" || localeBtn === "tr") {
+      await switchLocale(localeBtn);
+      rerenderActive();
+      renderChat();
+      return;
+    }
+    const tabBtn = target.closest<HTMLElement>("[data-settings]")?.dataset.settings;
+    if (tabBtn && SETTINGS_SECTIONS.includes(tabBtn as SettingsSection)) {
+      state.settingsSection = tabBtn as SettingsSection;
+      if (tabBtn === "telemetry") await loadTelemetrySummary();
+      if (tabBtn === "plugins") await loadExtensions();
+      if (tabBtn === "providers") await loadProvidersManage();
+      rerenderActive();
+      return;
+    }
+    const wizardPreset = target.closest<HTMLElement>("[data-wizard-preset]")?.dataset.wizardPreset;
+    if (wizardPreset) {
+      openWizardDialog(wizardPreset);
+      return;
+    }
+    if (target.closest("[data-update-check]")) {
+      await fetchUpdateStatus(true);
+      rerenderActive();
+      return;
+    }
+    if (target.closest("[data-update-apply]")) {
+      await applyUpdate();
+      rerenderActive();
+      return;
+    }
+
+    if (!action) return;
+
+    if (await handleSharedShellAction(action, actionEl, target, mainViews, { toast, onAfterChange: rerenderActive })) {
+      return;
+    }
+
+    if (action === "toggle-mcp-add") {
+      const form = document.querySelector<HTMLElement>("#mcp-form");
+      if (form) { form.hidden = !form.hidden; if (!form.hidden) form.querySelector<HTMLInputElement>("input,select,textarea")?.focus(); }
+      return;
+    }
+    if (action === "open-settings-hub") {
+      state.settingsSection = "general";
+      showShellView("settings");
+      return;
+    }
+    if (action === "open-automations" || action === "open-automations-studio") {
+      showShellView("automations");
+      return;
+    }
+    if (action === "open-importer-modal") {
+      openImporterModal((msg) => { toast(msg); void refreshCatalog().then(rerenderActive); });
+      return;
+    }
+    if (action === "telemetry-bug-report") {
+      const res = await apiPost<Json>("/api/v1/telemetry/bug-report", {});
+      const markdown = String(res.markdown ?? "");
+      if (markdown) { try { await navigator.clipboard?.writeText(markdown); toast(t("telemetry.issueCopied")); } catch { /* ignore */ } }
+      const githubUrl = String(res.github_url ?? "");
+      const preview = markdown.length > 4000 ? `${markdown.slice(0, 4000)}\n…` : markdown;
+      showModal(`<h2>Bug report preview</h2><p>Secrets and absolute paths are scrubbed before anything is shared.</p><pre class="bug-report-preview" data-markdown="${escapeHtml(markdown)}">${escapeHtml(preview || "No bug report body was returned.")}</pre><div class="modal-actions">${githubUrl ? `<a class="primary-button" href="${escapeHtml(githubUrl)}" target="_blank" rel="noopener noreferrer">Open GitHub Issue</a>` : ""}<button type="button" class="ghost-button" data-action="bug-report-copy">${escapeHtml(t("toast.copied"))}</button><button type="button" class="primary-button" data-close-modal="1">${escapeHtml(t("common.close"))}</button></div>`);
+      return;
+    }
+    if (action === "toggle-mascot-animation") {
+      state.formal = !state.formal;
+      localStorage.setItem("fcode-formal", state.formal ? "1" : "0");
+      applyTheme();
+      await patchSettings({ formal_mascot: state.formal });
+      rerenderActive();
+      return;
+    }
+    if (action === "open-raw-config") {
+      const kind = target.closest<HTMLElement>("[data-config-kind]")?.dataset.configKind ?? "mcp";
+      const raw = await apiGet<Json>(`/api/v1/config/raw?kind=${encodeURIComponent(kind)}`);
+      const content = String(raw.content ?? raw.text ?? JSON.stringify(raw, null, 2));
+      const path = String(raw.path ?? kind);
+      showModal(`<h2>Raw Config · ${escapeHtml(path)}</h2><p class="hint">${escapeHtml(path)}</p><textarea id="raw-config-editor" rows="18" style="width:100%;min-height:320px;font-family:var(--mono);font-size:12px">${escapeHtml(content)}</textarea><div id="raw-config-error" class="hint" style="color:var(--danger);min-height:1.2em"></div><div class="modal-actions"><button class="ghost-button" data-close-modal="1">Cancel</button><button class="primary-button" id="raw-config-save" data-config-kind="${escapeHtml(kind)}">Save</button></div>`, true);
+      document.querySelector("#raw-config-save")?.addEventListener("click", async () => {
+        const editor = document.querySelector<HTMLTextAreaElement>("#raw-config-editor");
+        const err = document.querySelector<HTMLElement>("#raw-config-error");
+        if (!editor) return;
+        try {
+          await apiPut("/api/v1/config/raw", { kind, content: editor.value, path });
+          toast("config saved");
+          closeModal();
+          if (kind === "mcp") await refreshMcp();
+          if (kind === "plugins") await loadExtensions();
+          if (kind === "providers") await loadProvidersManage();
+          rerenderActive();
+        } catch (e) {
+          if (err) err.textContent = String(e);
+        }
+      });
+      return;
+    }
+    if (action === "refresh-memory") { await loadMemory(); rerenderActive(); return; }
+    if (action === "open-provider-wizard") {
+      const providerId = target.closest<HTMLElement>("[data-provider-id]")?.dataset.providerId;
+      await loadProvidersManage();
+      openWizardDialog(providerId);
+      return;
+    }
+    if (action === "set-default-model") {
+      const model = target.closest<HTMLElement>("[data-model]")?.dataset.model;
+      if (model) { await switchModel(model); rerenderActive(); }
+      return;
+    }
+    } catch (error) {
+      toast(String(error));
+    }
+  });
+
+  mainViews.addEventListener("input", (event) => {
+    const target = event.target as HTMLElement;
+    if (target.matches("[data-models-search]")) {
+      state.modelCatalogFilter = (target as HTMLInputElement).value;
+      rerenderActivePreservingInput(target as HTMLInputElement);
+      return;
+    }
+    if (target.matches("[data-provider-catalog-search]")) {
+      state.providerCatalogFilter = (target as HTMLInputElement).value;
+      rerenderActivePreservingInput(target as HTMLInputElement);
+      return;
+    }
+  });
+  mainViews.addEventListener("change", async (event) => {
+    const target = event.target as HTMLElement;
+    try {
+      if (target.matches("[data-setting='theme']")) {
+        const val = (target as HTMLSelectElement).value;
+        if (!THEME_OPTIONS.some((option) => option.id === val)) return;
+        state.theme = val as ThemeId;
+        applyTheme();
+        await patchSettings({ theme: state.theme });
+        return;
+      }
+      if (target.matches("[data-setting='diagnostics_enabled']")) {
+        const checked = (target as HTMLInputElement).checked;
+        state.diagnosticsEnabled = checked;
+        await updateDiagnostics(checked);
+        return;
+      }
+      if (target.matches("[data-setting='mascot_enabled']")) {
+        state.formal = !(target as HTMLInputElement).checked;
+        localStorage.setItem("fcode-formal", state.formal ? "1" : "0");
+        applyTheme();
+        await patchSettings({ formal_mascot: state.formal });
+        rerenderActive();
+        return;
+      }
+      if (target.matches("[data-setting='swarm_auto_routing']")) {
+        const checked = (target as HTMLInputElement).checked;
+        state.orchestratorMode = checked ? "auto" : "manual";
+        localStorage.setItem("fcode-orchestrator", state.orchestratorMode);
+        await patchSettings({ swarm_auto_routing: checked });
+        rerenderActive();
+        return;
+      }
+      if (target.matches("[data-models-ready-only]")) {
+        state.modelCatalogReadyOnly = (target as HTMLInputElement).checked;
+        rerenderActive();
+        return;
+      }
+      const roleSel = target.closest<HTMLSelectElement>("[data-role-select]");
+      if (roleSel) {
+        const role = roleSel.dataset.roleSelect;
+        if (role) {
+          state.swarmRoleOverrides = { ...state.swarmRoleOverrides, [role]: roleSel.value };
+          await patchSettings({ swarm_role_overrides: state.swarmRoleOverrides });
+          rerenderActive();
+        }
+        return;
+      }
+      if (target.matches("#mcp-transport, [data-mcp-transport]")) {
+        const form = target.closest("form");
+        const val = (target as HTMLSelectElement).value;
+        form?.querySelectorAll<HTMLElement>("[data-mcp-fields]").forEach((el) => {
+          const mode = el.dataset.mcpFields;
+          el.hidden = mode === "stdio" ? val !== "stdio" : val === "stdio";
+        });
+        return;
+      }
+      if (target.matches("#mcp-auth-mode, [data-mcp-auth-mode]")) {
+        const form = target.closest("form");
+        const val = (target as HTMLSelectElement).value;
+        const bearer = form?.querySelector<HTMLElement>("#mcp-bearer-token")?.closest("label,div,input") as HTMLElement | null;
+        const headers = form?.querySelector<HTMLElement>("#mcp-headers") as HTMLElement | null;
+        if (bearer) bearer.hidden = val !== "bearer";
+        if (headers) headers.hidden = val !== "headers";
+        return;
+      }
+    } catch (error) {
+      toast(String(error));
+    }
+  });
+  mainViews.addEventListener("submit", async (event) => {
+    const form = event.target as HTMLFormElement;
+    try {
+      if (
+        form.id === "automation-studio-nl-form" ||
+        form.id === "plugin-create-form" ||
+        form.id === "telemetry-otlp-form" ||
+        form.id === "memory-search-form" ||
+        form.id === "memory-remember-form" ||
+        form.id === "mcp-form"
+      ) {
+        event.preventDefault();
+        await handleSharedFormSubmit(form, {
+          toast,
+          onAfterChange: rerenderActive,
+        });
+        return;
+      }
+    } catch (error) {
+      toast(String(error));
+    }
+  });
+}
+function bindOutsideClicks(): void {
+  // FloatingController handles capture-phase outside-click dismissal for managed surfaces.
+  document.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    if (!target.closest(".model-picker")) {
+      const m = document.querySelector<HTMLElement>("#model-menu");
+      if (m && !m.hidden) closeFloatingSurface(m, false);
+    }
+  });
+}
+export function bindEvents(showShellView: (view: ShellView) => void = () => {}): void {
+  bindComposerEvents({ onCyclePermission: cyclePermission });
+  bindModePicker();
+  bindRepoPicker();
+  bindEnvPicker();
+  bindSidebarTabs(showShellView);
+  bindModelPicker();
+  bindWorkspaceChrome();
+  bindChatChrome(showShellView);
+  bindInspectorChrome();
+  bindUtilityChrome(showShellView);
+  bindOutsideClicks();
+  bindModalInteractions({ toast, applyTheme, renderAll: renderChat, startSwarm, openWorkspace });
+  bindGlobalKeymap({
+    newDraft,
+    toggleSidebar,
+    toggleTerminal: () => void toggleTerminal(undefined, toast),
+    cycleReasoning,
+    openDiff,
+    openSessions: () => { state.sideTab = "sessions"; renderSidePanel(); showShellView("chat"); $("#app").classList.remove("sidebar-collapsed"); },
+    clearTranscript: () => { state.messages = []; state.diff = []; renderChat(); toast(t("chrome.transcriptCleared")); },
+    setInspector,
+    stopTurn,
+    openSettingsHub: () => { void loadProvidersManage().then(loadTelemetrySummary).then(() => { state.settingsSection = "general"; showShellView("settings"); }); },
+  });
+}

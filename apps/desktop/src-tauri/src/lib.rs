@@ -1,0 +1,1338 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Tauri v2 desktop bridge for fcode.
+//!
+//! The webview never leaves loopback: every request targets the fixed daemon
+//! URL through an allowlisted `/api/v1` path. The terminal is a real
+//! `portable-pty` child, and custom provider config is validated before it is
+//! written to `providers.toml`.
+
+use std::io::{Read, Write};
+use std::net::ToSocketAddrs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::Mutex;
+
+use ignore::WalkBuilder;
+use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
+use reqwest::redirect::Policy;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use specta::Type;
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_specta::{collect_commands, collect_events, Builder};
+
+/// Only the loopback daemon is ever contacted.
+const DAEMON_URL: &str = "http://127.0.0.1:8899";
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize, Type, tauri_specta::Event)]
+struct PtyOutput(String);
+
+struct PtyState {
+    _master: Box<dyn portable_pty::MasterPty + Send>,
+    child: Box<dyn Child + Send>,
+    writer: SyncSender<Vec<u8>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PtyState {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+struct DesktopState {
+    pty: Mutex<Option<PtyState>>,
+    workspace: Mutex<PathBuf>,
+}
+
+impl Default for DesktopState {
+    fn default() -> Self {
+        Self {
+            pty: Mutex::new(None),
+            workspace: Mutex::new(resolve_initial_workspace()),
+        }
+    }
+}
+
+fn is_unsafe_startup_dir(path: &Path) -> bool {
+    let text = path.to_string_lossy().to_ascii_lowercase();
+    text == "/"
+        || text == "\\"
+        || text.ends_with("\\system32")
+        || text.ends_with("/system32")
+        || text.ends_with("\\syswow64")
+}
+
+fn resolve_initial_workspace() -> PathBuf {
+    if let Ok(env_ws) = std::env::var("FCODE_WORKSPACE") {
+        let p = PathBuf::from(env_ws);
+        if p.is_dir() {
+            return dunce::canonicalize(&p).unwrap_or(p);
+        }
+    }
+    let last_file = data_dir().join("last_workspace");
+    if let Ok(saved) = std::fs::read_to_string(&last_file) {
+        let p = PathBuf::from(saved.trim());
+        if p.is_dir() {
+            return dunce::canonicalize(&p).unwrap_or(p);
+        }
+    }
+    if let Ok(cur) = std::env::current_dir() {
+        if cur.is_dir() && !is_unsafe_startup_dir(&cur) {
+            return dunce::canonicalize(&cur).unwrap_or(cur);
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(h) = home {
+        for sub in ["work", "projects", "Documents"] {
+            let candidate = h.join(sub);
+            if candidate.is_dir() {
+                return dunce::canonicalize(&candidate).unwrap_or(candidate);
+            }
+        }
+        if h.is_dir() {
+            return h;
+        }
+    }
+    PathBuf::from(".")
+}
+
+fn remember_workspace(path: &Path) {
+    let dir = data_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join("last_workspace"), path.display().to_string());
+    }
+}
+
+fn daemon_binary_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let names: &[&str] = if cfg!(windows) {
+        &[
+            "fcode-daemon-x86_64-pc-windows-msvc.exe",
+            "fcode-daemon.exe",
+        ]
+    } else {
+        &["fcode-daemon", "fcode-daemon-x86_64-unknown-linux-gnu"]
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in names {
+                out.push(dir.join(name));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+            if !local_appdata.is_empty() {
+                out.push(
+                    PathBuf::from(local_appdata)
+                        .join("fcode")
+                        .join("bin")
+                        .join("fcode-daemon.exe"),
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for prefix in ["/usr/local/bin", "/usr/bin"] {
+            out.push(PathBuf::from(prefix).join("fcode-daemon"));
+        }
+    }
+    out
+}
+
+async fn ensure_daemon_running() {
+    let Ok(probe) = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .timeout(std::time::Duration::from_millis(500))
+        .build()
+    else {
+        return;
+    };
+    if let Ok(resp) = probe.get(format!("{DAEMON_URL}/healthz")).send().await {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text().await {
+                if text.contains("\"ok\"") || text.contains("fcode") {
+                    return;
+                }
+            }
+        }
+    }
+
+    let data = data_dir();
+    let _ = std::fs::create_dir_all(&data);
+    #[cfg(unix)]
+    let _ = std::fs::create_dir_all(data.join("ipc"));
+    let log = std::fs::File::create(data.join("daemon.log")).ok();
+
+    for bin in daemon_binary_candidates() {
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("--db")
+            .arg(data.join("fcode.sqlite3"))
+            .arg("--http")
+            .arg("127.0.0.1:8899");
+        #[cfg(unix)]
+        cmd.arg("--socket").arg(data.join("ipc").join("fcode.sock"));
+        if let Some(ref f) = log {
+            if let (Ok(out), Ok(err)) = (f.try_clone(), f.try_clone()) {
+                cmd.stdout(out).stderr(err);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if cmd.spawn().is_ok() {
+            for _ in 0..40 {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                if probe
+                    .get(format!("{DAEMON_URL}/healthz"))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success())
+                {
+                    return;
+                }
+            }
+            return;
+        }
+    }
+}
+
+fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(620))
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+fn blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let octets = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || ip.is_documentation()
+                || octets[0] == 0
+                || octets[0] >= 240
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || (octets[0] == 198 && matches!(octets[1], 18 | 19))
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        }
+        std::net::IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
+                return blocked_ip(std::net::IpAddr::V4(v4));
+            }
+            let segments = ip.segments();
+            if segments[0] == 0x0064 && segments[1] == 0xff9b {
+                return true;
+            }
+            if segments[0] == 0x2001 && segments[1] == 0 {
+                let encoded = u32::from_be_bytes([
+                    (segments[6] >> 8) as u8,
+                    segments[6] as u8,
+                    (segments[7] >> 8) as u8,
+                    segments[7] as u8,
+                ]);
+                let embedded = std::net::Ipv4Addr::from(!encoded);
+                if blocked_ip(std::net::IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
+            if segments[0] == 0x2002 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segments[1] >> 8) as u8,
+                    segments[1] as u8,
+                    (segments[2] >> 8) as u8,
+                    segments[2] as u8,
+                );
+                if blocked_ip(std::net::IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] & 0xffc0) == 0xfec0
+        }
+    }
+}
+
+fn validate_network_host(url: &reqwest::Url, allow_loopback: bool) -> Result<(), String> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URL must not contain credentials".to_string());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL has no host".to_string())?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "localhost"
+            | "metadata"
+            | "metadata.google.internal"
+            | "metadata.azure.internal"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+    ) || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return Err(format!("host `{host}` is not publicly routable"));
+    }
+    if allow_loopback && matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return Ok(());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if blocked_ip(ip) {
+            return Err(format!("address `{ip}` is not publicly routable"));
+        }
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addresses = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|error| format!("DNS resolution failed: {error}"))?
+        .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Err("DNS returned no addresses".to_string());
+    }
+    for address in &addresses {
+        if blocked_ip(address.ip()) {
+            return Err(format!(
+                "address `{}` is not publicly routable",
+                address.ip()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_path(path: &str) -> Result<(), String> {
+    if !(path == "/healthz" || path.starts_with("/api/v1/")) {
+        return Err("path is outside the fcode daemon API".to_string());
+    }
+    if path.contains("..") || path.contains("://") || path.contains(char::is_whitespace) {
+        return Err("path contains forbidden characters".to_string());
+    }
+    Ok(())
+}
+
+async fn response_text(response: reqwest::Response) -> Result<String, String> {
+    let status = response.status();
+    let text = response.text().await.map_err(|error| error.to_string())?;
+    if !status.is_success() {
+        return Err(format!(
+            "daemon HTTP {}: {}",
+            status.as_u16(),
+            text.chars().take(600).collect::<String>()
+        ));
+    }
+    Ok(text)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn daemon_health() -> Result<String, String> {
+    let response = client()?
+        .get(format!("{DAEMON_URL}/healthz"))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    response_text(response).await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn daemon_get(path: String) -> Result<String, String> {
+    validate_path(&path)?;
+    let response = client()?
+        .get(format!("{DAEMON_URL}{path}"))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    response_text(response).await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn daemon_post(path: String, body: String) -> Result<String, String> {
+    validate_path(&path)?;
+    let body: Value = serde_json::from_str(&body).map_err(|error| error.to_string())?;
+    let response = client()?
+        .post(format!("{DAEMON_URL}{path}"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    response_text(response).await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn daemon_patch(path: String, body: String) -> Result<String, String> {
+    validate_path(&path)?;
+    let body: Value = serde_json::from_str(&body).map_err(|error| error.to_string())?;
+    let response = client()?
+        .patch(format!("{DAEMON_URL}{path}"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    response_text(response).await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn daemon_delete(path: String) -> Result<String, String> {
+    validate_path(&path)?;
+    let response = client()?
+        .delete(format!("{DAEMON_URL}{path}"))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    response_text(response).await
+}
+
+#[tauri::command]
+#[specta::specta]
+fn workspace_info(state: State<'_, DesktopState>) -> Result<String, String> {
+    let workspace = state
+        .workspace
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone();
+    Ok(json!({
+        "cwd": workspace.display().to_string(),
+        "branch": detect_branch(&workspace),
+        "daemon": DAEMON_URL,
+        "version": env!("CARGO_PKG_VERSION"),
+        "platform": std::env::consts::OS,
+    })
+    .to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn set_workspace(state: State<'_, DesktopState>, path: String) -> Result<String, String> {
+    let path = dunce::canonicalize(&path).map_err(|error| format!("workspace: {error}"))?;
+    if !path.is_dir() {
+        return Err("workspace must be a directory".to_string());
+    }
+    *state.workspace.lock().map_err(|error| error.to_string())? = path.clone();
+    remember_workspace(&path);
+    Ok(json!({"cwd": path.display().to_string(), "branch": detect_branch(&path)}).to_string())
+}
+
+fn git_command() -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+fn sanitize_clone_name(value: &str) -> Result<String, String> {
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        || value == "."
+        || value == ".."
+    {
+        return Err("folder name must be 1..=64 [A-Za-z0-9._-] characters".to_string());
+    }
+    Ok(value.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn clone_repo(url: String, parent: String, name: String) -> Result<String, String> {
+    let url = url.trim();
+    if url.contains(char::is_whitespace) {
+        return Err("repository URL must not contain whitespace".to_string());
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|error| format!("repository URL: {error}"))?;
+    if parsed.scheme() != "https" {
+        return Err("repository URL must use https://".to_string());
+    }
+    validate_network_host(&parsed, false)?;
+    let parent =
+        dunce::canonicalize(parent.trim()).map_err(|error| format!("parent folder: {error}"))?;
+    if !parent.is_dir() {
+        return Err("parent folder must be a directory".to_string());
+    }
+    let derived = url
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("repository")
+        .trim_end_matches(".git")
+        .to_string();
+    let name = if name.trim().is_empty() {
+        sanitize_clone_name(&derived)?
+    } else {
+        sanitize_clone_name(name.trim())?
+    };
+    let destination = parent.join(&name);
+    if destination.exists() {
+        return Err(format!("{} already exists", destination.display()));
+    }
+    let output = git_command()
+        .args(["clone", "--quiet", "--"])
+        .arg(url)
+        .arg(&destination)
+        .output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git clone failed: {}",
+            stderr.chars().take(400).collect::<String>()
+        ));
+    }
+    Ok(destination.display().to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn create_worktree(repository: String, name: String) -> Result<String, String> {
+    let name = name.trim().to_ascii_lowercase();
+    if name.is_empty()
+        || name.len() > 40
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err("worktree name must be 1..=40 [a-z0-9-] characters".to_string());
+    }
+    let repository =
+        dunce::canonicalize(repository.trim()).map_err(|error| format!("repository: {error}"))?;
+    if !repository.join(".git").exists() {
+        return Err("repository must contain .git".to_string());
+    }
+    let repo_name = repository
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "repo".to_string());
+    let parent = repository
+        .parent()
+        .ok_or_else(|| "repository has no parent folder".to_string())?;
+    let destination = parent.join(format!("{repo_name}-wt-{name}"));
+    if destination.exists() {
+        return Err(format!("{} already exists", destination.display()));
+    }
+    let output = git_command()
+        .arg("-C")
+        .arg(&repository)
+        .args(["worktree", "add", "--quiet", "-b", &format!("fcode/{name}")])
+        .arg(&destination)
+        .output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git worktree failed: {}",
+            stderr.chars().take(400).collect::<String>()
+        ));
+    }
+    Ok(destination.display().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Native window geometry: persistent bounds, maximized first launch, titles.
+// ---------------------------------------------------------------------------
+
+/// Hard size floor mirroring `minWidth`/`minHeight` in `tauri.conf.json`.
+const MIN_WINDOW_WIDTH: u32 = 960;
+const MIN_WINDOW_HEIGHT: u32 = 640;
+
+/// Debounce for live `Resized`/`Moved` saves. `CloseRequested` always writes
+/// the final state, so the last geometry is never lost to the throttle.
+const WINDOW_STATE_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Persisted geometry of the main window, stored in `window-state.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+struct WindowBoundsState {
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    maximized: bool,
+}
+
+fn window_state_path() -> PathBuf {
+    data_dir().join("window-state.json")
+}
+
+fn load_window_bounds() -> Option<WindowBoundsState> {
+    let text = std::fs::read_to_string(window_state_path()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Write the geometry atomically: temp file first, then rename into place so
+/// a crash can never leave a half-written `window-state.json` behind.
+fn save_window_bounds(bounds: &WindowBoundsState) {
+    let dir = data_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(text) = serde_json::to_string_pretty(bounds) else {
+        return;
+    };
+    let tmp = dir.join("window-state.json.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, window_state_path());
+    }
+}
+
+/// Pick the monitor a saved window belonged to: the one holding its center,
+/// falling back to the primary monitor when the desktop layout changed.
+fn pick_monitor<'a>(
+    saved: &WindowBoundsState,
+    width: u32,
+    height: u32,
+    monitors: &'a [(i32, i32, u32, u32)],
+) -> Option<&'a (i32, i32, u32, u32)> {
+    let center_x = saved.x.saturating_add((width / 2) as i32);
+    let center_y = saved.y.saturating_add((height / 2) as i32);
+    monitors
+        .iter()
+        .find(|(mx, my, mw, mh)| {
+            center_x >= *mx
+                && center_x < mx.saturating_add(*mw as i32)
+                && center_y >= *my
+                && center_y < my.saturating_add(*mh as i32)
+        })
+        .or_else(|| monitors.first())
+}
+
+/// Clamp a saved rectangle into one available monitor so the window can never
+/// spawn off-screen when monitors changed between sessions. Sizes stay at or
+/// above the config minimums and inside the chosen monitor where possible.
+fn clamp_bounds(saved: &WindowBoundsState, monitors: &[(i32, i32, u32, u32)]) -> (i32, i32, u32, u32) {
+    let width = saved.width.max(MIN_WINDOW_WIDTH);
+    let height = saved.height.max(MIN_WINDOW_HEIGHT);
+    let Some(&(mx, my, mw, mh)) = pick_monitor(saved, width, height, monitors) else {
+        return (saved.x, saved.y, width, height);
+    };
+    let width = width.min(mw.max(MIN_WINDOW_WIDTH));
+    let height = height.min(mh.max(MIN_WINDOW_HEIGHT));
+    let max_x = mx + mw.saturating_sub(width) as i32;
+    let max_y = my + mh.saturating_sub(height) as i32;
+    (
+        saved.x.clamp(mx, max_x),
+        saved.y.clamp(my, max_y),
+        width,
+        height,
+    )
+}
+
+/// Snapshot the live geometry of the main window.
+fn snapshot_window_bounds(window: &tauri::WebviewWindow) -> Option<WindowBoundsState> {
+    let size = window.inner_size().ok()?;
+    let position = window.outer_position().ok()?;
+    Some(WindowBoundsState {
+        width: size.width.max(MIN_WINDOW_WIDTH),
+        height: size.height.max(MIN_WINDOW_HEIGHT),
+        x: position.x,
+        y: position.y,
+        maximized: window.is_maximized().unwrap_or(false),
+    })
+}
+
+/// Apply the persisted geometry, or maximize on first launch. The saved
+/// position and size are clamped into an available monitor first, so a
+/// changed desktop layout can never place the window off-screen.
+fn restore_window_bounds(window: &tauri::WebviewWindow) {
+    let Some(saved) = load_window_bounds() else {
+        // First launch: the window starts maximized.
+        let _ = window.maximize();
+        return;
+    };
+    let monitors: Vec<(i32, i32, u32, u32)> = window
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|monitor| {
+            let position = monitor.position();
+            let size = monitor.size();
+            (position.x, position.y, size.width, size.height)
+        })
+        .collect();
+    let (x, y, width, height) = clamp_bounds(&saved, &monitors);
+    // `tauri.conf.json` starts the window maximized; restore the normal
+    // geometry first, then maximize again when that was the saved state.
+    let _ = window.unmaximize();
+    let _ = window.set_size(tauri::PhysicalSize::new(width, height));
+    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    if saved.maximized {
+        let _ = window.maximize();
+    }
+}
+
+/// Persist geometry changes: throttled on resize/move, final on close.
+fn watch_window_bounds(window: &tauri::WebviewWindow) {
+    let watched = window.clone();
+    let last_save: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    window.on_window_event(move |event| match event {
+        WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+            let now = std::time::Instant::now();
+            let mut last = last_save
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.is_some_and(|saved_at| now.duration_since(saved_at) < WINDOW_STATE_SAVE_INTERVAL) {
+                return;
+            }
+            *last = Some(now);
+            if let Some(bounds) = snapshot_window_bounds(&watched) {
+                save_window_bounds(&bounds);
+            }
+        }
+        WindowEvent::CloseRequested { .. } => {
+            if let Some(bounds) = snapshot_window_bounds(&watched) {
+                save_window_bounds(&bounds);
+            }
+        }
+        _ => {}
+    });
+}
+
+#[tauri::command]
+#[specta::specta]
+fn set_window_title(app: AppHandle, title: String) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or("main window is not available")?;
+    window
+        .set_title(title.trim())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn spawn_shell(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
+    if state
+        .pty
+        .lock()
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let cwd = state
+        .workspace
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone();
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 18,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|error| error.to_string())?;
+    // Only a fixed shell may be launched; callers cannot inject a path.
+    // The environment is rebuilt instead of inherited so provider keys and
+    // other user secrets never reach the terminal process.
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let helper = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|parent| parent.join("fcode-daemon")))
+            .filter(|path| path.exists())
+            .ok_or_else(|| {
+                "sandbox helper fcode-daemon is not installed next to the desktop app".to_string()
+            })?;
+        let mut command = CommandBuilder::new(helper);
+        command.args([
+            "sandbox-exec",
+            cwd.to_str().unwrap_or_default(),
+            "--",
+            "bash",
+        ]);
+        command
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut command = if cfg!(windows) {
+        let sysroot = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let exe = sysroot
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let mut cmd = CommandBuilder::new(exe);
+        cmd.arg("-NoProfile");
+        cmd
+    } else {
+        CommandBuilder::new("/bin/bash")
+    };
+    command.cwd(&cwd);
+    command.env_clear();
+    // Rebuild a minimal, non-secret environment. Windows PowerShell needs the
+    // system roots and profile folders; Linux needs locale and XDG paths.
+    for key in [
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "USERNAME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "SystemRoot",
+        "SystemDrive",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "PSModulePath",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command.env("TERM", "xterm-256color");
+    command.env(
+        "LANG",
+        std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".to_string()),
+    );
+    let pty_tmp = data_dir().join("tmp");
+    let _ = std::fs::create_dir_all(&pty_tmp);
+    command.env("TMPDIR", &pty_tmp);
+    command.env("TEMP", &pty_tmp);
+    command.env("TMP", &pty_tmp);
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    let child = pair
+        .slave
+        .spawn_command(command)
+        .map_err(|error| error.to_string())?;
+    let mut reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|error| error.to_string())?;
+    let mut writer = pair
+        .master
+        .take_writer()
+        .map_err(|error| error.to_string())?;
+    let (tx, rx) = sync_channel::<Vec<u8>>(64);
+    std::thread::spawn(move || {
+        for chunk in rx {
+            if writer.write_all(&chunk).is_err() {
+                break;
+            }
+            let _ = writer.flush();
+        }
+    });
+    let reader = std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&buffer[..n]).to_string();
+                    let _ = app.emit("pty-output", PtyOutput(text));
+                }
+            }
+        }
+    });
+    *state.pty.lock().map_err(|error| error.to_string())? = Some(PtyState {
+        _master: pair.master,
+        child,
+        writer: tx,
+        reader: Some(reader),
+    });
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn write_shell(state: State<'_, DesktopState>, data: String) -> Result<(), String> {
+    let guard = state.pty.lock().map_err(|error| error.to_string())?;
+    let pty = guard.as_ref().ok_or("terminal is not running")?;
+    pty.writer
+        .try_send(data.into_bytes())
+        .map_err(|_| "terminal input is full; drop some output and retry".to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn list_files(state: State<'_, DesktopState>, prefix: String) -> Result<String, String> {
+    let root = state
+        .workspace
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone();
+    let mut files = Vec::new();
+    let walker = WalkBuilder::new(&root)
+        .standard_filters(true)
+        .max_depth(Some(8))
+        .build();
+    for entry in walker.flatten() {
+        if files.len() >= 200 {
+            break;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(&root)
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| path.display().to_string());
+        if relative
+            .split(['/', '\\'])
+            .any(|part| matches!(part, ".git" | "target" | "node_modules"))
+        {
+            continue;
+        }
+        if prefix.is_empty()
+            || relative
+                .to_ascii_lowercase()
+                .contains(&prefix.to_ascii_lowercase())
+        {
+            files.push(relative);
+        }
+    }
+    files.sort();
+    serde_json::to_string(&files).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn daemon_log_tail(lines: u32) -> Result<String, String> {
+    let path = data_dir().join("daemon.log");
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let tail = text
+        .lines()
+        .rev()
+        .take(usize::try_from(lines).unwrap_or(120))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(tail)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn add_custom_provider(
+    name: String,
+    base_url: String,
+    api_key_env: String,
+    models: String,
+    image_models: String,
+    wire: String,
+) -> Result<String, String> {
+    if name.is_empty()
+        || name.len() > 48
+        || !name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
+    {
+        return Err("provider name must be lowercase [a-z0-9_-], 1..=48 bytes".to_string());
+    }
+    let parsed = reqwest::Url::parse(&base_url).map_err(|error| format!("base URL: {error}"))?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return Err("base URL must be https, or loopback http".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']']);
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    if parsed.scheme() == "http" && !loopback {
+        return Err("http is only allowed for loopback providers".to_string());
+    }
+    validate_network_host(&parsed, loopback)?;
+    if !matches!(
+        wire.as_str(),
+        "openai_chat" | "openai_responses" | "anthropic_messages" | "gemini_native"
+    ) {
+        return Err(
+            "wire must be openai_chat, openai_responses, anthropic_messages, or gemini_native"
+                .to_string(),
+        );
+    }
+    if api_key_env.is_empty() {
+        if !loopback {
+            return Err("api key env is required for a remote provider".to_string());
+        }
+    } else if !api_key_env
+        .bytes()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return Err("api key env must be an uppercase environment variable name".to_string());
+    }
+    let parse_models = |value: &str| -> Vec<String> {
+        value
+            .split(',')
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let chat_models = parse_models(&models);
+    if chat_models.is_empty() {
+        return Err("at least one chat model is required".to_string());
+    }
+    let path = provider_config_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let mut document = if path.exists() {
+        let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        text.parse::<toml::Value>()
+            .map_err(|error| error.to_string())?
+    } else {
+        toml::Value::Table(toml::map::Map::new())
+    };
+    let root = document
+        .as_table_mut()
+        .ok_or("providers.toml root must be a table")?;
+    let providers = root
+        .entry("providers")
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+        .as_table_mut()
+        .ok_or("providers must be a table")?;
+    let mut entry = toml::map::Map::new();
+    entry.insert("base_url".to_string(), toml::Value::String(base_url));
+    entry.insert("wire".to_string(), toml::Value::String(wire));
+    if !api_key_env.is_empty() {
+        entry.insert("api_key_env".to_string(), toml::Value::String(api_key_env));
+    }
+    entry.insert(
+        "chat_models".to_string(),
+        toml::Value::Array(
+            chat_models
+                .iter()
+                .map(|model| toml::Value::String(model.clone()))
+                .collect(),
+        ),
+    );
+    entry.insert(
+        "image_models".to_string(),
+        toml::Value::Array(
+            parse_models(&image_models)
+                .into_iter()
+                .map(toml::Value::String)
+                .collect(),
+        ),
+    );
+    providers.insert(name.clone(), toml::Value::Table(entry));
+    let text = toml::to_string_pretty(&document).map_err(|error| error.to_string())?;
+    let tmp = path.with_extension("toml.tmp");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(|error| error.to_string())?;
+        file.write_all(text.as_bytes())
+            .map_err(|error| error.to_string())?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|error| error.to_string())?;
+    if let Ok(http) = client() {
+        let _ = http
+            .post(format!("{DAEMON_URL}/api/v1/providers/reload"))
+            .json(&json!({}))
+            .send()
+            .await;
+    }
+    Ok(format!(
+        "saved {} and reloaded daemon providers",
+        path.display()
+    ))
+}
+
+fn specta_builder() -> Builder<tauri::Wry> {
+    Builder::<tauri::Wry>::new()
+        .commands(collect_commands![
+            daemon_health,
+            daemon_get,
+            daemon_post,
+            daemon_patch,
+            daemon_delete,
+            workspace_info,
+            set_workspace,
+            spawn_shell,
+            write_shell,
+            daemon_log_tail,
+            list_files,
+            add_custom_provider,
+            clone_repo,
+            create_worktree,
+            set_window_title
+        ])
+        .events(collect_events![PtyOutput])
+}
+
+fn export_specta_ts(
+    builder: &Builder<tauri::Wry>,
+    path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    builder.export(specta_typescript::Typescript::default(), path)?;
+    let contents = std::fs::read_to_string(path)?;
+    if contents.contains("Channel as TAURI_CHANNEL")
+        && !contents.contains("export { TAURI_CHANNEL }")
+    {
+        let mut updated = contents;
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str("export { TAURI_CHANNEL };\n");
+        std::fs::write(path, updated)?;
+    }
+    Ok(())
+}
+
+/// Export the TypeScript bridge exactly as the app's debug path does.
+///
+/// # Errors
+///
+/// Returns a tauri-specta export or filesystem error.
+pub fn export_bindings(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let builder = specta_builder();
+    export_specta_ts(&builder, path)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let builder = specta_builder();
+
+    #[cfg(debug_assertions)]
+    export_specta_ts(&builder, "../src/bindings.ts").expect("export TypeScript bindings");
+
+    tauri::async_runtime::spawn(ensure_daemon_running());
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(DesktopState::default())
+        .invoke_handler(builder.invoke_handler())
+        .setup(move |app| {
+            builder.mount_events(app);
+            if let Some(window) = app.get_webview_window("main") {
+                restore_window_bounds(&window);
+                watch_window_bounds(&window);
+            }
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("run fcode desktop");
+}
+
+fn detect_branch(cwd: &Path) -> String {
+    let dot_git = cwd.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if let Ok(text) = std::fs::read_to_string(&dot_git) {
+        text.trim()
+            .strip_prefix("gitdir:")
+            .map(|path| cwd.join(path.trim()))
+            .unwrap_or(dot_git)
+    } else {
+        return "not a git repo".to_string();
+    };
+    std::fs::read_to_string(git_dir.join("HEAD"))
+        .ok()
+        .and_then(|head| {
+            head.trim()
+                .strip_prefix("ref: refs/heads/")
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "detached".to_string())
+}
+
+fn data_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("FCODE_DATA_DIR") {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+            if !local_appdata.is_empty() {
+                return PathBuf::from(local_appdata).join("fcode");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("fcode");
+            }
+        }
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local")
+        .join("share")
+        .join("fcode")
+}
+
+fn provider_config_path() -> PathBuf {
+    fcode_provider::config_store::providers_path()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn specta_bindings_export_with_daemon_patch() {
+        export_bindings("../src/bindings.ts").expect("export bindings");
+    }
+
+    #[test]
+    fn specta_bindings_export_includes_set_window_title() {
+        let path = std::env::temp_dir().join(format!(
+            "fcode-bindings-{}-set-window-title.ts",
+            std::process::id()
+        ));
+        export_bindings(&path.display().to_string()).expect("export bindings");
+        let text = std::fs::read_to_string(&path).expect("read exported bindings");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            text.contains("setWindowTitle"),
+            "bindings must expose setWindowTitle"
+        );
+    }
+
+    #[test]
+    fn clamp_bounds_pulls_offscreen_window_back_onto_monitor() {
+        let saved = WindowBoundsState {
+            width: 1440,
+            height: 900,
+            x: 5000,
+            y: 120,
+            maximized: false,
+        };
+        assert_eq!(clamp_bounds(&saved, &[(0, 0, 1920, 1080)]), (480, 120, 1440, 900));
+    }
+
+    #[test]
+    fn clamp_bounds_enforces_minimum_size_and_corner() {
+        let saved = WindowBoundsState {
+            width: 320,
+            height: 200,
+            x: -9000,
+            y: -9000,
+            maximized: false,
+        };
+        assert_eq!(clamp_bounds(&saved, &[(0, 0, 2560, 1440)]), (0, 0, 960, 640));
+    }
+
+    #[test]
+    fn clamp_bounds_keeps_visible_state_untouched() {
+        let saved = WindowBoundsState {
+            width: 1440,
+            height: 900,
+            x: 100,
+            y: 120,
+            maximized: true,
+        };
+        assert_eq!(clamp_bounds(&saved, &[(0, 0, 1920, 1080)]), (100, 120, 1440, 900));
+    }
+
+    #[test]
+    fn clamp_bounds_recovers_when_left_monitor_was_removed() {
+        // Saved on a left monitor that no longer exists after a docking change.
+        let saved = WindowBoundsState {
+            width: 1440,
+            height: 900,
+            x: -1500,
+            y: 0,
+            maximized: false,
+        };
+        let monitors = [(0, 0, 1920, 1080), (1920, 0, 1280, 1024)];
+        assert_eq!(clamp_bounds(&saved, &monitors), (0, 0, 1440, 900));
+    }
+
+    #[test]
+    fn clamp_bounds_prefers_monitor_holding_window_center() {
+        let saved = WindowBoundsState {
+            width: 1280,
+            height: 800,
+            x: 2200,
+            y: 100,
+            maximized: false,
+        };
+        let monitors = [(0, 0, 1920, 1080), (1920, 0, 1280, 1024)];
+        assert_eq!(clamp_bounds(&saved, &monitors), (1920, 100, 1280, 800));
+    }
+
+    #[test]
+    fn clamp_bounds_without_monitors_falls_back_to_minimums() {
+        let saved = WindowBoundsState {
+            width: 100,
+            height: 100,
+            x: 10,
+            y: 20,
+            maximized: false,
+        };
+        assert_eq!(clamp_bounds(&saved, &[]), (10, 20, 960, 640));
+    }
+
+    #[test]
+    fn window_bounds_state_roundtrips_through_json() {
+        let saved = WindowBoundsState {
+            width: 1440,
+            height: 900,
+            x: -32000,
+            y: 40,
+            maximized: true,
+        };
+        let text = serde_json::to_string(&saved).expect("serialize window bounds");
+        let parsed: WindowBoundsState = serde_json::from_str(&text).expect("deserialize window bounds");
+        assert_eq!(parsed, saved);
+    }
+}

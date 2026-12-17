@@ -1,0 +1,699 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Inspector drawer rendering and event delegation for Admin/Wizard/Studio overlays.
+
+import { open } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { apiDelete, apiGet, apiPost, isTauri } from "../api/client";
+import { t } from "../i18n";
+import { escapeHtml, formatId, workspaceName, type Json } from "../lib/format";
+import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
+import {
+  applyAutomationDraftAction,
+  applyUpdate,
+  fetchUpdateStatus,
+  loadExtensions,
+  loadMemory,
+  loadProvidersManage,
+  loadTelemetrySummary,
+  patchSettings,
+  planAutomationNl,
+  refreshCatalog,
+  refreshMcp,
+  refreshSchedules,
+  switchLocale,
+  updateDiagnostics,
+} from "../state/actions";
+import { state } from "../state/store";
+import { renderAutomationsStudioModal } from "./automations";
+import { renderDiffPanel } from "./diff";
+import { openImporterModal } from "./importer-modal";
+import {
+  closeModal,
+  ensureNestedModal,
+  refreshModal,
+  showConfirmModal,
+  showModal,
+} from "./modals";
+import { renderProviderWizardModal } from "./provider-wizard";
+import { renderSettingsHubModal } from "./settings-view";
+import { renderMissionControl } from "./swarm";
+import { openUpdaterModal } from "./updater-modal";
+
+/** Shared inline/modal form handler so Enter in inline views never reloads the SPA. */
+export async function handleSharedFormSubmit(
+  form: HTMLFormElement,
+  ctx: {
+    toast: (msg: string) => void;
+    onAfterChange: () => void;
+  },
+): Promise<boolean> {
+  if (form.id === "memory-search-form") {
+    const query = form.querySelector<HTMLInputElement>("#memory-search")?.value.trim() ?? "";
+    const url = query
+      ? `/api/v1/memory?layer=semantic&limit=40&q=${encodeURIComponent(query)}`
+      : "/api/v1/memory?layer=semantic&limit=40";
+    const res = await apiGet<{ items?: Json[] }>(url);
+    state.memory = Array.isArray(res.items) ? res.items : [];
+    ctx.onAfterChange();
+    return true;
+  }
+  if (form.id === "memory-remember-form") {
+    const input = form.querySelector<HTMLTextAreaElement>("#memory-content");
+    const content = input?.value.trim() ?? "";
+    if (!content) return true;
+    await apiPost("/api/v1/memory", { layer: "semantic", content });
+    if (input) input.value = "";
+    await loadMemory();
+    ctx.toast(t("memory.saved"));
+    ctx.onAfterChange();
+    return true;
+  }
+  if (form.id === "plugin-create-form") {
+    const name = form.querySelector<HTMLInputElement>("input[name='name']")?.value.trim() ?? "";
+    const template = form.querySelector<HTMLSelectElement>("select[name='template']")?.value ?? "statusline";
+    if (!name) return true;
+    await apiPost("/api/v1/plugins/create", { name, template });
+    await loadExtensions();
+    ctx.toast(t("toast.created", { name }));
+    ctx.onAfterChange();
+    return true;
+  }
+  if (form.id === "automation-studio-nl-form") {
+    const input = form.querySelector<HTMLInputElement>("#automation-studio-input");
+    const desc = input?.value.trim() ?? "";
+    if (desc) {
+      await planAutomationNl(desc);
+      ctx.onAfterChange();
+    }
+    return true;
+  }
+  if (form.id === "telemetry-otlp-form") {
+    const endpoint = form.querySelector<HTMLInputElement>("input[name='endpoint']")?.value.trim() ?? "";
+    const optIn = Boolean(form.querySelector<HTMLInputElement>("input[name='opt_in']")?.checked);
+    state.telemetryOtlpEndpoint = endpoint;
+    state.telemetryEnabled = optIn;
+    await patchSettings({ telemetry_otlp_endpoint: endpoint, telemetry_enabled: optIn });
+    ctx.toast(t("toast.settingsSaved"));
+    ctx.onAfterChange();
+    return true;
+  }
+  if (form.id === "mcp-form") {
+    const fd = new FormData(form);
+    const transport = String(fd.get("transport") || "stdio");
+    const name = String(fd.get("name") || "").trim();
+    if (!name) return true;
+    const payload: Json = {
+      name,
+      transport,
+      scope: String(fd.get("scope") || "global"),
+      project: String(fd.get("project") || "").trim() || undefined,
+    };
+    if (transport === "stdio") {
+      payload.command = String(fd.get("command") || "").trim();
+      const argsRaw = String(fd.get("args") || "").trim();
+      payload.args = argsRaw ? argsRaw.split(/[\s,]+/).filter(Boolean) : [];
+    } else {
+      payload.url = String(fd.get("url") || "").trim();
+      payload.auth_mode = String(fd.get("auth_mode") || "none");
+      const token = String(fd.get("bearer_token") || "").trim();
+      const headersRaw = String(fd.get("headers") || "").trim();
+      if (payload.auth_mode === "bearer" && token) payload.bearer_token = token;
+      if (payload.auth_mode === "headers" && headersRaw) {
+        try {
+          payload.headers = JSON.parse(headersRaw);
+        } catch {
+          ctx.toast("Headers must be valid JSON");
+          return true;
+        }
+      }
+    }
+    await apiPost("/api/v1/mcp", payload);
+    ctx.toast(`MCP server saved: ${name}`);
+    await refreshMcp();
+    form.reset();
+    ctx.onAfterChange();
+    return true;
+  }
+  return false;
+}
+
+/** Shared telemetry & automation click handler reused by modals and `#main-views`. */
+export async function handleSharedShellAction(
+  action: string | undefined,
+  actionEl: HTMLElement | null,
+  target: HTMLElement,
+  root: HTMLElement,
+  ctx: { toast: (msg: string) => void; onAfterChange: () => void },
+): Promise<boolean> {
+  if (!action) return false;
+  if (action === "telemetry-export") {
+    const data = await apiGet<Json>("/api/v1/telemetry/export?limit=100");
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `fcode-telemetry-${formatId(state.cwd || "export")}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    ctx.toast(t("toast.copied"));
+    return true;
+  }
+  if (action === "telemetry-push") {
+    const endpoint = root.querySelector<HTMLInputElement>("#telemetry-otlp-form input[name='endpoint']")?.value.trim() ?? "";
+    await apiPost("/api/v1/telemetry/push", { endpoint: endpoint || null });
+    ctx.toast("OTLP export queued");
+    return true;
+  }
+  if (action === "use-automation-suggestion") {
+    const sid = actionEl?.dataset.suggestionId ?? "";
+    const input = root.querySelector<HTMLInputElement>("#automation-studio-input");
+    const promptEl = target.closest(".automation-suggestion-card")?.querySelector(".suggestion-prompt");
+    if (input && promptEl) {
+      input.value = promptEl.textContent ?? sid;
+      input.focus();
+    }
+    return true;
+  }
+  if (action === "automation-apply") {
+    const draft: Json = {
+      title: root.querySelector<HTMLInputElement>("#automation-draft-title")?.value.trim() ?? "",
+      cron: root.querySelector<HTMLInputElement>("#automation-draft-cron")?.value.trim() ?? "0 9 * * 1-5",
+      human_schedule: root.querySelector<HTMLInputElement>("#automation-draft-human-schedule")?.value.trim() ?? "",
+      prompt: root.querySelector<HTMLTextAreaElement>("#automation-draft-prompt")?.value.trim() ?? "",
+      model: root.querySelector<HTMLInputElement>("#automation-draft-model")?.value.trim() || state.model,
+      cwd: state.cwd,
+    };
+    await applyAutomationDraftAction(draft);
+    ctx.onAfterChange();
+    return true;
+  }
+  if (action === "automation-refine-chat") {
+    const desc = root.querySelector<HTMLTextAreaElement>("#automation-draft-prompt")?.value.trim()
+      || root.querySelector<HTMLInputElement>("#automation-studio-input")?.value.trim()
+      || "";
+    if (desc) {
+      await planAutomationNl(desc, undefined, true);
+      ctx.onAfterChange();
+    }
+    return true;
+  }
+  if (action === "schedule-run") {
+    const id = actionEl?.dataset.id ?? "";
+    if (id) {
+      await apiPost(`/api/v1/automations/${id}/run`, {});
+      ctx.toast("Routine triggered");
+      await refreshSchedules();
+      ctx.onAfterChange();
+    }
+    return true;
+  }
+  if (action === "schedule-edit-planner") {
+    const id = actionEl?.dataset.id ?? "";
+    const existing = state.schedules.find((s) => s.id === id);
+    if (existing) {
+      await planAutomationNl(existing.prompt, id, false);
+      ctx.onAfterChange();
+    }
+    return true;
+  }
+  if (action === "schedule-toggle") {
+    const id = actionEl?.dataset.id ?? "";
+    if (id) {
+      await apiPost(`/api/v1/schedules/${id}/toggle`, {});
+      await refreshSchedules();
+      ctx.onAfterChange();
+    }
+    return true;
+  }
+  if (action === "schedule-remove") {
+    const id = actionEl?.dataset.id ?? "";
+    if (id) {
+      showConfirmModal({
+        title: t("common.delete"),
+        message: "Delete this scheduled automation?",
+        confirmLabel: t("common.delete"),
+        onError: (err) => ctx.toast(String(err)),
+        onConfirm: async () => {
+          await apiDelete(`/api/v1/automations/${id}`).catch(() => apiDelete(`/api/v1/schedules/${id}`));
+          await refreshSchedules();
+          ctx.onAfterChange();
+        },
+      });
+    }
+    return true;
+  }
+  return false;
+}
+
+export function renderInspectorView(startSwarmFn: (goal: string) => Promise<void>): void {
+  for (const button of document.querySelectorAll<HTMLButtonElement>("#inspector-tabs button")) {
+    const active = button.dataset.panel === state.inspector;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  }
+  const body = document.querySelector<HTMLElement>("#inspector-body");
+  if (!body) return;
+  if (state.inspector === "swarm") {
+    body.innerHTML = renderMissionControl(state);
+    return;
+  }
+  if (state.inspector === "diff") {
+    body.innerHTML = renderDiffPanel(state);
+    return;
+  }
+  if (state.inspector === "memory") {
+    body.innerHTML = `
+      <div class="inspector-section"><h3>${escapeHtml(t("memory.title"))}</h3>
+        <form class="side-form" id="memory-search-form"><input id="memory-search" placeholder="${escapeHtml(t("memory.search"))}" /><button class="ghost-button" type="submit">${escapeHtml(t("common.search"))}</button></form>
+        <form class="side-form" id="memory-remember-form"><textarea id="memory-content" placeholder="Remember a repository invariant…"></textarea><button class="primary-button" type="submit">${escapeHtml(t("memory.new"))}</button></form>
+      </div>
+      <div class="inspector-section"><h3>Stored entries (${state.memory.length})</h3>
+        ${state.memory.map((item) => `<div class="memory-item"><div class="meta">${escapeHtml(String(item.layer ?? ""))} · ${escapeHtml(String(item.id ?? ""))}</div><div class="content">${escapeHtml(String(item.content ?? ""))}</div></div>`).join("") || `<div class="empty">${escapeHtml(t("memory.empty"))}</div>`}
+      </div>`;
+    return;
+  }
+  const s = state.sessionSummary;
+  body.innerHTML = `<div class="inspector-section"><h3>Session snapshot</h3>
+    ${s ? `<dl class="snapshot-list"><dt>Session</dt><dd title="${escapeHtml(String(s.id ?? ""))}">${escapeHtml(workspaceName(state.cwd) || t("nav.sessions"))}</dd><dt>Status</dt><dd>${escapeHtml(String(s.status ?? ""))}</dd><dt>Model</dt><dd><code>${escapeHtml(String(s.model ?? ""))}</code></dd><dt>Events</dt><dd>${escapeHtml(String(s.event_count ?? 0))}</dd></dl>` : `<div class="empty">No active session.</div>`}
+  </div>`;
+  void startSwarmFn;
+}
+
+export function addAttachment(path: string): void {
+  if (!path || state.attachments.some((a) => a.path === path)) return;
+  const image = /\.(png|jpe?g|gif|webp|svg)$/i.test(path);
+  state.attachments.push({ name: workspaceName(path), path, kind: image ? "image" : "file" });
+}
+
+export async function attachFiles(onRender: () => void, onNotify?: (m: string) => void): Promise<void> {
+  if (!isTauri()) {
+    const chosen = window.prompt("Attach file path:");
+    if (chosen) {
+      addAttachment(chosen.trim());
+      onRender();
+    }
+    return;
+  }
+  try {
+    const selected = await open({ multiple: true, title: t("composer.attach") });
+    if (Array.isArray(selected)) selected.forEach((p) => addAttachment(String(p)));
+    else if (typeof selected === "string") addAttachment(selected);
+    onRender();
+  } catch (error) {
+    onNotify?.(String(error));
+  }
+}
+
+export async function bindDropTarget(onRender: () => void, onNotify: (m: string) => void): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await getCurrentWebview().onDragDropEvent((event) => {
+      if (event.payload.type === "drop" && event.payload.paths.length > 0) {
+        event.payload.paths.forEach(addAttachment);
+        onRender();
+        onNotify(`${event.payload.paths.length} attachment(s) added`);
+      }
+    });
+  } catch {
+    // Browser harness without webview drag-drop.
+  }
+}
+
+export function openWizardDialog(providerId?: string): void {
+  const html = renderProviderWizardModal(state, providerId);
+  if (document.querySelector(".provider-wizard") && refreshModal(html, true)) return;
+  showModal(html, true);
+}
+
+export function openSettingsHubDialog(): void {
+  const wasOpen = state.settingsHubOpen;
+  state.settingsHubOpen = true;
+  const html = renderSettingsHubModal(state);
+  if (wasOpen && refreshModal(html, true)) return;
+  showModal(html, true);
+}
+
+export function openAutomationsStudioDialog(): void {
+  const wasOpen = state.automationsStudioOpen;
+  state.automationsStudioOpen = true;
+  const html = renderAutomationsStudioModal(state);
+  if (wasOpen && refreshModal(html, true)) return;
+  showModal(html, true);
+}
+
+export function bindModalInteractions(ctx: {
+  toast: (m: string) => void;
+  applyTheme: () => void;
+  renderAll: () => void;
+  startSwarm: (g: string) => Promise<void>;
+  openWorkspace: (p: string) => Promise<void>;
+}): void {
+  const card = document.querySelector<HTMLElement>("#modal-card");
+  if (!card) return;
+
+  const bindCard = (host: HTMLElement) => host.addEventListener("click", async (event) => {
+    try {
+      const target = event.target as HTMLElement;
+    if (target.closest("[data-close-modal]") || target.closest("[data-wizard-close]")) {
+      closeModal();
+      return;
+    }
+    const localeBtn = target.closest<HTMLElement>("[data-set-locale]")?.dataset.setLocale;
+    if (localeBtn === "en" || localeBtn === "tr") {
+      await switchLocale(localeBtn);
+      return;
+    }
+    const tabBtn = target.closest<HTMLElement>("[data-settings]")?.dataset.settings;
+    if (tabBtn) {
+      state.settingsSection = tabBtn as typeof state.settingsSection;
+      if (tabBtn === "telemetry") await loadTelemetrySummary();
+      if (tabBtn === "plugins") await loadExtensions();
+      if (tabBtn === "providers") await loadProvidersManage();
+      openSettingsHubDialog();
+      return;
+    }
+    const wizardPreset = target.closest<HTMLElement>("[data-wizard-preset]")?.dataset.wizardPreset;
+    if (wizardPreset) {
+      openWizardDialog(wizardPreset);
+      return;
+    }
+    if (target.closest("[data-update-check]")) {
+      await fetchUpdateStatus(true);
+      openSettingsHubDialog();
+      return;
+    }
+    if (target.closest("[data-update-apply]")) {
+      await applyUpdate();
+      openSettingsHubDialog();
+      return;
+    }
+    const actionEl = target.closest<HTMLElement>("[data-action]");
+    const action = actionEl?.dataset.action;
+    if (action === "open-provider-wizard") {
+      openWizardDialog();
+      return;
+    }
+    if (action === "open-automations" || action === "open-automations-studio") {
+      await refreshSchedules();
+      openAutomationsStudioDialog();
+      return;
+    }
+    if (action === "close-automations-studio") {
+      closeModal();
+      return;
+    }
+    if (action === "open-importer-modal") {
+      closeModal();
+      openImporterModal((msg) => {
+        ctx.toast(msg);
+        void refreshCatalog().then(() => ctx.renderAll());
+      });
+      return;
+    }
+    if (action === "open-updater-modal") {
+      closeModal();
+      openUpdaterModal(
+        () => fetchUpdateStatus(true),
+        () => applyUpdate(),
+      );
+      return;
+    }
+    if (action === "telemetry-bug-report") {
+      const res = await apiPost<Json>("/api/v1/telemetry/bug-report", {});
+      const markdown = String(res.markdown ?? "");
+      if (markdown) {
+        try {
+          await navigator.clipboard?.writeText(markdown);
+          ctx.toast(t("telemetry.issueCopied"));
+        } catch {
+          // Clipboard may be unavailable in headless or permission-restricted contexts.
+        }
+      }
+      const githubUrl = String(res.github_url ?? "");
+      const preview = markdown.length > 4000 ? `${markdown.slice(0, 4000)}\n…` : markdown;
+      showModal(`<h2>Bug report preview</h2>
+        <p>Secrets and absolute paths are scrubbed before anything is shared.</p>
+        <pre class="bug-report-preview" data-markdown="${escapeHtml(markdown)}">${escapeHtml(preview || "No bug report body was returned.")}</pre>
+        <div class="modal-actions">
+          ${githubUrl ? `<a class="primary-button" href="${escapeHtml(githubUrl)}" target="_blank" rel="noopener noreferrer">Open GitHub Issue</a>` : ""}
+          <button type="button" class="ghost-button" data-action="bug-report-copy">${escapeHtml(t("toast.copied"))}</button>
+          <button type="button" class="primary-button" data-close-modal="1">${escapeHtml(t("common.close"))}</button>
+        </div>`);
+      return;
+    }
+    if (action === "bug-report-copy") {
+      const markdown = card.querySelector<HTMLElement>("pre.bug-report-preview")?.dataset.markdown ?? "";
+      if (markdown) {
+        try {
+          await navigator.clipboard?.writeText(markdown);
+          ctx.toast(t("telemetry.issueCopied"));
+        } catch {
+          ctx.toast("clipboard unavailable");
+        }
+      }
+      return;
+    }
+    if (action === "toggle-mascot-animation") {
+      state.formal = !state.formal;
+      localStorage.setItem("fcode-formal", state.formal ? "1" : "0");
+      ctx.applyTheme();
+      await patchSettings({ formal_mascot: state.formal });
+      openSettingsHubDialog();
+      return;
+    }
+    if (await handleSharedShellAction(action, actionEl, target, card, { toast: ctx.toast, onAfterChange: () => {} })) {
+      return;
+    }
+    const pluginAction = target.closest<HTMLElement>("[data-plugin-toggle], [data-plugin-reload], [data-plugin-execute], [data-plugin-delete]");
+    if (pluginAction) {
+      const pname = pluginAction.dataset.pluginName ?? "";
+      if (!pname) return;
+      if (pluginAction.hasAttribute("data-plugin-toggle")) {
+        const enable = pluginAction.dataset.enabled !== "1";
+        await apiPost(`/api/v1/plugins/${encodeURIComponent(pname)}/${enable ? "enable" : "disable"}`, {});
+      } else if (pluginAction.hasAttribute("data-plugin-reload")) {
+        await apiPost(`/api/v1/plugins/${encodeURIComponent(pname)}/reload`, {});
+      } else if (pluginAction.hasAttribute("data-plugin-execute")) {
+        const pluginRow = (state.pluginsRuntime?.snapshot?.plugins as Json[] | undefined)?.find((p) => p.name === pname);
+        const cmd = Array.isArray(pluginRow?.commands) && pluginRow.commands[0] ? String(pluginRow.commands[0]) : pname;
+        const res = await apiPost<Json>(`/api/v1/plugins/${encodeURIComponent(pname)}/execute`, { command: cmd, cwd: state.cwd, args: [] });
+        ctx.toast(String(res.output ?? `Executed ${pname}`));
+      } else if (pluginAction.hasAttribute("data-plugin-delete")) {
+        showConfirmModal({
+          title: t("common.delete"),
+          message: `Delete plugin "${pname}"?`,
+          confirmLabel: t("common.delete"),
+          onError: (err) => ctx.toast(String(err)),
+          onConfirm: async () => {
+            await apiDelete(`/api/v1/plugins/${encodeURIComponent(pname)}`);
+            await loadExtensions();
+            openSettingsHubDialog();
+          },
+        });
+        return;
+      }
+      await loadExtensions();
+      openSettingsHubDialog();
+      return;
+    }
+    if (target.closest("[data-wizard-add-key]")) {
+      const pid = target.closest<HTMLElement>("[data-wizard-add-key]")?.dataset.providerId || card.querySelector<HTMLInputElement>("[data-wizard-provider-name]")?.value.trim() || "custom";
+      const name = card.querySelector<HTMLInputElement>("[data-wizard-new-key-name]")?.value.trim() || "key";
+      const secret = card.querySelector<HTMLInputElement>("[data-wizard-new-key-secret]")?.value.trim() || "";
+      const priority = Number(card.querySelector<HTMLInputElement>("[data-wizard-new-key-priority]")?.value ?? 1);
+      const weight = Number(card.querySelector<HTMLInputElement>("[data-wizard-new-key-weight]")?.value ?? 1);
+      if (!secret) { ctx.toast("Enter an API key"); return; }
+      await apiPost(`/api/v1/providers/${encodeURIComponent(pid)}/keys`, { name, api_key: secret, priority, weight, enabled: true });
+      await loadProvidersManage();
+      openWizardDialog(pid);
+      return;
+    }
+    const testKeyBtn = target.closest<HTMLElement>("[data-wizard-test-key]");
+    if (testKeyBtn) {
+      const pid = testKeyBtn.dataset.providerId ?? "";
+      const kid = testKeyBtn.dataset.keyId ?? "";
+      const res = await apiPost<Json>(`/api/v1/providers/${encodeURIComponent(pid)}/keys/${encodeURIComponent(kid)}/test`, {});
+      ctx.toast(`${pid}/${kid}: ${res.status ?? "tested"} (${res.latency_ms ?? 0}ms)`);
+      return;
+    }
+    const delKeyBtn = target.closest<HTMLElement>("[data-wizard-delete-key]");
+    if (delKeyBtn) {
+      const pid = delKeyBtn.dataset.providerId ?? "";
+      const kid = delKeyBtn.dataset.keyId ?? "";
+      showConfirmModal({
+        title: t("common.delete"),
+        message: `Remove key "${kid}" from ${pid}?`,
+        confirmLabel: t("common.delete"),
+        onError: (err) => ctx.toast(String(err)),
+        onConfirm: async () => {
+          await apiDelete(`/api/v1/providers/${encodeURIComponent(pid)}/keys/${encodeURIComponent(kid)}`);
+          await loadProvidersManage();
+          openWizardDialog(pid);
+        },
+      });
+      return;
+    }
+    if (target.closest("[data-wizard-discover]")) {
+      const pid = card.querySelector<HTMLInputElement>("[data-wizard-provider-name]")?.value.trim() || card.querySelector<HTMLElement>(".provider-wizard")?.dataset.providerId || "";
+      const base_url = card.querySelector<HTMLInputElement>("[data-wizard-base-url]")?.value.trim() || undefined;
+      const api_key = card.querySelector<HTMLInputElement>("[data-wizard-new-key-secret]")?.value.trim() || undefined;
+      const res = await apiPost<Json>(`/api/v1/providers/${encodeURIComponent(pid)}/discover`, { base_url, api_key });
+      const discovered = Array.isArray(res.models) ? res.models.map(String) : [];
+      const modelsInput = card.querySelector<HTMLInputElement>("[data-wizard-models]");
+      if (modelsInput && discovered.length > 0) modelsInput.value = discovered.join(", ");
+      ctx.toast(`Discovered ${discovered.length} models`);
+      return;
+    }
+    if (target.closest("[data-wizard-save]")) {
+      const pid = card.querySelector<HTMLInputElement>("[data-wizard-provider-name]")?.value.trim() || "custom";
+      const base_url = card.querySelector<HTMLInputElement>("[data-wizard-base-url]")?.value.trim() || "";
+      const wire = card.querySelector<HTMLSelectElement>("[data-wizard-wire]")?.value || "openai_chat";
+      const api_key_env = card.querySelector<HTMLInputElement>("[data-wizard-api-key-env]")?.value.trim() || null;
+      const chat_models = (card.querySelector<HTMLInputElement>("[data-wizard-models]")?.value ?? "")
+        .split(",")
+        .map((m) => m.trim())
+        .filter(Boolean);
+      const rotation = card.querySelector<HTMLSelectElement>("[data-wizard-rotation]")?.value || "round_robin";
+      const cooldown_base_secs = Number(card.querySelector<HTMLInputElement>("[data-wizard-cooldown]")?.value ?? 60);
+      const scopeVal = card.querySelector<HTMLInputElement>("[data-wizard-scope]:checked")?.value;
+      const newSecret = card.querySelector<HTMLInputElement>("[data-wizard-new-key-secret]")?.value.trim();
+      const newKeyName = card.querySelector<HTMLInputElement>("[data-wizard-new-key-name]")?.value.trim() || "primary";
+      await apiPost("/api/v1/providers/manage", {
+        id: pid,
+        base_url,
+        wire,
+        api_key_env,
+        chat_models,
+        rotation,
+        cooldown_base_secs,
+        workspace_cwd: scopeVal === "workspace" ? state.cwd : null,
+        keys: newSecret ? [{ id: "key-1", name: newKeyName, api_key: newSecret, enabled: true, priority: 1, weight: 1 }] : undefined,
+      });
+      await refreshCatalog();
+      if (chat_models.length > 0) {
+        const savedRoute = `${pid}/${chat_models[0]}`;
+        state.model = savedRoute;
+      }
+      await loadProvidersManage();
+      closeModal();
+      ctx.renderAll();
+      ctx.toast(t("toast.saved", { name: pid }));
+    }
+    } catch (error) {
+      ctx.toast(String(error));
+    }
+  });
+
+  const bindCardSubmit = (host: HTMLElement) => host.addEventListener("submit", async (event) => {
+    const form = event.target as HTMLFormElement;
+    try {
+      if (
+        form.id === "automation-studio-nl-form" ||
+        form.id === "plugin-create-form" ||
+        form.id === "telemetry-otlp-form" ||
+        form.id === "mcp-form"
+      ) {
+        event.preventDefault();
+        await handleSharedFormSubmit(form, {
+          toast: ctx.toast,
+          onAfterChange: () => {
+            if (state.settingsHubOpen) openSettingsHubDialog();
+            else if (state.automationsStudioOpen) openAutomationsStudioDialog();
+          },
+        });
+      }
+    } catch (error) {
+      ctx.toast(String(error));
+    }
+  });
+
+  const bindCardChange = (host: HTMLElement) => host.addEventListener("change", async (event) => {
+    const target = event.target as HTMLElement;
+    try {
+      if (target.matches("[data-setting='theme']")) {
+        const val = (target as HTMLSelectElement).value;
+        if (!THEME_OPTIONS.some((option) => option.id === val)) return;
+        state.theme = val as ThemeId;
+        ctx.applyTheme();
+        await patchSettings({ theme: state.theme });
+      } else if (target.matches("[data-setting='diagnostics_enabled']")) {
+        const checked = (target as HTMLInputElement).checked;
+        state.diagnosticsEnabled = checked;
+        await updateDiagnostics(checked);
+      } else if (target.matches("[data-setting='swarm_auto_routing']")) {
+        const checked = (target as HTMLInputElement).checked;
+        state.orchestratorMode = checked ? "auto" : "manual";
+        localStorage.setItem("fcode-orchestrator", state.orchestratorMode);
+        await patchSettings({ swarm_auto_routing: checked });
+        ctx.renderAll();
+      } else if (target.matches("#mcp-transport, [data-mcp-transport]")) {
+        const form = target.closest("form");
+        const val = (target as HTMLSelectElement).value;
+        form?.querySelectorAll<HTMLElement>("[data-mcp-fields]").forEach((el) => {
+          const mode = el.dataset.mcpFields;
+          el.hidden = mode === "stdio" ? val !== "stdio" : val === "stdio";
+        });
+      } else if (target.matches("#mcp-auth-mode, [data-mcp-auth-mode]")) {
+        const form = target.closest("form");
+        const val = (target as HTMLSelectElement).value;
+        const bearer = form?.querySelector<HTMLInputElement>("#mcp-bearer-token") as HTMLElement | null;
+        const headers = form?.querySelector<HTMLTextAreaElement>("#mcp-headers") as HTMLElement | null;
+        if (bearer) bearer.hidden = val !== "bearer";
+        if (headers) headers.hidden = val !== "headers";
+      }
+    } catch (error) {
+      ctx.toast(String(error));
+    }
+  });
+
+  const bindCardInput = (host: HTMLElement) => host.addEventListener("input", (event) => {
+    const target = event.target as HTMLElement;
+    if (target.matches("[data-provider-catalog-search]")) {
+      state.providerCatalogFilter = (target as HTMLInputElement).value;
+      const active = target as HTMLInputElement;
+      const selStart = active.selectionStart;
+      const selEnd = active.selectionEnd;
+      const wizard = host.querySelector<HTMLElement>(".provider-wizard");
+      if (wizard) {
+        const providerId = wizard.dataset.providerId;
+        const draft = [
+          "[data-wizard-provider-name]",
+          "[data-wizard-base-url]",
+          "[data-wizard-wire]",
+          "[data-wizard-api-key-env]",
+          "[data-wizard-models]",
+          "[data-wizard-rotation]",
+          "[data-wizard-cooldown]",
+        ].map((sel) => [sel, wizard.querySelector<HTMLInputElement | HTMLSelectElement>(sel)?.value] as const);
+        host.innerHTML = renderProviderWizardModal(state, providerId);
+        host.querySelectorAll<HTMLElement>("[data-close-modal]").forEach((btn) => btn.addEventListener("click", closeModal));
+        for (const [sel, val] of draft) {
+          if (val === undefined) continue;
+          const el = host.querySelector<HTMLInputElement | HTMLSelectElement>(sel);
+          if (el) el.value = val;
+        }
+        const next = host.querySelector<HTMLInputElement>("[data-provider-catalog-search]");
+        if (next) {
+          next.focus({ preventScroll: true });
+          try { if (selStart !== null && selEnd !== null) next.setSelectionRange(selStart, selEnd); } catch { /* ignore */ }
+        }
+      }
+    }
+  });
+
+  bindCard(card);
+  bindCardSubmit(card);
+  bindCardChange(card);
+  bindCardInput(card);
+
+  ensureNestedModal();
+  const nested = document.querySelector<HTMLElement>("#modal-nested-card");
+  if (nested) {
+    bindCard(nested);
+    bindCardSubmit(nested);
+    bindCardChange(nested);
+    bindCardInput(nested);
+  }
+}
