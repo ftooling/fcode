@@ -33,4 +33,4 @@ thiserror = "2"
 async-trait = "0.1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"
-sha2 = "0.10"
+sha2 = "0.11"
