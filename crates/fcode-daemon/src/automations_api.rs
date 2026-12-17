@@ -386,7 +386,7 @@ mod tests {
 
         let plan_body = json!({
             "description": "Every weekday at 9am review open pull requests and summarize failing tests",
-            "cwd": "/tmp/example-project",
+            "cwd": temp.path().display().to_string(),
             "model": "tk-demo-model"
         })
         .to_string();

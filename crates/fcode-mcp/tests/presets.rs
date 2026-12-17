@@ -159,7 +159,12 @@ async fn diagnostics_preset_reports_toolchain_without_running_a_build() {
         .await
         .expect("diagnostics");
     let value = result.structured_content.expect("structured");
-    assert_eq!(value["root"], dir.path().display().to_string());
+    let expected_root = fcode_tools::Policy::new(dir.path())
+        .expect("policy")
+        .root()
+        .display()
+        .to_string();
+    assert_eq!(value["root"], expected_root);
     assert!(value["cargo"].as_str().is_some());
     client.cancel().await.expect("cancel");
     let _ = server.await;
