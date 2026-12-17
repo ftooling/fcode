@@ -382,6 +382,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_escape_is_rejected() {
         let dir = tempfile::tempdir().expect("tempdir");

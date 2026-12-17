@@ -406,11 +406,10 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod symlink_tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn revert_rejects_a_symlinked_parent_that_escapes_the_workspace() {
         let temp = tempfile::tempdir().expect("tempdir");

@@ -14,13 +14,13 @@ deny:
     cargo deny check
 
 win-check:
-    cargo xwin check --workspace --target x86_64-pc-windows-msvc
+    cargo xwin check --workspace --all-targets --target x86_64-pc-windows-msvc
 
 win-check-xwin:
     #!/usr/bin/env bash
     set -euo pipefail
     cache="${XWIN_CACHE_DIR:-$HOME/.cache/xwin}/xwin"
-    cargo xwin check --workspace --target x86_64-pc-windows-msvc
+    cargo xwin check --workspace --all-targets --target x86_64-pc-windows-msvc
     touch "$cache/.fcode-xwin-ready"
     echo "win-check-xwin: full MSVC CRT gate passed"
 
