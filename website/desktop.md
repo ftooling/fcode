@@ -1,0 +1,181 @@
+# Desktop App
+
+`fcode-desktop` is a Tauri v2 application with a TypeScript client over the same
+loopback daemon the TUI uses. This page describes v1.0.0. Every panel — transcript,
+diff, swarm graph, memory, schedules — is a projection of daemon state, not a
+private copy.
+
+The AppShell is persistent. Layout, open tabs, sidebar state, inspector
+selection, and the terminal drawer survive workspace switches and restarts; you
+get the same window back, not a fresh one.
+
+## Layout
+
+Three columns over one workspace:
+
+```text
+┌──────────────┬──────────────────────────────┬──────────────┐
+│ Sidebar      │ Topbar: session, status,     │ Inspector    │
+│  workspace   │ permission, + Session        │  Mission     │
+│  Sessions    ├──────────────────────────────┤  Diff        │
+│  Swarm       │ Chat: reasoning, tool cards, │  Memory      │
+│  Schedules   │ markdown, usage              │  Snapshot    │
+│  MCP         ├──────────────────────────────┤              │
+│  Memory      │ Composer: full model route,  │              │
+│  Settings    │ effort, / menu, @ files      │              │
+└──────────────┴──────────────────────────────┴──────────────┘
+                     Terminal drawer: PTY · daemon log
+```
+
+- **Sidebar** — workspace switcher with the native folder picker, recent and
+  pinned workspaces, open-workspace tabs, branch and daemon status, the ten side
+  tabs, and a theme toggle in the footer.
+- **Topbar** — session title, id and status; the swarm pill; the permission pill;
+  the new-session button. Model names never live here.
+- **Composer deck** — the full model route and reasoning effort live in the
+  input area. Long provider/model IDs wrap; they are never truncated with `...`.
+  The picker opens upward with a full-route list.
+- **Inspector** — Mission (live swarm agent tree with file locks and conflicts),
+  Diff (unified or side-by-side, filter, copy, reject), Memory, Snapshot.
+- **Terminal drawer** — a real `portable-pty` shell plus a daemon log tail.
+
+## Keyboard and composer
+
+| Key | Action |
+|---|---|
+| <kbd>Enter</kbd> | send (queues if a turn is already running) |
+| <kbd>Shift</kbd>+<kbd>Enter</kbd> | newline |
+| <kbd>Ctrl</kbd>+<kbd>K</kbd> / <kbd>Ctrl</kbd>+<kbd>P</kbd> | command palette |
+| <kbd>Ctrl</kbd>+<kbd>N</kbd> | new draft session (created on the first message) |
+| <kbd>Ctrl</kbd>+<kbd>B</kbd> | toggle sidebar |
+| <kbd>Ctrl</kbd>+backtick / <kbd>Ctrl</kbd>+<kbd>~</kbd> / <kbd>Ctrl</kbd>+<kbd>/</kbd> | toggle terminal |
+| <kbd>Tab</kbd> | toggle Swarm / agent view while composing |
+| <kbd>Shift</kbd>+<kbd>Tab</kbd> | cycle permission mode |
+| <kbd>Ctrl</kbd>+<kbd>R</kbd> | cycle reasoning effort |
+| <kbd>Esc</kbd> | stop the running turn, or close palette/modal/menu |
+| <kbd>↑</kbd> / <kbd>↓</kbd> in the palette | move the selection |
+
+Composer affordances:
+
+- typing `/` opens the slash menu with descriptions;
+- typing `@` opens a bounded, ignore-aware file picker for the workspace;
+- **＋ Attach** adds files or images through the native dialog;
+- **▲ Swarm** opens the swarm modal (goal, `max_parallel: 2`);
+- **⌨ Terminal** toggles the PTY drawer;
+- **■ Stop** appears while a turn is running.
+
+Launching the app or pressing **+ New** opens a draft workspace. No empty session
+is written to the daemon; the first message creates exactly one real session.
+That behavior is covered by the Playwright lazy-session E2E test.
+
+Attached files are appended to the prompt as workspace paths with an instruction
+to read them first. The daemon-side path policy still confines reads to the
+session workspace, so attach files that live inside the workspace.
+
+## Slash commands
+
+The desktop menu mirrors the TUI registry, replacing `/theme` and `/quit` with
+`/reason` and `/connectors` (closing the window exits). Selected commands:
+
+| Command | Action |
+|---|---|
+| `/model <route>`, `/models` | switch route or open the model picker |
+| `/tree`, `/branch`, `/cd`, `/undo` | sessions, branching, workspace, checkpoint revert |
+| `/permissions` | cycle **Ask → Plan → Auto-Edit → Swarm-Auto** |
+| `/reason` | cycle reasoning effort: low, medium, high, max, ultra |
+| `/skills`, `/plugins`, `/connectors` | open the matching Settings section |
+| `/swarm`, `/goal`, `/fix`, `/research` | the same workflows as the TUI |
+| `/memory`, `/mcp`, `/schedule` | memory, MCP registry, scheduled jobs |
+| `/clear`, `/help` | local transcript, keyboard and command help |
+
+::: note Permission modes are a real server-side gate
+The desktop keeps the last mode in `localStorage` as a local default (new
+sessions start at `auto-edit`) and posts it to
+`POST /api/v1/sessions/{id}/permission`. The daemon's `PermissionRegistry`
+enforces it inside the dispatcher, before any tool runs:
+
+| Mode | `read_file` `search` `web_fetch` `docs_lookup` | `edit_file` `write_file` `delete_file` | `run_command` `project_diagnostics` |
+|---|---|---|---|
+| `ask` | allowed | **interactive approval** | **interactive approval** |
+| `plan` | allowed | denied | denied |
+| `auto-edit` | allowed | allowed | allowed |
+| `swarm-auto` | allowed | allowed | allowed |
+
+In `ask` mode the engine journals `ApprovalRequested`, the desktop shows Allow
+once / Allow session / Deny / Inspect args, and dispatch happens only after
+`ApprovalResolved`. Deny never calls the dispatcher. See the
+[Security Model](./security.md) for the full boundary.
+:::
+
+::: note Reasoning effort
+The effort label is stored on the session route as a `#variant` suffix
+(`openai/gpt-5.2#high`). The wire request uses the bare model id: the
+variant is a client hint, stripped before the HTTP call.
+:::
+
+## Settings hub
+
+- **Provider catalog** — the searchable 330+ provider list behind `/connect`,
+  the presets, and custom endpoints, writing through the same validated
+  `providers.toml` path.
+- **Custom provider form** — name, base URL, API-key environment variable, wire
+  protocol (`openai_chat`, `openai_responses`, `anthropic_messages`,
+  `gemini_native`), chat models, and image models. It is written through a
+  validated Tauri command that checks the name, URL, env var, and model list
+  before touching `~/.config/fcode/providers.toml`. Restart the daemon to load
+  changes.
+- **MCP** — the same `mcp.json` registry the CLI edits, through `/api/v1/mcp`.
+  Local stdio servers and remote HTTPS servers are managed here.
+- **Open raw config** — the MCP and provider panels link to the exact
+  `mcp.json` or `providers.toml` behind them. The raw file is the source of
+  truth; every save revalidates it, and an invalid file is refused rather than
+  half-applied.
+- **Skills, plugins, connectors** — discovery and management for the extension
+  surfaces described in [Extensions](./extensions.md).
+- **Schedules** — add, list, enable, disable, remove the fail-closed cron jobs.
+- **Language** — EN/TR switch. `/language` toggles persistently across sessions.
+- **Automation Planner** — plan routines from natural-language goals. Open with
+  `/automations` from the TUI or desktop. Create, list, run, toggle, and remove
+  automation routines.
+- **Telemetry** — local SQLite store with `sqlite-vec` (v0.1.9) + FTS5 RRF (`k=60`).
+  Opt-in OTLP export via `FCODE_OTEL_PROMPT_CAPTURE`. `/usage` shows per-session
+  token consumption.
+- **Theme** — Light/Dark system toggles, persists per-session.
+
+## Terminal and daemon log
+
+The terminal runs a fixed program — `powershell.exe` on Windows, `bash`
+elsewhere — in the selected workspace. Callers cannot inject a program path. The
+**Daemon log** tab tails `daemon.log`, which is where `fcode doctor` points when
+something fails.
+
+## Build
+
+```bash
+pnpm --dir apps/desktop install
+pnpm --dir apps/desktop build
+pnpm --dir apps/desktop tauri build
+```
+
+Windows sidecar and installer pipeline:
+
+```bash
+just desktop-win     # xwin build of fcode/fcode-daemon/fcode-tui/fcode-mcp + NSIS bundle
+just stage-win       # stage binaries and fcode_1.0.0_x64-setup.exe for inspection
+just visual-verify   # screenshot the running app for the PR evidence
+```
+
+Requirements: WebView2 on Windows; WebKitGTK 4.1 and GTK 3 development packages on
+Linux; Node 22+ with `pnpm` for the webview.
+
+## Security boundary
+
+- Tauri commands allowlist loopback `/api/v1` paths only; `..`, `://`, and
+  whitespace are rejected, and the webview never chooses a host or scheme.
+- `set_workspace` canonicalizes an existing directory.
+- `list_files` uses a bounded, ignore-aware walk that filters `.git`, `target`,
+  and `node_modules`.
+- The desktop webview talks only to `http://127.0.0.1:8899`.
+
+The full list of residual risks — including why the frontend must stay trusted
+code — is in the [Security Model](./security.md).

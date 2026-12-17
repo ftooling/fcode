@@ -1,0 +1,179 @@
+# Getting Started (v1.0.0)
+
+fcode is a native Rust coding-agent harness. One daemon owns the journal and the
+agent loop; the terminal, the desktop app, and editor integrations are clients of
+that daemon. This page covers v1.0.0 and gets you from a clone to a verified
+change.
+
+## Requirements
+
+| Component | Version |
+|---|---|
+| Rust | 1.90+ (edition 2024) |
+| Node | 22+ with `pnpm` (desktop webview only) |
+| Windows desktop | WebView2 runtime |
+| Linux desktop build | WebKitGTK 4.1 and GTK 3 development packages |
+| Optional tools | `cargo-nextest`, `cargo-deny`, `cargo-xwin`, `just`, `lefthook` |
+
+## Install from source
+
+```bash
+git clone https://github.com/ftooling/fcode.git
+cd fcode
+
+cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp
+
+pnpm --dir apps/desktop install
+pnpm --dir apps/desktop build
+pnpm --dir apps/desktop tauri build
+```
+
+Binary outputs:
+
+| Binary | Purpose |
+|---|---|
+| `target/release/fcode` | unified CLI (v1.0.0) |
+| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.0) |
+| `target/release/fcode-tui` | Ratatui client (v1.0.0) |
+| `target/release/fcode-mcp` | MCP server over stdio (v1.0.0) |
+| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.0) |
+
+To install the CLI and the daemon onto your `PATH` instead:
+
+```bash
+cargo install --path crates/fcode-daemon --locked
+```
+
+That installs the `fcode-cli` package's binaries: both `fcode` and `fcode-daemon`.
+`fcode` launches its siblings from the same directory, so keep `fcode-tui` and
+`fcode-mcp` next to it (the release build above does exactly that).
+
+::: tip Release-channel installs
+Installers for Windows, Linux, and macOS are published on the
+[GitHub releases page](https://github.com/ftooling/fcode/releases), and the
+PowerShell, curl, Homebrew, and Scoop channels are documented on the
+[home page](./).
+:::
+
+## Zero-config launch
+
+First launch needs no configuration file. fcode registers a preset when its
+credential variable already exists in your environment, and probes the loopback
+ports for local OpenAI-compatible servers (`ollama`, `lmstudio`, `llamacpp`,
+`vllm`). If nothing is ready yet, add a provider from the `/connect` catalog of
+330+ providers, or run `fcode providers wizard`.
+
+The daemon never invents a route. With no ready provider, a request fails with a
+visible error instead of a silent fallback.
+
+## Credentials
+
+fcode reads provider keys from the environment:
+
+```bash
+# presets use their own variables, for example:
+OPENAI_API_KEY=...
+ANTHROPIC_API_KEY=...
+GEMINI_API_KEY=...
+```
+
+Keep them in a local, non-committed file such as `~/.config/fcode/secrets.env` with
+mode `600`, and export them from your shell profile. The product code never reads
+that file itself; it only sees what your environment already contains.
+
+Preset providers use their own variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`GEMINI_API_KEY`, and so on — see [Providers & Models](./providers.md)). Custom
+providers name their own variable in `providers.toml`.
+
+The daemon starts even when a key is missing. Requests for that provider then fail
+closed with a visible `missing credential` error. There is no silent fallback.
+
+## Guided provider wizard
+
+Run `fcode providers wizard` to step through adding your first provider:
+
+1. Search the catalog of 330+ providers, pick a preset, or add a custom provider
+2. Enter the credential environment variable name
+3. Configure the wire protocol and model list
+4. Choose a KeyPool strategy (round_robin, priority_failover, least_used)
+5. Verify the provider is ready with `fcode providers`
+
+The wizard writes to `~/.config/fcode/providers.toml` and, if you opt in, adds
+entries to `~/.config/fcode/workspaces.toml` for KeyPool integration. The same
+catalog is searchable from the TUI and desktop with `/connect`.
+
+## First run
+
+```bash
+# Diagnose credentials, data dir, daemon, and sibling binaries
+fcode doctor
+
+# Headless one-turn agent with live tool cards
+fcode run "Read the architecture, run the relevant tests, and report evidence."
+
+# Interactive TUI (starts the daemon if needed)
+fcode
+
+# Start the TUI directly in a workspace
+fcode ~/work/my-repo
+
+# Native swarm in an isolated worktree
+fcode swarm "Add a small health-check endpoint and verify it with the test suite."
+
+# MCP server for editors
+fcode mcp serve
+```
+
+`fcode` with no arguments opens the TUI in the current directory. The daemon is
+spawned on demand and writes its log next to the journal.
+
+## Where things live
+
+| Path | Contents |
+|---|---|
+| `$XDG_DATA_HOME/fcode` or `~/.local/share/fcode` | journal (`fcode.sqlite3`), schedules, `mcp.json`, `daemon.log` |
+| `~/.config/fcode` | `providers.toml`, skills, plugins, `workspaces.json` |
+| `%APPDATA%\fcode` on Windows | the same config directory |
+| `http://127.0.0.1:8899` | daemon HTTP + SSE API |
+
+Environment overrides:
+
+| Variable | Effect |
+|---|---|
+| `FCODE_DATA_DIR` | journal and runtime data directory |
+| `FCODE_CONFIG_DIR` | config directory (`providers.toml`, skills, plugins) |
+| `FCODE_DAEMON_URL` | daemon base URL used by TUI and CLI clients |
+| `FCODE_MODEL` | default `provider/model` route |
+| `FCODE_PROVIDERS_FILE` | alternative path to `providers.toml` |
+| `FCODE_MAX_TOKENS` | per-request output cap (default `8192`) |
+| `FCODE_DISABLE_PRESETS` | set to `1` to skip preset provider registration |
+| `FCODE_SHELL_ALLOWLIST` | comma-separated extra allowlisted shell programs |
+| `FCODE_DENY_SHELL` | any value other than `0`/`false`/`no`/`off`/`allow` disables shell |
+| `FCODE_OTEL_PROMPT_CAPTURE` | opt-in prompt capture on `gen_ai.chat` spans |
+
+Security-related variables are listed on the [Security Model](./security.md) page.
+
+## Verify the install
+
+```bash
+fcode providers   # provider and credential readiness
+fcode models      # the explicit model lists and readiness dots
+fcode doctor      # data dir, daemon, credentials, sibling binaries
+```
+
+Readiness means a credential is present — not that a live request succeeded. For an
+opt-in live check against a local server:
+
+```bash
+fcode run --model ollama/qwen2.5-coder:7b \
+  "Read README.md and summarize the architecture in three bullets."
+```
+
+## Next steps
+
+- [CLI & TUI](./cli-tui.md) — every command, flag, and key binding.
+- [Desktop App](./desktop.md) — the Tauri v2 workspace.
+- [Swarm Orchestration](./swarm.md) — plan, critic, workers, conflict bus.
+- [Providers & Models](./providers.md) — the catalog, presets, and custom routes.
+- [Harness Bridges](./harness-bridges.md) — bounded delegation to other harnesses.
+- [Extensions](./extensions.md) — MCP, skills, plugins, connectors.

@@ -1,0 +1,99 @@
+# fcode Roadmap
+
+Status: v1.0.0 shipped. The milestones below are future work; none of them exist
+today.
+
+---
+
+## v1.0.0 — shipped
+
+- Compact Desktop redesign, collapsible project tree, drawer inspector, two-tier
+  composer, dark/light/system themes, real engine approval card.
+- Full-screen TUI with unified half-block mascot, fast crimson/neutral wordmark
+  beat, working scanner, hidden-when-idle swarm pane, searchable `/help`, 31
+  parity commands, bounded event channel, and individual reasoning cycling.
+- Engine-hosted interactive approvals: journaled request, HTTP/IPC resolve,
+  Allow once / Allow session / Deny, restart denial for orphaned requests.
+- Five native MCP presets and the External Harness Bridge manifest contract
+  (ADR-0005). `agy-bridge`, `codex-bridge`, and `claude-bridge` are planned
+  companion repositories, not bundled.
+- Cordis plugin runtime in `crates/fcode-plugin`: DI container, capability
+  manifest, capability-scoped host APIs, and fail-closed sandbox integration.
+- Natural-language automation planner with canonical `cwd` validation inside
+  approved workspace roots and explicit approval before registration or execution.
+- Multi-key credential redaction across all configured providers and config
+  isolation outside `workspace/.fcode/`.
+- Local SQLite `TelemetryStore`, `/usage` reporting, and opt-in OTLP export
+  (disabled by default; prompt capture remains opt-in).
+- `crates/fcode-bench` with Hermes Harness-Bench `7/7 (100.0%)` and the verified
+  `benchmarks/results-v1.0.0.json` baseline.
+- Branded installer with a corrected User PATH tokenizer for beginning, middle,
+  and end positions.
+- Independent same-machine opencode benchmark, Playwright geometry/functional
+  suite, WebView2 live approval E2E, ConPTY smoke.
+- Linux Landlock fix for `/dev/null` and read-only git/toolchain config.
+
+---
+
+## After 1.0 — platform, distribution, and remaining engine milestones
+
+Still-future engine items:
+
+1. **Token-level streaming**
+   - incremental SSE deltas into `EngineNotification::Delta`;
+   - TUI/desktop append provisional text;
+   - durable final message replaces the provisional stream.
+
+2. **External MCP tool invocation**
+   - stdio client to `mcp.json` servers;
+   - schema lock verification before advertising tools;
+   - per-server permissions and timeouts;
+   - explicit tool approval for network-capable servers.
+
+3. **Swarm synthesis and review**
+   - orchestrator reads worker results and produces a synthesis;
+   - optional patch extraction from worktrees;
+   - human-approved apply/merge flow;
+   - no automatic merge.
+
+4. **Durable multi-process swarm**
+   - shared lock registry outside one daemon process;
+   - cross-process conflict events;
+   - recovery for interrupted swarm runs.
+
+5. **Harness bridge companions**
+   - publish `agy-bridge`, `codex-bridge`, and `claude-bridge` repositories;
+   - signed manifests and revocation;
+   - no remote code execution without a reviewed manifest.
+
+Platform and distribution hardening:
+
+- Windows AppContainer helper for shell execution (currently fails closed).
+- macOS Seatbelt helper.
+- Signed Windows installer and release provenance (SLSA-style attestations).
+- Reproducible builds and SBOM.
+- Larger-session pagination and compaction strategy in the TUI.
+- Remote daemon mode with token auth and explicit origin policy (never default).
+
+---
+
+## Explicit non-goals
+
+- Auto-merging generated code to a protected branch.
+- A hosted multi-tenant control plane.
+- Python/LiteLLM runtime dependencies.
+- Silent provider fallback.
+- Claiming model parity without live evidence.
+- Fabricated competitor benchmarks or fake bridge binaries.
+
+---
+
+## How roadmap work is accepted
+
+Every milestone must include:
+
+1. a failing test or a live reproduction;
+2. the smallest correct change;
+3. `just ci` green;
+4. a clean-context reviewer;
+5. documentation updated to match the shipped behavior.

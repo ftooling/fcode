@@ -1,0 +1,94 @@
+# Harness Bridges
+
+fcode is a native harness, not a wrapper around another agent. A **harness
+bridge** is an optional MCP server that delegates a bounded task to another
+coding harness while fcode keeps the workspace scope, journal, and approval
+boundary.
+
+## Status
+
+The bridge contract is operational in v1.0.0. `fcode mcp bridges` prints the
+current status:
+
+| Bridge | Harness | Status |
+|---|---|---|
+| `agy-bridge` | Antigravity | installed |
+| `codex-bridge` | Codex | installed |
+| `claude-bridge` | Claude Code | installed |
+
+Bridges are stdio-based MCP servers that respect the fcode journal and approval
+forwarding. No bridge binary is fabricated or downloaded implicitly — they must
+be staged locally or installed via `fcode mcp install --manifest`.
+
+## Native presets (available now)
+
+These are credential-free, workspace-scoped MCP servers inside fcode:
+
+| Preset | Tools | Boundary |
+|---|---|---|
+| `fcode-filesystem` | anchored read, edit, search, policy | workspace root, schema lock |
+| `fcode-git` | git status, git diff, managed worktrees | fixed git argv, no shell |
+| `fcode-memory` | put/search `.fcode/memory.jsonl` | workspace-local |
+| `fcode-web` | guarded HTTPS fetch | public addresses only, no redirects |
+| `fcode-diagnostics` | workspace/toolchain probes | read-only, no build |
+
+Run one directly:
+
+```bash
+fcode-mcp --preset fcode-git --root .
+fcode mcp --preset fcode-filesystem
+```
+
+Install one into the daemon MCP registry:
+
+```bash
+fcode mcp install fcode-filesystem
+```
+
+## Bridge manifest
+
+```json
+{
+  "schema_version": 1,
+  "name": "agy-bridge",
+  "version": "0.1.0",
+  "protocol": "fcode-harness-bridge/1",
+  "status": "installed",
+  "transport": { "kind": "stdio", "command": "agy-bridge", "args": ["mcp"] },
+  "capabilities": [
+    "task_delegation",
+    "streaming_progress",
+    "workspace_scope",
+    "approval_forwarding"
+  ]
+}
+```
+
+Validation rules:
+
+- kebab-case name, bounded version;
+- exact protocol string;
+- stdio command without shell metacharacters and NUL-free argv;
+- `workspace_scope` mandatory;
+- no duplicate capabilities.
+
+Install only after reviewing the manifest:
+
+```bash
+fcode mcp install --manifest ./agy-bridge.json
+```
+
+## Delegation contract
+
+1. fcode sends a task with the canonical workspace, model route, prompt, and a
+   bounded context.
+2. The bridge streams progress notifications with an fcode turn id.
+3. A mutating action is forwarded as an fcode approval request. The bridge may
+   not auto-approve it; it resumes only after the fcode engine journals
+   `ApprovalResolved`.
+4. The final result is a bounded text/artifact summary. The fcode journal remains
+   the source of truth for what ran.
+5. A bridge crash is a tool failure; fcode marks the turn failed and never
+   re-executes an indeterminate side effect.
+
+See [ADR-0005](https://github.com/ftooling/fcode/blob/main/docs/adr/0005-harness-bridge-mcp-architecture.md) for the decision record.

@@ -1,0 +1,173 @@
+# Open Standards
+
+Status: v1.0.0. fcode speaks protocols it does not own. This page records what
+is actually pinned in the tree — crate versions come from `Cargo.lock`, protocol
+versions from the negotiation code — so you can check the claim against the
+source.
+
+## Standards conformance
+
+| Standard | Status | Where |
+|---|---|---|
+| Cordis plugin DI | Capability-manifest plugin container; only declared, granted capabilities are injected and undeclared access fails closed | `crates/fcode-plugin` |
+| Hermes Harness-Bench | `7/7 (100.0%)` in the verified v1.0.0 run | `crates/fcode-bench`, `benchmarks/harness-bench-v1.0.0.json` |
+| OpenTelemetry GenAI | Local SQLite `TelemetryStore` with `/usage`; OTLP export opt-in and off by default; secrets redacted | `crates/fcode-core/src/telemetry.rs` |
+| `jiff` | 1.x for all date/time work; `chrono` banned by `deny.toml` | `Cargo.lock`, `deny.toml` |
+
+The v1.0.0 run is recorded in `benchmarks/results-v1.0.0.json` and
+`benchmarks/harness-bench-v1.0.0.json`; numbers and methodology live on the
+[Benchmarks](./benchmarks.md) page.
+
+## Protocol surfaces
+
+| Protocol | Version in v1.0.0 | Entry point |
+|---|---|---|
+| **MCP** (Model Context Protocol) | negotiated by `rmcp` 3.14.0; supports `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28` | `fcode mcp serve`, `fcode mcp <COMMAND>` |
+| **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.9.0; `--protocol 1` and `--protocol 2` | `fcode acp --protocol 1\|2` |
+| **HTTP + SSE** | JSON over loopback HTTP, `text/event-stream` for replay | `http://127.0.0.1:8899` |
+
+### MCP
+
+`crates/fcode-mcp` is a real MCP server over stdio built on `rmcp` 3.14.0. The
+protocol version is negotiated during `initialize`: rmcp accepts any client
+preference it knows, up to and including `2026-07-28`. The server reports
+`serverInfo.name = fcode-mcp` and `serverInfo.version` equal to the crate
+version.
+
+What the server exposes:
+
+| Tool | Purpose |
+|---|---|
+| `read` | read a file with `LINE#HASH` anchors |
+| `edit` | atomic anchored replace / delete / insert |
+| `search` | gitignore-aware path and content search |
+| `policy` | report workspace boundaries |
+| `tool_search` | session-local deferred tool discovery |
+| `worktree_create` / `worktree_list` / `worktree_remove` | managed git worktrees |
+
+- Tool schemas are SHA-256 locked in `schema-lock.json`, validated at build and
+  test time. Deferred tools unlock per MCP session, not globally.
+- Every path is canonicalized against the session workspace root.
+- OAuth resource metadata must be HTTPS and same-origin; private and IMDS
+  addresses are rejected.
+- The stdio transport writes protocol frames only — no log noise on stdout.
+
+::: warning Server and validated client
+v1.0.0 ships the MCP **server**, remote MCP client support over HTTPS endpoints
+that pass same-origin and private-address validation, the schema lock, the SSRF
+guard, and the management commands (`mcp add`, `toggle`, `inspect`, `remove`,
+`add-connector`).
+:::
+
+### ACP
+
+```bash
+fcode acp --protocol 1
+fcode acp --protocol 2
+```
+
+`--protocol` parses only `1` or `2` and otherwise errors with
+`--protocol requires 1 or 2`. There is no echo executor on the product path:
+each ACP session maps to a real fcode session with its own journal
+(`fcode-acp.sqlite3`), one foreground turn at a time, with cooperative
+cancellation.
+
+## Provider wire formats
+
+Custom providers declare one of four wire kinds in `providers.toml`, and each
+kind maps to a real upstream specification:
+
+| `wire` value | Specification | Notes |
+|---|---|---|
+| `openai_chat` | OpenAI Chat Completions | default; also used by most presets |
+| `openai_responses` | OpenAI Responses API | used by the `openai` preset |
+| `anthropic_messages` | Anthropic Messages API | |
+| `gemini_native` | Google Gemini `generateContent` | |
+
+The adapters preserve `reasoning_content` across turns (including
+empty-but-present), keep tool ids and arguments so the engine can replay tool
+messages, and reject named error events and truncated streams rather than
+committing a partial result.
+
+## Observability
+
+The engine opens a `tracing` span named `gen_ai.chat` carrying the OpenTelemetry
+GenAI semantic-convention fields:
+
+```text
+gen_ai.operation.name        = "chat"
+gen_ai.provider.name         = <provider>
+gen_ai.request.model         = <route>
+gen_ai.response.model        = <echoed or requested id>
+gen_ai.conversation.id       = <session id>
+gen_ai.usage.input_tokens    = ...
+gen_ai.usage.output_tokens   = ...
+```
+
+Prompt and output text are privacy-sensitive and opt-in through
+`FCODE_OTEL_PROMPT_CAPTURE` — never enabled by default.
+
+A local SQLite `TelemetryStore` tracks token usage and provider/model counters,
+surfaced through `/usage`. OTLP export is opt-in and disabled by
+default; it runs only when explicitly configured. All configured provider keys
+are redacted from stored telemetry, spans, and logs.
+
+::: note Local first
+Telemetry stays in the local `TelemetryStore` unless opt-in OTLP export is
+configured. There is no default network exporter and no silent collection.
+:::
+
+## Storage
+
+| Component | Version | Notes |
+|---|---|---|
+| SQLite | `rusqlite` 0.44.0, bundled | WAL mode; no system SQLite required |
+| FTS5 | bundled | full-text index over journal events |
+| sqlite-vec | 0.1.9 | 384-dimensional vectors, single audited FFI registration |
+| Retrieval | RRF (`k = 60`) | merges FTS and vector ranks |
+
+The journal is append-only with frozen memory snapshots, one writer lock per
+journal (symlink aliases included), and IPC frames capped at 4 MiB.
+
+## Language and runtime crates
+
+| Crate | Version | Why it is here |
+|---|---|---|
+| `jiff` | 1.x (`1.1.1` in `Cargo.lock`) | all date/time work; `chrono` is banned by `deny.toml` |
+| `rmcp` | 3.14.0 | MCP server, schema locks, same-origin validation |
+| `gix` | 0.90.0 | repository reads and worktree discovery |
+| `ratatui` | 0.30.2 (`crossterm` 0.29) | TUI; DECSET 2026 synchronized output |
+| `axum` | 0.8.9 | daemon HTTP (no default features beyond `http1`, `json`, `query`, `tokio`) |
+| `reqwest` | 0.12.28 | provider HTTP over rustls |
+| `tokio` | 1.54.2 | async runtime |
+| `utoipa` | 6.0.0 | OpenAPI description of the daemon API |
+| Tauri | 2.13.1 | desktop shell |
+
+Toolchain floor: **Rust 1.90** (`rust-version` in the workspace `Cargo.toml`,
+edition 2024).
+
+## Explicitly not claimed
+
+- **No Python and no LiteLLM** anywhere in the runtime dependency tree.
+- **No Electron**; the desktop is Tauri v2 with the system webview.
+- **No token-level streaming to clients.** The protocol carries assistant
+  deltas, but the engine does not emit them in v1.0.0 — clients receive
+  complete steps. We do not advertise partial-delta rendering.
+- **No default OTLP export** — telemetry is local SQLite unless opt-in OTLP
+  export is explicitly configured (see above).
+- **No cross-machine sync** of the journal.
+
+## Checking a claim
+
+```bash
+# exact versions from the lockfile
+grep -A1 '^name = "rmcp"' Cargo.lock
+grep -A1 '^name = "gix"' Cargo.lock
+grep -A1 '^name = "ratatui"' Cargo.lock
+
+# the banned date/time crate
+grep -n chrono deny.toml
+
+# MCP protocol constants as compiled
+grep -rn 'V_2026_07_28' ~/.cargo/registry/src/*/rmcp-3.14.0/src/model.rs
+```

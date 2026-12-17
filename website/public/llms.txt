@@ -1,0 +1,36 @@
+# fcode
+
+> Native Rust coding-agent harness: one event-sourced SQLite daemon behind a
+> Ratatui terminal UI, a Tauri v2 desktop app, a CLI, and built-in `/swarm`
+> orchestration. Release: v1.0.0. License: AGPL-3.0-or-later. Publisher: ftooling.
+
+`fcode` keeps a single append-only SQLite journal as the source of truth. The
+daemon is the sole journal writer, so CLI, TUI, Desktop, ACP, and MCP clients
+share identical session state. Zero configuration is required on first launch,
+with 330+ searchable providers in `/connect` alongside local OpenAI/Ollama
+auto-detection. Filesystem, shell, network, plugin, and swarm boundaries fail
+closed.
+
+## Documentation
+
+- [Overview](https://ftooling.dev/fcode/): architecture and design goals
+- [Getting Started](https://ftooling.dev/fcode/getting-started): installation and first run
+- [CLI & TUI](https://ftooling.dev/fcode/cli-tui): commands, keybindings, and slash commands
+- [Desktop App](https://ftooling.dev/fcode/desktop): AppShell layout, composer, pickers, settings
+- [Swarm Orchestration](https://ftooling.dev/fcode/swarm): built-in `/swarm` skill, worktrees, and role routing
+- [Providers & Models](https://ftooling.dev/fcode/providers): `/connect` catalog, KeyPool, custom & local endpoints
+- [Extensions](https://ftooling.dev/fcode/extensions): local/remote MCP servers, plugins, skills, raw config
+- [Memory](https://ftooling.dev/fcode/memory): append-only journal, CoALA layers, hybrid retrieval
+- [Security Model](https://ftooling.dev/fcode/security): permissions, SSRF guard, path sandbox, telemetry
+- [Benchmarks](https://ftooling.dev/fcode/benchmarks): measured startup, footprint, RSS, and harness suite
+- [Open Standards](https://ftooling.dev/fcode/standards): MCP, ACP, SSE, OpenAPI, JSON Schema
+- [Contributing](https://ftooling.dev/fcode/contributing): workspace rules and `just ci` gates
+
+## Quick facts
+
+- Runtime: Native Rust (edition 2024, Rust 1.90+); no Python, LiteLLM, or Electron
+- Clients: `fcode` CLI, `fcode-tui` (Ratatui), `fcode-desktop` (Tauri v2), `fcode-mcp`, `fcode acp`
+- Storage: SQLite WAL mode with FTS5 and sqlite-vec
+- Source: https://github.com/ftooling/fcode
+- Website: https://ftooling.dev/fcode/
+- Security: security@ftooling.dev

@@ -1,0 +1,184 @@
+# FAQ
+
+Short answers. Longer ones live on the linked page.
+
+## What is fcode?
+
+A native Rust coding-agent harness. One event-sourced daemon owns the journal
+and the agent loop; a Ratatui terminal, a Tauri v2 desktop app, a headless CLI,
+and ACP/MCP editor clients are all front ends on top of it. There is no second
+client-side history to reconcile.
+
+See [Home](Home) for the architecture sketch.
+
+## Is it free? What does it cost?
+
+The code is AGPL-3.0-or-later. fcode itself charges nothing; model usage is
+billed by whatever provider you connect. The `/connect` catalog covers 330+
+providers, and every one of them uses a key you supply. The local presets
+(Ollama, LM Studio, llama.cpp, vLLM) need no key at all and cost only your own
+hardware.
+
+## Can I install it today?
+
+From source, yes:
+
+```bash
+git clone https://github.com/ftooling/fcode.git
+cd fcode
+cargo install --path crates/fcode-daemon --locked
+```
+
+Prebuilt binaries, `SHA256SUMS.txt`, and the Windows NSIS installer ship on
+[ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) starting at
+`v1.0.0` — see [Getting Started](Getting-Started) for one-line PowerShell, curl,
+Homebrew, and Scoop commands.
+
+## Which models can it reach?
+
+Two boundaries:
+
+1. A strict built-in allowlist, checked at config load and again before every
+   HTTP request, with no network activity on a miss.
+2. Your own presets, catalog connections, and `providers.toml` entries, each
+   carrying an explicit model list.
+
+Nothing routes unless you registered it, and there is no hidden fallback. Full
+tables in [Providers and Models](Providers-and-Models).
+
+## Do I need an API key?
+
+Not for local servers — `ollama`, `lmstudio`, `llamacpp`, and `vllm` register
+with no credential and discover their models from the running server. For
+everything else, yes: the daemon starts without a key, but requests for that
+provider fail closed with `missing credential: environment variable …`.
+
+## What is the swarm, exactly?
+
+A real orchestrator → planner → critic → worker pipeline implemented as engine
+sessions, with isolated git worktrees, a logical file-lock conflict bus, and a
+critic veto that stops every worker. It ships as the built-in `/swarm` skill:
+invoke it manually or let a complex multi-file task route to it. It is not a
+prompt trick layered on one conversation. See
+[Swarm Orchestration](Swarm-Orchestration).
+
+## Will it merge my branch?
+
+No. Workers keep isolated worktrees for human review; fcode never auto-merges
+and never force-removes a dirty worktree. Cleanup is your explicit
+`git worktree remove`.
+
+## Can it run arbitrary shell commands?
+
+Only bare, allowlisted program names (`cargo`, `git`, `just`, `pnpm`, `rg`, …),
+through a policy layer with a 180-second timeout, a sanitized child environment,
+and a Landlock sandbox on Linux. Interpreters (`bash`, `python`, `node`) and
+network fetchers (`curl`, `wget`) are denied by default. On Windows and macOS
+shell fails closed until the AppContainer and Seatbelt helpers ship.
+
+Details in the
+[Security Model](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
+
+## Why did my tool call get denied?
+
+Almost certainly a permission mode. `ask` and `plan` allow only `read_file`,
+`search`, `web_fetch`, and `docs_lookup`; `auto-edit` and `swarm-auto` allow
+writes and the shell. The daemon enforces this per call and returns a visible
+error naming the mode. See [Troubleshooting](Troubleshooting).
+
+## Are there interactive approvals?
+
+Yes. In `ask` mode a mutating tool suspends in the engine, the session moves to
+`awaiting_approval`, and Desktop or TUI shows the card. <kbd>a</kbd> allows once,
+<kbd>s</kbd> allows the rest of the session, <kbd>d</kbd> denies, and
+<kbd>i</kbd> inspects the exact arguments. The decision is journaled as
+`ApprovalResolved` before dispatch; Deny never calls the dispatcher. A daemon
+restart denies orphaned requests. `plan` remains a strict read-only mode.
+
+## Does the desktop let me pick reasoning effort?
+
+Yes — low, medium, high, max, ultra — but be aware the effort is stored as a
+`#variant` suffix on the session route and stripped before the HTTP request. It
+is a client hint; it does not change what the provider receives.
+
+## Does it stream tokens to the UI?
+
+The protocol defines assistant deltas and step events; clients display live
+tool progress and completed steps deterministically across Desktop and TUI.
+
+## Can it call my MCP servers?
+
+Yes, local or remote. `fcode mcp serve` exposes fcode as an MCP server, six
+zero-credential internal presets ship bundled (`fcode-filesystem`, `fcode-git`,
+`fcode-memory`, `fcode-web`, `fcode-diagnostics`, `fcode-docs`), and the
+registry accepts remote servers over `streamable_http` or `sse` with bearer
+auth. The schema lock, SSRF guard, and connectors apply as described in
+[Extensions](Extensions-MCP-Plugins-Skills).
+
+## Can I edit the raw config files?
+
+Yes. `mcp.json`, `plugins.json`, and `providers.toml` each open in a
+one-click editor from the desktop settings, backed by
+`GET`/`PUT /api/v1/config/raw`. Saves are schema-validated and committed
+atomically, so a broken document bounces back as an error instead of reaching
+disk.
+
+## What about memory?
+
+Four CoALA layers (`working`, `episodic`, `semantic`, `procedural`) over an
+append-only oplog, backed by FTS5 and sqlite-vec with reciprocal rank fusion.
+Hybrid queries measured at a 4.33 ms median (p95 4.78 ms). See
+[Benchmarks and Standards](Benchmarks-and-Standards).
+
+## How fast is it?
+
+On the recorded machine: `fcode --help` at a 3.21 ms median, 200 atomic anchored
+edits in 48.96 ms (4,085 edits/s), one MCP tool dispatch at 0.77 ms median,
+p95 4.78 ms. Binary footprint **22.1 MiB** vs **261.6 MiB**. All with methodology
+attached — see [Benchmarks and Standards](Benchmarks-and-Standards).
+
+## Does it phone home?
+
+No. Privacy at first run is one toggle: send anonymous crash reports and basic
+diagnostics, off by default. Prompts, code, file paths, and keys are never
+sent. OTLP export is a separate opt-in, and `DO_NOT_TRACK=1` or
+`FCODE_TELEMETRY=0` forces zero egress. Events pass a deterministic
+PII/secret/path scrubber before capture, and `fcode bug-report` creates a
+scrubbed issue bundle locally on demand.
+
+## Why is the HTTP API unauthenticated?
+
+Because it binds to loopback only and the product targets a single-user machine.
+It accepts loopback `Host` values, rejects non-loopback `Origin` values, and
+sends no permissive CORS header. Do not expose port `8899` to a network —
+remote daemon mode with token auth is on the roadmap, not shipped.
+
+## Which platforms are supported?
+
+Linux and Windows are the tested paths (WSL2 for local CI, plus a real Windows
+E2E run for the installer and desktop). macOS builds, but shell execution there
+fails closed until the Seatbelt helper ships.
+
+## How do I contribute?
+
+```bash
+just ci
+```
+
+That is the gate: fmt, clippy with `-D warnings`, nextest, cargo-deny, Windows
+cross-check, desktop typecheck/tests/build, website build, zizmor, and
+actionlint. Read
+[Contributing](https://github.com/ftooling/fcode/blob/main/CONTRIBUTING.md)
+for the invariants and the ADR policy.
+
+## Where do I report a security issue?
+
+GitHub Private Vulnerability Reporting or security@ftooling.dev, never a public
+issue — see
+[SECURITY.md](https://github.com/ftooling/fcode/blob/main/SECURITY.md).
+
+## See also
+
+- [Getting Started](Getting-Started)
+- [Troubleshooting](Troubleshooting)
+- [CLI and TUI](CLI-and-TUI)

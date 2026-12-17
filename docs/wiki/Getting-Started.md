@@ -1,0 +1,172 @@
+# Getting Started
+
+fcode is a native Rust coding-agent harness. One daemon owns the journal and the
+agent loop; the terminal, the desktop app, and editor integrations are clients
+of that daemon.
+
+## Requirements
+
+| Component | Version |
+|---|---|
+| Rust | 1.90+ (edition 2024) |
+| Node | 22+ with `pnpm` (desktop webview only) |
+| Windows desktop | WebView2 runtime |
+| Linux desktop build | WebKitGTK 4.1 and GTK 3 development packages |
+| Optional tools | `cargo-nextest`, `cargo-deny`, `cargo-xwin`, `just`, `lefthook` |
+
+## Install from source
+
+```bash
+git clone https://github.com/ftooling/fcode.git
+cd fcode
+
+cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp
+
+pnpm --dir apps/desktop install
+pnpm --dir apps/desktop build
+pnpm --dir apps/desktop tauri build
+```
+
+Binary outputs:
+
+| Binary | Purpose |
+|---|---|
+| `target/release/fcode` | unified CLI |
+| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime |
+| `target/release/fcode-tui` | Ratatui client |
+| `target/release/fcode-mcp` | MCP server over stdio |
+| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app |
+
+To put the CLI and daemon on your `PATH` instead:
+
+```bash
+cargo install --path crates/fcode-daemon --locked
+```
+
+That installs the `fcode-cli` package's two binaries: `fcode` and
+`fcode-daemon`. `fcode` launches its siblings from the same directory, so keep
+`fcode-tui` and `fcode-mcp` next to it — the release build above does exactly
+that.
+
+::: tip Release-channel installs
+Prebuilt binaries, `SHA256SUMS.txt`, and `fcode_1.0.0_x64-setup.exe` ship on
+[ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) and verify
+checksums automatically during `install.sh` / `install.ps1` execution.
+:::
+
+## Connecting a provider
+
+Run `/connect` in the TUI or open the provider wizard on first launch. It
+searches the embedded catalog of 330+ providers, sorted with popular ones first,
+and tells you how to connect the one you pick:
+
+```bash
+fcode providers add <id>     # connect one catalog provider
+fcode providers              # credential readiness for everything registered
+```
+
+The wizard registers a preset, writes the credential environment variable to
+`~/.config/fcode/secrets.env`, and validates the route before it saves. If you
+already have a running Ollama, LM Studio, llama.cpp, or vLLM server, there is
+nothing to configure: the zero-credential loopback presets register
+automatically and the model list is discovered from the server itself.
+
+`/import` brings in an existing config or workspace instead. Language is `en`
+or `tr` for every string, error message, and the mascot animation; the TUI
+switches with `/language`, the desktop with the Settings language picker, and
+the environment overrides both with `FCODE_LANG=en` or `FCODE_LANG=tr`.
+
+## Credentials
+
+fcode reads provider keys from the environment:
+
+```bash
+OPENAI_API_KEY=...
+ANTHROPIC_API_KEY=...
+GEMINI_API_KEY=...
+```
+
+Keep them in a local, non-committed file such as `~/.config/fcode/secrets.env`
+with mode `600`, and export them from your shell profile. Product code never
+reads that file itself; it only sees what your environment already contains.
+
+Presets use their own variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`GEMINI_API_KEY`, …) — see [Providers and Models](Providers-and-Models). Custom
+providers name their own variable in `providers.toml`.
+
+The daemon starts even when a key is missing. Requests for that provider then
+fail closed with a visible `missing credential` error, and no other provider
+takes the request.
+
+## First run
+
+```bash
+# Diagnose credentials, data dir, daemon, and sibling binaries
+fcode doctor
+
+# Headless one-turn agent with live tool cards
+fcode run "Read the architecture, run the relevant tests, and report evidence."
+
+# Interactive TUI (starts the daemon if needed)
+fcode
+
+# Start the TUI directly in a workspace
+fcode ~/work/my-repo
+
+# Native swarm in an isolated worktree
+fcode swarm "Add a small health-check endpoint and verify it with the test suite."
+
+# MCP server for editors
+fcode mcp serve
+```
+
+`fcode` with no arguments opens the TUI in the current directory. The daemon is
+spawned on demand and writes its log next to the journal.
+
+## Where things live
+
+| Path | Contents |
+|---|---|
+| `$XDG_DATA_HOME/fcode` or `~/.local/share/fcode` | journal (`fcode.sqlite3`), schedules, `mcp.json`, `daemon.log` |
+| `~/.config/fcode` | `providers.toml`, skills, plugins, `workspaces.json` |
+| `%APPDATA%\fcode` on Windows | the same config directory |
+| `http://127.0.0.1:8899` | daemon HTTP + SSE API |
+
+Environment overrides:
+
+| Variable | Effect |
+|---|---|
+| `FCODE_DATA_DIR` | journal and runtime data directory |
+| `FCODE_CONFIG_DIR` | config directory (`providers.toml`, skills, plugins) |
+| `FCODE_DAEMON_URL` | daemon base URL used by TUI and CLI clients |
+| `FCODE_MODEL` | default `provider/model` route |
+| `FCODE_PROVIDERS_FILE` | alternative path to `providers.toml` |
+| `FCODE_MAX_TOKENS` | per-request output cap (default `8192`) |
+| `FCODE_DISABLE_PRESETS` | set to `1` to skip preset provider registration |
+| `FCODE_SHELL_ALLOWLIST` | comma-separated extra allowlisted shell programs |
+| `FCODE_DENY_SHELL` | any value other than `0`/`false`/`no`/`off`/`allow` disables shell |
+| `FCODE_OTEL_PROMPT_CAPTURE` | opt-in prompt capture on `gen_ai.chat` spans |
+
+## Verify the install
+
+```bash
+fcode providers   # provider and credential readiness
+fcode models      # the strict allowlist and readiness dots
+fcode doctor      # data dir, daemon, credentials, sibling binaries
+```
+
+Readiness means a credential is present — not that a live request succeeded.
+For an opt-in live turn on a local server, no key needed:
+
+```bash
+fcode run --model ollama/llama3.2:3b \
+  "Read README.md and summarize the architecture in three bullets."
+```
+
+## Next steps
+
+- [CLI and TUI](CLI-and-TUI) — every command, flag, and key binding.
+- [Desktop App](Desktop-App) — the Tauri v2 workspace.
+- [Swarm Orchestration](Swarm-Orchestration) — plan, critic, workers, conflict bus.
+- [Providers and Models](Providers-and-Models) — catalog, presets, custom routes.
+- [Troubleshooting](Troubleshooting) — when something does not work.

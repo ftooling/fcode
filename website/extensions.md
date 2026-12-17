@@ -1,0 +1,261 @@
+# Extensions: MCP, Plugins, Skills
+
+Status: v1.0.0. fcode's extension surfaces are small and declarative: skills are
+markdown, plugins are a TOML manifest plus a command list, connectors are
+one-click templates into the MCP registry. Every remote install is pinned to a
+full 40-character commit SHA, so a mutable upstream cannot change what runs on
+the next launch.
+
+The CLI commands below are mirrored in the desktop **Settings** tab (`/skills`,
+`/plugins`, `/connectors`).
+
+## Skills
+
+A skill is a directory with a `SKILL.md` file. fcode discovers them in
+precedence order:
+
+| Scope | Root |
+|---|---|
+| workspace | `<workspace>/.agents/skills/<name>/SKILL.md` |
+| user | `~/.config/fcode/skills/<name>/SKILL.md` |
+
+The description shown in listings comes from the front matter `description:`
+field, falling back to the first `# ` heading within the first 40 lines.
+
+```bash
+fcode skills list                # discovered skills with scope and path
+fcode skills list --json
+fcode skills paths               # the roots being scanned
+```
+
+```bash
+# install a pinned skill into the user scope
+fcode skills install https://github.com/example/journal-summary-skill \
+  --pin 0123456789abcdef0123456789abcdef01234567
+
+# install into the current workspace instead
+fcode skills install https://github.com/example/journal-summary-skill \
+  --pin 0123456789abcdef0123456789abcdef01234567 --workspace
+```
+
+Rules:
+
+- the source must be an `https://` Git URL with no whitespace and no `..`;
+- `--pin` must be exactly 40 hexadecimal characters — branch and tag names are
+  rejected;
+- the repository must contain `SKILL.md` at its root, otherwise the install is
+  rolled back;
+- `.git` metadata is removed after checkout, so an update is a fresh pinned
+  install.
+
+With no skills present, `list` prints
+`no skills found · add .agents/skills/<name>/SKILL.md`.
+
+## Plugins — Cordis-inspired DI runtime
+
+A plugin is a directory containing an `fcode-plugin.toml` manifest:
+
+```toml
+name = "journal-summary"
+version = "1.0.0"
+description = "Draft a journal summary from the journal"
+capabilities = ["process", "files"]
+
+[[middlewares]]
+name = "log"
+description = "Log every command execution"
+
+[[commands]]
+name = "notes"
+description = "Run the journal-summary generator"
+executable = "generate-notes"    # bare program name, no path separators
+args = ["--from-journal"]
+```
+
+### Plugin manifest strict validation
+
+- `name` must match `[a-z0-9_-]` and fit in 1..=48 bytes
+- `capabilities` must be one of: `process`, `files`, `network`
+- command names must match `[a-z0-9-]`
+- executables must be bare program names — a path separator or `..` is rejected
+- manifest is capped at 256 KiB
+- `version` follows semver
+
+### Scope
+
+| Scope | Root |
+|---|---|
+| workspace | `<workspace>/.fcode/plugins/<name>/fcode-plugin.toml` |
+| user | `~/.config/fcode/plugins/<name>/fcode-plugin.toml` |
+
+Enabled state lives in `~/.config/fcode/plugins-enabled.json`. A plugin that is
+discovered but not enabled is listed as `off`. The empty state hint is
+`no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml`.
+
+### CLI commands
+
+```bash
+fcode plugins list                # name, scope, enabled flag, version, description
+fcode plugins list --json
+fcode plugins inspect journal-summary
+fcode plugins enable journal-summary
+fcode plugins disable journal-summary
+
+fcode plugins install https://github.com/example/fcode-plugin \
+  --pin 0123456789abcdef0123456789abcdef01234567 [--workspace]
+
+fcode plugins reload journal-summary
+fcode plugins create journal-summary  # scaffold a new plugin manifest
+```
+
+### 3 examples in `examples/plugins/`
+
+1. **journal-summary** — generates a summary from the journal
+2. **health-check** — runs `just ci` and reports process/exit code
+3. **stats** — summarizes repository statistics (commits, contributors, etc.)
+
+Each example includes an `fcode-plugin.toml`, at least one command, and a
+demonstration of `[[middlewares]]` for cross-cutting concerns.
+
+## Connectors
+
+Connectors are templates that write a validated MCP server entry into the daemon
+registry. Credentials are read from the environment at runtime; no secret is ever
+written into `mcp.json`.
+
+```bash
+fcode connectors list            # name, description, command, credential env
+fcode connectors list --json
+fcode connectors add github --scope global
+fcode connectors add tavily --scope project --project ~/repo
+
+# the same registry, from the MCP command group
+fcode mcp add-connector github --scope global
+```
+
+| Connector | Command | Credential |
+|---|---|---|
+| `github` | `npx -y @modelcontextprotocol/server-github` | `GITHUB_PERSONAL_ACCESS_TOKEN` |
+| `exa` | `npx -y exa-mcp-server` | `EXA_API_KEY` |
+| `tavily` | `npx -y tavily-mcp` | `TAVILY_API_KEY` |
+| `firecrawl` | `npx -y firecrawl-mcp` | `FIRECRAWL_API_KEY` |
+| `context7` | `npx -y @upstash/context7-mcp` | `CONTEXT7_API_KEY` |
+| `playwright` | `npx -y @playwright/mcp@latest` | none |
+| `sqlite` | `npx -y @modelcontextprotocol/server-sqlite` | none |
+| `postgres` | `npx -y @modelcontextprotocol/server-postgres` | `DATABASE_URL` |
+| `sentry` | `npx -y @sentry/mcp-server` | `SENTRY_AUTH_TOKEN` |
+| `linear` | `npx -y linear-mcp` | `LINEAR_API_KEY` |
+
+`scope` must be `global` or `project`; a project scope requires `--project`.
+Adding a connector that already exists replaces its entry.
+
+## MCP server
+
+```bash
+fcode mcp serve                 # stdio server (spawns fcode-mcp)
+fcode mcp list
+fcode mcp add local-tools --command /usr/local/bin/my-mcp --scope global
+fcode mcp add project-tools --command ./bin/mcp --scope project --project ~/repo
+fcode mcp toggle local-tools
+fcode mcp inspect local-tools
+fcode mcp remove local-tools
+```
+
+Configuration: `~/.local/share/fcode/mcp.json`.
+
+```json
+{
+  "servers": [
+    {
+      "name": "project-tools",
+      "command": "./bin/mcp",
+      "scope": "project",
+      "project": "/home/me/repo",
+      "enabled": true
+    }
+  ]
+}
+```
+
+### Remote MCP servers
+
+`fcode mcp add` also accepts a remote endpoint:
+
+```bash
+fcode mcp add remote-tools --url https://mcp.example.com/rpc --scope global
+```
+
+Remote servers run over Streamable HTTP/SSE behind the same network guards as
+the web tools: HTTPS only, same-origin validation, and private or IMDS
+addresses rejected before the first connection. A remote server that disappears
+is a visible tool error, never a silent skip.
+
+### Open raw config
+
+Every registry edit has a raw escape hatch. The desktop MCP and provider panels
+open the exact `mcp.json` or `providers.toml` behind them, `fcode mcp inspect`
+prints a stored entry as stored, and the CLI writes the same files the panels
+read. Saves are validated on write; a file that fails validation is refused and
+the last known-good registry stays live.
+
+The server itself (`crates/fcode-mcp`) is a real MCP `2026-07-28` server over
+stdio backed by the same policy engine as the daemon:
+
+| Tool | Purpose |
+|---|---|
+| `read` | read a file with `LINE#HASH` anchors |
+| `edit` | atomic anchored replace/delete/insert |
+| `search` | gitignore-aware path and content search |
+| `policy` | report workspace boundaries |
+| `tool_search` | session-local deferred tool discovery |
+| `worktree_create` / `worktree_list` / `worktree_remove` | managed worktrees |
+
+- Tool schemas are SHA-256 locked in `schema-lock.json`, validated at build and
+  test time; deferred tools unlock per MCP session, not globally.
+- Every path is canonicalized and confined to the workspace root; writes are
+  disabled in read-only mode.
+- OAuth resource metadata must be HTTPS and same-origin, and private/IMDS
+  addresses are rejected.
+- The stdio server never writes protocol noise to stdout.
+
+### Native presets
+
+`fcode mcp presets` lists five credential-free, workspace-scoped servers:
+`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`, and
+`fcode-diagnostics`. They run over stdio and the in-process `DuplexStream` and
+are covered by the SHA-256 schema lock. Install one with
+`fcode mcp install fcode-git`.
+
+::: warning What v1.0.0 ships
+The MCP **server** (stdio), remote MCP clients over validated HTTPS endpoints,
+native presets, the schema lock, the SSRF guard, the Cordis-inspired plugin DI
+runtime (`inject`/`provide`, `[[middlewares]]`, `[[commands]]`), and the
+management surface.
+:::
+
+## Workspaces
+
+```bash
+fcode workspaces list            # numbered recents with pin markers
+fcode workspaces list --json
+fcode workspaces add ~/work/fcode --pin
+fcode workspaces open 2          # by list index
+fcode workspaces open ~/work/other
+```
+
+Entries are canonicalized, deduplicated, most-recent first, and capped at 30.
+`open` launches the TUI in that workspace. State lives in
+`~/.config/fcode/workspaces.json`, and the desktop workspace menu reads the same
+file.
+
+## Editor integration
+
+```bash
+fcode acp --protocol 1          # Agent Client Protocol with the real engine
+fcode acp --protocol 2
+```
+
+There is no echo executor on the product path: each ACP session maps to a real
+fcode session with its own journal (`fcode-acp.sqlite3`), one foreground turn at
+a time, and cooperative cancellation. Details in
+[Open Standards](./standards.md).

@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+import { defineConfig } from 'vitepress'
+
+const description =
+  'fcode is a native Rust coding-agent harness: one event-sourced daemon, a Ratatui TUI, a Tauri v2 desktop app, a native swarm, and a strict multi-provider model allowlist.'
+
+const github = 'https://github.com/ftooling/fcode'
+const site = 'https://ftooling.dev/fcode'
+const rootSite = 'https://ftooling.dev'
+
+const structuredData = {
+  '@context': 'https://schema.org',
+  '@graph': [
+    {
+      '@type': 'SoftwareApplication',
+      name: 'fcode',
+      applicationCategory: 'DeveloperApplication',
+      operatingSystem: 'Windows, Linux, macOS',
+      description,
+      url: `${site}/`,
+      downloadUrl: `${site}/getting-started`,
+      softwareVersion: '1.0.0',
+      license: 'https://www.gnu.org/licenses/agpl-3.0.html',
+      offers: {
+        '@type': 'Offer',
+        price: '0',
+        priceCurrency: 'USD',
+      },
+      publisher: {
+        '@type': 'Organization',
+        name: 'ftooling',
+        url: rootSite,
+      },
+    },
+    {
+      '@type': 'Organization',
+      name: 'ftooling',
+      url: rootSite,
+      email: 'hello@ftooling.dev',
+      logo: `${site}/fcode-mark-on-dark.svg`,
+      sameAs: ['https://github.com/ftooling', github],
+    },
+  ],
+}
+
+export default defineConfig({
+  title: 'fcode',
+  description,
+  base: '/fcode/',
+  cleanUrls: true,
+  lastUpdated: false,
+  ignoreDeadLinks: false,
+  sitemap: {
+    hostname: `${site}/`,
+  },
+  head: [
+    ['link', { rel: 'icon', href: '/fcode/favicon.ico' }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/fcode/fcode-mark.svg' }],
+    ['link', { rel: 'canonical', href: `${site}/` }],
+    ['meta', { name: 'theme-color', content: '#0e0f11' }],
+    ['meta', { name: 'application-name', content: 'fcode' }],
+    ['meta', { name: 'author', content: 'ftooling' }],
+    ['meta', { name: 'robots', content: 'index, follow' }],
+    ['meta', { property: 'og:type', content: 'website' }],
+    ['meta', { property: 'og:site_name', content: 'fcode' }],
+    ['meta', { property: 'og:title', content: 'fcode · native coding-agent harness' }],
+    ['meta', { property: 'og:description', content: description }],
+    ['meta', { property: 'og:url', content: `${site}/` }],
+    ['meta', { property: 'og:image', content: `${site}/fcode-mark-on-dark.svg` }],
+    ['meta', { property: 'og:image:alt', content: 'fcode product mark' }],
+    ['meta', { name: 'twitter:card', content: 'summary' }],
+    ['meta', { name: 'twitter:title', content: 'fcode · native coding-agent harness' }],
+    ['meta', { name: 'twitter:description', content: description }],
+    ['meta', { name: 'twitter:image', content: `${site}/fcode-mark-on-dark.svg` }],
+    ['meta', { name: 'twitter:image:alt', content: 'fcode product mark' }],
+    ['script', { type: 'application/ld+json' }, JSON.stringify(structuredData)],
+  ],
+  markdown: {
+    lineNumbers: true,
+  },
+  themeConfig: {
+    logo: '/fcode-mark.svg',
+    siteTitle: 'fcode',
+    siteTitleString: 'fcode · native coding-agent harness',
+    nav: [
+      { text: 'Guide', link: '/getting-started' },
+      { text: 'CLI & TUI', link: '/cli-tui' },
+      { text: 'Desktop', link: '/desktop' },
+      { text: 'Swarm', link: '/swarm' },
+      {
+        text: 'Reference',
+        items: [
+          { text: 'Providers & Models', link: '/providers' },
+          { text: 'Extensions', link: '/extensions' },
+          { text: 'Memory', link: '/memory' },
+          { text: 'Security', link: '/security' },
+          { text: 'Benchmarks', link: '/benchmarks' },
+          { text: 'Open Standards', link: '/standards' },
+        ],
+      },
+      { text: 'v1.0.0', link: 'https://github.com/ftooling/fcode/releases' },
+    ],
+    sidebar: {
+      '/': [
+        {
+          text: 'Introduction',
+          collapsed: false,
+          items: [
+            { text: 'Overview', link: '/' },
+            { text: 'Getting Started', link: '/getting-started' },
+            { text: 'Harness Bridges', link: '/harness-bridges' },
+          ],
+        },
+        {
+          text: 'Clients',
+          collapsed: false,
+          items: [
+            { text: 'CLI & TUI', link: '/cli-tui' },
+            { text: 'Desktop App', link: '/desktop' },
+          ],
+        },
+        {
+          text: 'Runtime',
+          collapsed: false,
+          items: [
+            { text: 'Swarm Orchestration', link: '/swarm' },
+            { text: 'Providers & Models', link: '/providers' },
+            { text: 'Extensions: MCP, Plugins, Skills', link: '/extensions' },
+            { text: 'Memory', link: '/memory' },
+            { text: 'Security Model', link: '/security' },
+          ],
+        },
+        {
+          text: 'Reference',
+          collapsed: false,
+          items: [
+            { text: 'Benchmarks', link: '/benchmarks' },
+            { text: 'Open Standards', link: '/standards' },
+            { text: 'Contributing', link: '/contributing' },
+          ],
+        },
+      ],
+    },
+    search: {
+      provider: 'local',
+      options: {
+        detailedView: true,
+      },
+    },
+    socialLinks: [{ icon: 'github', link: github }],
+    outline: {
+      level: [2, 3],
+      label: 'On this page',
+    },
+    lastUpdatedText: 'Updated',
+    docFooter: {
+      prev: 'Previous',
+      next: 'Next',
+    },
+    darkModeSwitchLabel: 'Theme',
+    lightModeSwitchTitle: 'Switch to light theme',
+    darkModeSwitchTitle: 'Switch to dark theme',
+    sidebarMenuLabel: 'Menu',
+    returnToTopLabel: 'Return to top',
+    langMenuLabel: 'Change language',
+    externalLinkIcon: true,
+    footer: {
+      message: 'Native coding-agent harness · AGPL-3.0-or-later',
+      copyright: 'Copyright (C) 2026 Furkan Köykıran',
+    },
+  },
+})

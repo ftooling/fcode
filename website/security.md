@@ -1,0 +1,276 @@
+# Security Model
+
+This page describes boundaries that exist in the code of v1.0.0 — not
+aspirational controls. The full contract lives in
+[`docs/SECURITY_MODEL.md`](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
+
+## Trust boundaries
+
+```text
+untrusted:    model output, provider responses, repository content,
+              MCP tool schemas, fetched web pages, plugin manifests,
+              natural-language automation plans
+semi-trusted: local user, editor/ACP client, desktop webview
+trusted:      daemon process, journal, built-in allowlist, policy root
+```
+
+The model is **not** trusted to choose paths, commands, or models freely. Every
+side effect passes through a daemon-side gate. Path policy, shell allowlist and
+sandbox, SSRF checks, plugin capability checks, and automation planning all fail
+closed: a denied resolution or missing capability stops the operation rather than
+falling back to a weaker path.
+
+## Credentials
+
+- Keys come from environment variables (a preset's variable such as
+  `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, or a custom provider's env name).
+- `ApiKey` has a redacted `Debug` and no serialization.
+- Provider HTTP errors withhold the response body, so an upstream cannot echo a
+  credential into logs.
+- Shell child processes get a sanitized environment: variables containing
+  `API_KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `SSH_AUTH_SOCK`, or
+  `OPENCODE*` are removed.
+- `~/.config/fcode/secrets.env` is operator-owned mode `600`; product code never
+  reads it and it is never committed.
+- Multi-key isolation: every configured provider key is tracked as a secret and
+  redacted across logs, errors, journal excerpts, telemetry, and plugin output,
+  not only the key for the active route.
+- Provider, plugin, and automation configuration is isolated in fcode's
+  data/config directories outside `workspace/.fcode/`; repository files cannot
+  inject host configuration or read keys.
+
+## Model allowlist
+
+- Every provider carries an explicit model list; the policy is built at config
+  load and checked again before every request.
+- A denied model produces `ModelNotAllowed` before an HTTP request is built.
+- A custom provider cannot use a built-in provider name and must declare its own
+  explicit model list.
+- Presets register only with your own credential (or on loopback) and are
+  editable defaults, never a security boundary. `FCODE_DISABLE_PRESETS=1` turns
+  them off.
+- No silent fallback: a route change is an explicit `RouteChanged` event or a
+  user-visible error.
+
+## Cordis plugin capability sandbox
+
+Plugins run inside the `crates/fcode-plugin` Cordis dependency injection
+container:
+
+- Each plugin declares a capability manifest; only manifest-declared and
+  host-granted capabilities are injected.
+- Undeclared or ungranted capability access fails closed.
+- Plugin tools and hooks still pass the workspace path policy, shell boundary,
+  SSRF guard, session permission mode, and approval gate.
+- Plugin configuration and state live outside `workspace/.fcode/`; provider keys
+  are never injected into plugin context and remain redacted.
+
+## Natural-language automations
+
+Natural-language automation requests are planned into an explicit job spec before
+anything is registered:
+
+- The planner resolves and displays the proposed `cwd`; it must be an existing,
+  canonical directory inside an approved workspace root. Traversal, symlink
+  escapes, and canonicalization failures fail closed.
+- Registering, updating, or enabling an automation requires explicit user
+  approval; planning never silently schedules or executes work.
+- Scheduled runs still use the session permission mode and approval gate, and
+  malformed schedules or corrupt automation files fail closed.
+
+## Filesystem policy
+
+Every tool invocation carries the canonical session workspace. The dispatcher:
+
+1. builds a `Policy` for that root;
+2. resolves the target with `canonicalize` for existing paths — a denial fails
+   closed instead of falling back to an unresolved lexical path;
+3. lexically normalizes `..` against the root and rejects any traversal that
+   would leave it;
+4. rejects broken symlinks and symlink targets outside the root;
+5. performs the operation only after authorization.
+
+Writes are atomic and preserve CRLF. Tool output is bounded. Session workspaces
+must exist and be canonically resolvable.
+
+Regression tests cover `newdir/../../outside.txt` where `newdir` does not exist,
+absolute and relative traversal, symlink escapes, broken symlinks used as write
+escapes, and writes-disabled mode.
+
+## Session permission modes
+
+Each session carries one of four modes, held in `PermissionRegistry` and read or
+written through `GET`/`POST /api/v1/sessions/{id}/permission`. The dispatcher
+checks the mode after the swarm-role check and before it resolves any tool:
+
+| Mode | Read tools | `edit_file` / `write_file` | `run_command` / `project_diagnostics` |
+|---|---|---|---|
+| `ask` | allowed | **interactive approval** | **interactive approval** |
+| `plan` | allowed | denied | denied |
+| `auto-edit` | allowed | allowed | allowed |
+| `swarm-auto` | allowed | allowed | allowed |
+
+- The read tools are `read_file`, `search`, `web_fetch`, `docs_lookup`.
+- A session with no recorded mode defaults to `auto-edit`, so a daemon upgrade
+  never silently locks an in-flight workflow.
+- The API accepts `auto` / `auto_edit` for `auto-edit` and `swarm` /
+  `swarm_auto` for `swarm-auto`; anything else fails with
+  ``unknown permission mode `<value>` ``.
+- In `ask` mode the engine journals `ApprovalRequested` with the exact arguments
+  and waits for Allow once / Allow session / Deny. Deny journals a failed tool
+  completion and never calls the dispatcher. `plan` denials remain visible tool
+  errors the model can see; the turn continues.
+- The swarm read-only role check runs **first**, so a planner or critic session
+  marked read-only cannot write even if its mode is `auto-edit`.
+
+::: info Approval engine boundary
+`ask` is a real per-tool round trip: the engine journals `ApprovalRequested`,
+the session becomes `awaiting_approval`, and dispatch happens only after
+`ApprovalResolved`. HTTP and IPC resolve by id. Daemon restart durably denies
+orphaned requests. The permission mode and the approval are not a replacement for
+the sandbox; both still apply.
+:::
+
+## Shell
+
+`run_command` is deliberately restricted:
+
+- the program must be a **bare allowlisted name** (`cargo`, `rustc`, `git`,
+  `just`, `make`, `pnpm`, `npm`, `ls`, `cat`, `grep`, `rg`, `od`, `wc`, `diff`,
+  …);
+- absolute paths and workspace binaries are rejected;
+- direct interpreters (`bash`, `sh`, `cmd`, `powershell`, `python`, `node`,
+  `perl`, `ruby`, `php`) and network fetchers (`curl`, `wget`) are denied by
+  default;
+- `FCODE_SHELL_ALLOWLIST` extends the list explicitly (comma separated);
+- destructive patterns are rejected;
+- a hard 180-second timeout with `kill_on_drop`;
+- the child environment is sanitized;
+- on Linux the command runs through a `sandbox-exec` helper that applies a
+  Landlock ruleset restricting writes to the workspace and read-only system
+  roots;
+- on Windows and macOS shell **fails closed** until AppContainer/Seatbelt is
+  wired (a roadmap item);
+- `FCODE_DENY_SHELL` fails closed: any value other than `0`, `false`, `no`,
+  `off`, or `allow` disables shell.
+
+Cancellation is best-effort for an operation that has already started. An
+interrupted claim is closed as `indeterminate` and is never re-executed; a
+synchronous filesystem mutation may still have completed. The journal says the
+outcome is unknown rather than claiming the change was rolled back.
+
+::: warning Residual risk
+Allowlisted build tools (`cargo`, `pnpm`, `git`) can execute project-defined
+build scripts. Landlock limits filesystem writes but does not review code. Treat
+untrusted repositories as untrusted input and use a VM or container for
+adversarial code.
+:::
+
+## Web tools
+
+`web_fetch` and `docs_lookup` are read-only network tools behind an SSRF guard:
+
+- `https://` only; URLs with embedded credentials are rejected;
+- blocked hosts: `localhost`, `metadata*`, `instance-data*`, `*.local`,
+  `*.internal`, and blocked IP literals (loopback, link-local, private, IMDS);
+- DNS is resolved first, the addresses pass the shared guard, and the connection
+  is **pinned to the validated address**, so a later DNS answer cannot rebind the
+  request;
+- redirects are disabled; connect timeout 10 s, overall timeout 20 s;
+- the body is capped at 1 MiB and converted to Markdown for HTML;
+- `docs_lookup` only reaches `crates.io`, `docs.rs`, `registry.npmjs.org`,
+  `pypi.org`, and `api.github.com`, with package-name validation
+  (`owner/repo` for GitHub).
+
+Read-only swarm roles may call `read_file`, `search`, `web_fetch`, and
+`docs_lookup` — nothing else.
+
+## Read-only swarm roles
+
+`ReadOnlyRegistry` is session-keyed. Planner, critic, architect, scout, reviewer,
+and researcher sessions are marked read-only. The dispatcher uses an allowlist of
+`read_file`, `search`, `web_fetch`, and `docs_lookup`; every other tool is denied
+with a visible tool error the model can see. Coder and tester sessions may write,
+inside their worktree.
+
+## Swarm isolation
+
+- Workers can run in separate git worktrees.
+- File claims are keyed by repository-relative logical paths, normalized for
+  separators and `..`, so two worktrees editing the same declared file collide.
+- A conflict fails the challenger worker and emits `ConflictDetected`; there is
+  no automatic rollback.
+- Shared-workspace runs are serial. Undeclared paths discovered after execution
+  are reported, not rolled back; the conflict bus is per-run, not a distributed
+  transaction.
+- Worktrees are retained; fcode never auto-merges or force-removes dirty
+  worktrees.
+- Critic veto stops all workers.
+
+## Network
+
+- Provider redirects are disabled; TLS is rustls. Built-in providers require
+  HTTPS; custom providers allow HTTPS or loopback HTTP.
+- The desktop `add_custom_provider` command rejects private, link-local, and
+  metadata IP literals (other than loopback) and metadata-like hostnames.
+- MCP OAuth resource metadata is HTTPS, same-origin, and private/IMDS addresses
+  are blocked. Remote MCP servers pass the same same-origin and private-address
+  validation before the first connection.
+- The daemon HTTP API accepts loopback `Host` values only and rejects explicit
+  non-loopback `Origin` values. The daemon sends no permissive CORS header, so a
+  browser cannot read responses.
+- SSRF, filesystem-boundary, and shell policy failures all fail closed; DNS
+  validation is pinned to the request address and a denied canonicalization never
+  falls back to an unresolved lexical path.
+
+::: warning Residual risk
+The HTTP API is not token-authenticated. Run one daemon per user on a
+single-user machine, and do not expose port `8899` to a network.
+:::
+
+## Desktop boundary
+
+- The Tauri webview talks to a fixed loopback daemon URL; `daemon_get/post/delete`
+  accept only `/healthz` and `/api/v1/...` paths, and reject `..`, `://`, and
+  whitespace.
+- The PTY uses a fixed program (`powershell.exe` on Windows, `bash` elsewhere) in
+  a user-selected workspace; callers cannot inject a program path.
+- `set_workspace` canonicalizes an existing directory.
+- `list_files` uses a bounded ignore-aware walk and filters `.git`, `target`,
+  and `node_modules`.
+- Tauri custom commands are privileged even though the capability file only
+  grants `core:default`; the frontend is trusted code and the CSP must stay
+  tight.
+
+::: warning Residual risk
+An XSS in the webview could drive the custom commands, including the terminal.
+The frontend escapes all model and repository text before inserting it into the
+DOM; do not add unsanitized HTML.
+:::
+
+## Privacy
+
+Telemetry is local-first and opt-in, with nothing to undo afterwards:
+
+- Token usage and provider/model counters live in a local SQLite store
+  (`/usage` reads it); there is no default network exporter.
+- OTLP export and prompt/output capture (`FCODE_OTEL_PROMPT_CAPTURE`) are two
+  separate switches, both off by default and visible where you set them.
+- Every configured provider key is redacted from logs, spans, journal excerpts,
+  and stored telemetry.
+
+## Journal and IPC
+
+- One writer lock per journal, including symlink aliases.
+- IPC frames are capped at 4 MiB.
+- The Unix socket is created with mode `0600`; socket type and dev/ino are
+  checked before removal.
+- Windows named pipes rely on the default user security descriptor in v1.x; a
+  dedicated ACL is a roadmap item.
+- A crash never re-executes an orphaned tool side effect; the claim is closed as
+  failed.
+
+## Reporting a vulnerability
+
+See [`SECURITY.md`](https://github.com/ftooling/fcode/blob/main/SECURITY.md).
+Do not open a public issue — use GitHub Private Vulnerability Reporting.

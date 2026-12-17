@@ -1,0 +1,303 @@
+# fcode Plugin SDK
+
+Status: v1.0.0. Code: `crates/fcode-plugin`. Reference plugins:
+`examples/plugins/`.
+
+fcode ships a Cordis-inspired composable plugin runtime: a service registry with
+`inject`/`provide` dependency injection, a deterministic lifecycle, an
+`EffectScope` for teardown, a capability-scoped security manifest, pre/post-tool
+middlewares, and custom commands.
+
+---
+
+## 1. What a plugin is
+
+A plugin is a directory with a `fcode-plugin.toml` manifest at its root. The
+manifest declares:
+
+- who the plugin is (`name`, `version`, `description`);
+- what it may do (`capabilities`);
+- what it exposes to other plugins (`provide`);
+- what it needs from other plugins (`inject`);
+- how it intercepts tool calls (`[[middlewares]]`);
+- what commands it adds (`[[commands]]`).
+
+The host validates the manifest **before** the plugin ever runs: unknown
+capabilities, missing services, dependency cycles, and malformed commands are
+rejected at load time with a visible error, not discovered at call time.
+
+```text
+fcode-plugin.toml   manifest + capability grant
+src/                plugin implementation (register / start / ready / dispose)
+fcode plugins …     lifecycle and inspection CLI
+```
+
+---
+
+## 2. Quick start
+
+```bash
+fcode plugins create my-plugin
+fcode plugins inspect my-plugin
+fcode plugins enable my-plugin
+fcode plugins run my-plugin hello
+```
+
+`fcode plugins create <name>` scaffolds the manifest, the lifecycle entry
+points, and a sample command so the plugin loads immediately. `inspect` prints
+the parsed manifest, the granted capability set, the resolved `inject`/`provide`
+graph, and the registered middlewares and commands.
+
+---
+
+## 3. Manifest: `fcode-plugin.toml`
+
+```toml
+[plugin]
+name = "my-plugin"
+version = "0.1.0"
+description = "Example plugin"
+
+# Capabilities this plugin asks the host to grant.
+capabilities = ["tools.read", "commands.register"]
+
+# Services this plugin exposes to the registry.
+provide = ["my-plugin/greeting"]
+
+# Services this plugin requires; every one must exist before `register`.
+inject = ["fcode/statusline"]
+
+[[commands]]
+name = "hello"
+description = "Print a greeting through the plugin runtime."
+
+[[middlewares]]
+name = "guard-runs"
+hook = "post_tool"
+order = 10
+```
+
+### 3.1 `[plugin]`
+
+| Key | Type | Required | Meaning |
+|---|---|---|---|
+| `name` | string | yes | Unique kebab-case identifier. |
+| `version` | string | yes | Bounded semver-style version. |
+| `description` | string | no | Shown by `fcode plugins list` and `inspect`. |
+
+### 3.2 `capabilities`
+
+`capabilities` is a list of strings. Each entry is checked against the known
+capability set when the manifest is loaded; an unknown capability fails the
+load. Capabilities are the **only** authority a plugin gets — the runtime never
+infers extra rights from `inject` or from a service name.
+
+| Capability | Grants |
+|---|---|
+| `tools.read` | Observe read-only tool calls (file reads, search) in the middleware chain. |
+| `tools.edit` | Observe mutating tool calls (edit/write) in the middleware chain. |
+| `shell.run` | Observe `run_command` invocations. |
+| `commands.register` | Register entries through `[[commands]]`. |
+| `middlewares.register` | Register pre/post-tool middlewares. |
+| `statusline.render` | Contribute to the `fcode statusline` companion output. |
+| `journal.read` | Read the session journal projection. |
+| `memory.read` | Read workspace memory items. |
+| `web.fetch` | Observe guarded `web_fetch`/`docs_lookup` requests. |
+
+Rules:
+
+- the capability list is evaluated at load and again when a middleware or
+  command is invoked;
+- a denied capability is a visible error, never a silent no-op;
+- widening a capability is a manifest change and re-runs the full validation.
+
+### 3.3 `provide` and `inject`
+
+Plugins communicate only through the service registry:
+
+- **`provide = ["<plugin>/<service>"]`** publishes a service during `register`.
+- **`inject = ["<plugin>/<service>"]`** declares a dependency the plugin cannot
+  start without.
+
+The host builds a dependency DAG from these declarations:
+
+- a missing `inject` target fails `register` with the exact unmet service;
+- a cycle between plugins fails `register`; the DAG must be acyclic;
+- services are resolved once, at `start`, and are stable for the plugin's
+  lifetime.
+
+Two plugins never call each other directly; they meet at the registry, which
+keeps the graph inspectable by `fcode plugins inspect`.
+
+### 3.4 `[[middlewares]]`
+
+| Key | Type | Required | Meaning |
+|---|---|---|---|
+| `name` | string | yes | Unique middleware id. |
+| `hook` | `pre_tool` \| `post_tool` | yes | Runs before or after the dispatcher. |
+| `order` | integer | no | Ascending order within a hook; ties break by plugin name. |
+
+Semantics:
+
+- a **`pre_tool`** middleware sees the tool name and arguments before the
+  dispatcher runs and may **allow** or **deny** the call; a deny becomes a
+  normal failed `ToolCallCompleted` the model can see, exactly like the policy
+  gate;
+- a **`post_tool`** middleware sees the bounded result after completion;
+- middlewares never bypass the engine's write-ahead claim, the approval gate,
+  or the workspace policy; they can only tighten a decision;
+- a middleware panic is caught and treated as a denial for `pre_tool` and as a
+  no-op for `post_tool`;
+- a plugin without `middlewares.register` cannot install a middleware even if
+  it lists `[[middlewares]]` — the manifest check wins.
+
+### 3.5 `[[commands]]`
+
+| Key | Type | Required | Meaning |
+|---|---|---|---|
+| `name` | string | yes | Command name, unique across enabled plugins. |
+| `description` | string | no | Shown in `fcode plugins inspect`. |
+
+Commands run through `fcode plugins run <plugin> <command>` (CLI) and are
+listed by `fcode plugins inspect <plugin>`. A command inherits the plugin's
+capability grant and the same tool policy as any other host action; it cannot
+widen it.
+
+---
+
+## 4. Lifecycle
+
+```text
+register  ->  start  ->  ready  ->  (running)  ->  dispose
+```
+
+| Phase | Contract |
+|---|---|
+| `register` | Validate the manifest, publish `provide` services, resolve `inject`. Failure here means the plugin never starts. |
+| `start` | Open resources, wire middlewares and commands. |
+| `ready` | The plugin is visible to users and other plugins; `fcode plugins list` shows `ready`. |
+| `dispose` | Tear down everything the plugin created. Runs exactly once, even on shutdown or reload. |
+
+Determinism rules:
+
+- phases run in order, once, for every enabled plugin;
+- `fcode plugins reload` runs `dispose` then the full sequence again;
+- `EffectScope` owns every subscription, timer, and hook a plugin registered —
+  `dispose` ends the scope, so nothing leaks across a reload;
+- a failure in `start` or `ready` rolls back to `dispose` and marks the plugin
+  `failed` with the reason;
+- disabled plugins are parsed but never reach `register`.
+
+---
+
+## 5. CLI reference
+
+```bash
+fcode plugins list                       # name, version, state, capabilities
+fcode plugins create <name>              # scaffold manifest + lifecycle + command
+fcode plugins inspect <name>             # parsed manifest, grants, DI graph, hooks
+fcode plugins install <path-or-source>   # validate and copy into the plugin store
+fcode plugins enable <name>
+fcode plugins disable <name>
+fcode plugins reload <name>              # dispose + full lifecycle again
+fcode plugins run <name> <command>       # invoke a declared [[commands]] entry
+```
+
+Every command validates the manifest first; `install` never executes plugin
+code before the capability check passes.
+
+---
+
+## 6. Reference plugins
+
+Three plugins ship under `examples/plugins/`. They are the executable
+specification for the runtime. Read them before writing your own.
+
+### 6.1 `git-guard-plugin`
+
+Demonstrates **`pre_tool` middlewares and the deny path**.
+
+- Declares `tools.edit` and `shell.run` so it can observe writes and git
+  commands.
+- Installs a `pre_tool` middleware that inspects mutating calls and denies
+  actions that would violate repository hygiene (for example, a commit authored
+  under a non-maintainer identity or a staged secret pattern), returning a
+  visible tool error the model can react to.
+- Shows that a denial is a normal failed tool completion: the journal records
+  the attempt, the dispatcher is never reached, and no approval is skipped.
+
+```bash
+fcode plugins inspect git-guard-plugin
+fcode plugins enable git-guard-plugin
+```
+
+### 6.2 `pr-helper-plugin`
+
+Demonstrates **`[[commands]]` and `journal.read`**.
+
+- Registers a command that reads the session journal projection and drafts a
+  focused PR summary from the turn history.
+- Declares only the capabilities it needs (`commands.register`, `journal.read`);
+  it has no write or shell authority at all.
+- Shows command registration, description wiring, and invocation:
+
+```bash
+fcode plugins inspect pr-helper-plugin
+fcode plugins run pr-helper-plugin <command>
+```
+
+### 6.3 `custom-statusline-plugin`
+
+Demonstrates **`provide`/`inject` and `statusline.render`**.
+
+- Provides its own statusline service and injects the host `fcode/statusline`
+  service to compose with the built-in companion.
+- Renders extra session context into `fcode statusline` output.
+- Shows `EffectScope` hygiene: the render subscription is owned by the scope
+  and disappears on `dispose`/`reload`.
+
+```bash
+fcode statusline
+fcode plugins reload custom-statusline-plugin
+fcode statusline   # output returns to the built-in renderer after disable
+```
+
+---
+
+## 7. Security boundaries
+
+- Capabilities are declared, granted, and re-checked; nothing is implicit.
+- Middlewares can only tighten a decision. They cannot approve what the
+  approval gate would ask about, bypass the workspace path policy, or widen the
+  shell allowlist.
+- Plugin commands run under the same tool policy as the rest of the host.
+- A manifest with an unknown capability, a duplicate command, a DI cycle, or a
+  missing service fails closed at load.
+- Plugins are part of the same trust boundary as the desktop frontend: treat
+  third-party manifests like third-party code and review them before
+  `fcode plugins install`.
+
+See [SECURITY_MODEL.md](SECURITY_MODEL.md) and
+[ADR-0009](adr/0009-cordis-plugin-architecture.md).
+
+---
+
+## 8. Checklist for a new plugin
+
+1. `fcode plugins create <name>`.
+2. Declare the smallest `capabilities` set that works.
+3. Publish `provide` services and declare `inject` dependencies; keep the DAG
+   acyclic.
+4. Implement `register`/`start`/`ready`/`dispose`; put every subscription in an
+   `EffectScope`.
+5. Add `[[middlewares]]` only where they tighten behavior, and `[[commands]]`
+   for user-facing actions.
+6. Run `fcode plugins inspect <name>` until the graph is what you expect, then
+   `just ci`.
+
+Every source file carries:
+
+```rust
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+```

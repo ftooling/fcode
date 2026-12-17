@@ -1,0 +1,59 @@
+# Open standards
+
+Status: v1.0.0. fcode implements these standards directly. The “Status” column
+distinguishes shipped behavior from boundaries that intentionally fail closed.
+
+| Standard | Version / profile | Status | Where |
+|---|---|---|---|
+| Model Context Protocol | `2026-07-28` | Shipped over stdio, Streamable HTTP / SSE (with SSRF guard), and in-process `DuplexStream`; SHA-256 schema lock and deferred tool search | `crates/fcode-mcp`, `rmcp 3.14` |
+| Agent Client Protocol | ACP v1 and v2 | Shipped over stdio with cancellation and session lifecycle | `crates/fcode-acp` |
+| OpenTelemetry GenAI | `gen_ai.*` semantic conventions | Local SQLite `TelemetryStore` with `/usage`; OTLP export is opt-in and off by default; secrets and all configured provider keys are redacted | `crates/fcode-core/src/telemetry.rs` |
+| Cordis plugin DI | Capability-manifest plugin container | Shipped; plugins receive only declared, granted capabilities behind the tool/network/path gates | `crates/fcode-plugin` |
+| Hermes Harness-Bench | 7-task harness suite | `7/7 (100.0%)` in the v1.0.0 benchmark run | `crates/fcode-bench`, `benchmarks/harness-bench-v1.0.0.json` |
+| Date and time | `jiff` 1.x | Shipped for all timestamps; `chrono` is banned by `deny.toml` | workspace `Cargo.lock` |
+| Synchronized terminal output | DECSET 2026 | Shipped in every TUI frame, including the exit guard | `crates/fcode-tui` |
+| OpenAPI | 3.1 document | Served at `/openapi.json` with `utoipa` | `crates/fcode-daemon/src/http.rs` |
+| JSON Schema | 2020-12 | Tool input schemas and protocol payloads | `crates/fcode-protocol`, `schemars` |
+| CoALA memory | Working, episodic, semantic, procedural layers | Shipped with an append-only oplog and frozen snapshots | `crates/fcode-memory` |
+| XDG Base Directory | `XDG_DATA_HOME` / XDG config defaults | Shipped; `FCODE_DATA_DIR` and `FCODE_CONFIG_DIR` override | daemon and extensions |
+| Windows Known Folders | `%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%` | Shipped for data, config, and installer paths | installer and scripts |
+| Landlock | Linux ABI via the sandbox helper | Shipped when the helper and kernel support it; shell fails closed otherwise | `crates/fcode-tools/src/sandbox.rs` |
+| macOS Seatbelt | `sandbox_init` profile | Not wired; shell fails closed on macOS | explicit boundary |
+| Windows AppContainer | Restricted token / AppContainer | Not wired; shell fails closed on Windows | explicit boundary |
+| JSON-RPC | 2.0 | Shipped for ACP and MCP transports | `fcode-acp`, `rmcp` |
+| OAuth | 2.1 PKCE with same-origin `resource_metadata` | Guarded and tested for validated remote MCP metadata | `crates/fcode-mcp/src/ssrf.rs` |
+
+## Security posture
+
+- Every mutating tool call passes the workspace path policy and the session
+  permission mode.
+- `web_fetch` and `docs_lookup` require HTTPS, reject credentials, block
+  metadata/private/loopback addresses, validate DNS answers, and pin the
+  validated address for the request. Redirects are disabled.
+- MCP tool schemas are SHA-256 locked; rug-pull changes fail the lock check.
+- The built-in provider allowlist is a request gate, not only a UI filter.
+
+## Compatibility notes
+
+- Windows and macOS currently fail shell execution closed because AppContainer
+  and Seatbelt are not wired. File edits, the TUI, MCP, ACP, and the desktop app
+  continue to work; the terminal drawer uses `portable-pty` directly.
+- `chrono` is denied by `deny.toml`; all timestamps use `jiff` 1.x.
+- Telemetry is stored locally in SQLite (`TelemetryStore`) and exposed through
+  `/usage`; OTLP export is opt-in and disabled unless explicitly configured.
+- Cordis plugins run with a capability manifest; the NL automation planner
+  requires explicit approval and keeps `cwd` inside approved workspace roots.
+
+## Verified v1.0.0 baseline
+
+From `benchmarks/results-v1.0.0.json` and `benchmarks/harness-bench-v1.0.0.json` (2026-12-17):
+
+| Measurement | Result |
+|---|---|
+| `fcode --version` | `3.39 ms` |
+| `fcode --help` | `3.21 ms` |
+| `opencode --version` | `222.06 ms` |
+| Edit throughput | `4,085 edits/s` |
+| MCP `DuplexStream` | `0.77 ms` |
+| Hybrid memory | `4.33 ms` |
+| Hermes Harness-Bench | `7/7 (100.0%)` |

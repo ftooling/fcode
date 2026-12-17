@@ -1,0 +1,390 @@
+# fcode Architecture
+
+Status: v1.0.0. Covers capability routing, key pools, plugin runtime, automation
+routines, telemetry, and full EN/TR i18n.
+Scope: the native Rust engine, provider runtime, swarm, clients, and security
+boundaries that exist in this repository.
+
+---
+
+## 1. Design
+
+fcode separates four concerns that chat-style agents usually blur:
+
+1. **Intent and control** — user prompts, slash commands, model switches,
+   branching, cancellation.
+2. **Durable truth** — an append-only session journal and projections.
+3. **Capability execution** — provider inference, repository tools, shell,
+   worktrees, MCP/ACP boundaries.
+4. **Presentation** — TUI and desktop clients that replay the same journal.
+
+The daemon is the only journal writer. Clients never own a second history. A
+tool cannot run without a write-ahead claim. A provider cannot bypass the model
+allowlist. A swarm worker cannot silently accept a conflicting declared write; worktree workers are isolated, shared-workspace workers are serialized, and post-execution conflicts are reported rather than rolled back.
+
+---
+
+## 2. Workspace map
+
+| Crate | Responsibility |
+|---|---|
+| `fcode-protocol` | Session/event/IPC schema, IDs, frame limits, JSON schema |
+| `fcode-provider` | OpenAI-compatible, Anthropic Messages, Gemini native, and OpenAI Responses adapters, SSE merge, allowlist, governor, `KeyPool`, `config_store`, capability registry |
+| `fcode-core` | Event-sourced engine, turn ownership, agent loop, claims, recovery, OTel |
+| `fcode-tools` | LINE#HASH edits, nucleo search, gix worktrees, path policy, Landlock |
+| `fcode-memory` | SQLite WAL journal, FTS5, sqlite-vec, RRF, CoALA, snapshots, `TelemetryStore` |
+| `fcode-swarm` | Swarm events, orchestrator, plan/critic gate, file-lock bus, capability `router` |
+| `fcode-mcp` | MCP server, schema SHA-256 lock, SSRF guard, policy tools |
+| `fcode-acp` | ACP v1/v2 protocol server |
+| `fcode-daemon` | HTTP/IPC daemon, real provider runtime, dispatcher, scheduler, automation routines, CLI |
+| `fcode-tui` | Ratatui client, reducers, swarm panel, snapshots |
+| `fcode-brand` | Brand tokens, wordmark, mascot assets, installer theme |
+| `fcode-plugin` | Cordis-style dependency-injection runtime for extensions |
+| `fcode-bench` | Hermes Harness-Bench scenarios and JSON report |
+| `apps/desktop` | Tauri v2 bridge and TypeScript multi-panel workspace |
+
+Dependency direction is acyclic:
+
+```text
+protocol <- memory <- core <- daemon -> provider
+                     ^         ^  ^
+                     |         |  +-> swarm
+                     |         +----> tools
+                     +--------------> mcp / acp
+tui -> (HTTP/SSE only, no direct journal access)
+desktop -> (HTTP/SSE through Tauri commands only)
+```
+
+---
+
+## 3. Event-sourced engine
+
+### Journal
+
+- One SQLite database per daemon (`fcode.sqlite3` by default).
+- WAL mode, `synchronous=NORMAL`, foreign keys, exclusive writer lock.
+- `sessions` projection plus an append-only `events` table.
+- Each session has a strictly increasing `seq`, starting at 1.
+- Every transition is appended in one transaction with its projection update.
+- Event kinds are additively tagged JSON. v1.0 added `SessionBranched`,
+  `ModelChanged`, and `parent_id`; older journals remain readable.
+
+### Turn ownership
+
+- `begin_prompt` validates prompt size, session status, and duplicate turn ids,
+  then reserves the session's foreground slot.
+- `run_ticket` spawns an engine-owned task. Dropping the caller's future does not
+  abandon the turn; cancellation is explicit.
+- A cancellation gate races the provider step. A terminal transition is claimed
+  under the same lock as `end_session`, so `SessionEnded` is always last.
+
+### Agent loop
+
+`SessionEngine::run_turn` owns the loop:
+
+```text
+user event
+  -> provider.step(request)
+  -> if final text: AssistantMessage
+  -> else for each tool call:
+       claim ToolCallRequested (provider call id + reasoning preserved)
+       dispatch through policy gate
+       append ToolCallCompleted (bounded output, duration)
+       append assistant/tool turns to the provider context
+  -> next step
+```
+
+`MAX_AGENT_STEPS = 16` is the circuit breaker. Intermediate assistant text and
+reasoning are kept in the tool context. A failed tool is fed back to the model
+as a correctable result, not silently retried.
+
+### History replay
+
+`load_history` reconstructs user, assistant, tool-request, and tool-result turns
+from the journal. Consecutive tool requests are grouped into one assistant turn
+so upstream tool-call ids and reasoning survive a daemon restart.
+
+### Recovery
+
+- Startup reopens stale `active`/`awaiting_approval` sessions with
+  `SessionResumed`.
+- Unmatched tool claims are closed with one `ToolCallCompleted { ok: false }`
+  per claim. The engine never re-executes an orphaned side effect.
+- A symlinked journal alias cannot bypass the exclusive writer lock.
+
+---
+
+## 3.1 Approval gate
+
+- `fcode-core::ApprovalGate` classifies a claimed mutating tool and supplies a
+  prompt; the engine appends `ApprovalRequested { turn_id, approval_id, kind,
+  summary, arguments }` and sets `awaiting_approval`.
+- The daemon `ApprovalBroker` binds the id to a one-shot decision. HTTP
+  `POST /api/v1/sessions/{id}/approvals` and IPC `ResolveApproval` resolve it.
+- The engine appends `ApprovalResolved` before dispatch. Deny journals a failed
+  `ToolCallCompleted` and never calls the dispatcher. Allow-session marks the
+  session so later mutations skip the prompt.
+- Recovery appends a durable Deny for every orphaned request. The UI card is
+  therefore a projection of the journal, never local authority.
+
+## 3.2 Client module boundaries
+
+- `fcode-tui/src/app` separates `state`, `render`, `overlays`, `commands`,
+  `mascot`, `animation`, and `input`. State reducers are tested without a
+  terminal; the event loop uses a bounded 64-frame channel. The crate is further
+  split into focused modules rather than one monolithic file.
+- `fcode-core/src/engine` is modularized into the loop, claims, approvals,
+  recovery, and history boundaries behind the same `SessionEngine` surface.
+- `apps/desktop/src` separates `state/types`, `lib/format`, `lib/i18n`,
+  `components/{brand,working,approval,swarm,diff,settings,project-tree}`, and
+  `styles/{tokens,base,layout,components,animations}`. `main.ts` is the event
+  orchestrator; the inspector is a closed-by-default drawer.
+- UI copy ships complete EN and TR translations (100% key coverage in both
+  locales); no user-facing string falls back to a hard-coded English literal.
+
+## 3.3 Plugin runtime
+
+`fcode-plugin` is a Cordis-style dependency-injection runtime for extensions. A
+plugin declares the services it consumes and provides; the container resolves
+them at load time and rejects missing or cyclic dependencies before activation.
+Plugins run in-process under the same policy boundary as built-in code: they do
+not receive a policy bypass, a second journal, or a shell escape. A plugin failure
+is isolated to its activation and cannot abort the daemon.
+
+## 4. Provider runtime
+
+### Provider access
+
+Built-in routes are gated by the static allowlist in
+`crates/fcode-provider/src/policy.rs` (summary: `docs/PROVIDER_MATRIX.md`); a
+built-in request passes `ModelPolicy::authorize` before an HTTP request is
+built. Every other provider reaches fcode through the 24 presets, the embedded
+models.dev catalog (`fcode providers add <id>`), or a custom `providers.toml`
+entry. All four wire dialects are supported: `openai_chat`, `openai_responses`,
+`anthropic_messages`, and `gemini_native`.
+
+### Request path
+
+1. Parse `provider/model` (a `#variant` label is stripped before the wire call).
+2. Authorize against the built-in allowlist or the custom provider's explicit
+   list. Failure is `ModelNotAllowed` before any HTTP request.
+3. Acquire the provider governor/rate limit for the request class.
+4. Select a credential from the provider `KeyPool` using the configured strategy
+   (`round_robin`, `priority_failover`, or `least_used`) and skip keys in
+   cooldown.
+5. Build a `ChatRequest` with the agent tools and `stream: true`, then encode it
+   through the route's dialect driver (`OpenAiChatDriver` or `DialectDriver` for
+   Responses, Anthropic Messages, and Gemini native).
+6. Send through a rustls `reqwest` transport with redirects disabled.
+7. Decode JSON or merge SSE. Preserve `reasoning_content`, including
+   empty-but-present values, and assemble fragmented tool calls.
+8. Return one `ModelStep` to the engine. No tool executes in the provider layer.
+
+The OpenAI-compatible adapter tolerates `tool_calls: null`, usage-only
+`choices: []` frames, null `role`, repeated complete argument fragments, JSON
+fallback for an SSE request, and named error events or truncated streams
+(rejected, not partially committed).
+
+### Custom providers
+
+`providers.toml` defines `base_url`, `api_key_env`, `wire`, `chat_models`, and
+`image_models`. The config is validated at load time; built-in providers cannot
+be redefined or widened by a custom policy. HTTPS is required except for
+loopback HTTP.
+
+### Credentials
+
+Keys are read from the environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`GEMINI_API_KEY`, or a custom provider's env name). A missing key fails the
+request visibly. `ApiKey` has a redacted `Debug` and no `Serialize`.
+
+### Key pools
+
+`fcode_provider::KeyPool` rotates multiple keys for one provider without changing
+the route. Strategies are `round_robin`, `priority_failover` (ordered fallback to
+the next key), and `least_used` (fewest in-flight/recent uses first). A key that
+fails a retryable request enters a cooldown and is skipped until the cooldown
+expires. Rotation is observable; it never hides a provider outage or silently
+changes the model.
+
+### Capability registry
+
+Every allowlisted route carries declared capabilities (chat, tools, reasoning,
+image, context budget). The registry is the source of truth for `/api/v1/models`,
+the desktop selector, and swarm routing. A route that claims a capability without
+the matching wire support is rejected at config load, not at request time.
+
+### Config store
+
+`fcode_provider::config_store` owns `~/.config/fcode/{providers,workspaces,settings}.toml`.
+Provider, workspace, and settings state lives in the user config directory only;
+fcode writes no `workspace/.fcode/` config clutter. `FCODE_PROVIDERS_FILE` can
+override the provider file, and the desktop Settings panel writes through a
+validated Tauri command.
+
+---
+
+## 5. Tools and policy
+
+The daemon's `WorkspaceDispatcher` implements the engine's `ToolDispatcher`:
+
+| Tool | Contract |
+|---|---|
+| `read_file` | UTF-8 file + `LINE#HASH` anchors; optional line range |
+| `search` | nucleo/gitignore-aware path and content search |
+| `edit_file` | atomic replace/delete/insert_after anchored by line + 4-char hash |
+| `write_file` | create/replace a workspace file |
+| `run_command` | policy-gated program + args, workspace cwd, 180 s timeout |
+
+Every invocation carries the canonical session `cwd`. The dispatcher builds a
+fresh `Policy` for that root, canonicalizes the target, and rejects escapes.
+Writes are atomic and preserve CRLF. Shell output and tool output are bounded.
+
+`ReadOnlyRegistry` marks planner/critic/scout/reviewer/researcher sessions.
+Those sessions may read and search but cannot write or shell; the denial is a
+normal tool error the model can see.
+
+---
+
+## 6. Swarm
+
+Detailed contract: [`SWARM.md`](SWARM.md).
+
+```text
+SwarmEngine
+  orchestrator (no model call)
+    -> planner session (explicit plan JSON)
+    -> critic session (explicit approve/revise JSON)
+         approve -> workers
+         revise  -> fail closed
+    -> parallel workers (semaphore cap)
+         each in an isolated worktree when available
+         logical file claims through FileLockBus
+         conflict -> worker fails, event emitted
+    -> RunCompleted / RunFailed
+```
+
+Every agent is an ordinary engine session, so its tool calls are journaled with
+write-ahead claims. Swarm-level events are separate, replayable, and streamed to
+clients over SSE and poll.
+
+A primary critic failure can use an explicit `critic_fallback` route. This is
+never silent: `RouteChanged { from, to, reason }` is emitted before the fallback
+runs.
+
+`fcode-swarm::router` selects a worker/critic route from the capability registry
+(required tools, reasoning, context budget) plus availability and key-pool
+health. The router only chooses among allowlisted routes; a route change is
+surfaced as `RouteChanged`, and the orchestrator never substitutes a route
+silently.
+
+Worktrees are retained after a run. fcode never auto-merges or force-deletes a
+dirty worker worktree.
+
+---
+
+## 7. Daemon transports
+
+### HTTP
+
+- `GET /healthz`
+- sessions: list, create, snapshot, events, prompt, cancel, end, model switch,
+  branch
+- `GET /api/v1/sessions/{id}/stream` — SSE replay + live events
+- swarms: start, list, view, events, stream
+- models, providers
+- memory: list, remember, search, oplog, delete
+- schedules: list, add, remove, toggle
+- MCP: list, add, remove, toggle
+- `GET /openapi.json`
+
+SSE streams subscribe before reading replay history, deduplicate by sequence,
+and emit a `lag` event if the broadcast buffer overflowed.
+
+### IPC
+
+UDS (Unix) or Named Pipe (Windows), newline-delimited JSON, a mandatory versioned
+hello, bounded frames, and the same engine notifications as HTTP.
+
+### Desktop bridge
+
+Tauri commands allowlist loopback `/api/v1` paths only. The webview never chooses
+a host or scheme. The PTY is a fixed shell (`powershell.exe` on Windows, `bash`
+elsewhere) launched in the selected workspace.
+
+---
+
+## 8. Memory
+
+- SQLite WAL is the same database as the journal.
+- FTS5 indexes user/assistant/tool/error text.
+- `sqlite-vec` stores 384-dimensional embeddings; RRF fuses FTS and vector ranks.
+- CoALA layers: working, episodic, semantic, procedural.
+- Memory items have an append-only oplog and frozen snapshots.
+- `/memory` exposes remember/search/list/prune; the desktop shows items and
+  search results.
+
+Embedding generation is a separate concern; the store accepts vectors and
+performs hybrid retrieval without a Python dependency.
+
+---
+
+## 9. Scheduling
+
+Five-field UTC cron with `*`, lists, ranges, and steps. `last_run` is persisted
+before a job starts, so a restart or slow turn cannot double-fire the same
+minute. Malformed jobs are skipped, never guessed. The daemon owns the loop; the
+CLI and desktop edit the same durable file through the API.
+
+`fcode_daemon::schedule::AutomationRoutine` adds durable automation routines on
+top of cron: a routine stores its objective, workspace, route, and cadence. A
+natural-language planner converts a requested cadence and objective into the
+routine fields and shows the resolved schedule before it is saved. The planner
+does not invent permissions or widen the workspace; an unparseable cadence fails
+closed instead of guessing.
+
+---
+
+## 10. Observability
+
+- `gen_ai.chat` spans carry provider, model, conversation, turn, usage, and
+  opt-in prompt/output capture (`FCODE_OTEL_PROMPT_CAPTURE`).
+- The engine emits one span per turn; tool events are journaled.
+- `fcode_memory::TelemetryStore` persists turn, provider, tool, and latency
+  telemetry for the TUI/desktop and benchmark reports, with a bounded retention
+  window.
+- OTLP export is opt-in and disabled by default. When enabled it uses the same
+  sanitized span fields; credentials and prompt/output captures are only sent
+  when the operator opted in.
+- Daemon errors are sanitized and never echo credentials.
+- Swarm and session events are the primary client-visible observability surface.
+
+---
+
+## 11. Failure domains
+
+| Failure | Behavior |
+|---|---|
+| Provider 429/502/503 | bounded retry/governor; visible error; no silent model swap |
+| Malformed SSE | `InvalidResponse`; no partial answer committed |
+| Backend panic | caught; turn ends with journaled `Error`; session returns idle |
+| Tool panic | caught; failed `ToolCallCompleted`; model can correct |
+| Client disconnect | turn continues; journal is authoritative |
+| Daemon restart | stale turns healed; orphan claims closed exactly once |
+| Worker conflict | worker fails; conflict event; declared writes are protected, post-execution paths are reported |
+| Critic unavailable | explicit fallback event, or run fails |
+| Workspace escape | policy error; no write |
+| Corrupt schedule | scheduler fails closed for that job |
+
+---
+
+## 12. Non-goals
+
+- Auto-merging swarm worktrees.
+- Multi-writer journals or distributed consensus.
+- A hosted control plane.
+- Python/LiteLLM runtime paths.
+- Silent fallback between providers.
+- Token-level streaming or external MCP invocation in the v1.0.0 engine.
+
+The next milestones are in [`ROADMAP.md`](ROADMAP.md).
