@@ -147,7 +147,7 @@ jobs:
       matrix:
         include:
           - arch: aarch64
-            runner: macos-14
+            runner: macos-latest
             triple: aarch64-apple-darwin
           - arch: x86_64
             runner: macos-15-intel
