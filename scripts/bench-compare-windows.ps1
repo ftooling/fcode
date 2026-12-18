@@ -19,8 +19,8 @@ $out = if ([string]::IsNullOrWhiteSpace($OutPath)) {
 } else {
   Join-Path $root $OutPath
 }
-$bin = $BinDir
-if (-not (Test-Path "$bin\fcode.exe")) { throw "missing $bin\fcode.exe; run cargo build --release or just stage-win" }
+if (-not (Test-Path "$BinDir\fcode.exe")) { throw "missing $BinDir\fcode.exe; run cargo build --release or just stage-win" }
+$bin = (Resolve-Path $BinDir).Path
 
 function Scrub-UserProfile([string]$PathValue) {
   if (-not [string]::IsNullOrEmpty($origHome) -and $PathValue.StartsWith($origHome, [System.StringComparison]::OrdinalIgnoreCase)) {
