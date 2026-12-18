@@ -36,11 +36,17 @@ jobs:
 
       - name: Install benchmark tools
         shell: bash
-        run: | # zizmor: ignore[adhoc-packages]
+        run: |
+          set -euo pipefail
           cargo install hyperfine --locked
           mkdir -p "$RUNNER_TEMP/opencode"
-          npm install --no-save --ignore-scripts --prefix "$RUNNER_TEMP/opencode" opencode-ai@1.19.6 >/dev/null 2>&1 || true
-          echo "$RUNNER_TEMP/opencode/node_modules/.bin" >> "$GITHUB_PATH"
+          curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v2.6.4/opencode-linux-x64.tar.gz" -o "$RUNNER_TEMP/opencode.tar.gz"
+          echo "df2551f1e95cb7f2a2582643303693faf09d0cda16689d5f9f7b1ff380bdd170  $RUNNER_TEMP/opencode.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/opencode.tar.gz" -C "$RUNNER_TEMP/opencode"
+          find "$RUNNER_TEMP/opencode" -maxdepth 2 -type f -name opencode -exec mv {} "$RUNNER_TEMP/opencode/opencode" \;
+          chmod +x "$RUNNER_TEMP/opencode/opencode"
+          "$RUNNER_TEMP/opencode/opencode" --version
+          echo "$RUNNER_TEMP/opencode" >> "$GITHUB_PATH"
 
       - name: Build release binaries
         run: cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp -p fcode-bench
@@ -77,12 +83,17 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
 
-      - name: Install optional comparison CLI
+      - name: Install pinned comparison binary
         shell: bash
-        run: | # zizmor: ignore[adhoc-packages]
+        run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/opencode"
-          npm install --no-save --ignore-scripts --prefix "$RUNNER_TEMP/opencode" opencode-ai@1.19.6 >/dev/null 2>&1 || true
-          echo "$RUNNER_TEMP/opencode/node_modules/.bin" >> "$GITHUB_PATH"
+          curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v2.6.4/opencode-windows-x64.zip" -o "$RUNNER_TEMP/opencode.zip"
+          echo "7c4144022253c815081f220c9a41ec1dd0177f731b3c82a433d581aea9d7b760  $RUNNER_TEMP/opencode.zip" | sha256sum -c -
+          7z x -y "-o$RUNNER_TEMP/opencode" "$RUNNER_TEMP/opencode.zip" >/dev/null
+          find "$RUNNER_TEMP/opencode" -maxdepth 2 -type f -name 'opencode.exe' -exec mv {} "$RUNNER_TEMP/opencode/opencode.exe" \;
+          "$RUNNER_TEMP/opencode/opencode.exe" --version
+          echo "$RUNNER_TEMP/opencode" >> "$GITHUB_PATH"
 
       - name: Build Windows release binaries
         shell: bash

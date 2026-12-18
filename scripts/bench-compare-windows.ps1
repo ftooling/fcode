@@ -77,10 +77,22 @@ try {
   }
 
   $competitors = @{}
+  $opencodeBin = $null
   foreach ($tool in @("opencode", "claude", "codex", "cline", "continue", "zed", "aider")) {
-    $found = Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue
-    if ($found) {
-      $competitors[$tool] = @{ installed = $true; path = (Scrub-UserProfile $found.Source); version = (& $found.Source --version 2>$null | Select-Object -First 1) }
+    $found = Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found -and $found.Source) {
+      $ver = $null
+      try { $ver = (& $found.Source --version 2>$null | Select-Object -First 1) } catch { $ver = $null }
+      if ($ver) {
+        $entry = @{ installed = $true; path = (Scrub-UserProfile $found.Source); version = [string]$ver }
+        if ($tool -eq "opencode" -and (Test-Path $found.Source)) {
+          $opencodeBin = $found.Source
+          $entry.binary_bytes = (Get-Item $found.Source).Length
+        }
+        $competitors[$tool] = $entry
+      } else {
+        $competitors[$tool] = @{ installed = $false }
+      }
     } else {
       $competitors[$tool] = @{ installed = $false }
     }
@@ -89,6 +101,15 @@ try {
   $fcode = Measure-CommandMedian "$bin\fcode.exe" @("--version")
   $help = Measure-CommandMedian "$bin\fcode.exe" @("--help")
   $doctor = Measure-CommandMedian "$bin\fcode.exe" @("doctor")
+  $startupMap = [ordered]@{
+    "fcode --version" = $fcode
+    "fcode --help" = $help
+    "fcode doctor" = $doctor
+  }
+  if ($opencodeBin) {
+    $startupMap["opencode --version"] = Measure-CommandMedian $opencodeBin @("--version")
+    $startupMap["opencode --help"] = Measure-CommandMedian $opencodeBin @("--help")
+  }
   New-Item -ItemType Directory -Force -Path $isolatedRoot | Out-Null
   $benchWs = Join-Path $isolatedRoot "workspace"
   New-Item -ItemType Directory -Force -Path $benchWs | Out-Null
@@ -116,11 +137,7 @@ try {
     commit = $commit
     environment = @{ os = $os; cpu = $cpu; memory_gib = $memory; powershell = $PSVersionTable.PSVersion.ToString() }
     competitors = $competitors
-    startup = @{
-      "fcode --version" = $fcode
-      "fcode --help" = $help
-      "fcode doctor" = $doctor
-    }
+    startup = $startupMap
     fcode_binary_bytes = @{
       fcode = (Get-Item "$bin\fcode.exe").Length
       daemon = (Get-Item "$bin\fcode-daemon.exe").Length

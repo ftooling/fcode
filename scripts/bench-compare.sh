@@ -55,19 +55,24 @@ competitors_json='{}'
 has_opencode=false
 extra_path="$root/target/release"
 if opencode_path="$(type -P opencode 2>/dev/null)" && [ -n "$opencode_path" ]; then
-  has_opencode=true
-  extra_path="$extra_path:$(dirname "$opencode_path")"
-  opencode_version="$(opencode --version 2>/dev/null | head -1)"
-  opencode_bytes="$(stat -Lc%s "$opencode_path")"
-  opencode_dir="$(dirname "$opencode_path")"
-  opencode_tree_bytes="$(du -sb "$opencode_dir" 2>/dev/null | awk '{print $1}')"
-  competitors_json="$(jq -n \
-    --arg path "$(scrub_home "$opencode_path")" \
-    --arg version "$opencode_version" \
-    --argjson binary_bytes "$opencode_bytes" \
-    --argjson installed_tree_bytes "${opencode_tree_bytes:-0}" \
-    '{opencode:{installed:true,path:$path,version:$version,binary_bytes:$binary_bytes,installed_tree_bytes:$installed_tree_bytes}}')"
-  printf 'opencode %s at %s\n' "$opencode_version" "$(scrub_home "$opencode_path")"
+  opencode_version="$(opencode --version 2>/dev/null | head -1 || true)"
+  if [ -n "$opencode_version" ]; then
+    has_opencode=true
+    extra_path="$extra_path:$(dirname "$opencode_path")"
+    opencode_bytes="$(stat -Lc%s "$opencode_path")"
+    opencode_dir="$(dirname "$opencode_path")"
+    opencode_tree_bytes="$(du -sb "$opencode_dir" 2>/dev/null | awk '{print $1}')"
+    competitors_json="$(jq -n \
+      --arg path "$(scrub_home "$opencode_path")" \
+      --arg version "$opencode_version" \
+      --argjson binary_bytes "$opencode_bytes" \
+      --argjson installed_tree_bytes "${opencode_tree_bytes:-0}" \
+      '{opencode:{installed:true,path:$path,version:$version,binary_bytes:$binary_bytes,installed_tree_bytes:$installed_tree_bytes}}')"
+    printf 'opencode %s at %s\n' "$opencode_version" "$(scrub_home "$opencode_path")"
+  else
+    competitors_json='{"opencode":{"installed":false}}'
+    printf 'opencode found on PATH but failed --version; marking absent\n'
+  fi
 else
   competitors_json='{"opencode":{"installed":false}}'
   printf 'opencode not installed\n'
