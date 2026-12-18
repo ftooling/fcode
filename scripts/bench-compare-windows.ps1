@@ -49,18 +49,28 @@ try {
     $times = @()
     $rss = @()
     for ($i = 0; $i -lt $Runs; $i += 1) {
+      $psi = New-Object System.Diagnostics.ProcessStartInfo
+      $psi.FileName = $File
+      $psi.Arguments = ($Arguments -join " ")
+      $psi.UseShellExecute = $false
+      $psi.CreateNoWindow = $true
       $watch = [System.Diagnostics.Stopwatch]::StartNew()
-      $process = Start-Process -FilePath $File -ArgumentList $Arguments -NoNewWindow -PassThru
+      $process = [System.Diagnostics.Process]::Start($psi)
       $null = $process.Handle
       $process.WaitForExit()
       $watch.Stop()
-      if ($process.ExitCode -ne 0 -and $Arguments -notcontains "doctor") {
-        throw "$File $Arguments exited $($process.ExitCode)"
+      $exitCode = $process.ExitCode
+      if ($null -eq $exitCode) { $exitCode = -1 }
+      if ($exitCode -ne 0 -and $Arguments -notcontains "doctor") {
+        throw "$File $Arguments exited $exitCode"
       }
       $times += $watch.Elapsed.TotalMilliseconds
-      if ($null -ne $process.PeakWorkingSet64 -and $process.PeakWorkingSet64 -gt 0) {
-        $rss += $process.PeakWorkingSet64
+      $peak = 0
+      try { $peak = $process.PeakWorkingSet64 } catch { $peak = 0 }
+      if ($null -ne $peak -and $peak -gt 0) {
+        $rss += $peak
       }
+      $process.Dispose()
     }
     $sorted = @($times | Sort-Object)
     $median = $sorted[[Math]::Floor($sorted.Count / 2)]
