@@ -4,12 +4,12 @@
 the journal and the agent loop; a Ratatui terminal, a Tauri v2 desktop app, and
 a headless CLI are clients of that daemon.
 
-Version: **v1.0.0** · License: **AGPL-3.0-or-later** · Documentation:
+Version: **v1.0.1** · License: **AGPL-3.0-or-later** · Documentation:
 **https://ftooling.dev/fcode/** · Repository: **private**
 
-## What is in v1.0.0
+## What is in v1.0.1
 
-- `/connect` searches an embedded catalog of 330+ providers (a models.dev
+- `/connect` searches an embedded catalog of 330 providers (a models.dev
   snapshot) and connects one with `fcode providers add <id>`. Twenty-four
   presets cover OpenAI, Anthropic, Gemini, OpenRouter, and friends; custom
   providers live in `providers.toml`; a multi-key `KeyPool` rotates credentials.
@@ -26,8 +26,30 @@ Version: **v1.0.0** · License: **AGPL-3.0-or-later** · Documentation:
   and a first-run privacy that is one toggle.
 - EN/TR for every string, nine desktop themes, and DECSET 2026 synchronized
   output in both TUI viewports.
-- Harness-Bench 7/7: version, help, binary footprint, daemon RSS, hash read,
-  edit throughput, and nucleo/MCP/hybrid all pass, 100.0% pass rate.
+- Harness-Bench 7/7 (100.0%): three anchored-edit tasks (exact replace,
+  stale-hash rejection, atomic multi-line edit), swarm lock-conflict safety,
+  the telemetry SQLite roundtrip, brand-spec determinism, and dispatch
+  throughput.
+
+### New in v1.0.1
+
+- Choosing a WSL distribution (`wsl:<distro>`) or an SSH host routes `git_*`,
+  `run_command`, and `project_diagnostics` inside that environment instead of
+  the local Windows host, with readable path display and a folder browser for
+  remote workspaces (`/env` and `/cd` in the TUI, an environment picker with a
+  browse modal on the desktop).
+- Queued follow-ups live on one compact strip above the composer with
+  **Send now**, **Edit**, and **Cancel**; the TUI matches with `/queue` and
+  `/steer`.
+- Pasting or dropping an image attaches a thumbnail chip and sends a validated
+  base64 attachment (up to 4 per turn, 8 MiB each) to multimodal routes.
+- Consecutive tool calls of the same kind collapse into one grouped summary
+  with error badges instead of a wall of cards; `Ctrl+G` toggles expansion in
+  the TUI.
+- A **Session info** popover (desktop topbar) and `/session` (TUI) show the
+  session ID, active environment, workspace and branch, model, token and cost
+  totals, and elapsed time, with one-click copy of the ID, the
+  `fcode --resume <id>` command, or a Markdown transcript.
 
 ## Start here
 
@@ -36,8 +58,10 @@ Version: **v1.0.0** · License: **AGPL-3.0-or-later** · Documentation:
 | [Getting Started](Getting-Started) | build from source, credentials, first commands |
 | [CLI and TUI](CLI-and-TUI) | every `fcode` subcommand, flag, key, and slash command |
 | [Desktop App](Desktop-App) | the Tauri v2 AppShell, panels, composer, settings |
+| [Desktop and TUI Guide](Desktop-and-TUI-Guide) | queue, image prompts, tool grouping, session info, remote environments |
 | [Swarm Orchestration](Swarm-Orchestration) | plan, critic, workers, worktrees, conflict bus |
 | [Providers and Models](Providers-and-Models) | `/connect` catalog, presets, custom `providers.toml` |
+| [Architecture and Safety](Architecture-and-Safety) | environment routing, path display, attachment limits |
 | [Extensions](Extensions-MCP-Plugins-Skills) | local and remote MCP, skills, plugins, connectors |
 | [Benchmarks and Standards](Benchmarks-and-Standards) | measured numbers, protocol versions, pins |
 | [Troubleshooting](Troubleshooting) | symptoms, causes, fixes |

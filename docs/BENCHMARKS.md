@@ -1,112 +1,119 @@
 # Benchmarks
 
-Every number below was measured on the machine described here by
-`scripts/bench-compare.sh` and `scripts/bench.sh` in an isolated temporary
-`HOME` / `XDG` directory. Competitor numbers are live measurements from
-installed binaries on the same host. Tools not installed on this host are
-marked absent (`installed:false`); no published marketing range is substituted.
+Every number below was measured in one CI job by `scripts/bench-compare.sh` and
+`scripts/bench-compare-windows.ps1` on GitHub-hosted runners, inside an
+isolated temporary `HOME` / `USERPROFILE` directory. Competitor numbers are
+live measurements from binaries installed on the same runner in the same job.
+Tools not installed on a runner are marked absent (`installed:false`); no
+published marketing range is substituted.
 
-Raw evidence: `benchmarks/results-v1.0.0.json` (schema 1) and
-`benchmarks/harness-bench-v1.0.0.json`.
+Raw evidence: `benchmarks/results.json` (schema 1, release 1.0.1) and
+`benchmarks/harness-bench-v1.0.1.json`, from
+[run 50351011986](https://github.com/ftooling/fcode/actions/runs/50351011986)
+(commit `bbd82bd`, 2026-12-18).
 
-## Machine
+## Runners
 
-| Field | Value |
-|---|---|
-| Release | fcode v1.0.0 |
-| OS | Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 |
-| CPU | AMD Ryzen 5 3550H with Radeon Vega Mobile Gfx |
-| Cores | 6 |
-| RAM | 7.8 GiB |
-| Rust | rustc 1.100.1 / cargo 1.100.1 |
-| Hyperfine | 2.0.0 |
-| Build | `cargo build --release` |
-| Date | 2026-12-17 |
+| Field | Ubuntu runner | Windows runner |
+|---|---|---|
+| Runner | `ubuntu-24.04` (GitHub-hosted) | `windows-latest` (GitHub-hosted) |
+| Platform | Linux x86_64 | Windows x64 |
+| Toolchain | rustc / cargo 1.100.1 | rustc / cargo 1.100.1 |
+| Timer | hyperfine 2.0.0 | .NET `Stopwatch` |
+| Build | `cargo build --release` | `cargo build --release` |
 
 Reproduce:
 
 ```bash
-scripts/bench-compare.sh benchmarks/results-v1.0.0.json
+scripts/bench-compare.sh benchmarks/results.json
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-compare-windows.ps1 -BinDir target\release -OutPath benchmarks\results-windows.json
 ```
 
-## Live competitor comparison: opencode v2.5.1
+The Windows line mirrors the CI invocation in `.github/workflows/benchmarks.yml`.
+Run standalone, `scripts/bench-compare-windows.ps1` defaults `-OutPath` to
+`benchmarks\results-windows.json`.
 
-`opencode` was installed at `~/.opencode/bin/opencode` on this host.
-`claude`, `codex`, `cline`, `continue`, `zed`, and `aider` were not installed
-on this host and are recorded as `installed:false` in the raw JSON.
+## Live competitor comparison: opencode v2.6.4
 
-Warm startup (`hyperfine --warmup 3 --runs 10`):
+`opencode v2.6.4` was installed on both runners in the same job. `claude`,
+`codex`, `cline`, `continue`, `zed`, and `aider` were not installed and are
+recorded as `installed:false` in the raw JSON.
 
-| Command | Median | Mean | p95 | Max | Stddev | Peak RSS |
-|---|---:|---:|---:|---:|---:|---:|
-| fcode `--version` | **3.39 ms** | 3.38 ms | **4.11 ms** | 4.11 ms | 0.35 ms | **4.12 MB** |
-| opencode `--version` | 222.06 ms | 213.90 ms | 243.17 ms | 243.17 ms | 22.67 ms | 88.04 MB |
-| fcode `--help` | **3.21 ms** | 3.23 ms | **3.63 ms** | 3.63 ms | 0.27 ms | **4.24 MB** |
-| opencode `--help` | 151.02 ms | 152.04 ms | 158.27 ms | 158.27 ms | 3.18 ms | 88.03 MB |
+Ubuntu warm startup (`hyperfine --warmup 3 --runs 10`) and cold startup (no
+warmup, 5 runs):
 
-Cold startup (no warmup, 5 runs) is also recorded in
-`benchmarks/results-v1.0.0.json` (`2.45 ms` median for `fcode --version`,
-`151.28 ms` for `opencode --version`). Peak RSS is one process, not a daemon
-residency claim.
+| Command | fcode | opencode |
+|---|---:|---:|
+| `--version` warm median | **1.36 ms** | 102.16 ms |
+| `--version` cold median | **1.42 ms** | 103.12 ms |
+| `--help` warm median | **1.35 ms** | 103.11 ms |
+| `--help` cold median | **1.31 ms** | 103.26 ms |
+
+Peak RSS for the `--version` probe is **4.0 MiB** warm / **4.1 MiB** cold for
+fcode and **88.9 MiB** warm / **89.1 MiB** cold for opencode. Peak RSS is one
+process, not a daemon residency claim. Every sample is in the JSON.
+
+Windows medians (.NET `Stopwatch` inside the same job):
+
+| Command | fcode | opencode |
+|---|---:|---:|
+| `--version` median | **7.15 ms** | 111.82 ms |
+| `--help` median | **7.11 ms** | 114.20 ms |
 
 ## Binary footprint
 
-| Binary | Bytes | MiB |
+| Binary | Ubuntu | Windows |
 |---|---:|---:|
-| `fcode` | 23,170,440 | **22.1** |
-| `fcode-daemon` | 25,200,056 | 24.0 |
-| `fcode-tui` | 9,283,840 | 8.9 |
-| `fcode-mcp` | 15,027,280 | 14.3 |
-| opencode v2.5.1 | 274,344,112 | 261.6 |
+| `fcode` | 23,172,552 B (**23.2 MB**) | 17,007,616 B (**17.0 MB**) |
+| `opencode` v2.6.4 | 270,481,584 B (270.5 MB) | 272,583,048 B (272.6 MB) |
 
 The Windows NSIS installer (`just stage-win`) bundles the Tauri v2 Desktop app
 plus all four sidecar binaries.
 
-## Daemon memory
+## Daemon memory (Ubuntu runner)
 
 RSS from `/proc/<pid>/status` (`VmRSS`):
 
 | State | RSS |
 |---|---:|
-| Idle | 13,500 KiB (**13.2 MiB**) |
-| 1 session | 14,240 KiB (**13.9 MiB**) |
-| 5 sessions | 14,272 KiB (**13.9 MiB**) |
-| 10 sessions | 14,280 KiB (**13.9 MiB**) |
+| Idle | 13,784 KiB (**13.5 MiB**) |
+| 10 sessions | 14,544 KiB (**14.2 MiB**) |
 
 Sessions are real daemon sessions in one workspace with no model inference
 running.
 
 ## Agent-loop micro-benchmarks
 
-`fcode bench --json` on this host:
+`fcode bench --json` on each runner:
 
-| Metric | Value |
-|---|---:|
-| `hash_read_20k_lines` | 2.80 ms |
-| `hash_edit_200_atomic` | 48.96 ms |
-| `hash_edit_throughput` | **4,085 edits/s** |
-| `repo_search_median` | 84.2 ms |
+| Metric | Ubuntu | Windows |
+|---|---:|---:|
+| `hash_read` 20k lines | 1.90 ms | 1.38 ms |
+| `hash_edit` 200 atomic edits | 4.83 ms | 4.18 ms |
+| `hash_edit` throughput | **41,443 edits/s** | **47,826 edits/s** |
+| `repo_search` median | 28.27 ms | 1.27 ms |
 
-## MCP and hybrid memory
+## MCP and hybrid memory (Ubuntu runner)
 
-- In-process `DuplexStream` MCP dispatch (500 samples): median **0.77 ms**,
-  p95 **0.96 ms**.
+- In-process `DuplexStream` MCP dispatch (500 samples): median **0.44 ms**.
 - SQLite WAL + `sqlite-vec` v0.1.9 + FTS5 hybrid query with RRF `k=60`
-  (1,000 indexed events, 100 samples): median **4.33 ms**, p95 **4.78 ms**.
+  (1,000 indexed events, 100 samples): median **2.94 ms**.
 
-## Harness-Bench v1.0.0
+## Harness-Bench v1.0.1
 
-`crates/fcode-bench` exercises the workspace engine, provider routing, anchored
-edits, memory store, MCP dispatch, brand determinism, and swarm file-lock bus:
+`crates/fcode-bench` exercises the workspace engine: three anchored-edit tasks
+(exact replace, stale-hash rejection, atomic multi-line edit), the swarm
+file-lock conflict bus, the telemetry SQLite roundtrip, brand-spec determinism,
+and dispatch throughput:
 
 | Metric | Value |
 |---|---:|
 | Scenarios | 7 |
 | Passed | **7/7** |
 | Pass rate | **100.0%** |
-| Duration | 375.29 ms |
+| Duration | 4.65 ms |
 
-Raw evidence: `benchmarks/harness-bench-v1.0.0.json`.
+Raw evidence: `benchmarks/harness-bench-v1.0.1.json`.
 
 ## Architecture and feature comparison
 
@@ -115,32 +122,41 @@ compares honestly across runtime architecture and shipped capabilities:
 
 | Tool | Runtime | Surfaces | Provider routing | Edit model | Multi-agent / worktrees | Memory / MCP / ACP |
 |---|---|---|---|---|---|---|
-| **fcode** | Single native Rust workspace | CLI + Ratatui TUI + Tauri v2 Desktop | 330+ catalog (`/connect`), local probes, explicit allowlist | `LINE#HASH` atomic anchors + checkpoints | Built-in `/swarm` orchestrator, planner, critic, worktrees | CoALA SQLite/FTS5/vec + MCP + ACP v1/v2 |
+| **fcode** | Single native Rust workspace | CLI + Ratatui TUI + Tauri v2 Desktop | 330 catalog (`/connect`), local probes, explicit allowlist | `LINE#HASH` atomic anchors + checkpoints | Built-in `/swarm` orchestrator, planner, critic, worktrees | CoALA SQLite/FTS5/vec + MCP + ACP v1/v2 |
 | **Claude Code** | Node.js / npm runtime | CLI / TUI + IDE extensions | Anthropic + Bedrock/Vertex/Foundry | String-replace + checkpoints | Subagents / Agent Teams | CLAUDE.md + MCP |
 | **OpenAI Codex** | Node / Rust CLI + desktop app | CLI + Codex Desktop + IDE | OpenAI + compatible providers | Patch apply + git diff | Cloud & local task threads | AGENTS.md + MCP |
-| **OpenCode** | Bun / Go binary (`261.6 MiB` here) | TUI + Desktop + CLI | `models.dev` catalog (`/connect`) | File read/edit + diff | Subagents | LSP + MCP |
+| **OpenCode** | Bun / Go binary (`270.5 MB` on the Ubuntu runner) | TUI + Desktop + CLI | `models.dev` catalog (`/connect`) | File read/edit + diff | Subagents | LSP + MCP |
 | **Cline** | TypeScript VS Code extension | IDE sidebar | OpenAI/Anthropic/local/OpenRouter | Search/replace diffs in editor | Subtask delegation | Workspace rules + MCP |
 | **Continue** | TypeScript IDE extension + CLI | IDE chat/edit + CLI | Declarative `config.yaml` providers | Autocomplete + apply blocks | Agent mode in IDE | Context providers + MCP |
 | **Zed Agent** | Native Rust editor | Built into Zed IDE | Zed/BYOK/local providers | Editor buffer edits + review | Agent threads in editor | Zed context + ACP / MCP |
 | **Aider** | Python CLI | CLI terminal | LiteLLM 100+ providers | Search/replace + unified diffs + auto-commits | Single-agent repo map | Repo map; Python deps |
 
-Where `fcode` focuses its engineering: zero Python or Node runtime, sub-3 ms CLI
+Where `fcode` focuses its engineering: zero Python or Node runtime, sub-2 ms CLI
 startup, shared event-sourced SQLite journal across TUI and Desktop, hash-anchored
 edits that reject stale writes, and built-in worktree `/swarm` coordination.
 
 ## Windows
 
 `scripts/bench-compare-windows.ps1` measures installed Windows binaries with
-.NET `Stopwatch` inside an isolated temporary `USERPROFILE` directory. Output
-is written to `benchmarks/results-v1.0.0-windows.json`.
+.NET `Stopwatch` inside an isolated temporary `USERPROFILE` directory on the
+`windows-latest` runner. In CI the workflow invokes it as
+`-BinDir target\release -OutPath benchmarks\results-windows.json`; run
+standalone, the script's default `-OutPath` is `benchmarks\results-windows.json`.
+The job then merges that file into the `windows` block of
+`benchmarks/results.json`.
 
 ## Method and caveats
 
-- Live timing compared `fcode` and `opencode v2.5.1` on the same machine, OS, and
-  filesystem during the same session with no container or VM boundary.
+- Each OS comparison ran both tools on the same ephemeral GitHub-hosted
+  runner, same OS and filesystem, inside the same CI job. No developer
+  workstation is involved.
 - Warm startup uses 3 warmups and 10 runs; cold startup uses 5 runs with no
-  warmup. p95 uses nearest-rank over raw samples.
-- Competitors not installed on this host (`claude`, `codex`, `cline`, `continue`,
-  `zed`, `aider`) are recorded as `installed:false` rather than estimated.
+  warmup. The Windows harness reports medians from .NET `Stopwatch` samples.
+- Runners are shared, burstable cloud VMs; absolute numbers move with runner
+  generation. The paired same-runner, same-job comparison is the figure that
+  carries the claim.
+- Competitors not installed on the runners (`claude`, `codex`, `cline`,
+  `continue`, `zed`, `aider`) are recorded as `installed:false` rather than
+  estimated.
 - Micro-benchmarks measure only the named code paths and exclude model
   inference latency.

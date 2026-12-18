@@ -8,7 +8,7 @@ import { apiGet, apiPatch, apiPost } from "../api/client";
 import { t, type Locale } from "../i18n";
 import type { Json } from "../lib/format";
 import { THEME_OPTIONS } from "../lib/themes";
-import { pickReadyChatModel, persistLocale, state } from "./store";
+import { pickReadyChatModel, persistLocale, setBaseModel, state } from "./store";
 import { el, hooks } from "./actions-context";
 import type { SessionRow, ThemeId, UpdateStatus } from "./types";
 
@@ -34,12 +34,6 @@ export async function refreshCatalog(): Promise<void> {
     hooks.renderChat();
     if (state.sideTab === "sessions" || state.sideTab === "settings") hooks.renderSidePanel();
     el("#daemon-dot")?.classList.add("ready");
-    const envEl = el("#environment");
-    if (envEl) {
-      envEl.textContent = navigator.userAgent.includes("Windows")
-        ? t("sidebar.thisComputer")
-        : t("sidebar.local");
-    }
   } catch {
     state.daemonOnline = false;
     el("#daemon-dot")?.classList.remove("ready");
@@ -111,6 +105,15 @@ export async function syncSettingsFromDaemon(): Promise<void> {
       state.onboardingCompleted = res.onboarding_completed;
       localStorage.setItem("fcode-onboarding-done", res.onboarding_completed ? "1" : "0");
     }
+    // Remember the user's selected model across launches (workspace override
+    // wins over the global default).
+    const workspaceDefault =
+      typeof res.workspace_override?.default_model === "string"
+        ? res.workspace_override.default_model
+        : "";
+    const globalDefault = typeof res.default_model === "string" ? res.default_model : "";
+    if (workspaceDefault.trim()) setBaseModel(workspaceDefault);
+    else if (globalDefault.trim() && !state.model) setBaseModel(globalDefault);
   } catch {
     // Graceful under older mocks.
   }

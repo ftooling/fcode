@@ -41,7 +41,7 @@ if "REPLACE_WITH_RELEASE_SHA256" in text:
 formula.write_text(text)
 scoop = pathlib.Path("packaging/scoop/fcode.json")
 scoop.write_text(scoop.read_text().replace("REPLACE_WITH_RELEASE_SHA256", win))
-winget = pathlib.Path("packaging/winget/FurkanKoykiran.fcode.installer.yaml")
+winget = pathlib.Path("packaging/winget/ftooling.fcode.installer.yaml")
 winget.write_text(winget.read_text().replace("REPLACE_WITH_RELEASE_SHA256", installer))
 PY
 

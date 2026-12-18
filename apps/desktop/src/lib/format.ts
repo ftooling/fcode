@@ -34,6 +34,56 @@ export function workspaceName(path: string): string {
   return parts.at(-1) ?? path;
 }
 
+/**
+ * Strip Windows extended-length prefixes from a workspace path for display.
+ *
+ * - `\\?\UNC\wsl.localhost\<distro>\...` (and `wsl$`) -> `wsl://<distro>/...`
+ * - `\\?\C:\...` -> `C:\...`
+ * - Plain `\\wsl.localhost\<distro>\...` -> `wsl://<distro>/...`
+ *
+ * Paths without a recognized extended/UNC-WSL prefix are returned unchanged
+ * (trimmed), so short fallbacks never get mangled.
+ */
+export function cleanPathPrefix(raw: string): string {
+  const value = String(raw ?? "").trim();
+  if (!value) return value;
+
+  const uncWsl = /^\\\\\?\\UNC\\([^\\]+)\\(.*)$/i.exec(value);
+  if (uncWsl) {
+    const server = uncWsl[1];
+    const rest = uncWsl[2].replace(/\\/g, "/");
+    if (/^(?:wsl\.localhost|wsl\$)$/i.test(server)) {
+      const [distro, ...segments] = rest.split("/").filter(Boolean);
+      if (distro) {
+        return `wsl://${distro}${segments.length ? `/${segments.join("/")}` : ""}`;
+      }
+    }
+    return `\\\\${server}\\${rest.replace(/\//g, "\\")}`;
+  }
+
+  const plainWsl = /^\\\\(?:wsl\.localhost|wsl\$)\\([^\\]+)(?:\\|$)(.*)$/i.exec(value);
+  if (plainWsl) {
+    const distro = plainWsl[1];
+    const rest = plainWsl[2].replace(/\\/g, "/");
+    return `wsl://${distro}${rest ? `/${rest}` : ""}`;
+  }
+
+  if (/^\\\\\?\\/.test(value)) return value.slice(4);
+  return value;
+}
+
+/**
+ * Human-friendly workspace path for every UI surface (`#workspace-path`,
+ * switcher, tree tooltips, session info). Falls back to the cleaned value,
+ * then to the raw input when cleaning yields an empty string.
+ */
+export function displayWorkspacePath(raw: string): string {
+  const value = String(raw ?? "").trim();
+  if (!value) return "";
+  const cleaned = cleanPathPrefix(value);
+  return cleaned || value;
+}
+
 export function modelWithEffort(route: string, effort: string): string {
   return route.includes("#") ? route : `${route}#${effort}`;
 }

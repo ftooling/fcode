@@ -14,7 +14,7 @@ See [Home](Home) for the architecture sketch.
 ## Is it free? What does it cost?
 
 The code is AGPL-3.0-or-later. fcode itself charges nothing; model usage is
-billed by whatever provider you connect. The `/connect` catalog covers 330+
+billed by whatever provider you connect. The `/connect` catalog covers 330
 providers, and every one of them uses a key you supply. The local presets
 (Ollama, LM Studio, llama.cpp, vLLM) need no key at all and cost only your own
 hardware.
@@ -31,7 +31,7 @@ cargo install --path crates/fcode-daemon --locked
 
 Prebuilt binaries, `SHA256SUMS.txt`, and the Windows NSIS installer ship on
 [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) starting at
-`v1.0.0` — see [Getting Started](Getting-Started) for one-line PowerShell, curl,
+`v1.0.1` — see [Getting Started](Getting-Started) for one-line PowerShell, curl,
 Homebrew, and Scoop commands.
 
 ## Which models can it reach?
@@ -127,15 +127,17 @@ disk.
 
 Four CoALA layers (`working`, `episodic`, `semantic`, `procedural`) over an
 append-only oplog, backed by FTS5 and sqlite-vec with reciprocal rank fusion.
-Hybrid queries measured at a 4.33 ms median (p95 4.78 ms). See
+Hybrid queries measured at a 2.94 ms median over 1,000 events on the Ubuntu CI
+runner. See
 [Benchmarks and Standards](Benchmarks-and-Standards).
 
 ## How fast is it?
 
-On the recorded machine: `fcode --help` at a 3.21 ms median, 200 atomic anchored
-edits in 48.96 ms (4,085 edits/s), one MCP tool dispatch at 0.77 ms median,
-p95 4.78 ms. Binary footprint **22.1 MiB** vs **261.6 MiB**. All with methodology
-attached — see [Benchmarks and Standards](Benchmarks-and-Standards).
+On the dual-OS CI runners: `fcode --help` at a 1.35 ms median on Ubuntu
+(7.11 ms on Windows), 200 atomic anchored edits in 4.83 ms (41,443 edits/s),
+one MCP tool dispatch at 0.44 ms median. Binary footprint **23.2 MB** vs
+**270.5 MB** for `opencode v2.6.4`. All with methodology attached — see
+[Benchmarks and Standards](Benchmarks-and-Standards).
 
 ## Does it phone home?
 
@@ -155,8 +157,9 @@ remote daemon mode with token auth is on the roadmap, not shipped.
 
 ## Which platforms are supported?
 
-Linux and Windows are the tested paths (WSL2 for local CI, plus a real Windows
-E2E run for the installer and desktop). macOS builds, but shell execution there
+Linux and Windows are the tested paths: the benchmark and CI suites run on
+GitHub-hosted runners (`ubuntu-24.04` and `windows-latest`), plus a real Windows
+E2E run for the installer and desktop. macOS builds, but shell execution there
 fails closed until the Seatbelt helper ships.
 
 ## How do I contribute?

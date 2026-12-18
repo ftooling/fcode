@@ -31,7 +31,7 @@ use serde_json::Value;
 use tokio::sync::{Notify, broadcast};
 use tracing::Instrument;
 
-use crate::backend::{ModelRequest, ModelTurn, SharedBackend};
+use crate::backend::{ModelRequest, ModelTurn, PromptImage, SharedBackend, validate_images};
 use crate::error::CoreError;
 use crate::telemetry;
 use crate::tool::{ApprovalGate, ToolClaim, ToolDispatcher, ToolInvocation};
@@ -330,14 +330,56 @@ impl SessionEngine {
             return Err(CoreError::InvalidRequest("model must not be empty".into()));
         }
         let cwd = canonical_workspace(&request.cwd)?;
+        self.start_session_resolved(request, cwd.display().to_string())
+            .await
+    }
+
+    /// Start a session bound to a remote environment workspace path.
+    ///
+    /// The path is kept as supplied (for example a WSL POSIX path or a remote
+    /// `ssh://host/path` URL) instead of being canonicalized on the daemon
+    /// host; the environment registry and dispatcher route tools to the
+    /// target machine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRequest`] for an empty model or an
+    /// implausible remote path, or a journal/store error.
+    pub async fn start_session_remote(
+        &self,
+        request: StartSessionRequest,
+    ) -> Result<StartedSession, CoreError> {
+        if request.model.trim().is_empty() {
+            return Err(CoreError::InvalidRequest("model must not be empty".into()));
+        }
+        let cwd = request.cwd.trim().to_string();
+        let plausible = cwd.starts_with('/')
+            || cwd.starts_with("wsl://")
+            || cwd.starts_with("ssh://")
+            || cwd.contains("://");
+        if !plausible {
+            return Err(CoreError::InvalidRequest(
+                "remote cwd must be an absolute POSIX path or remote URI".into(),
+            ));
+        }
+        self.start_session_resolved(request, cwd).await
+    }
+
+    async fn start_session_resolved(
+        &self,
+        request: StartSessionRequest,
+        cwd_text: String,
+    ) -> Result<StartedSession, CoreError> {
         let title = request.title.unwrap_or_else(|| {
-            cwd.file_name()
-                .and_then(|name| name.to_str())
+            cwd_text
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
                 .filter(|name| !name.is_empty())
                 .unwrap_or("session")
                 .to_string()
         });
-        let mut summary = new_summary(title, cwd.display().to_string(), request.model);
+        let mut summary = new_summary(title, cwd_text, request.model);
         summary.status = SessionStatus::Idle;
         let session_id = summary.id;
         let event = SessionEvent::new(
@@ -420,8 +462,32 @@ impl SessionEngine {
         turn_id: TurnId,
         text: String,
     ) -> Result<TurnOutcome, CoreError> {
-        let ticket = self.begin_prompt(session_id, turn_id, &text)?;
-        self.run_ticket(ticket, text).await
+        self.submit_prompt_with_images(session_id, turn_id, text, Vec::new())
+            .await
+    }
+
+    /// Submit a prompt with base64 image attachments and a client-supplied
+    /// idempotency turn id.
+    ///
+    /// Attachments are validated against the engine's count, MIME, and size
+    /// limits, journaled as part of the text-only user event only through the
+    /// original text, and delivered to the backend on every step of the turn.
+    /// An empty text with images runs the model with [`IMAGE_ONLY_PROMPT`](crate::backend::IMAGE_ONLY_PROMPT).
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::begin_prompt`] and [`Self::run_ticket`], plus
+    /// [`validate_images`] for attachment rejection.
+    pub async fn submit_prompt_with_images(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        text: String,
+        images: Vec<PromptImage>,
+    ) -> Result<TurnOutcome, CoreError> {
+        validate_images(&images)?;
+        let ticket = self.begin_prompt_with_images(session_id, turn_id, &text, &images)?;
+        self.run_ticket_with_images(ticket, text, images).await
     }
 
     /// Validate and reserve a foreground turn synchronously.
@@ -440,7 +506,24 @@ impl SessionEngine {
         turn_id: TurnId,
         text: &str,
     ) -> Result<PromptTicket, CoreError> {
-        if text.trim().is_empty() {
+        self.begin_prompt_with_images(session_id, turn_id, text, &[])
+    }
+
+    /// Validate and reserve a foreground turn that may carry image
+    /// attachments. Empty text is admitted only when images are attached;
+    /// the turn then runs the model with the image-only prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::begin_prompt`].
+    pub fn begin_prompt_with_images(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        text: &str,
+        images: &[PromptImage],
+    ) -> Result<PromptTicket, CoreError> {
+        if text.trim().is_empty() && images.is_empty() {
             return Err(CoreError::InvalidRequest("prompt must not be empty".into()));
         }
         if text.len() > MAX_PROMPT_BYTES {
@@ -569,6 +652,21 @@ impl SessionEngine {
         ticket: PromptTicket,
         text: String,
     ) -> Result<TurnOutcome, CoreError> {
+        self.run_ticket_with_images(ticket, text, Vec::new()).await
+    }
+
+    /// Run a reserved turn with image attachments in an engine-owned task and
+    /// await its outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend/journal errors after they are journaled.
+    pub async fn run_ticket_with_images(
+        &self,
+        ticket: PromptTicket,
+        text: String,
+        images: Vec<PromptImage>,
+    ) -> Result<TurnOutcome, CoreError> {
         let engine = self.clone();
         let mut ticket = ticket;
         let session_id = ticket.session_id;
@@ -579,7 +677,7 @@ impl SessionEngine {
         let task = tokio::spawn(async move {
             let _guard = guard;
             engine
-                .run_turn(session_id, turn_id, text, gate, state)
+                .run_turn(session_id, turn_id, text, images, gate, state)
                 .await
         });
         task.await
@@ -795,6 +893,12 @@ impl SessionEngine {
                 return Err(CoreError::SessionClosed(session_id));
             }
             let from = projected.model.clone();
+            // Mode switches and repeated selections can re-submit the active
+            // route. Never journal a no-op ModelChanged event or surface a
+            // fake `model switched · X → X` system note.
+            if from == model {
+                return Ok(projected);
+            }
             projected.model = model.clone();
             let event = append_locked(
                 &store,

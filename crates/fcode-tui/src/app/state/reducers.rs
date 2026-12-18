@@ -131,9 +131,14 @@ impl AppState {
                         )
                     });
                     if let Some(usage) = data.get("usage").filter(|value| !value.is_null()) {
-                        let total = usage["input_tokens"].as_u64().unwrap_or(0)
-                            + usage["output_tokens"].as_u64().unwrap_or(0);
-                        self.animation.tokens = self.animation.tokens.saturating_add(total);
+                        let input = usage["input_tokens"].as_u64().unwrap_or(0);
+                        let output = usage["output_tokens"].as_u64().unwrap_or(0);
+                        self.tokens_in = self.tokens_in.saturating_add(input);
+                        self.tokens_out = self.tokens_out.saturating_add(output);
+                        self.animation.tokens = self
+                            .animation
+                            .tokens
+                            .saturating_add(input.saturating_add(output));
                     }
                     let reasoning = data["reasoning"].as_str().map(str::to_string);
                     let text = data["text"].as_str().unwrap_or("").to_string();
@@ -206,19 +211,21 @@ impl AppState {
                 }
                 Some("model_changed") => {
                     if let Some(to) = data["to"].as_str() {
+                        let from = data["from"].as_str().unwrap_or("?");
                         self.model = to.to_string();
-                        self.messages.push(Message {
-                            role: Role::System,
-                            text: format!(
-                                "model switched · {} → {to}",
-                                data["from"].as_str().unwrap_or("?")
-                            ),
-                            reasoning: None,
-                            reasoning_open: false,
-                            tools: Vec::new(),
-                            model: None,
-                            usage: None,
-                        });
+                        // Only announce a real model ID change; permission-mode
+                        // switches must never produce `model switched · X → X`.
+                        if from != to {
+                            self.messages.push(Message {
+                                role: Role::System,
+                                text: format!("model switched · {from} → {to}"),
+                                reasoning: None,
+                                reasoning_open: false,
+                                tools: Vec::new(),
+                                model: None,
+                                usage: None,
+                            });
+                        }
                     }
                 }
                 Some("session_branched") => {
@@ -312,6 +319,8 @@ impl AppState {
         self.pending = false;
         self.local_pending = false;
         self.workspace_confirmed = false;
+        self.tokens_in = 0;
+        self.tokens_out = 0;
         self.session_status = "loading".to_string();
         self.status = "session switched".to_string();
     }
@@ -329,6 +338,8 @@ impl AppState {
         self.pending = false;
         self.local_pending = false;
         self.workspace_confirmed = false;
+        self.tokens_in = 0;
+        self.tokens_out = 0;
         self.title = "new session".to_string();
         self.session_status = "draft".to_string();
         self.status = "draft workspace · a session is created on the first message".to_string();

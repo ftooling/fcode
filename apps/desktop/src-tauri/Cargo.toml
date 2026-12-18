@@ -1,6 +1,6 @@
 [package]
 name = "fcode-desktop"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/ftooling/fcode"
@@ -17,8 +17,10 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 dunce = "1"
 fcode-provider = { path = "../../../crates/fcode-provider" }
+png = "0.18"
 portable-pty = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

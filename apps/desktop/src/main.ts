@@ -17,6 +17,7 @@ import {
   renderInspectorView,
 } from "./components/inspector-and-admin";
 import { startMascotAnimation } from "./components/mascot";
+import { bindImagePreviewClicks } from "./components/lightbox";
 import { closeModal, showHelpModal, showManualPathModal, showSwarmModal } from "./components/modals";
 import { openImporterModal } from "./components/importer-modal";
 import { renderOnboardingModal } from "./components/onboarding-wizard";
@@ -37,7 +38,7 @@ import {
 } from "./components/shell";
 import { initTerminal, toggleTerminal } from "./components/terminal";
 import { t } from "./i18n";
-import { escapeHtml, workspaceName, type Json } from "./lib/format";
+import { displayWorkspacePath, escapeHtml, workspaceName, type Json } from "./lib/format";
 import {
   applyUpdate,
   fetchEnvironments,
@@ -61,6 +62,7 @@ import {
   registerActionHooks,
   startSwarm,
   switchSession,
+  syncEnvironmentForWorkspace,
   syncSettingsFromDaemon,
   syncWindowTitle,
 } from "./state/actions";
@@ -230,6 +232,7 @@ async function boot(): Promise<void> {
   startMascotAnimation(() => state.formal);
   applyTheme();
   applyLocaleToChrome();
+  bindImagePreviewClicks();
   bindEvents(showShellView);
   void bindDropTarget(renderChat, toast);
   initTerminal($("#terminal"));
@@ -239,13 +242,14 @@ async function boot(): Promise<void> {
     state.cwd = String(info.cwd ?? "");
     state.branch = String(info.branch ?? "main");
     state.daemon = String(info.daemon ?? "");
-    state.version = String(info.version ?? "1.0.0");
+    state.version = String(info.version ?? "1.0.1");
     $("#workspace-name").textContent = workspaceName(state.cwd) || t("sidebar.chooseFolder");
-    $("#workspace-path").textContent = state.cwd;
+    $("#workspace-path").textContent = state.cwd ? displayWorkspacePath(state.cwd) : "";
     $("#branch").textContent = state.branch;
     $("#version").textContent = `v${state.version}`;
     if (state.cwd) rememberWorkspace(state.cwd);
     renderWorkspaceTabs();
+    await syncEnvironmentForWorkspace(state.cwd);
     renderChat();
   } catch (error) {
     toast(`workspace info failed: ${String(error)}`);
@@ -270,7 +274,8 @@ async function boot(): Promise<void> {
     await loadExtensions();
     syncWindowTitle();
     if (state.cwd) await fetchWorkspaceRepos(state.cwd);
-    void fetchEnvironments();
+    await fetchEnvironments();
+    await syncEnvironmentForWorkspace(state.cwd);
     void fetchUpdateStatus(false);
     const scenario = new URLSearchParams(location.search).get("scenario");
     const onboardingDone = localStorage.getItem("fcode-onboarding-done") === "1";

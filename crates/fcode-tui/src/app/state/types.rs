@@ -246,6 +246,8 @@ pub enum Mode {
     Setup,
     /// Diagnostics telemetry & bug-report overlay.
     Telemetry,
+    /// Session identity, environment, model, and token breakdown.
+    SessionInfo,
     /// Help.
     Help,
 }
@@ -276,6 +278,7 @@ impl Mode {
             Self::Updates => "updates",
             Self::Setup => "setup",
             Self::Telemetry => "telemetry",
+            Self::SessionInfo => "session",
             Self::Help => "help",
         }
     }

@@ -137,6 +137,42 @@ fn run() -> Result<(), String> {
         animation: fcode_tui::app::animation::AnimationState::default(),
         ..AppState::default()
     };
+    if let Ok(value) = runtime.block_on(client.environments()) {
+        state.environments = value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|env| {
+                let id = env["id"].as_str().unwrap_or("").to_string();
+                let name = env["name"].as_str().unwrap_or(&id);
+                let kind = env["kind"].as_str().unwrap_or("local");
+                let host = env["host"].as_str().unwrap_or("");
+                let detail = if host.is_empty() {
+                    format!("{kind} · {name}")
+                } else {
+                    format!("{kind} · {name} · {host}")
+                };
+                fcode_tui::app::EnvRow {
+                    active: id == "local",
+                    name: id,
+                    detail,
+                }
+            })
+            .collect();
+    }
+    if let Ok(active) = runtime.block_on(client.active_environment())
+        && let Some(id) = active["id"].as_str()
+    {
+        state.active_environment = id.to_string();
+        for row in &mut state.environments {
+            row.active = row.name == state.active_environment;
+        }
+        let lower = state.active_environment.to_ascii_lowercase();
+        state.remote_cd = lower.starts_with("wsl:")
+            || lower.starts_with("wsl://")
+            || lower.starts_with("ssh:")
+            || lower.starts_with("ssh://");
+    }
     if state.model.trim().is_empty() {
         match runtime.block_on(client.models()) {
             Ok(value) => match first_ready_route(&value) {
@@ -281,7 +317,18 @@ fn event_loop(
                 .map_err(|error| error.to_string())?;
         }
         while let Ok(event) = rx.try_recv() {
+            let turn_completed = matches!(&event, UiEvent::PromptDone { ok: true, .. });
             apply_ui_event(state, event, active_session);
+            // Drain follow-ups only after a turn completes normally. A user
+            // cancellation (Esc) leaves queued prompts intact, matching Zed's
+            // queue semantics; `/steer` submits explicitly.
+            if turn_completed
+                && !state.pending
+                && !state.queue.is_empty()
+                && let Some(next) = state.take_queued()
+            {
+                submit_text(state, runtime, client, tx, active_session, next);
+            }
             generation.store(state.selection_generation, Ordering::SeqCst);
         }
         if event::poll(Duration::from_millis(80)).map_err(|error| error.to_string())? {
@@ -424,12 +471,18 @@ pub(super) fn ensure_live_session(
             );
         }
     }
-    let created = runtime.block_on(client.ensure_session(
+    let environment = if state.active_environment.trim().is_empty() {
+        "local"
+    } else {
+        state.active_environment.trim()
+    };
+    let created = runtime.block_on(client.ensure_session_with_environment(
         &state.workspace,
         &state.model,
         "interactive session",
         &state.permission_mode,
         state.session.as_deref(),
+        Some(environment),
     ))?;
     let session = created.ok_or("daemon did not return a session id")?;
     state.switch_session(session.clone());

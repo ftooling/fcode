@@ -17,11 +17,21 @@ export interface ToolView {
   ok?: boolean;
   output: string;
 }
+export interface MessageImageView {
+  name?: string;
+  mimeType?: string;
+  dataBase64?: string;
+  /** Direct preview URL (data/blob/http) when no base64 payload is stored. */
+  src?: string;
+  width?: number;
+  height?: number;
+}
 export interface MessageView {
   role: "user" | "assistant" | "system" | "error";
   text: string;
   reasoning?: string;
   tools: ToolView[];
+  images?: MessageImageView[];
   model?: string;
   usage?: string;
 }
@@ -209,6 +219,11 @@ export interface Attachment {
   name: string;
   path: string;
   kind: "file" | "image";
+  mimeType?: string;
+  dataBase64?: string;
+  width?: number;
+  height?: number;
+  sizeBytes?: number;
 }
 export interface QueuedPrompt {
   id: string;

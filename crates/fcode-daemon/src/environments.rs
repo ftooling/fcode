@@ -3,22 +3,27 @@
 
 //! Multi-repo git discovery and WSL/SSH remote environments.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, RwLock};
 
 use axum::Router;
-use axum::extract::Query;
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::Json;
-use axum::routing::get;
+use axum::routing::{get, post};
+use fcode_protocol::SessionId;
 use fcode_tools::git_scan::{WorkspaceGitSummary, scan_workspace_repos};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::state::DaemonState;
+
+/// Environment id used when no default or session override is set.
+pub const DEFAULT_ENVIRONMENT_ID: &str = "local";
 
 /// Kind of execution environment exposed by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +383,598 @@ pub fn discover_all_environments() -> Vec<DiscoveredEnvironment> {
     entries
 }
 
+/// Active and per-session execution-environment selection shared by the
+/// dispatcher and the HTTP API. The default is `local`; a session binding
+/// overrides the default for one session only.
+#[derive(Debug)]
+pub struct EnvironmentRegistry {
+    active: RwLock<String>,
+    sessions: Mutex<BTreeMap<SessionId, String>>,
+}
+
+impl Default for EnvironmentRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EnvironmentRegistry {
+    /// Registry whose default environment is `local`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            active: RwLock::new(DEFAULT_ENVIRONMENT_ID.to_string()),
+            sessions: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Current default environment id.
+    #[must_use]
+    pub fn active(&self) -> String {
+        self.active
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Update the default environment id. Callers validate against discovery
+    /// before storing.
+    pub fn set_active(&self, id: &str) {
+        *self
+            .active
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = id.to_string();
+    }
+
+    /// Bind one session to an environment id, overriding the default.
+    pub fn bind_session(&self, session: SessionId, id: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session, id.to_string());
+    }
+
+    /// Environment in effect for one session: the session binding, else the
+    /// default.
+    #[must_use]
+    pub fn for_session(&self, session: SessionId) -> String {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&session)
+            .cloned()
+            .unwrap_or_else(|| self.active())
+    }
+}
+
+/// One browsable directory entry from a local or remote environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteDirEntry {
+    /// Directory name.
+    pub name: String,
+    /// Full path of the directory.
+    pub path: String,
+    /// Always `dir`; only directories are listed.
+    pub kind: &'static str,
+}
+
+/// Parse a Windows UNC path into the WSL distribution and its POSIX path.
+///
+/// Accepts `\\?\UNC\wsl.localhost\<distro>\...`, `\\wsl.localhost\<distro>\...`,
+/// and `\\wsl$\<distro>\...`; backslashes inside the path become forward
+/// slashes. Returns `None` for any other path shape.
+#[must_use]
+pub fn parse_wsl_unc_path(raw: &str) -> Option<(String, String)> {
+    const PREFIXES: [&str; 4] = [
+        r"\\?\unc\wsl.localhost\",
+        r"\\?\unc\wsl$\",
+        r"\\wsl.localhost\",
+        r"\\wsl$\",
+    ];
+    let lowered = raw.to_ascii_lowercase();
+    let rest = PREFIXES
+        .iter()
+        .find_map(|prefix| lowered.strip_prefix(prefix))?;
+    let tail = &raw[raw.len() - rest.len()..];
+    let (distro, remainder) = match tail.find('\\') {
+        Some(index) => (&tail[..index], &tail[index + 1..]),
+        None => (tail, ""),
+    };
+    if distro.is_empty() {
+        return None;
+    }
+    let posix = if remainder.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", remainder.replace('\\', "/"))
+    };
+    Some((distro.to_string(), posix))
+}
+
+/// Parse a `wsl://<distro>/<path>` or `wsl:<distro>` workspace URI, or a
+/// Windows UNC WSL path, into `(distro, clean POSIX path)`.
+#[must_use]
+pub fn parse_wsl_uri(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("wsl://").map(|_| &trimmed[6..]) {
+        let (distro, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        if distro.trim().is_empty() {
+            return None;
+        }
+        let path = if tail.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", tail.trim_start_matches('/'))
+        };
+        return Some((distro.to_string(), path));
+    }
+    if let Some(rest) = lower.strip_prefix("wsl:").map(|_| &trimmed[4..]) {
+        let rest = rest.trim_start_matches("//");
+        let (distro, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        if distro.trim().is_empty() {
+            return None;
+        }
+        let path = if tail.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", tail.trim_start_matches('/'))
+        };
+        return Some((distro.to_string(), path));
+    }
+    parse_wsl_unc_path(trimmed)
+}
+
+/// Parse an `ssh://<alias>/<path>` or `ssh:<alias>` workspace URI into
+/// `(alias, clean POSIX path)`.
+#[must_use]
+pub fn parse_ssh_uri(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("ssh://").map(|_| &trimmed[6..]) {
+        let (alias, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        if alias.trim().is_empty() {
+            return None;
+        }
+        let path = if tail.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", tail.trim_start_matches('/'))
+        };
+        return Some((alias.to_string(), path));
+    }
+    if let Some(rest) = lower.strip_prefix("ssh:").map(|_| &trimmed[4..]) {
+        let rest = rest.trim_start_matches("//");
+        let (alias, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        if alias.trim().is_empty() {
+            return None;
+        }
+        let path = if tail.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", tail.trim_start_matches('/'))
+        };
+        return Some((alias.to_string(), path));
+    }
+    None
+}
+
+/// Infer the environment id (`wsl:<distro>`, `ssh:<alias>`, or `local`) from a
+/// workspace path. Used to keep the active environment synced with projects.
+#[must_use]
+pub fn environment_id_for_path(raw: &str) -> String {
+    if let Some((distro, _)) = parse_wsl_uri(raw) {
+        return format!("wsl:{distro}");
+    }
+    if let Some((alias, _)) = parse_ssh_uri(raw) {
+        return format!("ssh:{alias}");
+    }
+    DEFAULT_ENVIRONMENT_ID.to_string()
+}
+
+/// Normalize a path passed to a remote browser/tool into a clean POSIX path
+/// under the requested environment. Strips `wsl://` / `ssh://` URIs and
+/// Windows WSL UNC prefixes; Windows drive paths map to `/mnt/<drive>` for
+/// WSL. Relative paths are anchored at `/`.
+#[must_use]
+pub fn normalize_remote_posix_path(env_id: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let id = env_id.trim().to_ascii_lowercase();
+    let parsed = if id.starts_with("wsl:") {
+        parse_wsl_uri(trimmed).map(|(_, path)| path)
+    } else if id.starts_with("ssh:") {
+        parse_ssh_uri(trimmed)
+            .map(|(_, path)| path)
+            .or_else(|| parse_wsl_unc_path(trimmed).map(|(_, path)| path))
+    } else {
+        None
+    };
+    if let Some(path) = parsed {
+        return normalize_remote_base(&path);
+    }
+    let cleaned = clean_display_path(trimmed);
+    if cleaned.starts_with('/') {
+        return normalize_remote_base(&cleaned.replace('\\', "/"));
+    }
+    let bytes = cleaned.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = cleaned[2..].replace('\\', "/");
+        if rest.is_empty() || rest == "/" {
+            return format!("/mnt/{drive}");
+        }
+        return normalize_remote_base(&format!("/mnt/{drive}{rest}"));
+    }
+    let slash = cleaned.replace('\\', "/");
+    if slash.starts_with('/') {
+        normalize_remote_base(&slash)
+    } else {
+        normalize_remote_base(&format!("/{slash}"))
+    }
+}
+
+/// Strip Windows canonicalization prefixes for display: `\\?\UNC\` becomes
+/// `\\` and a bare `\\?\` is removed entirely.
+#[must_use]
+pub fn clean_display_path(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    raw.to_string()
+}
+
+/// Quote one argument for POSIX `sh` with single quotes, the escaping used
+/// for every WSL and SSH remote command line.
+#[must_use]
+pub fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', r"'\''"))
+}
+
+/// Parse the newline-delimited directory listing produced by
+/// [`remote_browse_script`] into sorted entries. Lines may be absolute or
+/// `./`-relative POSIX paths; the browsed base itself and blank lines are
+/// ignored, and relative paths are joined onto `base`.
+#[must_use]
+pub fn parse_remote_browse_output(stdout: &str, base: &str) -> Vec<RemoteDirEntry> {
+    let base = normalize_remote_base(base);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut entries: Vec<RemoteDirEntry> = stdout
+        .lines()
+        .map(|line| line.trim().trim_end_matches('/'))
+        .filter(|line| !line.is_empty() && *line != "." && *line != base)
+        .filter_map(|line| {
+            let name = line.rsplit('/').next()?;
+            if name.is_empty() {
+                return None;
+            }
+            let path = if line.starts_with('/') {
+                line.to_string()
+            } else {
+                let relative = line.strip_prefix("./").unwrap_or(line);
+                if base == "/" {
+                    format!("/{relative}")
+                } else {
+                    format!("{base}/{relative}")
+                }
+            };
+            if !seen.insert(path.clone()) {
+                return None;
+            }
+            Some(RemoteDirEntry {
+                name: name.to_string(),
+                path,
+                kind: "dir",
+            })
+        })
+        .collect();
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    entries
+}
+
+/// Normalized POSIX browse base: non-empty, without a trailing slash unless
+/// the path is the root.
+#[must_use]
+pub fn normalize_remote_base(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Parent of a POSIX path; `None` at the root or for relative paths.
+#[must_use]
+pub fn posix_parent(path: &str) -> Option<String> {
+    let trimmed = normalize_remote_base(path);
+    if trimmed == "/" {
+        return None;
+    }
+    match trimmed.rfind('/') {
+        Some(0) => Some("/".to_string()),
+        Some(index) => Some(trimmed[..index].to_string()),
+        None => None,
+    }
+}
+
+/// Remote command that lists immediate subdirectories of `path`.
+#[must_use]
+pub fn remote_browse_script(path: &str) -> String {
+    format!("find {} -maxdepth 1 -mindepth 1 -type d", shell_quote(path))
+}
+
+/// `wsl.exe` arguments listing `path` inside the distribution.
+#[must_use]
+pub fn wsl_browse_args(distro: &str, path: &str) -> Vec<String> {
+    vec![
+        "-d".to_string(),
+        distro.to_string(),
+        "--".to_string(),
+        "sh".to_string(),
+        "-lc".to_string(),
+        remote_browse_script(path),
+    ]
+}
+
+/// `ssh` arguments listing `path` on the configured host alias. `BatchMode`
+/// and a bounded connect timeout keep a dead host from stalling the daemon.
+/// The remote command is one shell-quoted string because OpenSSH joins
+/// trailing arguments with spaces before handing them to the login shell.
+#[must_use]
+pub fn ssh_browse_args(alias: &str, path: &str) -> Vec<String> {
+    let script = remote_browse_script(path);
+    vec![
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=8".to_string(),
+        "--".to_string(),
+        alias.to_string(),
+        format!("sh -lc {}", shell_quote(&script)),
+    ]
+}
+
+/// One SSH remote command string that runs `script` via `sh -lc`.
+#[must_use]
+pub fn ssh_remote_command(script: &str) -> String {
+    format!("sh -lc {}", shell_quote(script))
+}
+
+fn bad_request(message: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": message.into() })),
+    )
+}
+
+fn server_error(message: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": message.into() })),
+    )
+}
+
+async fn discover() -> Result<Vec<DiscoveredEnvironment>, (StatusCode, Json<Value>)> {
+    tokio::task::spawn_blocking(discover_all_environments)
+        .await
+        .map_err(|error| server_error(format!("environment discovery failed: {error}")))
+}
+
+async fn lookup_environment(id: &str) -> Result<DiscoveredEnvironment, (StatusCode, Json<Value>)> {
+    let wanted = id.trim();
+    discover()
+        .await?
+        .into_iter()
+        .find(|entry| entry.id == wanted)
+        .ok_or_else(|| bad_request(format!("unknown environment `{id}`")))
+}
+
+/// List local directories with clean display paths.
+fn browse_local(env_id: &str, path: &Path) -> Result<Value, String> {
+    let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut entries: Vec<RemoteDirEntry> = fs::read_dir(&canonical)
+        .map_err(|error| format!("browse {}: {error}", canonical.display()))?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            Some(RemoteDirEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path: clean_display_path(&path.display().to_string()),
+                kind: "dir",
+            })
+        })
+        .collect();
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    let cwd = clean_display_path(&canonical.display().to_string());
+    Ok(json!({
+        "env": env_id,
+        "cwd": cwd,
+        "parent": canonical.parent().map(|parent| clean_display_path(&parent.display().to_string())),
+        "entries": entries,
+    }))
+}
+
+const REMOTE_HOME_BROWSE_SCRIPT: &str = r#"target="${HOME:-/}"; printf '%s\n' "$target"; find "$target" -maxdepth 1 -mindepth 1 -type d 2>/dev/null || true"#;
+
+fn remote_home_browse_args(env_id: &str) -> Result<(String, Vec<String>), String> {
+    if let Some(distro) = env_id.strip_prefix("wsl:") {
+        Ok((
+            "wsl.exe".to_string(),
+            vec![
+                "-d".to_string(),
+                distro.to_string(),
+                "--".to_string(),
+                "sh".to_string(),
+                "-lc".to_string(),
+                REMOTE_HOME_BROWSE_SCRIPT.to_string(),
+            ],
+        ))
+    } else if let Some(alias) = env_id.strip_prefix("ssh:") {
+        Ok((
+            "ssh".to_string(),
+            vec![
+                "-o".to_string(),
+                "BatchMode=yes".to_string(),
+                "-o".to_string(),
+                "ConnectTimeout=8".to_string(),
+                "--".to_string(),
+                alias.to_string(),
+                ssh_remote_command(REMOTE_HOME_BROWSE_SCRIPT),
+            ],
+        ))
+    } else {
+        Err(format!("environment `{env_id}` does not support browsing"))
+    }
+}
+
+/// List directories inside a WSL distribution or SSH host over one batched,
+/// non-interactive process invocation.
+fn browse_remote(env_id: &str, raw_path: &str) -> Result<Value, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        let (program, args) = remote_home_browse_args(env_id)?;
+        let output = Command::new(&program)
+            .args(&args)
+            .output()
+            .map_err(|error| format!("cannot run {program}: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "{program} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let (first, rest) = stdout.split_once('\n').unwrap_or((stdout.as_str(), ""));
+        let base = normalize_remote_base(first.trim());
+        return Ok(json!({
+            "env": env_id,
+            "cwd": base,
+            "parent": posix_parent(&base),
+            "entries": parse_remote_browse_output(rest, &base),
+        }));
+    }
+    let (program, args, base) = if let Some(distro) = env_id.strip_prefix("wsl:") {
+        let posix = normalize_remote_posix_path(env_id, trimmed);
+        let base = normalize_remote_base(&posix);
+        ("wsl.exe".to_string(), wsl_browse_args(distro, &base), base)
+    } else if let Some(alias) = env_id.strip_prefix("ssh:") {
+        let base = normalize_remote_base(&normalize_remote_posix_path(env_id, trimmed));
+        ("ssh".to_string(), ssh_browse_args(alias, &base), base)
+    } else {
+        return Err(format!("environment `{env_id}` does not support browsing"));
+    };
+    let output = Command::new(&program)
+        .args(&args)
+        .output()
+        .map_err(|error| format!("cannot run {program}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{program} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    Ok(json!({
+        "env": env_id,
+        "cwd": base,
+        "parent": posix_parent(&base),
+        "entries": parse_remote_browse_output(&stdout, &base),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ActiveEnvironmentBody {
+    #[serde(alias = "environment_id", alias = "env")]
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionEnvironmentBody {
+    #[serde(alias = "id", alias = "env")]
+    environment_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowseQuery {
+    env: Option<String>,
+    path: Option<String>,
+}
+
+async fn active_environment(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let id = state.environments.active();
+    let environment = discover().await?.into_iter().find(|entry| entry.id == id);
+    Ok(Json(json!({ "id": id, "environment": environment })))
+}
+
+async fn set_active_environment(
+    State(state): State<Arc<DaemonState>>,
+    Json(body): Json<ActiveEnvironmentBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let environment = lookup_environment(&body.id).await?;
+    state.environments.set_active(&environment.id);
+    Ok(Json(
+        json!({ "id": environment.id.clone(), "environment": environment }),
+    ))
+}
+
+async fn bind_session_environment(
+    State(state): State<Arc<DaemonState>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<SessionEnvironmentBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let session = SessionId::from_str(&id)
+        .map_err(|error| bad_request(format!("invalid session id: {error}")))?;
+    let environment = lookup_environment(&body.environment_id).await?;
+    state.environments.bind_session(session, &environment.id);
+    Ok(Json(json!({
+        "session_id": id,
+        "environment_id": environment.id,
+    })))
+}
+
+async fn browse_environment(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<BrowseQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let env_id = query.env.unwrap_or_else(|| state.environments.active());
+    if env_id == DEFAULT_ENVIRONMENT_ID {
+        let path = query.path.map_or_else(
+            || std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            PathBuf::from,
+        );
+        let value =
+            tokio::task::spawn_blocking(move || browse_local(DEFAULT_ENVIRONMENT_ID, &path))
+                .await
+                .map_err(|error| server_error(error.to_string()))?
+                .map_err(bad_request)?;
+        return Ok(Json(value));
+    }
+    let environment = lookup_environment(&env_id).await?;
+    let path = query.path.unwrap_or_default();
+    let value = tokio::task::spawn_blocking(move || browse_remote(&environment.id, &path))
+        .await
+        .map_err(|error| server_error(error.to_string()))?
+        .map_err(bad_request)?;
+    Ok(Json(value))
+}
+
 #[derive(Debug, Deserialize)]
 struct ReposQuery {
     cwd: Option<String>,
@@ -402,15 +999,7 @@ async fn git_repos(
 }
 
 async fn environments() -> Result<Json<Vec<DiscoveredEnvironment>>, (StatusCode, Json<Value>)> {
-    let entries = tokio::task::spawn_blocking(discover_all_environments)
-        .await
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("environment discovery failed: {error}") })),
-            )
-        })?;
-    Ok(Json(entries))
+    Ok(Json(discover().await?))
 }
 
 /// Router fragment for git workspace and environment discovery.
@@ -418,6 +1007,15 @@ pub fn router() -> Router<Arc<DaemonState>> {
     Router::new()
         .route("/api/v1/git/repos", get(git_repos))
         .route("/api/v1/environments", get(environments))
+        .route(
+            "/api/v1/environments/active",
+            get(active_environment).post(set_active_environment),
+        )
+        .route("/api/v1/environments/browse", get(browse_environment))
+        .route(
+            "/api/v1/sessions/{id}/environment",
+            post(bind_session_environment),
+        )
 }
 
 #[cfg(test)]
@@ -479,5 +1077,404 @@ mod tests {
         let entries = parse_ssh_config_from(&config);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].host.as_deref(), Some("loop.example.com"));
+    }
+
+    #[test]
+    fn registry_defaults_to_local_and_honors_overrides() {
+        let registry = EnvironmentRegistry::new();
+        assert_eq!(registry.active(), "local");
+        let session = SessionId::new();
+        assert_eq!(registry.for_session(session), "local");
+        registry.set_active("wsl:Ubuntu");
+        assert_eq!(registry.for_session(session), "wsl:Ubuntu");
+        registry.bind_session(session, "ssh:web");
+        assert_eq!(registry.for_session(session), "ssh:web");
+        assert_eq!(registry.active(), "wsl:Ubuntu");
+        assert_eq!(registry.for_session(SessionId::new()), "wsl:Ubuntu");
+    }
+
+    #[test]
+    fn parses_wsl_unc_paths_across_all_prefix_forms() {
+        assert_eq!(
+            parse_wsl_unc_path(r"\\?\UNC\wsl.localhost\Ubuntu\home\dev\proj"),
+            Some(("Ubuntu".to_string(), "/home/dev/proj".to_string()))
+        );
+        assert_eq!(
+            parse_wsl_unc_path(r"\\wsl.localhost\Debian\src"),
+            Some(("Debian".to_string(), "/src".to_string()))
+        );
+        assert_eq!(
+            parse_wsl_unc_path(r"\\wsl$\Ubuntu-24.04\home\dev"),
+            Some(("Ubuntu-24.04".to_string(), "/home/dev".to_string()))
+        );
+        assert_eq!(
+            parse_wsl_unc_path(r"\\WSL.LOCALHOST\Ubuntu\mixed\Case"),
+            Some(("Ubuntu".to_string(), "/mixed/Case".to_string()))
+        );
+        assert_eq!(
+            parse_wsl_unc_path(r"\\wsl.localhost\Ubuntu"),
+            Some(("Ubuntu".to_string(), "/".to_string()))
+        );
+        assert_eq!(parse_wsl_unc_path(r"\\?\UNC\server\share\dir"), None);
+        assert_eq!(parse_wsl_unc_path(r"C:\Users\dev\proj"), None);
+        assert_eq!(parse_wsl_unc_path(r"\\wsl.localhost\\"), None);
+    }
+
+    #[test]
+    fn cleans_windows_canonicalization_prefixes() {
+        assert_eq!(
+            clean_display_path(r"\\?\UNC\wsl.localhost\Ubuntu\home\dev"),
+            r"\\wsl.localhost\Ubuntu\home\dev"
+        );
+        assert_eq!(clean_display_path(r"\\?\C:\Users\dev"), r"C:\Users\dev");
+        assert_eq!(
+            clean_display_path(r"\\wsl.localhost\Ubuntu"),
+            r"\\wsl.localhost\Ubuntu"
+        );
+        assert_eq!(clean_display_path("/home/dev"), "/home/dev");
+    }
+
+    #[test]
+    fn shell_quotes_posix_arguments() {
+        assert_eq!(shell_quote("plain"), "'plain'");
+        assert_eq!(shell_quote("/home/dev dir"), "'/home/dev dir'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn parses_remote_browse_output() {
+        let entries = parse_remote_browse_output(
+            "/home/dev/base/zeta\n\n/home/dev/base/alpha/\n/home/dev/base\n./nested\n",
+            "/home/dev/base",
+        );
+        assert_eq!(
+            entries,
+            vec![
+                RemoteDirEntry {
+                    name: "alpha".to_string(),
+                    path: "/home/dev/base/alpha".to_string(),
+                    kind: "dir",
+                },
+                RemoteDirEntry {
+                    name: "nested".to_string(),
+                    path: "/home/dev/base/nested".to_string(),
+                    kind: "dir",
+                },
+                RemoteDirEntry {
+                    name: "zeta".to_string(),
+                    path: "/home/dev/base/zeta".to_string(),
+                    kind: "dir",
+                },
+            ]
+        );
+        assert!(parse_remote_browse_output("", "/home/dev").is_empty());
+    }
+
+    #[test]
+    fn remote_browse_helpers_build_batchmode_commands() {
+        assert_eq!(
+            remote_browse_script("/home/dev"),
+            "find '/home/dev' -maxdepth 1 -mindepth 1 -type d"
+        );
+        assert_eq!(
+            wsl_browse_args("Ubuntu", "/home/dev"),
+            vec![
+                "-d",
+                "Ubuntu",
+                "--",
+                "sh",
+                "-lc",
+                "find '/home/dev' -maxdepth 1 -mindepth 1 -type d"
+            ]
+        );
+        assert_eq!(
+            ssh_browse_args("web", "/srv"),
+            vec![
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "--",
+                "web",
+                "sh -lc 'find '\\''/srv'\\'' -maxdepth 1 -mindepth 1 -type d'"
+            ]
+        );
+        assert_eq!(normalize_remote_base("/home/dev/"), "/home/dev");
+        assert_eq!(normalize_remote_base("/"), "/");
+        assert_eq!(posix_parent("/home/dev/proj").as_deref(), Some("/home/dev"));
+        assert_eq!(posix_parent("/home").as_deref(), Some("/"));
+        assert_eq!(posix_parent("/"), None);
+    }
+
+    #[test]
+    fn parses_workspace_uris_and_normalizes_remote_paths() {
+        assert_eq!(
+            parse_wsl_uri("wsl://fcode-dev/home/dev/work/fcode"),
+            Some(("fcode-dev".to_string(), "/home/dev/work/fcode".to_string()))
+        );
+        assert_eq!(
+            parse_wsl_uri(r"\\wsl.localhost\Ubuntu\home\dev"),
+            Some(("Ubuntu".to_string(), "/home/dev".to_string()))
+        );
+        assert_eq!(
+            parse_wsl_uri("wsl:fcode-dev"),
+            Some(("fcode-dev".to_string(), "/".to_string()))
+        );
+        assert_eq!(
+            parse_ssh_uri("ssh://prod/srv/app"),
+            Some(("prod".to_string(), "/srv/app".to_string()))
+        );
+        assert_eq!(
+            environment_id_for_path("wsl://fcode-dev/home/dev"),
+            "wsl:fcode-dev"
+        );
+        assert_eq!(environment_id_for_path("ssh://prod/srv/app"), "ssh:prod");
+        assert_eq!(environment_id_for_path("/home/dev/project"), "local");
+        assert_eq!(
+            normalize_remote_posix_path("wsl:fcode-dev", "wsl://fcode-dev/home/dev/work/fcode"),
+            "/home/dev/work/fcode"
+        );
+        assert_eq!(
+            normalize_remote_posix_path(
+                "wsl:fcode-dev",
+                r"\\?\UNC\wsl.localhost\fcode-dev\home\dev"
+            ),
+            "/home/dev"
+        );
+        assert_eq!(
+            normalize_remote_posix_path("ssh:prod", "ssh://prod/srv/app"),
+            "/srv/app"
+        );
+        assert_eq!(
+            normalize_remote_posix_path("wsl:fcode-dev", r"C:\work\repo"),
+            "/mnt/c/work/repo"
+        );
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::Request;
+    use fcode_core::{CoreError, ModelBackend, ModelReply, ModelRequest, ModelStep, SessionEngine};
+    use tower::ServiceExt;
+
+    struct DummyBackend;
+
+    #[async_trait]
+    impl ModelBackend for DummyBackend {
+        async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+            Ok(ModelReply {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+            })
+        }
+
+        async fn step(&self, _request: ModelRequest) -> Result<ModelStep, CoreError> {
+            Ok(ModelStep {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+                calls: Vec::new(),
+            })
+        }
+    }
+
+    fn test_app() -> (axum::Router, Arc<DaemonState>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open test engine");
+        let state = Arc::new(DaemonState::new(engine));
+        let app = router().with_state(Arc::clone(&state));
+        (app, state)
+    }
+
+    fn absent_environment_id() -> String {
+        format!("ssh:absent-{}", uuid::Uuid::now_v7())
+    }
+
+    async fn call(
+        app: axum::Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let body = body
+            .map(|body| Body::from(serde_json::to_vec(&body).expect("json")))
+            .unwrap_or_else(Body::empty);
+        let response = app
+            .oneshot(builder.body(body).expect("request"))
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value: Value = serde_json::from_slice(&bytes).expect("json response");
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn active_environment_defaults_to_local() {
+        let (app, state) = test_app();
+        let (status, value) = call(app, "GET", "/api/v1/environments/active", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["id"], "local");
+        assert_eq!(value["environment"]["id"], "local");
+        assert_eq!(state.environments.active(), "local");
+    }
+
+    #[tokio::test]
+    async fn active_environment_round_trip_and_unknown_is_400() {
+        let (app, state) = test_app();
+        let (status, value) = call(
+            app.clone(),
+            "POST",
+            "/api/v1/environments/active",
+            Some(json!({ "id": "local" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["id"], "local");
+        assert_eq!(state.environments.active(), "local");
+
+        let absent = absent_environment_id();
+        let (status, value) = call(
+            app.clone(),
+            "POST",
+            "/api/v1/environments/active",
+            Some(json!({ "id": absent })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("unknown environment"))
+        );
+        assert_eq!(state.environments.active(), "local");
+
+        let (status, value) = call(app, "GET", "/api/v1/environments/active", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["id"], "local");
+    }
+
+    #[tokio::test]
+    async fn session_environment_binding_validates_and_binds() {
+        let (app, state) = test_app();
+        let session = SessionId::new();
+        let (status, value) = call(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{session}/environment"),
+            Some(json!({ "environment_id": "local" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["session_id"], session.to_string());
+        assert_eq!(value["environment_id"], "local");
+        assert_eq!(state.environments.for_session(session), "local");
+
+        let absent = absent_environment_id();
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{session}/environment"),
+            Some(json!({ "environment_id": absent })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = call(
+            app,
+            "POST",
+            "/api/v1/sessions/not-a-uuid/environment",
+            Some(json!({ "environment_id": "local" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn browse_local_lists_sorted_directories_with_parent() {
+        let (app, _state) = test_app();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("beta")).expect("mkdir beta");
+        std::fs::create_dir(dir.path().join("alpha")).expect("mkdir alpha");
+        std::fs::write(dir.path().join("not-a-dir.txt"), "x").expect("write file");
+        let canonical = dunce::canonicalize(dir.path()).expect("canonical");
+        let uri = format!(
+            "/api/v1/environments/browse?env=local&path={}",
+            canonical.display()
+        );
+        let (status, value) = call(app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["env"], "local");
+        assert_eq!(
+            value["cwd"],
+            clean_display_path(&canonical.display().to_string())
+        );
+        assert_eq!(
+            value["parent"],
+            clean_display_path(&canonical.parent().expect("parent").display().to_string())
+        );
+        let names: Vec<&str> = value["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+        for entry in value["entries"].as_array().expect("entries") {
+            assert_eq!(entry["kind"], "dir");
+            assert!(
+                entry["path"]
+                    .as_str()
+                    .expect("path")
+                    .starts_with(value["cwd"].as_str().expect("cwd"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn browse_rejects_unknown_environment_and_missing_directory() {
+        let (app, _state) = test_app();
+        let absent = absent_environment_id();
+        let (status, value) = call(
+            app.clone(),
+            "GET",
+            &format!("/api/v1/environments/browse?env={absent}&path=/"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("unknown environment"))
+        );
+
+        let missing = format!("/definitely-missing-{}", uuid::Uuid::now_v7());
+        let (status, value) = call(
+            app,
+            "GET",
+            &format!("/api/v1/environments/browse?env=local&path={missing}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("browse"))
+        );
     }
 }

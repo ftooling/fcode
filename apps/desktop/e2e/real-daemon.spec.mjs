@@ -95,51 +95,66 @@ function startStubServer() {
           }
 
           const created = Math.floor(Date.now() / 1000);
+          const lastMessage = Array.isArray(parsed.messages) ? parsed.messages.at(-1) : null;
+          const promptText =
+            typeof lastMessage?.content === "string"
+              ? lastMessage.content
+              : JSON.stringify(lastMessage?.content ?? "");
+          const respond = () => {
+            if (res.destroyed || res.writableEnded) return;
+            if (parsed.stream) {
+              res.writeHead(200, {
+                "content-type": "text/event-stream; charset=utf-8",
+                "cache-control": "no-cache",
+                connection: "keep-alive",
+              });
+              const chunk = (content, finishReason) =>
+                `data: ${JSON.stringify({
+                  id: "chatcmpl-local",
+                  object: "chat.completion.chunk",
+                  created,
+                  model: STUB_MODEL,
+                  choices: [
+                    {
+                      index: 0,
+                      delta: content ? { content } : {},
+                      finish_reason: finishReason ?? null,
+                    },
+                  ],
+                })}\n\n`;
+              res.write(chunk(STUB_REPLY, null));
+              res.write(chunk("", "stop"));
+              res.write("data: [DONE]\n\n");
+              res.end();
+              return;
+            }
 
-          if (parsed.stream) {
-            res.writeHead(200, {
-              "content-type": "text/event-stream; charset=utf-8",
-              "cache-control": "no-cache",
-              connection: "keep-alive",
-            });
-            const chunk = (content, finishReason) =>
-              `data: ${JSON.stringify({
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
                 id: "chatcmpl-local",
-                object: "chat.completion.chunk",
+                object: "chat.completion",
                 created,
                 model: STUB_MODEL,
                 choices: [
                   {
                     index: 0,
-                    delta: content ? { content } : {},
-                    finish_reason: finishReason ?? null,
+                    message: { role: "assistant", content: STUB_REPLY },
+                    finish_reason: "stop",
                   },
                 ],
-              })}\n\n`;
-            res.write(chunk(STUB_REPLY, null));
-            res.write(chunk("", "stop"));
-            res.write("data: [DONE]\n\n");
-            res.end();
+                usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+              }),
+            );
+          };
+          // A slow turn gives the real UI time to queue and steer follow-ups
+          // while the engine-owned backend step is in flight.
+          if (promptText.includes("SLOW_FIRST_TURN")) {
+            const timer = setTimeout(respond, 5000);
+            res.on("close", () => clearTimeout(timer));
             return;
           }
-
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(
-            JSON.stringify({
-              id: "chatcmpl-local",
-              object: "chat.completion",
-              created,
-              model: STUB_MODEL,
-              choices: [
-                {
-                  index: 0,
-                  message: { role: "assistant", content: STUB_REPLY },
-                  finish_reason: "stop",
-                },
-              ],
-              usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-            }),
-          );
+          respond();
         })
         .catch((err) => {
           res.writeHead(500);
@@ -287,6 +302,13 @@ function attachDiagnostics(page) {
     if (msg.type() === "error") errors.push(msg.text());
   });
   page.on("pageerror", (err) => errors.push(err.message));
+  page.on("response", (response) => {
+    if (response.status() >= 400) {
+      const line = `${response.status()} ${response.request().method()} ${response.url()}`;
+      errors.push(line);
+      void response.text().then((body) => errors.push(`${line} body=${body.slice(0, 300)}`)).catch(() => {});
+    }
+  });
   page.on("dialog", (dialog) => dialog.accept());
   return errors;
 }
@@ -301,18 +323,33 @@ async function closeModal(page) {
 }
 
 async function setLanguage(page, lang) {
-  const hub = page.locator("[data-action='open-settings-hub']");
-  if (await hub.count()) await hub.first().click();
-
-  await page.locator("#modal .settings-hub").waitFor({ state: "visible" });
-  const general = page.locator(".settings-hub-nav [data-settings='general']");
+  const settingsView = page.locator("[data-shell-view='settings']");
+  if (!(await settingsView.isVisible().catch(() => false))) {
+    const hub = page.locator("[data-action='open-settings-hub']");
+    if (await hub.count()) await hub.first().click();
+    else await page.locator("#side-tabs [data-tab='settings']").click();
+  }
+  await settingsView.locator(".settings-hub").waitFor({ state: "visible" });
+  const general = settingsView.locator(".settings-hub-nav [data-settings='general']");
   if (await general.count()) await general.first().click();
 
-  const btn = page.locator(`#modal [data-set-locale='${lang}']`);
+  const btn = settingsView.locator(`[data-set-locale='${lang}']`);
   await expect(btn).toBeVisible();
   await btn.click();
   await expect(page.locator("html")).toHaveAttribute("lang", lang);
-  await closeModal(page);
+}
+
+async function ensureEchoProvider(page) {
+  const label = (await page.locator("#model-button-label").textContent().catch(() => "")) ?? "";
+  if (label.includes("local-echo/")) return;
+  await page.locator("[data-action='custom-provider']").click();
+  await page.locator("[data-wizard-provider-name]").fill("local-echo");
+  await page.locator("[data-wizard-base-url]").fill(`http://127.0.0.1:${stubPort}/v1`);
+  await page.locator("[data-wizard-new-key-name]").fill("queue-key");
+  await page.locator("[data-wizard-new-key-secret]").fill("tk-real-queue-0001");
+  await page.locator("[data-wizard-discover]").click();
+  await page.locator("[data-wizard-save]").click();
+  await page.locator("#modal[hidden]").waitFor({ state: "attached" });
 }
 
 async function setTheme(page, desired) {
@@ -529,20 +566,21 @@ test("NL automation planner creates, applies, triggers, and deletes routine", as
 
   await openApp(page);
   await page.locator("#side-tabs [data-tab='schedules']").click();
-  await page.locator("#automation-studio-input").waitFor({ state: "visible" });
+  const studioPage = page.locator(".automation-studio-page");
+  await studioPage.locator('input[name="prompt"]').waitFor({ state: "visible" });
 
-  await page
-    .locator("#automation-studio-input")
+  await studioPage
+    .locator('input[name="prompt"]')
     .fill("Every weekday morning summarize failing tests");
-  await page
-    .locator("#automation-studio-nl-form [data-action='plan-automation']")
+  await studioPage
+    .locator("[data-action='plan-automation']")
     .click();
   await page.locator("#automation-studio-draft").waitFor({
     state: "visible",
     timeout: 20_000,
   });
 
-  await page.locator("[data-action='automation-apply']").click();
+  await page.locator("#modal [data-action='automation-apply']").click();
   await page.locator("#modal [data-action='schedule-run']").last().waitFor({
     state: "visible",
     timeout: 20_000,
@@ -559,36 +597,110 @@ test("Cordis plugin scaffold, execute, toggle, remove", async ({ page }) => {
   const errors = attachDiagnostics(page);
 
   await openApp(page);
-  await page.locator("[data-action='open-settings-hub']").click();
-  await page
-    .locator("#modal [data-settings='plugins']")
-    .click();
+  const settingsView = page.locator("[data-shell-view='settings']");
+  if (!(await settingsView.isVisible().catch(() => false))) {
+    await page.locator("[data-action='open-settings-hub']").first().click();
+  }
+  await settingsView.locator(".settings-hub").waitFor({ state: "visible" });
+  await settingsView.locator("[data-settings='plugins']").click();
 
-  await page
-    .locator("#plugin-create-form input[name='name']")
-    .fill("ws5-check");
-  const createBtn = page.locator(
-    "#plugin-create-form button[type='submit'], #plugin-create-form [data-action='plugin-create']",
-  );
+  const form = settingsView.locator("#plugin-create-form");
+  await form.locator("input[name='name']").fill("ws5-check");
+  const createBtn = form.locator("button[type='submit'], [data-action='plugin-create']");
   if (await createBtn.count()) await createBtn.first().click();
-  else await page.locator("#plugin-create-form input[name='name']").press("Enter");
+  else await form.locator("input[name='name']").press("Enter");
 
-  await page
-    .locator("[data-plugin-reload][data-plugin-name='ws5-check']")
-    .click();
-  await page
-    .locator("[data-plugin-toggle][data-plugin-name='ws5-check']")
-    .click();
-  const anyExec = page.locator("[data-plugin-execute]");
+  await settingsView.locator("[data-plugin-reload][data-plugin-name='ws5-check']").click();
+  await settingsView.locator("[data-plugin-toggle][data-plugin-name='ws5-check']").click();
+  const anyExec = settingsView.locator("[data-plugin-execute]");
   if (await anyExec.count()) {
     await anyExec.first().click();
   }
-  await page
-    .locator("[data-plugin-delete][data-plugin-name='ws5-check']")
-    .click();
+  await settingsView.locator("[data-plugin-delete][data-plugin-name='ws5-check']").click();
   await page.locator("[data-confirm-modal='1']").click();
 
   await closeModal(page);
+  expect(errors).toEqual([]);
+});
+
+test("real daemon queue: Edit, Send now/steer, and Cancel reach RPC + journal events", async ({
+  page,
+}) => {
+  const errors = attachDiagnostics(page);
+  await openApp(page);
+  await ensureEchoProvider(page);
+  await expect(page.locator("#model-button-label")).toContainText("local-echo/", {
+    timeout: 10_000,
+  });
+
+  const sessionsBody = await (await page.request.get(`${baseURL}/api/v1/sessions`)).json();
+  const beforeIds = new Set(
+    (Array.isArray(sessionsBody) ? sessionsBody : (sessionsBody.sessions ?? [])).map((s) => s.id),
+  );
+
+  await page.locator("#prompt").fill("SLOW_FIRST_TURN initial request");
+  await page.locator("#prompt").press("Enter");
+  await expect(page.locator("#stop-button")).toBeVisible({ timeout: 10_000 });
+
+  // Find the session created by the first prompt.
+  let sessionId = null;
+  for (let attempt = 0; attempt < 30 && !sessionId; attempt += 1) {
+    const body = await (await page.request.get(`${baseURL}/api/v1/sessions`)).json();
+    const rows = Array.isArray(body) ? body : (body.sessions ?? []);
+    sessionId = rows.find((row) => !beforeIds.has(row.id))?.id ?? null;
+    if (!sessionId) await page.waitForTimeout(200);
+  }
+  expect(sessionId, "session created for the slow turn").toBeTruthy();
+
+  // Queue a follow-up while the slow turn is active; Edit restores it.
+  const prompt = page.locator("#prompt");
+  await prompt.fill("follow-up to steer");
+  await prompt.press("Enter");
+  const queueBar = page.locator("#queue-slot .queue-bar");
+  await expect(queueBar).toBeVisible();
+  await queueBar.locator("[data-action='queue-edit']").click();
+  await expect(prompt).toHaveValue("follow-up to steer");
+  await expect(queueBar).toHaveCount(0);
+  await prompt.press("Enter");
+  await expect(queueBar).toBeVisible();
+
+  // Send now promotes to steer, cancels the active turn, and submits the
+  // queued prompt through the real daemon.
+  await queueBar.locator("[data-action='queue-send-now']").click();
+  await expect(queueBar).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.locator("#chat")).toContainText("follow-up to steer", {
+    timeout: 15_000,
+  });
+  await expect(page.locator(".message.assistant").last()).toContainText(STUB_REPLY, {
+    timeout: 15_000,
+  });
+
+  // Cancel: removing a queued prompt before sending keeps it out of the journal.
+  await prompt.fill("SLOW_FIRST_TURN second slow turn");
+  await prompt.press("Enter");
+  await expect(page.locator("#stop-button")).toBeVisible({ timeout: 10_000 });
+  await prompt.fill("CANCELLED_QUEUE_PROMPT");
+  await prompt.press("Enter");
+  await expect(queueBar).toBeVisible();
+  await queueBar.locator("[data-action='queue-remove']").click();
+  await expect(queueBar).toHaveCount(0);
+
+  const eventsBody = await (
+    await page.request.get(`${baseURL}/api/v1/sessions/${sessionId}/events?after_seq=0&limit=200`)
+  ).json();
+  const kinds = (eventsBody.events ?? []).map((event) => event.kind);
+  const userTexts = kinds
+    .filter((kind) => kind?.type === "user_message")
+    .map((kind) => kind.data?.text ?? "");
+  expect(userTexts.some((text) => text.includes("follow-up to steer"))).toBe(true);
+  expect(userTexts.some((text) => text.includes("CANCELLED_QUEUE_PROMPT"))).toBe(false);
+
+  // Mode switching must never surface a fake `model switched · X → X` note.
+  await page.locator("#permission-pill").click();
+  await page.locator("#mode-menu [data-mode-option='plan']").click();
+  await expect(page.locator("#permission-pill")).toHaveText("plan");
+  await expect(page.locator("#chat")).not.toContainText("model switched");
+
   expect(errors).toEqual([]);
 });
 

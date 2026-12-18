@@ -441,3 +441,196 @@ test("onboarding modal closes on Escape and inspector does not trap Tab focus", 
   }
   expect(insideInspector).toBe(false);
 });
+
+test("compact queue strip stays single-line and supports Send now, Edit, and Cancel", async ({ page }) => {
+  await open(page, "slow", { session: SESSION_ID });
+  const prompt = page.locator("#prompt");
+  await prompt.fill("First turn to keep the session busy while queuing follow-ups");
+  await prompt.press("Enter");
+
+  const longFollowUp = "Second very long follow-up message that previously wrapped into a massive wall blocking eighty percent of the conversation transcript";
+  await prompt.fill(longFollowUp);
+  await prompt.press("Enter");
+
+  const queueBar = page.locator("#queue-slot .queue-bar");
+  await expect(queueBar).toBeVisible();
+  const box = await queueBar.boundingBox();
+  expect(box?.height ?? 999, "compact queue strip height <= 48px").toBeLessThanOrEqual(48);
+
+  await expect(queueBar.locator("[data-action='queue-send-now']")).toBeVisible();
+  await expect(queueBar.locator("[data-action='queue-edit']")).toBeVisible();
+  await expect(queueBar.locator("[data-action='queue-remove']")).toBeVisible();
+
+  await queueBar.locator("[data-action='queue-edit']").click();
+  await expect(prompt).toHaveValue(longFollowUp);
+  await expect(queueBar).toHaveCount(0);
+
+  await prompt.press("Enter");
+  await expect(queueBar).toBeVisible();
+  await queueBar.locator("[data-action='queue-send-now']").click();
+  await expect(queueBar.locator(".queue-mode")).toHaveClass(/mode-steer/);
+  await queueBar.locator("[data-action='queue-remove']").click();
+  await expect(queueBar).toHaveCount(0);
+});
+
+test("multi-category tool calls group cleanly and Session Info copies metadata", async ({ page }) => {
+  await open(page, "dogfooding", { session: SESSION_ID });
+  const chat = page.locator("#chat");
+
+  const groups = chat.locator(".tool-group");
+  await expect(groups).toHaveCount(2);
+  await expect(groups.nth(0)).toContainText("Fetched");
+  await expect(groups.nth(0).locator(".tool-group-count")).toHaveText("5");
+  await expect(groups.nth(0).locator(".tool-group-error")).toContainText("1");
+  await expect(groups.nth(1)).toContainText("Ran");
+  await expect(groups.nth(1).locator(".tool-group-count")).toHaveText("3");
+
+  await page.click("#session-info-btn");
+  await assertFloatingBounds(page, "#session-info", "session-info");
+  const infoCard = page.locator("#session-info");
+  await expect(infoCard).toContainText(SESSION_ID.slice(0, 8));
+  await expect(infoCard.locator("[data-copy-session-id]")).toBeVisible();
+  await expect(infoCard.locator("[data-copy-resume]")).toBeVisible();
+  await expect(infoCard.locator("[data-copy-details]")).toBeVisible();
+  await expect(infoCard.locator("[data-copy-transcript]")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(infoCard).toBeHidden();
+});
+
+test("welcome copy, clean workspace title, and single plus Open Folder keep UI tidy", async ({ page }) => {
+  await open(page, "welcome");
+  const title = await page.title();
+  expect(title).toBe("fcode");
+
+  const openFolderButtons = await page.locator("#project-tree [data-action='pick-folder']").allTextContents();
+  for (const label of openFolderButtons) {
+    expect(label).not.toContain("+ +");
+  }
+  await expect(page.locator("#sidebar")).not.toContainText("\\\\?\\UNC\\");
+  await expect(page.locator(".welcome")).not.toContainText("swarm speak");
+});
+
+test("tool group stays open across streaming updates and same-model sync stays silent", async ({ page }) => {
+  await open(page, "dogfooding", { session: SESSION_ID });
+  const group = page.locator("#chat .tool-group").first();
+  await expect(group).toBeVisible();
+  await group.locator("> summary").click();
+  await expect(group).toHaveAttribute("open", "");
+  await page.waitForTimeout(1200);
+  await expect(group).toHaveAttribute("open", "");
+
+  await page.evaluate((sessionId) => {
+    window.__fcodeMock.pushEvent(sessionId, {
+      type: "assistant_message",
+      data: { text: "Streaming update arrives while the group is open.", model: "mock-provider/mock-model-fast" },
+    });
+  }, SESSION_ID);
+  await expect(page.locator("#chat")).toContainText("Streaming update arrives while the group is open.", { timeout: 6000 });
+  await expect(group).toHaveAttribute("open", "");
+
+  // The dogfooding journal includes a same-model model_changed event; it must
+  // never produce a fake `model switched · X → X` system note.
+  await expect(page.locator("#chat")).not.toContainText("model switched");
+});
+
+test("scroll anchoring follows at bottom and never jumps while reading above", async ({ page }) => {
+  await open(page, "longchat", { session: SESSION_ID });
+  const chat = page.locator("#chat");
+  await expect(chat.locator(".message")).toHaveCount(36);
+  await expect.poll(() => chat.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight), { timeout: 6000 }).toBeLessThan(45);
+
+  await page.evaluate((sessionId) => {
+    window.__fcodeMock.pushEvent(sessionId, {
+      type: "assistant_message",
+      data: { text: "Pinned follow update", model: "mock-provider/mock-model-fast" },
+    });
+  }, SESSION_ID);
+  await expect(chat).toContainText("Pinned follow update", { timeout: 6000 });
+  await expect.poll(() => chat.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(45);
+
+  await chat.evaluate((el) => {
+    el.scrollTop = 140;
+  });
+  await page.waitForTimeout(150);
+  const beforeTop = await chat.evaluate((el) => el.scrollTop);
+  await page.evaluate((sessionId) => {
+    window.__fcodeMock.pushEvent(sessionId, {
+      type: "assistant_message",
+      data: { text: "Detached follow update", model: "mock-provider/mock-model-fast" },
+    });
+  }, SESSION_ID);
+  await expect(chat).toContainText("Detached follow update", { timeout: 6000 });
+  const after = await chat.evaluate((el) => ({
+    top: el.scrollTop,
+    distance: el.scrollHeight - el.scrollTop - el.clientHeight,
+  }));
+  expect(Math.abs(after.top - beforeTop), "reading position must not jump while scrolled up").toBeLessThan(30);
+  expect(after.distance).toBeGreaterThan(40);
+});
+
+test("project environment syncs badges, left-bottom picker, remote browser, and project labels", async ({ page }) => {
+  await open(page, "welcome");
+  const sidebarEnv = page.locator("#environment-pill-sidebar");
+  await expect(sidebarEnv).toBeVisible();
+  await sidebarEnv.click();
+  const menu = page.locator("#env-menu");
+  await expect(menu).toBeVisible();
+  await menu.locator("[data-picker-item='wsl:Ubuntu-24.04']").click();
+
+  const modal = page.locator("#modal");
+  await expect(modal).toBeVisible();
+  const browser = modal.locator("#remote-browser");
+  await expect(browser).toBeVisible();
+  await expect(modal).toContainText("WSL");
+  await expect(sidebarEnv).toContainText("WSL · Ubuntu-24.04");
+  await expect(page.locator("#environment-deck")).toContainText("WSL · Ubuntu-24.04");
+
+  await browser.locator("[data-rb-entry]").first().click();
+  await expect(browser.locator(".remote-browser-path")).toContainText("/home/dev/fcode");
+  await browser.locator("[data-rb-select]").click();
+  await expect(modal).toBeHidden();
+  await expect(page.locator("#environment-deck")).toContainText("WSL · Ubuntu-24.04");
+  await expect(page.locator("#workspace-path")).toContainText("wsl://Ubuntu-24.04/home/dev/fcode");
+  await expect(page.locator("#project-tree .env-badge", { hasText: "WSL" }).first()).toBeVisible();
+  await expect(page.locator("#project-tree .env-badge", { hasText: "Local" }).first()).toBeVisible();
+
+  await sidebarEnv.click();
+  await expect(menu).toBeVisible();
+  await menu.locator("[data-picker-item='local']").click();
+  await expect(page.locator("#environment")).toContainText("This Computer");
+  await expect(page.locator("#environment-deck")).toContainText("This Computer");
+});
+
+test("pasted image shows composer thumbnail, lightbox, and chat bubble preview", async ({ page }) => {
+  const pngDataUrl =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
+  await open(page, "chat", { session: SESSION_ID });
+  const prompt = page.locator("#prompt");
+  await prompt.evaluate((element, dataUrl) => {
+    const bytes = Uint8Array.from(atob(dataUrl.split(",")[1]), (char) => char.charCodeAt(0));
+    const file = new File([bytes], "screenshot.png", { type: "image/png" });
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: transfer });
+    element.dispatchEvent(event);
+  }, pngDataUrl);
+
+  const thumb = page.locator("#attachments .attachment-thumb");
+  await expect(thumb).toBeVisible({ timeout: 5000 });
+  await thumb.click();
+  await expect(page.locator("#image-lightbox")).toBeVisible();
+  await expect(page.locator("#image-lightbox .image-lightbox-image")).toHaveAttribute("src", /^data:image\/png;base64,/);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#image-lightbox")).toBeHidden();
+
+  await prompt.fill("Describe this screenshot");
+  await prompt.press("Enter");
+  const messageThumb = page.locator(".message.user .message-image-thumb");
+  await expect(messageThumb).toBeVisible({ timeout: 8000 });
+  await messageThumb.click();
+  await expect(page.locator("#image-lightbox")).toBeVisible();
+  await expect(page.locator("#image-lightbox .image-lightbox-image")).toHaveAttribute("src", /^data:image\/png;base64,/);
+  await page.locator("#image-lightbox [data-image-lightbox-close]").last().click();
+  await expect(page.locator("#image-lightbox")).toBeHidden();
+});

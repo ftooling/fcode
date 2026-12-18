@@ -1,8 +1,8 @@
-# Getting Started (v1.0.0)
+# Getting Started (v1.0.1)
 
 fcode is a native Rust coding-agent harness. One daemon owns the journal and the
 agent loop; the terminal, the desktop app, and editor integrations are clients of
-that daemon. This page covers v1.0.0 and gets you from a clone to a verified
+that daemon. This page covers v1.0.1 and gets you from a clone to a verified
 change.
 
 ## Requirements
@@ -32,11 +32,11 @@ Binary outputs:
 
 | Binary | Purpose |
 |---|---|
-| `target/release/fcode` | unified CLI (v1.0.0) |
-| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.0) |
-| `target/release/fcode-tui` | Ratatui client (v1.0.0) |
-| `target/release/fcode-mcp` | MCP server over stdio (v1.0.0) |
-| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.0) |
+| `target/release/fcode` | unified CLI (v1.0.1) |
+| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.1) |
+| `target/release/fcode-tui` | Ratatui client (v1.0.1) |
+| `target/release/fcode-mcp` | MCP server over stdio (v1.0.1) |
+| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.1) |
 
 To install the CLI and the daemon onto your `PATH` instead:
 
@@ -61,7 +61,7 @@ First launch needs no configuration file. fcode registers a preset when its
 credential variable already exists in your environment, and probes the loopback
 ports for local OpenAI-compatible servers (`ollama`, `lmstudio`, `llamacpp`,
 `vllm`). If nothing is ready yet, add a provider from the `/connect` catalog of
-330+ providers, or run `fcode providers wizard`.
+330 providers, or run `fcode providers wizard`.
 
 The daemon never invents a route. With no ready provider, a request fails with a
 visible error instead of a silent fallback.
@@ -92,7 +92,7 @@ closed with a visible `missing credential` error. There is no silent fallback.
 
 Run `fcode providers wizard` to step through adding your first provider:
 
-1. Search the catalog of 330+ providers, pick a preset, or add a custom provider
+1. Search the catalog of 330 providers, pick a preset, or add a custom provider
 2. Enter the credential environment variable name
 3. Configure the wire protocol and model list
 4. Choose a KeyPool strategy (round_robin, priority_failover, least_used)

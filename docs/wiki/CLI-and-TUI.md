@@ -6,7 +6,7 @@ speaks HTTP and SSE to the daemon — it never owns a second history.
 
 ## `fcode --help`
 
-Verbatim output on v1.0.0:
+Verbatim output on v1.0.1:
 
 ```text
 fcode — native coding-agent harness
@@ -54,7 +54,7 @@ SWARM OPTIONS:
 There is no built-in default route. `fcode run` resolves `--model`, then
 `FCODE_MODEL`, then the first ready route; with nothing ready it stops and
 points at `fcode providers add <id>` instead of picking a provider on your
-behalf. `fcode --version` prints the package version (`fcode 1.0.0`).
+behalf. `fcode --version` prints the package version (`fcode 1.0.1`).
 
 ## Headless runs
 
@@ -166,7 +166,7 @@ lists.
 | `/fix [failure]` | diagnose and fix the latest failure |
 | `/provider` | provider readiness and strict allowlist |
 | `/providers` | multi-key pool health and key state |
-| `/connect [query]` | search the 330+ provider catalog; `fcode providers add <id>` connects one |
+| `/connect [query]` | search the 330 provider catalog; `fcode providers add <id>` connects one |
 | `/effort` | cycle low, medium, high, max, ultra |
 | `/cd [path]` | workspace picker or direct path |
 | `/repos`, `/remote` | discover git repositories; show remote and branch status |

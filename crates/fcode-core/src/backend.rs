@@ -120,6 +120,103 @@ impl ModelTurn {
     }
 }
 
+/// Maximum decoded bytes accepted for one attached prompt image.
+pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of images one prompt turn may attach.
+pub const MAX_IMAGES_PER_TURN: usize = 4;
+/// Model prompt used when a turn carries images but no user text.
+pub const IMAGE_ONLY_PROMPT: &str = "Inspect the attached image(s).";
+/// MIME types accepted for prompt image attachments.
+pub const ALLOWED_IMAGE_MIME_TYPES: [&str; 4] =
+    ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// One base64-encoded image attached to a prompt.
+///
+/// This mirrors the provider crate's wire attachment type so the engine never
+/// needs a provider dependency; the daemon maps between the two at the
+/// backend boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptImage {
+    /// Display name (file name) of the attachment.
+    pub name: String,
+    /// MIME type, validated against [`ALLOWED_IMAGE_MIME_TYPES`].
+    pub mime_type: String,
+    /// Base64-encoded image bytes, without a data-URL prefix.
+    pub data_base64: String,
+}
+
+impl PromptImage {
+    /// Build an image attachment from its parts.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        mime_type: impl Into<String>,
+        data_base64: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            mime_type: mime_type.into(),
+            data_base64: data_base64.into(),
+        }
+    }
+
+    /// Upper bound on decoded bytes implied by a base64 payload length. Exact
+    /// for canonical padded and unpadded payloads; never underestimates.
+    #[must_use]
+    pub fn decoded_len_bound(encoded: &str) -> usize {
+        let body = encoded.trim_end_matches('=').len();
+        body / 4 * 3
+            + match body % 4 {
+                2 => 1,
+                3 => 2,
+                _ => 0,
+            }
+    }
+}
+
+/// Validate attachment count, MIME allowlist, and per-image size cap.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidRequest`] when more than
+/// [`MAX_IMAGES_PER_TURN`] images are attached, when a MIME type is outside
+/// [`ALLOWED_IMAGE_MIME_TYPES`], or when an attachment decodes above
+/// [`MAX_IMAGE_BYTES`].
+pub fn validate_images(images: &[PromptImage]) -> Result<(), CoreError> {
+    if images.len() > MAX_IMAGES_PER_TURN {
+        return Err(CoreError::InvalidRequest(format!(
+            "prompt attaches {} images, limit is {MAX_IMAGES_PER_TURN}",
+            images.len()
+        )));
+    }
+    for (index, image) in images.iter().enumerate() {
+        if !ALLOWED_IMAGE_MIME_TYPES.contains(&image.mime_type.as_str()) {
+            return Err(CoreError::InvalidRequest(format!(
+                "image `{}` has unsupported mime type `{}`; allowed: {}",
+                image_label(image, index),
+                image.mime_type,
+                ALLOWED_IMAGE_MIME_TYPES.join(", ")
+            )));
+        }
+        let decoded = PromptImage::decoded_len_bound(&image.data_base64);
+        if decoded > MAX_IMAGE_BYTES {
+            return Err(CoreError::InvalidRequest(format!(
+                "image `{}` is about {decoded} bytes, limit is {MAX_IMAGE_BYTES}",
+                image_label(image, index)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn image_label(image: &PromptImage, index: usize) -> String {
+    if image.name.trim().is_empty() {
+        format!("image-{}", index + 1)
+    } else {
+        image.name.clone()
+    }
+}
+
 /// One prompt submitted to a backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRequest {
@@ -133,6 +230,8 @@ pub struct ModelRequest {
     pub cwd: PathBuf,
     /// New prompt text.
     pub prompt: String,
+    /// Base64 image attachments carried by the new prompt.
+    pub images: Vec<PromptImage>,
     /// Prior journal messages, oldest first.
     pub history: Vec<ModelTurn>,
     /// Assistant/tool turns produced earlier in this same agent loop.
@@ -201,3 +300,105 @@ pub trait ModelBackend: Send + Sync + 'static {
 
 /// Backend handle stored by the engine.
 pub type SharedBackend = Arc<dyn ModelBackend>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(mime: &str, data: &str) -> PromptImage {
+        PromptImage::new("shot.png", mime, data)
+    }
+
+    #[test]
+    fn decoder_length_bound_matches_padded_base64() {
+        // "aGVsbG8=" is base64 for "hello": 5 decoded bytes. The bound must
+        // equal the true decoded length for canonical padded payloads, and for
+        // the same payload without padding.
+        assert_eq!(PromptImage::decoded_len_bound("aGVsbG8="), 5);
+        assert_eq!(PromptImage::decoded_len_bound("aGVsbG8"), 5);
+        assert_eq!(PromptImage::decoded_len_bound(""), 0);
+        assert_eq!(PromptImage::decoded_len_bound("aGk="), 2);
+        assert_eq!(PromptImage::decoded_len_bound("aGk"), 2);
+        assert_eq!(PromptImage::decoded_len_bound("YQ=="), 1);
+        assert_eq!(PromptImage::decoded_len_bound("YQ"), 1);
+        assert_eq!(PromptImage::decoded_len_bound("YWI="), 2);
+        assert_eq!(PromptImage::decoded_len_bound("YWJj"), 3);
+    }
+
+    #[test]
+    fn valid_attachments_pass_validation() {
+        let images = vec![
+            image("image/png", "aGVsbG8="),
+            image("image/jpeg", "aGk="),
+            image("image/webp", "aGk="),
+            image("image/gif", "aGk="),
+        ];
+        validate_images(&images).expect("valid");
+        validate_images(&[]).expect("no images is valid");
+    }
+
+    #[test]
+    fn more_than_the_maximum_images_is_rejected() {
+        let images = vec![image("image/png", "aGk="); MAX_IMAGES_PER_TURN + 1];
+        assert!(matches!(
+            validate_images(&images),
+            Err(CoreError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn unsupported_mime_types_are_rejected() {
+        assert!(matches!(
+            validate_images(&[image("application/pdf", "aGk=")]),
+            Err(CoreError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            validate_images(&[image("Image/PNG", "aGk=")]),
+            Err(CoreError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn oversized_images_are_rejected() {
+        // 11_184_812 base64 characters bound above the 8 MiB cap.
+        let oversized = "A".repeat(MAX_IMAGE_BYTES / 3 * 4 + 4);
+        assert!(PromptImage::decoded_len_bound(&oversized) > MAX_IMAGE_BYTES);
+        assert!(matches!(
+            validate_images(&[image("image/png", &oversized)]),
+            Err(CoreError::InvalidRequest(_))
+        ));
+        // Exactly at the cap still passes. A canonical base64 body for exactly
+        // MAX_IMAGE_BYTES decoded bytes is ceil(4n/3) characters; 8 MiB is not
+        // divisible by 3, so a plain 4-per-3 grouping would undershoot.
+        let capped = "A".repeat((MAX_IMAGE_BYTES * 4).div_ceil(3));
+        assert_eq!(PromptImage::decoded_len_bound(&capped), MAX_IMAGE_BYTES);
+        validate_images(&[image("image/png", &capped)]).expect("at cap");
+    }
+
+    #[test]
+    fn blank_names_get_positional_labels_in_errors() {
+        // A blank name (empty or whitespace-only) falls back to the positional
+        // label; a named attachment keeps its own name in the message.
+        let error = validate_images(&[PromptImage::new("", "video/mp4", "aGk=")])
+            .expect_err("rejected by mime allowlist");
+        assert!(error.to_string().contains("image-1"), "{error}");
+
+        let error = validate_images(&[PromptImage::new("   ", "video/mp4", "aGk=")])
+            .expect_err("rejected by mime allowlist");
+        assert!(error.to_string().contains("image-1"), "{error}");
+
+        let error = validate_images(&[
+            image("image/png", "aGk="),
+            PromptImage::new("clip.mp4", "video/mp4", "aGk="),
+        ])
+        .expect_err("second image rejected by mime allowlist");
+        assert!(error.to_string().contains("clip.mp4"), "{error}");
+
+        let error = validate_images(&[
+            image("image/png", "aGk="),
+            PromptImage::new("", "video/mp4", "aGk="),
+        ])
+        .expect_err("second image rejected by mime allowlist");
+        assert!(error.to_string().contains("image-2"), "{error}");
+    }
+}

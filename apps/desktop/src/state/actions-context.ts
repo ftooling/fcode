@@ -76,9 +76,12 @@ function cleanSessionTitle(): string {
 export function computeWindowTitle(): string {
   const cleanTitle = cleanSessionTitle();
   const workspace = state.cwd ? workspaceName(state.cwd).trim() : "";
+  const workspaceIsBrand = workspace.toLowerCase() === "fcode";
   if (!cleanTitle || cleanTitle.toLowerCase() === workspace.toLowerCase()) {
-    return workspace ? `${workspace} — fcode` : "fcode";
+    if (!workspace || workspaceIsBrand) return "fcode";
+    return `${workspace} — fcode`;
   }
+  if (workspaceIsBrand) return `${cleanTitle} — fcode`;
   if (workspace) return `${cleanTitle} — ${workspace} — fcode`;
   return `${cleanTitle} — fcode`;
 }

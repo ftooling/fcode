@@ -1,0 +1,331 @@
+{
+  "schema_version": 1,
+  "release": "1.0.1",
+  "generated_at": "2026-12-18T17:40:32Z",
+  "commit": "bbd82bd45d138cd5528f94d787c6264c3d67ef82",
+  "branch": "main",
+  "environment": {
+    "runner": "ubuntu-24.04 (GitHub-hosted)",
+    "platform": "Linux x86_64",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "hyperfine": "hyperfine 2.0.0"
+  },
+  "competitors": {
+    "opencode": {
+      "installed": true,
+      "path": "opencode",
+      "version": "opencode v2.6.4",
+      "binary_bytes": 270481584,
+      "installed_tree_bytes": 270481584
+    },
+    "claude": {
+      "installed": false
+    },
+    "codex": {
+      "installed": false
+    },
+    "cline": {
+      "installed": false
+    },
+    "continue": {
+      "installed": false
+    },
+    "zed": {
+      "installed": false
+    },
+    "aider": {
+      "installed": false
+    }
+  },
+  "warm_startup": [
+    {
+      "command": "fcode --version",
+      "median_ms": 1.3583945000000002,
+      "mean_ms": 1.3572122,
+      "max_ms": 1.4024210000000001,
+      "p95_ms": 1.4024210000000001,
+      "stddev_ms": 0.022833136893558908,
+      "peak_rss_bytes": 4233216
+    },
+    {
+      "command": "fcode --help",
+      "median_ms": 1.3502575,
+      "mean_ms": 1.3513794,
+      "max_ms": 1.4002180000000002,
+      "p95_ms": 1.4002180000000002,
+      "stddev_ms": 0.029877344148665164,
+      "peak_rss_bytes": 4237312
+    },
+    {
+      "command": "opencode --version",
+      "median_ms": 102.16089600000001,
+      "mean_ms": 103.8795374,
+      "max_ms": 114.15877300000001,
+      "p95_ms": 114.15877300000001,
+      "stddev_ms": 5.028361043174497,
+      "peak_rss_bytes": 93251584
+    },
+    {
+      "command": "opencode --help",
+      "median_ms": 103.1110565,
+      "mean_ms": 102.91082229999999,
+      "max_ms": 105.82667000000001,
+      "p95_ms": 105.82667000000001,
+      "stddev_ms": 2.1622126707257823,
+      "peak_rss_bytes": 93145088
+    }
+  ],
+  "cold_startup": [
+    {
+      "command": "fcode --version",
+      "median_ms": 1.4249749999999999,
+      "mean_ms": 1.4199878,
+      "max_ms": 1.502402,
+      "p95_ms": 1.502402,
+      "stddev_ms": 0.06276176689832753,
+      "peak_rss_bytes": 4288512
+    },
+    {
+      "command": "fcode --help",
+      "median_ms": 1.314329,
+      "mean_ms": 1.3173212000000003,
+      "max_ms": 1.378576,
+      "p95_ms": 1.378576,
+      "stddev_ms": 0.038063951498760566,
+      "peak_rss_bytes": 4227072
+    },
+    {
+      "command": "opencode --version",
+      "median_ms": 103.11995,
+      "mean_ms": 103.22041240000001,
+      "max_ms": 109.608378,
+      "p95_ms": 109.608378,
+      "stddev_ms": 3.974447921807354,
+      "peak_rss_bytes": 93376512
+    },
+    {
+      "command": "opencode --help",
+      "median_ms": 103.25878,
+      "mean_ms": 103.3033852,
+      "max_ms": 107.030181,
+      "p95_ms": 107.030181,
+      "stddev_ms": 2.950260301126272,
+      "peak_rss_bytes": 93384704
+    }
+  ],
+  "fcode_binary_bytes": {
+    "fcode": 23172552,
+    "fcode-daemon": 25201816,
+    "fcode-tui": 9284392,
+    "fcode-mcp": 15030136
+  },
+  "internal": {
+    "commit": "bbd82bd45d138cd5528f94d787c6264c3d67ef82",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "sizes": {
+      "fcode": 23172552,
+      "fcode-daemon": 25201816,
+      "fcode-tui": 9284392,
+      "fcode-mcp": 15030136
+    },
+    "startup": [
+      {
+        "command": "target/release/fcode --version",
+        "median": 0.001284384,
+        "mean": 0.0012869806999999999,
+        "stddev": 0.000016178606285599656,
+        "min": 0.0012680990000000002,
+        "max": 0.0013182740000000001
+      },
+      {
+        "command": "target/release/fcode --help",
+        "median": 0.001304709,
+        "mean": 0.0013104798,
+        "stddev": 0.00003877273648898728,
+        "min": 0.001267448,
+        "max": 0.0013746090000000002
+      },
+      {
+        "command": "target/release/fcode doctor",
+        "median": 0.0025050805,
+        "mean": 0.0025063769,
+        "stddev": 0.00003474549093191802,
+        "min": 0.0024505290000000003,
+        "max": 0.00255103
+      }
+    ],
+    "rss_kib": {
+      "idle_kib": 13784,
+      "one_session_kib": 14492,
+      "five_sessions_kib": 14532,
+      "ten_sessions_kib": 14544
+    },
+    "micro": {
+      "version": "1.0.0",
+      "workspace": "<isolated-workspace>",
+      "results": [
+        {
+          "name": "hash_read_20k_lines",
+          "value": 1.903716,
+          "unit": "ms"
+        },
+        {
+          "name": "hash_edit_200_atomic",
+          "value": 4.825945,
+          "unit": "ms"
+        },
+        {
+          "name": "hash_edit_throughput",
+          "value": 41442.66045303045,
+          "unit": "edits/s"
+        },
+        {
+          "name": "repo_search_median",
+          "value": 28.269956999999998,
+          "unit": "ms"
+        }
+      ]
+    },
+    "mcp_dispatch": {
+      "mean_ms": 0.43654658399999985,
+      "median_ms": 0.438771,
+      "p95_ms": 0.46564099999999997,
+      "samples": 500
+    },
+    "hybrid_memory": {
+      "events": 1000,
+      "journal_mode": "wal",
+      "mean_ms": 2.95635132,
+      "median_ms": 2.9399859999999998,
+      "p95_ms": 3.037462,
+      "rrf_k": 60,
+      "samples": 100,
+      "vec_version": "v0.1.9"
+    }
+  },
+  "reproduction": "scripts/bench-compare.sh benchmarks/results.json",
+  "notes": [
+    "Competitors are measured live in an isolated temporary HOME/XDG directory; absent tools are marked installed:false.",
+    "warm_startup uses 3 warmups and 10 runs; cold_startup uses no warmup and 5 runs.",
+    "peak_rss_bytes is hyperfine memory_peak_resident for one process, not a daemon idle RSS."
+  ],
+  "source_run": "https://github.com/ftooling/fcode/actions/runs/50351011986",
+  "windows": {
+    "schema_version": 1,
+    "release": "1.0.1",
+    "generated_at": "2026-12-18T17:42:35Z",
+    "commit": "bbd82bd45d138cd5528f94d787c6264c3d67ef82",
+    "environment": {
+      "runner": "windows-latest (GitHub-hosted)",
+      "platform": "Windows x64",
+      "powershell": "5.1.26100.34029"
+    },
+    "competitors": {
+      "claude": {
+        "installed": false
+      },
+      "codex": {
+        "installed": false
+      },
+      "cline": {
+        "installed": false
+      },
+      "opencode": {
+        "path": "opencode.exe",
+        "version": "opencode v2.6.4",
+        "installed": true,
+        "binary_bytes": 272583048
+      },
+      "continue": {
+        "installed": false
+      },
+      "aider": {
+        "installed": false
+      },
+      "zed": {
+        "installed": false
+      }
+    },
+    "startup": {
+      "fcode --version": {
+        "median_ms": 7.1534,
+        "mean_ms": 8.10738,
+        "p95_ms": 18.2289,
+        "max_ms": 18.2289,
+        "stddev_ms": 3.6073656296835535,
+        "peak_rss_bytes": 0
+      },
+      "fcode --help": {
+        "median_ms": 7.1105,
+        "mean_ms": 7.36314,
+        "p95_ms": 8.4053,
+        "max_ms": 8.4053,
+        "stddev_ms": 0.6166411547875941,
+        "peak_rss_bytes": 0
+      },
+      "fcode doctor": {
+        "median_ms": 10.2513,
+        "mean_ms": 91.66344000000001,
+        "p95_ms": 823.8367000000001,
+        "max_ms": 823.8367000000001,
+        "stddev_ms": 257.25959774765,
+        "peak_rss_bytes": 0
+      },
+      "opencode --version": {
+        "median_ms": 111.8207,
+        "mean_ms": 112.59486000000001,
+        "p95_ms": 116.9876,
+        "max_ms": 116.9876,
+        "stddev_ms": 2.4126610358228455,
+        "peak_rss_bytes": 0
+      },
+      "opencode --help": {
+        "median_ms": 114.1975,
+        "mean_ms": 114.2304,
+        "p95_ms": 117.3067,
+        "max_ms": 117.3067,
+        "stddev_ms": 1.7146223834354253,
+        "peak_rss_bytes": 0
+      }
+    },
+    "fcode_binary_bytes": {
+      "desktop": null,
+      "daemon": 18806272,
+      "tui": 6807040,
+      "fcode": 17007616,
+      "mcp": 11124224
+    },
+    "internal": {
+      "version": "1.0.0",
+      "workspace": "<isolated-ntfs-workspace>",
+      "results": [
+        {
+          "name": "hash_read_20k_lines",
+          "value": 1.381,
+          "unit": "ms"
+        },
+        {
+          "name": "hash_edit_200_atomic",
+          "value": 4.1818,
+          "unit": "ms"
+        },
+        {
+          "name": "hash_edit_throughput",
+          "value": 47826.294896934334,
+          "unit": "edits/s"
+        },
+        {
+          "name": "repo_search_median",
+          "value": 1.2686,
+          "unit": "ms"
+        }
+      ]
+    },
+    "reproduction": "powershell -File scripts\\bench-compare-windows.ps1",
+    "notes": [
+      "Windows process peak working set is reported per version/help probe in an isolated temp USERPROFILE.",
+      "Competitors are measured live; absent tools are marked installed:false."
+    ]
+  }
+}

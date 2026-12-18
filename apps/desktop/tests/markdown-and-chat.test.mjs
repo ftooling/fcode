@@ -173,7 +173,7 @@ try {
 
 const { renderMarkdown } = markdownModule;
 const { approvalMarkup } = approvalModule;
-const { parseDiff, renderToolCard, renderMessageElement, renderBusyRow, renderToolsMarkup, bindChatInteractions } =
+const { parseDiff, renderToolCard, renderMessageElement, renderBusyRow, renderToolsMarkup, bindChatInteractions, toolCategory, toolGroupKey, toolGroupSummary, messageActionsMarkup, expandedToolGroups, setToolGroupOpen, resetChatViewState, renderMessageImages } =
   chatModule;
 
 // --- Markdown: GFM tables ---------------------------------------------------
@@ -298,7 +298,8 @@ test("12 consecutive read_file calls group into exactly one .tool-group", () => 
   const tools = Array.from({ length: 12 }, (_, i) => tool("read_file", i));
   const html = renderToolsMarkup(tools);
   assert.equal((html.match(/class="tool-group"/g) ?? []).length, 1);
-  assert.match(html, /<details class="tool-group"><summary>/);
+  assert.match(html, /<details class="tool-group"[^>]*><summary>/);
+  assert.match(html, /data-tool-group-key="/, "groups carry a stable key for persistent disclosure state");
   assert.match(html, /class="tool-group-items"/);
   assert.equal((html.match(/class="tool-card"/g) ?? []).length, 12, "cards stay inside the group");
   assert.match(html, /Explored 12 files · 0 searches/);
@@ -331,6 +332,225 @@ test("a lone inspection call renders as a plain card", () => {
   const html = renderToolsMarkup([tool("read_file", 0)]);
   assert.doesNotMatch(html, /tool-group/);
   assert.match(html, /class="tool-card"/);
+});
+
+test("tool group open state is derived from the persistent keyed Set", () => {
+  resetChatViewState();
+  const tools = [tool("read_file", 0), tool("read_file", 1)];
+  const closed = renderToolsMarkup(tools, "message:0");
+  assert.match(closed, /data-tool-group-key="/);
+  assert.doesNotMatch(closed, /<details class="tool-group"[^>]* open/);
+  const key = /data-tool-group-key="([^"]+)"/.exec(closed)?.[1];
+  assert.ok(key);
+  setToolGroupOpen(key, true);
+  assert.equal(expandedToolGroups.has(key), true);
+  const open = renderToolsMarkup(tools, "message:0");
+  assert.match(open, /<details class="tool-group"[^>]* open/);
+  setToolGroupOpen(key, false);
+  assert.equal(expandedToolGroups.has(key), false);
+  resetChatViewState();
+});
+
+test("message image attachments render as clickable thumbnails for the lightbox", () => {
+  const markup = renderMessageImages([
+    { name: "shot.png", mimeType: "image/png", dataBase64: "AAAA", width: 16, height: 16 },
+  ]);
+  assert.match(markup, /class="message-image-button"/);
+  assert.match(markup, /data-image-preview="1"/);
+  assert.match(markup, /class="message-image-thumb"/);
+  assert.match(markup, /src="data:image\/png;base64,AAAA"/);
+  assert.match(markup, /aria-label="Preview shot\.png"/);
+  assert.equal(renderMessageImages([]), "");
+  assert.equal(renderMessageImages([{ name: "x", src: "javascript:alert(1)" }]), "");
+});
+
+// --- Multi-category smart tool grouping -------------------------------------
+function toolWithOk(name, i, ok, output = `out ${i}`) {
+  return { callId: `c${i}`, tool: name, target: `file-${i}.ts`, ok, output };
+}
+
+test("toolCategory maps every semantic bucket and isolates unknown tools", () => {
+  for (const name of ["read_file", "glob_files", "search", "list_dir", "git_status", "git_diff", "git_log"]) {
+    assert.equal(toolCategory(name), "explore", `${name} is explore`);
+  }
+  assert.equal(toolCategory("web_fetch"), "web");
+  assert.equal(toolCategory("docs_lookup"), "web");
+  assert.equal(toolCategory("run_command"), "command");
+  assert.equal(toolCategory("project_diagnostics"), "command");
+  assert.equal(toolCategory("edit_file"), "edit");
+  assert.equal(toolCategory("write_file"), "edit");
+  assert.equal(toolCategory("delete_file"), "edit");
+  assert.equal(toolCategory("run_shell"), "other");
+  assert.equal(toolGroupKey("run_shell"), "other:run_shell");
+  assert.notEqual(toolGroupKey("run_shell"), toolGroupKey("mystery_tool"));
+  assert.equal(toolGroupKey("search"), "explore");
+});
+
+test("web, command and edit runs collapse into category groups", () => {
+  const web = renderToolsMarkup([tool("web_fetch", 0), tool("docs_lookup", 1)]);
+  assert.equal((web.match(/class="tool-group"/g) ?? []).length, 1);
+  assert.match(web, /Fetched 2 pages/);
+  assert.equal((web.match(/class="tool-card"/g) ?? []).length, 2);
+
+  const command = renderToolsMarkup([tool("run_command", 0), tool("project_diagnostics", 1)]);
+  assert.equal((command.match(/class="tool-group"/g) ?? []).length, 1);
+  assert.match(command, /Ran 2 commands/);
+
+  const edit = renderToolsMarkup([tool("edit_file", 0), tool("write_file", 1), tool("delete_file", 2)]);
+  assert.equal((edit.match(/class="tool-group"/g) ?? []).length, 1);
+  assert.match(edit, /Edited 3 files/);
+  assert.equal((edit.match(/class="tool-card"/g) ?? []).length, 3);
+});
+
+test("unknown tools only group with the same tool name", () => {
+  const same = renderToolsMarkup([tool("run_shell", 0), tool("run_shell", 1), tool("run_shell", 2)]);
+  assert.equal((same.match(/class="tool-group"/g) ?? []).length, 1);
+  assert.match(same, /Called run_shell 3 times/);
+
+  const different = renderToolsMarkup([tool("run_shell", 0), tool("mystery_tool", 1)]);
+  assert.doesNotMatch(different, /tool-group/);
+  assert.equal((different.match(/class="tool-card"/g) ?? []).length, 2);
+});
+
+test("mixed categories produce one group per consecutive run and keep cards", () => {
+  const html = renderToolsMarkup([
+    tool("read_file", 0),
+    tool("search", 1),
+    tool("run_command", 2),
+    tool("edit_file", 3),
+    tool("web_fetch", 4),
+    tool("web_fetch", 5),
+    tool("run_shell", 6),
+  ]);
+  assert.equal((html.match(/class="tool-group"/g) ?? []).length, 2, "explore and web runs group");
+  assert.match(html, /Explored 1 files · 1 searches/);
+  assert.match(html, /Fetched 2 pages/);
+  assert.equal((html.match(/class="tool-card"/g) ?? []).length, 7, "every call stays available");
+});
+
+test("a failed call adds a red error pill to the group", () => {
+  const html = renderToolsMarkup([
+    toolWithOk("read_file", 0, true),
+    toolWithOk("read_file", 1, false),
+    toolWithOk("search", 2, false),
+  ]);
+  assert.equal((html.match(/class="tool-group"/g) ?? []).length, 1);
+  assert.match(html, /class="tool-group-error"/);
+  assert.match(html, /\(2 error\)/);
+  assert.doesNotMatch(html, /tool-group-pending/);
+});
+
+test("a running call adds a pending dot without an error pill", () => {
+  const html = renderToolsMarkup([
+    toolWithOk("web_fetch", 0, true),
+    toolWithOk("docs_lookup", 1, undefined),
+  ]);
+  assert.match(html, /class="tool-group-pending"/);
+  assert.doesNotMatch(html, /tool-group-error/);
+});
+
+test("expanded groups keep each card's target and full output", () => {
+  const html = renderToolsMarkup([tool("edit_file", 0), tool("write_file", 1)]);
+  assert.match(html, /class="tool-group-items"/);
+  assert.match(html, /file-0\.ts/);
+  assert.match(html, /file-1\.ts/);
+  assert.match(html, /out 0/);
+  assert.match(html, /out 1/);
+});
+
+test("toolGroupSummary covers every category", () => {
+  assert.equal(toolGroupSummary([tool("read_file", 0), tool("search", 1)]), "Explored 1 files · 1 searches");
+  assert.equal(toolGroupSummary([tool("web_fetch", 0), tool("web_fetch", 1)]), "Fetched 2 pages");
+  assert.equal(toolGroupSummary([tool("run_command", 0)]), "Ran 1 commands");
+  assert.equal(toolGroupSummary([tool("edit_file", 0)]), "Edited 1 files");
+  assert.equal(toolGroupSummary([tool("run_shell", 0)]), "Called run_shell 1 times");
+});
+
+// --- Message hover actions ---------------------------------------------------
+test("messageActionsMarkup offers Copy for assistants and Copy + Edit for users", () => {
+  const assistant = messageActionsMarkup({ role: "assistant", text: "**done**", tools: [] });
+  assert.match(assistant, /class="message-actions"/);
+  assert.match(assistant, /data-copy-message="\*\*done\*\*"/);
+  assert.doesNotMatch(assistant, /data-edit-resend/);
+
+  const user = messageActionsMarkup({ role: "user", text: "fix the bug", tools: [] });
+  assert.match(user, /data-copy-message="fix the bug"/);
+  assert.match(user, /data-edit-resend="fix the bug"/);
+  assert.match(user, /Edit &amp; resend/);
+
+  assert.equal(messageActionsMarkup({ role: "system", text: "note", tools: [] }), "");
+  assert.equal(messageActionsMarkup({ role: "assistant", text: "   ", tools: [] }), "");
+});
+
+test("renderMessageElement injects hover actions into the message head", () => {
+  let element;
+  try {
+    installGlobal("document", { createElement: (tag) => new FakeElement(tag) });
+    element = renderMessageElement({
+      role: "user",
+      text: "refactor this",
+      tools: [],
+    });
+  } finally {
+    installGlobal("document", previousDocument);
+  }
+  const headMarkup = (element.children[0]._inserts ?? []).map((entry) => entry.html).join("\n");
+  assert.match(headMarkup, /class="message-actions"/);
+  assert.match(headMarkup, /data-copy-message="refactor this"/);
+  assert.match(headMarkup, /data-edit-resend="refactor this"/);
+});
+
+test("bindChatInteractions copies a raw message and loads edit-and-resend text", async () => {
+  const container = new FakeElement("div");
+  clipboardWrites.length = 0;
+  const copied = [];
+  const prompt = {
+    value: "",
+    focused: false,
+    events: [],
+    focus() { this.focused = true; },
+    dispatchEvent(event) { this.events.push(event.type); },
+  };
+  const copyButton = {
+    dataset: { copyMessage: "# Title\n\nraw **markdown**" },
+    textContent: "Copy",
+    isConnected: true,
+    closest: (selector) => (selector === "[data-copy-message]" ? copyButton : null),
+    getAttribute: () => null,
+  };
+  const editButton = {
+    dataset: { editResend: "make it better" },
+    textContent: "Edit & resend",
+    closest: (selector) => (selector === "[data-edit-resend]" ? editButton : null),
+    getAttribute: () => null,
+  };
+  const unsubscribe = bindChatInteractions(container, {
+    onCopyMessage: (text) => copied.push(text),
+  });
+  try {
+    installGlobal("document", {
+      createElement: (tag) => new FakeElement(tag),
+      querySelector: (selector) => (selector === "#prompt" ? prompt : null),
+    });
+    installGlobal("navigator", {
+      clipboard: { writeText: async (text) => { clipboardWrites.push(text); } },
+    });
+
+    container.dispatch("click", { target: copyButton });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(clipboardWrites, ["# Title\n\nraw **markdown**"]);
+    assert.deepEqual(copied, ["# Title\n\nraw **markdown**"]);
+    assert.equal(copyButton.textContent, "Copied");
+
+    container.dispatch("click", { target: editButton });
+    assert.equal(prompt.value, "make it better");
+    assert.equal(prompt.focused, true);
+    assert.deepEqual(prompt.events, ["input"]);
+  } finally {
+    installGlobal("document", previousDocument);
+    installGlobal("navigator", previousNavigator);
+  }
+  unsubscribe();
 });
 
 test("renderToolCard and parseDiff keep their existing behaviour", () => {

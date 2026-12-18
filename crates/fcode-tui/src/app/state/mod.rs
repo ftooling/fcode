@@ -125,6 +125,14 @@ pub struct AppState {
     pub artifacts: Vec<ArtifactRow>,
     /// Whether tool groups are expanded in UI.
     pub expanded_tool_groups: bool,
+    /// Queued follow-up prompts shown in the compact composer strip.
+    pub queue: Vec<String>,
+    /// Cumulative input tokens in the active session transcript.
+    pub tokens_in: u64,
+    /// Cumulative output tokens in the active session transcript.
+    pub tokens_out: u64,
+    /// Whether the workspace picker is browsing a remote environment.
+    pub remote_cd: bool,
 }
 
 impl Default for AppState {
@@ -197,6 +205,10 @@ impl Default for AppState {
             update_info: None,
             artifacts: Vec::new(),
             expanded_tool_groups: false,
+            queue: Vec::new(),
+            tokens_in: 0,
+            tokens_out: 0,
+            remote_cd: false,
         }
     }
 }
@@ -206,6 +218,32 @@ impl AppState {
     #[must_use]
     pub fn t(&self) -> &'static Strings {
         i18n::strings(self.locale)
+    }
+
+    /// Canonical welcome subtitle from `shared/brand-copy.json`, shared with
+    /// Desktop. Never falls back to local swarm hype: the English brand copy
+    /// is the last resort so the subtitle is always the canonical product text.
+    #[must_use]
+    pub fn welcome_subtitle(&self) -> &'static str {
+        fcode_brand::copy::copy_for(self.locale.as_str(), "welcome.subtitle")
+            .or_else(|| fcode_brand::copy::copy_for("en", "welcome.subtitle"))
+            .unwrap_or_else(|| self.t().tagline)
+    }
+
+    /// Queue a follow-up prompt and return its position (1-based).
+    pub fn queue_followup(&mut self, prompt: impl Into<String>) -> usize {
+        let prompt = prompt.into();
+        self.queue.push(prompt);
+        self.queue.len()
+    }
+
+    /// Promote the oldest queued follow-up for `/steer`.
+    pub fn take_queued(&mut self) -> Option<String> {
+        if self.queue.is_empty() {
+            None
+        } else {
+            Some(self.queue.remove(0))
+        }
     }
 
     /// Switch the active UI locale (`en` or `tr`).

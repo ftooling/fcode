@@ -16,9 +16,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fcode_core::{
     CoreError, ModelBackend, ModelReply, ModelRequest, ModelStep, ModelToolCall, ModelTurn,
+    PromptImage,
 };
 use fcode_provider::config_store::{ProvidersDocument, load_providers_from, providers_path};
 use fcode_provider::key_pool::SelectedKey;
+use fcode_provider::wire::ImageAttachment;
 use fcode_provider::{
     ARCEHUB_BASE_URL, ApiKey, ChatMessage, ChatRequest, ChatResponse, ChatRole, DialectDriver,
     FunctionCall, HttpRequest, HttpResponse, HttpTransport, ModelPolicy, OpenAiChatDriver, PRESETS,
@@ -696,9 +698,9 @@ impl ProviderBackend {
                 messages.push(message);
             }
         }
-        if let Some(message) = map_turn(&ModelTurn::user(request.prompt.clone())) {
-            messages.push(message);
-        }
+        let mut user_message = ChatMessage::text(ChatRole::User, request.prompt.clone());
+        user_message.images = request.images.iter().map(to_image_attachment).collect();
+        messages.push(user_message);
         for turn in &request.tool_context {
             if let Some(message) = map_turn(turn) {
                 messages.push(message);
@@ -802,6 +804,17 @@ fn map_turn(turn: &ModelTurn) -> Option<ChatMessage> {
             turn.text.clone(),
         )),
     }
+}
+
+/// Map a core prompt attachment onto the provider wire attachment type. The
+/// two structs mirror each other so the engine needs no provider dependency;
+/// this is the single place where they are bridged.
+fn to_image_attachment(image: &PromptImage) -> ImageAttachment {
+    ImageAttachment::new(
+        image.name.clone(),
+        image.mime_type.clone(),
+        image.data_base64.clone(),
+    )
 }
 
 fn parse_model(value: &str) -> Result<(ProviderId, String, Option<String>), CoreError> {
@@ -1284,6 +1297,7 @@ mod tests {
             model: model.to_string(),
             cwd: PathBuf::from("/tmp/workspace"),
             prompt: prompt.to_string(),
+            images: Vec::new(),
             history: Vec::new(),
             tool_context: Vec::new(),
         }
@@ -1360,6 +1374,99 @@ mod tests {
                 .expect("system")
                 .contains("fcode")
         );
+    }
+
+    #[tokio::test]
+    async fn prompt_images_reach_the_provider_request_payload() {
+        let transport = MockTransport::new(vec![chat_response(json!({
+            "role": "assistant",
+            "content": "a dashboard screenshot"
+        }))]);
+        let backend = ProviderBackend::new(Arc::new(transport.clone()))
+            .with_custom_provider(
+                "mock-provider",
+                "http://127.0.0.1:9/v1",
+                "FCODE_TEST_API_KEY",
+                vec!["mock-model-fast".to_string()],
+                Vec::new(),
+            )
+            .expect("custom provider")
+            .with_key("FCODE_TEST_API_KEY", "test-key");
+        let mut with_images = request("mock-provider/mock-model-fast", "what is this?");
+        with_images.images = vec![
+            PromptImage::new("chart.png", "image/png", "aGVsbG8="),
+            PromptImage::new("photo.jpg", "image/jpeg", "aGk="),
+        ];
+        let step = backend
+            .step(with_images)
+            .await
+            .expect("multimodal step succeeds");
+        assert_eq!(step.text, "a dashboard screenshot");
+
+        let requests = transport.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("request body is JSON");
+        let user = body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["role"] == "user")
+            .expect("outgoing user message");
+        // A multimodal user turn serializes `content` as the OpenAI
+        // content-part array: the text part plus one image_url part per image.
+        let parts = user["content"].as_array().expect("content-part array");
+        assert!(
+            parts
+                .iter()
+                .any(|part| part["type"] == "text" && part["text"] == "what is this?")
+        );
+        for (mime, data) in [("image/png", "aGVsbG8="), ("image/jpeg", "aGk=")] {
+            let url = format!("data:{mime};base64,{data}");
+            assert!(
+                parts.iter().any(|part| part["image_url"]["url"] == url),
+                "attachment `{mime}` missing from payload: {body}"
+            );
+        }
+        // The structured attachment list is mirrored on the message so dialect
+        // drivers can rebuild their native parts.
+        let images = user["images"].as_array().expect("images field");
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0]["name"], "chart.png");
+        assert_eq!(images[0]["mime_type"], "image/png");
+        assert_eq!(images[0]["data_base64"], "aGVsbG8=");
+        assert_eq!(images[1]["name"], "photo.jpg");
+    }
+
+    #[tokio::test]
+    async fn text_only_prompts_keep_the_plain_string_content_wire_format() {
+        let transport = MockTransport::new(vec![chat_response(json!({
+            "role": "assistant",
+            "content": "plain answer"
+        }))]);
+        let backend = ProviderBackend::new(Arc::new(transport.clone()))
+            .with_custom_provider(
+                "mock-provider",
+                "http://127.0.0.1:9/v1",
+                "FCODE_TEST_API_KEY",
+                vec!["mock-model-fast".to_string()],
+                Vec::new(),
+            )
+            .expect("custom provider")
+            .with_key("FCODE_TEST_API_KEY", "test-key");
+        backend
+            .step(request("mock-provider/mock-model-fast", "no images"))
+            .await
+            .expect("text-only step");
+        let requests = transport.requests.lock().expect("requests");
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("request body is JSON");
+        let user = body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["role"] == "user")
+            .expect("outgoing user message");
+        assert_eq!(user["content"], "no images");
+        assert!(user.get("images").is_none());
     }
 
     #[tokio::test]

@@ -38,12 +38,31 @@ function storedUnion<T extends string>(
   return validate(raw) ? raw : fallback;
 }
 
+/**
+ * Temporary test/e2e workspaces and platform temp directories must never leak
+ * into the persistent sidebar workspace list.
+ */
+export function isEphemeralWorkspacePath(path: string): boolean {
+  const normalized = String(path ?? "").replace(/\\/g, "/").toLowerCase();
+  return (
+    normalized.includes("appdata/local/temp/") ||
+    normalized.includes("/temp/fcode-") ||
+    normalized.includes("/tmp/fcode-") ||
+    normalized.includes("fcode-e2e-") ||
+    normalized.includes("fcode-win-")
+  );
+}
+
 export function loadWorkspaces(): WorkspaceEntry[] {
   try {
     const parsed = JSON.parse(localStorage.getItem(WORKSPACE_STORAGE) ?? "[]") as WorkspaceEntry[];
-    return Array.isArray(parsed)
-      ? parsed.filter((entry) => typeof entry.path === "string").slice(0, 12)
-      : [];
+    if (!Array.isArray(parsed)) return [];
+    const valid = parsed.filter((entry) => typeof entry.path === "string");
+    const pruned = valid.filter((entry) => !isEphemeralWorkspacePath(entry.path));
+    if (pruned.length !== parsed.length) {
+      localStorage.setItem(WORKSPACE_STORAGE, JSON.stringify(pruned.slice(0, 12)));
+    }
+    return pruned.slice(0, 12);
   } catch {
     return [];
   }
@@ -73,7 +92,7 @@ export const state: UiState = {
   cwd: "",
   branch: "",
   daemon: "",
-  version: "1.0.0",
+  version: "1.0.1",
   daemonOnline: false,
   locale: loadStoredLocale(),
   session: null,
@@ -116,7 +135,13 @@ export const state: UiState = {
   discoveredRepos: [],
   selectedRepoPath: null,
   discoveredEnvironments: [],
-  activeEnvironmentId: "local",
+  activeEnvironmentId: (() => {
+    try {
+      return localStorage.getItem("fcode-environment") || "local";
+    } catch {
+      return "local";
+    }
+  })(),
   artifacts: [],
   activeArtifactId: null,
   artifactsOpen: false,
@@ -192,7 +217,7 @@ export function hasReadyChatModel(): boolean {
 }
 
 export function rememberWorkspace(path: string, pinned = false): void {
-  if (!path) return;
+  if (!path || isEphemeralWorkspacePath(path)) return;
   const name = workspaceName(path);
   const existing = state.workspaces.find((entry) => entry.path === path);
   state.workspaces = [

@@ -6,8 +6,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-json="$root/benchmarks/results-v1.0.0.json"
-harness_json="$root/benchmarks/harness-bench-v1.0.0.json"
+json="$root/benchmarks/results.json"
+harness_json="$root/benchmarks/harness-bench-v1.0.1.json"
 tables=(
   "$root/README.md"
   "$root/docs/BENCHMARKS.md"
@@ -69,7 +69,7 @@ expect_none() {
   done
 }
 
-# Dynamic checks against the active benchmarks/results-v1.0.0.json evidence.
+# Dynamic checks against the active benchmarks/results.json evidence.
 expect_any "$version_str" "${tables[@]}"
 expect_any "$help_str" "${tables[@]}"
 expect_any "$opencode_version_str" "${tables[@]}"
@@ -78,16 +78,28 @@ expect_any "$mcp_str" "${tables[@]}"
 expect_any "$memory_str" "${tables[@]}"
 expect_any "$harness_score" "${tables[@]}"
 
-# Reject un-updated values from earlier v1.2/v1.3/v1.4 baselines.
+# Reject un-updated values from earlier v1.0.0 local/v1.2/v1.3/v1.4 baselines and local hardware leaks.
 for stale in \
   "2.68 ms" "2.61 ms" "150.56 ms" "27,879 edits/s" "0.92 ms" "4.48 ms" \
-  "2.78 ms" "2.22 ms" "152.83 ms" "28,718 edits/s" "0.73 ms" "4.18 ms" \
-  "146.47 ms" "27,343 edits/s" \
-  "results-v1.4.0.json" "results-v1.3.0.json" "harness-bench-v1.4.0.json"; do
+  "2.78 ms" "2.22 ms" "152.83 ms" "28,718 edits/s" "0.73 ms" \
+  "2.26 ms" "151.90 ms" "27,891 edits/s" "146.47 ms" "27,343 edits/s" \
+  "results-v1.4.0.json" "results-v1.3.0.json" "results-v1.0.0.json" \
+  "harness-bench-v1.4.0.json" "harness-bench-v1.0.0.json" \
+  "Ryzen" "3550H" "Radeon Vega" "EPYC" "AMD EPYC"; do
   expect_none "$stale"
 done
+if grep -niE '\bAMD\b|EPYC|Ryzen|Radeon' "${all[@]}" >/dev/null; then
+  echo "BENCH_DRIFT: local hardware identifier leaked into a published benchmark surface" >&2
+  fail=1
+fi
+
+if git grep -nE 'benchmarks/(results|harness-bench)-v1\.[0-9]+\.[0-9]+\.json' -- \
+  README.md CONTRIBUTING.md docs/ website/ | grep -vF 'harness-bench-v1.0.1.json' >&2; then
+  echo "BENCH_DRIFT: stale benchmark JSON reference found in markdown" >&2
+  fail=1
+fi
 
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi
-echo "BENCH_CLAIMS_OK: 6 published surfaces match benchmarks/results-v1.0.0.json"
+echo "BENCH_CLAIMS_OK: 6 published surfaces match benchmarks/results.json"

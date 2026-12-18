@@ -7,7 +7,7 @@
 //! adapters add provider-specific fields (`reasoning_content`, SSE frames) in
 //! later tasks without changing the daemon-facing contract.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeStruct};
 
 /// Maximum encoded request body accepted by the driver (8 MiB).
 pub const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
@@ -26,8 +26,41 @@ pub enum ChatRole {
     Tool,
 }
 
-/// One chat message.
+/// One base64-encoded image attached to a user message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    /// Display name (file name) of the attachment.
+    pub name: String,
+    /// MIME type, e.g. `image/png`.
+    pub mime_type: String,
+    /// Base64-encoded image bytes, without a data-URL prefix.
+    pub data_base64: String,
+}
+
+impl ImageAttachment {
+    /// Build an image attachment from its parts.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        mime_type: impl Into<String>,
+        data_base64: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            mime_type: mime_type.into(),
+            data_base64: data_base64.into(),
+        }
+    }
+
+    /// RFC 2397 data URL used by the OpenAI chat and Responses wire formats.
+    #[must_use]
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime_type, self.data_base64)
+    }
+}
+
+/// One chat message.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ChatMessage {
     /// Message role.
     pub role: ChatRole,
@@ -46,6 +79,10 @@ pub struct ChatMessage {
     /// Optional participant name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Base64 image attachments. Only user messages carry images; when
+    /// present, `content` serializes as an OpenAI content-part array.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
 }
 
 impl ChatMessage {
@@ -59,6 +96,7 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
         }
     }
 
@@ -72,6 +110,7 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.into()),
             name: None,
+            images: Vec::new(),
         }
     }
 
@@ -87,6 +126,82 @@ impl ChatMessage {
     pub fn with_tool_calls(mut self, tool_calls: Vec<ToolCall>) -> Self {
         self.tool_calls = tool_calls;
         self
+    }
+
+    /// Attach image attachments without changing the role.
+    #[must_use]
+    pub fn with_images(mut self, images: Vec<ImageAttachment>) -> Self {
+        self.images = images;
+        self
+    }
+
+    /// OpenAI content-part array for a message with images: text first, then
+    /// one `image_url` part per attachment.
+    fn content_parts(&self) -> Vec<serde_json::Value> {
+        let mut parts = Vec::new();
+        if let Some(text) = &self.content
+            && !text.is_empty()
+        {
+            parts.push(serde_json::json!({"type": "text", "text": text}));
+        }
+        for image in &self.images {
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": {"url": image.data_url()},
+            }));
+        }
+        parts
+    }
+}
+
+impl Serialize for ChatMessage {
+    /// Keeps the historical plain-string `content` wire format whenever the
+    /// message has no images, and switches to the OpenAI content-part array
+    /// only for multimodal messages.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let has_images = !self.images.is_empty();
+        let mut field_count = 1; // role is always present
+        if self.content.is_some() || has_images {
+            field_count += 1;
+        }
+        if self.reasoning_content.is_some() {
+            field_count += 1;
+        }
+        if !self.tool_calls.is_empty() {
+            field_count += 1;
+        }
+        if self.tool_call_id.is_some() {
+            field_count += 1;
+        }
+        if self.name.is_some() {
+            field_count += 1;
+        }
+        if has_images {
+            field_count += 1;
+        }
+        let mut state = serializer.serialize_struct("ChatMessage", field_count)?;
+        state.serialize_field("role", &self.role)?;
+        if has_images {
+            state.serialize_field("content", &self.content_parts())?;
+        } else if let Some(content) = &self.content {
+            state.serialize_field("content", content)?;
+        }
+        if let Some(reasoning) = &self.reasoning_content {
+            state.serialize_field("reasoning_content", reasoning)?;
+        }
+        if !self.tool_calls.is_empty() {
+            state.serialize_field("tool_calls", &self.tool_calls)?;
+        }
+        if let Some(call_id) = &self.tool_call_id {
+            state.serialize_field("tool_call_id", call_id)?;
+        }
+        if let Some(name) = &self.name {
+            state.serialize_field("name", name)?;
+        }
+        if has_images {
+            state.serialize_field("images", &self.images)?;
+        }
+        state.end()
     }
 }
 
@@ -448,6 +563,65 @@ mod tests {
         let json = serde_json::to_value(&message).expect("serialize");
         assert_eq!(json["role"], "tool");
         assert_eq!(json["tool_call_id"], "call_1");
+    }
+
+    #[test]
+    fn text_only_messages_keep_the_plain_string_content_wire_format() {
+        let message = ChatMessage::text(ChatRole::User, "hello");
+        let json = serde_json::to_value(&message).expect("serialize");
+        assert_eq!(json["content"], serde_json::json!("hello"));
+        assert!(json.get("images").is_none());
+        let request = ChatRequest::new("demo-model", "hello");
+        let body: serde_json::Value =
+            serde_json::from_slice(&request.to_body().expect("body")).expect("request json");
+        assert_eq!(body["messages"][0]["content"], serde_json::json!("hello"));
+        assert!(body["messages"][0].get("images").is_none());
+    }
+
+    #[test]
+    fn image_attachments_serialize_as_openai_content_parts() {
+        let message =
+            ChatMessage::text(ChatRole::User, "what is in these images?").with_images(vec![
+                ImageAttachment::new("diagram.png", "image/png", "aGVsbG8="),
+                ImageAttachment::new("photo.jpg", "image/jpeg", "d29ybGQ="),
+            ]);
+        let json = serde_json::to_value(&message).expect("serialize");
+        let content = json["content"].as_array().expect("content parts");
+        assert_eq!(
+            content[0],
+            serde_json::json!({"type": "text", "text": "what is in these images?"})
+        );
+        assert_eq!(content[1]["type"], serde_json::json!("image_url"));
+        assert_eq!(
+            content[1]["image_url"]["url"],
+            serde_json::json!("data:image/png;base64,aGVsbG8=")
+        );
+        assert_eq!(
+            content[2]["image_url"]["url"],
+            serde_json::json!("data:image/jpeg;base64,d29ybGQ=")
+        );
+        let images = json["images"].as_array().expect("images mirror");
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0]["name"], serde_json::json!("diagram.png"));
+        assert_eq!(images[0]["mime_type"], serde_json::json!("image/png"));
+    }
+
+    #[test]
+    fn image_only_message_serializes_image_parts_without_a_text_part() {
+        let mut message = ChatMessage::text(ChatRole::User, "");
+        message.content = None;
+        message = message.with_images(vec![ImageAttachment::new(
+            "screenshot.webp",
+            "image/webp",
+            "cG5n",
+        )]);
+        let json = serde_json::to_value(&message).expect("serialize");
+        let content = json["content"].as_array().expect("content parts");
+        assert_eq!(content.len(), 1);
+        assert_eq!(
+            content[0]["image_url"]["url"],
+            serde_json::json!("data:image/webp;base64,cG5n")
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! and `mascot`/`animation` own the unified brand experience.
 
 pub mod animation;
+pub mod clipboard;
 pub mod commands;
 pub mod input;
 pub mod mascot;

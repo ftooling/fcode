@@ -7,12 +7,25 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { apiGet, apiPost, isTauri, selectWorkspace } from "../api/client";
 import { openImporterModal } from "../components/importer-modal";
+import {
+  copyResumeCommand,
+  copySessionDetails,
+  copySessionId,
+  copySessionTranscript,
+  openSessionInfo,
+} from "../components/session-info";
 import { t } from "../i18n";
-import { modelWithEffort, workspaceName, type Json } from "../lib/format";
+import { displayWorkspacePath, modelWithEffort, workspaceName, type Json } from "../lib/format";
+import { openRemoteBrowserModal } from "../ui/remote-browser";
 import { rememberWorkspace, state } from "./store";
 import { el, hooks, syncWindowTitle } from "./actions-context";
 import { refreshCatalog } from "./actions-settings";
 import { newDraft, switchSession } from "./actions-session";
+import {
+  parseWorkspaceEnvironment,
+  remoteWorkspacePath,
+  wslUncPath,
+} from "./environments";
 import type { DiscoveredEnvironment, DiscoveredRepo, ScheduleJob } from "./types";
 
 type UiMcp = UiStateAlias;
@@ -26,12 +39,41 @@ type UiStateAlias = {
 
 export async function openWorkspace(path: string): Promise<void> {
   try {
-    const info = await selectWorkspace(path);
-    state.cwd = String(info.cwd ?? path);
-    state.branch = String(info.branch ?? "main");
+    let parsed = parseWorkspaceEnvironment(path);
+    const activeRemote = activeRemoteEnvironment();
+    if (!parsed.isRemote && path.startsWith("/") && activeRemote) {
+      parsed = parseWorkspaceEnvironment(
+        remoteWorkspacePath(activeRemote.id, activeRemote.name, path, isTauri()),
+      );
+    }
+    const envId = parsed.isRemote ? parsed.envId : "local";
+    // Opening a project always syncs the active environment to the project's
+    // own environment (local, WSL distro, or SSH host).
+    await syncActiveEnvironmentId(envId, { toastError: false });
+
+    let resolvedPath = parsed.rawPath;
+    let branchHint = "main";
+    let isSsh = false;
+    if (parsed.kind === "wsl") {
+      branchHint = `wsl:${parsed.name}`;
+      resolvedPath = isTauri()
+        ? wslUncPath(parsed.name, parsed.posixPath)
+        : `wsl://${parsed.name}${parsed.posixPath === "/" ? "" : parsed.posixPath}`;
+    } else if (parsed.kind === "ssh") {
+      isSsh = true;
+      branchHint = `ssh:${parsed.name}`;
+      resolvedPath = `ssh://${parsed.name}${parsed.posixPath === "/" ? "" : parsed.posixPath}`;
+    }
+    const info = isSsh
+      ? { cwd: resolvedPath, branch: branchHint }
+      : await selectWorkspace(resolvedPath);
+    state.cwd = String(info.cwd ?? resolvedPath);
+    state.branch = String(info.branch ?? branchHint);
     el("#branch")!.textContent = state.branch;
     el("#workspace-name")!.textContent = workspaceName(state.cwd);
-    el("#workspace-path")!.textContent = state.cwd;
+    el("#workspace-path")!.textContent = displayWorkspacePath(state.cwd);
+    const prompt = el<HTMLTextAreaElement>("#prompt");
+    if (prompt) prompt.placeholder = t("composer.placeholder", { name: workspaceName(state.cwd) || "fcode" });
     rememberWorkspace(state.cwd);
     hooks.renderWorkspaceTabs();
     const menu = el("#workspace-menu");
@@ -39,13 +81,93 @@ export async function openWorkspace(path: string): Promise<void> {
     syncWindowTitle();
     newDraft();
     await refreshCatalog();
-    await fetchWorkspaceRepos(state.cwd);
+    if (!isSsh) {
+      await fetchWorkspaceRepos(state.cwd);
+    }
   } catch (error) {
     hooks.toast(`workspace failed: ${String(error)}`);
   }
 }
 
+/** Resolve the active WSL/SSH environment, including a stored id before discovery. */
+function activeRemoteEnvironment(): DiscoveredEnvironment | null {
+  const id = state.activeEnvironmentId;
+  const discovered = state.discoveredEnvironments.find((item) => item.id === id);
+  if (discovered) {
+    if (discovered.kind === "wsl" || discovered.kind === "ssh") return discovered;
+    if (discovered.kind !== "remote_profile") return null;
+  }
+  return synthesizeEnvironment(id);
+}
+
+function synthesizeEnvironment(id: string): DiscoveredEnvironment | null {
+  if (!id || id === "local") {
+    return {
+      id: "local",
+      name: t("env.local"),
+      kind: "local",
+      source: "local",
+    };
+  }
+  const prefix = id.split(":")[0];
+  if (prefix !== "wsl" && prefix !== "ssh") return null;
+  const name = id.slice(prefix.length + 1) || id;
+  return {
+    id,
+    name,
+    kind: prefix === "wsl" ? "wsl" : "ssh",
+    distro: prefix === "wsl" ? name : null,
+    host: prefix === "ssh" ? name : null,
+    source: "stored",
+  };
+}
+
+/** Sync the daemon + UI labels to one environment id (without opening a browser). */
+async function syncActiveEnvironmentId(
+  id: string,
+  options: { toastError?: boolean } = {},
+): Promise<DiscoveredEnvironment | null> {
+  const normalized = id.trim() || "local";
+  const env =
+    state.discoveredEnvironments.find((item) => item.id === normalized) ??
+    synthesizeEnvironment(normalized);
+  state.activeEnvironmentId = env?.id ?? normalized;
+  localStorage.setItem("fcode-environment", state.activeEnvironmentId);
+  if (env && !state.discoveredEnvironments.some((item) => item.id === env.id)) {
+    state.discoveredEnvironments = [...state.discoveredEnvironments, env];
+  }
+  hooks.renderChat();
+  hooks.renderSidePanel();
+  try {
+    await apiPost("/api/v1/environments/active", { id: state.activeEnvironmentId });
+    if (state.session) {
+      await apiPost(`/api/v1/sessions/${state.session}/environment`, {
+        environment_id: state.activeEnvironmentId,
+      });
+    }
+  } catch (error) {
+    if (options.toastError !== false) hooks.toast(`environment sync failed: ${String(error)}`);
+  }
+  hooks.renderChat();
+  hooks.renderSidePanel();
+  return env;
+}
+
+/** Sync the active environment to the workspace path (used on boot). */
+export async function syncEnvironmentForWorkspace(path: string): Promise<void> {
+  const parsed = parseWorkspaceEnvironment(path);
+  await syncActiveEnvironmentId(parsed.isRemote ? parsed.envId : "local", { toastError: false });
+}
+
 export async function pickWorkspace(): Promise<void> {
+  const remote = activeRemoteEnvironment();
+  if (remote) {
+    openRemoteBrowserModal(remote, {
+      onSelect: (path) => openWorkspace(path),
+      onError: (error) => hooks.toast(`remote browse failed: ${String(error)}`),
+    });
+    return;
+  }
   if (!isTauri()) {
     hooks.showManualPath();
     return;
@@ -118,26 +240,39 @@ export async function fetchEnvironments(): Promise<void> {
     const res = await apiGet<DiscoveredEnvironment[] | { environments?: DiscoveredEnvironment[] }>(
       "/api/v1/environments",
     );
-    state.discoveredEnvironments = Array.isArray(res) ? res : (res.environments ?? []);
-    if (state.sideTab === "settings") hooks.renderSidePanel();
+    const discovered = Array.isArray(res) ? res : (res.environments ?? []);
+    state.discoveredEnvironments = discovered;
+    // Ensure the active id is always representable even before discovery.
+    const active = state.activeEnvironmentId || "local";
+    if (!discovered.some((item) => item.id === active)) {
+      const synthesized = synthesizeEnvironment(active);
+      if (synthesized) state.discoveredEnvironments = [...discovered, synthesized];
+    }
+    hooks.renderChat();
+    hooks.renderSidePanel();
   } catch {
     // Retry on next visit.
   }
 }
 
-export function selectEnvironment(idOrName: string): void {
-  const env = state.discoveredEnvironments.find(
-    (item) => item.id === idOrName || item.name === idOrName,
-  );
+export async function selectEnvironment(idOrName: string): Promise<void> {
+  const query = String(idOrName ?? "").trim();
+  const env =
+    state.discoveredEnvironments.find((item) => item.id === query || item.name === query) ??
+    synthesizeEnvironment(query);
   if (!env) {
     hooks.toast(`environment not found · ${idOrName}`);
     return;
   }
-  state.activeEnvironmentId = env.id;
-  localStorage.setItem("fcode-environment", env.id);
-  hooks.renderSidePanel();
-  hooks.renderChat();
+  await syncActiveEnvironmentId(env.id);
   hooks.toast(`environment · ${env.name}`);
+
+  if (env.kind === "wsl" || env.kind === "ssh") {
+    openRemoteBrowserModal(env, {
+      onSelect: (path) => openWorkspace(path),
+      onError: (error) => hooks.toast(`remote browse failed: ${String(error)}`),
+    });
+  }
 }
 
 export async function loadMemory(): Promise<void> {
@@ -241,6 +376,29 @@ export async function applyAutomationDraftAction(draft: Json, existingId?: strin
 
 /** Slash commands owned by the workspace surface. */
 export async function handleWorkspaceSlash(command: string, arg: string): Promise<boolean> {
+  if (command === "/session") {
+    openSessionInfo();
+    return true;
+  }
+  if (command === "/copy") {
+    const target = arg.trim().toLowerCase();
+    const ok = target === "id"
+      ? await copySessionId()
+      : target === "resume"
+        ? await copyResumeCommand()
+        : target === "details"
+          ? await copySessionDetails()
+          : await copySessionTranscript();
+    const message = target === "id"
+      ? t("sessionInfo.copiedId")
+      : target === "resume"
+        ? t("sessionInfo.copiedResume")
+        : target === "details"
+          ? t("sessionInfo.copiedDetails")
+          : t("sessionInfo.copiedTranscript");
+    hooks.toast(ok ? message : t("sessionInfo.copyFailed"));
+    return true;
+  }
   if (command === "/plugins") {
     state.sideTab = "settings";
     state.settingsSection = "plugins";
@@ -261,7 +419,7 @@ export async function handleWorkspaceSlash(command: string, arg: string): Promis
   }
   if (command === "/remote" || command === "/env") {
     await fetchEnvironments();
-    if (arg) selectEnvironment(arg);
+    if (arg) await selectEnvironment(arg);
     else hooks.toast(`environments · ${state.discoveredEnvironments.length} available`);
     return true;
   }

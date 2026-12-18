@@ -3,6 +3,11 @@
   "locales": {
     "en": {
       "brand.tagline": "Native Rust coding-agent harness",
+      "welcome.subtitle": "Native Rust coding harness. Search, plan, edit with anchored hashes, and run tools locally.",
+      "composer.sendNow": "Send now",
+      "composer.editQueued": "Edit",
+      "composer.cancelQueued": "Cancel",
+      "composer.previewQueued": "Preview queued prompt",
       "mode.ask.label": "Ask",
       "mode.ask.desc": "Ask for approval before editing or running tools.",
       "mode.plan.label": "Plan",
@@ -24,6 +29,11 @@
     },
     "tr": {
       "brand.tagline": "Yerel Rust kodlama ajanı altyapısı",
+      "welcome.subtitle": "Yerel Rust kodlama altyapısı. Ara, planla, çapa hash'leriyle düzenle ve araçları yerelde çalıştır.",
+      "composer.sendNow": "Şimdi gönder",
+      "composer.editQueued": "Düzenle",
+      "composer.cancelQueued": "İptal",
+      "composer.previewQueued": "Sıradaki istemi önizle",
       "mode.ask.label": "Sor",
       "mode.ask.desc": "Düzenlemeden veya araç çalıştırmadan önce onay iste.",
       "mode.plan.label": "Planla",

@@ -5,6 +5,8 @@
 - [Getting Started](Getting-Started)
 - [CLI and TUI](CLI-and-TUI)
 - [Desktop App](Desktop-App)
+- [Desktop and TUI Guide](Desktop-and-TUI-Guide)
+- [Architecture and Safety](Architecture-and-Safety)
 - [Swarm Orchestration](Swarm-Orchestration)
 
 **Reference**

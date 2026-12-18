@@ -7,7 +7,9 @@
 //! one dispatcher safely serves sessions in different repositories. Every path
 //! is resolved and authorized before use. Shell execution is policy-gated, runs
 //! with the workspace as its current directory, has a hard timeout, and is
-//! disabled by `FCODE_DENY_SHELL=1`.
+//! disabled by `FCODE_DENY_SHELL=1`. When the session's environment registry
+//! entry selects `wsl:<distro>` or `ssh:<host>`, the already-authorized argv is
+//! instead executed inside that environment.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -16,13 +18,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fcode_core::{CoreError, ToolDispatcher, ToolInvocation};
 use fcode_plugin::{CordisRuntime, MiddlewareDecision};
-use fcode_tools::hash_edit::{EditOp, HashAnchor};
+use fcode_protocol::SessionId;
+use fcode_tools::hash_edit::{EditOp, HashAnchor, line_hash};
 use fcode_tools::{Access, Policy, SearchEngine, apply_edits, read_anchored};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
 use crate::checkpoints::CheckpointStore;
+use crate::environments::{self, DEFAULT_ENVIRONMENT_ID, EnvironmentRegistry};
 use crate::permission::PermissionRegistry;
 use crate::read_only::ReadOnlyRegistry;
 
@@ -39,6 +43,7 @@ pub struct WorkspaceDispatcher {
     checkpoints: Option<Arc<CheckpointStore>>,
     permission: Option<Arc<PermissionRegistry>>,
     plugins: Option<Arc<RwLock<CordisRuntime>>>,
+    environments: Option<Arc<EnvironmentRegistry>>,
 }
 
 impl Default for WorkspaceDispatcher {
@@ -65,7 +70,16 @@ impl WorkspaceDispatcher {
             checkpoints: None,
             permission: None,
             plugins: None,
+            environments: None,
         }
+    }
+
+    /// Attach the shared execution environment registry used to route
+    /// authorized commands to WSL or SSH environments.
+    #[must_use]
+    pub fn with_environments(mut self, environments: Arc<EnvironmentRegistry>) -> Self {
+        self.environments = Some(environments);
+        self
     }
 
     /// Attach the Cordis plugin runtime for pre-tool middleware evaluation.
@@ -121,7 +135,13 @@ impl WorkspaceDispatcher {
             .map_err(tools_error)
     }
 
-    fn read_file(policy: &Policy, arguments: &Value) -> Result<String, CoreError> {
+    async fn read_file(
+        &self,
+        policy: &Policy,
+        arguments: &Value,
+        session: SessionId,
+        cwd: &Path,
+    ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
         struct Args {
             path: String,
@@ -131,6 +151,38 @@ impl WorkspaceDispatcher {
             end_line: Option<u32>,
         }
         let args: Args = parse(arguments)?;
+        let env_id = self.environment_for(session);
+        if env_id != DEFAULT_ENVIRONMENT_ID {
+            let root = remote_posix_cwd(&env_id, cwd);
+            let path = resolve_remote_under_root(&root, &args.path, &env_id)?;
+            let script = format!("cat -- {}", environments::shell_quote(&path));
+            let output = remote_stdout(&env_id, &PathBuf::from(&root), &script)
+                .await
+                .map_err(remote_output_error)?;
+            let lines: Vec<&str> = output
+                .lines()
+                .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                .collect();
+            let total = u32::try_from(lines.len()).unwrap_or(u32::MAX);
+            if args.start_line.is_none() && args.end_line.is_none() {
+                let rendered = lines
+                    .iter()
+                    .enumerate()
+                    .map(|(index, text)| format!("{:>4}#{}|{}", index + 1, line_hash(text), text))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Ok(bounded(rendered));
+            }
+            let start = args.start_line.unwrap_or(1).max(1).min(total.max(1));
+            let end = args.end_line.unwrap_or(total).max(start).min(total.max(1));
+            let mut out = Vec::new();
+            for line in start..=end {
+                if let Some(text) = lines.get(usize::try_from(line - 1).unwrap_or(usize::MAX)) {
+                    out.push(format!("{line}#{}|{}", line_hash(text), text));
+                }
+            }
+            return Ok(bounded(out.join("\n")));
+        }
         let path = Self::authorize(policy, &args.path, Access::Read)?;
         let file = read_anchored(&path).map_err(tools_error)?;
         if args.start_line.is_none() && args.end_line.is_none() {
@@ -148,7 +200,13 @@ impl WorkspaceDispatcher {
         Ok(bounded(out.join("\n")))
     }
 
-    fn search(policy: &Policy, arguments: &Value) -> Result<String, CoreError> {
+    async fn search(
+        &self,
+        policy: &Policy,
+        arguments: &Value,
+        session: SessionId,
+        cwd: &Path,
+    ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
         struct Args {
             query: String,
@@ -156,6 +214,25 @@ impl WorkspaceDispatcher {
             limit: Option<usize>,
         }
         let args: Args = parse(arguments)?;
+        let env_id = self.environment_for(session);
+        if env_id != DEFAULT_ENVIRONMENT_ID {
+            let root = remote_posix_cwd(&env_id, cwd);
+            let script = format!(
+                "grep -RIn -- {} . 2>/dev/null || true",
+                environments::shell_quote(&args.query)
+            );
+            let output = remote_stdout(&env_id, &PathBuf::from(&root), &script)
+                .await
+                .map_err(remote_output_error)?;
+            let limit = args.limit.unwrap_or(200).min(1000);
+            let hits = output
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .take(limit)
+                .map(|line| line.strip_prefix("./").unwrap_or(line).to_string())
+                .collect::<Vec<_>>();
+            return Ok(bounded(hits.join("\n")));
+        }
         let mut engine = SearchEngine::new(policy.root()).with_policy(Arc::new(policy.clone()));
         if let Some(limit) = args.limit {
             engine = engine.with_limit(limit);
@@ -349,13 +426,48 @@ impl WorkspaceDispatcher {
         Ok(out)
     }
 
-    fn list_dir(policy: &Policy, arguments: &Value) -> Result<String, CoreError> {
+    async fn list_dir(
+        &self,
+        policy: &Policy,
+        arguments: &Value,
+        session: SessionId,
+        cwd: &Path,
+    ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
         struct Args {
             #[serde(default)]
             path: Option<String>,
         }
         let args: Args = parse(arguments)?;
+        let env_id = self.environment_for(session);
+        if env_id != DEFAULT_ENVIRONMENT_ID {
+            let root = remote_posix_cwd(&env_id, cwd);
+            let target = match args.path {
+                Some(path) => resolve_remote_under_root(&root, &path, &env_id)?,
+                None => root,
+            };
+            let script = format!(
+                "find {} -maxdepth 1 -mindepth 1 -printf '%y %s %f\\n' 2>/dev/null",
+                environments::shell_quote(&target)
+            );
+            let output = remote_stdout(&env_id, &PathBuf::from(&target), &script)
+                .await
+                .map_err(remote_output_error)?;
+            let mut entries = output
+                .lines()
+                .filter_map(|line| {
+                    let mut fields = line.splitn(3, ' ');
+                    let kind = fields.next()?;
+                    let size = fields.next()?;
+                    let name = fields.next()?;
+                    let kind = if kind == "d" { "dir " } else { "file" };
+                    let width = size.parse::<usize>().unwrap_or(0);
+                    Some(format!("{kind} {width:>10} {name}"))
+                })
+                .collect::<Vec<_>>();
+            entries.sort();
+            return Ok(bounded(entries.join("\n")));
+        }
         let root = match args.path {
             Some(path) => Self::authorize(policy, &path, Access::Read)?,
             None => policy.root().to_path_buf(),
@@ -377,7 +489,13 @@ impl WorkspaceDispatcher {
         Ok(bounded(entries.join("\n")))
     }
 
-    fn glob_files(policy: &Policy, arguments: &Value) -> Result<String, CoreError> {
+    async fn glob_files(
+        &self,
+        policy: &Policy,
+        arguments: &Value,
+        session: SessionId,
+        cwd: &Path,
+    ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
         struct Args {
             pattern: String,
@@ -390,8 +508,27 @@ impl WorkspaceDispatcher {
                 "glob pattern must be non-empty and must not contain `..`".to_string(),
             ));
         }
-        let pattern = policy.root().join(&args.pattern).display().to_string();
+        let env_id = self.environment_for(session);
         let limit = args.limit.unwrap_or(200).min(1000);
+        if env_id != DEFAULT_ENVIRONMENT_ID {
+            let root = remote_posix_cwd(&env_id, cwd);
+            let output =
+                remote_stdout(&env_id, &PathBuf::from(&root), "find . -type f 2>/dev/null")
+                    .await
+                    .map_err(remote_output_error)?;
+            let pattern = glob::Pattern::new(&args.pattern)
+                .map_err(|error| CoreError::InvalidRequest(error.to_string()))?;
+            let mut files = output
+                .lines()
+                .filter_map(|line| line.strip_prefix("./").or(Some(line)))
+                .filter(|relative| pattern.matches(relative))
+                .take(limit)
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            files.sort();
+            return Ok(bounded(files.join("\n")));
+        }
+        let pattern = policy.root().join(&args.pattern).display().to_string();
         let mut files = Vec::new();
         for entry in glob::glob(&pattern)
             .map_err(|error| CoreError::InvalidRequest(error.to_string()))?
@@ -452,6 +589,8 @@ impl WorkspaceDispatcher {
         policy: &Policy,
         arguments: &Value,
         subcommand: &str,
+        session: SessionId,
+        cwd: &Path,
     ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
         struct Args {
@@ -476,54 +615,54 @@ impl WorkspaceDispatcher {
             }
         };
         // Read-only git commands are fixed argv and never interpolate user
-        // strings. They run without the shell sandbox because git opens
-        // /dev/null read-write; arbitrary shell execution still goes through
-        // `run_command` and the full Landlock helper.
-        let mut command = tokio::process::Command::new("git");
+        // strings, but the program is still validated against the command
+        // allowlist before anything spawns. The shell toggle gates arbitrary
+        // execution through `run_command`, so this fixed read-only argv is
+        // checked on a policy copy with the shell enabled. They run without
+        // the shell sandbox because git opens /dev/null read-write.
+        let checked = policy.clone().with_shell(true);
+        let borrowed = command_args.iter().map(String::as_str).collect::<Vec<_>>();
+        checked
+            .authorize_command("git", &borrowed)
+            .map_err(tools_error)?;
+        let mut argv = vec![
+            "-c".to_string(),
+            "core.fsmonitor=false".to_string(),
+            "--no-pager".to_string(),
+        ];
+        argv.extend(command_args);
+        let env_id = self.environment_for(session);
+        let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
+        let remote_cwd = if is_remote {
+            Some(PathBuf::from(remote_posix_cwd(&env_id, cwd)))
+        } else {
+            None
+        };
+        let mut command =
+            match remote_command(&env_id, remote_cwd.as_deref().unwrap_or(cwd), "git", &argv)? {
+                Some(command) => command,
+                None => {
+                    let mut command = tokio::process::Command::new("git");
+                    command.arg("-C").arg(policy.root());
+                    command.args(&argv);
+                    command
+                }
+            };
         command
-            .arg("-C")
-            .arg(policy.root())
-            .arg("-c")
-            .arg("core.fsmonitor=false")
-            .arg("--no-pager")
-            .args(&command_args)
             .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        command.env("GIT_PAGER", "cat").env("PAGER", "cat");
-        sanitize_environment(&mut command, policy.root());
-        let mut child = command
+        if is_remote {
+            sanitize_remote_environment(&mut command);
+        } else {
+            command.env("GIT_PAGER", "cat").env("PAGER", "cat");
+            sanitize_environment(&mut command, policy.root());
+        }
+        let child = command
             .spawn()
             .map_err(|error| CoreError::Backend(format!("spawn git: {error}")))?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let output = tokio::time::timeout(SHELL_TIMEOUT, async {
-            let ((stdout, stdout_truncated), (stderr, stderr_truncated), status) =
-                tokio::join!(read_bounded(stdout), read_bounded(stderr), child.wait());
-            (stdout, stdout_truncated, stderr, stderr_truncated, status)
-        })
-        .await
-        .map_err(|_| CoreError::Backend("git timed out".to_string()))?;
-        let (stdout, stdout_truncated, stderr, stderr_truncated, status) = output;
-        let exit_code = status
-            .as_ref()
-            .map(|status| status.code().unwrap_or(-1))
-            .unwrap_or(-1);
-        let mut text = format!(
-            "exit={exit_code}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-            String::from_utf8_lossy(&stdout).trim_end(),
-            String::from_utf8_lossy(&stderr).trim_end()
-        );
-        if stdout_truncated || stderr_truncated {
-            text.push_str("\n… output truncated");
-        }
-        truncate_utf8(&mut text, MAX_TOOL_OUTPUT);
-        if status.is_ok_and(|status| status.success()) {
-            Ok(text)
-        } else {
-            Err(CoreError::Backend(text))
-        }
+        drain_child(child, || "git timed out".to_string()).await
     }
 
     async fn web_fetch(arguments: &Value) -> Result<String, CoreError> {
@@ -558,6 +697,8 @@ impl WorkspaceDispatcher {
         &self,
         policy: &Policy,
         arguments: &Value,
+        session: SessionId,
+        cwd: &Path,
     ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
         struct Args {
@@ -568,22 +709,48 @@ impl WorkspaceDispatcher {
             "auto".to_string()
         }
         let args: Args = parse(arguments)?;
-        let root = policy.root();
+        let env_id = self.environment_for(session);
+        let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
         let kind = if args.kind == "auto" {
-            if root.join("Cargo.toml").exists() {
-                "cargo".to_string()
-            } else if root.join("package.json").exists() {
-                "npm".to_string()
-            } else if root.join("pyproject.toml").exists() || root.join("pytest.ini").exists() {
-                "pytest".to_string()
-            } else if root.join("go.mod").exists() {
-                "go".to_string()
+            if is_remote {
+                let root = PathBuf::from(remote_posix_cwd(&env_id, cwd));
+                let output = remote_stdout(
+                    &env_id,
+                    &root,
+                    "for f in Cargo.toml package.json pyproject.toml pytest.ini go.mod; do [ -f \"$f\" ] && echo \"$f\" && break; done",
+                )
+                .await
+                .map_err(remote_output_error)?;
+                match output.trim() {
+                    "Cargo.toml" => "cargo".to_string(),
+                    "package.json" => "npm".to_string(),
+                    "pyproject.toml" | "pytest.ini" => "pytest".to_string(),
+                    "go.mod" => "go".to_string(),
+                    _ => {
+                        return Err(CoreError::InvalidRequest(
+                            "cannot detect a project: no Cargo.toml, package.json, pyproject.toml, \
+                             pytest.ini, or go.mod in the workspace root"
+                                .to_string(),
+                        ));
+                    }
+                }
             } else {
-                return Err(CoreError::InvalidRequest(
-                    "cannot detect a project: no Cargo.toml, package.json, pyproject.toml, \
-                     pytest.ini, or go.mod in the workspace root"
-                        .to_string(),
-                ));
+                let root = policy.root();
+                if root.join("Cargo.toml").exists() {
+                    "cargo".to_string()
+                } else if root.join("package.json").exists() {
+                    "npm".to_string()
+                } else if root.join("pyproject.toml").exists() || root.join("pytest.ini").exists() {
+                    "pytest".to_string()
+                } else if root.join("go.mod").exists() {
+                    "go".to_string()
+                } else {
+                    return Err(CoreError::InvalidRequest(
+                        "cannot detect a project: no Cargo.toml, package.json, pyproject.toml, \
+                         pytest.ini, or go.mod in the workspace root"
+                            .to_string(),
+                    ));
+                }
             }
         } else {
             args.kind
@@ -615,6 +782,8 @@ impl WorkspaceDispatcher {
                     "program": program,
                     "args": &command_args,
                 }),
+                session,
+                cwd,
             )
             .await;
         let elapsed_ms = started.elapsed().as_millis();
@@ -630,7 +799,20 @@ impl WorkspaceDispatcher {
         }
     }
 
-    async fn run_command(&self, policy: &Policy, arguments: &Value) -> Result<String, CoreError> {
+    fn environment_for(&self, session: SessionId) -> String {
+        self.environments.as_ref().map_or_else(
+            || DEFAULT_ENVIRONMENT_ID.to_string(),
+            |reg| reg.for_session(session),
+        )
+    }
+
+    async fn run_command(
+        &self,
+        policy: &Policy,
+        arguments: &Value,
+        session: SessionId,
+        session_cwd: &Path,
+    ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
         struct Args {
             program: String,
@@ -649,56 +831,48 @@ impl WorkspaceDispatcher {
         policy
             .authorize_command(&args.program, &borrowed)
             .map_err(tools_error)?;
-        let cwd = match args.cwd {
-            Some(cwd) => Self::authorize(policy, &cwd, Access::Read)?,
-            None => policy.root().to_path_buf(),
+        let env_id = self.environment_for(session);
+        let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
+        let cwd = if is_remote {
+            let root = remote_posix_cwd(&env_id, session_cwd);
+            match args.cwd {
+                Some(cwd) => PathBuf::from(resolve_remote_under_root(&root, &cwd, &env_id)?),
+                None => PathBuf::from(&root),
+            }
+        } else {
+            match args.cwd {
+                Some(cwd) => Self::authorize(policy, &cwd, Access::Read)?,
+                None => policy.root().to_path_buf(),
+            }
         };
-        let mut command = sandboxed_command(&args.program, &args.args, policy.root())?;
+        let mut command = match remote_command(&env_id, &cwd, &args.program, &args.args)? {
+            Some(command) => command,
+            None => sandboxed_command(&args.program, &args.args, policy.root())?,
+        };
+        if !is_remote {
+            command.current_dir(&cwd);
+        }
         command
-            .current_dir(&cwd)
             .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        sanitize_environment(&mut command, policy.root());
-        let mut child = command
+        if is_remote {
+            sanitize_remote_environment(&mut command);
+        } else {
+            sanitize_environment(&mut command, policy.root());
+        }
+        let child = command
             .spawn()
             .map_err(|error| CoreError::Backend(format!("spawn {}: {error}", args.program)))?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let output = tokio::time::timeout(SHELL_TIMEOUT, async {
-            let ((stdout, stdout_truncated), (stderr, stderr_truncated), status) =
-                tokio::join!(read_bounded(stdout), read_bounded(stderr), child.wait());
-            (stdout, stdout_truncated, stderr, stderr_truncated, status)
+        let program_name = args.program;
+        drain_child(child, || {
+            format!(
+                "command timed out after {}s: {program_name}",
+                SHELL_TIMEOUT.as_secs(),
+            )
         })
         .await
-        .map_err(|_| {
-            CoreError::Backend(format!(
-                "command timed out after {}s: {}",
-                SHELL_TIMEOUT.as_secs(),
-                args.program
-            ))
-        })?;
-        let (stdout, stdout_truncated, stderr, stderr_truncated, status) = output;
-        let exit_code = status
-            .as_ref()
-            .map(|status| status.code().unwrap_or(-1))
-            .unwrap_or(-1);
-        let success = status.is_ok_and(|status| status.success());
-        let mut text = format!(
-            "exit={exit_code}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-            String::from_utf8_lossy(&stdout).trim_end(),
-            String::from_utf8_lossy(&stderr).trim_end()
-        );
-        if stdout_truncated || stderr_truncated {
-            text.push_str("\n… output truncated");
-        }
-        truncate_utf8(&mut text, MAX_TOOL_OUTPUT);
-        if success {
-            Ok(text)
-        } else {
-            Err(CoreError::Backend(text))
-        }
     }
 }
 
@@ -777,28 +951,107 @@ impl ToolDispatcher for WorkspaceDispatcher {
                 }
             }
         }
-        let policy = self.policy(&invocation.cwd)?;
+        let env_id = self.environment_for(invocation.session_id);
+        let policy = if env_id == DEFAULT_ENVIRONMENT_ID {
+            self.policy(&invocation.cwd)?
+        } else {
+            self.policy(&invocation.cwd).unwrap_or_else(|_| {
+                let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                Policy::new(root)
+                    .map(|policy| policy.with_shell(self.allow_shell))
+                    .unwrap_or_else(|_| Policy::new(".").expect("current directory policy"))
+            })
+        };
         let result = match invocation.tool.as_str() {
-            "read_file" => Self::read_file(&policy, &invocation.arguments),
-            "search" => Self::search(&policy, &invocation.arguments),
+            "read_file" => {
+                self.read_file(
+                    &policy,
+                    &invocation.arguments,
+                    invocation.session_id,
+                    &invocation.cwd,
+                )
+                .await
+            }
+            "search" => {
+                self.search(
+                    &policy,
+                    &invocation.arguments,
+                    invocation.session_id,
+                    &invocation.cwd,
+                )
+                .await
+            }
             "edit_file" => self.edit_file(&policy, &invocation.arguments, &invocation),
             "write_file" => self.write_file(&policy, &invocation.arguments, &invocation),
-            "run_command" => self.run_command(&policy, &invocation.arguments).await,
+            "run_command" => {
+                self.run_command(
+                    &policy,
+                    &invocation.arguments,
+                    invocation.session_id,
+                    &invocation.cwd,
+                )
+                .await
+            }
             "web_fetch" => Self::web_fetch(&invocation.arguments).await,
             "docs_lookup" => Self::docs_lookup(&invocation.arguments).await,
             "project_diagnostics" => {
-                self.project_diagnostics(&policy, &invocation.arguments)
-                    .await
+                self.project_diagnostics(
+                    &policy,
+                    &invocation.arguments,
+                    invocation.session_id,
+                    &invocation.cwd,
+                )
+                .await
             }
-            "list_dir" => Self::list_dir(&policy, &invocation.arguments),
-            "glob_files" => Self::glob_files(&policy, &invocation.arguments),
+            "list_dir" => {
+                self.list_dir(
+                    &policy,
+                    &invocation.arguments,
+                    invocation.session_id,
+                    &invocation.cwd,
+                )
+                .await
+            }
+            "glob_files" => {
+                self.glob_files(
+                    &policy,
+                    &invocation.arguments,
+                    invocation.session_id,
+                    &invocation.cwd,
+                )
+                .await
+            }
             "delete_file" => self.delete_file(&policy, &invocation.arguments, &invocation),
             "git_status" => {
-                self.git_read(&policy, &invocation.arguments, "status")
-                    .await
+                self.git_read(
+                    &policy,
+                    &invocation.arguments,
+                    "status",
+                    invocation.session_id,
+                    &invocation.cwd,
+                )
+                .await
             }
-            "git_diff" => self.git_read(&policy, &invocation.arguments, "diff").await,
-            "git_log" => self.git_read(&policy, &invocation.arguments, "log").await,
+            "git_diff" => {
+                self.git_read(
+                    &policy,
+                    &invocation.arguments,
+                    "diff",
+                    invocation.session_id,
+                    &invocation.cwd,
+                )
+                .await
+            }
+            "git_log" => {
+                self.git_read(
+                    &policy,
+                    &invocation.arguments,
+                    "log",
+                    invocation.session_id,
+                    &invocation.cwd,
+                )
+                .await
+            }
             other => Err(CoreError::InvalidRequest(format!("unknown tool `{other}`"))),
         };
         match (result, plugin_note) {
@@ -882,6 +1135,245 @@ fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path)
     // git config; repository-local config still applies.
     command.env("GIT_CONFIG_GLOBAL", "/dev/null");
     command.env("GIT_CONFIG_NOSYSTEM", "1");
+}
+
+fn sanitize_remote_environment(command: &mut tokio::process::Command) {
+    command.env_clear();
+    for (key, value) in std::env::vars() {
+        let upper = key.to_ascii_uppercase();
+        let sensitive = upper.contains("API_KEY")
+            || upper.contains("TOKEN")
+            || upper.contains("SECRET")
+            || upper.contains("PASSWORD")
+            || upper.contains("CREDENTIAL")
+            || upper.ends_with("_KEY")
+            || upper.contains("ACCESS_KEY")
+            || upper.starts_with("GH_")
+            || upper.starts_with("GIT_")
+            || upper == "SSH_AUTH_SOCK"
+            || upper.starts_with("OPENCODE")
+            || upper == "WSLENV";
+        if sensitive {
+            continue;
+        }
+        command.env(key, value);
+    }
+}
+
+fn wsl_posix_cwd(cwd: &Path) -> String {
+    let raw = cwd.to_string_lossy();
+    environments::normalize_remote_posix_path("wsl:", &raw)
+}
+
+fn remote_posix_cwd(env_id: &str, cwd: &Path) -> String {
+    if env_id.starts_with("wsl") {
+        return wsl_posix_cwd(cwd);
+    }
+    let raw = cwd.to_string_lossy();
+    let normalized = environments::normalize_remote_posix_path(env_id, &raw);
+    if normalized.is_empty() {
+        "/".to_string()
+    } else {
+        normalized
+    }
+}
+
+/// Resolve a remote tool path under the session workspace root and reject
+/// traversal outside that root. Paths may be relative or absolute POSIX.
+fn resolve_remote_under_root(root: &str, raw: &str, env_id: &str) -> Result<String, CoreError> {
+    let root = environments::normalize_remote_base(root);
+    let clean = environments::normalize_remote_posix_path(env_id, raw);
+    let candidate = if clean.starts_with('/') {
+        clean
+    } else if clean.is_empty() {
+        root.clone()
+    } else {
+        format!("{}/{}", root.trim_end_matches('/'), clean)
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    for component in candidate.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() {
+                    return Err(CoreError::Workspace(format!(
+                        "remote path `{raw}` escapes the workspace root"
+                    )));
+                }
+            }
+            part => stack.push(part),
+        }
+    }
+    let normalized = format!("/{}", stack.join("/"));
+    let root_norm = root.trim_end_matches('/');
+    if normalized != root_norm
+        && !normalized.starts_with(&format!("{root_norm}/"))
+        && !root_norm.is_empty()
+    {
+        return Err(CoreError::Workspace(format!(
+            "remote path `{raw}` escapes `{root}`"
+        )));
+    }
+    Ok(normalized)
+}
+
+fn remote_shell_command(
+    env_id: &str,
+    cwd: &Path,
+    script: &str,
+) -> Result<Option<tokio::process::Command>, CoreError> {
+    if env_id == DEFAULT_ENVIRONMENT_ID {
+        return Ok(None);
+    }
+    if let Some(distro) = env_id
+        .strip_prefix("wsl:")
+        .or_else(|| env_id.strip_prefix("wsl://"))
+    {
+        let posix = remote_posix_cwd(env_id, cwd);
+        let full = format!("cd {} && {}", environments::shell_quote(&posix), script);
+        let mut command = tokio::process::Command::new("wsl.exe");
+        command
+            .arg("-d")
+            .arg(distro)
+            .arg("--")
+            .arg("sh")
+            .arg("-lc")
+            .arg(full);
+        return Ok(Some(command));
+    }
+    if let Some(alias) = env_id
+        .strip_prefix("ssh:")
+        .or_else(|| env_id.strip_prefix("ssh://"))
+    {
+        let posix = remote_posix_cwd(env_id, cwd);
+        let full = format!("cd {} && {}", environments::shell_quote(&posix), script);
+        let mut command = tokio::process::Command::new("ssh");
+        command
+            .arg("-o")
+            .arg("BatchMode=yes")
+            .arg("-o")
+            .arg("ConnectTimeout=8")
+            .arg("--")
+            .arg(alias)
+            .arg(environments::ssh_remote_command(&full));
+        return Ok(Some(command));
+    }
+    Err(CoreError::InvalidRequest(format!(
+        "unsupported execution environment `{env_id}`"
+    )))
+}
+
+fn remote_command(
+    env_id: &str,
+    cwd: &Path,
+    program: &str,
+    args: &[String],
+) -> Result<Option<tokio::process::Command>, CoreError> {
+    if env_id == DEFAULT_ENVIRONMENT_ID {
+        return Ok(None);
+    }
+    let mut parts = Vec::with_capacity(args.len() + 2);
+    if program == "git" {
+        parts.push("GIT_PAGER=cat".to_string());
+        parts.push("PAGER=cat".to_string());
+    }
+    parts.push("exec".to_string());
+    parts.push(environments::shell_quote(program));
+    for arg in args {
+        parts.push(environments::shell_quote(arg));
+    }
+    remote_shell_command(env_id, cwd, &parts.join(" "))
+}
+
+fn remote_output_error(error: RemoteOutputError) -> CoreError {
+    match error {
+        RemoteOutputError::TimedOut => CoreError::Backend("remote command timed out".to_string()),
+        RemoteOutputError::Failed(message) => CoreError::Backend(message),
+    }
+}
+
+enum RemoteOutputError {
+    TimedOut,
+    Failed(String),
+}
+
+/// Run a remote shell script and return raw stdout (no exit header).
+async fn remote_stdout(
+    env_id: &str,
+    cwd: &Path,
+    script: &str,
+) -> Result<String, RemoteOutputError> {
+    let mut command = match remote_shell_command(env_id, cwd, script) {
+        Ok(Some(command)) => command,
+        Ok(None) => return Err(RemoteOutputError::Failed("not a remote environment".into())),
+        Err(error) => return Err(RemoteOutputError::Failed(error.to_string())),
+    };
+    command
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    sanitize_remote_environment(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| RemoteOutputError::Failed(format!("spawn remote shell: {error}")))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let output = tokio::time::timeout(SHELL_TIMEOUT, async {
+        let ((stdout, _), (stderr, _), status) =
+            tokio::join!(read_bounded(stdout), read_bounded(stderr), child.wait());
+        (stdout, stderr, status)
+    })
+    .await
+    .map_err(|_| RemoteOutputError::TimedOut)?;
+    let (stdout, stderr, status) = output;
+    if status.as_ref().is_ok_and(|status| status.success()) {
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    } else {
+        let message = String::from_utf8_lossy(&stderr).trim().to_string();
+        let code = status
+            .as_ref()
+            .map(|status| status.code().unwrap_or(-1))
+            .unwrap_or(-1);
+        Err(RemoteOutputError::Failed(format!(
+            "remote command exited {code}: {message}"
+        )))
+    }
+}
+
+async fn drain_child(
+    mut child: tokio::process::Child,
+    timeout_msg: impl FnOnce() -> String,
+) -> Result<String, CoreError> {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let output = tokio::time::timeout(SHELL_TIMEOUT, async {
+        let ((stdout, stdout_truncated), (stderr, stderr_truncated), status) =
+            tokio::join!(read_bounded(stdout), read_bounded(stderr), child.wait());
+        (stdout, stdout_truncated, stderr, stderr_truncated, status)
+    })
+    .await
+    .map_err(|_| CoreError::Backend(timeout_msg()))?;
+    let (stdout, stdout_truncated, stderr, stderr_truncated, status) = output;
+    let exit_code = status
+        .as_ref()
+        .map(|status| status.code().unwrap_or(-1))
+        .unwrap_or(-1);
+    let success = status.is_ok_and(|status| status.success());
+    let mut text = format!(
+        "exit={exit_code}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&stdout).trim_end(),
+        String::from_utf8_lossy(&stderr).trim_end()
+    );
+    if stdout_truncated || stderr_truncated {
+        text.push_str("\n… output truncated");
+    }
+    truncate_utf8(&mut text, MAX_TOOL_OUTPUT);
+    if success {
+        Ok(text)
+    } else {
+        Err(CoreError::Backend(text))
+    }
 }
 
 fn parse<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, CoreError> {
@@ -1044,5 +1536,64 @@ mod permission_tests {
             .await
             .expect_err("shell denied");
         assert!(error.to_string().contains("denied in plan"), "{error}");
+    }
+
+    #[test]
+    fn remote_command_routes_local_wsl_and_ssh_safely() {
+        assert!(
+            remote_command("local", Path::new("/tmp"), "git", &["status".into()])
+                .expect("local")
+                .is_none()
+        );
+
+        let wsl_unc = remote_command(
+            "wsl:fcode-dev",
+            Path::new(r"\\?\UNC\wsl.localhost\fcode-dev\home\dev\fcode"),
+            "git",
+            &["status".into(), "--short".into()],
+        )
+        .expect("wsl unc")
+        .expect("command");
+        let wsl_std = wsl_unc.as_std();
+        assert_eq!(wsl_std.get_program(), "wsl.exe");
+        let args: Vec<String> = wsl_std
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[..5], ["-d", "fcode-dev", "--", "sh", "-lc"]);
+        assert!(args[5].contains(
+            "cd '/home/dev/fcode' && GIT_PAGER=cat PAGER=cat exec 'git' 'status' '--short'"
+        ));
+
+        assert_eq!(
+            wsl_posix_cwd(Path::new(r"C:\Users\dev\repo")),
+            "/mnt/c/Users/dev/repo"
+        );
+
+        let ssh_cmd = remote_command("ssh:prod", Path::new("/srv/app"), "ls", &["-la".into()])
+            .expect("ssh")
+            .expect("command");
+        let ssh_args: Vec<String> = ssh_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            ssh_args[..6],
+            [
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "--",
+                "prod"
+            ]
+        );
+        assert!(
+            ssh_args[6]
+                .contains("sh -lc 'cd '\\''/srv/app'\\'' && exec '\\''ls'\\'' '\\''-la'\\'''"),
+            "{}",
+            ssh_args[6]
+        );
     }
 }

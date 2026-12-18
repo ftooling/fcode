@@ -138,22 +138,29 @@ impl AppState {
         })
     }
 
-    fn environment_badge(&self) -> String {
-        let raw = self.active_environment.trim();
-        if raw.is_empty() || raw.eq_ignore_ascii_case("local") {
+    /// Active environment as shown in the header, footer, and `/session`.
+    pub fn environment_badge(&self) -> String {
+        let cleaned = clean_remote_path(self.active_environment.trim());
+        if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("local") {
             return "Local".to_string();
         }
-        let lower = raw.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("wsl:") {
-            return format!("WSL:{rest}");
+        let lower = cleaned.to_ascii_lowercase();
+        if lower.starts_with("wsl://") {
+            return format!("WSL:{}", cleaned[6..].trim_end_matches('/'));
         }
-        if let Some(rest) = lower.strip_prefix("ssh:") {
-            return format!("SSH:{rest}");
+        if lower.starts_with("wsl:") {
+            return format!("WSL:{}", &cleaned[4..]);
         }
-        if let Some(rest) = lower.strip_prefix("wsl-") {
-            return format!("WSL:{rest}");
+        if lower.starts_with("ssh://") {
+            return format!("SSH:{}", cleaned[6..].trim_end_matches('/'));
         }
-        raw.to_string()
+        if lower.starts_with("ssh:") {
+            return format!("SSH:{}", &cleaned[4..]);
+        }
+        if lower.starts_with("wsl-") {
+            return format!("WSL:{}", &cleaned[4..]);
+        }
+        cleaned
     }
 
     fn update_badge(&self) -> Option<String> {
@@ -187,11 +194,13 @@ impl AppState {
         };
         let approval_height = if show_approval { 4 } else { 0 };
         let working_height = u16::from(show_working);
+        let queue_height = u16::from(!self.queue.is_empty());
         let rows = Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(6),
             Constraint::Length(diff_height),
             Constraint::Length(approval_height),
+            Constraint::Length(queue_height),
             Constraint::Length(4),
             Constraint::Length(working_height),
             Constraint::Length(1),
@@ -215,11 +224,14 @@ impl AppState {
         if show_approval {
             self.render_approval(rows[3], buffer);
         }
-        self.render_input(rows[4], buffer);
-        if show_working {
-            self.render_working(rows[5], buffer);
+        if queue_height > 0 {
+            self.render_queue_strip(rows[4], buffer);
         }
-        self.render_footer(rows[6], buffer);
+        self.render_input(rows[5], buffer);
+        if show_working {
+            self.render_working(rows[6], buffer);
+        }
+        self.render_footer(rows[7], buffer);
         match self.mode {
             Mode::Palette | Mode::Slash => self.render_palette(area, buffer),
             Mode::ModelPicker => self.render_models(area, buffer),
@@ -240,6 +252,7 @@ impl AppState {
             Mode::Updates => self.render_updates(area, buffer),
             Mode::Setup => self.render_setup(area, buffer),
             Mode::Telemetry => self.render_telemetry(area, buffer),
+            Mode::SessionInfo => self.render_session_info(area, buffer),
             Mode::Help => self.render_help(area, buffer),
             Mode::Chat => {}
         }
@@ -447,34 +460,42 @@ impl AppState {
             }
             let mut index = 0;
             while index < message.tools.len() {
-                let tool = &message.tools[index];
-                if !self.expanded_tool_groups && is_explore_tool(&tool.tool) {
-                    let mut files = 0;
-                    let mut searches = 0;
-                    while index < message.tools.len() && is_explore_tool(&message.tools[index].tool)
-                    {
-                        if message.tools[index].tool == "search" {
-                            searches += 1;
+                let category = tool_category(&message.tools[index].tool);
+                let mut end = index + 1;
+                if !self.expanded_tool_groups {
+                    while end < message.tools.len() {
+                        let candidate = &message.tools[end];
+                        let same = if category == ToolCategory::Other {
+                            candidate.tool == message.tools[index].tool
                         } else {
-                            files += 1;
-                        }
-                        index += 1;
-                    }
-                    if files + searches > 1 {
-                        let summary = if searches > 0 {
-                            format!("Explored {files} file(s), {searches} search(es)")
-                        } else {
-                            format!("Explored {files} file(s)")
+                            tool_category(&candidate.tool) == category
                         };
-                        lines.push(Line::from(vec![
-                            Span::styled("    ▸ ", Style::default().fg(PURPLE)),
-                            Span::styled(summary, Style::default().fg(TEXT)),
-                            Span::styled("  · Ctrl+G expand", Style::default().fg(BORDER)),
-                        ]));
-                        continue;
+                        if !same {
+                            break;
+                        }
+                        end += 1;
                     }
-                    index = index.saturating_sub(1);
                 }
+                let run = &message.tools[index..end];
+                if run.len() > 1 && !self.expanded_tool_groups {
+                    // One compact line per run: no stacked raw rows in scrollback.
+                    let errors = run.iter().filter(|card| card.ok == Some(false)).count();
+                    let mut summary = tool_group_summary(run);
+                    if errors > 0 {
+                        summary.push_str(&format!("  ({errors} error)"));
+                    }
+                    let color = if errors > 0 { DANGER } else { PURPLE };
+                    lines.push(Line::from(vec![
+                        Span::styled("    ▸ ", Style::default().fg(color)),
+                        Span::styled(summary, Style::default().fg(TEXT)),
+                        Span::styled("  · Ctrl+G expand", Style::default().fg(BORDER)),
+                    ]));
+                    index = end;
+                    continue;
+                }
+                // A lone call (or every call when groups are expanded) keeps
+                // the original detailed card.
+                let tool = &run[0];
                 let (badge, color) = match tool.ok {
                     Some(true) => ("✓", SUCCESS),
                     Some(false) => ("✗", DANGER),
@@ -503,7 +524,7 @@ impl AppState {
                         Style::default().fg(BORDER),
                     )));
                 }
-                index += 1;
+                index = end;
             }
         }
         lines
@@ -558,6 +579,15 @@ impl AppState {
         title.push(Span::styled("  ", Style::default()));
         title.push(Span::styled(self.t().tagline, Style::default().fg(MUTED)));
         lines.push(Line::from(title));
+        // Canonical shared copy from fcode_brand (shared/brand-copy.json),
+        // identical to Desktop. Never substitute local swarm marketing copy.
+        lines.push(Line::from(Span::styled(
+            truncate(
+                self.welcome_subtitle(),
+                usize::from(area.width).saturating_sub(4),
+            ),
+            Style::default().fg(MUTED),
+        )));
         if area.width >= 60 {
             lines.push(Line::from(vec![
                 Span::styled(
@@ -893,6 +923,33 @@ impl AppState {
             .render(area, buffer);
     }
 
+    /// Compact single-line queue strip directly above the composer. The first
+    /// follow-up is ellipsized to fit; extra prompts are counted, never stacked.
+    fn render_queue_strip(&self, area: Rect, buffer: &mut Buffer) {
+        let width = usize::from(area.width);
+        let suffix = " · /steer /cancel";
+        if let Some(first) = self.queue.first() {
+            let extra = self.queue.len().saturating_sub(1);
+            let extra_label = if extra > 0 {
+                format!(" +{extra} more")
+            } else {
+                String::new()
+            };
+            let budget = width.saturating_sub("[queue] ".len() + suffix.len() + extra_label.len());
+            let preview = truncate(&first.replace('\n', " "), budget);
+            let line = Line::from(vec![
+                Span::styled(
+                    "[queue] ",
+                    Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(preview, Style::default().fg(TEXT)),
+                Span::styled(extra_label, Style::default().fg(MUTED)),
+                Span::styled(suffix, Style::default().fg(BORDER)),
+            ]);
+            Paragraph::new(line).render(area, buffer);
+        }
+    }
+
     fn render_footer(&self, area: Rect, buffer: &mut Buffer) {
         let (state_label, _, _) = self.companion_state();
         let expression = Expression::from_state(state_label);
@@ -943,11 +1000,74 @@ pub fn clean_tool_output(value: &str) -> String {
     text
 }
 
-fn is_explore_tool(tool: &str) -> bool {
-    matches!(
-        tool,
-        "read_file" | "glob_files" | "search" | "list_dir" | "git_status" | "git_diff" | "git_log"
-    )
+/// Clean a Windows/WSL remote path for display without touching the real
+/// filesystem path semantics.
+///
+/// - `\\?\UNC\wsl.localhost\Ubuntu\home\me\repo` -> `wsl://Ubuntu/home/me/repo`
+/// - `\\?\C:\repo` -> `C:/repo`
+/// - ordinary paths remain unchanged.
+#[must_use]
+pub fn clean_remote_path(value: &str) -> String {
+    let mut text = value.trim().replace('\\', "/");
+    let lower = text.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("?/unc/") {
+        text = text[rest.len() + "?/unc/".len()..].to_string();
+    } else if let Some(rest) = lower.strip_prefix("?/") {
+        text = text[rest.len() + "?/".len()..].to_string();
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("wsl.localhost/") || lower.starts_with("wsl$/") {
+        let offset = if lower.starts_with("wsl.localhost/") {
+            "wsl.localhost/".len()
+        } else {
+            "wsl$/".len()
+        };
+        let after = &text[offset..];
+        let (distro, tail) = after.split_once('/').unwrap_or((after, ""));
+        return if tail.is_empty() {
+            format!("wsl://{distro}")
+        } else {
+            format!("wsl://{distro}/{tail}")
+        };
+    }
+    text.trim_end_matches('/').to_string()
+}
+
+/// Category used to collapse a run of consecutive tool calls into one line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolCategory {
+    Explore,
+    Web,
+    Command,
+    Edit,
+    Other,
+}
+
+fn tool_category(tool: &str) -> ToolCategory {
+    match tool {
+        "read_file" | "glob_files" | "search" | "list_dir" | "git_status" | "git_diff"
+        | "git_log" => ToolCategory::Explore,
+        "web_fetch" | "docs_lookup" => ToolCategory::Web,
+        "run_command" | "project_diagnostics" => ToolCategory::Command,
+        "edit_file" | "write_file" | "delete_file" => ToolCategory::Edit,
+        _ => ToolCategory::Other,
+    }
+}
+
+/// Compact summary for a run of tool calls sharing one category.
+fn tool_group_summary(tools: &[ToolCard]) -> String {
+    let first = &tools[0].tool;
+    match tool_category(first) {
+        ToolCategory::Explore => {
+            let searches = tools.iter().filter(|card| card.tool == "search").count();
+            let files = tools.len() - searches;
+            format!("Explored {files} files, {searches} searches")
+        }
+        ToolCategory::Web => format!("Fetched {} pages", tools.len()),
+        ToolCategory::Command => format!("Ran {} commands", tools.len()),
+        ToolCategory::Edit => format!("Edited {} files", tools.len()),
+        ToolCategory::Other => format!("Called {first} {} times", tools.len()),
+    }
 }
 
 /// Friendly path rendering for tool cards.

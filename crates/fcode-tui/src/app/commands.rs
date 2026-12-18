@@ -31,6 +31,22 @@ pub const COMMANDS: &[Command] = &[
         help: "Clear the local transcript (journal is kept)",
     },
     Command {
+        name: "/queue",
+        help: "Show queued follow-ups or clear them (/queue clear)",
+    },
+    Command {
+        name: "/steer",
+        help: "Send a queued follow-up now, interrupting the active turn",
+    },
+    Command {
+        name: "/session",
+        help: "Show session ID, environment, model, tokens, and resume command",
+    },
+    Command {
+        name: "/copy",
+        help: "Copy the latest assistant reply (or full transcript) to clipboard",
+    },
+    Command {
         name: "/compact",
         help: "Compact the local transcript, keep the journal",
     },

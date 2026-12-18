@@ -13,8 +13,9 @@ import { closeModal, showCloneRepoModal, showConfirmModal, showManualPathModal, 
 import { switchTerminalTab, toggleTerminal } from "./terminal";
 import { handleStarterPrompt } from "./welcome";
 import { openImporterModal } from "./importer-modal";
+import { bindSessionInfoEvents, toggleSessionInfo } from "./session-info";
 import { t } from "../i18n";
-import { escapeHtml, type Json } from "../lib/format";
+import { displayWorkspacePath, escapeHtml, type Json } from "../lib/format";
 import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
 import { bindGlobalKeymap } from "../shortcuts/keymap";
 import { applyUpdate, fetchEnvironments, fetchUpdateStatus, loadExtensions, loadMemory, loadProvidersManage, loadTelemetrySummary, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, resolveApproval, revertEdit, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
@@ -117,15 +118,28 @@ function bindRepoPicker(): void {
   document.querySelector("#deck-branch")?.addEventListener("click", (e) => toggle(e.currentTarget as HTMLElement, "top-start"));
 }
 function bindEnvPicker(): void {
-  const anchor = $("#environment-pill");
+  const sidebarAnchor = document.querySelector<HTMLElement>("#environment-pill-sidebar");
+  const composerAnchor = $("#environment-pill");
+  const anchors = [composerAnchor, sidebarAnchor].filter(
+    (node): node is HTMLElement => Boolean(node),
+  );
   const menu = $("#env-menu");
-  const show = () => {
+  const show = (anchor: HTMLElement) => {
     menu.hidden = false;
-    openFloatingSurface({ anchor, surface: menu, placement: "top-start", margin: 8 });
     const envs = [...state.discoveredEnvironments];
     if (!envs.some((env) => env.id === "local" || env.kind === "local")) {
       envs.unshift({ id: "local", name: t("env.local"), kind: "local", source: "local" });
     }
+    for (const node of anchors) node.setAttribute("aria-expanded", "true");
+    openFloatingSurface({
+      anchor,
+      surface: menu,
+      placement: "top-start",
+      margin: 8,
+      onClose: () => {
+        for (const node of anchors) node.setAttribute("aria-expanded", "false");
+      },
+    });
     mountSearchablePicker(menu, {
       title: t("env.pickerTitle"),
       searchPlaceholder: "Search environments…",
@@ -133,16 +147,26 @@ function bindEnvPicker(): void {
         const detail = env.kind === "wsl" ? (env.distro || t("env.wsl")) : env.kind === "ssh" ? ([env.user, env.host].filter(Boolean).join("@") || t("env.ssh")) : t("env.local");
         return { id: env.id, label: env.name, subtitle: detail, badge: env.kind, badgeTone: env.kind === "local" ? "ready" : "neutral", active: env.id === state.activeEnvironmentId };
       }),
-      onSelect: (item) => { selectEnvironment(item.id); menu.hidden = true; closeAllFloatingSurfaces(); },
+      onSelect: (item) => { void selectEnvironment(item.id); menu.hidden = true; closeAllFloatingSurfaces(); },
       onEscape: () => { menu.hidden = true; closeAllFloatingSurfaces(); anchor.focus(); },
     });
     menu.querySelector<HTMLInputElement>("[data-picker-search]")?.focus();
   };
-  anchor.addEventListener("click", () => {
-    if (!menu.hidden) { closeFloatingSurface(menu, false); return; }
-    if (state.discoveredEnvironments.length === 0) void fetchEnvironments().then(show);
-    else show();
-  });
+  for (const anchor of anchors) {
+    anchor.setAttribute("aria-haspopup", "true");
+    anchor.setAttribute("aria-expanded", "false");
+    anchor.addEventListener("click", () => {
+      if (!menu.hidden) {
+        closeFloatingSurface(menu, false);
+        return;
+      }
+      if (state.discoveredEnvironments.length === 0) {
+        void fetchEnvironments().then(() => show(anchor));
+      } else {
+        show(anchor);
+      }
+    });
+  }
 }
 function bindSidebarTabs(showShellView: (view: ShellView) => void): void {
   $("#side-tabs").addEventListener("click", (event) => {
@@ -249,7 +273,7 @@ function bindWorkspaceChrome(): void {
       items: state.workspaces.map((e) => ({
         id: e.path,
         label: `${e.pinned ? "★ " : ""}${e.name}`,
-        subtitle: e.path,
+        subtitle: displayWorkspacePath(e.path),
         active: e.path === state.cwd,
         badge: e.pinned ? "pinned" : undefined,
       })),
@@ -696,7 +720,7 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
     const form = event.target as HTMLFormElement;
     try {
       if (
-        form.id === "automation-studio-nl-form" ||
+        form.id.startsWith("automation-studio-nl-form") ||
         form.id === "plugin-create-form" ||
         form.id === "telemetry-otlp-form" ||
         form.id === "memory-search-form" ||
@@ -725,6 +749,11 @@ function bindOutsideClicks(): void {
     }
   });
 }
+function bindSessionInfoChrome(): void {
+  const anchor = $("#session-info-btn");
+  anchor.addEventListener("click", () => toggleSessionInfo(anchor));
+  bindSessionInfoEvents(toast);
+}
 export function bindEvents(showShellView: (view: ShellView) => void = () => {}): void {
   bindComposerEvents({ onCyclePermission: cyclePermission });
   bindModePicker();
@@ -736,6 +765,7 @@ export function bindEvents(showShellView: (view: ShellView) => void = () => {}):
   bindChatChrome(showShellView);
   bindInspectorChrome();
   bindUtilityChrome(showShellView);
+  bindSessionInfoChrome();
   bindOutsideClicks();
   bindModalInteractions({ toast, applyTheme, renderAll: renderChat, startSwarm, openWorkspace });
   bindGlobalKeymap({

@@ -111,6 +111,115 @@ body.light .mascot-light-only, body.light .mascot-for-light { display: block; }
 .tool-group summary::-webkit-details-marker { display: none; }
 .tool-group-icon { color: var(--teal); }
 .tool-group-summary { font-weight: 600; }
+.tool-group summary::before { content: "▸"; color: var(--text-faint); font-size: 9px; }
+.tool-group[open] summary::before { content: "▾"; }
 .tool-group-count { margin-left: auto; font-family: var(--mono); font-size: 10px; color: var(--text-faint); }
 .tool-group-items { display: flex; flex-direction: column; gap: 4px; padding: 7px 8px; border-top: 1px solid var(--hairline); }
 .tool-group-items .tool-card { margin: 0; }
+.tool-group-error {
+  font-family: var(--mono); font-size: 9.5px; font-weight: 600; line-height: 1.5;
+  padding: 0 6px; border-radius: 999px; color: var(--danger);
+  background: var(--danger-soft, color-mix(in srgb, var(--danger) 16%, transparent));
+}
+.tool-group-pending {
+  width: 6px; height: 6px; border-radius: 50%; flex: none;
+  background: var(--amber); animation: tool-group-pulse 1.2s ease-in-out infinite;
+}
+@keyframes tool-group-pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+
+/* ---------- message images & shared lightbox ---------- */
+.message-images { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 8px; }
+.message-image-button {
+  padding: 0; border: 1px solid var(--hairline); border-radius: 8px; background: var(--elevated-2);
+  overflow: hidden; cursor: zoom-in; line-height: 0;
+}
+.message-image-button:hover, .message-image-button:focus-visible { border-color: var(--teal); }
+.message-image-thumb { display: block; width: 112px; height: 84px; object-fit: cover; }
+.message-inline-image {
+  display: block; max-width: min(100%, 520px); max-height: 320px; margin: 7px 0;
+  border: 1px solid var(--hairline); border-radius: 8px; object-fit: contain;
+  background: var(--elevated-2); cursor: zoom-in;
+}
+.image-lightbox {
+  position: fixed; inset: 0; z-index: 3000; display: grid; place-items: center;
+  padding: 24px; background: rgba(4, 5, 8, 0.86);
+}
+.image-lightbox[hidden] { display: none; }
+.image-lightbox-backdrop { position: absolute; inset: 0; border: 0; background: transparent; cursor: zoom-out; }
+.image-lightbox-figure {
+  position: relative; z-index: 1; margin: 0; display: flex; flex-direction: column;
+  align-items: center; gap: 8px; max-width: min(92vw, 1200px); max-height: 92vh;
+}
+.image-lightbox-image {
+  max-width: min(90vw, 1160px); max-height: 82vh; object-fit: contain;
+  border-radius: 10px; border: 1px solid var(--hairline-strong); background: var(--canvas);
+  box-shadow: var(--shadow);
+}
+.image-lightbox-caption { color: var(--text-secondary); font-family: var(--mono); font-size: 10.5px; max-width: 80vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.image-lightbox-close {
+  position: absolute; top: -12px; right: -12px; width: 34px; height: 34px; min-width: 34px; min-height: 34px;
+  border-radius: 99px; border: 1px solid var(--hairline-strong); background: var(--elevated);
+  color: var(--text); font-size: 18px; line-height: 1; cursor: pointer;
+}
+.image-lightbox-close:hover, .image-lightbox-close:focus-visible { border-color: var(--teal); color: var(--teal); }
+
+/* ---------- message hover actions ---------- */
+.message-actions {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 4px;
+  opacity: 0; transition: opacity var(--motion, 120ms) var(--ease, ease);
+}
+.message:hover .message-actions,
+.message:focus-within .message-actions { opacity: 1; }
+.message-action {
+  font: inherit; font-size: 10px; line-height: 1.4; min-height: 28px; min-width: 28px; padding: 0 8px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--hairline); border-radius: 5px; background: transparent; color: var(--text-faint);
+  transition: border-color var(--motion, 120ms) var(--ease, ease), color var(--motion, 120ms) var(--ease, ease);
+}
+.message-action:hover, .message-action:focus-visible { border-color: var(--hairline-strong); color: var(--text); }
+
+/* ---------- topbar session info trigger + floating card ---------- */
+.session-id-button {
+  font: inherit; color: inherit; background: transparent; border: 0; min-height: 28px; min-width: 28px; padding: 0 4px;
+  border-radius: 4px; cursor: pointer; display: inline-flex; align-items: center; min-width: 0;
+}
+.session-id-button:hover #session-id, .session-id-button:focus-visible #session-id { color: var(--text); text-decoration: underline; }
+.session-id-button:focus-visible { outline: 1px solid var(--hairline-strong); outline-offset: 2px; }
+.session-info { min-width: 320px; max-width: 440px; max-height: min(80vh, 480px); overflow: auto; padding: 11px 12px; }
+.session-info-card { display: flex; flex-direction: column; gap: 6px; }
+.session-info-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 2px; }
+.session-info-head strong { font-size: 12px; }
+.session-info-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 11px; }
+.session-info-label { color: var(--text-faint); flex: none; }
+.session-info-value { color: var(--text-secondary); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; display: inline-flex; align-items: center; gap: 6px; }
+.session-info-value code { font-family: var(--mono); font-size: 10.5px; color: var(--text); }
+.session-info-id { max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
+.session-info-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--hairline); }
+
+/* ---------- remote directory browser (WSL / SSH) ---------- */
+.remote-browser { display: flex; flex-direction: column; gap: 8px; min-width: 420px; }
+.remote-browser-bar { display: flex; align-items: center; gap: 8px; }
+.remote-browser-path {
+  font-family: var(--mono); font-size: 10.5px; color: var(--text-secondary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;
+  padding: 3px 8px; border: 1px solid var(--hairline); border-radius: 6px; background: var(--elevated-2);
+}
+.remote-browser-manual { display: flex; align-items: center; gap: 6px; }
+.remote-browser-manual input {
+  flex: 1; min-width: 0; font-family: var(--mono); font-size: 11px; padding: 5px 8px;
+  border: 1px solid var(--hairline); border-radius: 6px; background: var(--elevated-2); color: var(--text);
+}
+.remote-browser-list {
+  display: flex; flex-direction: column; gap: 2px; max-height: 280px; overflow: auto;
+  padding: 4px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--elevated-2);
+}
+.remote-browser-entry {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; text-align: left;
+  font: inherit; font-size: 11.5px; color: var(--text-secondary); background: transparent;
+  border: 0; border-radius: 5px; padding: 4px 7px; cursor: pointer;
+}
+.remote-browser-entry:hover, .remote-browser-entry:focus-visible { background: var(--elevated-3, color-mix(in srgb, var(--text) 7%, transparent)); color: var(--text); }
+.remote-browser-entry-icon { color: var(--teal); flex: none; }
+.remote-browser-entry-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.remote-browser-status { padding: 10px 8px; font-size: 11px; color: var(--text-faint); text-align: center; }
+.remote-browser-status.error { color: var(--danger); }

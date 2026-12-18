@@ -210,7 +210,7 @@ export function inlineMarkdown(value: string): string {
           const safe = safeUrl(dest.url);
           if (isImage) {
             html += safe
-              ? `<img src="${escapeHtml(safe)}" alt="${escapeHtml(label)}"${dest.title ? ` title="${escapeHtml(dest.title)}"` : ""} loading="lazy" referrerpolicy="no-referrer">`
+              ? `<img class="message-inline-image" data-image-preview="1" src="${escapeHtml(safe)}" alt="${escapeHtml(label)}"${dest.title ? ` title="${escapeHtml(dest.title)}"` : ""} loading="lazy" referrerpolicy="no-referrer">`
               : escapeHtml(label);
           } else {
             const inner = inlineMarkdown(label);

@@ -22,6 +22,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      BENCH_RUNNER: "ubuntu-24.04 (GitHub-hosted)"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -71,6 +73,8 @@ jobs:
     timeout-minutes: 35
     permissions:
       contents: read
+    env:
+      BENCH_RUNNER: "windows-latest (GitHub-hosted)"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -108,3 +112,47 @@ jobs:
         with:
           name: fcode-benchmarks-windows
           path: benchmarks/results-windows.json
+
+  publish-neutral:
+    name: Publish neutral benchmark evidence
+    needs: [benchmark-ubuntu, benchmark-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download runner artifacts
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Merge neutral results and render Markdown summary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          node - <<'NODE'
+          const fs = require("fs");
+          const ubuntu = JSON.parse(fs.readFileSync("artifacts/results-ubuntu.json", "utf8"));
+          const windows = JSON.parse(fs.readFileSync("artifacts/results-windows.json", "utf8"));
+          ubuntu.windows = windows;
+          fs.writeFileSync("dist/results.json", `${JSON.stringify(ubuntu, null, 2)}\n`);
+          NODE
+          cp artifacts/harness-bench-ubuntu.json dist/harness-bench-v1.0.1.json
+          node scripts/render-benchmarks.mjs dist/results.json dist/harness-bench-v1.0.1.json > dist/BENCHMARKS.md
+          cat dist/BENCHMARKS.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload neutral benchmark evidence
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: fcode-benchmarks-neutral
+          path: |
+            dist/results.json
+            dist/harness-bench-v1.0.1.json
+            dist/BENCHMARKS.md
+          if-no-files-found: error

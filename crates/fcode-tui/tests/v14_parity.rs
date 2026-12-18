@@ -68,7 +68,7 @@ fn grouped_explore_tools_collapse_and_expand() {
     state.expanded_tool_groups = false;
     let collapsed = render(&state, 120, 36);
     assert!(
-        collapsed.contains("Explored 2 file(s)"),
+        collapsed.contains("Explored 2 files"),
         "collapsed groups should summarize the explore calls"
     );
     assert!(
@@ -83,7 +83,7 @@ fn grouped_explore_tools_collapse_and_expand() {
         "expanded groups should list every tool"
     );
     assert!(
-        !expanded.contains("Explored 2 file(s)"),
+        !expanded.contains("Explored 2 files"),
         "expanded groups replace the summary"
     );
 }
@@ -176,6 +176,29 @@ fn env_picker_overlay_renders_environments_and_the_active_marker() {
     assert!(text.contains("local"));
     assert!(text.contains("ssh:devbox"));
     assert!(text.contains("devbox.local"));
+}
+
+#[test]
+fn session_info_overlay_renders_identity_environment_and_resume_hint() {
+    let mut state = AppState {
+        session: Some("019b0000-0000-7000-8000-0000000000aa".into()),
+        active_environment: "wsl:Ubuntu".into(),
+        workspace: "/home/dev/fcode".into(),
+        branch: "release/v1.4.0".into(),
+        model: "mock-alpha/model-fast".into(),
+        tokens_in: 128,
+        tokens_out: 64,
+        ..AppState::default()
+    };
+    state.locale = Locale::En;
+    state.open_mode(Mode::SessionInfo);
+    let text = render(&state, 120, 36);
+    assert!(text.contains("Session"), "session overlay title missing");
+    assert!(text.contains("019b0000-0000-7000-8000-0000000000aa"));
+    assert!(text.contains("WSL:Ubuntu"), "environment badge missing");
+    assert!(text.contains("/home/dev/fcode"));
+    assert!(text.contains("fcode --resume"));
+    assert!(text.contains("/copy copies"));
 }
 
 #[test]

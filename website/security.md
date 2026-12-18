@@ -1,6 +1,6 @@
 # Security Model
 
-This page describes boundaries that exist in the code of v1.0.0 — not
+This page describes boundaries that exist in the code of v1.0.1 — not
 aspirational controls. The full contract lives in
 [`docs/SECURITY_MODEL.md`](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
 
@@ -91,7 +91,10 @@ Every tool invocation carries the canonical session workspace. The dispatcher:
 5. performs the operation only after authorization.
 
 Writes are atomic and preserve CRLF. Tool output is bounded. Session workspaces
-must exist and be canonically resolvable.
+must exist and be canonically resolvable. Remote WSL/SSH sessions keep the
+target POSIX workspace in the journal and route `run_command`, `git_*`,
+`read_file`, `search`, `list_dir`, and `glob_files` through the bound target
+environment with shell-quoted arguments and path clamping to that workspace.
 
 Regression tests cover `newdir/../../outside.txt` where `newdir` does not exist,
 absolute and relative traversal, symlink escapes, broken symlinks used as write
@@ -136,7 +139,7 @@ the sandbox; both still apply.
 `run_command` is deliberately restricted:
 
 - the program must be a **bare allowlisted name** (`cargo`, `rustc`, `git`,
-  `just`, `make`, `pnpm`, `npm`, `ls`, `cat`, `grep`, `rg`, `od`, `wc`, `diff`,
+  `gh`, `just`, `make`, `pnpm`, `npm`, `ls`, `cat`, `grep`, `rg`, `od`, `wc`, `diff`,
   …);
 - absolute paths and workspace binaries are rejected;
 - direct interpreters (`bash`, `sh`, `cmd`, `powershell`, `python`, `node`,
@@ -240,7 +243,9 @@ single-user machine, and do not expose port `8899` to a network.
   and `node_modules`.
 - Tauri custom commands are privileged even though the capability file only
   grants `core:default`; the frontend is trusted code and the CSP must stay
-  tight.
+  tight. `img-src` is limited to self/asset, `data:`/`blob:` for local image
+  attachments, and `http:`/`https:` for markdown inline images; scripts stay
+  restricted to `'self'` with no `'unsafe-eval'`.
 
 ::: warning Residual risk
 An XSS in the webview could drive the custom commands, including the terminal.

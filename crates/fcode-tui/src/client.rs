@@ -108,11 +108,33 @@ impl DaemonClient {
         title: &str,
         permission: &str,
     ) -> Result<Value, String> {
-        self.post(
-            "/api/v1/sessions",
-            json!({"cwd": cwd, "model": model, "title": title, "prompt": null, "permission": permission}),
-        )
-        .await
+        self.create_session_with_environment(cwd, model, title, permission, None)
+            .await
+    }
+
+    /// Create a session bound to an execution environment id (`local`,
+    /// `wsl:<distro>`, or `ssh:<alias>`).
+    pub async fn create_session_with_environment(
+        &self,
+        cwd: &str,
+        model: &str,
+        title: &str,
+        permission: &str,
+        environment: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut body = json!({
+            "cwd": cwd,
+            "model": model,
+            "title": title,
+            "prompt": null,
+            "permission": permission,
+        });
+        if let Some(environment) = environment.map(str::trim).filter(|id| !id.is_empty())
+            && let Some(map) = body.as_object_mut()
+        {
+            map.insert("environment_id".to_string(), json!(environment));
+        }
+        self.post("/api/v1/sessions", body).await
     }
 
     /// Resolve a live session lazily.
@@ -127,10 +149,26 @@ impl DaemonClient {
         permission: &str,
         current: Option<&str>,
     ) -> Result<Option<String>, String> {
+        self.ensure_session_with_environment(cwd, model, title, permission, current, None)
+            .await
+    }
+
+    /// Resolve a live session lazily and bind a new session to `environment`.
+    pub async fn ensure_session_with_environment(
+        &self,
+        cwd: &str,
+        model: &str,
+        title: &str,
+        permission: &str,
+        current: Option<&str>,
+        environment: Option<&str>,
+    ) -> Result<Option<String>, String> {
         if let Some(session) = current {
             return Ok(Some(session.to_string()));
         }
-        let created = self.create_session(cwd, model, title, permission).await?;
+        let created = self
+            .create_session_with_environment(cwd, model, title, permission, environment)
+            .await?;
         let session = created["session"]["id"]
             .as_str()
             .ok_or("daemon did not return a session id")?
@@ -299,6 +337,39 @@ impl DaemonClient {
     /// List environments.
     pub async fn environments(&self) -> Result<Value, String> {
         self.get("/api/v1/environments").await
+    }
+
+    /// Read the daemon-wide active environment.
+    pub async fn active_environment(&self) -> Result<Value, String> {
+        self.get("/api/v1/environments/active").await
+    }
+
+    /// Persist the daemon-wide active environment.
+    ///
+    /// Older daemons do not expose this route; callers treat a `404` as a
+    /// graceful no-op so environment selection keeps working offline.
+    pub async fn set_active_environment(&self, id: &str) -> Result<Value, String> {
+        self.post("/api/v1/environments/active", json!({ "id": id }))
+            .await
+    }
+
+    /// Bind an environment to a session.
+    pub async fn set_session_environment(&self, session: &str, id: &str) -> Result<Value, String> {
+        self.post(
+            &format!("/api/v1/sessions/{session}/environment"),
+            json!({ "environment_id": id }),
+        )
+        .await
+    }
+
+    /// Browse a directory inside a WSL/SSH environment.
+    pub async fn browse_environment(&self, env_id: &str, path: &str) -> Result<Value, String> {
+        self.get(&format!(
+            "/api/v1/environments/browse?env={}&path={}",
+            urlencode(env_id),
+            urlencode(path)
+        ))
+        .await
     }
 
     /// Update status (optionally refresh).

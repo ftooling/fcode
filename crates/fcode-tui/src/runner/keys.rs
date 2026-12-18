@@ -5,7 +5,7 @@
 
 use super::slash::{
     apply_import, apply_permission_mode, apply_theme, apply_update, dispatch_slash,
-    export_selected_artifact, refresh_update, toggle_import_selection,
+    export_selected_artifact, refresh_active_environment, refresh_update, toggle_import_selection,
 };
 use super::*;
 
@@ -325,7 +325,9 @@ pub(super) fn handle_key(
                         for row in &mut state.environments {
                             row.active = row.name == environment.name;
                         }
-                        state.set_status(format!("environment · {}", environment.name));
+                        // Best-effort: older daemons may not expose /active.
+                        refresh_active_environment(state, runtime, client);
+                        state.set_status(format!("environment · {}", state.environment_badge()));
                     }
                     state.close_mode();
                 }
@@ -499,7 +501,8 @@ pub(super) fn handle_key(
         | Mode::Automations
         | Mode::Providers
         | Mode::Plugins
-        | Mode::Usage => {
+        | Mode::Usage
+        | Mode::SessionInfo => {
             if key.code == KeyCode::Esc {
                 state.close_mode();
             }
@@ -623,7 +626,10 @@ fn handle_chat_key(
                 return dispatch_slash(&line, state, runtime, client, tx, active_session);
             }
             if state.pending {
-                state.set_status("a turn is already running");
+                let position = state.queue_followup(line);
+                state.set_status(format!(
+                    "queued follow-up #{position} · /steer to send now · /queue clear to drop"
+                ));
                 return Ok(None);
             }
             let session = match ensure_live_session(state, runtime, client, active_session)? {
@@ -724,11 +730,17 @@ pub(super) fn enter_workspace(
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| cwd.display().to_string())
     );
-    let created = runtime.block_on(client.create_session(
+    let environment = if state.active_environment.trim().is_empty() {
+        "local"
+    } else {
+        state.active_environment.trim()
+    };
+    let created = runtime.block_on(client.create_session_with_environment(
         &cwd.display().to_string(),
         &state.model,
         &title,
         &state.permission_mode,
+        Some(environment),
     ))?;
     let session = created["session"]["id"]
         .as_str()
@@ -790,6 +802,10 @@ pub(super) fn command_takes_no_args(name: &str) -> bool {
             | "/telemetry"
             | "/update"
             | "/clear"
+            | "/queue"
+            | "/steer"
+            | "/session"
+            | "/copy"
             | "/help"
             | "/quit"
     )

@@ -321,6 +321,7 @@ impl XingchiResponse {
                     tool_calls,
                     tool_call_id: None,
                     name: None,
+                    images: Vec::new(),
                 }),
                 finish_reason: Some(finish_reason.to_string()),
             }],

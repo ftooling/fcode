@@ -22,8 +22,8 @@ hero:
 features:
   - title: One engine, every front end
     details: "The fcode CLI/Ratatui TUI, the Tauri v2 desktop app, and ACP/MCP clients all replay the same append-only journal. The daemon is the only journal writer, so there is no second client-side history."
-  - title: Zero-config launch, 330+ providers
-    details: "fcode starts with no configuration: it registers providers whose keys are already in your environment and probes loopback ports for local OpenAI-compatible servers. /connect searches a catalog of 330+ providers, and every provider carries an explicit model list. An unlisted model fails with ModelNotAllowed before any HTTP request is built."
+  - title: Zero-config launch, 330 providers
+    details: "fcode starts with no configuration: it registers providers whose keys are already in your environment and probes loopback ports for local OpenAI-compatible servers. /connect searches a catalog of 330 providers, and every provider carries an explicit model list. An unlisted model fails with ModelNotAllowed before any HTTP request is built."
   - title: A native swarm
     details: "The built-in /swarm runs an orchestrator, planner, cross-family critic, and parallel workers in isolated git worktrees. A logical file-lock bus fails conflicting workers on declared writes, and a critic veto stops every worker."
   - title: Rust-only runtime
@@ -32,7 +32,7 @@ features:
 
 ## Install
 
-Installers and checksums for v1.0.0 are published on the
+Installers and checksums for v1.0.1 are published on the
 [GitHub releases page](https://github.com/ftooling/fcode/releases). The install
 scripts fetch a release and verify `SHA256SUMS.txt` before touching your `PATH`.
 
@@ -42,7 +42,7 @@ scripts fetch a release and verify `SHA256SUMS.txt` before touching your `PATH`.
 # scripts/install.ps1 — release channel
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 
-# options: -Version 1.0.0  -InstallDir <path>  -NoPath
+# options: -Version 1.0.1  -InstallDir <path>  -NoPath
 # default install dir: %LOCALAPPDATA%\fcode\bin
 ```
 
@@ -50,13 +50,13 @@ irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | 
 # scripts/install.sh — release channel
 curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
 
-# options: FCODE_VERSION=1.0.0  FCODE_PREFIX=~/.local  FCODE_NO_PATH=1
+# options: FCODE_VERSION=1.0.1  FCODE_PREFIX=~/.local  FCODE_NO_PATH=1
 # installs fcode, fcode-daemon, fcode-tui, fcode-mcp and verifies SHA256SUMS.txt
 ```
 
 ```text [Desktop · NSIS]
 # Windows installer produced by `just desktop-win`
-fcode_1.0.0_x64-setup.exe
+fcode_1.0.1_x64-setup.exe
 
 # Bundles the desktop app plus fcode, fcode-daemon, fcode-tui, and fcode-mcp.
 # Requires the WebView2 runtime.
@@ -117,32 +117,32 @@ Screenshots from the WebView2 and ConPTY verification runs.
 
 ## Benchmarks at a glance
 
-Same machine, measured live against the installed `opencode v2.5.1` on `v1.0.0`
-(`benchmarks/results-v1.0.0.json`):
+Measured live against the installed `opencode v2.6.4` on GitHub-hosted CI
+runners (`ubuntu-24.04` + `windows-latest`), same job as the v1.0.1 release
+build (`benchmarks/results.json`,
+[run 50351011986](https://github.com/ftooling/fcode/actions/runs/50351011986)):
 
-| Warm startup | fcode 1.0.0 | opencode 2.5.1 |
+| Startup | fcode 1.0.1 | opencode 2.6.4 |
 |---|---:|---:|
-| `--version` median | **3.39 ms** | 222.06 ms |
-| `--help` median | **3.21 ms** | 151.02 ms |
-| Peak RSS for `--version` | **4.12 MB** | 88.04 MB |
-| Installed binary | **22.1 MiB** | 261.6 MiB |
+| `--version` warm median (Ubuntu) | **1.36 ms** | 102.16 ms |
+| `--help` warm median (Ubuntu) | **1.35 ms** | 103.11 ms |
+| Peak RSS for `--version`, warm (Ubuntu) | **4.0 MiB** | 88.9 MiB |
+| CLI binary (Ubuntu / Windows) | **23.2 MB** / **17.0 MB** | 270.5 MB / 272.6 MB |
+| `--version` median (Windows) | **7.15 ms** | 111.82 ms |
 
 | Internal fcode metric | Measured |
 |---|---:|
-| Daemon RSS, idle | **13.2 MiB** |
-| Daemon RSS, 1 session | **13.9 MiB** |
-| Daemon RSS, 5 sessions | **13.9 MiB** |
-| Daemon RSS, 10 sessions | **13.9 MiB** |
-| Hash read (20k lines) | **2.80 ms** |
-| 200 atomic LINE#HASH edits | **48.96 ms** |
-| Hash edit throughput | **4,085 edits/s** |
-| Nucleo repository search median | **84.2 ms** |
-| In-process MCP DuplexStream dispatch median | **0.77 ms** (p95 **0.96 ms**, 500 samples) |
-| SQLite WAL + sqlite-vec (v0.1.9) + FTS5 RRF (`k=60`) median | **4.33 ms** (p95 **4.78 ms**, 100 samples) |
-| Hermes Harness-Bench | **7/7 (100.0%)** in **375.29 ms** |
+| Daemon RSS, idle (Ubuntu) | **13.5 MiB** |
+| Daemon RSS, 10 sessions (Ubuntu) | **14.2 MiB** |
+| Hash read (20k lines, Ubuntu) | **1.90 ms** |
+| 200 atomic LINE#HASH edits (Ubuntu) | **4.83 ms** |
+| Hash edit throughput (Ubuntu / Windows) | **41,443 / 47,826 edits/s** |
+| In-process MCP DuplexStream dispatch median | **0.44 ms** (500 samples) |
+| SQLite WAL + sqlite-vec (v0.1.9) + FTS5 RRF (`k=60`) median | **2.94 ms** (1,000 events) |
+| Hermes Harness-Bench | **7/7 (100.0%)** in **4.65 ms** |
 
 `claude`, `codex`, `cline`, `continue`, `zed`, and `aider` were not installed
-on this host and are not claimed as measured. Full methodology, caveats, and
+on the runners and are not claimed as measured. Full methodology, caveats, and
 architecture comparison across all 7 competitors:
 [Benchmarks](./benchmarks.md).
 

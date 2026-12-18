@@ -116,6 +116,7 @@ impl Policy {
             "rustfmt",
             "clippy-driver",
             "git",
+            "gh",
             "just",
             "make",
             "cmake",
@@ -337,6 +338,9 @@ mod tests {
 
         let shell = policy.with_shell(true);
         shell.authorize_command("cargo", &["test"]).expect("cargo");
+        shell
+            .authorize_command("gh", &["pr", "status"])
+            .expect("gh is allowlisted for remote project workflows");
         assert!(matches!(
             shell.authorize_command("sudo", &["rm", "-rf", "/"]),
             Err(ToolsError::PolicyDenied(_))

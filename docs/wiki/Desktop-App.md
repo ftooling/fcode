@@ -133,7 +133,7 @@ The Settings hub covers language, themes, providers, models, MCP, plugins,
 skills, connectors, automations, privacy, updates, and shortcuts.
 
 - **Provider wizard** — first-run or on-demand: pick a catalog provider from
-  `/connect`'s 330+ entries, a preset, a detected local server, or a custom
+  `/connect`'s 330 entries, a preset, a detected local server, or a custom
   endpoint. The wizard validates the key and route, then writes
   `~/.config/fcode/providers.toml` through a validated Tauri command.
 - **Custom provider form** — name, base URL, API-key environment variable,
@@ -187,7 +187,7 @@ Windows sidecar and installer pipeline:
 
 ```bash
 just desktop-win     # xwin build of fcode/fcode-daemon/fcode-tui/fcode-mcp + NSIS bundle
-just stage-win       # stage binaries and fcode_1.0.0_x64-setup.exe for inspection
+just stage-win       # stage binaries and fcode_1.0.1_x64-setup.exe for inspection
 just visual-verify   # screenshot the running app for PR evidence
 ```
 

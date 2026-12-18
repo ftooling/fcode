@@ -78,6 +78,7 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
         std::sync::Arc::new(fcode_daemon::checkpoints::CheckpointStore::default_store());
     let permissions = std::sync::Arc::new(fcode_daemon::permission::PermissionRegistry::new());
     let approvals = fcode_daemon::approval::ApprovalBroker::new();
+    let environments = std::sync::Arc::new(fcode_daemon::environments::EnvironmentRegistry::new());
     let approval_gate = std::sync::Arc::new(fcode_daemon::approval::DaemonApprovalGate::new(
         std::sync::Arc::clone(&approvals),
         std::sync::Arc::clone(&permissions),
@@ -87,7 +88,8 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
             .with_read_only(read_only.clone())
             .with_checkpoints(std::sync::Arc::clone(&checkpoints))
             .with_permissions(std::sync::Arc::clone(&permissions))
-            .with_plugins(std::sync::Arc::clone(&plugins)),
+            .with_plugins(std::sync::Arc::clone(&plugins))
+            .with_environments(std::sync::Arc::clone(&environments)),
     );
     let engine = SessionEngine::open_with_parts(
         &options.db,
@@ -107,7 +109,8 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
         .with_read_only(read_only)
         .with_checkpoints(checkpoints)
         .with_permissions(permissions)
-        .with_approvals(approvals);
+        .with_approvals(approvals)
+        .with_environments(environments);
     let shutdown = CancellationToken::new();
     let forced = CancellationToken::new();
 

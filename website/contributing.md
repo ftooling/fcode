@@ -1,6 +1,6 @@
 # Contributing
 
-Status: v1.0.0. fcode is developed under AGPL-3.0-or-later. The contributor
+Status: v1.0.1. fcode is developed under AGPL-3.0-or-later. The contributor
 contract is the same one the product is held to: small changes, real evidence,
 and no claim without a runnable command behind it.
 
@@ -94,7 +94,7 @@ That runs, in order:
 | `website-check` | `pnpm --dir website install --frozen-lockfile && pnpm --dir website build` |
 | `ci-hardening` | `zizmor .github/workflows` and `actionlint` on all three workflows |
 
-The last line prints `ALL LOCAL WSL2 CI GATES PASSED`. Run `just ci` before
+The last line prints `ALL LOCAL CI GATES PASSED`. Run `just ci` before
 every commit; the pre-commit hook and `fmt-check` are gates, not suggestions.
 
 ::: tip `website-check` and the lockfile

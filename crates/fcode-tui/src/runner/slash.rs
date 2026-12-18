@@ -85,7 +85,8 @@ pub(super) fn dispatch_slash(
         "/cd" => {
             if rest.is_empty() {
                 state.open_workspace_picker();
-            } else {
+            } else if !select_remote_workspace(state, runtime, client, rest)? {
+                state.remote_cd = false;
                 let path = PathBuf::from(rest);
                 enter_workspace(state, runtime, client, tx, active_session, &path)?;
             }
@@ -124,45 +125,14 @@ pub(super) fn dispatch_slash(
             }
             Err(error) => state.set_status(format!("repos error: {error}")),
         },
-        "/remote" | "/env" => match runtime.block_on(client.environments()) {
-            Ok(value) => {
-                state.environments = value
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|env| {
-                        let id = env["id"].as_str().unwrap_or("").to_string();
-                        let name = env["name"].as_str().unwrap_or(&id);
-                        let kind = env["kind"].as_str().unwrap_or("local");
-                        let host = env["host"].as_str().unwrap_or("");
-                        let detail = if host.is_empty() {
-                            format!("{kind} · {name}")
-                        } else {
-                            format!("{kind} · {name} · {host}")
-                        };
-                        fcode_tui::app::EnvRow {
-                            active: id == "local",
-                            name: id,
-                            detail,
-                        }
-                    })
-                    .collect();
-                if state.active_environment.is_empty() {
-                    state.active_environment = state
-                        .environments
-                        .iter()
-                        .find(|env| env.active)
-                        .map(|env| env.name.clone())
-                        .unwrap_or_else(|| "local".to_string());
-                }
-                state.open_mode(Mode::EnvPicker);
-                state.set_status(format!(
-                    "environments · {} discovered · Enter switches · Esc closes",
-                    state.environments.len()
-                ));
+        "/remote" => open_environment_picker(state, runtime, client),
+        "/env" => {
+            if rest.is_empty() {
+                open_environment_picker(state, runtime, client);
+            } else {
+                switch_environment(state, runtime, client, rest);
             }
-            Err(error) => state.set_status(format!("environments error: {error}")),
-        },
+        }
         "/undo" => {
             if let Some(session) = state.session.clone() {
                 state.diff.clear();
@@ -645,6 +615,93 @@ materializes it on first `GET /api/v1/config/raw?kind=mcp`)"
                 }
             });
         }
+        "/queue" => match rest {
+            "" => {
+                if state.queue.is_empty() {
+                    state.set_status("queue empty · prompts entered while busy wait here");
+                } else {
+                    let preview = state
+                        .queue
+                        .iter()
+                        .take(3)
+                        .map(|prompt| {
+                            let line = prompt.lines().next().unwrap_or("").trim();
+                            let count = line.chars().count();
+                            let short = line.chars().take(32).collect::<String>();
+                            if count > 32 {
+                                format!("{short}…")
+                            } else {
+                                short
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    state.set_status(format!(
+                        "queue · {} follow-up(s) · /steer sends now · /queue clear drops · {preview}",
+                        state.queue.len()
+                    ));
+                }
+            }
+            "clear" => {
+                let dropped = state.queue.len();
+                state.queue.clear();
+                state.set_status(format!("queue cleared · {dropped} follow-up(s) dropped"));
+            }
+            other => state.set_status(format!("usage: /queue [clear] (unknown `{other}`)")),
+        },
+        "/steer" => {
+            let prompt = if rest.is_empty() {
+                state.take_queued()
+            } else {
+                Some(rest.to_string())
+            };
+            let Some(prompt) = prompt else {
+                state.set_status("no queued follow-up · /steer <text> sends immediately");
+                return Ok(None);
+            };
+            if state.pending {
+                if let Some(session) = state.session.clone() {
+                    let _ = runtime.block_on(client.cancel_turn(&session));
+                }
+                state.pending = false;
+                state.local_pending = false;
+            }
+            submit_text(state, runtime, client, tx, active_session, prompt);
+        }
+        "/session" => {
+            state.open_mode(Mode::SessionInfo);
+            state.set_status("session · Esc closes · /copy copies the transcript");
+        }
+        "/copy" => {
+            let selected = state
+                .messages
+                .iter()
+                .rev()
+                .find(|message| {
+                    message.role == fcode_tui::Role::Assistant && !message.text.trim().is_empty()
+                })
+                .map(|message| message.text.clone())
+                .or_else(|| {
+                    let transcript = state
+                        .messages
+                        .iter()
+                        .map(|message| format!("[{:?}] {}\n", message.role, message.text))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (!transcript.trim().is_empty()).then_some(transcript)
+                });
+            match selected {
+                Some(text) => match fcode_tui::app::clipboard::copy_text(&text) {
+                    Ok(outcome) => state.set_status(format!(
+                        "copied {} char(s) · {}",
+                        text.chars().count(),
+                        outcome.label()
+                    )),
+                    Err(error) => state.set_status(format!("copy failed: {error}")),
+                },
+                None => state.set_status("nothing to copy yet"),
+            }
+        }
         "/clear" => {
             state.messages.clear();
             state.diff.clear();
@@ -654,6 +711,210 @@ materializes it on first `GET /api/v1/config/raw?kind=mcp`)"
     }
     let _ = active_session;
     Ok(None)
+}
+
+/// Discover daemon environments into `state.environments`.
+fn refresh_environments(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+) -> Result<(), String> {
+    let value = runtime.block_on(client.environments())?;
+    let current = state.active_environment.trim().to_string();
+    state.environments = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|env| {
+            let id = env["id"].as_str().unwrap_or("").to_string();
+            let name = env["name"].as_str().unwrap_or(&id);
+            let kind = env["kind"].as_str().unwrap_or("local");
+            let host = env["host"].as_str().unwrap_or("");
+            let detail = if host.is_empty() {
+                format!("{kind} · {name}")
+            } else {
+                format!("{kind} · {name} · {host}")
+            };
+            fcode_tui::app::EnvRow {
+                active: id == "local" || (!current.is_empty() && id == current),
+                name: id,
+                detail,
+            }
+        })
+        .collect();
+    if state.active_environment.trim().is_empty() {
+        state.active_environment = state
+            .environments
+            .iter()
+            .find(|env| env.active)
+            .map(|env| env.name.clone())
+            .unwrap_or_else(|| "local".to_string());
+    }
+    Ok(())
+}
+
+/// Discover environments and open the interactive picker.
+fn open_environment_picker(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+) {
+    match refresh_environments(state, runtime, client) {
+        Ok(()) => {
+            state.open_mode(Mode::EnvPicker);
+            state.set_status(format!(
+                "environments · {} discovered · Enter switches · Esc closes",
+                state.environments.len()
+            ));
+        }
+        Err(error) => state.set_status(format!("environments error: {error}")),
+    }
+}
+
+/// Switch the active environment by id/name/detail (`/env <name>`).
+fn switch_environment(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+    query: &str,
+) {
+    if state.environments.is_empty()
+        && let Err(error) = refresh_environments(state, runtime, client)
+    {
+        state.set_status(format!("environments error: {error}"));
+        return;
+    }
+    let needle = query.trim().to_ascii_lowercase();
+    let matched = state
+        .environments
+        .iter()
+        .find(|row| {
+            row.name.eq_ignore_ascii_case(&needle)
+                || row.detail.to_ascii_lowercase().contains(&needle)
+        })
+        .cloned();
+    let Some(environment) = matched else {
+        state.set_status(format!("environment not found · {query}"));
+        return;
+    };
+    state.active_environment = environment.name.clone();
+    for row in &mut state.environments {
+        row.active = row.name == environment.name;
+    }
+    refresh_active_environment(state, runtime, client);
+    state.set_status(format!("environment · {}", state.environment_badge()));
+}
+
+/// Resolve the daemon environment id for the currently selected row.
+fn active_environment_id(state: &AppState) -> String {
+    state
+        .environments
+        .iter()
+        .find(|row| row.active)
+        .map(|row| row.name.clone())
+        .or_else(|| {
+            let current = state.active_environment.trim();
+            (!current.is_empty()).then(|| current.to_string())
+        })
+        .unwrap_or_else(|| "local".to_string())
+}
+
+fn is_remote_environment(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower.starts_with("wsl:")
+        || lower.starts_with("wsl://")
+        || lower.starts_with("wsl-")
+        || lower.starts_with("ssh:")
+        || lower.starts_with("ssh://")
+}
+
+fn endpoint_unavailable(error: &str) -> bool {
+    ["daemon HTTP 404", "daemon HTTP 405", "daemon HTTP 501"]
+        .iter()
+        .any(|needle| error.contains(needle))
+}
+
+/// Mirror the selected environment to the daemon (best-effort).
+///
+/// Older daemons may return `404` for the active/environment routes; the
+/// selection still applies locally and the TUI never fails on sync errors.
+pub(super) fn refresh_active_environment(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+) {
+    let id = active_environment_id(state);
+    if id.is_empty() {
+        return;
+    }
+    let _ = runtime.block_on(client.set_active_environment(&id));
+    if let Some(session) = state.session.clone() {
+        let _ = runtime.block_on(client.set_session_environment(&session, &id));
+    }
+    for row in &mut state.environments {
+        row.active = row.name == id;
+    }
+    state.active_environment = id.clone();
+    state.remote_cd = is_remote_environment(&id);
+}
+
+/// Handle `/cd <path>` when the active environment is remote (`wsl:*` / `ssh:*`).
+///
+/// Returns `Ok(true)` when the active environment is remote and the path was
+/// handled here; `Ok(false)` means the caller should run the local workspace
+/// switch. Remote browsing is best-effort: when the daemon lacks
+/// `/api/v1/environments/browse` or the request fails, the path is still
+/// accepted locally and the status line explains the degraded mode.
+pub(super) fn select_remote_workspace(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+    path: &str,
+) -> Result<bool, String> {
+    let env_id = active_environment_id(state);
+    if !is_remote_environment(&env_id) {
+        return Ok(false);
+    }
+    let raw = path.trim();
+    if raw.is_empty() {
+        state.set_status("usage: /cd <remote-path>");
+        return Ok(true);
+    }
+    match runtime.block_on(client.browse_environment(&env_id, raw)) {
+        Ok(value) => {
+            let resolved = value["cwd"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    value["path"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty())
+                })
+                .unwrap_or(raw);
+            state.workspace = resolved.to_string();
+            state.remote_cd = true;
+            state.set_status(format!(
+                "remote workspace · {} · {}",
+                state.environment_badge(),
+                state.workspace
+            ));
+        }
+        Err(error) => {
+            state.workspace = raw.to_string();
+            state.remote_cd = true;
+            state.set_status(format!(
+                "remote workspace · {} · {} ({})",
+                state.environment_badge(),
+                raw,
+                if endpoint_unavailable(&error) {
+                    "browse unavailable on this daemon".to_string()
+                } else {
+                    format!("browse pending: {error}")
+                }
+            ));
+        }
+    }
+    Ok(true)
 }
 
 /// Apply a permission mode locally and mirror it to the active session.
@@ -1151,5 +1412,174 @@ mod tests {
         let missing = connect_report("definitely-not-a-provider-xyz");
         assert_eq!(missing.total, 0);
         assert!(missing.text.contains("no provider matched"));
+    }
+
+    fn fixture() -> (
+        tokio::runtime::Runtime,
+        DaemonClient,
+        mpsc::SyncSender<UiEvent>,
+        Arc<Mutex<Option<String>>>,
+    ) {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let client = DaemonClient::new("http://127.0.0.1:1").expect("client");
+        let (tx, _rx) = mpsc::sync_channel(16);
+        let active = Arc::new(Mutex::new(None));
+        (runtime, client, tx, active)
+    }
+
+    fn message(role: fcode_tui::Role, text: &str) -> fcode_tui::Message {
+        fcode_tui::Message {
+            role,
+            text: text.to_string(),
+            reasoning: None,
+            reasoning_open: false,
+            tools: Vec::new(),
+            model: None,
+            usage: None,
+        }
+    }
+
+    #[test]
+    fn queue_reports_and_clear_drops_followups() {
+        let (runtime, client, tx, active) = fixture();
+        let mut state = AppState::default();
+        state.queue_followup("first follow-up");
+        state.queue_followup("second follow-up");
+
+        dispatch_slash("/queue", &mut state, &runtime, &client, &tx, &active).expect("queue");
+        assert!(state.status.contains("queue · 2 follow-up(s)"));
+
+        dispatch_slash("/queue clear", &mut state, &runtime, &client, &tx, &active)
+            .expect("queue clear");
+        assert!(state.queue.is_empty(), "clear drops every follow-up");
+        assert!(state.status.contains("queue cleared"));
+        assert!(state.status.contains("2 follow-up(s) dropped"));
+    }
+
+    #[test]
+    fn steer_promotes_queued_followup_and_submits_immediately() {
+        let (runtime, client, tx, active) = fixture();
+        let mut state = AppState {
+            session: Some("sess-1".into()),
+            model: "mock/model".into(),
+            ..Default::default()
+        };
+        state.queue_followup("queued task");
+
+        dispatch_slash("/steer", &mut state, &runtime, &client, &tx, &active).expect("steer");
+        assert!(state.queue.is_empty(), "promoted prompt leaves the queue");
+        assert!(state.pending, "promoted prompt is submitted immediately");
+        assert_eq!(state.status, "agent is working");
+    }
+
+    #[test]
+    fn steer_without_queue_or_text_reports_usage() {
+        let (runtime, client, tx, active) = fixture();
+        let mut state = AppState::default();
+        dispatch_slash("/steer", &mut state, &runtime, &client, &tx, &active).expect("steer");
+        assert!(state.status.contains("no queued follow-up"));
+        assert!(!state.pending);
+    }
+
+    #[test]
+    fn session_opens_the_identity_overlay() {
+        let (runtime, client, tx, active) = fixture();
+        let mut state = AppState::default();
+        dispatch_slash("/session", &mut state, &runtime, &client, &tx, &active).expect("session");
+        assert_eq!(state.mode, Mode::SessionInfo);
+    }
+
+    #[test]
+    fn copy_copies_latest_assistant_reply_then_transcript() {
+        fcode_tui::app::clipboard::clear();
+        let (runtime, client, tx, active) = fixture();
+        let mut state = AppState {
+            messages: vec![
+                message(fcode_tui::Role::User, "question"),
+                message(fcode_tui::Role::Assistant, "first answer"),
+                message(fcode_tui::Role::Assistant, "latest answer"),
+            ],
+            ..Default::default()
+        };
+        dispatch_slash("/copy", &mut state, &runtime, &client, &tx, &active).expect("copy");
+        assert_eq!(
+            fcode_tui::app::clipboard::last_copied().as_deref(),
+            Some("latest answer")
+        );
+        assert!(state.status.contains("copied"));
+
+        fcode_tui::app::clipboard::clear();
+        let mut transcript_only = AppState {
+            messages: vec![message(fcode_tui::Role::User, "question")],
+            ..Default::default()
+        };
+        dispatch_slash(
+            "/copy",
+            &mut transcript_only,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("copy transcript");
+        let copied = fcode_tui::app::clipboard::last_copied().expect("transcript copied");
+        assert!(copied.contains("question"));
+        fcode_tui::app::clipboard::clear();
+    }
+
+    fn env_fixture() -> AppState {
+        AppState {
+            environments: vec![
+                fcode_tui::app::EnvRow {
+                    name: "local".into(),
+                    detail: "local · Local".into(),
+                    active: true,
+                },
+                fcode_tui::app::EnvRow {
+                    name: "ssh:dev".into(),
+                    detail: "ssh · Devbox · devbox.local".into(),
+                    active: false,
+                },
+            ],
+            active_environment: "local".into(),
+            ..AppState::default()
+        }
+    }
+
+    #[test]
+    fn env_switches_active_environment_and_refreshes_best_effort() {
+        let (runtime, client, tx, active) = fixture();
+        let mut state = env_fixture();
+        dispatch_slash("/env ssh:dev", &mut state, &runtime, &client, &tx, &active)
+            .expect("env switch");
+        assert_eq!(state.active_environment, "ssh:dev");
+        assert!(state.environments[1].active);
+        assert!(!state.environments[0].active);
+        assert!(state.remote_cd, "remote environment enables remote /cd");
+        assert!(state.status.contains("environment"));
+    }
+
+    #[test]
+    fn cd_remote_environment_falls_back_when_daemon_cannot_browse() {
+        let (runtime, client, tx, active) = fixture();
+        let mut state = env_fixture();
+        state.active_environment = "ssh:dev".into();
+        state.environments[0].active = false;
+        state.environments[1].active = true;
+        dispatch_slash("/cd /srv/app", &mut state, &runtime, &client, &tx, &active)
+            .expect("remote cd");
+        assert_eq!(state.workspace, "/srv/app");
+        assert!(state.remote_cd);
+        assert!(state.status.contains("remote workspace"));
+    }
+
+    #[test]
+    fn select_remote_workspace_defers_local_environment() {
+        let (runtime, client, _tx, _active) = fixture();
+        let mut state = env_fixture();
+        let handled =
+            select_remote_workspace(&mut state, &runtime, &client, "/tmp").expect("local cd");
+        assert!(!handled, "local environments keep the normal /cd path");
+        assert_eq!(state.active_environment, "local");
     }
 }

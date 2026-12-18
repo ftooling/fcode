@@ -49,7 +49,7 @@ That installs the `fcode-cli` package's two binaries: `fcode` and
 that.
 
 ::: tip Release-channel installs
-Prebuilt binaries, `SHA256SUMS.txt`, and `fcode_1.0.0_x64-setup.exe` ship on
+Prebuilt binaries, `SHA256SUMS.txt`, and `fcode_1.0.1_x64-setup.exe` ship on
 [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) and verify
 checksums automatically during `install.sh` / `install.ps1` execution.
 :::
@@ -57,7 +57,7 @@ checksums automatically during `install.sh` / `install.ps1` execution.
 ## Connecting a provider
 
 Run `/connect` in the TUI or open the provider wizard on first launch. It
-searches the embedded catalog of 330+ providers, sorted with popular ones first,
+searches the embedded catalog of 330 providers, sorted with popular ones first,
 and tells you how to connect the one you pick:
 
 ```bash

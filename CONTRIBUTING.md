@@ -76,7 +76,7 @@ For UI changes on Windows, also run headless WebView2 verification (`scripts/ver
 For benchmark-sensitive changes, compare against the committed baseline:
 
 ```bash
-scripts/bench-compare.sh benchmarks/results-v1.0.0.json
+scripts/bench-compare.sh benchmarks/results.json
 ```
 
 ---

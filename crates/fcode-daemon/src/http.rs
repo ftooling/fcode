@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use fcode_core::{CoreError, StartSessionRequest};
+use fcode_core::{CoreError, PromptImage, StartSessionRequest};
 use fcode_protocol::{ApprovalId, EndReason, SessionId, TurnId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,13 +45,36 @@ pub struct CreateSessionBody {
     /// Initial permission mode; defaults to `auto-edit` for API clients.
     #[schema(nullable)]
     pub permission: Option<String>,
+    /// Identifier of the execution environment (local, WSL, SSH, or a named
+    /// remote profile) to bind the session to. Accepted for API compatibility;
+    /// environment-scoped session creation lands with the environment registry.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub environment_id: Option<String>,
+}
+
+/// One base64-encoded image attached to a prompt.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PromptImageBody {
+    /// Display name (file name) of the attachment.
+    pub name: String,
+    /// MIME type; must be one of `image/png`, `image/jpeg`, `image/webp`,
+    /// or `image/gif`.
+    pub mime_type: String,
+    /// Base64-encoded image bytes, without a data-URL prefix.
+    pub data_base64: String,
 }
 
 /// Prompt request body.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct PromptBody {
-    /// Prompt text.
+    /// Prompt text. May be empty when `images` are attached, in which case
+    /// the model receives the image-only inspection prompt.
     pub text: String,
+    /// Optional base64 image attachments. Count, MIME type, and per-image
+    /// size are validated; invalid attachments return `400 Bad Request`.
+    #[serde(default)]
+    pub images: Vec<PromptImageBody>,
 }
 
 /// Cancel request body.
@@ -267,7 +290,7 @@ fn origin_is_allowed(origin: &str) -> bool {
 /// OpenAPI document.
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "fcode daemon API", version = "1.3.0"),
+    info(title = "fcode daemon API", version = "1.0.1"),
     paths(
         health,
         list_sessions,
@@ -289,6 +312,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         Health,
         CreateSessionBody,
         PromptBody,
+        PromptImageBody,
         CancelBody,
         ApprovalBody,
         EndBody,
@@ -338,17 +362,31 @@ async fn create_session(
                 }),
             )
         })?;
-    let started = state
-        .engine
-        .start_session(StartSessionRequest {
-            cwd: body.cwd,
-            model: body.model,
-            title: body.title,
-            prompt: body.prompt,
-        })
-        .await
-        .map_err(|e| api_error(&e))?;
+    let environment_id = body
+        .environment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned);
+    let cwd_text = body.cwd.trim().to_string();
+    let remote_cwd = environment_id.as_deref().is_some_and(|id| id != "local")
+        && (cwd_text.starts_with('/') || cwd_text.contains("://"));
+    let request = StartSessionRequest {
+        cwd: body.cwd,
+        model: body.model,
+        title: body.title,
+        prompt: body.prompt,
+    };
+    let started = if remote_cwd {
+        state.engine.start_session_remote(request).await
+    } else {
+        state.engine.start_session(request).await
+    }
+    .map_err(|e| api_error(&e))?;
     state.permissions.set(started.summary.id, mode);
+    if let Some(env_id) = environment_id.as_deref() {
+        state.environments.bind_session(started.summary.id, env_id);
+    }
     Ok(Json(json!({
         "session": started.summary,
         "turnId": started.turn_id,
@@ -386,9 +424,17 @@ async fn submit_prompt(
     Json(body): Json<PromptBody>,
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
+    let images = body
+        .images
+        .into_iter()
+        .map(|image| PromptImage::new(image.name, image.mime_type, image.data_base64))
+        .collect::<Vec<_>>();
+    // The engine validates attachment count, MIME allowlist, and size caps
+    // before the turn is reserved, so invalid images surface as a clean
+    // 400 Bad Request through `api_error`.
     let outcome = state
         .engine
-        .submit_prompt(id, body.text)
+        .submit_prompt_with_images(id, TurnId::new(), body.text, images)
         .await
         .map_err(|e| api_error(&e))?;
     Ok(Json(json!({
@@ -659,4 +705,70 @@ async fn end_session(
     state.read_only.clear(id);
     state.approvals.clear_session(id);
     Ok(Json(json!({ "ended": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_body_defaults_to_no_images_and_parses_attachments() {
+        let plain: PromptBody = serde_json::from_value(json!({"text": "hi"})).expect("no images");
+        assert!(plain.images.is_empty());
+
+        let with_images: PromptBody = serde_json::from_value(json!({
+            "text": "",
+            "images": [{
+                "name": "shot.png",
+                "mime_type": "image/png",
+                "data_base64": "aGVsbG8=",
+            }],
+        }))
+        .expect("text is optional once images are attached");
+        assert_eq!(with_images.text, "");
+        assert_eq!(with_images.images.len(), 1);
+        assert_eq!(with_images.images[0].name, "shot.png");
+        assert_eq!(with_images.images[0].mime_type, "image/png");
+        assert_eq!(with_images.images[0].data_base64, "aGVsbG8=");
+
+        let missing_field: Result<PromptBody, _> = serde_json::from_value(json!({"images": []}));
+        assert!(missing_field.is_err(), "text remains a required field");
+    }
+
+    #[test]
+    fn prompt_images_map_onto_core_attachments() {
+        let body: PromptBody = serde_json::from_value(json!({
+            "text": "look",
+            "images": [{
+                "name": "shot.png",
+                "mime_type": "image/png",
+                "data_base64": "aGVsbG8=",
+            }],
+        }))
+        .expect("valid body");
+        let images: Vec<PromptImage> = body
+            .images
+            .into_iter()
+            .map(|image| PromptImage::new(image.name, image.mime_type, image.data_base64))
+            .collect();
+        assert_eq!(
+            images,
+            vec![PromptImage::new("shot.png", "image/png", "aGVsbG8=")]
+        );
+        fcode_core::validate_images(&images).expect("maps to a valid attachment");
+    }
+
+    #[test]
+    fn create_session_body_environment_id_is_optional() {
+        let without: CreateSessionBody =
+            serde_json::from_value(json!({"cwd": "/tmp", "model": "vultr/m"})).expect("minimal");
+        assert_eq!(without.environment_id, None);
+        let with: CreateSessionBody = serde_json::from_value(json!({
+            "cwd": "/tmp",
+            "model": "vultr/m",
+            "environment_id": "wsl-ubuntu",
+        }))
+        .expect("environment id accepted");
+        assert_eq!(with.environment_id.as_deref(), Some("wsl-ubuntu"));
+    }
 }

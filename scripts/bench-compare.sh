@@ -41,11 +41,10 @@ cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp -p fcode-bench --qu
 commit="$(git rev-parse HEAD)"
 branch="$(git rev-parse --abbrev-ref HEAD)"
 generated="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-os="$(uname -srm)"
-kernel="$(uname -r)"
-cpu="$(lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' | head -1)"
-cores="$(nproc)"
-memory_gib="$(awk '/MemTotal/ {printf "%.1f", $2/1024/1024}' /proc/meminfo)"
+# Record only the standard runner identity; never capture workstation CPU, RAM,
+# hostname, or kernel details in public benchmark evidence.
+runner="${BENCH_RUNNER:-GitHub-hosted ubuntu-24.04}"
+platform="Linux x86_64"
 rustc_version="$(rustc --version)"
 cargo_version="$(cargo --version)"
 hyperfine_version="$(hyperfine --version)"
@@ -63,7 +62,7 @@ if opencode_path="$(type -P opencode 2>/dev/null)" && [ -n "$opencode_path" ]; t
     opencode_dir="$(dirname "$opencode_path")"
     opencode_tree_bytes="$(du -sb "$opencode_dir" 2>/dev/null | awk '{print $1}')"
     competitors_json="$(jq -n \
-      --arg path "$(scrub_home "$opencode_path")" \
+      --arg path "$(basename "$opencode_path")" \
       --arg version "$opencode_version" \
       --argjson binary_bytes "$opencode_bytes" \
       --argjson installed_tree_bytes "${opencode_tree_bytes:-0}" \
@@ -80,7 +79,7 @@ fi
 for tool in claude codex cline continue zed aider; do
   if tool_path="$(type -P "$tool" 2>/dev/null)" && [ -n "$tool_path" ]; then
     version="$("$tool_path" --version 2>/dev/null | head -1 || true)"
-    competitors_json="$(jq --arg tool "$tool" --arg version "$version" --arg path "$(scrub_home "$tool_path")" '.[$tool]={installed:true,path:$path,version:$version}' <<<"$competitors_json")"
+    competitors_json="$(jq --arg tool "$tool" --arg version "$version" --arg path "$(basename "$tool_path")" '.[$tool]={installed:true,path:$path,version:$version}' <<<"$competitors_json")"
     printf '%s %s\n' "$tool" "$version"
   else
     competitors_json="$(jq --arg tool "$tool" '. + {($tool):{installed:false}}' <<<"$competitors_json")"
@@ -134,11 +133,8 @@ jq -n \
   --arg generated_at "$generated" \
   --arg commit "$commit" \
   --arg branch "$branch" \
-  --arg os "$os" \
-  --arg kernel "$kernel" \
-  --arg cpu "$cpu" \
-  --argjson cores "$cores" \
-  --argjson memory_gib "$memory_gib" \
+  --arg runner "$runner" \
+  --arg platform "$platform" \
   --arg rustc "$rustc_version" \
   --arg cargo "$cargo_version" \
   --arg hyperfine "$hyperfine_version" \
@@ -146,9 +142,9 @@ jq -n \
   --argjson warm "$(jq '.results | map({command, median_ms:(.summary.time_wall_clock.median*1000), mean_ms:(.summary.time_wall_clock.mean*1000), max_ms:(.summary.time_wall_clock.max*1000), p95_ms:((.measurements|map(.time_wall_clock.value)|sort|.[((length*0.95|ceil)-1)])*1000), stddev_ms:(.summary.time_wall_clock.stddev*1000), peak_rss_bytes:.summary.memory_peak_resident.median})' "$startup_json")" \
   --argjson cold "$(jq '.results | map({command, median_ms:(.summary.time_wall_clock.median*1000), mean_ms:(.summary.time_wall_clock.mean*1000), max_ms:(.summary.time_wall_clock.max*1000), p95_ms:((.measurements|map(.time_wall_clock.value)|sort|.[((length*0.95|ceil)-1)])*1000), stddev_ms:(.summary.time_wall_clock.stddev*1000), peak_rss_bytes:.summary.memory_peak_resident.median})' "$cold_json")" \
   --argjson sizes "$sizes_json" \
-  --argjson internal "$(jq --arg orig_home "$orig_home" 'if ($orig_home != "" and (.micro.workspace? // "" | startswith($orig_home))) then .micro.workspace |= ("~" + ltrimstr($orig_home)) else . end' "$internal_json")" \
+  --argjson internal "$(jq 'del(.cpu, .cores, .memory, .os) | if (.micro | type) == "object" then .micro.workspace = "<isolated-workspace>" else . end' "$internal_json")" \
   --arg reproduction "scripts/bench-compare.sh benchmarks/results.json" \
-  '{schema_version:$schema_version, release:$release, generated_at:$generated_at, commit:$commit, branch:$branch, environment:{os:$os,kernel:$kernel,cpu:$cpu,cores:$cores,memory_gib:$memory_gib,rustc:$rustc,cargo:$cargo,hyperfine:$hyperfine},competitors:$competitors, warm_startup:$warm, cold_startup:$cold, fcode_binary_bytes:$sizes, internal:$internal, reproduction:$reproduction, notes:["Competitors are measured live in an isolated temporary HOME/XDG directory; absent tools are marked installed:false.","warm_startup uses 3 warmups and 10 runs; cold_startup uses no warmup and 5 runs.","peak_rss_bytes is hyperfine memory_peak_resident for one process, not a daemon idle RSS."]}' \
+  '{schema_version:$schema_version, release:$release, generated_at:$generated_at, commit:$commit, branch:$branch, environment:{runner:$runner,platform:$platform,rustc:$rustc,cargo:$cargo,hyperfine:$hyperfine},competitors:$competitors, warm_startup:$warm, cold_startup:$cold, fcode_binary_bytes:$sizes, internal:$internal, reproduction:$reproduction, notes:["Competitors are measured live in an isolated temporary HOME/XDG directory; absent tools are marked installed:false.","warm_startup uses 3 warmups and 10 runs; cold_startup uses no warmup and 5 runs.","peak_rss_bytes is hyperfine memory_peak_resident for one process, not a daemon idle RSS.","Run on GitHub-hosted standard runners; no local hardware identifiers are recorded."]}' \
   >"$out"
 
 say "done"

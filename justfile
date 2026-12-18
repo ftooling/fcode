@@ -44,14 +44,14 @@ hygiene-check:
 
 ci-hardening:
     zizmor .github/workflows
-    actionlint .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/docs.yml .github/workflows/benchmark.yml
+    actionlint .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/docs.yml .github/workflows/benchmarks.yml .github/workflows/visuals.yml
 
 website-check:
     pnpm --dir website install --frozen-lockfile
     pnpm --dir website build
 
 ci: fmt-check lint test deny win-check desktop-check desktop-e2e docs-check brand-check hygiene-check website-check ci-hardening
-    @echo "ALL LOCAL WSL2 CI GATES PASSED"
+    @echo "ALL LOCAL CI GATES PASSED"
 
 win-binaries:
     cargo xwin build --release --target x86_64-pc-windows-msvc -p fcode-cli -p fcode-tui -p fcode-mcp
@@ -73,7 +73,7 @@ stage-win: win-binaries desktop-win
     cp target/x86_64-pc-windows-msvc/release/fcode.exe /mnt/c/fcode-runtime/bin/
     cp target/x86_64-pc-windows-msvc/release/fcode-mcp.exe /mnt/c/fcode-runtime/bin/
     cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/fcode-desktop.exe /mnt/c/fcode-runtime/bin/
-    cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/fcode_1.0.0_x64-setup.exe /mnt/c/fcode-runtime/bin/
+    cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/fcode_1.0.1_x64-setup.exe /mnt/c/fcode-runtime/bin/
 
 visual-verify:
     #!/usr/bin/env bash

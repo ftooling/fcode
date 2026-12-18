@@ -5,6 +5,7 @@
 
 import { t } from "../i18n";
 import { escapeHtml, relativeTime, workspaceName } from "../lib/format";
+import { workspaceEnvironmentBadge } from "../state/environments";
 import type { SessionRow, UiState } from "../state/types";
 
 export function projectTreeMarkup(state: UiState, collapsed: Set<string>): string {
@@ -20,11 +21,13 @@ export function projectTreeMarkup(state: UiState, collapsed: Set<string>): strin
   return entries.map(([path, sessions]) => {
     const active = path === state.cwd;
     const expanded = active && !collapsed.has(path);
+    const envBadge = workspaceEnvironmentBadge(path);
     return `<div class="project-node">
-      <button class="project-node-head ${active ? "active" : ""}" data-tree-project="${escapeHtml(path)}" aria-expanded="${expanded}">
+      <button class="project-node-head ${active ? "active" : ""}" data-tree-project="${escapeHtml(path)}" aria-expanded="${expanded}" title="${escapeHtml(envBadge)}">
         <span class="tree-caret">${expanded ? "▾" : "▸"}</span>
         <span class="tree-folder">▰</span>
         <span class="session-name">${escapeHtml(workspaceName(path))}</span>
+        <span class="env-badge">${escapeHtml(envBadge)}</span>
         <span class="tree-count">${sessions.length}</span>
       </button>
       ${expanded ? `<div class="project-children">${sessions.slice(0, 6).map((session) => `
@@ -34,5 +37,5 @@ export function projectTreeMarkup(state: UiState, collapsed: Set<string>): strin
           <span class="session-time">${relativeTime(session.updated_at ? Date.parse(session.updated_at) : null)}</span>
         </button>`).join("") || `<div class="hint" style="padding:4px 6px">${escapeHtml(t("projectTree.noRecent"))}</div>`}</div>` : ""}
     </div>`;
-  }).join("") + `<button class="popover-item" data-action="pick-folder" style="margin-top:2px">＋ ${escapeHtml(t("sidebar.openFolder"))}</button>`;
+  }).join("") + `<button class="popover-item" data-action="pick-folder" style="margin-top:2px">${escapeHtml(t("sidebar.openFolder"))}</button>`;
 }

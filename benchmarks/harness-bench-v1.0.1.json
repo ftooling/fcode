@@ -1,59 +1,59 @@
 {
   "harness": "hermes-harness-bench",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "passed": 7,
   "total": 7,
-  "total_duration_ms": 375.285772,
-  "score_pct": 100.0,
+  "total_duration_ms": 4.645173,
+  "score_pct": 100,
   "tasks": [
     {
       "id": "hash_edit_precision",
       "category": "edit",
       "passed": true,
-      "duration_us": 2962,
+      "duration_us": 529,
       "detail": "exact replace on 2 anchored lines"
     },
     {
       "id": "stale_hash_rejection",
       "category": "edit",
       "passed": true,
-      "duration_us": 1646,
+      "duration_us": 143,
       "detail": "rejected with stale anchor 2#00000000: current line hashes to f44e64e7"
     },
     {
       "id": "multi_line_atomic_edit",
       "category": "edit",
       "passed": true,
-      "duration_us": 2456,
+      "duration_us": 433,
       "detail": "insert and delete committed in one atomic batch"
     },
     {
       "id": "swarm_lock_conflict_safety",
       "category": "swarm",
       "passed": true,
-      "duration_us": 14,
-      "detail": "normalized path conflict reported for 01a28592-b4cf-7543-8cee-d79b318f506b"
+      "duration_us": 6,
+      "detail": "normalized path conflict reported for 01a28a3d-bd83-70ad-8b8a-f39898070f2d"
     },
     {
       "id": "telemetry_sqlite_roundtrip",
       "category": "memory",
       "passed": true,
-      "duration_us": 368132,
+      "duration_us": 3479,
       "detail": "clean empty summary on wal journal"
     },
     {
       "id": "brand_spec_determinism",
       "category": "brand",
       "passed": true,
-      "duration_us": 19,
+      "duration_us": 16,
       "detail": "16x10 spec sha256 8ba6d564"
     },
     {
       "id": "dispatch_overhead_throughput",
       "category": "perf",
       "passed": true,
-      "duration_us": 43,
-      "detail": "100 dispatch anchors in 42 us"
+      "duration_us": 32,
+      "detail": "100 dispatch anchors in 31 us"
     }
   ]
 }

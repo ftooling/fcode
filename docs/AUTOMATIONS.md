@@ -1,6 +1,6 @@
 # fcode Automations
 
-Status: v1.0.0. Code: `crates/fcode-daemon/src/schedule.rs`.
+Status: v1.0.1. Code: `crates/fcode-daemon/src/schedule.rs`.
 
 fcode ships a Natural-Language Automation Planner: describe a recurring task in
 plain language, let fcode turn it into a reviewable structured routine, and run

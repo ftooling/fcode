@@ -9,14 +9,17 @@ import type { ApprovalDecision } from "../components/approval";
 import { parseDiff } from "../components/chat";
 import { t } from "../i18n";
 import { formatId, humanStatus, modelWithEffort, statusClass, workspaceName, type Json } from "../lib/format";
-import { dequeuePrompt, enqueuePrompt, setBaseModel, state } from "./store";
+import { dequeuePrompt, enqueuePrompt, removeQueuedPrompt, setBaseModel, state } from "./store";
 import { el, hooks, pushSystemNote, syncWindowTitle } from "./actions-context";
-import { handleSettingsSlash, refreshCatalog } from "./actions-settings";
+import { handleSettingsSlash, patchSettings, refreshCatalog } from "./actions-settings";
 import { handleWorkspaceSlash } from "./actions-workspace";
-import type { PermissionMode, ToolView } from "./types";
+import type { MessageImageView, PermissionMode, ToolView } from "./types";
 
 let closeSse: (() => void) | null = null;
 let createInFlight: Promise<void> | null = null;
+/** Images captured for the in-flight prompt; attached to the matching user event. */
+let pendingUserImages: MessageImageView[] = [];
+let pendingUserPromptText = "";
 
 export function applyEvents(incoming: Json[]): void {
   for (const event of incoming) {
@@ -33,9 +36,19 @@ export function applyEvents(incoming: Json[]): void {
         state.cwd = data.cwd ?? state.cwd;
         syncWindowTitle();
         break;
-      case "user_message":
-        state.messages.push({ role: "user", text: String(data.text ?? ""), tools: [] });
+      case "user_message": {
+        const text = String(data.text ?? "");
+        const attachImages =
+          pendingUserImages.length > 0 &&
+          (pendingUserPromptText === text || pendingUserPromptText.trim() === text.trim());
+        const images = attachImages ? pendingUserImages : undefined;
+        if (attachImages) {
+          pendingUserImages = [];
+          pendingUserPromptText = "";
+        }
+        state.messages.push({ role: "user", text, tools: [], images });
         break;
+      }
       case "assistant_message": {
         const usage = data.usage
           ? `${data.usage.input_tokens ?? 0} in · ${data.usage.output_tokens ?? 0} out`
@@ -91,10 +104,15 @@ export function applyEvents(incoming: Json[]): void {
         }
         break;
       }
-      case "model_changed":
-        setBaseModel(String(data.to ?? state.model));
-        pushSystemNote(`model switched · ${data.from} → ${data.to}`);
+      case "model_changed": {
+        const from = String(data.from ?? "");
+        const to = String(data.to ?? state.model);
+        setBaseModel(to);
+        // Only real model ID changes produce a timeline note; permission-mode
+        // changes and repeated selections must never emit `model switched · X → X`.
+        if (from !== to) pushSystemNote(`model switched · ${from} → ${to}`);
         break;
+      }
       case "session_branched":
         pushSystemNote(`branched from ${formatId(data.parent)}`);
         break;
@@ -215,6 +233,8 @@ export function newDraft(): void {
   state.sessionSummary = null;
   state.sessionStatus = "idle";
   state.title = "new session";
+  pendingUserImages = [];
+  pendingUserPromptText = "";
   state.messages = [];
   state.events = [];
   state.lastSeq = 0;
@@ -241,6 +261,7 @@ export async function createSession(): Promise<void> {
     prompt: null,
     model: modelWithEffort(state.model, state.reasoning),
     permission: state.permissionMode,
+    environment_id: state.activeEnvironmentId,
   });
   const sessionId = String(
     created.session?.id ?? created.session?.summary?.id ?? created.summary?.id ?? created.id ?? "",
@@ -307,6 +328,8 @@ export async function switchSession(id: string): Promise<void> {
   state.diffPath = null;
   state.approval = null;
   state.approvalInspect = false;
+  pendingUserImages = [];
+  pendingUserPromptText = "";
   hooks.renderChat();
   await loadEvents(true);
   if (state.selectionEpoch !== epoch || state.session !== id) return;
@@ -320,11 +343,16 @@ export async function switchSession(id: string): Promise<void> {
 
 export async function sendPrompt(text: string): Promise<void> {
   const trimmed = text.trim();
-  if (!trimmed) return;
+  const hasImages = state.attachments.some((a) => a.kind === "image");
+  if (!trimmed && !hasImages) return;
   if (state.pending) {
-    enqueuePrompt(trimmed, "follow-up");
-    hooks.renderChat();
-    hooks.toast(t("status.queued"));
+    if (trimmed) {
+      enqueuePrompt(trimmed, "follow-up");
+      hooks.renderChat();
+      hooks.toast(t("status.queued"));
+    } else {
+      hooks.toast(t("status.queued"));
+    }
     return;
   }
   if (trimmed.startsWith("/")) {
@@ -332,9 +360,13 @@ export async function sendPrompt(text: string): Promise<void> {
     return;
   }
   if (state.creating) {
-    enqueuePrompt(trimmed, "follow-up");
-    hooks.renderChat();
-    hooks.toast(t("status.queued"));
+    if (trimmed) {
+      enqueuePrompt(trimmed, "follow-up");
+      hooks.renderChat();
+      hooks.toast(t("status.queued"));
+    } else {
+      hooks.toast(t("status.queued"));
+    }
     return;
   }
   if (!state.session) {
@@ -352,20 +384,45 @@ export async function sendPrompt(text: string): Promise<void> {
 /** Deliver a prompt to the active session; never re-routes slash input. */
 async function submitPromptText(trimmed: string): Promise<void> {
   const session = state.session!;
-  const attachmentContext = state.attachments.length
-    ? `\n\nAttached files (read them before acting):\n${state.attachments.map((a) => `- ${a.path}`).join("\n")}`
+  const imageAttachments = state.attachments.filter(
+    (a) => a.kind === "image" && a.dataBase64,
+  );
+  const images = imageAttachments.map((a) => ({
+    name: a.name,
+    mime_type: a.mimeType ?? "image/png",
+    data_base64: a.dataBase64!,
+  }));
+  const imageViews: MessageImageView[] = imageAttachments.map((a) => ({
+    name: a.name,
+    mimeType: a.mimeType ?? "image/png",
+    dataBase64: a.dataBase64,
+    width: a.width,
+    height: a.height,
+  }));
+  const filePaths = state.attachments
+    .filter((a) => a.path && !/^(?:data:|blob:)/i.test(a.path))
+    .map((a) => a.path);
+  const attachmentContext = filePaths.length
+    ? `\n\nAttached files (read them before acting):\n${filePaths.map((path) => `- ${path}`).join("\n")}`
     : "";
+  const promptText = `${trimmed}${attachmentContext}`;
+  pendingUserImages = imageViews;
+  pendingUserPromptText = promptText;
   state.attachments = [];
   state.pending = true;
   hooks.renderChat();
   try {
-    const outcome = await apiPost<Json>(`/api/v1/sessions/${session}/prompt`, {
-      text: `${trimmed}${attachmentContext}`,
-    });
+    const body: Record<string, unknown> = {
+      text: promptText,
+    };
+    if (images.length > 0) body.images = images;
+    const outcome = await apiPost<Json>(`/api/v1/sessions/${session}/prompt`, body);
     if (outcome.stop && outcome.stop !== "completed") {
       hooks.toast(`turn ended: ${outcome.stop}`);
     }
   } catch (error) {
+    pendingUserImages = [];
+    pendingUserPromptText = "";
     hooks.toast(`turn failed: ${String(error)}`);
     if (state.session === session) {
       state.messages.push({ role: "error", text: String(error), tools: [] });
@@ -383,6 +440,56 @@ async function submitPromptText(trimmed: string): Promise<void> {
     const next = dequeuePrompt();
     if (next) void sendPrompt(next.text);
   }
+}
+
+const sendingQueuedIds = new Set<string>();
+
+/**
+ * Send a queued prompt immediately: move it to the front as a steer prompt,
+ * cancel the running turn when active, and drain it as soon as the turn is
+ * idle. When idle, submit immediately.
+ */
+export async function sendQueuedNow(id: string): Promise<void> {
+  if (sendingQueuedIds.has(id)) return;
+  const found = state.queuedPrompts.find((item) => item.id === id);
+  if (!found) return;
+  // Already promoted to a steer while the active turn is cancelling; avoid a
+  // second cancel/send from a double-click.
+  if (state.pending && found.kind === "steer" && state.queuedPrompts[0]?.id === id) return;
+  sendingQueuedIds.add(id);
+  try {
+    const steer = { ...found, kind: "steer" as const };
+    state.queuedPrompts = [
+      steer,
+      ...state.queuedPrompts.filter((item) => item.id !== id),
+    ];
+    state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+    hooks.renderChat();
+    if (state.pending) {
+      await stopTurn();
+      // The in-flight turn's finally drains the head of the queue (this steer)
+      // as soon as cancellation completes.
+      return;
+    }
+    const next = dequeuePrompt();
+    if (next) await sendPrompt(next.text);
+  } finally {
+    sendingQueuedIds.delete(id);
+  }
+}
+
+/** Load a queued prompt back into the composer and remove it from the queue. */
+export function editQueuedPrompt(id: string): void {
+  const found = state.queuedPrompts.find((item) => item.id === id);
+  if (!found) return;
+  removeQueuedPrompt(id);
+  const prompt = el<HTMLTextAreaElement>("#prompt");
+  if (prompt) {
+    prompt.value = found.text;
+    prompt.focus();
+    prompt.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  hooks.renderChat();
 }
 
 export async function handleSlash(line: string): Promise<void> {
@@ -453,6 +560,7 @@ export async function switchModel(model: string): Promise<void> {
   if (!base) return;
   if (!state.session) {
     setBaseModel(base);
+    void patchSettings({ default_model: modelWithEffort(base, state.reasoning) });
     hooks.renderChat();
     return;
   }
@@ -463,6 +571,7 @@ export async function switchModel(model: string): Promise<void> {
     });
     if (state.session === session) {
       setBaseModel(base);
+      void patchSettings({ default_model: modelWithEffort(base, state.reasoning) });
       hooks.toast(`model · ${base} · ${state.reasoning}`);
       hooks.renderChat();
       await loadEvents();

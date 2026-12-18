@@ -25,12 +25,40 @@
 
 .queue-bar {
   max-width: 880px; margin: 0 auto 5px;
-  display: flex; flex-direction: column; gap: 4px;
-  padding: 6px 8px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--elevated);
+  display: flex; flex-direction: column; align-items: stretch; gap: 3px;
+  max-height: 96px; padding: 4px 6px; overflow-x: hidden; overflow-y: auto;
+  border: 1px solid var(--hairline); border-radius: 8px; background: var(--elevated);
+  white-space: nowrap;
 }
-.queue-head { font-size: 10px; color: var(--text-faint); text-transform: uppercase; letter-spacing: 0.06em; }
-.queue-chip { display: flex; align-items: center; gap: 6px; font-size: 11px; }
-.queue-chip-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+.queue-head { display: none; font-size: 10px; color: var(--text-faint); text-transform: uppercase; letter-spacing: 0.06em; }
+.queue-chip { display: flex; align-items: center; gap: 4px; width: 100%; min-width: 0; min-height: 30px; max-height: 34px; white-space: nowrap; font-size: 11px; }
+.queue-mode {
+  flex-shrink: 0; display: inline-flex; align-items: center;
+  min-height: 22px; padding: 0 6px; border-radius: 99px;
+  border: 1px solid var(--hairline); color: var(--text-faint);
+  font-family: var(--mono); font-size: 9px; white-space: nowrap;
+}
+.queue-mode.mode-steer { color: var(--teal); border-color: color-mix(in srgb, var(--teal) 45%, var(--hairline)); }
+.queue-chip-text {
+  flex: 1; min-width: 28px; min-height: 28px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 0 4px; border: 0; background: transparent; color: var(--text-secondary);
+  font: inherit; text-align: left; cursor: pointer; display: inline-flex; align-items: center;
+}
+.queue-chip-text:hover, .queue-chip-text:focus-visible { color: var(--text); }
+.queue-action {
+  flex-shrink: 0; min-height: 28px; height: 28px; padding: 0 7px;
+  border: 1px solid var(--hairline); border-radius: 6px;
+  color: var(--text-secondary); font-size: 10px; white-space: nowrap;
+}
+.queue-action:hover { color: var(--text); border-color: var(--hairline-strong); background: var(--elevated-2); }
+.queue-send-now { color: var(--teal); }
+.queue-remove { color: var(--text-faint); }
+.queue-preview-popover {
+  max-width: min(560px, calc(100vw - 24px)); padding: 10px 12px;
+  border: 1px solid var(--hairline-strong); border-radius: var(--radius);
+  background: var(--elevated); box-shadow: var(--shadow); color: var(--text-secondary);
+  font-size: 11px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+}
 
 .composer {
   max-width: 880px; margin: 0 auto;
@@ -56,8 +84,14 @@
 .send-button:hover { filter: brightness(0.93); }
 .send-button:disabled { opacity: 0.45; cursor: not-allowed; }
 .attachments { display: flex; flex-wrap: wrap; gap: 4px; padding: 7px 9px 0; }
-.attachment-chip { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 6px; border: 1px solid var(--hairline); border-radius: 6px; color: var(--text-secondary); font-family: var(--mono); font-size: 9.5px; }
+.attachment-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; max-width: 280px; padding: 3px 6px; border: 1px solid var(--hairline); border-radius: 6px; color: var(--text-secondary); font-family: var(--mono); font-size: 9.5px; }
 .attachment-chip button { min-width: 28px; min-height: 28px; }
+.attachment-image { padding-left: 4px; }
+.attachment-thumb { width: 34px; height: 34px; flex-shrink: 0; object-fit: cover; border-radius: 4px; border: 1px solid var(--hairline); background: var(--canvas); cursor: zoom-in; }
+.attachment-details { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+.attachment-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+.attachment-meta { display: flex; align-items: center; gap: 5px; color: var(--text-faint); font-size: 9px; white-space: nowrap; }
+.composer-wrap.drag-over .composer { border-color: color-mix(in srgb, var(--teal) 65%, var(--hairline-strong)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--teal) 25%, transparent), var(--shadow-soft); }
 .slash-menu {
   max-width: 880px; margin: 0 auto 5px;
   border: 1px solid var(--hairline-strong); border-radius: var(--radius);

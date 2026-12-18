@@ -1,6 +1,6 @@
 # Providers & Models
 
-Status: v1.0.0. Model routing in fcode stays explicit, and two rules hold
+Status: v1.0.1. Model routing in fcode stays explicit, and two rules hold
 everywhere:
 
 1. **Explicit model lists** — every provider carries its own list of model ids.
@@ -15,7 +15,7 @@ covers everything else.
 
 ## The `/connect` catalog
 
-`/connect` opens a searchable catalog of 330+ known providers — hosted APIs,
+`/connect` opens a searchable catalog of 330 known providers — hosted APIs,
 gateways, and local inference servers — from the TUI or the desktop. Each entry
 supplies the base URL, one of the four wire protocols (`openai_chat`,
 `openai_responses`, `anthropic_messages`, `gemini_native`), and the name of the
@@ -112,7 +112,7 @@ registration entirely.
 | `vllm` | none (loopback) | `openai_chat` |
 
 That is 16 credentialed presets plus 4 zero-key loopback servers — 20 in total.
-The `/connect` catalog carries the rest of the 330+ entries as templates over the
+The `/connect` catalog carries the rest of the 330 entries as templates over the
 same four wire protocols.
 
 Notes:

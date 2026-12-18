@@ -1,6 +1,6 @@
 # Swarm Orchestration
 
-Status: v1.0.0. A single agent loop handles one thread of work well. Larger tasks
+Status: v1.0.1. A single agent loop handles one thread of work well. Larger tasks
 need decomposition, an independent critic, and parallel exploration, and fcode
 ships those as the built-in `/swarm`: first-class engine sessions, not prompt
 tricks.
@@ -190,6 +190,6 @@ conflicts (`!! conflict on <path>`) and per-agent results.
   see.
 - The critic fallback is a different route, not necessarily a different model
   family.
-- The conflict bus is in-process and per-run; one daemon per journal in v1.0.0.
+- The conflict bus is in-process and per-run; one daemon per journal in v1.0.1.
 
 See [Providers & Models](./providers.md) for the routes involved.

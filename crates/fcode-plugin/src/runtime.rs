@@ -842,7 +842,7 @@ mod tests {
     ) -> PluginManifest {
         PluginManifest {
             name: name.to_string(),
-            version: "1.0.0".to_string(),
+            version: "1.0.1".to_string(),
             description: String::new(),
             capabilities: capabilities.into_iter().map(str::to_string).collect(),
             inject: inject.into_iter().map(str::to_string).collect(),

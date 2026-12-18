@@ -11,6 +11,7 @@ impl SessionEngine {
         session_id: SessionId,
         turn_id: TurnId,
         text: String,
+        images: Vec<PromptImage>,
         gate: Arc<CancelGate>,
         state: Arc<TurnState>,
     ) -> Result<TurnOutcome, CoreError> {
@@ -61,12 +62,20 @@ impl SessionEngine {
         let dispatcher = self.inner.dispatcher.clone();
         let capture = telemetry::prompt_capture_enabled();
         let turn_model = summary.model.clone();
+        // An image-only turn keeps the journaled user event text clean and
+        // gives the model the standing instruction instead.
+        let model_prompt = if text.trim().is_empty() && !images.is_empty() {
+            crate::backend::IMAGE_ONLY_PROMPT.to_string()
+        } else {
+            text.clone()
+        };
         let request_base = ModelRequest {
             session_id,
             turn_id,
             model: turn_model.clone(),
             cwd: PathBuf::from(&summary.cwd),
-            prompt: text.clone(),
+            prompt: model_prompt,
+            images,
             history: history.clone(),
             tool_context: Vec::new(),
         };

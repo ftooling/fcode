@@ -1049,6 +1049,16 @@ async fn model_switch_and_branch_preserve_context() {
         SessionEventKind::ModelChanged { from, to }
             if from == "mock-alpha/model-fast" && to == "mock-gamma/model-critic"
     )));
+    let events_before_noop = snapshot.events.len();
+    let unchanged = engine
+        .set_session_model(source, "mock-gamma/model-critic".to_string())
+        .expect("same model is a no-op");
+    assert_eq!(unchanged.model, "mock-gamma/model-critic");
+    assert_eq!(
+        engine.snapshot(source).expect("snapshot").events.len(),
+        events_before_noop,
+        "re-selecting the active model must not emit a fake ModelChanged event"
+    );
 
     let branch = engine
         .branch_session(source, Some("branch title".to_string()))

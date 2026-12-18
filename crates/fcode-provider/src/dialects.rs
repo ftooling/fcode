@@ -212,7 +212,21 @@ fn anthropic_body(request: &ChatRequest) -> Result<Value, ProviderError> {
             ChatRole::User => {
                 flush(&mut pending_text, &mut messages);
                 let text = message.content.clone().unwrap_or_default();
-                if text.is_empty() {
+                let mut blocks = Vec::new();
+                if !text.is_empty() {
+                    blocks.push(json!({"type": "text", "text": text}));
+                }
+                for image in &message.images {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.mime_type,
+                            "data": image.data_base64,
+                        },
+                    }));
+                }
+                if blocks.is_empty() {
                     continue;
                 }
                 // Merge consecutive user messages into one turn.
@@ -220,10 +234,10 @@ fn anthropic_body(request: &ChatRequest) -> Result<Value, ProviderError> {
                     && last["role"] == json!("user")
                     && let Some(content) = last["content"].as_array_mut()
                 {
-                    content.push(json!({"type": "text", "text": text}));
+                    content.extend(blocks);
                     continue;
                 }
-                messages.push(json!({"role": "user", "content": [{"type": "text", "text": text}]}));
+                messages.push(json!({"role": "user", "content": blocks}));
             }
             ChatRole::Assistant => {
                 flush(&mut pending_text, &mut messages);
@@ -407,8 +421,18 @@ fn gemini_body(request: &ChatRequest) -> Result<Value, ProviderError> {
             ChatRole::User => {
                 flush(&mut pending_text, &mut contents);
                 let text = message.content.clone().unwrap_or_default();
+                let mut parts = Vec::new();
                 if !text.is_empty() {
-                    contents.push(json!({"role": "user", "parts": [{"text": text}]}));
+                    parts.push(json!({"text": text}));
+                }
+                for image in &message.images {
+                    parts.push(json!({"inlineData": {
+                        "mimeType": image.mime_type,
+                        "data": image.data_base64,
+                    }}));
+                }
+                if !parts.is_empty() {
+                    contents.push(json!({"role": "user", "parts": parts}));
                 }
             }
             ChatRole::Assistant => {
@@ -549,10 +573,19 @@ fn responses_body(request: &ChatRequest) -> Result<Value, ProviderError> {
     for message in &request.messages {
         match message.role {
             ChatRole::System => {}
-            ChatRole::User => input.push(json!({
-                "role": "user",
-                "content": [{"type": "input_text", "text": message.content.clone().unwrap_or_default()}],
-            })),
+            ChatRole::User => {
+                let mut parts = vec![json!({
+                    "type": "input_text",
+                    "text": message.content.clone().unwrap_or_default(),
+                })];
+                for image in &message.images {
+                    parts.push(json!({
+                        "type": "input_image",
+                        "image_url": image.data_url(),
+                    }));
+                }
+                input.push(json!({"role": "user", "content": parts}));
+            }
             ChatRole::Assistant => {
                 if let Some(text) = &message.content
                     && !text.is_empty()
@@ -825,6 +858,82 @@ mod tests {
         assert_eq!(seen[0].header_value("authorization"), Some("Bearer secret"));
         let body: Value = serde_json::from_slice(&seen[0].body).expect("body");
         assert_eq!(body["input"][0]["content"][0]["type"], json!("input_text"));
+    }
+
+    #[test]
+    fn anthropic_body_serializes_user_images_as_base64_source_blocks() {
+        use crate::wire::ImageAttachment;
+        let user = ChatMessage::text(ChatRole::User, "describe the chart").with_images(vec![
+            ImageAttachment::new("chart.png", "image/png", "aW1hZ2U="),
+        ]);
+        let image_only = ChatMessage::text(ChatRole::User, "")
+            .with_images(vec![ImageAttachment::new("frame.gif", "image/gif", "Z2lm")]);
+        let request = ChatRequest::new("demo-model", "").with_messages(vec![user, image_only]);
+        let body = anthropic_body(&request).expect("anthropic body");
+        let messages = body["messages"].as_array().expect("messages");
+        // Consecutive user messages merge into one Anthropic turn, so all
+        // text and image blocks land in a single content array.
+        assert_eq!(messages.len(), 1);
+        let blocks = messages[0]["content"].as_array().expect("content blocks");
+        assert_eq!(
+            blocks[0],
+            json!({"type": "text", "text": "describe the chart"})
+        );
+        assert_eq!(
+            blocks[1],
+            json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="},
+            })
+        );
+        // The image-only user turn still contributes its block even with no text.
+        assert_eq!(
+            blocks[2],
+            json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/gif", "data": "Z2lm"},
+            })
+        );
+    }
+
+    #[test]
+    fn gemini_body_serializes_user_images_as_inline_data_parts() {
+        use crate::wire::ImageAttachment;
+        let user = ChatMessage::text(ChatRole::User, "read the diagram").with_images(vec![
+            ImageAttachment::new("diagram.webp", "image/webp", "d2Vi"),
+        ]);
+        let request = ChatRequest::new("demo-model", "").with_messages(vec![user]);
+        let body = gemini_body(&request).expect("gemini body");
+        let parts = body["contents"][0]["parts"].as_array().expect("parts");
+        assert_eq!(parts[0], json!({"text": "read the diagram"}));
+        assert_eq!(
+            parts[1],
+            json!({"inlineData": {"mimeType": "image/webp", "data": "d2Vi"}})
+        );
+    }
+
+    #[test]
+    fn responses_body_serializes_user_images_as_input_image_parts() {
+        use crate::wire::ImageAttachment;
+        let user = ChatMessage::text(ChatRole::User, "inspect the photo").with_images(vec![
+            ImageAttachment::new("photo.jpeg", "image/jpeg", "anBlZw=="),
+        ]);
+        let request = ChatRequest::new("demo-model", "").with_messages(vec![user]);
+        let body = responses_body(&request).expect("responses body");
+        let parts = body["input"][0]["content"]
+            .as_array()
+            .expect("content parts");
+        assert_eq!(
+            parts[0],
+            json!({"type": "input_text", "text": "inspect the photo"})
+        );
+        assert_eq!(
+            parts[1],
+            json!({
+                "type": "input_image",
+                "image_url": "data:image/jpeg;base64,anBlZw==",
+            })
+        );
     }
 
     #[test]

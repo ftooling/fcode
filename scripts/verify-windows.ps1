@@ -1,17 +1,27 @@
 ﻿# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
 #
-# Live Windows end-to-end verification for the v1.0.0 installer.
+# Live Windows end-to-end verification for the v1.0.1 installer.
 # Bounded timeouts, full stdout/stderr redirection, and process-tree cleanup.
 
 $ErrorActionPreference = "Stop"
-$installer = "C:\fcode-runtime\bin\fcode_1.0.0_x64-setup.exe"
+$installer = "C:\fcode-runtime\bin\fcode_1.0.1_x64-setup.exe"
 $runtime = "C:\fcode-runtime"
 $visual = Join-Path $runtime "visual"
 $shot = Join-Path $runtime "screenshots"
 $logs = Join-Path $runtime "logs"
 $temp = Join-Path $env:LOCALAPPDATA "Temp\fcode-win-test"
 New-Item -ItemType Directory -Force -Path $visual, $shot, $logs, $temp | Out-Null
+
+$origFcodeHome = $env:FCODE_HOME
+$origFcodeData = $env:FCODE_DATA_DIR
+$origFcodeConfig = $env:FCODE_CONFIG_DIR
+$origWebViewProfile = $env:WEBVIEW2_USER_DATA_FOLDER
+$env:FCODE_HOME = Join-Path $temp "fcode-home"
+$env:FCODE_DATA_DIR = Join-Path $temp "fcode-data"
+$env:FCODE_CONFIG_DIR = Join-Path $temp "fcode-config"
+$env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $temp "webview2-profile"
+New-Item -ItemType Directory -Force -Path $env:FCODE_HOME, $env:FCODE_DATA_DIR, $env:FCODE_CONFIG_DIR, $env:WEBVIEW2_USER_DATA_FOLDER | Out-Null
 
 $trackedPids = New-Object System.Collections.Generic.List[int]
 
@@ -40,7 +50,7 @@ function Stop-AllFcodeProcesses {
       Stop-ProcessTree $pidValue
     }
     $trackedPids.Clear()
-    Get-Process fcode,fcode-daemon,fcode-tui,fcode-desktop,fcode_1.0.0_x64-setup -ErrorAction SilentlyContinue |
+    Get-Process fcode,fcode-daemon,fcode-tui,fcode-desktop,fcode_1.0.1_x64-setup -ErrorAction SilentlyContinue |
       Stop-Process -Force -ErrorAction SilentlyContinue
   } finally {
     $ErrorActionPreference = $prevPref
@@ -98,10 +108,27 @@ if (-not (Test-Path $installer)) { Fail "installer missing: $installer" }
 $daemon = $null
 $tui = $null
 $desktop = $null
+$stub = $null
+
+foreach ($helper in @("desktop-smoke.cjs", "windows-interactive-e2e.cjs", "windows-provider-stub.cjs")) {
+  $src = Join-Path $PSScriptRoot $helper
+  $dest = Join-Path $visual $helper
+  if ((Test-Path $src) -and ($src -ne $dest)) {
+    Copy-Item $src $dest -Force
+  }
+}
 
 try {
   Stop-AllFcodeProcesses
   Start-Sleep -Seconds 1
+
+  # Start every verification from a clean profile so wallet/state from earlier
+  # runs can never mask a failure.
+  foreach ($dir in @($env:FCODE_HOME, $env:FCODE_DATA_DIR, $env:FCODE_CONFIG_DIR, $env:WEBVIEW2_USER_DATA_FOLDER, (Join-Path $temp "workspace"))) {
+    if (Test-Path $dir) { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  }
+  Remove-Item -Path (Join-Path $temp "win-stub.port") -Force -ErrorAction SilentlyContinue
 
   Write-Output "== silent install =="
   $installRes = Invoke-BoundedProcess `
@@ -135,8 +162,8 @@ try {
       Fail "fcode --version exited $($verRes.ExitCode): $($verRes.Stderr)"
     }
     $versionText = "$($verRes.Stdout)`n$($verRes.Stderr)"
-    if ($versionText -notmatch "1\.0\.0") {
-      Fail "fcode --version did not report 1.0.0: $versionText"
+    if ($versionText -notmatch "1\.0\.1") {
+      Fail "fcode --version did not report 1.0.1: $versionText"
     }
     Write-Output $verRes.Stdout.Trim()
 
@@ -225,6 +252,64 @@ try {
   Stop-ProcessTree $daemon.Id
   $daemon = $null
 
+  Write-Output "== local loopback provider stub + neutral config =="
+  $nodeCmd = (Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+  if ([string]::IsNullOrWhiteSpace($nodeCmd)) { $nodeCmd = "node.exe" }
+  $stubPortFile = Join-Path $temp "win-stub.port"
+  Remove-Item $stubPortFile -Force -ErrorAction SilentlyContinue
+  $stub = Start-Process `
+    -FilePath $nodeCmd `
+    -ArgumentList @((Join-Path $visual "windows-provider-stub.cjs"), $stubPortFile) `
+    -RedirectStandardOutput (Join-Path $logs "verify-stub.out.log") `
+    -RedirectStandardError (Join-Path $logs "verify-stub.err.log") `
+    -PassThru `
+    -WindowStyle Hidden
+  [void]$trackedPids.Add($stub.Id)
+  $stubPort = $null
+  for ($i = 0; $i -lt 60 -and -not $stubPort; $i += 1) {
+    if (Test-Path $stubPortFile) {
+      $stubPort = (Get-Content $stubPortFile -Raw -ErrorAction SilentlyContinue).Trim()
+    }
+    if (-not $stubPort) { Start-Sleep -Milliseconds 200 }
+  }
+  if (-not $stubPort) { Fail "provider stub did not write its port file" }
+  $providersToml = @"
+[providers.win-stub]
+base_url = "http://127.0.0.1:$stubPort/v1"
+wire = "openai_chat"
+chat_models = ["win-model"]
+"@
+  $settingsToml = @"
+locale = "en"
+theme = "dark"
+onboarding_completed = true
+default_model = "win-stub/win-model"
+"@
+  Set-Content -Path (Join-Path $env:FCODE_CONFIG_DIR "providers.toml") -Value $providersToml -Encoding ASCII
+  Set-Content -Path (Join-Path $env:FCODE_CONFIG_DIR "settings.toml") -Value $settingsToml -Encoding ASCII
+
+  Write-Output "== WSL fixture setup =="
+  $wslRaw = (& wsl.exe -l -q 2>$null | Out-String) -replace "`0", ""
+  $wslDistros = @($wslRaw -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notlike "docker-desktop*" })
+  $wslDistro = if ($wslDistros -contains "fcode-dev") { "fcode-dev" } elseif ($wslDistros.Count -gt 0) { $wslDistros[0] } else { "" }
+  if (-not $wslDistro) { Fail "no WSL distribution available for live WSL verification" }
+  $wslHome = (& wsl.exe -d $wslDistro -- sh -lc 'printf %s "$HOME"' 2>$null | Out-String).Trim()
+  if (-not $wslHome) { Fail "could not resolve WSL home for $wslDistro" }
+  $wslFixture = "$wslHome/fcode-wsl-fixture"
+  # Avoid PowerShell 5.1 native-argument quote mangling by keeping the shell
+  # script in a file that WSL executes directly.
+  $fixtureScript = Join-Path $visual "wsl-fixture.sh"
+  $fixtureBody = "mkdir -p `"$wslFixture`"`nprintf 'hello from WSL fixture\n' > `"$wslFixture/README.md`"`n"
+  [System.IO.File]::WriteAllText($fixtureScript, $fixtureBody)
+  & wsl.exe -d $wslDistro -- sh "/mnt/c/fcode-runtime/visual/wsl-fixture.sh" | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "failed to prepare WSL fixture workspace" }
+  & wsl.exe -d $wslDistro -- test -f "$wslFixture/README.md" | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "WSL fixture README.md missing after setup" }
+  $env:FCODE_E2E_WSL_DISTRO = $wslDistro
+  $env:FCODE_E2E_WSL_PATH = $wslFixture
+  $env:FCODE_E2E_SHOT = "C:/fcode-runtime/screenshots/desktop-v1.0.1-live.png"
+  Write-Output "WSL fixture: $wslDistro :: $wslFixture"
+
   Write-Output "== desktop launch =="
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
   $desktopExe = Join-Path $env:LOCALAPPDATA "fcode\fcode-desktop.exe"
@@ -236,6 +321,7 @@ try {
   Remove-Item -Path $deskOut, $deskErr -Force -ErrorAction SilentlyContinue
   $desktop = Start-Process `
     -FilePath $desktopExe `
+    -WorkingDirectory $runtime `
     -RedirectStandardOutput $deskOut `
     -RedirectStandardError $deskErr `
     -PassThru
@@ -250,12 +336,10 @@ try {
     Fail "WebView2 CDP did not start within 25s: $desktopErrText"
   }
 
-  $nodeCmd = (Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-  if ([string]::IsNullOrWhiteSpace($nodeCmd)) { $nodeCmd = "node.exe" }
   $smokeRes = Invoke-BoundedProcess `
     -FilePath $nodeCmd `
-    -ArgumentList @("desktop-smoke.cjs", "C:/fcode-runtime/screenshots/desktop-v1.0.0.png") `
-    -TimeoutSec 35 `
+    -ArgumentList @("desktop-smoke.cjs", "C:/fcode-runtime/screenshots/desktop-v1.0.1.png") `
+    -TimeoutSec 60 `
     -OutFile (Join-Path $logs "verify-smoke.out.log") `
     -ErrFile (Join-Path $logs "verify-smoke.err.log") `
     -WorkingDirectory $visual
@@ -264,6 +348,21 @@ try {
   }
   if ($smokeRes.ExitCode -ne 0) {
     Fail "desktop smoke failed ($($smokeRes.ExitCode)): $($smokeRes.Stderr)`n$($smokeRes.Stdout)"
+  }
+
+  Write-Output "== live interactive E2E (environments, queue, images, tools, scroll) =="
+  $liveRes = Invoke-BoundedProcess `
+    -FilePath $nodeCmd `
+    -ArgumentList @("windows-interactive-e2e.cjs") `
+    -TimeoutSec 180 `
+    -OutFile (Join-Path $logs "verify-interactive.out.log") `
+    -ErrFile (Join-Path $logs "verify-interactive.err.log") `
+    -WorkingDirectory $visual
+  if (-not [string]::IsNullOrWhiteSpace($liveRes.Stdout)) {
+    Write-Output $liveRes.Stdout.Trim()
+  }
+  if ($liveRes.ExitCode -ne 0) {
+    Fail "live interactive E2E failed ($($liveRes.ExitCode)): $($liveRes.Stderr)`n$($liveRes.Stdout)"
   }
 
   Write-Output "== native folder picker capability =="
@@ -276,5 +375,12 @@ try {
 } finally {
   $env:FCODE_TEST_PATH = $null
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
+  $env:FCODE_E2E_WSL_DISTRO = $null
+  $env:FCODE_E2E_WSL_PATH = $null
+  $env:FCODE_E2E_SHOT = $null
+  $env:FCODE_HOME = $origFcodeHome
+  $env:FCODE_DATA_DIR = $origFcodeData
+  $env:FCODE_CONFIG_DIR = $origFcodeConfig
+  $env:WEBVIEW2_USER_DATA_FOLDER = $origWebViewProfile
   Stop-AllFcodeProcesses
 }

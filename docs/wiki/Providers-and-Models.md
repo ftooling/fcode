@@ -141,6 +141,33 @@ The desktop Settings panel writes this file through a validated Tauri command,
 and the same file is editable through the raw config editor
 (`PUT /api/v1/config/raw?kind=providers`). Restart the daemon to load changes.
 
+## Image attachments
+
+A prompt turn can carry images next to its text. The desktop composer accepts
+pasted or dropped images and sends them as base64 entries in the prompt body;
+the text may then be empty, and the model receives a fixed inspection
+instruction instead of a blank message. Whatever the client, the engine checks
+every attachment before the turn is reserved:
+
+| Limit | Value |
+|---|---|
+| Images per turn | 4 |
+| Decoded bytes per image | 8 MiB |
+| MIME types | `image/png`, `image/jpeg`, `image/webp`, `image/gif` |
+| Encoding | base64, no data-URL prefix |
+
+A violating attachment fails as `InvalidRequest` with nothing journaled. The
+size check bounds the decoded bytes from the base64 length, so oversized
+payloads are rejected before decoding.
+
+Images are a property of the turn, not of routing. They reach exactly the
+route you selected, and the provider layer serializes them for that wire (an
+OpenAI-style content-part array with one `image_url` data URL per image, and
+the equivalent for the other dialects). Providers declare their image-capable
+models in `image_models`, and `fcode models` prints per-route capability, so
+attaching to a route that cannot take images is visible before it becomes a
+model error.
+
 ## Routing
 
 Selection is always visible:

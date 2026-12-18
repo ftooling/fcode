@@ -1,6 +1,6 @@
 # fcode Security Model
 
-Status: v1.0.0. Only boundaries implemented in the code are listed here.
+Status: v1.0.1. Only boundaries implemented in the code are listed here.
 
 ---
 
@@ -81,8 +81,13 @@ Regression tests cover:
 `run_command` is deliberately restricted:
 
 - the program must be a **bare allowlisted name** (`cargo`, `rustc`, `git`,
-  `just`, `make`, `pnpm`, `npm`, `ls`, `cat`, `grep`, `rg`, `od`, `wc`, `diff`,
-  etc.);
+  `gh`, `just`, `make`, `pnpm`, `npm`, `ls`, `cat`, `grep`, `rg`, `od`, `wc`,
+  `diff`, etc.);
+- in a WSL (`wsl:<distro>`) or SSH (`ssh:<host>`) session, already-authorized
+  argv and remote read/search/glob/git tools run inside that target environment
+  (`wsl.exe -d <distro>` or `ssh -o BatchMode=yes`) with POSIX-quoted arguments
+  and sanitized environment; remote paths are normalized and clamped to the
+  session workspace root;
 - absolute paths and workspace binaries are rejected;
 - direct interpreters (`bash`, `sh`, `cmd`, `powershell`, `python`, `node`,
   `perl`, `ruby`, `php`) and network fetchers (`curl`, `wget`) are denied by
@@ -195,7 +200,9 @@ on a single-user machine; do not expose port 8899 to a network.
   `node_modules`.
 - Tauri custom commands are privileged even though `capabilities/default.json`
   only grants `core:default`; treat the frontend as trusted code and keep the CSP
-  tight.
+  tight. `img-src` is limited to self/asset, `data:`/`blob:` for local image
+  attachments, and `http:`/`https:` for markdown inline images; scripts stay
+  restricted to `'self'` with no `'unsafe-eval'`.
 
 Residual risk: an XSS in the webview could drive the custom commands (including
 the terminal). The frontend escapes all model/repository text before inserting

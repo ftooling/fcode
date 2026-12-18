@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-16
-- Version: v1.0.0
+- Version: v1.0.1
 - License: AGPL-3.0-or-later
 - Author: Furkan Köykıran
 

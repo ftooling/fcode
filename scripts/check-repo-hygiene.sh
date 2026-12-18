@@ -12,8 +12,15 @@ cd "$root"
 fail=0
 
 echo "Checking for local user paths in tracked files..."
-if git grep -nE '(/home/furkan|/Users/furkan|C:\\\\Users\\\\furkan|C:/Users/furkan)' -- ':!scripts/check-repo-hygiene.sh'; then
+if git grep -niE '(/home|/Users|C:[\\/]+Users[\\/]+)furkan' -- ':!scripts/check-repo-hygiene.sh'; then
   echo "HYGIENE_FAIL: absolute local user path found in tracked files" >&2
+  fail=1
+fi
+
+echo "Checking docs, website, benchmarks, and shared copy for local hardware leaks..."
+if git grep -niE '(\bAMD\b|EPYC|Ryzen|3550H|Radeon Vega|microsoft-standard-WSL2|14 GB RAM|256 GB NVMe|1 TB HDD|setup agent)' -- \
+  README.md CONTRIBUTING.md SECURITY.md AGENTS.md docs/ website/ benchmarks/ shared/ ':!scripts/check-repo-hygiene.sh' ':!scripts/check-bench-claims.sh'; then
+  echo "HYGIENE_FAIL: local host hardware or campaign attribution found in public files" >&2
   fail=1
 fi
 

@@ -5,15 +5,81 @@
 
 import { slashCommands } from "./composer";
 import { attachFiles } from "./inspector-and-admin";
-import { $, renderChat, setInspector } from "./shell-chrome";
+import { $, renderChat, setInspector, toast } from "./shell-chrome";
+import {
+  attachImageFile,
+  isSupportedImageMime,
+  MAX_IMAGE_DIMENSION,
+  MAX_IMAGES_PER_TURN,
+  readNativeClipboardImage,
+  type AddImageResult,
+} from "./image-attachments";
+import { isTauri } from "../api/client";
+import { t } from "../i18n";
 import { escapeHtml } from "../lib/format";
-import { sendPrompt, stopTurn } from "../state/actions";
+import { editQueuedPrompt, sendPrompt, sendQueuedNow, stopTurn } from "../state/actions";
 import { removeQueuedPrompt, state } from "../state/store";
 import { openFloatingSurface, type FloatingController } from "../ui/floating";
 
 let slashIndex = 0;
 let slashFloat: FloatingController | null = null;
 let mentionFloat: FloatingController | null = null;
+let queuePreviewFloat: FloatingController | null = null;
+
+const promptHistory: string[] = [];
+let historyIndex = -1;
+let historyDraft = "";
+
+/** Surface explicit feedback for rejected/duplicate images (never silent). */
+function handleImageResult(result: AddImageResult): void {
+  if (result.ok) {
+    renderChat();
+    return;
+  }
+  if (result.reason === "too_many") {
+    toast(t("composer.imageTooMany", { count: MAX_IMAGES_PER_TURN }));
+  } else if (result.reason === "too_large") {
+    toast(t("composer.imageTooLarge"));
+  } else if (result.reason === "dimensions") {
+    toast(t("composer.imageDimensions", { size: MAX_IMAGE_DIMENSION }));
+  } else if (result.reason === "duplicate") {
+    toast(t("composer.imageDuplicate"));
+  } else {
+    toast(t("composer.imageUnreadable"));
+  }
+}
+
+function openQueuePreview(anchor: HTMLElement, id: string): void {
+  const byId = state.queuedPrompts.find((entry) => entry.id === id);
+  const byIndex = state.queuedPrompts[Number(id)];
+  const text = byId?.text ?? byIndex?.text;
+  if (text === undefined) return;
+  let surface = document.querySelector<HTMLElement>("#queue-preview-popover");
+  if (!surface) {
+    surface = document.createElement("div");
+    surface.id = "queue-preview-popover";
+    surface.className = "queue-preview-popover";
+    surface.setAttribute("role", "tooltip");
+    document.body.appendChild(surface);
+  }
+  if (queuePreviewFloat?.isOpen && queuePreviewFloat.anchor === anchor) {
+    queuePreviewFloat.close(false);
+    return;
+  }
+  surface.textContent = text;
+  surface.hidden = false;
+  queuePreviewFloat = openFloatingSurface({
+    anchor,
+    surface,
+    placement: "top-start",
+    margin: 8,
+    offset: 8,
+    onClose: () => {
+      surface!.hidden = true;
+      queuePreviewFloat = null;
+    },
+  });
+}
 
 function positionMenu(anchor: HTMLTextAreaElement, menu: HTMLElement, existing: FloatingController | null): FloatingController {
   menu.hidden = false;
@@ -85,15 +151,47 @@ export function bindComposerEvents({ onCyclePermission }: ComposerBindings): voi
   };
   const submit = () => {
     const text = prompt.value;
+    const clean = text.trim();
+    if (clean) {
+      promptHistory.push(clean);
+      if (promptHistory.length > 100) promptHistory.shift();
+    }
+    historyIndex = -1;
+    historyDraft = "";
     resetInput();
     void sendPrompt(text);
   };
 
   prompt.addEventListener("input", () => {
+    if (historyIndex !== -1) {
+      historyIndex = -1;
+      historyDraft = "";
+    }
     prompt.style.height = "auto";
     prompt.style.height = `${Math.min(prompt.scrollHeight, 180)}px`;
     updateSlashMenu();
     updateMentionMenu();
+  });
+  prompt.addEventListener("paste", (event) => {
+    const clipboard = event.clipboardData;
+    if (!clipboard) return;
+    const items = Array.from(clipboard.items ?? []);
+    const imageItems = items.filter(
+      (item) => item.kind === "file" && isSupportedImageMime(item.type),
+    );
+    const text = clipboard.getData("text/plain");
+    if (imageItems.length > 0) {
+      if (!text) event.preventDefault();
+      for (const item of imageItems) {
+        const file = item.getAsFile();
+        if (file) void attachImageFile(file).then(handleImageResult);
+      }
+      return;
+    }
+    if (!text && isTauri()) {
+      event.preventDefault();
+      void readNativeClipboardImage().then(handleImageResult);
+    }
   });
   prompt.addEventListener("keydown", (event) => {
     const openMenu = !$("#slash-menu").hidden ? $("#slash-menu") : !$("#mention-menu").hidden ? $("#mention-menu") : null;
@@ -113,6 +211,41 @@ export function bindComposerEvents({ onCyclePermission }: ComposerBindings): voi
       event.stopPropagation();
       if (event.shiftKey) onCyclePermission();
       else setInspector(!$("#app").classList.contains("inspector-open"));
+      return;
+    }
+    if (
+      (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+      !event.isComposing &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !openMenu &&
+      promptHistory.length > 0
+    ) {
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        if (historyIndex === -1) {
+          historyDraft = prompt.value;
+          historyIndex = promptHistory.length - 1;
+        } else if (historyIndex > 0) {
+          historyIndex -= 1;
+        }
+        prompt.value = promptHistory[historyIndex] ?? "";
+      } else if (historyIndex !== -1) {
+        event.preventDefault();
+        if (historyIndex < promptHistory.length - 1) {
+          historyIndex += 1;
+          prompt.value = promptHistory[historyIndex] ?? "";
+        } else {
+          historyIndex = -1;
+          prompt.value = historyDraft;
+        }
+      }
+      prompt.style.height = "auto";
+      prompt.style.height = `${Math.min(prompt.scrollHeight, 180)}px`;
+      updateSlashMenu();
+      updateMentionMenu();
       return;
     }
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
@@ -143,18 +276,65 @@ export function bindComposerEvents({ onCyclePermission }: ComposerBindings): voi
     renderChat();
   });
   $("#stop-button").addEventListener("click", () => void stopTurn());
+  const composerWrap = document.querySelector<HTMLElement>("#composer-wrap, .composer-wrap");
+  if (composerWrap) {
+    const hasImageFiles = (transfer: DataTransfer | null): boolean => {
+      if (!transfer) return false;
+      if (
+        Array.from(transfer.items ?? []).some(
+          (item) => item.kind === "file" && isSupportedImageMime(item.type),
+        )
+      ) {
+        return true;
+      }
+      return Array.from(transfer.files ?? []).some((file) =>
+        isSupportedImageMime(file.type),
+      );
+    };
+    composerWrap.addEventListener("dragover", (event) => {
+      if (!hasImageFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+      composerWrap.classList.add("drag-over");
+    });
+    composerWrap.addEventListener("dragleave", (event) => {
+      const related = event.relatedTarget as Node | null;
+      if (related && composerWrap.contains(related)) return;
+      composerWrap.classList.remove("drag-over");
+    });
+    composerWrap.addEventListener("drop", (event) => {
+      composerWrap.classList.remove("drag-over");
+      const files = Array.from(event.dataTransfer?.files ?? []).filter((file) =>
+        isSupportedImageMime(file.type),
+      );
+      if (files.length === 0) return;
+      event.preventDefault();
+      for (const file of files) void attachImageFile(file).then(handleImageResult);
+    });
+  }
   $("#queue-slot").addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
-    const promote = target.closest<HTMLElement>("[data-queue-promote]")?.dataset.queuePromote;
+    const preview = target.closest<HTMLElement>("[data-queue-preview]");
+    if (preview) {
+      openQueuePreview(preview, preview.dataset.queuePreview ?? "");
+      return;
+    }
+    const sendButton = target.closest<HTMLElement>(
+      "[data-queue-send-now], [data-queue-promote]",
+    );
+    const sendNowId =
+      sendButton?.dataset.queueSendNow ?? sendButton?.dataset.queuePromote;
+    if (sendNowId) {
+      void sendQueuedNow(sendNowId);
+      return;
+    }
+    const edit = target.closest<HTMLElement>("[data-queue-edit]")?.dataset.queueEdit;
+    if (edit) {
+      editQueuedPrompt(edit);
+      return;
+    }
     const remove = target.closest<HTMLElement>("[data-queue-remove]")?.dataset.queueRemove;
-    if (promote) {
-      const found = state.queuedPrompts.find((item) => item.id === promote);
-      if (found) {
-        found.kind = "steer";
-        state.queuedPrompts = [found, ...state.queuedPrompts.filter((item) => item.id !== promote)];
-        renderChat();
-      }
-    } else if (remove) {
+    if (remove) {
       removeQueuedPrompt(remove);
       renderChat();
     }

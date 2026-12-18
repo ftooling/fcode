@@ -69,6 +69,7 @@ fn request() -> ModelRequest {
         model: "mock-alpha/model-fast".to_string(),
         cwd: std::env::temp_dir(),
         prompt: "secret prompt text".to_string(),
+        images: Vec::new(),
         history: Vec::new(),
         tool_context: Vec::new(),
     }

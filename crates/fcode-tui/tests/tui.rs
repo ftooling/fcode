@@ -236,6 +236,14 @@ fn event_reducer_builds_tool_cards_diff_and_model_switch() {
     assert_eq!(state.model, "mock-gamma/model-plan");
     assert_eq!(state.last_seq, 6);
     assert!(state.messages[2].text.contains("model switched"));
+    // A repeated same-model event (e.g. permission mode sync) must not push a
+    // fake `model switched · X → X` note.
+    let before = state.messages.len();
+    state.apply_session_events(&[json!({
+        "seq": 7,
+        "kind": {"type": "model_changed", "data": {"from": "mock-gamma/model-plan", "to": "mock-gamma/model-plan"}}
+    })]);
+    assert_eq!(state.messages.len(), before);
 }
 
 #[test]

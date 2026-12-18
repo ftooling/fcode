@@ -28,6 +28,7 @@ import {
 import { state } from "../state/store";
 import { renderAutomationsStudioModal } from "./automations";
 import { renderDiffPanel } from "./diff";
+import { attachImagePath, isImagePath } from "./image-attachments";
 import { openImporterModal } from "./importer-modal";
 import {
   closeModal,
@@ -80,8 +81,8 @@ export async function handleSharedFormSubmit(
     ctx.onAfterChange();
     return true;
   }
-  if (form.id === "automation-studio-nl-form") {
-    const input = form.querySelector<HTMLInputElement>("#automation-studio-input");
+  if (form.id.startsWith("automation-studio-nl-form")) {
+    const input = form.querySelector<HTMLInputElement>("input[name='prompt']");
     const desc = input?.value.trim() ?? "";
     if (desc) {
       await planAutomationNl(desc);
@@ -168,7 +169,7 @@ export async function handleSharedShellAction(
   }
   if (action === "use-automation-suggestion") {
     const sid = actionEl?.dataset.suggestionId ?? "";
-    const input = root.querySelector<HTMLInputElement>("#automation-studio-input");
+    const input = root.querySelector<HTMLInputElement>('.automation-studio input[name="prompt"]');
     const promptEl = target.closest(".automation-suggestion-card")?.querySelector(".suggestion-prompt");
     if (input && promptEl) {
       input.value = promptEl.textContent ?? sid;
@@ -177,12 +178,13 @@ export async function handleSharedShellAction(
     return true;
   }
   if (action === "automation-apply") {
+    const draftRoot = root.querySelector<HTMLElement>(".automation-draft");
     const draft: Json = {
-      title: root.querySelector<HTMLInputElement>("#automation-draft-title")?.value.trim() ?? "",
-      cron: root.querySelector<HTMLInputElement>("#automation-draft-cron")?.value.trim() ?? "0 9 * * 1-5",
-      human_schedule: root.querySelector<HTMLInputElement>("#automation-draft-human-schedule")?.value.trim() ?? "",
-      prompt: root.querySelector<HTMLTextAreaElement>("#automation-draft-prompt")?.value.trim() ?? "",
-      model: root.querySelector<HTMLInputElement>("#automation-draft-model")?.value.trim() || state.model,
+      title: draftRoot?.querySelector<HTMLInputElement>('[data-field="title"]')?.value.trim() ?? "",
+      cron: draftRoot?.querySelector<HTMLInputElement>('[data-field="cron"]')?.value.trim() ?? "0 9 * * 1-5",
+      human_schedule: draftRoot?.querySelector<HTMLInputElement>('[data-field="human_schedule"]')?.value.trim() ?? "",
+      prompt: draftRoot?.querySelector<HTMLTextAreaElement>('[data-field="prompt"]')?.value.trim() ?? "",
+      model: draftRoot?.querySelector<HTMLInputElement>('[data-field="model"]')?.value.trim() || state.model,
       cwd: state.cwd,
     };
     await applyAutomationDraftAction(draft);
@@ -190,8 +192,9 @@ export async function handleSharedShellAction(
     return true;
   }
   if (action === "automation-refine-chat") {
-    const desc = root.querySelector<HTMLTextAreaElement>("#automation-draft-prompt")?.value.trim()
-      || root.querySelector<HTMLInputElement>("#automation-studio-input")?.value.trim()
+    const draftRoot = root.querySelector<HTMLElement>(".automation-draft");
+    const desc = draftRoot?.querySelector<HTMLTextAreaElement>('[data-field="prompt"]')?.value.trim()
+      || root.querySelector<HTMLInputElement>('.automation-studio input[name="prompt"]')?.value.trim()
       || "";
     if (desc) {
       await planAutomationNl(desc, undefined, true);
@@ -287,6 +290,33 @@ export function addAttachment(path: string): void {
   state.attachments.push({ name: workspaceName(path), path, kind: image ? "image" : "file" });
 }
 
+function imageFailureMessage(reason: string): string {
+  if (reason === "too_many") return t("composer.imageTooMany", { count: 4 });
+  if (reason === "too_large") return t("composer.imageTooLarge");
+  if (reason === "dimensions") return t("composer.imageDimensions", { size: 8192 });
+  if (reason === "duplicate") return t("composer.imageDuplicate");
+  return t("composer.imageUnreadable");
+}
+
+function importPathAttachment(
+  path: string,
+  onRender: () => void,
+  onNotify: (message: string) => void,
+): Promise<void> {
+  if (!isImagePath(path)) {
+    addAttachment(path);
+    onRender();
+    return Promise.resolve();
+  }
+  return attachImagePath(path).then((result) => {
+    if (result.ok) {
+      onRender();
+      return;
+    }
+    onNotify(imageFailureMessage(result.reason));
+  });
+}
+
 export async function attachFiles(onRender: () => void, onNotify?: (m: string) => void): Promise<void> {
   if (!isTauri()) {
     const chosen = window.prompt("Attach file path:");
@@ -298,9 +328,17 @@ export async function attachFiles(onRender: () => void, onNotify?: (m: string) =
   }
   try {
     const selected = await open({ multiple: true, title: t("composer.attach") });
-    if (Array.isArray(selected)) selected.forEach((p) => addAttachment(String(p)));
-    else if (typeof selected === "string") addAttachment(selected);
-    onRender();
+    const paths = Array.isArray(selected)
+      ? selected.map((p) => String(p))
+      : typeof selected === "string"
+        ? [selected]
+        : [];
+    if (paths.length > 0) {
+      await Promise.all(
+        paths.map((path) => importPathAttachment(path, onRender, onNotify ?? (() => {}))),
+      );
+      onRender();
+    }
   } catch (error) {
     onNotify?.(String(error));
   }
@@ -311,9 +349,16 @@ export async function bindDropTarget(onRender: () => void, onNotify: (m: string)
   try {
     await getCurrentWebview().onDragDropEvent((event) => {
       if (event.payload.type === "drop" && event.payload.paths.length > 0) {
-        event.payload.paths.forEach(addAttachment);
-        onRender();
-        onNotify(`${event.payload.paths.length} attachment(s) added`);
+        let added = 0;
+        const pending = event.payload.paths.map((path) =>
+          importPathAttachment(path, onRender, onNotify).then(() => {
+            added += 1;
+          }),
+        );
+        void Promise.all(pending).then(() => {
+          onRender();
+          if (added > 0) onNotify(`${added} attachment(s) added`);
+        });
       }
     });
   } catch {
@@ -575,6 +620,7 @@ export function bindModalInteractions(ctx: {
       if (chat_models.length > 0) {
         const savedRoute = `${pid}/${chat_models[0]}`;
         state.model = savedRoute;
+        await patchSettings({ default_model: savedRoute });
       }
       await loadProvidersManage();
       closeModal();
@@ -590,7 +636,7 @@ export function bindModalInteractions(ctx: {
     const form = event.target as HTMLFormElement;
     try {
       if (
-        form.id === "automation-studio-nl-form" ||
+        form.id.startsWith("automation-studio-nl-form") ||
         form.id === "plugin-create-form" ||
         form.id === "telemetry-otlp-form" ||
         form.id === "mcp-form"

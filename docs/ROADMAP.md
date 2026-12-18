@@ -1,11 +1,11 @@
 # fcode Roadmap
 
-Status: v1.0.0 shipped. The milestones below are future work; none of them exist
+Status: v1.0.1 shipped. The milestones below are future work; none of them exist
 today.
 
 ---
 
-## v1.0.0 — shipped
+## v1.0.1 — shipped
 
 - Compact Desktop redesign, collapsible project tree, drawer inspector, two-tier
   composer, dark/light/system themes, real engine approval card.
@@ -26,7 +26,7 @@ today.
 - Local SQLite `TelemetryStore`, `/usage` reporting, and opt-in OTLP export
   (disabled by default; prompt capture remains opt-in).
 - `crates/fcode-bench` with Hermes Harness-Bench `7/7 (100.0%)` and the verified
-  `benchmarks/results-v1.0.0.json` baseline.
+  `benchmarks/results.json` baseline.
 - Branded installer with a corrected User PATH tokenizer for beginning, middle,
   and end positions.
 - Independent same-machine opencode benchmark, Playwright geometry/functional

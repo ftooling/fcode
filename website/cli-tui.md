@@ -6,7 +6,7 @@ and SSE to the daemon — it never owns a second history.
 
 ## `fcode --help`
 
-Verbatim output of `fcode --help` on v1.0.0:
+Verbatim output of `fcode --help` on v1.0.1:
 
 ```text
 fcode — native coding-agent harness
@@ -47,7 +47,7 @@ SWARM OPTIONS:
     --json
 
 The default route comes from `FCODE_MODEL`, falling back to the first ready
-provider. `fcode --version` prints the package version (`fcode 1.0.0`).
+provider. `fcode --version` prints the package version (`fcode 1.0.1`).
 ```
 
 ## Headless runs
@@ -148,7 +148,7 @@ lists.
 | `/goal <goal>` | autonomous implementation loop until verification passes |
 | `/fix [failure]` | diagnose and fix the latest failure |
 | `/provider` | provider readiness and strict allowlist |
-| `/connect` | searchable catalog of 330+ providers; configure one in place |
+| `/connect` | searchable catalog of 330 providers; configure one in place |
 | `/effort` | cycle low, medium, high, max, ultra |
 | `/permissions` | cycle Ask → Plan → Auto-Edit → Swarm-Auto |
 | `/cd [path]` | workspace picker or direct path |

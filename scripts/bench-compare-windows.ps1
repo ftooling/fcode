@@ -22,11 +22,9 @@ $out = if ([string]::IsNullOrWhiteSpace($OutPath)) {
 if (-not (Test-Path "$BinDir\fcode.exe")) { throw "missing $BinDir\fcode.exe; run cargo build --release or just stage-win" }
 $bin = (Resolve-Path $BinDir).Path
 
-function Scrub-UserProfile([string]$PathValue) {
-  if (-not [string]::IsNullOrEmpty($origHome) -and $PathValue.StartsWith($origHome, [System.StringComparison]::OrdinalIgnoreCase)) {
-    return "~" + $PathValue.Substring($origHome.Length)
-  }
-  return $PathValue
+function Get-NeutralToolName([string]$PathValue) {
+  if ([string]::IsNullOrWhiteSpace($PathValue)) { return $PathValue }
+  return [System.IO.Path]::GetFileName($PathValue)
 }
 
 $isolatedRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("fcode-bench-" + [System.Guid]::NewGuid().ToString("N"))
@@ -84,7 +82,7 @@ try {
       $ver = $null
       try { $ver = (& $found.Source --version 2>$null | Select-Object -First 1) } catch { $ver = $null }
       if ($ver) {
-        $entry = @{ installed = $true; path = (Scrub-UserProfile $found.Source); version = [string]$ver }
+        $entry = @{ installed = $true; path = (Get-NeutralToolName $found.Source); version = [string]$ver }
         if ($tool -eq "opencode" -and (Test-Path $found.Source)) {
           $opencodeBin = $found.Source
           $entry.binary_bytes = (Get-Item $found.Source).Length
@@ -125,9 +123,7 @@ try {
   if ($micro -and $micro.PSObject.Properties["workspace"]) {
     $micro.workspace = "<isolated-ntfs-workspace>"
   }
-  $os = [System.Environment]::OSVersion.VersionString
-  $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)
-  $memory = [Math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
+  $runner = if ([string]::IsNullOrWhiteSpace($env:BENCH_RUNNER)) { "GitHub-hosted windows-latest" } else { $env:BENCH_RUNNER }
   $commit = (git -C $root rev-parse HEAD)
 
   $result = [ordered]@{
@@ -135,7 +131,7 @@ try {
     release = "1.0.1"
     generated_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     commit = $commit
-    environment = @{ os = $os; cpu = $cpu; memory_gib = $memory; powershell = $PSVersionTable.PSVersion.ToString() }
+    environment = @{ runner = $runner; platform = "Windows x64"; powershell = $PSVersionTable.PSVersion.ToString() }
     competitors = $competitors
     startup = $startupMap
     fcode_binary_bytes = @{
@@ -146,8 +142,8 @@ try {
       desktop = if (Test-Path "$bin\fcode-desktop.exe") { (Get-Item "$bin\fcode-desktop.exe").Length } else { $null }
     }
     internal = $micro
-    reproduction = "powershell -File scripts\bench-compare-windows.ps1"
-    notes = @("Windows process peak working set is reported per version/help probe in an isolated temp USERPROFILE.", "Competitors are measured live; absent tools are marked installed:false.")
+    reproduction = "powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-compare-windows.ps1 -BinDir target\release -OutPath benchmarks\results-windows.json"
+    notes = @("Windows process peak working set is reported per version/help probe in an isolated temp USERPROFILE.", "Competitors are measured live; absent tools are marked installed:false.", "Run on GitHub-hosted standard runners; no local hardware identifiers are recorded.")
   }
   $result | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 $out
   Write-Output "wrote $out"

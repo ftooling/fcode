@@ -6,7 +6,14 @@
 
 import { approvalMarkup } from "./approval";
 import { refreshWordmark, setActivity } from "./brand";
-import { renderBusyRow, renderMessageElement } from "./chat";
+import {
+  renderBusyRow,
+  renderMessageElement,
+  resetChatViewState,
+  setToolCardOpen,
+  setToolGroupOpen,
+} from "./chat";
+import type { MessageView } from "../state/types";
 import { renderAttachmentsMarkup, renderQueueMarkup } from "./composer";
 import { setMascotExpression } from "./mascot";
 import { projectTreeMarkup } from "./project-tree";
@@ -15,9 +22,9 @@ import { renderWelcomeMarkup } from "./welcome";
 import { startWorking, stopWorking, updateWorking } from "./working";
 import { bindArtifactsPanelEvents, extractArtifactsFromMarkdown, renderArtifactsPanel } from "./artifacts-panel";
 import { t } from "../i18n";
-import { escapeHtml, humanStatus, statusClass, workspaceName } from "../lib/format";
+import { displayWorkspacePath, escapeHtml, humanStatus, statusClass, workspaceName } from "../lib/format";
 import { activityForState, collapsedProjects, resolvedTheme, resolvedThemeId, state } from "../state/store";
-import type { PermissionMode } from "../state/types";
+import type { PermissionMode, UiState } from "../state/types";
 
 let toastTimer = 0;
 let inspectorReturnFocus: HTMLElement | null = null;
@@ -32,6 +39,43 @@ export function $<T extends HTMLElement = HTMLElement>(selector: string): T {
 
 function q<T extends HTMLElement = HTMLElement>(selector: string): T | null {
   return document.querySelector<T>(selector);
+}
+
+/**
+ * Human label for the active runtime environment: `WSL · <distro>`,
+ * `SSH · <alias>`, or `This Computer` for the local machine.
+ */
+export function activeEnvironmentLabel(source: Pick<UiState, "activeEnvironmentId" | "discoveredEnvironments"> = state): string {
+  const id = source.activeEnvironmentId;
+  const env = source.discoveredEnvironments.find((item) => item.id === id);
+  if (!env) {
+    if (!id || id === "local") return t("sidebar.thisComputer");
+    if (id.startsWith("wsl:")) return `${t("env.wsl")} · ${id.slice(4) || id}`;
+    if (id.startsWith("ssh:")) return `${t("env.ssh")} · ${id.slice(4) || id}`;
+    return id;
+  }
+  if (env.kind === "local") return t("sidebar.thisComputer");
+  if (env.kind === "wsl") {
+    return `${t("env.wsl")} · ${env.distro || env.name}`;
+  }
+  if (env.kind === "ssh") {
+    const target = env.name || [env.user, env.host].filter(Boolean).join("@") || t("env.ssh");
+    return `${t("env.ssh")} · ${target}`;
+  }
+  return `${env.kind} · ${env.name}`;
+}
+
+/** Composer placeholder that always reflects the current workspace. */
+export function composerPlaceholder(): string {
+  return t("composer.placeholder", { name: workspaceName(state.cwd) || "fcode" });
+}
+
+function updateEnvironmentLabels(): void {
+  const label = activeEnvironmentLabel(state);
+  const envEl = q<HTMLElement>("#environment");
+  if (envEl) envEl.textContent = state.daemonOnline ? label : t("sidebar.daemonOffline");
+  const envDeck = q<HTMLElement>("#environment-deck");
+  if (envDeck) envDeck.textContent = label;
 }
 
 export function toast(message: string): void {
@@ -97,18 +141,9 @@ export function applyLocaleToChrome(): void {
   }
   const cmdInput = document.querySelector<HTMLInputElement>("#command-input");
   if (cmdInput) cmdInput.placeholder = t("chrome.palettePlaceholder");
-  const envEl = document.querySelector<HTMLElement>("#environment");
-  if (envEl) {
-    envEl.textContent = state.daemonOnline
-      ? navigator.userAgent.includes("Windows")
-        ? t("sidebar.thisComputer")
-        : t("sidebar.local")
-      : t("sidebar.daemonOffline");
-  }
-  const envDeck = document.querySelector<HTMLElement>("#environment-deck");
-  if (envDeck) envDeck.textContent = navigator.userAgent.includes("Windows") ? t("sidebar.thisComputer") : t("sidebar.local");
+  updateEnvironmentLabels();
   const prompt = document.querySelector<HTMLTextAreaElement>("#prompt");
-  if (prompt) prompt.placeholder = t("composer.placeholder", { name: workspaceName(state.cwd) || "fcode" });
+  if (prompt) prompt.placeholder = composerPlaceholder();
   const hint = document.querySelector<HTMLElement>(".composer-hints .hint");
   if (hint) hint.textContent = t("composer.hintLine");
 }
@@ -128,9 +163,10 @@ export function setInspector(open: boolean): void {
 }
 
 export function renderWorkspaceTabs(): void {
-  $("#workspace-tabs").innerHTML = state.workspaces.slice(0, 4).map((e) =>
-    `<button class="workspace-tab ${e.path === state.cwd ? "active" : ""}" data-workspace="${escapeHtml(e.path)}" title="${escapeHtml(e.path)}" aria-label="${escapeHtml(e.pinned ? `${e.name} (pinned)` : e.name)}">${escapeHtml(e.name)}</button>`,
-  ).join("");
+  $("#workspace-tabs").innerHTML = state.workspaces.slice(0, 4).map((e) => {
+    const displayPath = displayWorkspacePath(e.path);
+    return `<button class="workspace-tab ${e.path === state.cwd ? "active" : ""}" data-workspace="${escapeHtml(e.path)}" title="${escapeHtml(displayPath)}" aria-label="${escapeHtml(e.pinned ? `${e.name} (pinned)` : e.name)}">${escapeHtml(e.name)}</button>`;
+  }).join("");
 }
 export function renderModelButton(): void {
   const model = state.model || t("chrome.chooseModel");
@@ -206,9 +242,126 @@ function renderInChatSwarmCard(): string {
   </details>`;
 }
 
+let chatScrollPinned = true;
+let chatListenersBound = false;
+let lastChatSession: string | null | undefined = undefined;
+
+/**
+ * Bind chat scroll anchoring and native `<details>` disclosure persistence.
+ * Disclosure state lives in the exported Sets in `chat.ts`; the DOM only
+ * reflects it, so streaming updates can never collapse an open tool group.
+ */
+function ensureChatListeners(chat: HTMLElement): void {
+  if (chatListenersBound) return;
+  chatListenersBound = true;
+  chat.addEventListener("scroll", () => {
+    const distance = chat.scrollHeight - chat.scrollTop - chat.clientHeight;
+    chatScrollPinned = distance <= 40;
+  }, { passive: true });
+  // `toggle` does not bubble, so capture it at the container.
+  chat.addEventListener("toggle", (event) => {
+    const target = event.target as HTMLElement | null;
+    if (!target || target.tagName !== "DETAILS") return;
+    const open = (target as HTMLDetailsElement).open || target.hasAttribute("open");
+    const groupKey = target.dataset?.toolGroupKey;
+    if (groupKey) setToolGroupOpen(groupKey, open);
+    const cardKey = target.dataset?.toolCardKey;
+    if (cardKey) setToolCardOpen(cardKey, open);
+  }, true);
+}
+
+function messageRenderSignature(message: MessageView): string {
+  const images = (message.images ?? []).map((image) => {
+    const payload = image.dataBase64 ?? image.src ?? "";
+    return [
+      image.name ?? "",
+      image.mimeType ?? "",
+      image.width ?? 0,
+      image.height ?? 0,
+      payload.length,
+      payload.slice(0, 24),
+      payload.slice(-24),
+    ];
+  });
+  return JSON.stringify([
+    message.role,
+    message.text,
+    message.reasoning ?? "",
+    message.model ?? "",
+    message.usage ?? "",
+    images,
+    message.tools.map((tool) => [
+      tool.callId,
+      tool.tool,
+      tool.target,
+      tool.ok ?? null,
+      tool.output,
+    ]),
+    state.locale,
+  ]);
+}
+
+interface DesiredChatNode {
+  key: string;
+  signature: string;
+  build: () => HTMLElement;
+}
+
+function reconcileChatInner(inner: HTMLElement, desired: DesiredChatNode[]): void {
+  const existing = new Map<string, HTMLElement>();
+  for (const child of Array.from(inner.children) as HTMLElement[]) {
+    const key = child.dataset.renderKey;
+    if (key) existing.set(key, child);
+  }
+  const desiredByKey = new Map(desired.map((entry) => [entry.key, entry]));
+  for (const [key, node] of existing) {
+    const entry = desiredByKey.get(key);
+    if (!entry || node.dataset.renderSignature !== entry.signature) {
+      node.remove();
+      existing.delete(key);
+    }
+  }
+  const finalNodes: HTMLElement[] = [];
+  for (const entry of desired) {
+    let node = existing.get(entry.key);
+    if (!node || !node.isConnected || node.dataset.renderSignature !== entry.signature) {
+      node = entry.build();
+      node.dataset.renderKey = entry.key;
+      node.dataset.renderSignature = entry.signature;
+    }
+    finalNodes.push(node);
+  }
+  for (let index = 0; index < finalNodes.length; index += 1) {
+    const node = finalNodes[index]!;
+    const current = inner.children[index] ?? null;
+    if (node !== current) inner.insertBefore(node, current);
+  }
+  while (inner.children.length > finalNodes.length) {
+    inner.lastElementChild?.remove();
+  }
+}
+
+function firstVisibleChatAnchor(chat: HTMLElement, inner: HTMLElement): { key: string; offset: number } | null {
+  const chatTop = chat.getBoundingClientRect().top;
+  for (const child of Array.from(inner.children) as HTMLElement[]) {
+    const key = child.dataset.renderKey;
+    if (!key) continue;
+    const rect = child.getBoundingClientRect();
+    if (rect.bottom > chatTop + 1) {
+      return { key, offset: rect.top - chatTop };
+    }
+  }
+  return null;
+}
+
 export function renderChat(): void {
   const chat = $("#chat");
-  const nearBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
+  ensureChatListeners(chat);
+  if (lastChatSession !== state.session) {
+    lastChatSession = state.session;
+    chatScrollPinned = true;
+    resetChatViewState();
+  }
   const summary = branchSummary();
   for (const msg of state.messages) {
     if (msg.role !== "assistant") continue;
@@ -220,6 +373,7 @@ export function renderChat(): void {
   const artifactsPill = q("#artifacts-pill");
   if (artifactsPill) artifactsPill.hidden = state.artifacts.length === 0;
   if (state.messages.length === 0) {
+    chatScrollPinned = true;
     const welcomeEl = chat.querySelector<HTMLElement>(".welcome");
     const existingKicker = welcomeEl?.querySelector<HTMLElement>(".welcome-kicker");
     if (welcomeEl && existingKicker && welcomeEl.dataset.locale === state.locale) {
@@ -230,15 +384,57 @@ export function renderChat(): void {
       if (rendered) rendered.dataset.locale = state.locale;
     }
   } else {
-    const inner = document.createElement("div");
-    inner.className = "chat-inner";
+    let inner = chat.querySelector<HTMLElement>(".chat-inner");
+    if (!inner) {
+      inner = document.createElement("div");
+      inner.className = "chat-inner";
+      chat.replaceChildren(inner);
+    }
+    const wasPinned = chatScrollPinned;
+    const anchor = wasPinned ? null : firstVisibleChatAnchor(chat, inner);
+    const desired: DesiredChatNode[] = [];
     const swarmCard = renderInChatSwarmCard();
-    if (swarmCard) inner.insertAdjacentHTML("beforeend", swarmCard);
-    for (const msg of state.messages) inner.appendChild(renderMessageElement(msg));
-    if (state.pending) inner.appendChild(renderBusyRow());
-    chat.replaceChildren(inner);
+    if (swarmCard) {
+      desired.push({
+        key: "swarm",
+        signature: swarmCard,
+        build: () => {
+          const template = document.createElement("template");
+          template.innerHTML = swarmCard.trim();
+          return (template.content.firstElementChild as HTMLElement | null) ?? document.createElement("div");
+        },
+      });
+    }
+    state.messages.forEach((message, index) => {
+      const key = `message:${index}`;
+      const signature = messageRenderSignature(message);
+      desired.push({
+        key,
+        signature,
+        build: () => renderMessageElement(message, key),
+      });
+    });
+    if (state.pending) {
+      desired.push({
+        key: "busy",
+        signature: `busy:${state.locale}`,
+        build: () => renderBusyRow(),
+      });
+    }
+    reconcileChatInner(inner, desired);
+    if (wasPinned) {
+      // Same-frame follow: direct scrollTop assignment avoids CSS smooth lag.
+      chat.scrollTop = chat.scrollHeight;
+    } else if (anchor) {
+      const anchorEl = Array.from(inner.children).find(
+        (child) => (child as HTMLElement).dataset.renderKey === anchor.key,
+      ) as HTMLElement | undefined;
+      if (anchorEl) {
+        const newOffset = anchorEl.getBoundingClientRect().top - chat.getBoundingClientRect().top;
+        chat.scrollTop += newOffset - anchor.offset;
+      }
+    }
   }
-  if (nearBottom) chat.scrollTop = chat.scrollHeight;
   $("#session-title").textContent = !state.session && state.title === "new session" ? t("chrome.newSessionLower") : state.title;
   const sessionLabel = $("#session-id");
   const ws = workspaceName(state.cwd).trim();
@@ -271,8 +467,15 @@ export function renderChat(): void {
   if (deckBranch) deckBranch.textContent = summary.deck;
   const topbarBranch = q("#topbar-branch");
   if (topbarBranch) { topbarBranch.textContent = summary.topbar; topbarBranch.hidden = summary.topbarHidden; }
-  $("#deck-workspace-name").textContent = workspaceName(state.cwd) || t("chrome.workspace");
-  $("#environment-deck").textContent = navigator.userAgent.includes("Windows") ? t("sidebar.thisComputer") : t("sidebar.local");
+  const deckWorkspace = q("#deck-workspace-name");
+  if (deckWorkspace) deckWorkspace.textContent = workspaceName(state.cwd) || t("chrome.workspace");
+  const workspaceNameEl = q("#workspace-name");
+  if (workspaceNameEl) workspaceNameEl.textContent = state.cwd ? workspaceName(state.cwd) : t("sidebar.chooseFolder");
+  const workspacePathEl = q("#workspace-path");
+  if (workspacePathEl) workspacePathEl.textContent = state.cwd ? displayWorkspacePath(state.cwd) : "";
+  updateEnvironmentLabels();
+  const prompt = q<HTMLTextAreaElement>("#prompt");
+  if (prompt) prompt.placeholder = composerPlaceholder();
   $("#approval-indicator").hidden = state.approval?.state !== "pending";
   renderModelButton();
   const attHtml = renderAttachmentsMarkup(state);

@@ -302,6 +302,7 @@ impl ChunkMerger {
                         tool_calls,
                         tool_call_id: None,
                         name: None,
+                        images: Vec::new(),
                     }),
                     finish_reason: partial.finish_reason,
                 })

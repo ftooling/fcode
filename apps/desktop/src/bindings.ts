@@ -124,6 +124,32 @@ async setWindowTitle(title: string) : Promise<Result<null, string>> {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * Read an image from the native OS clipboard and return it as a PNG data URL.
+ * 
+ * Clipboard access is best-effort: a missing clipboard, non-image content or
+ * a headless environment returns `None` instead of surfacing an error.
+ */
+async readClipboardImage() : Promise<Result<ClipboardImage | null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("read_clipboard_image") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Read a local image file (e.g. from native drag-and-drop) as a base64
+ * attachment without decoding it; PNG/GIF dimensions are parsed from headers.
+ */
+async readImagePath(path: string) : Promise<Result<ClipboardImage | null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("read_image_path", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -142,6 +168,7 @@ ptyOutput: "pty-output"
 
 /** user-defined types **/
 
+export type ClipboardImage = { name: string; mime_type: string; data_base64: string; width: number; height: number; size_bytes: number }
 export type PtyOutput = string
 
 /** tauri-specta globals **/

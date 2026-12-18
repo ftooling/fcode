@@ -4,44 +4,48 @@ Measured numbers and pinned protocol versions.
 
 ## Environment
 
-| Field | Value |
-|---|---|
-| Release | fcode v1.0.0 |
-| OS | Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 |
-| CPU | AMD Ryzen 5 3550H, 6 cores |
-| Memory | 7.8 GiB |
-| Rust | rustc 1.100.1 |
-| Date | 2026-12-17 |
+| Field | Ubuntu runner | Windows runner |
+|---|---|---|
+| Runner | `ubuntu-24.04` (GitHub-hosted) | `windows-latest` (GitHub-hosted) |
+| Platform | Linux x86_64 | Windows x64 |
+| Rust | rustc 1.100.1 | rustc 1.100.1 |
+| Date | 2026-12-18 | 2026-12-18 |
 
-Raw JSON: `benchmarks/results-v1.0.0.json` and `benchmarks/harness-bench-v1.0.0.json`. Reproduce with
-`scripts/bench-compare.sh`.
+Raw JSON: `benchmarks/results.json` and `benchmarks/harness-bench-v1.0.1.json`,
+recorded in CI
+[run 50351011986](https://github.com/ftooling/fcode/actions/runs/50351011986).
+Reproduce with `scripts/bench-compare.sh`.
 
-## Live competitor: opencode v2.5.1
+## Live competitor: opencode v2.6.4
 
-Installed on this exact host; `claude`, `codex`, `cline`, `continue`, `zed`, and
-`aider` were not installed and are marked `installed:false`.
+Installed on both runners in the same job; `claude`, `codex`, `cline`,
+`continue`, `zed`, and `aider` were not installed and are marked
+`installed:false`.
 
-| Warm command | fcode median | opencode median | fcode peak RSS | opencode peak RSS |
-|---|---:|---:|---:|---:|
-| `--version` | **3.39 ms** | 222.06 ms | **4.12 MB** | 88.04 MB |
-| `--help` | **3.21 ms** | 151.02 ms | **4.24 MB** | 88.03 MB |
+| Command | fcode median | opencode median |
+|---|---:|---:|
+| `--version` (Ubuntu, warm) | **1.36 ms** | 102.16 ms |
+| `--help` (Ubuntu, warm) | **1.35 ms** | 103.11 ms |
+| `--version` (Windows) | **7.15 ms** | 111.82 ms |
+| `--help` (Windows) | **7.11 ms** | 114.20 ms |
 
-Binary footprint: **22.1 MiB** vs **261.6 MiB**. p95, cold runs, and every
-sample are in the JSON.
+Peak RSS for the Ubuntu `--version` probe: **4.0 MiB** warm vs **88.9 MiB**.
+Binary footprint: **23.2 MB** (Ubuntu) / **17.0 MB** (Windows) vs **270.5 MB** /
+**272.6 MB**. Cold runs and every sample are in the JSON.
 
 ## fcode internal metrics
 
 | Metric | Measured |
 |---|---:|
-| Daemon RSS idle | 13.2 MiB |
-| Daemon RSS 10 sessions | 13.9 MiB |
-| Hash read 20k lines | 2.80 ms |
-| 200 atomic LINE#HASH edits | 48.96 ms |
-| Hash edit throughput | 4,085 edits/s |
-| Nucleo repo search | 84.2 ms |
-| MCP DuplexStream dispatch median | 0.77 ms |
-| Hybrid memory RRF k=60 median | 4.33 ms |
-| Hermes Harness-Bench | 7/7 (100.0%) |
+| Daemon RSS idle (Ubuntu) | 13.5 MiB |
+| Daemon RSS 10 sessions (Ubuntu) | 14.2 MiB |
+| Hash read 20k lines (Ubuntu / Windows) | 1.90 ms / 1.38 ms |
+| 200 atomic LINE#HASH edits (Ubuntu / Windows) | 4.83 ms / 4.18 ms |
+| Hash edit throughput (Ubuntu / Windows) | 41,443 / 47,826 edits/s |
+| Nucleo repo search (Ubuntu / Windows) | 28.27 ms / 1.27 ms |
+| MCP DuplexStream dispatch median | 0.44 ms |
+| Hybrid memory RRF k=60 median (1,000 events) | 2.94 ms |
+| Hermes Harness-Bench | 7/7 (100.0%) in 4.65 ms |
 
 Full methodology and caveats: [docs/BENCHMARKS.md](https://github.com/ftooling/fcode/blob/main/docs/BENCHMARKS.md).
 A micro-benchmark is evidence for the named path only; it is not a product-wide

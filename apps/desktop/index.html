@@ -49,10 +49,10 @@
         <div id="side-panel" class="side-panel" aria-label="Selected panel"></div>
 
         <div class="sidebar-footer">
-          <span class="env-pill"><span class="env-dot" id="daemon-dot"></span><span id="environment">This Computer</span></span>
+          <button type="button" id="environment-pill-sidebar" class="env-pill" title="Runtime environment" aria-label="Runtime environment" aria-haspopup="true"><span class="env-dot" id="daemon-dot"></span><span id="environment">This Computer</span></button>
           <span class="footer-actions">
             <button id="theme-toggle" class="icon-button small" title="Toggle Dark / Light" aria-label="Toggle theme">◐</button>
-            <span id="version">v1.0.0</span>
+            <span id="version">v1.0.1</span>
           </span>
         </div>
       </aside>
@@ -66,7 +66,9 @@
                 <div class="session-heading">
                   <div id="session-title" class="session-title">new session</div>
                   <div class="session-sub">
-                    <span id="session-id">no session</span>
+                    <button id="session-info-btn" type="button" class="session-id-button" title="Session info" aria-label="Session info" aria-haspopup="dialog" aria-expanded="false" aria-controls="session-info">
+                      <span id="session-id">no session</span>
+                    </button>
                     <span id="session-status" class="badge">idle</span>
                     <span id="topbar-branch" class="branch-chip subtle">main</span>
                   </div>
@@ -107,7 +109,7 @@
               </div>
               <div class="composer">
                 <div id="attachments" class="attachments" hidden></div>
-                <textarea id="prompt" rows="1" aria-label="Prompt" placeholder="Ask fcode to build, fix, research, or run a swarm…" spellcheck="false"></textarea>
+                <textarea id="prompt" rows="1" aria-label="Prompt" placeholder="" spellcheck="false"></textarea>
                 <div class="composer-bar">
                   <div class="composer-hints">
                     <button id="attach-button" class="ghost-button" title="Attach files or images">＋ Attach</button>
@@ -169,6 +171,7 @@
         <pre id="daemon-log" class="daemon-log" hidden></pre>
       </section>
 
+      <div id="session-info" class="popover session-info" role="dialog" aria-label="Session info" hidden></div>
       <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
       <div id="modal" class="modal" hidden><div class="modal-card" id="modal-card" role="dialog" aria-modal="true" aria-label="fcode dialog"></div></div>
       <div id="command-palette" class="command-palette" role="dialog" aria-modal="true" aria-label="Command palette" hidden>

@@ -7,7 +7,8 @@
 export function mockDaemon() {
   const params = new URLSearchParams(location.search);
   const scenario = params.get("scenario") ?? "welcome";
-  const cwd = "/workspace/fcode";
+  const cwd = scenario === "visuals" ? "/workspace/acme-api" : "/workspace/fcode";
+  const repoName = cwd.split("/").pop() ?? "fcode";
   const now = Date.now();
 
   // Settings survive a same-context reload exactly like the daemon's persisted
@@ -70,9 +71,9 @@ export function mockDaemon() {
       }));
 
   const rootRepo = {
-    name: "fcode",
-    path: "/workspace/fcode",
-    relative_path: "fcode",
+    name: repoName,
+    path: cwd,
+    relative_path: repoName,
     branch: "main",
     dirty: false,
     is_root: true,
@@ -90,6 +91,7 @@ export function mockDaemon() {
       }
     : { ok: true, is_root_git: true, count: 1, repos: [rootRepo] };
 
+  let activeEnvironmentId = "local";
   const environments = [
     { id: "local", name: "Local", detail: "This Computer", kind: "local", source: "local" },
     { id: "wsl:Ubuntu-24.04", name: "wsl:Ubuntu-24.04", kind: "wsl", distro: "Ubuntu-24.04", source: "wsl" },
@@ -98,12 +100,12 @@ export function mockDaemon() {
 
   const updateStatus = () => ({
     update_available: scenario === "update",
-    latest_version: scenario === "update" ? "v1.5.0" : "v1.0.0",
-    current_version: "1.0.0",
+    latest_version: scenario === "update" ? "v1.5.0" : "v1.0.1",
+    current_version: "1.0.1",
     status: scenario === "update" ? "update_available" : "up_to_date",
     notes_summary: scenario === "update"
       ? "v1.5.0 · faster artifact previews, richer multi-repo discovery, and safer approvals."
-      : "fcode v1.0.0 is the current release.",
+      : "fcode v1.0.1 is the current release.",
     release_url: scenario === "update" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : null,
     asset_name: scenario === "update" ? "fcode_1.5.0_x64-setup.exe" : null,
   });
@@ -153,12 +155,12 @@ export function mockDaemon() {
   });
 
   const bugReport = (title) => {
-    const safeTitle = String(title || "Bug report: fcode v1.0.0");
+    const safeTitle = String(title || "Bug report: fcode v1.0.1");
     const markdown = [
       `# ${safeTitle}`,
       "",
       "## Environment",
-      "- Version: 1.0.0",
+      "- Version: 1.0.1",
       "- Workspace: /home/<USER>/workspace/fcode",
       "- Runtime: desktop mock",
       "",
@@ -174,9 +176,9 @@ export function mockDaemon() {
   };
 
   const sessions = [
-    { id: "019b0000-0000-7000-8000-000000000001", title: "fcode", status: "idle", model: "mock-provider/mock-model-fast", last_seq: 9, cwd, updated_at: new Date(now - 120000).toISOString() },
-    { id: "019b0000-0000-7000-8000-000000000002", title: "terminal grid audit", status: "active", model: "mock-provider/mock-model-pro", last_seq: 4, cwd, updated_at: new Date(now - 3600000).toISOString() },
-    { id: "019b0000-0000-7000-8000-000000000003", title: "swarm · provider docs", status: "completed", model: "mock-provider/mock-model-pro", last_seq: 22, cwd, updated_at: new Date(now - 86400000).toISOString() },
+    { id: "019b0000-0000-7000-8000-000000000001", title: scenario === "visuals" ? "Add rate-limit middleware" : "fcode", status: "idle", model: "mock-provider/mock-model-fast", last_seq: 9, cwd, updated_at: new Date(now - 120000).toISOString() },
+    { id: "019b0000-0000-7000-8000-000000000002", title: scenario === "visuals" ? "Document API headers" : "terminal grid audit", status: "active", model: "mock-provider/mock-model-pro", last_seq: 4, cwd, updated_at: new Date(now - 3600000).toISOString() },
+    { id: "019b0000-0000-7000-8000-000000000003", title: scenario === "visuals" ? "swarm · release prep" : "swarm · provider docs", status: "completed", model: "mock-provider/mock-model-pro", last_seq: 22, cwd, updated_at: new Date(now - 86400000).toISOString() },
   ];
   const createdSession = {
     id: "019b0000-0000-7000-8000-000000000004",
@@ -234,6 +236,84 @@ export function mockDaemon() {
     markdownEvents.push({ seq: markdownSeq++, kind: { type: "tool_call_requested", data: { turn_id: "tm", call_id: callId, tool: "read_file", arguments: { path: file } } } });
     markdownEvents.push({ seq: markdownSeq++, kind: { type: "tool_call_completed", data: { call_id: callId, ok: true, output: `read ${file} (${index * 10} lines)` } } });
   }
+  const dogfoodingEvents = [
+    { seq: 1, kind: { type: "session_started", data: { cwd, model: "mock-provider/mock-model-fast", title: "Dogfooding tool groups" } } },
+    { seq: 2, kind: { type: "user_message", data: { text: "Fetch docs and check git status." } } },
+    { seq: 3, kind: { type: "assistant_message", data: { text: "Checking remote references and running checks.", model: "mock-provider/mock-model-fast", usage: { input_tokens: 1800, output_tokens: 460 } } } },
+  ];
+  let dogSeq = 4;
+  for (let index = 1; index <= 5; index += 1) {
+    const callId = `wf-${index}`;
+    const ok = index !== 2;
+    dogfoodingEvents.push({ seq: dogSeq++, kind: { type: "tool_call_requested", data: { turn_id: "td", call_id: callId, tool: "web_fetch", arguments: { url: `https://example.org/doc-${index}` } } } });
+    dogfoodingEvents.push({ seq: dogSeq++, kind: { type: "tool_call_completed", data: { call_id: callId, ok, output: ok ? `fetched doc-${index}` : "HTTP 404" } } });
+  }
+  for (let index = 1; index <= 3; index += 1) {
+    const callId = `rc-${index}`;
+    dogfoodingEvents.push({ seq: dogSeq++, kind: { type: "tool_call_requested", data: { turn_id: "td", call_id: callId, tool: "run_command", arguments: { program: "git", args: ["status", "--short"] } } } });
+    dogfoodingEvents.push({ seq: dogSeq++, kind: { type: "tool_call_completed", data: { call_id: callId, ok: true, output: "exit=0" } } });
+  }
+  // Same-model sync event (e.g. mode switch): must never produce a
+  // `model switched · X → X` system note.
+  dogfoodingEvents.push({ seq: dogSeq++, kind: { type: "model_changed", data: { from: "mock-provider/mock-model-fast", to: "mock-provider/mock-model-fast" } } });
+  const acmeMarkdown = [
+    "## Rate limiting plan for `acme-api`",
+    "",
+    "I added a token-bucket limiter and documented the response headers.",
+    "",
+    "| Route | Limit | Window |",
+    "| --- | --- | --- |",
+    "| `GET /v1/orders` | 120 req | 60 s |",
+    "| `POST /v1/orders` | 30 req | 60 s |",
+    "| `GET /healthz` | unlimited | — |",
+    "",
+    "```ts",
+    "export function rateLimit({ capacity, refillPerSecond }: LimitOptions) {",
+    "  const buckets = new Map<string, Bucket>();",
+    "  return (key: string) => takeToken(buckets, key, capacity, refillPerSecond);",
+    "}",
+    "```",
+    "",
+    "Remaining work: add the deploy check once the rollout window is confirmed.",
+  ].join("\n");
+  const acmeEvents = [
+    { seq: 1, kind: { type: "session_started", data: { cwd, model: "mock-provider/mock-model-fast", title: "Add rate-limit middleware" } } },
+    { seq: 2, kind: { type: "user_message", data: { text: "Add a per-IP rate limiter to acme-api and document the headers." } } },
+    { seq: 3, kind: { type: "assistant_message", data: { text: "I will inspect the request pipeline and middleware stack first.", reasoning: "Locate the Express app setup and existing response headers.", model: "mock-provider/mock-model-fast", usage: { input_tokens: 620, output_tokens: 140 } } } },
+  ];
+  let acmeSeq = 4;
+  for (const [tool, target] of [
+    ["read_file", "src/server.ts"],
+    ["read_file", "src/routes/orders.ts"],
+    ["search", "middleware"],
+    ["list_dir", "src/middleware"],
+  ]) {
+    const callId = `acme-${acmeSeq}`;
+    acmeEvents.push({ seq: acmeSeq++, kind: { type: "tool_call_requested", data: { turn_id: "ta", call_id: callId, tool, arguments: tool === "search" ? { query: "middleware" } : { path: target } } } });
+    acmeEvents.push({ seq: acmeSeq++, kind: { type: "tool_call_completed", data: { call_id: callId, ok: true, output: `ok ${target}` } } });
+  }
+  for (const program of [["npm", ["test"]], ["npm", ["run", "lint"]]]) {
+    const callId = `acme-cmd-${acmeSeq}`;
+    acmeEvents.push({ seq: acmeSeq++, kind: { type: "tool_call_requested", data: { turn_id: "ta", call_id: callId, tool: "run_command", arguments: { program: program[0], args: program[1] } } } });
+    acmeEvents.push({ seq: acmeSeq++, kind: { type: "tool_call_completed", data: { call_id: callId, ok: true, output: "passed" } } });
+  }
+  acmeEvents.push({ seq: acmeSeq++, kind: { type: "assistant_message", data: { text: acmeMarkdown, reasoning: "Wire the limiter into the app, add headers, then verify the checks.", model: "mock-provider/mock-model-fast", usage: { input_tokens: 1480, output_tokens: 420 } } } });
+  const longChatEvents = [{ seq: 1, kind: { type: "session_started", data: { cwd, model: "mock-provider/mock-model-fast", title: "Long scroll transcript" } } }];
+  let longSeq = 2;
+  for (let index = 1; index <= 18; index += 1) {
+    longChatEvents.push({ seq: longSeq++, kind: { type: "user_message", data: { text: `Long transcript prompt ${index}` } } });
+    longChatEvents.push({
+      seq: longSeq++,
+      kind: {
+        type: "assistant_message",
+        data: {
+          text: `Long transcript reply ${index}. This paragraph deliberately spans enough lines to make the conversation scroll vertically across viewports.`,
+          model: "mock-provider/mock-model-fast",
+          usage: { input_tokens: 40 + index, output_tokens: 20 + index },
+        },
+      },
+    });
+  }
   const swarmEvents = [
     { seq: 1, kind: { type: "run_started", data: { goal: "Harden the approval path", cwd } } },
     { seq: 2, kind: { type: "agent_spawned", data: { agent_id: "a1", role: "orchestrator", model: "fcode/swarm", parent: null } } },
@@ -250,7 +330,7 @@ export function mockDaemon() {
   ];
   const swarm = {
     id: "019b0000-0000-7000-8000-0000000000bb",
-    goal: "Harden the approval path",
+    goal: scenario === "visuals" ? "Harden acme-api rate limiting" : "Harden the approval path",
     status: "running",
     agents: [
       { id: "a1", role: "orchestrator", state: "running", ok: true },
@@ -264,10 +344,28 @@ export function mockDaemon() {
     ? [...chatEvents.slice(0, 3), approvalEvent]
     : scenario === "markdown"
       ? markdownEvents
-      : scenario === "chat" || scenario === "swarm" ? chatEvents : [];
+      : scenario === "dogfooding"
+        ? dogfoodingEvents
+        : scenario === "longchat"
+          ? longChatEvents
+          : scenario === "visuals"
+            ? acmeEvents
+            : scenario === "chat" || scenario === "swarm" ? chatEvents : [];
+  const runtimeEvents = new Map();
+  const baseEventsFor = (sessionId) => {
+    if (sessionId === sessions[0].id) return sessionEvents;
+    return [];
+  };
+  const eventsFor = (sessionId) => [...baseEventsFor(sessionId), ...(runtimeEvents.get(sessionId) ?? [])];
+  const pushRuntimeEvent = (sessionId, kind) => {
+    const events = runtimeEvents.get(sessionId) ?? [];
+    const seq = baseEventsFor(sessionId).length + events.length + 1;
+    events.push({ seq, kind });
+    runtimeEvents.set(sessionId, events);
+  };
   const summary = {
     id: sessions[0].id,
-    title: scenario === "markdown" ? "Markdown & tool groups" : scenario === "chat" || scenario === "approval" || scenario === "swarm" ? "Harden approvals" : "fcode",
+    title: scenario === "markdown" ? "Markdown & tool groups" : scenario === "dogfooding" ? "Dogfooding tool groups" : scenario === "longchat" ? "Long scroll transcript" : scenario === "visuals" ? "Add rate-limit middleware" : scenario === "chat" || scenario === "approval" || scenario === "swarm" ? "Harden approvals" : "fcode",
     status: scenario === "approval" ? "awaiting_approval" : "idle",
     model: "mock-provider/mock-model-fast",
     cwd,
@@ -289,7 +387,7 @@ export function mockDaemon() {
     {
       id: "builtin:swarm",
       name: "swarm",
-      version: "1.0.0",
+      version: "1.0.1",
       enabled: true,
       builtin: true,
       description: "Built-in /swarm multi-agent coordinator skill",
@@ -312,18 +410,25 @@ export function mockDaemon() {
     ] },
     "/api/v1/presets": { presets: [] },
     "/api/v1/sessions": { sessions },
-    "/api/v1/schedules": { jobs: [] },
+    "/api/v1/schedules": {
+      jobs: scenario === "visuals"
+        ? [
+            { id: "acme-nightly-deps", title: "Nightly dependency audit", cron: "0 2 * * *", human_schedule: "Every night at 02:00", prompt: "Audit acme-api dependencies and open a summary issue for notable updates.", cwd, model: "mock-provider/mock-model-fast", enabled: true },
+            { id: "acme-release-notes", title: "Release notes draft", cron: "0 16 * * 5", human_schedule: "Fridays at 16:00", prompt: "Draft release notes from merged acme-api pull requests and summarize checks.", cwd, model: "mock-provider/mock-model-fast", enabled: false },
+          ]
+        : [],
+    },
     "/api/v1/memory": { items: [] },
     "/api/v1/extensions": {
-      plugins: [{ id: "builtin:swarm", name: "swarm", version: "1.0.0", enabled: true, builtin: true, description: "Built-in /swarm multi-agent coordinator skill", commands: ["swarm"] }],
+      plugins: [{ id: "builtin:swarm", name: "swarm", version: "1.0.1", enabled: true, builtin: true, description: "Built-in /swarm multi-agent coordinator skill", commands: ["swarm"] }],
       skills: [{ name: "swarm", description: "Parallel subagent orchestration (/swarm)", builtin: true, path: "builtin://swarm" }],
       connectors: [{ name: "github", description: "Repository issues and pull requests", credential_env: "GITHUB_TOKEN" }],
     },
     "/api/v1/plugins": {
-      plugins: [{ id: "builtin:swarm", name: "swarm", version: "1.0.0", enabled: true, builtin: true, description: "Built-in /swarm multi-agent coordinator skill", commands: ["swarm"] }],
+      plugins: [{ id: "builtin:swarm", name: "swarm", version: "1.0.1", enabled: true, builtin: true, description: "Built-in /swarm multi-agent coordinator skill", commands: ["swarm"] }],
       skills: [{ name: "swarm", description: "Parallel subagent orchestration (/swarm)", builtin: true, path: "builtin://swarm" }],
     },
-    "/api/v1/swarms": { runs: scenario === "swarm" ? [{ id: swarm.id, goal: swarm.goal, status: swarm.status, agents: swarm.agents, event_count: swarm.events.length }] : [] },
+    "/api/v1/swarms": { runs: scenario === "swarm" || scenario === "visuals" ? [{ id: swarm.id, goal: swarm.goal, status: swarm.status, agents: swarm.agents, event_count: swarm.events.length }] : [] },
     [`/api/v1/swarms/${swarm.id}`]: swarm,
     [`/api/v1/sessions/${sessions[0].id}`]: { session: { summary }, events: sessionEvents },
     [`/api/v1/sessions/${sessions[0].id}/events?after_seq=0&limit=200`]: { events: sessionEvents },
@@ -331,7 +436,7 @@ export function mockDaemon() {
   };
   const invoke = async (command, args = {}) => {
     if (command === "daemon_health") return "ok";
-    if (command === "workspace_info") return JSON.stringify({ cwd, branch: "main", daemon: "http://127.0.0.1:8899", version: "1.0.0" });
+    if (command === "workspace_info") return JSON.stringify({ cwd, branch: "main", daemon: "http://127.0.0.1:8899", version: "1.0.1" });
     if (command === "set_workspace") return JSON.stringify({ cwd: args.path ?? cwd, branch: "main" });
     if (command === "daemon_get") {
       const path = String(args.path ?? "");
@@ -339,6 +444,32 @@ export function mockDaemon() {
       if (bare === "/api/v1/settings") return JSON.stringify(settings);
       if (bare === "/api/v1/git/repos") return JSON.stringify(gitRepos);
       if (bare === "/api/v1/environments") return JSON.stringify({ environments });
+      if (bare === "/api/v1/environments/active") {
+        return JSON.stringify({
+          id: activeEnvironmentId,
+          environment: environments.find((item) => item.id === activeEnvironmentId) ?? null,
+        });
+      }
+      if (bare === "/api/v1/environments/browse") {
+        const q = new URLSearchParams(path.split("?")[1] ?? "");
+        const envId = q.get("env") || activeEnvironmentId;
+        const requested = q.get("path") || "/home/dev";
+        return JSON.stringify({
+          env: envId,
+          cwd: requested,
+          parent: "/home",
+          entries: [
+            { name: "fcode", path: `${requested.replace(/\/$/, "")}/fcode`, kind: "dir" },
+            { name: "websites", path: `${requested.replace(/\/$/, "")}/websites`, kind: "dir" },
+          ],
+        });
+      }
+      const eventsMatch = /^\/api\/v1\/sessions\/([^/]+)\/events$/.exec(bare);
+      if (eventsMatch) {
+        const sid = decodeURIComponent(eventsMatch[1] ?? "");
+        const after = Number(new URLSearchParams(path.split("?")[1] ?? "").get("after_seq") ?? 0);
+        return JSON.stringify({ events: eventsFor(sid).filter((event) => Number(event.seq ?? 0) > after) });
+      }
       if (bare === "/api/v1/update/status") return JSON.stringify(updateStatus());
       if (bare === "/api/v1/telemetry/diagnostics") return JSON.stringify({ ok: true, diagnostics_enabled: settings.diagnostics_enabled });
       if (bare === "/api/v1/telemetry/summary") return JSON.stringify(telemetrySummary);
@@ -400,10 +531,32 @@ export function mockDaemon() {
       if (bare.endsWith("/approvals")) {
         return JSON.stringify({ ok: true, approval_id: body.approval_id ?? null, decision: body.decision ?? null });
       }
+      if (/^\/api\/v1\/sessions\/[^/]+\/cancel$/.test(bare)) {
+        return JSON.stringify({ cancelled: true });
+      }
       if (bare.includes("/prompt")) {
+        const promptMatch = /^\/api\/v1\/sessions\/([^/]+)\/prompt$/.exec(bare);
+        const sid = promptMatch ? decodeURIComponent(promptMatch[1] ?? "") : sessions[0].id;
+        const promptText = String(body.text ?? "");
         if (scenario === "slow") await new Promise((resolve) => setTimeout(resolve, 2500));
+        pushRuntimeEvent(sid, { type: "user_message", data: { text: promptText } });
+        pushRuntimeEvent(sid, {
+          type: "assistant_message",
+          data: { text: "done", model: "mock-provider/mock-model-fast", usage: { input_tokens: 10, output_tokens: 5 } },
+        });
         if (scenario === "approval") return JSON.stringify({ turnId: "t2", stop: "completed", assistantText: "approved" });
         return JSON.stringify({ turnId: "t1", stop: "completed", assistantText: "done" });
+      }
+      if (bare === "/api/v1/environments/active") {
+        activeEnvironmentId = String(body.id ?? body.environment_id ?? body.env ?? "local");
+        return JSON.stringify({
+          id: activeEnvironmentId,
+          environment: environments.find((item) => item.id === activeEnvironmentId) ?? null,
+        });
+      }
+      if (/^\/api\/v1\/sessions\/[^/]+\/environment$/.test(bare)) {
+        const envId = String(body.environment_id ?? body.id ?? body.env ?? "local");
+        return JSON.stringify({ ok: true, environment_id: envId });
       }
       if (bare === "/api/v1/update/apply") {
         window.__FCODE_UPDATE_APPLIES = Number(window.__FCODE_UPDATE_APPLIES ?? 0) + 1;
@@ -476,6 +629,14 @@ export function mockDaemon() {
     if (command === "plugin:event|listen") return 0;
     if (command === "plugin:event|unlisten") return null;
     return JSON.stringify({});
+  };
+  window.__fcodeMock = {
+    pushEvent(sessionId, kind) {
+      pushRuntimeEvent(sessionId, kind);
+    },
+    eventsFor(sessionId) {
+      return eventsFor(sessionId);
+    },
   };
   window.__TAURI_INTERNALS__ = {
     invoke,

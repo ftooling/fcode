@@ -1,6 +1,6 @@
 # MCP and ACP
 
-Status: v1.0.0.
+Status: v1.0.1.
 
 ---
 
@@ -92,7 +92,7 @@ store through `/api/v1/mcp`.
 
 ### Runtime boundary
 
-v1.0.0 ships the MCP **server**, native presets, schema lock, SSRF guard, bridge
+v1.0.1 ships the MCP **server**, native presets, schema lock, SSRF guard, bridge
 contract, and management surface. The daemon's default agent tool loop still uses
 the native `fcode-tools` set. External MCP tool invocation from inside a provider
 turn is not shipped. See `docs/ROADMAP.md`.

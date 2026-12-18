@@ -1,11 +1,22 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+﻿# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
 $ErrorActionPreference = "Stop"
 $bin = "C:\fcode-runtime\bin"
 $shots = "C:\fcode-runtime\screenshots"
 $logs = "C:\fcode-runtime\logs"
+$visualProfile = Join-Path $logs "visual-profile"
 $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
-New-Item -ItemType Directory -Force -Path $shots,$logs | Out-Null
+New-Item -ItemType Directory -Force -Path $shots,$logs,$visualProfile | Out-Null
+
+$origFcodeHome = $env:FCODE_HOME
+$origFcodeData = $env:FCODE_DATA_DIR
+$origFcodeConfig = $env:FCODE_CONFIG_DIR
+$origWebViewProfile = $env:WEBVIEW2_USER_DATA_FOLDER
+$env:FCODE_HOME = Join-Path $visualProfile "home"
+$env:FCODE_DATA_DIR = Join-Path $visualProfile "data"
+$env:FCODE_CONFIG_DIR = Join-Path $visualProfile "config"
+$env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $visualProfile "webview2"
+New-Item -ItemType Directory -Force -Path $env:FCODE_HOME,$env:FCODE_DATA_DIR,$env:FCODE_CONFIG_DIR,$env:WEBVIEW2_USER_DATA_FOLDER | Out-Null
 Get-Process fcode-desktop,fcode-tui -ErrorAction SilentlyContinue | Stop-Process -Force
 Get-Process WindowsTerminal -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 1
@@ -51,6 +62,11 @@ public class WinSize {
   Stop-Process -Id $tui.Id -Force -ErrorAction SilentlyContinue
 } finally {
   Pop-Location
+  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
+  $env:FCODE_HOME = $origFcodeHome
+  $env:FCODE_DATA_DIR = $origFcodeData
+  $env:FCODE_CONFIG_DIR = $origFcodeConfig
+  $env:WEBVIEW2_USER_DATA_FOLDER = $origWebViewProfile
   Stop-Process -Id $desktop.Id -Force -ErrorAction SilentlyContinue
   if ($daemon) { Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue }
 }

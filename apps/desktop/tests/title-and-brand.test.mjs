@@ -117,6 +117,15 @@ test("computeWindowTitle: workspace only shows `<workspace> — fcode`", () => {
   assert.equal(titleFor("yeni oturum", WEBSITES), "Websites — fcode");
 });
 
+test("computeWindowTitle: an fcode workspace never doubles the product name", () => {
+  const FCODE_WORKSPACE = "/workspace/fcode";
+  assert.equal(titleFor("", FCODE_WORKSPACE), "fcode");
+  assert.equal(titleFor("new session", FCODE_WORKSPACE), "fcode");
+  assert.equal(titleFor("fcode", FCODE_WORKSPACE), "fcode");
+  assert.equal(titleFor("FCODE", FCODE_WORKSPACE), "fcode");
+  assert.equal(titleFor("Fix login", FCODE_WORKSPACE), "Fix login — fcode");
+});
+
 test("computeWindowTitle: legacy `desktop · ` prefix is stripped, never duplicated", () => {
   assert.equal(titleFor("desktop · Websites", WEBSITES), "Websites — fcode");
   assert.equal(titleFor("desktop·websites", WEBSITES), "Websites — fcode");

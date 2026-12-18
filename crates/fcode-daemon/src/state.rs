@@ -14,6 +14,7 @@ use fcode_swarm::SwarmHub;
 
 use crate::approval::ApprovalBroker;
 use crate::checkpoints::CheckpointStore;
+use crate::environments::EnvironmentRegistry;
 use crate::permission::PermissionRegistry;
 use crate::provider_backend::ProviderBackend;
 use crate::provider_pool::ProviderPoolRegistry;
@@ -42,6 +43,8 @@ pub struct DaemonState {
     pub permissions: Arc<PermissionRegistry>,
     /// Pending interactive approvals.
     pub approvals: Arc<ApprovalBroker>,
+    /// Active and per-session execution environment selection.
+    pub environments: Arc<EnvironmentRegistry>,
 }
 
 impl DaemonState {
@@ -64,6 +67,7 @@ impl DaemonState {
             checkpoints: None,
             permissions: Arc::new(PermissionRegistry::new()),
             approvals: ApprovalBroker::new(),
+            environments: Arc::new(EnvironmentRegistry::new()),
         }
     }
 
@@ -127,6 +131,13 @@ impl DaemonState {
     #[must_use]
     pub fn with_approvals(mut self, broker: Arc<ApprovalBroker>) -> Self {
         self.approvals = broker;
+        self
+    }
+
+    /// Attach the shared execution environment registry.
+    #[must_use]
+    pub fn with_environments(mut self, environments: Arc<EnvironmentRegistry>) -> Self {
+        self.environments = environments;
         self
     }
 }

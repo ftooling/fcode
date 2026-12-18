@@ -6,7 +6,7 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 
@@ -1268,6 +1268,111 @@ impl AppState {
                     .title(format!(
                         " {} · {} ",
                         self.t().telemetry_title,
+                        if is_tr { "Esc kapat" } else { "Esc close" }
+                    ))
+                    .border_style(Style::default().fg(ACCENT)),
+            )
+            .wrap(Wrap { trim: false })
+            .render(rect, buffer);
+    }
+
+    /// `/session` identity card: id, environment, clean workspace, provider,
+    /// token breakdown, the exact resume command, and the `/copy` hint.
+    pub fn render_session_info(&self, area: Rect, buffer: &mut Buffer) {
+        let is_tr = matches!(self.locale, crate::i18n::Locale::Tr);
+        let rect = self.overlay(area, 17, buffer);
+        let inner = usize::from(rect.width).saturating_sub(6);
+        let id = self
+            .session
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or("(draft · no session yet)");
+        let provider = self
+            .model
+            .split_once('/')
+            .map_or("none", |(provider, _)| provider);
+        let branch = if self.branch.trim().is_empty() {
+            "-"
+        } else {
+            self.branch.as_str()
+        };
+        let value = |text: String, color: Color| Span::styled(text, Style::default().fg(color));
+        let rows = [
+            ("ID", id.to_string(), ACCENT),
+            ("Environment", self.environment_badge(), SUCCESS),
+            (
+                "Workspace",
+                crate::app::render::clean_remote_path(&self.workspace),
+                TEXT,
+            ),
+            ("Branch", branch.to_string(), PURPLE),
+            ("Provider", provider.to_string(), TEXT),
+            ("Model", self.model.clone(), TEXT),
+            (
+                "Tokens",
+                format!(
+                    "{} in · {} out · {} total",
+                    self.tokens_in,
+                    self.tokens_out,
+                    self.tokens_in.saturating_add(self.tokens_out)
+                ),
+                WARNING,
+            ),
+        ];
+        let mut lines = Vec::new();
+        for (name, text, color) in rows {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {name:<11}"), Style::default().fg(MUTED)),
+                value(truncate(&text, inner.saturating_sub(12)), color),
+            ]));
+        }
+        lines.push(Line::from(""));
+        if self
+            .session
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            lines.push(Line::from(vec![
+                Span::styled("  Resume     ", Style::default().fg(MUTED)),
+                value(
+                    truncate(&format!("fcode --resume {id}"), inner.saturating_sub(12)),
+                    ACCENT,
+                ),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled("  Resume     ", Style::default().fg(MUTED)),
+                value("send a prompt to create a session".to_string(), BORDER),
+            ]));
+        }
+        lines.push(Line::from(vec![
+            Span::styled("  Copy       ", Style::default().fg(MUTED)),
+            value(
+                if is_tr {
+                    "/copy son asistan yanıtını panoya kopyalar"
+                } else {
+                    "/copy copies the latest assistant reply (or transcript)"
+                }
+                .to_string(),
+                TEXT,
+            ),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            if is_tr {
+                " Esc kapat · /copy panoya kopyala "
+            } else {
+                " Esc close · /copy copies the transcript "
+            },
+            Style::default().fg(BORDER),
+        )));
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(
+                        " {} · {} ",
+                        if is_tr { "Oturum" } else { "Session" },
                         if is_tr { "Esc kapat" } else { "Esc close" }
                     ))
                     .border_style(Style::default().fg(ACCENT)),

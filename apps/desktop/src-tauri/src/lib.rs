@@ -29,6 +29,41 @@ const DAEMON_URL: &str = "http://127.0.0.1:8899";
 #[derive(Debug, Clone, serde::Serialize, Deserialize, Type, tauri_specta::Event)]
 struct PtyOutput(String);
 
+#[derive(Debug, Clone, serde::Serialize, Deserialize, Type)]
+struct ClipboardImage {
+    name: String,
+    mime_type: String,
+    data_base64: String,
+    width: u32,
+    height: u32,
+    size_bytes: u32,
+}
+
+/// Encode bytes as standard base64 without pulling an extra runtime crate.
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let first = chunk[0];
+        let second = *chunk.get(1).unwrap_or(&0);
+        let third = *chunk.get(2).unwrap_or(&0);
+        output.push(TABLE[(first >> 2) as usize] as char);
+        output.push(TABLE[(((first & 0b11) << 4) | (second >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            output.push(TABLE[(((second & 0b1111) << 2) | (third >> 6)) as usize] as char);
+        } else {
+            output.push('=');
+        }
+        if chunk.len() > 2 {
+            output.push(TABLE[(third & 0b11_1111) as usize] as char);
+        } else {
+            output.push('=');
+        }
+    }
+    output
+}
+
 struct PtyState {
     _master: Box<dyn portable_pty::MasterPty + Send>,
     child: Box<dyn Child + Send>,
@@ -727,6 +762,147 @@ fn set_window_title(app: AppHandle, title: String) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Repack RGBA pixels into contiguous `width * 4` rows. Accepts tightly packed
+/// buffers and row-padded buffers whose length is a multiple of `height`.
+fn pack_clipboard_rgba(width: usize, height: usize, bytes: &[u8]) -> Option<Vec<u8>> {
+    let row_bytes = width.checked_mul(4)?;
+    let expected = row_bytes.checked_mul(height)?;
+    if bytes.len() == expected {
+        return Some(bytes.to_vec());
+    }
+    if height == 0 || bytes.len() % height != 0 {
+        return None;
+    }
+    let stride = bytes.len() / height;
+    if stride < row_bytes {
+        return None;
+    }
+    let mut packed = Vec::with_capacity(expected);
+    for row in 0..height {
+        let start = row.checked_mul(stride)?;
+        let end = start.checked_add(row_bytes)?;
+        let source = bytes.get(start..end)?;
+        packed.extend_from_slice(source);
+    }
+    Some(packed)
+}
+
+/// Read an image from the native OS clipboard and return it as a PNG data URL.
+///
+/// Clipboard access is best-effort: a missing clipboard, non-image content or
+/// a headless environment returns `None` instead of surfacing an error.
+#[tauri::command]
+#[specta::specta]
+fn read_clipboard_image() -> Result<Option<ClipboardImage>, String> {
+    let mut clipboard = match arboard::Clipboard::new() {
+        Ok(clipboard) => clipboard,
+        Err(_) => return Ok(None),
+    };
+    let image = match clipboard.get_image() {
+        Ok(image) => image,
+        Err(_) => return Ok(None),
+    };
+    let width = u32::try_from(image.width).map_err(|error| error.to_string())?;
+    let height = u32::try_from(image.height).map_err(|error| error.to_string())?;
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        eprintln!("fcode clipboard image rejected: dimensions {width}x{height} exceed limits");
+        return Ok(None);
+    }
+    // arboard's Windows backends return tightly packed RGBA, but some
+    // clipboard providers hand back DIB rows padded to a wider stride. Repack
+    // row-by-row instead of rejecting a valid screenshot; fail closed when the
+    // byte length cannot describe a full RGBA image.
+    let packed = match pack_clipboard_rgba(width as usize, height as usize, image.bytes.as_ref()) {
+        Some(bytes) => bytes,
+        None => {
+            eprintln!(
+                "fcode clipboard image rejected: {} bytes do not match {}x{} RGBA",
+                image.bytes.len(),
+                width,
+                height
+            );
+            return Ok(None);
+        }
+    };
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|error| format!("clipboard PNG header: {error}"))?;
+        writer
+            .write_image_data(&packed)
+            .map_err(|error| format!("clipboard PNG encode: {error}"))?;
+    }
+    if png_bytes.len() > 8 * 1024 * 1024 {
+        return Err("clipboard image exceeds the 8 MiB attachment limit".to_string());
+    }
+    let size_bytes = u32::try_from(png_bytes.len()).unwrap_or(u32::MAX);
+    Ok(Some(ClipboardImage {
+        name: format!("clipboard-{width}x{height}.png"),
+        mime_type: "image/png".to_string(),
+        data_base64: base64_encode(&png_bytes),
+        width,
+        height,
+        size_bytes,
+    }))
+}
+
+/// Read a local image file (e.g. from native drag-and-drop) as a base64
+/// attachment without decoding it; PNG/GIF dimensions are parsed from headers.
+#[tauri::command]
+#[specta::specta]
+fn read_image_path(path: String) -> Result<Option<ClipboardImage>, String> {
+    let path = std::path::PathBuf::from(path);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(None),
+    };
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err("image exceeds the 8 MiB attachment limit".to_string());
+    }
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime_type = match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => return Ok(None),
+    };
+    let mut width = 0u32;
+    let mut height = 0u32;
+    if mime_type == "image/png" && bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    } else if mime_type == "image/gif"
+        && bytes.len() >= 10
+        && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
+    {
+        width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    }
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("image")
+        .to_string();
+    let size_bytes = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    Ok(Some(ClipboardImage {
+        name,
+        mime_type: mime_type.to_string(),
+        data_base64: base64_encode(&bytes),
+        width,
+        height,
+        size_bytes,
+    }))
+}
+
 #[tauri::command]
 #[specta::specta]
 fn spawn_shell(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
@@ -1107,7 +1283,9 @@ fn specta_builder() -> Builder<tauri::Wry> {
             add_custom_provider,
             clone_repo,
             create_worktree,
-            set_window_title
+            set_window_title,
+            read_clipboard_image,
+            read_image_path
         ])
         .events(collect_events![PtyOutput])
 }
@@ -1334,5 +1512,31 @@ mod tests {
         let text = serde_json::to_string(&saved).expect("serialize window bounds");
         let parsed: WindowBoundsState = serde_json::from_str(&text).expect("deserialize window bounds");
         assert_eq!(parsed, saved);
+    }
+
+    #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn pack_clipboard_rgba_accepts_tight_and_padded_rows() {
+        let tight = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(pack_clipboard_rgba(2, 1, &tight), Some(tight));
+        // Two rows of 2 RGBA pixels (8 bytes) padded to a 12-byte stride.
+        let padded = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9,
+            10, 11, 12, 13, 14, 15, 16, 17, 9, 9, 9, 9,
+        ];
+        assert_eq!(
+            pack_clipboard_rgba(2, 2, &padded),
+            Some(vec![1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17])
+        );
+        assert_eq!(pack_clipboard_rgba(4, 2, &tight), None);
+        assert_eq!(pack_clipboard_rgba(0, 0, &[]), Some(Vec::new()));
     }
 }

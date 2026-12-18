@@ -1,0 +1,89 @@
+name: Visuals
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "apps/desktop/**"
+      - "crates/fcode-tui/**"
+      - "scripts/visuals/**"
+      - "assets/demo/**"
+      - ".github/workflows/visuals.yml"
+  release:
+    types: [published]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  visuals:
+    name: Neutral Desktop + TUI visuals
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_TOOLCHAIN: "stable"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Enable pnpm
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.15.0 --activate
+          node --version
+          pnpm --version
+
+      - name: Build Desktop bundle
+        run: |
+          pnpm --dir apps/desktop install --frozen-lockfile
+          pnpm --dir apps/desktop build
+
+      - name: Capture neutral Desktop screenshots
+        run: node scripts/visuals/desktop-visuals.mjs visuals/desktop
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Build TUI and daemon
+        run: cargo build --release -p fcode-cli -p fcode-tui
+
+      - name: Install VHS and ffmpeg
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg imagemagick
+          curl -fsSL "https://github.com/charmbracelet/vhs/releases/download/v2.0.1/vhs_2.0.1_Linux_x86_64.tar.gz" -o "$RUNNER_TEMP/vhs.tar.gz"
+          echo "3924d3e9fc9ae84704171475c4bc3d139a22b292025ed9d1c26dca1bd73ae9f2  $RUNNER_TEMP/vhs.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/vhs"
+          tar -xzf "$RUNNER_TEMP/vhs.tar.gz" -C "$RUNNER_TEMP/vhs"
+          sudo install -m 0755 "$RUNNER_TEMP/vhs/vhs_2.0.1_Linux_x86_64/vhs" /usr/local/bin/vhs
+          vhs --version
+
+      - name: Capture neutral TUI screenshots
+        run: bash scripts/visuals/tui-visuals.sh visuals/tui
+
+      - name: Validate generated PNGs
+        run: bash scripts/visuals/check-visuals.sh visuals
+
+      - name: Upload neutral visuals
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: fcode-neutral-visuals
+          path: |
+            visuals/desktop/*.png
+            visuals/tui/*.png
+            visuals/tui/*.gif
+          if-no-files-found: error

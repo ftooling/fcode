@@ -216,8 +216,8 @@ function normalizeDraft(state: UiState): NormalizedDraft | null {
   };
 }
 
-function draftMarkup(draft: NormalizedDraft): string {
-  return `<div class="automation-draft settings-card" id="automation-studio-draft"><h3>${escapeHtml(t("automation.planner"))}</h3><div class="automation-draft-preview draft-preview"><strong class="draft-title">${escapeHtml(draft.title)}</strong><span class="badge draft-cron">${escapeHtml(draft.cron)}</span><span class="badge draft-human-schedule human_schedule">${escapeHtml(draft.humanSchedule)}</span><span class="badge draft-model">${escapeHtml(draft.model)}</span><p class="draft-prompt">${escapeHtml(draft.prompt)}</p></div><div class="automation-draft-fields"><label>${escapeHtml(t("automation.fieldTitle"))}<input id="automation-draft-title" name="title" data-field="title" type="text" value="${escapeHtml(draft.title)}" /></label><label>${escapeHtml(t("automation.fieldCron"))}<input id="automation-draft-cron" name="cron" data-field="cron" type="text" value="${escapeHtml(draft.cron)}" /></label><label>${escapeHtml(t("automation.humanSchedule"))}<input id="automation-draft-human-schedule" name="human_schedule" data-field="human_schedule" class="human_schedule" type="text" value="${escapeHtml(draft.humanSchedule)}" /></label><label>${escapeHtml(t("automation.fieldPrompt"))}<textarea id="automation-draft-prompt" name="prompt" data-field="prompt">${escapeHtml(draft.prompt)}</textarea></label><label>${escapeHtml(t("automation.fieldModel"))}<input id="automation-draft-model" name="model" data-field="model" type="text" value="${escapeHtml(draft.model)}" /></label></div><div class="modal-actions"><button type="button" class="ghost-button" data-action="close-automations-studio" style="min-height:28px">${escapeHtml(t("common.cancel"))}</button><button type="button" class="ghost-button" data-action="automation-refine-chat" style="min-height:28px">${escapeHtml(t("automation.refineInChat"))}</button><button type="button" class="primary-button" data-action="automation-apply" style="min-height:28px">${escapeHtml(t("automation.saveActivate"))}</button></div></div>`;
+function draftMarkup(draft: NormalizedDraft, suffix = ""): string {
+  return `<div class="automation-draft settings-card" id="automation-studio-draft${suffix}"><h3>${escapeHtml(t("automation.planner"))}</h3><div class="automation-draft-preview draft-preview"><strong class="draft-title">${escapeHtml(draft.title)}</strong><span class="badge draft-cron">${escapeHtml(draft.cron)}</span><span class="badge draft-human-schedule human_schedule">${escapeHtml(draft.humanSchedule)}</span><span class="badge draft-model">${escapeHtml(draft.model)}</span><p class="draft-prompt">${escapeHtml(draft.prompt)}</p></div><div class="automation-draft-fields"><label>${escapeHtml(t("automation.fieldTitle"))}<input id="automation-draft-title${suffix}" name="title" data-field="title" type="text" value="${escapeHtml(draft.title)}" /></label><label>${escapeHtml(t("automation.fieldCron"))}<input id="automation-draft-cron${suffix}" name="cron" data-field="cron" type="text" value="${escapeHtml(draft.cron)}" /></label><label>${escapeHtml(t("automation.humanSchedule"))}<input id="automation-draft-human-schedule${suffix}" name="human_schedule" data-field="human_schedule" class="human_schedule" type="text" value="${escapeHtml(draft.humanSchedule)}" /></label><label>${escapeHtml(t("automation.fieldPrompt"))}<textarea id="automation-draft-prompt${suffix}" name="prompt" data-field="prompt">${escapeHtml(draft.prompt)}</textarea></label><label>${escapeHtml(t("automation.fieldModel"))}<input id="automation-draft-model${suffix}" name="model" data-field="model" type="text" value="${escapeHtml(draft.model)}" /></label></div><div class="modal-actions"><button type="button" class="ghost-button" data-action="close-automations-studio" style="min-height:28px">${escapeHtml(t("common.cancel"))}</button><button type="button" class="ghost-button" data-action="automation-refine-chat" style="min-height:28px">${escapeHtml(t("automation.refineInChat"))}</button><button type="button" class="primary-button" data-action="automation-apply" style="min-height:28px">${escapeHtml(t("automation.saveActivate"))}</button></div></div>`;
 }
 
 function suggestionCardMarkup(suggestion: AutomationSuggestion): string {
@@ -228,14 +228,15 @@ function suggestionCardMarkup(suggestion: AutomationSuggestion): string {
   return `<article class="automation-suggestion-card automation-card" data-automation-suggestion="${escapeHtml(suggestion.id)}" data-suggestion-id="${escapeHtml(suggestion.id)}"><div class="automation-card-head"><strong class="suggestion-title">${escapeHtml(sTitle)}</strong><span class="badge suggestion-cron">${escapeHtml(suggestion.cron)}</span></div><div class="suggestion-cadence hint">${escapeHtml(sCadence)}</div><p class="suggestion-description">${escapeHtml(sDesc)}</p><p class="suggestion-prompt hint">${escapeHtml(sPrompt)}</p><div class="automation-card-actions"><button type="button" class="ghost-button small suggestion-use" data-action="use-automation-suggestion" data-suggestion-id="${escapeHtml(suggestion.id)}" style="min-height:28px">${escapeHtml(t("welcome.card.action"))}</button></div></article>`;
 }
 
-function renderAutomationsStudioMarkup(state: UiState, opts: { showClose: boolean }): string {
+function renderAutomationsStudioMarkup(state: UiState, opts: { showClose: boolean; suffix?: string }): string {
+  const suffix = opts.suffix ?? "";
   const schedules = extractSchedules(state);
   const schedulesMarkup =
     schedules.length > 0
       ? schedules.map((schedule, index) => scheduleCardMarkup(schedule, index)).join("")
       : `<p class="schedules-empty empty-state">${escapeHtml(t("automation.noActive"))}</p>`;
   const draft = normalizeDraft(state);
-  const draftSection = draft ? draftMarkup(draft) : "";
+  const draftSection = draft ? draftMarkup(draft, suffix) : "";
   const suggestionCardsMarkup = DEFAULT_AUTOMATION_SUGGESTIONS.map(
     (suggestion) => suggestionCardMarkup(suggestion),
   ).join("");
@@ -248,9 +249,9 @@ function renderAutomationsStudioMarkup(state: UiState, opts: { showClose: boolea
       </div>
       ${opts.showClose ? `<button type="button" class="icon-button" data-close-modal="1" aria-label="${escapeHtml(t("common.close"))}">×</button>` : ""}
     </div>
-    <form id="automation-studio-nl-form" class="automation-studio-bar">
-      <label class="sr-only" for="automation-studio-input">${escapeHtml(t("automation.planner"))}</label>
-      <input id="automation-studio-input" name="prompt" type="text" placeholder="${escapeHtml(t("automation.plannerPlaceholder"))}" autocomplete="off" />
+    <form id="automation-studio-nl-form${suffix}" class="automation-studio-bar">
+      <label class="sr-only" for="automation-studio-input${suffix}">${escapeHtml(t("automation.planner"))}</label>
+      <input id="automation-studio-input${suffix}" name="prompt" type="text" placeholder="${escapeHtml(t("automation.plannerPlaceholder"))}" autocomplete="off" />
       <button type="submit" class="primary-button" data-action="plan-automation">${escapeHtml(t("automation.planWithAi"))}</button>
     </form>
     ${draftSection}
@@ -271,6 +272,6 @@ export function renderAutomationsStudioModal(state: UiState): string {
 
 export function renderAutomationsPage(state: UiState): string {
   return `<div class="settings-page automations-page">
-    ${renderAutomationsStudioMarkup(state, { showClose: false })}
+    ${renderAutomationsStudioMarkup(state, { showClose: false, suffix: "-page" })}
   </div>`;
 }

@@ -87,7 +87,10 @@
   flex: 1;
   overflow: auto;
   padding: 20px clamp(16px, 4vw, 64px) 10px;
-  scroll-behavior: smooth;
+  /* Programmatic scrollTop assignments must be immediate; smooth CSS scroll
+     fights bottom-stick anchoring and causes visible jumps while streaming. */
+  scroll-behavior: auto;
+  overflow-anchor: none;
   min-height: 0;
 }
 .chat-inner { max-width: 880px; margin: 0 auto; }

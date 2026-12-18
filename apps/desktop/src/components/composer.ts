@@ -100,6 +100,31 @@ function formatSize(value: unknown): string {
   return `${Number.isInteger(kilobytes) ? kilobytes : kilobytes.toFixed(1)} KB`;
 }
 
+function attachmentPreviewSource(
+  record: Record<string, unknown>,
+  isImage: boolean,
+): string {
+  if (!isImage) return "";
+  const mimeRaw = firstText(record, ["mimeType", "mime_type", "mime"]);
+  const mime = mimeRaw.includes("/") ? mimeRaw : "image/png";
+  const dataBase64 = firstText(record, [
+    "dataBase64",
+    "data_base64",
+    "base64",
+  ]);
+  if (dataBase64) {
+    return `data:${mime.startsWith("image/") ? mime : "image/png"};base64,${dataBase64}`;
+  }
+  const direct = firstText(record, [
+    "previewUrl",
+    "preview_url",
+    "url",
+    "uri",
+    "path",
+  ]);
+  return /^(?:data:image\/|blob:|https?:\/\/)/i.test(direct) ? direct : "";
+}
+
 export function renderAttachmentsMarkup(state: UiState): string {
   const record = recordOf(state);
   const attachmentsRaw =
@@ -115,9 +140,10 @@ export function renderAttachmentsMarkup(state: UiState): string {
         firstText(itemRecord, ["id", "attachmentId", "fileId"]) ||
         String(index);
       const pathText = firstText(itemRecord, ["path", "url", "uri"]);
-      const nameFromPath = pathText
-        ? pathText.split(/[\\/]/).filter((part) => part.length > 0).pop()
-        : "";
+      const nameFromPath =
+        pathText && !/^data:/i.test(pathText)
+          ? pathText.split(/[\\/]/).filter((part) => part.length > 0).pop()
+          : "";
       const name =
         firstText(itemRecord, [
           "name",
@@ -128,19 +154,53 @@ export function renderAttachmentsMarkup(state: UiState): string {
         ]) ||
         nameFromPath ||
         (typeof item === "string" ? item : t("composer.attachmentFallback"));
-      const size = formatSize(itemRecord.size ?? itemRecord.sizeBytes);
-      const kind = firstText(itemRecord, ["type", "mime", "mimeType", "kind"]);
+      const size = formatSize(
+        itemRecord.size ?? itemRecord.sizeBytes ?? itemRecord.size_bytes,
+      );
+      const kind = firstText(itemRecord, [
+        "kind",
+        "type",
+        "mime",
+        "mimeType",
+        "mime_type",
+      ]);
+      const width = Number(itemRecord.width);
+      const height = Number(itemRecord.height);
+      const isImage =
+        itemRecord.kind === "image" ||
+        kind.toLowerCase().startsWith("image");
+      const src = attachmentPreviewSource(itemRecord, isImage);
+      const dimensions =
+        Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0
+          ? `${width}×${height}`
+          : "";
       const sizeMarkup = size
         ? `<span class="attachment-size">${escapeHtml(size)}</span>`
         : "";
       const kindMarkup = kind
         ? `<span class="attachment-kind">${escapeHtml(kind)}</span>`
         : "";
-      return `<span class="attachment-chip chip" data-attachment-id="${escapeHtml(id)}" data-id="${escapeHtml(id)}" role="listitem"><span class="attachment-name">${escapeHtml(name)}</span>${kindMarkup}${sizeMarkup}<button type="button" class="attachment-remove" data-attachment-remove="${escapeHtml(id)}" data-action="remove-attachment" data-id="${escapeHtml(id)}" aria-label="${escapeHtml(t("composer.context.remove", { name }))}" style="min-height:28px;min-width:28px">×</button></span>`;
+      const dimensionsMarkup = dimensions
+        ? `<span class="attachment-dimensions">${escapeHtml(dimensions)}</span>`
+        : "";
+      const thumbMarkup = src
+        ? `<img class="attachment-thumb" data-image-preview="1" src="${escapeHtml(src)}" alt="${escapeHtml(name)}" title="${escapeHtml(t("chat.previewImage", { name }))}" loading="lazy" />`
+        : "";
+      return `<span class="attachment-chip chip${isImage ? " attachment-image" : ""}" data-attachment-id="${escapeHtml(id)}" data-id="${escapeHtml(id)}" role="listitem">${thumbMarkup}<span class="attachment-details"><span class="attachment-name">${escapeHtml(name)}</span><span class="attachment-meta">${dimensionsMarkup}${kindMarkup}${sizeMarkup}</span></span><button type="button" class="attachment-remove" data-attachment-remove="${escapeHtml(id)}" data-action="remove-attachment" data-id="${escapeHtml(id)}" aria-label="${escapeHtml(t("composer.context.remove", { name }))}" style="min-height:28px;min-width:28px">×</button></span>`;
     })
     .join("");
 
   return `<div class="attachments-list attachments-bar" role="list">${chips}</div>`;
+}
+
+function queueChipMarkup(id: string, text: string, mode: "steer" | "follow-up"): string {
+  const escapedId = escapeHtml(id);
+  const modeLabel = mode === "steer" ? t("composer.steer") : t("composer.followUp");
+  const sendNow = escapeHtml(t("composer.sendNow"));
+  const edit = escapeHtml(t("composer.editQueued"));
+  const cancel = escapeHtml(t("composer.cancelQueued"));
+  const preview = escapeHtml(t("composer.previewQueued"));
+  return `<div class="queue-chip queued-prompt" data-queue-id="${escapedId}" data-id="${escapedId}" data-mode="${mode}"><span class="queue-mode queue-kind mode-${mode}" title="${escapeHtml(modeLabel)}">${escapeHtml(modeLabel)}</span><button type="button" class="queue-chip-text queue-text queue-prompt-text" data-queue-preview="${escapedId}" data-id="${escapedId}" title="${preview}" aria-label="${preview}">${escapeHtml(text)}</button><button type="button" class="queue-action queue-send-now queue-promote" data-queue-send-now="${escapedId}" data-queue-promote="${escapedId}" data-action="queue-send-now" data-id="${escapedId}" title="${sendNow}">${sendNow}</button><button type="button" class="queue-action queue-edit" data-queue-edit="${escapedId}" data-action="queue-edit" data-id="${escapedId}" title="${edit}">${edit}</button><button type="button" class="queue-action queue-remove" data-queue-remove="${escapedId}" data-action="queue-remove" data-id="${escapedId}" title="${cancel}" aria-label="${cancel}">${cancel}</button></div>`;
 }
 
 export function renderQueueMarkup(state: UiState): string {
@@ -154,8 +214,7 @@ export function renderQueueMarkup(state: UiState): string {
   const chips = queuedPrompts
     .map((item, index) => {
       if (typeof item === "string") {
-        const id = String(index);
-        return `<div class="queue-chip queued-prompt" data-queue-id="${escapeHtml(id)}" data-id="${escapeHtml(id)}" data-mode="follow-up"><span class="queue-mode queue-kind mode-follow-up">${escapeHtml(t("composer.followUp"))}</span><span class="queue-text queue-prompt-text">${escapeHtml(item)}</span><button type="button" class="queue-promote" data-queue-promote="${escapeHtml(id)}" data-action="queue-promote" data-id="${escapeHtml(id)}" style="min-height:28px">${escapeHtml(t("composer.promote"))}</button><button type="button" class="queue-remove" data-queue-remove="${escapeHtml(id)}" data-action="queue-remove" data-id="${escapeHtml(id)}" style="min-height:28px">${escapeHtml(t("composer.remove"))}</button></div>`;
+        return queueChipMarkup(String(index), item, "follow-up");
       }
       const itemRecord = recordOf(item);
       const id =
@@ -177,8 +236,7 @@ export function renderQueueMarkup(state: UiState): string {
       const mode = modeRaw.toLowerCase().includes("steer")
         ? "steer"
         : "follow-up";
-      const modeLabel = mode === "steer" ? t("composer.steer") : t("composer.followUp");
-      return `<div class="queue-chip queued-prompt" data-queue-id="${escapeHtml(id)}" data-id="${escapeHtml(id)}" data-mode="${escapeHtml(mode)}"><span class="queue-mode queue-kind mode-${escapeHtml(mode)}">${escapeHtml(modeLabel)}</span><span class="queue-text queue-prompt-text">${escapeHtml(text)}</span><button type="button" class="queue-promote" data-queue-promote="${escapeHtml(id)}" data-action="queue-promote" data-id="${escapeHtml(id)}" style="min-height:28px">${escapeHtml(t("composer.promote"))}</button><button type="button" class="queue-remove" data-queue-remove="${escapeHtml(id)}" data-action="queue-remove" data-id="${escapeHtml(id)}" style="min-height:28px">${escapeHtml(t("composer.remove"))}</button></div>`;
+      return queueChipMarkup(id, text, mode);
     })
     .join("");
 
