@@ -47,6 +47,9 @@ jobs:
           pnpm --dir apps/desktop install --frozen-lockfile
           pnpm --dir apps/desktop build
 
+      - name: Install Playwright Chromium
+        run: pnpm --dir apps/desktop exec playwright install --with-deps chromium
+
       - name: Capture neutral Desktop screenshots
         run: node scripts/visuals/desktop-visuals.mjs visuals/desktop
 

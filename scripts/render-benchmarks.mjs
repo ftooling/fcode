@@ -30,6 +30,7 @@ const lines = [
   `- Generated at: ${results.generated_at ?? "unknown"}`,
   `- Runners: ${results.environment?.runner ?? "GitHub-hosted ubuntu-24.04"} and ${results.windows?.environment?.runner ?? "GitHub-hosted windows-latest"}`,
   `- Competitors: ${competitorStatus}`,
+  `- Workflow run: ${results.source_run ?? "workflow_dispatch on main"}`,
   "",
   "## Startup (median)",
   "",
