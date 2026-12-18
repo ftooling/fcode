@@ -7,13 +7,13 @@
 # missing competitors are recorded as absent rather than replaced with guessed numbers.
 #
 # Usage: scripts/bench-compare.sh [output.json]
-# Default output: benchmarks/results-v1.0.0.json
+# Default output: benchmarks/results.json
 
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
-out="${1:-benchmarks/results-v1.0.0.json}"
+out="${1:-benchmarks/results.json}"
 mkdir -p "$(dirname "$out")" benchmarks
 
 command -v hyperfine >/dev/null || { echo "hyperfine is required" >&2; exit 2; }
@@ -125,7 +125,7 @@ sizes_json="$(jq -n \
 
 jq -n \
   --argjson schema_version 1 \
-  --arg release "1.0.0" \
+  --arg release "1.0.1" \
   --arg generated_at "$generated" \
   --arg commit "$commit" \
   --arg branch "$branch" \
@@ -142,7 +142,7 @@ jq -n \
   --argjson cold "$(jq '.results | map({command, median_ms:(.summary.time_wall_clock.median*1000), mean_ms:(.summary.time_wall_clock.mean*1000), max_ms:(.summary.time_wall_clock.max*1000), p95_ms:((.measurements|map(.time_wall_clock.value)|sort|.[((length*0.95|ceil)-1)])*1000), stddev_ms:(.summary.time_wall_clock.stddev*1000), peak_rss_bytes:.summary.memory_peak_resident.median})' "$cold_json")" \
   --argjson sizes "$sizes_json" \
   --argjson internal "$(jq --arg orig_home "$orig_home" 'if ($orig_home != "" and (.micro.workspace? // "" | startswith($orig_home))) then .micro.workspace |= ("~" + ltrimstr($orig_home)) else . end' "$internal_json")" \
-  --arg reproduction "scripts/bench-compare.sh benchmarks/results-v1.0.0.json" \
+  --arg reproduction "scripts/bench-compare.sh benchmarks/results.json" \
   '{schema_version:$schema_version, release:$release, generated_at:$generated_at, commit:$commit, branch:$branch, environment:{os:$os,kernel:$kernel,cpu:$cpu,cores:$cores,memory_gib:$memory_gib,rustc:$rustc,cargo:$cargo,hyperfine:$hyperfine},competitors:$competitors, warm_startup:$warm, cold_startup:$cold, fcode_binary_bytes:$sizes, internal:$internal, reproduction:$reproduction, notes:["Competitors are measured live in an isolated temporary HOME/XDG directory; absent tools are marked installed:false.","warm_startup uses 3 warmups and 10 runs; cold_startup uses no warmup and 5 runs.","peak_rss_bytes is hyperfine memory_peak_resident for one process, not a daemon idle RSS."]}' \
   >"$out"
 

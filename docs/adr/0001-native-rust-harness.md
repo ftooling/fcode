@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-14
-- Deciders: Furkan Köykıran + setup agent
+- Deciders: Furkan Köykıran
 - Supersedes: the Phase 0 Python implementation path
 
 ## Context

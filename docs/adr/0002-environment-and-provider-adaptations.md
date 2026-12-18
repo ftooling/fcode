@@ -2,26 +2,25 @@
 
 - Status: accepted
 - Date: 2026-12-14
-- Deciders: Furkan Köykıran + setup agent
+- Deciders: Furkan Köykıran
 
 ## Context
 
-The external plan targets Windows 11, 12 GB/8 vCPU WSL, mirrored networking,
-private GitHub Actions minutes, and a cross-family OpenAI-compatible reviewer. The actual host is a
-Windows 11 Pro 26H2 machine with a 4-core/8-thread Ryzen 5 3550H, 14 GB RAM, a
-256 GB NVMe C: drive, and a 1 TB HDD D: drive. The repository is now private.
+`fcode` targets Windows and Linux hosts (including WSL2 development workstations)
+with conservative memory limits, NAT networking by default, multi-provider
+routing, and automated multi-OS GitHub Actions CI.
 
-Live provider tests on 2026-12-14 produced the matrix in `docs/PROVIDER_MATRIX.md`.
+Live provider tests produced the matrix in `docs/PROVIDER_MATRIX.md`.
 
 ## Decisions
 
-1. **WSL budget:** keep 8 GB / 6 vCPU. The plan's 12 GB / 8 vCPU would starve
-   Windows and Docker on this host.
-2. **Networking:** keep `networkingMode=nat`. Mirrored mode risks Docker Desktop
-   and the existing WSL distro; Tauri CDP verification will run with Windows-side
-   Playwright against `127.0.0.1:9222`.
-3. **Disk:** keep the distro on `D:\WSL\fcode-dev` per the plan; accept HDD build
-   latency and use `sccache`. Source stays on ext4, never on `/mnt/c`.
+1. **WSL budget:** default to 8 GB / 6 vCPU inside WSL configurations so host OS
+   tools and container runtimes retain headroom.
+2. **Networking:** keep `networkingMode=nat` for compatibility with Docker
+   Desktop and existing WSL distributions; WebView2 CDP verification runs on
+   `127.0.0.1:9222`.
+3. **Storage layout:** keep WSL source trees on ext4 rather than `/mnt/c` for
+   filesystem throughput and Landlock compatibility; use `sccache` where available.
 4. **OpenCode config:** use V2-native fields (`providers`, `permissions`,
    `agents`, `commands`, `experimental.subagent_depth`), not the plan's V1-style
    sample. `opencode run --standalone` is the clean-session entrypoint.

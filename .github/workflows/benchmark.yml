@@ -16,8 +16,8 @@ env:
   RUST_TOOLCHAIN: "stable"
 
 jobs:
-  benchmark:
-    name: Reproducible Benchmarks
+  benchmark-ubuntu:
+    name: Reproducible Benchmarks · Ubuntu
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -35,21 +35,65 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
 
       - name: Install benchmark tools
-        run: cargo install hyperfine --locked
+        shell: bash
+        run: | # zizmor: ignore[adhoc-packages]
+          cargo install hyperfine --locked
+          mkdir -p "$RUNNER_TEMP/opencode"
+          npm install --no-save --ignore-scripts --prefix "$RUNNER_TEMP/opencode" opencode-ai@1.19.6 >/dev/null 2>&1 || true
+          echo "$RUNNER_TEMP/opencode/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: Build release binaries
         run: cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp -p fcode-bench
 
       - name: Run harness benchmark suite
-        run: ./target/release/fcode-bench --json > benchmarks/harness-bench-ci.json
+        run: ./target/release/fcode-bench --json > benchmarks/harness-bench-ubuntu.json
 
       - name: Run isolated runtime comparison
-        run: bash scripts/bench-compare.sh benchmarks/results-ci.json
+        run: bash scripts/bench-compare.sh benchmarks/results-ubuntu.json
 
-      - name: Upload benchmark artifacts
+      - name: Upload Ubuntu benchmark artifacts
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
-          name: fcode-benchmarks
+          name: fcode-benchmarks-ubuntu
           path: |
-            benchmarks/harness-bench-ci.json
-            benchmarks/results-ci.json
+            benchmarks/harness-bench-ubuntu.json
+            benchmarks/results-ubuntu.json
+
+  benchmark-windows:
+    name: Reproducible Benchmarks · Windows
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Install optional comparison CLI
+        shell: bash
+        run: | # zizmor: ignore[adhoc-packages]
+          mkdir -p "$RUNNER_TEMP/opencode"
+          npm install --no-save --ignore-scripts --prefix "$RUNNER_TEMP/opencode" opencode-ai@1.19.6 >/dev/null 2>&1 || true
+          echo "$RUNNER_TEMP/opencode/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Build Windows release binaries
+        shell: bash
+        run: cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp -p fcode-bench
+
+      - name: Run isolated Windows runtime comparison
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-compare-windows.ps1 -BinDir target\release -OutPath benchmarks\results-windows.json
+
+      - name: Upload Windows benchmark artifacts
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: fcode-benchmarks-windows
+          path: benchmarks/results-windows.json

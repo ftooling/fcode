@@ -5,11 +5,22 @@
 # hyperfine so it runs on a stock Windows host. Missing competitors are marked
 # installed:false, never replaced with guessed values.
 
+param(
+  [string]$BinDir = "C:\fcode-runtime\bin",
+  [string]$OutPath = ""
+)
+
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path "$PSScriptRoot\..").Path
-$out = Join-Path $root "benchmarks\results-v1.0.0-windows.json"
-$bin = "C:\fcode-runtime\bin"
-if (-not (Test-Path "$bin\fcode.exe")) { throw "missing $bin\fcode.exe; run just stage-win" }
+$out = if ([string]::IsNullOrWhiteSpace($OutPath)) {
+  Join-Path $root "benchmarks\results-windows.json"
+} elseif ([System.IO.Path]::IsPathRooted($OutPath)) {
+  $OutPath
+} else {
+  Join-Path $root $OutPath
+}
+$bin = $BinDir
+if (-not (Test-Path "$bin\fcode.exe")) { throw "missing $bin\fcode.exe; run cargo build --release or just stage-win" }
 
 function Scrub-UserProfile([string]$PathValue) {
   if (-not [string]::IsNullOrEmpty($origHome) -and $PathValue.StartsWith($origHome, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -100,7 +111,7 @@ try {
 
   $result = [ordered]@{
     schema_version = 1
-    release = "1.0.0"
+    release = "1.0.1"
     generated_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     commit = $commit
     environment = @{ os = $os; cpu = $cpu; memory_gib = $memory; powershell = $PSVersionTable.PSVersion.ToString() }
@@ -115,7 +126,7 @@ try {
       daemon = (Get-Item "$bin\fcode-daemon.exe").Length
       tui = (Get-Item "$bin\fcode-tui.exe").Length
       mcp = (Get-Item "$bin\fcode-mcp.exe").Length
-      desktop = (Get-Item "$bin\fcode-desktop.exe").Length
+      desktop = if (Test-Path "$bin\fcode-desktop.exe") { (Get-Item "$bin\fcode-desktop.exe").Length } else { $null }
     }
     internal = $micro
     reproduction = "powershell -File scripts\bench-compare-windows.ps1"
