@@ -111,6 +111,14 @@ Screenshots from the WebView2 and ConPTY verification runs.
 
 ![fcode automations](/demo/desktop-automations.png)
 
+**Desktop — MCP manager**
+
+![fcode MCP manager](/demo/desktop-mcp.png)
+
+**Desktop — settings hub**
+
+![fcode settings hub](/demo/desktop-settings.png)
+
 **TUI — welcome screen**
 
 ![fcode TUI](/demo/tui-welcome.png)
