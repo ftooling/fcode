@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
 #
 # Native Windows same-machine benchmark. Uses .NET Stopwatch instead of
@@ -145,7 +145,8 @@ try {
     reproduction = "powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-compare-windows.ps1 -BinDir target\release -OutPath benchmarks\results-windows.json"
     notes = @("Windows process peak working set is reported per version/help probe in an isolated temp USERPROFILE.", "Competitors are measured live; absent tools are marked installed:false.", "Run on GitHub-hosted standard runners; no local hardware identifiers are recorded.")
   }
-  $result | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 $out
+  $json = ($result | ConvertTo-Json -Depth 8) + "`n"
+  [System.IO.File]::WriteAllText($out, $json, [System.Text.UTF8Encoding]::new($false))
   Write-Output "wrote $out"
 } finally {
   $env:USERPROFILE = $origHome

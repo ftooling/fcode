@@ -138,8 +138,9 @@ jobs:
           mkdir -p dist
           node - <<'NODE'
           const fs = require("fs");
-          const ubuntu = JSON.parse(fs.readFileSync("artifacts/results-ubuntu.json", "utf8"));
-          const windows = JSON.parse(fs.readFileSync("artifacts/results-windows.json", "utf8"));
+          const parseJson = (path) => JSON.parse(fs.readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+          const ubuntu = parseJson("artifacts/results-ubuntu.json");
+          const windows = parseJson("artifacts/results-windows.json");
           ubuntu.windows = windows;
           ubuntu.source_run = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
           fs.writeFileSync("dist/results.json", `${JSON.stringify(ubuntu, null, 2)}\n`);
