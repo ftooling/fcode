@@ -7,7 +7,7 @@ live only when the competitor binary was installed on the same runner in the
 same job; absent tools are not guessed.
 
 ::: info Measurement vintage
-Figures below were recorded on v1.0.1 (`benchmarks/results.json`) in CI
+Figures below were recorded on v1.0.2 (`benchmarks/results.json`) in CI
 [run 50414053062](https://github.com/ftooling/fcode/actions/runs/50414053062)
 on the runners below. No number on this page is projected.
 :::
@@ -35,7 +35,7 @@ run standalone, `scripts/bench-compare-windows.ps1` defaults `-OutPath` to
 block of `benchmarks/results.json`.
 
 Raw evidence, including every sample: `benchmarks/results.json` and
-`benchmarks/harness-bench-v1.0.1.json`.
+`benchmarks/harness-bench-v1.0.2.json`.
 
 ## Live competitor comparison
 

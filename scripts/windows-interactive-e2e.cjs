@@ -12,7 +12,7 @@ const PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 const distro = process.env.FCODE_E2E_WSL_DISTRO || "";
 const wslPath = process.env.FCODE_E2E_WSL_PATH || "";
-const shot = process.env.FCODE_E2E_SHOT || "C:/fcode-runtime/screenshots/desktop-v1.0.1-live.png";
+const shot = process.env.FCODE_E2E_SHOT || "C:/fcode-runtime/screenshots/desktop-v1.0.2-live.png";
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));

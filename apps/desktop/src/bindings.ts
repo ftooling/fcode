@@ -150,6 +150,14 @@ async readImagePath(path: string) : Promise<Result<ClipboardImage | null, string
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async openConfigPath(kind: string, cwd: string | null) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("open_config_path", { kind, cwd }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 

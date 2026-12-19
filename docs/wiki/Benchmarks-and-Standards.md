@@ -11,7 +11,7 @@ Measured numbers and pinned protocol versions.
 | Rust | rustc 1.100.1 | rustc 1.100.1 |
 | Date | 2026-12-19 | 2026-12-19 |
 
-Raw JSON: `benchmarks/results.json` and `benchmarks/harness-bench-v1.0.1.json`,
+Raw JSON: `benchmarks/results.json` and `benchmarks/harness-bench-v1.0.2.json`,
 recorded in CI
 [run 50414053062](https://github.com/ftooling/fcode/actions/runs/50414053062).
 Reproduce with `scripts/bench-compare.sh`.

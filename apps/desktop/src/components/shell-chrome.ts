@@ -22,7 +22,8 @@ import { renderWelcomeMarkup } from "./welcome";
 import { startWorking, stopWorking, updateWorking } from "./working";
 import { bindArtifactsPanelEvents, extractArtifactsFromMarkdown, renderArtifactsPanel } from "./artifacts-panel";
 import { t } from "../i18n";
-import { displayWorkspacePath, escapeHtml, humanStatus, statusClass, workspaceName } from "../lib/format";
+import { displayWorkspacePath, escapeHtml, humanStatus, sessionDisplayTitle, statusClass, workspaceName } from "../lib/format";
+import { computeWindowTitle } from "../state/actions-context";
 import { activityForState, collapsedProjects, resolvedTheme, resolvedThemeId, state } from "../state/store";
 import type { PermissionMode, UiState } from "../state/types";
 
@@ -98,7 +99,9 @@ export function applyTheme(): void {
 }
 export function applyLocaleToChrome(): void {
   document.documentElement.lang = state.locale;
-  document.title = t("chrome.appTitle");
+  document.title = computeWindowTitle();
+  const brandTag = document.querySelector<HTMLElement>(".brand-tag");
+  if (brandTag) brandTag.textContent = t("brand.tagline");
   const labels: Array<[string, string]> = [
     ["#side-tabs [data-tab='sessions']", t("nav.sessions")], ["#side-tabs [data-tab='schedules']", t("nav.automations")],
     ["#side-tabs [data-tab='mcp']", t("settings.tab.mcp")], ["#side-tabs [data-tab='plugins']", t("nav.pluginsSkills")],
@@ -435,7 +438,9 @@ export function renderChat(): void {
       }
     }
   }
-  $("#session-title").textContent = !state.session && state.title === "new session" ? t("chrome.newSessionLower") : state.title;
+  const titleEl = $("#session-title");
+  titleEl.textContent = sessionDisplayTitle(state.title, state.cwd, t("chrome.newSessionLower"));
+  titleEl.title = state.session ? t("session.renameHint") : "";
   const sessionLabel = $("#session-id");
   const ws = workspaceName(state.cwd).trim();
   // Never render a raw session UUID; keep the topbar human-readable.

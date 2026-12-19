@@ -52,6 +52,8 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/mcp/{name}", delete(mcp_remove))
         .route("/api/v1/mcp/{name}/toggle", post(mcp_toggle))
         .route("/api/v1/extensions", get(extensions_list))
+        .route("/api/v1/skills", get(skills_list).post(skills_add))
+        .route("/api/v1/skills/{name}/toggle", post(skills_toggle))
         .route("/api/v1/connectors", post(connector_add))
         .merge(crate::config_raw::router())
         .merge(crate::providers_api::router())
@@ -78,13 +80,15 @@ async fn extensions_list(
         || std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         std::path::PathBuf::from,
     );
-    let (skills, plugins, workspaces) = tokio::task::spawn_blocking(move || {
+    let roots_for_paths = roots.clone();
+    let (skills, plugins, workspaces, skill_roots) = tokio::task::spawn_blocking(move || {
         let cwd = dunce::canonicalize(&raw_cwd)
             .map_err(|error| api_error(StatusCode::BAD_REQUEST, "cwd", error.to_string()))?;
         Ok::<_, (StatusCode, Json<Value>)>((
             crate::extensions::discover_skills_from(&cwd, &roots.plugins_file),
             crate::extensions::discover_plugins(&cwd),
             crate::extensions::load_workspaces(),
+            crate::extensions::skill_roots(&cwd),
         ))
     })
     .await
@@ -106,11 +110,125 @@ async fn extensions_list(
             })
         })
         .collect::<Vec<_>>();
+    let global = crate::extensions::config_dir();
     Ok(Json(json!({
         "skills": skills,
+        "skill_roots": skill_roots,
+        "paths": {
+            "skills_global": global.join("skills").display().to_string(),
+            "plugins_global": global.join("plugins").display().to_string(),
+            "mcp": roots_for_paths.mcp_file.display().to_string(),
+        },
         "plugins": plugins,
         "connectors": connectors,
         "workspaces": workspaces,
+    })))
+}
+
+fn skills_paths(cwd: &std::path::Path, roots: &ConfigRoots) -> Value {
+    let global = crate::extensions::config_dir();
+    json!({
+        "skills_global": global.join("skills").display().to_string(),
+        "skills_workspace": cwd.join(".fcode").join("skills").display().to_string(),
+        "plugins_global": global.join("plugins").display().to_string(),
+        "plugins_workspace": cwd.join(".fcode").join("plugins").display().to_string(),
+        "mcp": roots.mcp_file.display().to_string(),
+    })
+}
+
+fn resolve_skill_cwd(raw: Option<String>) -> Result<std::path::PathBuf, (StatusCode, Json<Value>)> {
+    let candidate = raw.map_or_else(
+        || std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        std::path::PathBuf::from,
+    );
+    dunce::canonicalize(&candidate)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "cwd", error.to_string()))
+}
+
+async fn skills_list(
+    roots: Option<Extension<ConfigRoots>>,
+    Query(query): Query<ExtensionsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let roots = ConfigRoots::resolve(roots);
+    let cwd = resolve_skill_cwd(query.cwd)?;
+    let skills = crate::extensions::discover_skills_from(&cwd, &roots.plugins_file);
+    let skill_roots = crate::extensions::skill_roots(&cwd);
+    Ok(Json(json!({
+        "skills": skills,
+        "roots": skill_roots,
+        "paths": skills_paths(&cwd, &roots),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SkillCreateBody {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "workspace_scope")]
+    scope: String,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+fn workspace_scope() -> String {
+    "workspace".to_string()
+}
+
+async fn skills_add(
+    roots: Option<Extension<ConfigRoots>>,
+    Json(body): Json<SkillCreateBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let roots = ConfigRoots::resolve(roots);
+    let cwd = resolve_skill_cwd(body.cwd)?;
+    let workspace = match body.scope.as_str() {
+        "workspace" => Some(cwd.as_path()),
+        "global" => None,
+        other => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "skill_scope",
+                format!("scope must be workspace or global (got `{other}`)"),
+            ));
+        }
+    };
+    let path = crate::extensions::scaffold_skill(workspace, body.name.trim(), &body.description)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "skill", error))?;
+    let skills = crate::extensions::discover_skills_from(&cwd, &roots.plugins_file);
+    Ok(Json(json!({
+        "ok": true,
+        "path": path.display().to_string(),
+        "skills": skills,
+        "roots": crate::extensions::skill_roots(&cwd),
+        "paths": skills_paths(&cwd, &roots),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SkillToggleBody {
+    enabled: bool,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+async fn skills_toggle(
+    State(_state): State<Arc<DaemonState>>,
+    roots: Option<Extension<ConfigRoots>>,
+    Path(name): Path<String>,
+    Json(body): Json<SkillToggleBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let roots = ConfigRoots::resolve(roots);
+    let cwd = resolve_skill_cwd(body.cwd)?;
+    crate::extensions::set_skill_enabled(&cwd, &roots.plugins_file, &name, body.enabled)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "skill", error))?;
+    let skills = crate::extensions::discover_skills_from(&cwd, &roots.plugins_file);
+    Ok(Json(json!({
+        "ok": true,
+        "name": name,
+        "enabled": body.enabled,
+        "skills": skills,
+        "roots": crate::extensions::skill_roots(&cwd),
+        "paths": skills_paths(&cwd, &roots),
     })))
 }
 

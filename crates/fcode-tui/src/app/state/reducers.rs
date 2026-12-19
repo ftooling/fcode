@@ -109,6 +109,11 @@ impl AppState {
                         self.branch = detect_branch(cwd);
                     }
                 }
+                Some("session_renamed") => {
+                    if let Some(title) = data["title"].as_str() {
+                        self.title = title.to_string();
+                    }
+                }
                 Some("user_message") => {
                     self.messages.push(Message {
                         role: Role::User,

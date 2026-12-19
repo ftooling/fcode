@@ -113,6 +113,11 @@ pub enum SessionEventKind {
         /// Last sequence number known to the client.
         from_seq: u64,
     },
+    /// The session title was assigned (provisional, generated, or manual).
+    SessionRenamed {
+        /// New human-readable title.
+        title: String,
+    },
     /// A new session was branched from this session's journal.
     SessionBranched {
         /// Source session.

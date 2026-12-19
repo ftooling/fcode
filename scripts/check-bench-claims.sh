@@ -7,7 +7,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 json="$root/benchmarks/results.json"
-harness_json="$root/benchmarks/harness-bench-v1.0.1.json"
+harness_json="$root/benchmarks/harness-bench-v1.0.2.json"
 tables=(
   "$root/README.md"
   "$root/docs/BENCHMARKS.md"
@@ -94,7 +94,7 @@ if grep -niE '\bAMD\b|EPYC|Ryzen|Radeon' "${all[@]}" >/dev/null; then
 fi
 
 if git grep -nE 'benchmarks/(results|harness-bench)-v1\.[0-9]+\.[0-9]+\.json' -- \
-  README.md CONTRIBUTING.md docs/ website/ | grep -vF 'harness-bench-v1.0.1.json' >&2; then
+  README.md CONTRIBUTING.md docs/ website/ | grep -vF 'harness-bench-v1.0.2.json' >&2; then
   echo "BENCH_DRIFT: stale benchmark JSON reference found in markdown" >&2
   fail=1
 fi

@@ -48,6 +48,80 @@ async fn body_json(response: axum::response::Response) -> Value {
 }
 
 #[tokio::test]
+async fn session_rename_endpoint_validates_and_persists() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(DaemonState::new(engine(dir.path())));
+    let app = http::router(state);
+    let create = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "cwd": dir.path(),
+                        "model": "mock-provider/mock-model-fast",
+                        "title": "New session"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("create");
+    let created = body_json(create).await;
+    let id = created["session"]["id"].as_str().expect("session id");
+    assert_eq!(created["session"]["title"], "New session");
+
+    let renamed = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{id}/rename"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"title": "  Fix login flow  "}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("rename");
+    assert_eq!(renamed.status(), StatusCode::OK);
+    let body = body_json(renamed).await;
+    assert_eq!(body["session"]["title"], "Fix login flow");
+
+    let snapshot = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/sessions/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("snapshot");
+    let snapshot = body_json(snapshot).await;
+    assert_eq!(snapshot["summary"]["title"], "Fix login flow");
+    assert!(
+        snapshot["events"]
+            .as_array()
+            .is_some_and(|events| events.iter().any(|event| {
+                event["kind"]["type"] == "session_renamed"
+                    && event["kind"]["data"]["title"] == "Fix login flow"
+            }))
+    );
+
+    let empty = app
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{id}/rename"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"title": "   "}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("rename empty");
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn non_loopback_host_and_origin_are_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state = Arc::new(DaemonState::new(engine(dir.path())));

@@ -100,12 +100,12 @@ export function mockDaemon() {
 
   const updateStatus = () => ({
     update_available: scenario === "update",
-    latest_version: scenario === "update" ? "v1.5.0" : "v1.0.1",
-    current_version: "1.0.1",
+    latest_version: scenario === "update" ? "v1.5.0" : "v1.0.2",
+    current_version: "1.0.2",
     status: scenario === "update" ? "update_available" : "up_to_date",
     notes_summary: scenario === "update"
       ? "v1.5.0 · faster artifact previews, richer multi-repo discovery, and safer approvals."
-      : "fcode v1.0.1 is the current release.",
+      : "fcode v1.0.2 is the current release.",
     release_url: scenario === "update" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : null,
     asset_name: scenario === "update" ? "fcode_1.5.0_x64-setup.exe" : null,
   });
@@ -155,12 +155,12 @@ export function mockDaemon() {
   });
 
   const bugReport = (title) => {
-    const safeTitle = String(title || "Bug report: fcode v1.0.1");
+    const safeTitle = String(title || "Bug report: fcode v1.0.2");
     const markdown = [
       `# ${safeTitle}`,
       "",
       "## Environment",
-      "- Version: 1.0.1",
+      "- Version: 1.0.2",
       "- Workspace: /home/<USER>/workspace/fcode",
       "- Runtime: desktop mock",
       "",
@@ -387,13 +387,59 @@ export function mockDaemon() {
     {
       id: "builtin:swarm",
       name: "swarm",
-      version: "1.0.1",
+      version: "1.0.2",
       enabled: true,
       builtin: true,
       description: "Built-in /swarm multi-agent coordinator skill",
       commands: ["swarm"],
     },
+    {
+      id: "focus-mode",
+      name: "focus-mode",
+      version: "0.2.0",
+      enabled: true,
+      builtin: false,
+      scope: "user",
+      description: "Keeps the sidebar collapsed while a task is running.",
+      capabilities: ["process", "files"],
+      commands: ["focus"],
+      path: "/mock/.config/fcode/plugins/focus-mode/fcode-plugin.toml",
+    },
   ];
+  const skillsList = [
+    {
+      name: "swarm",
+      description: "Run autonomous parallel specialist subagents on complex multi-file tasks.",
+      builtin: true,
+      scope: "builtin",
+      command: "/swarm",
+      enabled: true,
+      path: "",
+    },
+    {
+      name: "review-notes",
+      description: "Structured code-review checklist with risk notes.",
+      builtin: false,
+      scope: "global",
+      enabled: true,
+      path: "/mock/.config/fcode/skills/review-notes/SKILL.md",
+    },
+    {
+      name: "release-checklist",
+      description: "Repository release verification checklist.",
+      builtin: false,
+      scope: "workspace",
+      enabled: true,
+      path: "/workspace/fcode/.fcode/skills/release-checklist/SKILL.md",
+    },
+  ];
+  const extensionPaths = {
+    skills_global: "/mock/.config/fcode/skills",
+    skills_workspace: "/workspace/fcode/.fcode/skills",
+    plugins_global: "/mock/.config/fcode/plugins",
+    plugins_workspace: "/workspace/fcode/.fcode/plugins",
+    mcp: "/mock/.local/share/fcode/mcp.json",
+  };
   const rawConfigs = {
     mcp: JSON.stringify({ mcpServers: {} }, null, 2),
     plugins: JSON.stringify({ disabled: [] }, null, 2),
@@ -405,8 +451,9 @@ export function mockDaemon() {
     "/api/v1/providers/catalog": { providers: providerCatalog, total: providerCatalog.length },
     "/api/v1/models": { models: [
       { route: "mock-provider/mock-model-fast", capability: "chat", ready: true },
-      { route: "mock-provider/mock-model-pro", capability: "chat", ready: true },
+      { route: "mock-provider/mock-model-pro", capability: "chat", ready: true, context_window: 200000, vision: true, tools: true, reasoning: true },
       { route: "mock-provider/mock-model-very-long-identifier-with-context-window-plus-extra", capability: "chat", ready: true },
+      { route: "mock-provider/mock-model-offline", capability: "chat", ready: false },
     ] },
     "/api/v1/presets": { presets: [] },
     "/api/v1/sessions": { sessions },
@@ -420,13 +467,16 @@ export function mockDaemon() {
     },
     "/api/v1/memory": { items: [] },
     "/api/v1/extensions": {
-      plugins: [{ id: "builtin:swarm", name: "swarm", version: "1.0.1", enabled: true, builtin: true, description: "Built-in /swarm multi-agent coordinator skill", commands: ["swarm"] }],
-      skills: [{ name: "swarm", description: "Parallel subagent orchestration (/swarm)", builtin: true, path: "builtin://swarm" }],
+      plugins: pluginsList,
+      skills: skillsList,
+      roots: extensionPaths,
+      paths: extensionPaths,
       connectors: [{ name: "github", description: "Repository issues and pull requests", credential_env: "GITHUB_TOKEN" }],
     },
     "/api/v1/plugins": {
-      plugins: [{ id: "builtin:swarm", name: "swarm", version: "1.0.1", enabled: true, builtin: true, description: "Built-in /swarm multi-agent coordinator skill", commands: ["swarm"] }],
-      skills: [{ name: "swarm", description: "Parallel subagent orchestration (/swarm)", builtin: true, path: "builtin://swarm" }],
+      plugins: pluginsList,
+      skills: skillsList,
+      paths: extensionPaths,
     },
     "/api/v1/swarms": { runs: scenario === "swarm" || scenario === "visuals" ? [{ id: swarm.id, goal: swarm.goal, status: swarm.status, agents: swarm.agents, event_count: swarm.events.length }] : [] },
     [`/api/v1/swarms/${swarm.id}`]: swarm,
@@ -436,7 +486,7 @@ export function mockDaemon() {
   };
   const invoke = async (command, args = {}) => {
     if (command === "daemon_health") return "ok";
-    if (command === "workspace_info") return JSON.stringify({ cwd, branch: "main", daemon: "http://127.0.0.1:8899", version: "1.0.1" });
+    if (command === "workspace_info") return JSON.stringify({ cwd, branch: "main", daemon: "http://127.0.0.1:8899", version: "1.0.2" });
     if (command === "set_workspace") return JSON.stringify({ cwd: args.path ?? cwd, branch: "main" });
     if (command === "daemon_get") {
       const path = String(args.path ?? "");
@@ -482,14 +532,20 @@ export function mockDaemon() {
       if (bare === "/api/v1/extensions") {
         return JSON.stringify({
           plugins: pluginsList,
-          skills: [{ name: "swarm", description: "Parallel subagent orchestration (/swarm)", builtin: true, path: "builtin://swarm" }],
+          skills: skillsList,
+          skill_roots: extensionPaths,
+          paths: extensionPaths,
           connectors: [{ name: "github", description: "Repository issues and pull requests", credential_env: "GITHUB_TOKEN" }],
         });
+      }
+      if (bare === "/api/v1/skills") {
+        return JSON.stringify({ skills: skillsList, roots: extensionPaths, paths: extensionPaths });
       }
       if (bare === "/api/v1/plugins") {
         return JSON.stringify({
           plugins: pluginsList,
-          skills: [{ name: "swarm", description: "Parallel subagent orchestration (/swarm)", builtin: true, path: "builtin://swarm" }],
+          skills: skillsList,
+          paths: extensionPaths,
         });
       }
       if (bare === "/api/v1/import/scan") return JSON.stringify(importScan);
@@ -527,6 +583,42 @@ export function mockDaemon() {
       if (bare === "/api/v1/sessions") {
         sessionPosts.push(body);
         return JSON.stringify({ session: createdSession });
+      }
+      const renameMatch = /^\/api\/v1\/sessions\/([^/]+)\/rename$/.exec(bare);
+      if (renameMatch) {
+        const sid = decodeURIComponent(renameMatch[1] ?? "");
+        const title = String(body.title ?? "").trim();
+        if (!title) throw new Error("title must not be empty");
+        for (const item of sessions) {
+          if (item.id === sid) item.title = title;
+        }
+        if (createdSession.id === sid) createdSession.title = title;
+        if (summary.id === sid) summary.title = title;
+        pushRuntimeEvent(sid, { type: "session_renamed", data: { title } });
+        return JSON.stringify({ session: { id: sid, title } });
+      }
+      if (bare === "/api/v1/skills") {
+        const name = String(body.name ?? "").trim().toLowerCase();
+        const description = String(body.description ?? "").trim();
+        const scope = String(body.scope ?? "workspace");
+        if (!name || skillsList.some((skill) => skill.name === name)) throw new Error("skill already exists or invalid");
+        skillsList.push({
+          name,
+          description,
+          builtin: false,
+          scope,
+          enabled: true,
+          path: scope === "global" ? `/mock/.config/fcode/skills/${name}/SKILL.md` : `/workspace/fcode/.fcode/skills/${name}/SKILL.md`,
+        });
+        return JSON.stringify({ ok: true, skills: skillsList, paths: extensionPaths });
+      }
+      const skillToggleMatch = /^\/api\/v1\/skills\/([^/]+)\/toggle$/.exec(bare);
+      if (skillToggleMatch) {
+        const name = decodeURIComponent(skillToggleMatch[1] ?? "");
+        const skill = skillsList.find((item) => item.name === name);
+        if (!skill) throw new Error("unknown skill");
+        skill.enabled = Boolean(body.enabled);
+        return JSON.stringify({ ok: true, name, enabled: skill.enabled, skills: skillsList, paths: extensionPaths });
       }
       if (bare.endsWith("/approvals")) {
         return JSON.stringify({ ok: true, approval_id: body.approval_id ?? null, decision: body.decision ?? null });
@@ -622,7 +714,17 @@ export function mockDaemon() {
       }
       return JSON.stringify({ ok: true, pending: 0 });
     }
-    if (command === "daemon_delete") return JSON.stringify({ ok: true });
+    if (command === "daemon_delete") {
+      const path = String(args.path ?? "");
+      const memoryMatch = /^\/api\/v1\/memory\/([^/]+)$/.exec(path);
+      if (memoryMatch) {
+        const id = decodeURIComponent(memoryMatch[1] ?? "");
+        const index = memoryItems.findIndex((item) => item.id === id);
+        if (index >= 0) memoryItems.splice(index, 1);
+        return JSON.stringify({ deleted: true });
+      }
+      return JSON.stringify({ ok: true });
+    }
     if (command === "spawn_shell" || command === "write_shell") return null;
     if (command === "daemon_log_tail") return "";
     if (command === "list_files") return JSON.stringify(["apps/desktop/src/main.ts", "crates/fcode-core/src/engine.rs", "docs/BENCHMARKS.md"]);

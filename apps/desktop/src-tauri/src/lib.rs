@@ -1266,6 +1266,156 @@ async fn add_custom_provider(
     ))
 }
 
+/// Resolve an allowlisted raw-config file or folder for one-click opening.
+async fn resolve_config_target(
+    workspace: &Path,
+    kind: &str,
+    cwd: Option<&str>,
+) -> Result<PathBuf, String> {
+    let workspace_from_arg = || -> Result<PathBuf, String> {
+        let raw = cwd.map(str::trim).filter(|value| !value.is_empty());
+        let candidate = raw.map_or_else(|| workspace.to_path_buf(), PathBuf::from);
+        let canonical = dunce::canonicalize(&candidate)
+            .map_err(|error| format!("workspace path is not accessible: {error}"))?;
+        if !canonical.is_dir() {
+            return Err("workspace must be a directory".to_string());
+        }
+        Ok(canonical)
+    };
+    let raw_daemon_path = |kind: &'static str| async move {
+        let Ok(http) = client() else {
+            return None;
+        };
+        let response = http
+            .get(format!("{DAEMON_URL}/api/v1/config/raw?kind={kind}"))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let value: Value = response.json().await.ok()?;
+        value["path"].as_str().map(PathBuf::from)
+    };
+    match kind {
+        "mcp_file" | "mcp_folder" => {
+            let path = raw_daemon_path("mcp")
+                .await
+                .unwrap_or_else(|| data_dir().join("mcp.json"));
+            let parent = path
+                .parent()
+                .ok_or("mcp config path has no parent directory")?
+                .to_path_buf();
+            std::fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
+            if kind == "mcp_folder" {
+                return Ok(parent);
+            }
+            if !path.exists() {
+                std::fs::write(&path, "{\n  \"servers\": []\n}\n")
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(path)
+        }
+        "plugins_file" => {
+            let path = raw_daemon_path("plugins")
+                .await
+                .unwrap_or_else(|| fcode_provider::config_store::config_dir().join("plugins.json"));
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            if !path.exists() {
+                std::fs::write(&path, "{\n  \"plugins\": {}\n}\n")
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(path)
+        }
+        "providers_file" => {
+            let path = raw_daemon_path("providers")
+                .await
+                .unwrap_or_else(provider_config_path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            if !path.exists() {
+                std::fs::write(&path, "[providers]\n").map_err(|error| error.to_string())?;
+            }
+            Ok(path)
+        }
+        "skills_global" => {
+            let path = fcode_provider::config_store::config_dir().join("skills");
+            std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+            Ok(path)
+        }
+        "plugins_global" => {
+            let path = fcode_provider::config_store::config_dir().join("plugins");
+            std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+            Ok(path)
+        }
+        "skills_workspace" => {
+            let path = workspace_from_arg()?.join(".fcode").join("skills");
+            std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+            Ok(path)
+        }
+        "plugins_workspace" => {
+            let path = workspace_from_arg()?.join(".fcode").join("plugins");
+            std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+            Ok(path)
+        }
+        "config_folder" => {
+            let path = fcode_provider::config_store::config_dir();
+            std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+            Ok(path)
+        }
+        other => Err(format!("unsupported config target `{other}`")),
+    }
+}
+
+fn open_path_in_os(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|error| format!("cannot open path: {error}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|error| format!("cannot open path: {error}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|error| format!("cannot open path: {error}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn open_config_path(
+    state: State<'_, DesktopState>,
+    kind: String,
+    cwd: Option<String>,
+) -> Result<String, String> {
+    let workspace = state
+        .workspace
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone();
+    let path = resolve_config_target(&workspace, &kind, cwd.as_deref()).await?;
+    open_path_in_os(&path)?;
+    Ok(path.display().to_string())
+}
+
 fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
@@ -1285,7 +1435,8 @@ fn specta_builder() -> Builder<tauri::Wry> {
             create_worktree,
             set_window_title,
             read_clipboard_image,
-            read_image_path
+            read_image_path,
+            open_config_path
         ])
         .events(collect_events![PtyOutput])
 }

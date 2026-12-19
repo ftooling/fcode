@@ -9,7 +9,7 @@ import { t, type Locale } from "../i18n";
 import type { Json } from "../lib/format";
 import { THEME_OPTIONS } from "../lib/themes";
 import { pickReadyChatModel, persistLocale, setBaseModel, state } from "./store";
-import { el, hooks } from "./actions-context";
+import { el, hooks, syncWindowTitle } from "./actions-context";
 import type { SessionRow, ThemeId, UpdateStatus } from "./types";
 
 const THEME_IDS: readonly ThemeId[] = THEME_OPTIONS.map((option) => option.id);
@@ -152,6 +152,7 @@ export async function setTheme(theme: string): Promise<boolean> {
 export async function switchLocale(locale: Locale): Promise<void> {
   persistLocale(locale);
   hooks.applyLocaleToChrome();
+  syncWindowTitle();
   hooks.renderChat();
   hooks.renderSidePanel();
   hooks.renderInspector();

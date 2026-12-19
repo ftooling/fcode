@@ -296,6 +296,24 @@ pub trait ModelBackend: Send + Sync + 'static {
             calls: Vec::new(),
         })
     }
+
+    /// Generate a short human title for a first user prompt without touching
+    /// the conversation history or tools.
+    ///
+    /// Backends that do not implement title generation return an error; the
+    /// engine then keeps the deterministic provisional title derived from the
+    /// prompt so an offline or test backend never loses a useful title.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the model route is unavailable or the
+    /// provider request fails.
+    async fn generate_title(&self, model: &str, prompt: &str) -> Result<String, CoreError> {
+        let _ = (model, prompt);
+        Err(CoreError::Backend(
+            "title generation is not supported by this backend".to_string(),
+        ))
+    }
 }
 
 /// Backend handle stored by the engine.

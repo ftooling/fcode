@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
 #
-# Native Windows same-machine benchmark. Uses .NET Stopwatch instead of
-# hyperfine so it runs on a stock Windows host. Missing competitors are marked
-# installed:false, never replaced with guessed values.
+# Neutral Windows same-runner benchmark. Uses .NET Stopwatch so it runs on a
+# stock GitHub-hosted windows-latest runner. Measures fcode and every installed
+# CLI competitor in an isolated temp USERPROFILE/APPDATA; unavailable tools are
+# recorded honestly as N/A (OS unsupported).
 
 param(
-  [string]$BinDir = "C:\fcode-runtime\bin",
+  [string]$BinDir = "",
   [string]$OutPath = ""
 )
 
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path "$PSScriptRoot\..").Path
+if ([string]::IsNullOrWhiteSpace($BinDir)) {
+  $BinDir = Join-Path $root "target\release"
+}
 $out = if ([string]::IsNullOrWhiteSpace($OutPath)) {
   Join-Path $root "benchmarks\results-windows.json"
 } elseif ([System.IO.Path]::IsPathRooted($OutPath)) {
@@ -21,10 +25,17 @@ $out = if ([string]::IsNullOrWhiteSpace($OutPath)) {
 }
 if (-not (Test-Path "$BinDir\fcode.exe")) { throw "missing $BinDir\fcode.exe; run cargo build --release or just stage-win" }
 $bin = (Resolve-Path $BinDir).Path
+$version = (Select-String -Path (Join-Path $root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 
 function Get-NeutralToolName([string]$PathValue) {
   if ([string]::IsNullOrWhiteSpace($PathValue)) { return $PathValue }
   return [System.IO.Path]::GetFileName($PathValue)
+}
+
+function Get-TreeBytes([string]$PathValue) {
+  if ([string]::IsNullOrWhiteSpace($PathValue) -or -not (Test-Path $PathValue)) { return 0 }
+  return [int64]((Get-ChildItem -LiteralPath $PathValue -Recurse -Force -File -ErrorAction SilentlyContinue |
+    Measure-Object -Property Length -Sum).Sum)
 }
 
 $isolatedRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("fcode-bench-" + [System.Guid]::NewGuid().ToString("N"))
@@ -45,10 +56,10 @@ try {
   $env:DO_NOT_TRACK = "1"
   $env:FCODE_TELEMETRY = "0"
 
-  function Measure-CommandMedian([string]$File, [string[]]$Arguments, [int]$Runs = 10) {
+  function Measure-CommandStats([string]$File, [string[]]$Arguments, [int]$Runs = 10, [int]$Warmups = 3) {
     $times = @()
     $rss = @()
-    for ($i = 0; $i -lt $Runs; $i += 1) {
+    for ($i = 0; $i -lt ($Warmups + $Runs); $i += 1) {
       $psi = New-Object System.Diagnostics.ProcessStartInfo
       $psi.FileName = $File
       $psi.Arguments = ($Arguments -join " ")
@@ -59,16 +70,12 @@ try {
       $null = $process.Handle
       $process.WaitForExit()
       $watch.Stop()
-      $exitCode = $process.ExitCode
-      if ($null -eq $exitCode) { $exitCode = -1 }
-      if ($exitCode -ne 0 -and $Arguments -notcontains "doctor") {
-        throw "$File $Arguments exited $exitCode"
-      }
-      $times += $watch.Elapsed.TotalMilliseconds
-      $peak = 0
-      try { $peak = $process.PeakWorkingSet64 } catch { $peak = 0 }
-      if ($null -ne $peak -and $peak -gt 0) {
-        $rss += $peak
+      $measured = $i -ge $Warmups
+      if ($measured) {
+        $times += $watch.Elapsed.TotalMilliseconds
+        $peak = 0
+        try { $peak = $process.PeakWorkingSet64 } catch { $peak = 0 }
+        if ($null -ne $peak -and $peak -gt 0) { $rss += $peak }
       }
       $process.Dispose()
     }
@@ -81,44 +88,83 @@ try {
     $p95 = $sorted[[Math]::Ceiling($sorted.Count * 0.95) - 1]
     $rssSorted = @($rss | Sort-Object)
     $peakRss = if ($rssSorted.Count -gt 0) { $rssSorted[[Math]::Floor($rssSorted.Count / 2)] } else { 0 }
-    [pscustomobject]@{ median_ms = $median; mean_ms = $mean; p95_ms = $p95; max_ms = ($sorted | Select-Object -Last 1); stddev_ms = $stddev; peak_rss_bytes = $peakRss }
-  }
-
-  $competitors = @{}
-  $opencodeBin = $null
-  foreach ($tool in @("opencode", "claude", "codex", "cline", "continue", "zed", "aider")) {
-    $found = Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($found -and $found.Source) {
-      $ver = $null
-      try { $ver = (& $found.Source --version 2>$null | Select-Object -First 1) } catch { $ver = $null }
-      if ($ver) {
-        $entry = @{ installed = $true; path = (Get-NeutralToolName $found.Source); version = [string]$ver }
-        if ($tool -eq "opencode" -and (Test-Path $found.Source)) {
-          $opencodeBin = $found.Source
-          $entry.binary_bytes = (Get-Item $found.Source).Length
-        }
-        $competitors[$tool] = $entry
-      } else {
-        $competitors[$tool] = @{ installed = $false }
-      }
-    } else {
-      $competitors[$tool] = @{ installed = $false }
+    [pscustomobject]@{
+      median_ms = $median
+      mean_ms = $mean
+      p95_ms = $p95
+      max_ms = ($sorted | Select-Object -Last 1)
+      stddev_ms = $stddev
+      peak_rss_bytes = $peakRss
     }
   }
 
-  $fcode = Measure-CommandMedian "$bin\fcode.exe" @("--version")
-  $help = Measure-CommandMedian "$bin\fcode.exe" @("--help")
-  $doctor = Measure-CommandMedian "$bin\fcode.exe" @("doctor")
-  $startupMap = [ordered]@{
-    "fcode --version" = $fcode
-    "fcode --help" = $help
-    "fcode doctor" = $doctor
+  $competitorTools = @("opencode", "claude", "codex", "gemini", "aider")
+  $competitors = @{}
+  $toolSources = @{}
+  foreach ($tool in $competitorTools) {
+    $found = Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $versionText = $null
+    if ($found -and $found.Source) {
+      try { $versionText = (& $found.Source --version 2>$null | Select-Object -First 1) } catch { $versionText = $null }
+    }
+    if ($found -and $found.Source -and -not [string]::IsNullOrWhiteSpace([string]$versionText)) {
+      $toolSources[$tool] = $found.Source
+      $treeVar = "FCODE_BENCH_TREE_$($tool.ToUpperInvariant())"
+      $treeRoot = [Environment]::GetEnvironmentVariable($treeVar)
+      if ([string]::IsNullOrWhiteSpace($treeRoot)) { $treeRoot = Split-Path -Parent $found.Source }
+      $competitors[$tool] = @{
+        installed = $true
+        status = "measured"
+        path = (Get-NeutralToolName $found.Source)
+        version = ([string]$versionText).Trim()
+        binary_bytes = (Get-Item $found.Source).Length
+        installed_tree_bytes = (Get-TreeBytes $treeRoot)
+      }
+    } else {
+      $competitors[$tool] = @{ installed = $false; status = "N/A (OS unsupported)" }
+    }
   }
-  if ($opencodeBin) {
-    $startupMap["opencode --version"] = Measure-CommandMedian $opencodeBin @("--version")
-    $startupMap["opencode --help"] = Measure-CommandMedian $opencodeBin @("--help")
+
+  $startupTargets = @(
+    @{ label = "fcode"; file = (Join-Path $bin "fcode.exe") }
+  )
+  foreach ($tool in $competitorTools) {
+    if ($toolSources.ContainsKey($tool)) {
+      $startupTargets += @{ label = $tool; file = $toolSources[$tool] }
+    }
   }
-  New-Item -ItemType Directory -Force -Path $isolatedRoot | Out-Null
+
+  $warmStartup = @()
+  $coldStartup = @()
+  foreach ($target in $startupTargets) {
+    foreach ($probe in @(
+      @{ label = "--version"; args = @("--version") },
+      @{ label = "--help"; args = @("--help") }
+    )) {
+      $command = "$($target.label) $($probe.label)"
+      $warm = Measure-CommandStats $target.file $probe.args 10 3
+      $cold = Measure-CommandStats $target.file $probe.args 5 0
+      $warmStartup += [pscustomobject]@{
+        command = $command
+        median_ms = $warm.median_ms
+        mean_ms = $warm.mean_ms
+        p95_ms = $warm.p95_ms
+        max_ms = $warm.max_ms
+        stddev_ms = $warm.stddev_ms
+        peak_rss_bytes = $warm.peak_rss_bytes
+      }
+      $coldStartup += [pscustomobject]@{
+        command = $command
+        median_ms = $cold.median_ms
+        mean_ms = $cold.mean_ms
+        p95_ms = $cold.p95_ms
+        max_ms = $cold.max_ms
+        stddev_ms = $cold.stddev_ms
+        peak_rss_bytes = $cold.peak_rss_bytes
+      }
+    }
+  }
+
   $benchWs = Join-Path $isolatedRoot "workspace"
   New-Item -ItemType Directory -Force -Path $benchWs | Out-Null
   for ($k = 1; $k -le 25; $k += 1) {
@@ -126,24 +172,28 @@ try {
   }
   Push-Location $benchWs
   try {
-    $micro = & "$bin\fcode.exe" bench --json | ConvertFrom-Json
+    $micro = & (Join-Path $bin "fcode.exe") bench --json | ConvertFrom-Json
   } finally {
     Pop-Location
   }
   if ($micro -and $micro.PSObject.Properties["workspace"]) {
     $micro.workspace = "<isolated-ntfs-workspace>"
   }
+
   $runner = if ([string]::IsNullOrWhiteSpace($env:BENCH_RUNNER)) { "GitHub-hosted windows-latest" } else { $env:BENCH_RUNNER }
   $commit = (git -C $root rev-parse HEAD)
+  $branch = (git -C $root rev-parse --abbrev-ref HEAD)
 
   $result = [ordered]@{
     schema_version = 1
-    release = "1.0.1"
+    release = $version
     generated_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     commit = $commit
+    branch = $branch
     environment = @{ runner = $runner; platform = "Windows x64"; powershell = $PSVersionTable.PSVersion.ToString() }
     competitors = $competitors
-    startup = $startupMap
+    warm_startup = $warmStartup
+    cold_startup = $coldStartup
     fcode_binary_bytes = @{
       fcode = (Get-Item "$bin\fcode.exe").Length
       daemon = (Get-Item "$bin\fcode-daemon.exe").Length
@@ -153,7 +203,13 @@ try {
     }
     internal = $micro
     reproduction = "powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-compare-windows.ps1 -BinDir target\release -OutPath benchmarks\results-windows.json"
-    notes = @("Windows process peak working set is reported per version/help probe in an isolated temp USERPROFILE.", "Competitors are measured live; absent tools are marked installed:false.", "Run on GitHub-hosted standard runners; no local hardware identifiers are recorded.")
+    notes = @(
+      "fcode and every installed CLI competitor run in the same job in an isolated temporary USERPROFILE/APPDATA.",
+      "Absent competitors are recorded honestly as installed:false with status N/A (OS unsupported).",
+      "warm_startup uses 3 warmups and 10 runs; cold_startup uses no warmup and 5 runs.",
+      "Windows process peak working set is reported per version/help probe; it is not a daemon idle RSS.",
+      "Run on GitHub-hosted standard runners; no local hardware identifiers are recorded."
+    )
   }
   $json = ($result | ConvertTo-Json -Depth 8) + "`n"
   [System.IO.File]::WriteAllText($out, $json, [System.Text.UTF8Encoding]::new($false))

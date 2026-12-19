@@ -1,7 +1,7 @@
 # Desktop App
 
 `fcode-desktop` is a Tauri v2 application with a TypeScript client over the same
-loopback daemon the TUI uses. This page describes v1.0.1. Every panel — transcript,
+loopback daemon the TUI uses. This page describes v1.0.2. Every panel — transcript,
 diff, swarm graph, memory, schedules — is a projection of daemon state, not a
 private copy.
 
@@ -31,7 +31,11 @@ Three columns over one workspace:
   pinned workspaces, open-workspace tabs, branch and daemon status, the ten side
   tabs, and a theme toggle in the footer.
 - **Topbar** — session title, id and status; the swarm pill; the permission pill;
-  the new-session button. Model names never live here.
+  the new-session button. Clicking the title opens a rename dialog (also
+  available from each session row and `/rename`). New sessions start with a
+  neutral placeholder, get a prompt-derived provisional title on the first
+  message, and are refined in the background by the active model without
+  blocking the answer. Model names never live here.
 - **Composer deck** — the full model route and reasoning effort live in the
   input area. Long provider/model IDs wrap; they are never truncated with `...`.
   The picker opens upward with a full-route list.
@@ -80,6 +84,7 @@ The desktop menu mirrors the TUI registry, replacing `/theme` and `/quit` with
 | Command | Action |
 |---|---|
 | `/model <route>`, `/models` | switch route or open the model picker |
+| `/rename <title>` | rename the active session |
 | `/tree`, `/branch`, `/cd`, `/undo` | sessions, branching, workspace, checkpoint revert |
 | `/permissions` | cycle **Ask → Plan → Auto-Edit → Swarm-Auto** |
 | `/reason` | cycle reasoning effort: low, medium, high, max, ultra |
@@ -124,14 +129,24 @@ variant is a client hint, stripped before the HTTP call.
   validated Tauri command that checks the name, URL, env var, and model list
   before touching `~/.config/fcode/providers.toml`. Restart the daemon to load
   changes.
+- **Models** — full-width toolbar (search, ready-only filter, counter,
+  + Connect Provider), provider-grouped rows with one clean model name,
+  provider/context/capability badges, a single Default indicator or Set Default
+  action, and a dedicated Dynamic Swarm Routing card with default model and
+  per-role overrides.
 - **MCP** — the same `mcp.json` registry the CLI edits, through `/api/v1/mcp`.
-  Local stdio servers and remote HTTPS servers are managed here.
-- **Open raw config** — the MCP and provider panels link to the exact
-  `mcp.json` or `providers.toml` behind them. The raw file is the source of
-  truth; every save revalidates it, and an invalid file is refused rather than
-  half-applied.
+  Add servers from two tabs: **Local (stdio)** and **Remote (HTTP/SSE)**, with
+  env/headers/scope/project under **Advanced**. The list shows Ready/Offline
+  status, transport/auth badges, and toggle/remove actions.
+- **Open raw config** — the MCP, plugins, and provider panels link to the exact
+  `mcp.json` / `plugins.json` / `providers.toml` behind them, with a validated
+  in-app editor, **Open in system editor**, and folder reveal. The raw file is
+  the source of truth; every save revalidates it, and an invalid file is
+  refused rather than half-applied.
+- **Memory** — searchable workspace semantic memory with add and delete actions.
 - **Skills, plugins, connectors** — discovery and management for the extension
-  surfaces described in [Extensions](./extensions.md).
+  surfaces described in [Extensions](./extensions.md), split cleanly between
+  Plugins and Skills tabs.
 - **Schedules** — add, list, enable, disable, remove the fail-closed cron jobs.
 - **Language** — EN/TR switch. `/language` toggles persistently across sessions.
 - **Automation Planner** — plan routines from natural-language goals. Open with
@@ -161,7 +176,7 @@ Windows sidecar and installer pipeline:
 
 ```bash
 just desktop-win     # xwin build of fcode/fcode-daemon/fcode-tui/fcode-mcp + NSIS bundle
-just stage-win       # stage binaries and fcode_1.0.1_x64-setup.exe for inspection
+just stage-win       # stage binaries and fcode_1.0.2_x64-setup.exe for inspection
 just visual-verify   # screenshot the running app for the PR evidence
 ```
 

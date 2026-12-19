@@ -561,6 +561,30 @@ impl AppState {
         );
     }
 
+    pub fn render_skills_overlay(&self, area: Rect, buffer: &mut Buffer) {
+        let is_tr = matches!(self.locale, crate::i18n::Locale::Tr);
+        let rows = if self.skills_rows.is_empty() {
+            vec![if is_tr {
+                "yetenek bulunamadı · .fcode/skills/<ad>/SKILL.md ekleyin".to_string()
+            } else {
+                "no skills found · add .fcode/skills/<name>/SKILL.md".to_string()
+            }]
+        } else {
+            self.skills_rows.clone()
+        };
+        self.render_list_overlay(
+            if is_tr { "Yetenekler" } else { "Skills" },
+            if is_tr {
+                "yerleşik, genel ve çalışma alanı yetenekleri"
+            } else {
+                "built-in, global, and workspace capabilities"
+            },
+            &rows,
+            area,
+            buffer,
+        );
+    }
+
     pub fn render_usage_overlay(&self, area: Rect, buffer: &mut Buffer) {
         let is_tr = matches!(self.locale, crate::i18n::Locale::Tr);
         let fallback = vec![format!(

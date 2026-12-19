@@ -1,6 +1,6 @@
 {
   "name": "fcode-website",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "VitePress documentation site for fcode.",
@@ -8,9 +8,11 @@
   "scripts": {
     "dev": "vitepress dev",
     "build": "vitepress build",
-    "preview": "vitepress preview"
+    "preview": "vitepress preview",
+    "test:e2e": "playwright test --config e2e/playwright.config.mjs"
   },
   "devDependencies": {
+    "playwright": "1.66.0",
     "vitepress": "2.0.0-alpha.21"
   }
 }

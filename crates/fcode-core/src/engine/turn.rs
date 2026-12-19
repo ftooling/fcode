@@ -25,13 +25,28 @@ impl SessionEngine {
             let history = load_history(&store, session_id)?;
             (summary, history)
         };
+        let first_user_turn = history
+            .iter()
+            .all(|turn| turn.role != crate::backend::ModelRole::User);
+        let provisional = if first_user_turn && is_untitled_title(&summary.title, &summary.cwd) {
+            let source = if text.trim().is_empty() && !images.is_empty() {
+                "Image prompt".to_string()
+            } else {
+                text.clone()
+            };
+            let candidate = provisional_title(&source, &summary.cwd);
+            (candidate != UNTITLED_TITLE).then_some(candidate)
+        } else {
+            None
+        };
+        let model_route = summary.model.clone();
         {
             let _transition = self
                 .inner
                 .transition
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let update = {
+            let (update, rename_update) = {
                 let store = self
                     .inner
                     .store
@@ -50,12 +65,33 @@ impl SessionEngine {
                         text: text.clone(),
                     },
                 )?;
-                JournalUpdate {
+                let update = JournalUpdate {
                     event,
-                    summary: projected,
-                }
+                    summary: projected.clone(),
+                };
+                let rename_update = if let Some(title) = provisional.clone() {
+                    projected.title = title.clone();
+                    let event = append_locked(
+                        &store,
+                        &mut projected,
+                        SessionEventKind::SessionRenamed { title },
+                    )?;
+                    Some(JournalUpdate {
+                        event,
+                        summary: projected,
+                    })
+                } else {
+                    None
+                };
+                (update, rename_update)
             };
             self.publish_event(update)?;
+            if let Some(rename_update) = rename_update {
+                self.publish_event(rename_update)?;
+            }
+        }
+        if let Some(title) = provisional {
+            self.spawn_title_refinement(session_id, model_route, text.clone(), title);
         }
 
         let backend = Arc::clone(&self.inner.backend);

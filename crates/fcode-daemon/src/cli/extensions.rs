@@ -21,7 +21,7 @@ pub(super) fn cmd_skills(mut args: Vec<String>) -> Result<(), String> {
                         .map_err(|error| error.to_string())?
                 );
             } else if skills.is_empty() {
-                println!("no skills found · add .agents/skills/<name>/SKILL.md");
+                println!("no skills found · add .fcode/skills/<name>/SKILL.md");
             } else {
                 for skill in skills {
                     println!(
@@ -53,7 +53,7 @@ pub(super) fn cmd_skills(mut args: Vec<String>) -> Result<(), String> {
         }
         "paths" => {
             for root in extensions::skill_roots(&cwd) {
-                println!("{:<9} {}", root.scope, root.path.display());
+                println!("{:<9} {}", root.scope, root.path);
             }
         }
         other => return Err(format!("unknown skills command `{other}`")),

@@ -128,42 +128,76 @@ pub fn builtin_swarm_plugin(plugins_json: &Path) -> Value {
 }
 
 /// One skill root.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillRoot {
     /// Root directory containing `<name>/SKILL.md`.
-    pub path: PathBuf,
-    /// Scope label.
+    pub path: String,
+    /// Scope label (`workspace` or `global`).
     pub scope: String,
 }
 
-/// Workspace and user skill roots in precedence order.
+/// Workspace and global skill roots in precedence order.
+///
+/// `.fcode/skills/` is the canonical workspace root. `.agents/skills/` is kept
+/// as a read-compatible legacy root, and `~/.config/fcode/skills/` holds global
+/// capabilities.
 #[must_use]
 pub fn skill_roots(workspace: &Path) -> Vec<SkillRoot> {
     vec![
         SkillRoot {
-            path: workspace.join(".agents").join("skills"),
+            path: workspace
+                .join(".fcode")
+                .join("skills")
+                .display()
+                .to_string(),
             scope: "workspace".to_string(),
         },
         SkillRoot {
-            path: config_dir().join("skills"),
-            scope: "user".to_string(),
+            path: workspace
+                .join(".agents")
+                .join("skills")
+                .display()
+                .to_string(),
+            scope: "workspace".to_string(),
+        },
+        SkillRoot {
+            path: config_dir().join("skills").display().to_string(),
+            scope: "global".to_string(),
         },
     ]
 }
 
-/// Discover `SKILL.md` files under both roots, plus the built-in skills.
+/// Skill discovery under workspace and global roots, plus built-in skills.
 #[must_use]
 pub fn discover_skills(workspace: &Path) -> Vec<Skill> {
     discover_skills_from(workspace, &plugins_json_path())
 }
 
+fn skill_toggle_enabled(plugins_json: &Path, name: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(plugins_json) else {
+        return true;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return true;
+    };
+    match &value["skills"][name] {
+        Value::Bool(flag) => *flag,
+        Value::Object(entry) => entry
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        _ => true,
+    }
+}
+
 /// Skill discovery with an explicit `plugins.json` so embedded hosts and tests
-/// can resolve built-in toggles from an isolated directory.
+/// can resolve built-in and file-skill toggles from an isolated directory.
 #[must_use]
 pub fn discover_skills_from(workspace: &Path, plugins_json: &Path) -> Vec<Skill> {
     let mut skills = vec![builtin_swarm_skill(plugins_json)];
     for root in skill_roots(workspace) {
-        let Ok(entries) = std::fs::read_dir(&root.path) else {
+        let root_path = PathBuf::from(&root.path);
+        let Ok(entries) = std::fs::read_dir(&root_path) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -172,26 +206,128 @@ pub fn discover_skills_from(workspace: &Path, plugins_json: &Path) -> Vec<Skill>
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
+            if name.is_empty()
+                || name.len() > 64
+                || name.starts_with('.')
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            {
+                continue;
+            }
             let description = std::fs::read_to_string(&file)
                 .ok()
                 .map(|text| skill_description(&text))
                 .unwrap_or_default();
             skills.push(Skill {
-                name,
+                name: name.clone(),
                 description,
                 path: file.display().to_string(),
                 scope: root.scope.clone(),
                 builtin: false,
                 command: None,
-                enabled: true,
+                enabled: skill_toggle_enabled(plugins_json, &name),
             });
         }
     }
     skills.sort_by(|left, right| left.name.cmp(&right.name));
     // A stable sort keeps the built-in entry first among equal names, so a
-    // user directory can never shadow or duplicate a built-in skill.
+    // workspace or global directory can never shadow or duplicate a built-in skill.
     skills.dedup_by(|left, right| left.name == right.name);
     skills
+}
+
+fn validate_skill_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 48
+        || name == "."
+        || name == ".."
+        || name.starts_with('.')
+        || !name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+    {
+        return Err("skill name must be lowercase [a-z0-9_-], 1..=48 bytes".to_string());
+    }
+    Ok(())
+}
+
+/// Persist a skill enabled/disabled toggle in `plugins.json`.
+///
+/// Built-in `/swarm` uses the existing `plugins.swarm` key for backwards
+/// compatibility; file skills use `skills.<name>`.
+///
+/// # Errors
+///
+/// Returns an error for an invalid name, unreadable/corrupt `plugins.json`, or
+/// a failed atomic write.
+pub fn set_skill_enabled(
+    workspace: &Path,
+    plugins_json: &Path,
+    name: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    validate_skill_name(name)?;
+    let skills = discover_skills_from(workspace, plugins_json);
+    if !skills.iter().any(|skill| skill.name == name) {
+        return Err(format!("skill `{name}` is not installed"));
+    }
+    let mut document = if plugins_json.exists() {
+        let text = std::fs::read_to_string(plugins_json).map_err(|error| error.to_string())?;
+        serde_json::from_str::<Value>(&text)
+            .map_err(|error| format!("plugins.json must be valid JSON: {error}"))?
+    } else {
+        json!({"plugins": {}})
+    };
+    if !document.is_object() {
+        return Err("plugins.json must be a JSON object".to_string());
+    }
+    let root = document
+        .as_object_mut()
+        .ok_or_else(|| "plugins.json must be a JSON object".to_string())?;
+    let section = if name == "swarm" { "plugins" } else { "skills" };
+    let map = root
+        .entry(section)
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| format!("plugins.json `{section}` must be an object"))?;
+    map.insert(name.to_string(), Value::Bool(enabled));
+    let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
+    crate::config_raw::atomic_write(plugins_json, &format!("{text}\n"))
+}
+
+/// Scaffold a new `SKILL.md` under the workspace or global skills root.
+///
+/// # Errors
+///
+/// Returns an error for an invalid name, an existing directory, or a write
+/// failure.
+pub fn scaffold_skill(
+    workspace: Option<&Path>,
+    name: &str,
+    description: &str,
+) -> Result<PathBuf, String> {
+    validate_skill_name(name)?;
+    let root = workspace.map_or_else(
+        || config_dir().join("skills"),
+        |path| path.join(".fcode").join("skills"),
+    );
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let directory = root.join(name);
+    if !directory.starts_with(&root) {
+        return Err("skill destination escapes the skills root".to_string());
+    }
+    if directory.exists() {
+        return Err(format!("skill `{name}` already exists"));
+    }
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let clean_description = description.trim().replace(['\r', '\n'], " ");
+    let body = format!(
+        "---\nname: {name}\ndescription: {clean_description}\n---\n\n# {name}\n\n{clean_description}\n"
+    );
+    let file = directory.join("SKILL.md");
+    std::fs::write(&file, body).map_err(|error| error.to_string())?;
+    Ok(file)
 }
 
 fn skill_description(text: &str) -> String {
@@ -309,7 +445,7 @@ pub fn install_skill(url: &str, pin: &str, workspace: Option<&Path>) -> Result<P
     let name = repository_name(url)?;
     let root = workspace.map_or_else(
         || config_dir().join("skills"),
-        |path| path.join(".agents").join("skills"),
+        |path| path.join(".fcode").join("skills"),
     );
     std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     let destination = root.join(name);
@@ -909,6 +1045,58 @@ args = ["fmt"]
                 .as_str()
                 .is_some_and(|text| text.contains("/swarm"))
         );
+    }
+
+    #[test]
+    fn skill_roots_include_fcode_workspace_and_global_and_toggles_persist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        let roots = skill_roots(&workspace);
+        assert!(roots.iter().any(|root| {
+            root.path
+                == workspace
+                    .join(".fcode")
+                    .join("skills")
+                    .display()
+                    .to_string()
+                && root.scope == "workspace"
+        }));
+        assert!(roots.iter().any(|root| root.scope == "global"));
+        let plugins_json = dir.path().join("plugins.json");
+        let skill_file = workspace
+            .join(".fcode")
+            .join("skills")
+            .join("review")
+            .join("SKILL.md");
+        std::fs::create_dir_all(skill_file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&skill_file, "---\ndescription: Review flow\n---\n").expect("write");
+        let discovered = discover_skills_from(&workspace, &plugins_json);
+        assert!(
+            discovered
+                .iter()
+                .any(|skill| skill.name == "review" && skill.scope == "workspace" && skill.enabled)
+        );
+        set_skill_enabled(&workspace, &plugins_json, "review", false).expect("disable");
+        let discovered = discover_skills_from(&workspace, &plugins_json);
+        let review = discovered
+            .iter()
+            .find(|skill| skill.name == "review")
+            .expect("review skill");
+        assert!(!review.enabled);
+        set_skill_enabled(&workspace, &plugins_json, "swarm", false).expect("disable builtin");
+        let discovered = discover_skills_from(&workspace, &plugins_json);
+        assert!(
+            !discovered
+                .iter()
+                .find(|skill| skill.name == "swarm")
+                .expect("swarm")
+                .enabled
+        );
+        let created =
+            scaffold_skill(Some(&workspace), "release", "Release checklist").expect("scaffold");
+        assert!(created.is_file());
+        assert!(created.starts_with(workspace.join(".fcode").join("skills")));
+        assert!(scaffold_skill(Some(&workspace), "bad/name", "x").is_err());
     }
 
     #[test]

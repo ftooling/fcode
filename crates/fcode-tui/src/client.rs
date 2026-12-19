@@ -194,6 +194,15 @@ impl DaemonClient {
         .await
     }
 
+    /// Rename a session.
+    pub async fn rename_session(&self, session: &str, title: &str) -> Result<Value, String> {
+        self.post(
+            &format!("/api/v1/sessions/{session}/rename"),
+            json!({"title": title}),
+        )
+        .await
+    }
+
     /// Branch a session.
     pub async fn branch(&self, session: &str, title: Option<&str>) -> Result<Value, String> {
         self.post(
@@ -256,6 +265,12 @@ impl DaemonClient {
     /// Swarm list.
     pub async fn swarms(&self) -> Result<Value, String> {
         self.get("/api/v1/swarms").await
+    }
+
+    /// Discovered skills for a workspace.
+    pub async fn skills(&self, cwd: &str) -> Result<Value, String> {
+        self.get(&format!("/api/v1/skills?cwd={}", urlencode(cwd)))
+            .await
     }
 
     /// Swarm view.
@@ -484,8 +499,15 @@ pub enum UiEvent {
     ProvidersManage(Vec<String>),
     /// Cordis plugins overlay rows.
     Plugins(Vec<String>),
+    /// Skills overlay rows.
+    Skills(Vec<String>),
     /// Telemetry usage overlay rows.
     Usage(Vec<String>),
+    /// Active session title changed.
+    Renamed {
+        /// Final stored title.
+        title: String,
+    },
     /// Fatal poller error.
     Error(String),
 }
@@ -648,6 +670,34 @@ pub async fn switch_model(
         },
     )
     .await;
+}
+
+/// Rename a session in the background.
+pub async fn rename_session(
+    client: DaemonClient,
+    session: String,
+    title: String,
+    tx: std::sync::mpsc::SyncSender<UiEvent>,
+) {
+    match client.rename_session(&session, &title).await {
+        Ok(value) => {
+            let final_title = value["session"]["title"]
+                .as_str()
+                .unwrap_or(title.as_str())
+                .to_string();
+            push_event(&tx, UiEvent::Renamed { title: final_title }).await;
+        }
+        Err(error) => {
+            push_event(
+                &tx,
+                UiEvent::ActionDone {
+                    message: format!("rename failed: {error}"),
+                    session: None,
+                },
+            )
+            .await;
+        }
+    }
 }
 
 /// Branch a session in the background.

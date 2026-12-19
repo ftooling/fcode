@@ -50,7 +50,10 @@ website-check:
     pnpm --dir website install --frozen-lockfile
     pnpm --dir website build
 
-ci: fmt-check lint test deny win-check desktop-check desktop-e2e docs-check brand-check hygiene-check website-check ci-hardening
+website-e2e:
+    pnpm --dir website test:e2e
+
+ci: fmt-check lint test deny win-check desktop-check desktop-e2e docs-check brand-check hygiene-check website-check website-e2e ci-hardening
     @echo "ALL LOCAL CI GATES PASSED"
 
 win-binaries:

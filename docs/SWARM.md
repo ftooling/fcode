@@ -1,6 +1,6 @@
 # fcode Swarm
 
-Status: v1.0.1. Implementation: `crates/fcode-swarm`, `crates/fcode-daemon/src/swarm_runtime.rs`, `crates/fcode-daemon/src/api_extra.rs`.
+Status: v1.0.2. Implementation: `crates/fcode-swarm`, `crates/fcode-daemon/src/swarm_runtime.rs`, `crates/fcode-daemon/src/api_extra.rs`.
 
 ---
 

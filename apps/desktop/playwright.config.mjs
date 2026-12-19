@@ -3,6 +3,8 @@
 
 import { defineConfig } from "playwright/test";
 
+const port = process.env.FCODE_DESKTOP_E2E_PORT ?? "4173";
+
 export default defineConfig({
   testDir: "./e2e",
   testIgnore: /real-daemon\.spec\.mjs/,
@@ -12,14 +14,14 @@ export default defineConfig({
   workers: 1,
   reporter: [["list"]],
   use: {
-    baseURL: "http://127.0.0.1:4173",
+    baseURL: `http://127.0.0.1:${port}`,
     trace: "off",
     screenshot: "only-on-failure",
   },
   webServer: {
-    command: "pnpm exec vite preview --port 4173 --strictPort",
-    url: "http://127.0.0.1:4173",
-    reuseExistingServer: true,
+    command: `pnpm exec vite preview --port ${port} --strictPort`,
+    url: `http://127.0.0.1:${port}`,
+    reuseExistingServer: !process.env.CI,
     timeout: 30_000,
   },
 });

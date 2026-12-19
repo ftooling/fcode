@@ -16,7 +16,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fcode_memory::{MemoryStore, new_summary};
 use fcode_protocol::{
@@ -370,15 +370,14 @@ impl SessionEngine {
         request: StartSessionRequest,
         cwd_text: String,
     ) -> Result<StartedSession, CoreError> {
-        let title = request.title.unwrap_or_else(|| {
-            cwd_text
-                .trim_end_matches(['/', '\\'])
-                .rsplit(['/', '\\'])
-                .next()
-                .filter(|name| !name.is_empty())
-                .unwrap_or("session")
-                .to_string()
-        });
+        // Never seed a session title with the workspace folder name. The first
+        // user prompt replaces the placeholder immediately and a background
+        // model call may refine it further.
+        let title = request
+            .title
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| UNTITLED_TITLE.to_string());
         let mut summary = new_summary(title, cwd_text, request.model);
         summary.status = SessionStatus::Idle;
         let session_id = summary.id;
@@ -913,6 +912,108 @@ impl SessionEngine {
         let summary = update.summary.clone();
         self.publish_event(update)?;
         Ok(summary)
+    }
+
+    /// Rename a session explicitly (Desktop modal or TUI `/rename`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRequest`] for an empty or overlong title, or
+    /// a journal/session error.
+    pub fn rename_session(
+        &self,
+        session_id: SessionId,
+        title: String,
+    ) -> Result<SessionSummary, CoreError> {
+        let title = sanitize_manual_title(&title).map_err(CoreError::InvalidRequest)?;
+        self.apply_title(session_id, title, None, false)
+    }
+
+    fn apply_generated_title(
+        &self,
+        session_id: SessionId,
+        expected_current: &str,
+        title: String,
+    ) -> Result<(), CoreError> {
+        self.apply_title(session_id, title, Some(expected_current), true)?;
+        Ok(())
+    }
+
+    fn apply_title(
+        &self,
+        session_id: SessionId,
+        title: String,
+        expected_current: Option<&str>,
+        skip_terminal: bool,
+    ) -> Result<SessionSummary, CoreError> {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let update = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut projected = store.session(session_id)?;
+            if skip_terminal && projected.status.is_terminal() {
+                return Ok(projected);
+            }
+            if let Some(expected) = expected_current
+                && projected.title != expected
+            {
+                return Ok(projected);
+            }
+            if projected.title == title {
+                return Ok(projected);
+            }
+            projected.title = title.clone();
+            let event = append_locked(
+                &store,
+                &mut projected,
+                SessionEventKind::SessionRenamed { title },
+            )?;
+            JournalUpdate {
+                event,
+                summary: projected,
+            }
+        };
+        let summary = update.summary.clone();
+        self.publish_event(update)?;
+        Ok(summary)
+    }
+
+    fn spawn_title_refinement(
+        &self,
+        session_id: SessionId,
+        model: String,
+        prompt: String,
+        provisional: String,
+    ) {
+        if prompt.trim().is_empty() || model.trim().is_empty() {
+            return;
+        }
+        let engine = self.clone();
+        let prompt = prompt.chars().take(2_000).collect::<String>();
+        tokio::spawn(async move {
+            let generated = tokio::time::timeout(
+                Duration::from_secs(15),
+                engine.inner.backend.generate_title(&model, &prompt),
+            )
+            .await;
+            let Ok(Ok(raw)) = generated else {
+                return;
+            };
+            let Some(title) = sanitize_generated_title(&raw) else {
+                return;
+            };
+            if title.eq_ignore_ascii_case(&provisional) {
+                return;
+            }
+            let _ = engine.apply_generated_title(session_id, &provisional, title);
+        });
     }
 
     /// Branch a session: create a new idle session with a copy of the source

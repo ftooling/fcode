@@ -7,39 +7,105 @@
 import { readFileSync } from "node:fs";
 
 const resultsPath = process.argv[2] ?? "dist/results.json";
-const harnessPath = process.argv[3] ?? "dist/harness-bench-v1.0.1.json";
-const results = JSON.parse(readFileSync(resultsPath, "utf8"));
-const harness = JSON.parse(readFileSync(harnessPath, "utf8"));
+const harnessPath = process.argv[3] ?? "dist/harness-bench-v1.0.2.json";
+const results = JSON.parse(readFileSync(resultsPath, "utf8").replace(/^\uFEFF/, ""));
+const harness = JSON.parse(readFileSync(harnessPath, "utf8").replace(/^\uFEFF/, ""));
+const windows = results.windows ?? {};
+const TOOLS = ["fcode", "opencode", "claude", "codex", "gemini", "aider"];
 
-const fmtMs = (value) => `${Number(value ?? 0).toFixed(2)} ms`;
-const startup = (rows, command) =>
-  (rows ?? []).find((row) => row.command === command)?.median_ms;
+const fmtMs = (value) => (value === null || value === undefined ? "N/A" : `${Number(value).toFixed(2)} ms`);
+const fmtMb = (bytes) => {
+  if (bytes === null || bytes === undefined || Number.isNaN(Number(bytes))) return "N/A";
+  return `${(Number(bytes) / 1024 / 1024).toFixed(1)} MB`;
+};
+const fmtRss = (bytes) => {
+  if (bytes === null || bytes === undefined || Number.isNaN(Number(bytes))) return "N/A";
+  return `${(Number(bytes) / 1024 / 1024).toFixed(1)} MiB`;
+};
+const startupRow = (rows, command) => (rows ?? []).find((row) => row.command === command);
+const competitorInfo = (tool, os) => {
+  if (tool === "fcode") return { installed: true, status: "measured", version: results.release ?? windows.release ?? "local" };
+  const data = os === "windows" ? windows : results;
+  return data?.competitors?.[tool] ?? { installed: false, status: "N/A (OS unsupported)" };
+};
+const startupCell = (tool, os, command, field = "median_ms") => {
+  const info = competitorInfo(tool, os);
+  if (!info.installed) return "N/A (OS unsupported)";
+  const rows = os === "windows" ? windows.warm_startup : results.warm_startup;
+  const row = startupRow(rows, command);
+  return row ? fmtMs(row[field]) : "N/A";
+};
+const coldCell = (tool, os, command) => {
+  const info = competitorInfo(tool, os);
+  if (!info.installed) return "N/A (OS unsupported)";
+  const rows = os === "windows" ? windows.cold_startup : results.cold_startup;
+  const row = startupRow(rows, command);
+  return row ? fmtMs(row.median_ms) : "N/A";
+};
+const rssCell = (tool, os) => {
+  const info = competitorInfo(tool, os);
+  if (!info.installed) return "N/A (OS unsupported)";
+  const rows = os === "windows" ? windows.warm_startup : results.warm_startup;
+  const row = startupRow(rows, `${tool} --version`);
+  return row ? fmtRss(row.peak_rss_bytes) : "N/A";
+};
+const sizeCell = (tool, os, field) => {
+  const info = competitorInfo(tool, os);
+  if (!info.installed) return "N/A (OS unsupported)";
+  if (tool === "fcode") {
+    const sizes = os === "windows" ? windows.fcode_binary_bytes : results.fcode_binary_bytes;
+    return fmtMb(sizes?.fcode);
+  }
+  return fmtMb(info[field]);
+};
+const versionCell = (tool, os) => {
+  const info = competitorInfo(tool, os);
+  if (!info.installed) return "N/A (OS unsupported)";
+  return info.version ?? "unknown";
+};
+
 const internal = results.internal ?? {};
 const micro = internal.micro?.results ?? [];
 const microValue = (name) => micro.find((row) => row.name === name)?.value;
-const windowsStartup = results.windows?.startup ?? {};
-const competitorStatus = Object.entries(results.competitors ?? {})
-  .map(([name, info]) => `${name}: ${info?.installed ? `installed (${info.version ?? "unknown"})` : "absent"}`)
-  .join(", ");
+const runnerUbuntu = results.environment?.runner ?? "GitHub-hosted ubuntu-24.04";
+const runnerWindows = windows.environment?.runner ?? "GitHub-hosted windows-latest";
 
 const lines = [
-  "# fcode neutral benchmark summary",
+  "# fcode neutral multi-competitor benchmark summary",
   "",
-  `- Release: **${results.release ?? "1.0.1"}**`,
+  `- Release: **${results.release ?? windows.release ?? "1.0.2"}**`,
   `- Commit: \`${results.commit ?? "unknown"}\``,
   `- Generated at: ${results.generated_at ?? "unknown"}`,
-  `- Runners: ${results.environment?.runner ?? "GitHub-hosted ubuntu-24.04"} and ${results.windows?.environment?.runner ?? "GitHub-hosted windows-latest"}`,
-  `- Competitors: ${competitorStatus}`,
+  `- Runners: ${runnerUbuntu} and ${runnerWindows}`,
   `- Workflow run: ${results.source_run ?? "workflow_dispatch on main"}`,
   "",
-  "## Startup (median)",
+  "## Warm startup (`--version` median · peak RSS)",
   "",
-  "| Command | Ubuntu runner | Windows runner |",
+  "| Tool | Ubuntu `--version` | Ubuntu RSS | Windows `--version` | Windows RSS |",
+  "|---|---:|---:|---:|---:|",
+  ...TOOLS.map((tool) => {
+    const ubuntu = startupCell(tool, "ubuntu", `${tool} --version`);
+    const win = startupCell(tool, "windows", `${tool} --version`);
+    return `| \`${tool}\` | ${ubuntu} | ${rssCell(tool, "ubuntu")} | ${win} | ${rssCell(tool, "windows")} |`;
+  }),
+  "",
+  "## Warm startup (`--help` median)",
+  "",
+  "| Tool | Ubuntu `--help` | Windows `--help` |",
   "|---|---:|---:|",
-  `| \`fcode --version\` | ${fmtMs(startup(results.warm_startup, "fcode --version"))} | ${fmtMs(windowsStartup["fcode --version"]?.median_ms)} |`,
-  `| \`fcode --help\` | ${fmtMs(startup(results.warm_startup, "fcode --help"))} | ${fmtMs(windowsStartup["fcode --help"]?.median_ms)} |`,
-  `| \`opencode --version\` | ${fmtMs(startup(results.warm_startup, "opencode --version"))} | ${fmtMs(windowsStartup["opencode --version"]?.median_ms)} |`,
-  `| \`opencode --help\` | ${fmtMs(startup(results.warm_startup, "opencode --help"))} | ${fmtMs(windowsStartup["opencode --help"]?.median_ms)} |`,
+  ...TOOLS.map((tool) => `| \`${tool}\` | ${startupCell(tool, "ubuntu", `${tool} --help`)} | ${startupCell(tool, "windows", `${tool} --help`)} |`),
+  "",
+  "## Cold startup (`--version` / `--help` median)",
+  "",
+  "| Tool | Ubuntu `--version` | Ubuntu `--help` | Windows `--version` | Windows `--help` |",
+  "|---|---:|---:|---:|---:|",
+  ...TOOLS.map((tool) => `| \`${tool}\` | ${coldCell(tool, "ubuntu", `${tool} --version`)} | ${coldCell(tool, "ubuntu", `${tool} --help`)} | ${coldCell(tool, "windows", `${tool} --version`)} | ${coldCell(tool, "windows", `${tool} --help`)} |`),
+  "",
+  "## Installed footprint",
+  "",
+  "| Tool | Version (Ubuntu) | Ubuntu binary | Ubuntu package | Version (Windows) | Windows binary | Windows package |",
+  "|---|---|---:|---:|---|---:|---:|",
+  ...TOOLS.map((tool) => `| \`${tool}\` | ${versionCell(tool, "ubuntu")} | ${sizeCell(tool, "ubuntu", "binary_bytes")} | ${sizeCell(tool, "ubuntu", "installed_tree_bytes")} | ${versionCell(tool, "windows")} | ${sizeCell(tool, "windows", "binary_bytes")} | ${sizeCell(tool, "windows", "installed_tree_bytes")} |`),
   "",
   "## Internal engine metrics (Ubuntu runner)",
   "",
@@ -50,9 +116,9 @@ const lines = [
   `| Hybrid memory median (1,000 events) | ${fmtMs(internal.hybrid_memory?.median_ms)} |`,
   `| Hermes Harness-Bench | ${harness.passed}/${harness.total} (${harness.score_pct ?? 0}%) |`,
   "",
-  "Raw evidence: `results.json` and `harness-bench-v1.0.1.json` artifacts from this workflow run.",
+  "Raw evidence: `results.json` and `harness-bench-v1.0.2.json` artifacts from this workflow run.",
   "",
-  "No workstation CPU, RAM, hostname, or personal paths are recorded. Numbers are from standard GitHub-hosted public runners (ubuntu-24.04 + windows-latest).",
+  "No workstation CPU, RAM, hostname, or personal paths are recorded. Numbers are from standard GitHub-hosted public runners (ubuntu-24.04 + windows-latest). Cells marked `N/A (OS unsupported)` mean the official CLI package could not be installed/measured on that runner.",
   "",
 ];
 

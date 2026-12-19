@@ -422,9 +422,22 @@ pub(super) fn apply_ui_event(
             state.plugins_rows = rows;
             state.open_mode(Mode::Plugins);
         }
+        UiEvent::Skills(rows) => {
+            state.skills_rows = rows;
+            state.open_mode(Mode::Skills);
+        }
         UiEvent::Usage(rows) => {
             state.usage_rows = rows;
             state.open_mode(Mode::Usage);
+        }
+        UiEvent::Renamed { title } => {
+            state.title = title.clone();
+            if let Some(session) = state.session.as_deref()
+                && let Some(row) = state.sessions.iter_mut().find(|row| row.id == session)
+            {
+                row.title = title.clone();
+            }
+            state.set_status(format!("renamed · {title}"));
         }
         UiEvent::Error(error) => state.set_status(error),
     }
@@ -479,7 +492,7 @@ pub(super) fn ensure_live_session(
     let created = runtime.block_on(client.ensure_session_with_environment(
         &state.workspace,
         &state.model,
-        "interactive session",
+        "",
         &state.permission_mode,
         state.session.as_deref(),
         Some(environment),

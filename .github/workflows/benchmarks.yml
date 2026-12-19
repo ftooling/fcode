@@ -17,13 +17,13 @@ env:
 
 jobs:
   benchmark-ubuntu:
-    name: Reproducible Benchmarks · Ubuntu
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    name: Multi-competitor Benchmarks · Ubuntu
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
     env:
-      BENCH_RUNNER: "ubuntu-24.04 (GitHub-hosted)"
+      BENCH_RUNNER: "ubuntu-latest (GitHub-hosted)"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -36,7 +36,7 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
 
-      - name: Install benchmark tools
+      - name: Install benchmark tools and CLI competitors
         shell: bash
         run: |
           set -euo pipefail
@@ -49,6 +49,28 @@ jobs:
           chmod +x "$RUNNER_TEMP/opencode/opencode"
           "$RUNNER_TEMP/opencode/opencode" --version
           echo "$RUNNER_TEMP/opencode" >> "$GITHUB_PATH"
+          echo "FCODE_BENCH_TREE_OPENCODE=$RUNNER_TEMP/opencode" >> "$GITHUB_ENV"
+
+          for spec in "claude:@anthropic-ai/claude-code" "codex:@openai/codex" "gemini:@google/gemini-cli"; do
+            tool="${spec%%:*}"
+            pkg="${spec#*:}"
+            prefix="$RUNNER_TEMP/npm-$tool"
+            mkdir -p "$prefix"
+            if npm install --prefix "$prefix" --no-audit --no-fund "$pkg" >/dev/null 2>&1 && [ -x "$prefix/node_modules/.bin/$tool" ]; then
+              echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
+              echo "FCODE_BENCH_TREE_$(printf '%s' "$tool" | tr '[:lower:]' '[:upper:]')=$prefix" >> "$GITHUB_ENV"
+            else
+              echo "::warning::$pkg unavailable on ubuntu-latest; recorded as N/A (OS unsupported)"
+            fi
+          done
+
+          python3 -m venv "$RUNNER_TEMP/aider-venv"
+          if "$RUNNER_TEMP/aider-venv/bin/pip" install --quiet aider-chat && [ -x "$RUNNER_TEMP/aider-venv/bin/aider" ]; then
+            echo "$RUNNER_TEMP/aider-venv/bin" >> "$GITHUB_PATH"
+            echo "FCODE_BENCH_TREE_AIDER=$RUNNER_TEMP/aider-venv" >> "$GITHUB_ENV"
+          else
+            echo "::warning::aider-chat unavailable on ubuntu-latest; recorded as N/A (OS unsupported)"
+          fi
 
       - name: Build release binaries
         run: cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp -p fcode-bench
@@ -56,7 +78,7 @@ jobs:
       - name: Run harness benchmark suite
         run: ./target/release/fcode-bench --json > benchmarks/harness-bench-ubuntu.json
 
-      - name: Run isolated runtime comparison
+      - name: Run isolated multi-competitor comparison
         run: bash scripts/bench-compare.sh benchmarks/results-ubuntu.json
 
       - name: Upload Ubuntu benchmark artifacts
@@ -68,9 +90,9 @@ jobs:
             benchmarks/results-ubuntu.json
 
   benchmark-windows:
-    name: Reproducible Benchmarks · Windows
+    name: Multi-competitor Benchmarks · Windows
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     permissions:
       contents: read
     env:
@@ -87,7 +109,7 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
 
-      - name: Install pinned comparison binary
+      - name: Install CLI competitors
         shell: bash
         run: |
           set -euo pipefail
@@ -98,12 +120,34 @@ jobs:
           find "$RUNNER_TEMP/opencode" -maxdepth 2 -type f -name 'opencode.exe' -exec mv {} "$RUNNER_TEMP/opencode/opencode.exe" \;
           "$RUNNER_TEMP/opencode/opencode.exe" --version
           echo "$RUNNER_TEMP/opencode" >> "$GITHUB_PATH"
+          echo "FCODE_BENCH_TREE_OPENCODE=$RUNNER_TEMP/opencode" >> "$GITHUB_ENV"
+
+          for spec in "claude:@anthropic-ai/claude-code" "codex:@openai/codex" "gemini:@google/gemini-cli"; do
+            tool="${spec%%:*}"
+            pkg="${spec#*:}"
+            prefix="$RUNNER_TEMP/npm-$tool"
+            mkdir -p "$prefix"
+            if npm install --prefix "$prefix" --no-audit --no-fund "$pkg" >/dev/null 2>&1 && [ -f "$prefix/node_modules/.bin/$tool.cmd" -o -f "$prefix/node_modules/.bin/$tool" ]; then
+              echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
+              echo "FCODE_BENCH_TREE_$(printf '%s' "$tool" | tr '[:lower:]' '[:upper:]')=$prefix" >> "$GITHUB_ENV"
+            else
+              echo "::warning::$pkg unavailable on windows-latest; recorded as N/A (OS unsupported)"
+            fi
+          done
+
+          python -m venv "$RUNNER_TEMP/aider-venv"
+          if "$RUNNER_TEMP/aider-venv/Scripts/python.exe" -m pip install --quiet aider-chat && { [ -f "$RUNNER_TEMP/aider-venv/Scripts/aider.exe" ] || [ -f "$RUNNER_TEMP/aider-venv/Scripts/aider" ]; }; then
+            echo "$RUNNER_TEMP/aider-venv/Scripts" >> "$GITHUB_PATH"
+            echo "FCODE_BENCH_TREE_AIDER=$RUNNER_TEMP/aider-venv" >> "$GITHUB_ENV"
+          else
+            echo "::warning::aider-chat unavailable on windows-latest; recorded as N/A (OS unsupported)"
+          fi
 
       - name: Build Windows release binaries
         shell: bash
         run: cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp -p fcode-bench
 
-      - name: Run isolated Windows runtime comparison
+      - name: Run isolated Windows multi-competitor comparison
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-compare-windows.ps1 -BinDir target\release -OutPath benchmarks\results-windows.json
 
@@ -116,7 +160,7 @@ jobs:
   publish-neutral:
     name: Publish neutral benchmark evidence
     needs: [benchmark-ubuntu, benchmark-windows]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
@@ -145,7 +189,7 @@ jobs:
           ubuntu.source_run = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
           fs.writeFileSync("dist/results.json", `${JSON.stringify(ubuntu, null, 2)}\n`);
           NODE
-          cp artifacts/harness-bench-ubuntu.json dist/harness-bench-v1.0.1.json
+          cp artifacts/harness-bench-ubuntu.json dist/harness-bench-v1.0.2.json
           node scripts/render-benchmarks.mjs dist/results.json dist/harness-bench-v1.0.1.json > dist/BENCHMARKS.md
           cat dist/BENCHMARKS.md >> "$GITHUB_STEP_SUMMARY"
 

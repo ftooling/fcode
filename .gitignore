@@ -64,3 +64,7 @@ apps/desktop/src-tauri/binaries/
 # Playwright artifacts
 apps/desktop/test-results/
 apps/desktop/playwright-report/
+
+# Website Playwright artifacts
+website/test-results/
+website/playwright-report/

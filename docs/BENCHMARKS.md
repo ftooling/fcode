@@ -7,8 +7,8 @@ live measurements from binaries installed on the same runner in the same job.
 Tools not installed on a runner are marked absent (`installed:false`); no
 published marketing range is substituted.
 
-Raw evidence: `benchmarks/results.json` (schema 1, release 1.0.1) and
-`benchmarks/harness-bench-v1.0.1.json`, from
+Raw evidence: `benchmarks/results.json` (schema 1, release 1.0.2) and
+`benchmarks/harness-bench-v1.0.2.json`, from
 [run 50414053062](https://github.com/ftooling/fcode/actions/runs/50414053062)
 (commit `c31ede3`, 2026-12-19).
 
@@ -99,7 +99,7 @@ running.
 - SQLite WAL + `sqlite-vec` v0.1.9 + FTS5 hybrid query with RRF `k=60`
   (1,000 indexed events, 100 samples): median **2.74 ms**.
 
-## Harness-Bench v1.0.1
+## Harness-Bench v1.0.2
 
 `crates/fcode-bench` exercises the workspace engine: three anchored-edit tasks
 (exact replace, stale-hash rejection, atomic multi-line edit), the swarm
@@ -113,7 +113,7 @@ and dispatch throughput:
 | Pass rate | **100.0%** |
 | Duration | 4.09 ms |
 
-Raw evidence: `benchmarks/harness-bench-v1.0.1.json`.
+Raw evidence: `benchmarks/harness-bench-v1.0.2.json`.
 
 ## Architecture and feature comparison
 

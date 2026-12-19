@@ -10,7 +10,7 @@
 <p align="center"><strong>Native Rust coding-agent harness — CLI, Ratatui TUI, Tauri v2 Desktop, MCP, ACP, and multi-agent /swarm on one event-sourced engine.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/ftooling/fcode/releases/tag/v1.0.1"><img alt="Release v1.0.1" src="https://img.shields.io/badge/release-v1.0.1-58c4dc.svg" /></a>
+  <a href="https://github.com/ftooling/fcode/releases/tag/v1.0.2"><img alt="Release v1.0.2" src="https://img.shields.io/badge/release-v1.0.2-58c4dc.svg" /></a>
   <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7dd3a8.svg" /></a>
   <a href="https://www.rust-lang.org/"><img alt="Rust 1.90+" src="https://img.shields.io/badge/Rust-1.90+-d97757.svg" /></a>
   <a href="docs/STANDARDS.md"><img alt="MCP 2026-07-28" src="https://img.shields.io/badge/MCP-2026--07--28-b48ead.svg" /></a>
@@ -32,7 +32,7 @@ Most coding agents wrap a Node.js or Python loop around shell calls and keep sep
 - **Zero-config launch, 330 providers:** Pick up existing env keys or local servers automatically (`Ollama`, `LM Studio`, `llama.cpp`, `vLLM`), or connect via the searchable `/connect` catalog across OpenAI, Anthropic, Google Gemini, OpenRouter, Bedrock, Vertex, Azure, and custom compatible gateways.
 - **Built-in `/swarm` coordination:** An orchestrator, planner, cross-family critic, and git worktree workers run as real engine sessions with logical file locks and critic veto.
 - **Desktop and TUI parity:** 6 zero-credential internal MCP presets (`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`, `fcode-diagnostics`, `fcode-docs`), remote Streamable HTTP / SSE MCP servers, one-click raw config editing, integrated `portable-pty` terminal, 9 themes, and EN/TR UI locales. As of
-  v1.0.1 shell commands route over real WSL and SSH sessions, and clipboard
+  v1.0.2 shell commands route over real WSL and SSH sessions, and clipboard
   images paste straight into multimodal models.
 
 ## Install
@@ -57,7 +57,7 @@ scoop bucket add fcode https://github.com/ftooling/scoop-bucket.git && scoop ins
 cargo install --git https://github.com/ftooling/fcode.git fcode-cli
 ```
 
-Windows Desktop installer (`fcode_1.0.1_x64-setup.exe`, bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp` with `SHA256SUMS.txt`) is published under [Releases](https://github.com/ftooling/fcode/releases/tag/v1.0.1).
+Windows Desktop installer (`fcode_1.0.2_x64-setup.exe`, bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp` with `SHA256SUMS.txt`) is published under [Releases](https://github.com/ftooling/fcode/releases/tag/v1.0.2).
 
 ```bash
 fcode                # interactive TUI in the current workspace
@@ -71,14 +71,14 @@ fcode run "..."      # single-shot headless run
 |---|---|---|
 | ![Desktop dark](assets/demo/desktop-dark.png) | ![Desktop light](assets/demo/desktop-light.png) | ![Ratatui TUI](assets/demo/tui-welcome.png) |
 
-## Benchmarks (`v1.0.1`)
+## Benchmarks (`v1.0.2`)
 
 Measured on GitHub-hosted standard CI runners (`ubuntu-24.04` and
 `windows-latest`) against the live-installed `opencode v2.6.4` in the same
 job ([run 50414053062](https://github.com/ftooling/fcode/actions/runs/50414053062),
 [benchmarks/results.json](benchmarks/results.json)):
 
-| Metric | fcode 1.0.1 | opencode 2.6.4 |
+| Metric | fcode 1.0.2 | opencode 2.6.4 |
 |---|---:|---:|
 | `--version` warm median, Ubuntu | **0.96 ms** (4.2 MiB RSS) | 92.96 ms (88.7 MiB RSS) |
 | `--version` cold median, Ubuntu | **0.99 ms** (4.2 MiB RSS) | 98.49 ms (88.8 MiB RSS) |
@@ -87,7 +87,7 @@ job ([run 50414053062](https://github.com/ftooling/fcode/actions/runs/5041405306
 | `--help` median, Windows | **18.32 ms** | 121.23 ms |
 | CLI binary, Ubuntu / Windows | **23.3 MB** / **17.2 MB** | 270.5 MB / 272.6 MB |
 
-Internal engine metrics (`benchmarks/results.json` & `benchmarks/harness-bench-v1.0.1.json`): daemon idle **13.6 MiB** (10 sessions **14.3 MiB**), `LINE#HASH` **51,828 edits/s**, in-process MCP dispatch **0.41 ms** median, CoALA hybrid memory **2.74 ms** median (1,000 events), Hermes Harness-Bench **7/7 (100.0%)** in `4.09 ms`. `claude`, `codex`, `cline`, `continue`, `zed`, and `aider` were not installed on the runners (`installed:false`). Full methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Internal engine metrics (`benchmarks/results.json` & `benchmarks/harness-bench-v1.0.2.json`): daemon idle **13.6 MiB** (10 sessions **14.3 MiB**), `LINE#HASH` **51,828 edits/s**, in-process MCP dispatch **0.41 ms** median, CoALA hybrid memory **2.74 ms** median (1,000 events), Hermes Harness-Bench **7/7 (100.0%)** in `4.09 ms`. `claude`, `codex`, `cline`, `continue`, `zed`, and `aider` were not installed on the runners (`installed:false`). Full methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## How fcode compares
 

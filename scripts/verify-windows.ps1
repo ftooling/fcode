@@ -5,7 +5,7 @@
 # Bounded timeouts, full stdout/stderr redirection, and process-tree cleanup.
 
 $ErrorActionPreference = "Stop"
-$installer = "C:\fcode-runtime\bin\fcode_1.0.1_x64-setup.exe"
+$installer = "C:\fcode-runtime\bin\fcode_1.0.2_x64-setup.exe"
 $runtime = "C:\fcode-runtime"
 $visual = Join-Path $runtime "visual"
 $shot = Join-Path $runtime "screenshots"
@@ -50,7 +50,7 @@ function Stop-AllFcodeProcesses {
       Stop-ProcessTree $pidValue
     }
     $trackedPids.Clear()
-    Get-Process fcode,fcode-daemon,fcode-tui,fcode-desktop,fcode_1.0.1_x64-setup -ErrorAction SilentlyContinue |
+    Get-Process fcode,fcode-daemon,fcode-tui,fcode-desktop,fcode_1.0.2_x64-setup -ErrorAction SilentlyContinue |
       Stop-Process -Force -ErrorAction SilentlyContinue
   } finally {
     $ErrorActionPreference = $prevPref
@@ -163,7 +163,7 @@ try {
     }
     $versionText = "$($verRes.Stdout)`n$($verRes.Stderr)"
     if ($versionText -notmatch "1\.0\.1") {
-      Fail "fcode --version did not report 1.0.1: $versionText"
+      Fail "fcode --version did not report 1.0.2: $versionText"
     }
     Write-Output $verRes.Stdout.Trim()
 
@@ -307,7 +307,7 @@ default_model = "win-stub/win-model"
   if ($LASTEXITCODE -ne 0) { Fail "WSL fixture README.md missing after setup" }
   $env:FCODE_E2E_WSL_DISTRO = $wslDistro
   $env:FCODE_E2E_WSL_PATH = $wslFixture
-  $env:FCODE_E2E_SHOT = "C:/fcode-runtime/screenshots/desktop-v1.0.1-live.png"
+  $env:FCODE_E2E_SHOT = "C:/fcode-runtime/screenshots/desktop-v1.0.2-live.png"
   Write-Output "WSL fixture: $wslDistro :: $wslFixture"
 
   Write-Output "== desktop launch =="

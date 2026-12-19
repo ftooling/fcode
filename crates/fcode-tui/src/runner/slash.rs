@@ -303,7 +303,42 @@ pub(super) fn dispatch_slash(
                 let _ = client.patch_locale(&loc).await;
             });
         }
-        "/skills" => state.set_status("skills · run `fcode skills discover` for pinned skills"),
+        "/skills" => {
+            let client = client.clone();
+            let tx = tx.clone();
+            let cwd = state.workspace.clone();
+            runtime.spawn(async move {
+                let rows = match client.skills(&cwd).await {
+                    Ok(value) => value["skills"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|s| {
+                            let name = s["name"].as_str().unwrap_or("");
+                            let builtin = s["builtin"].as_bool().unwrap_or(false);
+                            let scope = s["scope"].as_str().unwrap_or("workspace");
+                            let source = if builtin { "builtin" } else { scope };
+                            let enabled = if s["enabled"].as_bool().unwrap_or(true) {
+                                "on"
+                            } else {
+                                "off"
+                            };
+                            let command = s["command"].as_str().unwrap_or("");
+                            let description = s["description"].as_str().unwrap_or("");
+                            if command.is_empty() {
+                                format!("{name:<16} {source:<9} {enabled:<3} {description}")
+                            } else {
+                                format!(
+                                    "{name:<16} {source:<9} {enabled:<3} {command:<8} {description}"
+                                )
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                    Err(error) => vec![format!("skills error: {error}")],
+                };
+                let _ = tx.send(UiEvent::Skills(rows));
+            });
+        }
         "/theme" => {
             if rest.is_empty() {
                 state.open_mode(Mode::ThemePicker);
@@ -671,6 +706,20 @@ materializes it on first `GET /api/v1/config/raw?kind=mcp`)"
         "/session" => {
             state.open_mode(Mode::SessionInfo);
             state.set_status("session · Esc closes · /copy copies the transcript");
+        }
+        "/rename" => {
+            if rest.is_empty() {
+                state.set_status("usage: /rename <new title>");
+            } else if let Some(session) = state.session.clone() {
+                runtime.spawn(client::rename_session(
+                    client.clone(),
+                    session,
+                    rest.to_string(),
+                    tx.clone(),
+                ));
+            } else {
+                state.set_status("no active session to rename");
+            }
         }
         "/copy" => {
             let selected = state

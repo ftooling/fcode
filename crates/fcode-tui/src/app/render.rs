@@ -242,6 +242,7 @@ impl AppState {
             Mode::Automations => self.render_automations(area, buffer),
             Mode::Providers => self.render_providers_overlay(area, buffer),
             Mode::Plugins => self.render_plugins_overlay(area, buffer),
+            Mode::Skills => self.render_skills_overlay(area, buffer),
             Mode::Usage => self.render_usage_overlay(area, buffer),
             Mode::ModePicker => self.render_mode_picker(area, buffer),
             Mode::RepoPicker => self.render_repo_picker(area, buffer),
