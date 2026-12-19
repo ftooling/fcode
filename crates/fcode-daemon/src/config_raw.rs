@@ -371,6 +371,7 @@ async fn raw_put(
             message,
         ));
     }
+    let _plugins_guard = (kind == ConfigKind::Plugins).then(crate::extensions::lock_plugins_json);
     let bytes = body.content.len();
     atomic_write(roots.file_for(kind), &body.content)
         .map_err(|message| api_error(StatusCode::INTERNAL_SERVER_ERROR, "config_write", message))?;

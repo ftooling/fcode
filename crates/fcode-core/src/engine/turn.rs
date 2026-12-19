@@ -51,6 +51,7 @@ impl SessionEngine {
             None
         };
         let model_route = summary.model.clone();
+        let mut provisional_applied = false;
         {
             let _transition = self
                 .inner
@@ -80,7 +81,9 @@ impl SessionEngine {
                     event,
                     summary: projected.clone(),
                 };
-                let rename_update = if let Some(title) = provisional.clone() {
+                let rename_update = if let Some(title) = provisional.clone()
+                    && store.latest_title_origin(session_id)? != Some(TitleOrigin::Manual)
+                {
                     projected.title = title.clone();
                     let event = append_locked(
                         &store,
@@ -100,13 +103,14 @@ impl SessionEngine {
                 (update, rename_update)
             };
             self.publish_event(update)?;
-            if let Some(rename_update) = rename_update
-                && let Err(error) = self.publish_event(rename_update)
-            {
-                tracing::warn!(%error, "provisional title published to journal but not broadcast");
+            if let Some(rename_update) = rename_update {
+                provisional_applied = true;
+                if let Err(error) = self.publish_event(rename_update) {
+                    tracing::warn!(%error, "provisional title published to journal but not broadcast");
+                }
             }
         }
-        if let Some(title) = provisional {
+        if provisional_applied && let Some(title) = provisional {
             self.spawn_title_refinement(session_id, model_route, text.clone(), title);
         }
 

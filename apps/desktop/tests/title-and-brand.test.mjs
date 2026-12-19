@@ -130,8 +130,8 @@ test("computeWindowTitle: an fcode workspace never doubles the product name", ()
 });
 
 test("computeWindowTitle: legacy `desktop · ` prefix is stripped, never duplicated", () => {
-  assert.equal(titleFor("desktop · Fix login", WEBSITES), "Fix login — Websites — fcode");
-  assert.equal(titleFor("desktop·fix login", WEBSITES), "fix login — Websites — fcode");
+  assert.equal(titleFor("desktop · Websites", WEBSITES), "Websites — fcode");
+  assert.equal(titleFor("desktop·websites", WEBSITES), "websites — fcode");
 });
 
 test("computeWindowTitle: raw UUIDs and hex prefixes never reach the title", () => {
@@ -148,9 +148,9 @@ test("computeWindowTitle: clean title without a workspace", () => {
   assert.equal(titleFor("Fix login", ""), "Fix login — fcode");
 });
 
-test("computeWindowTitle: an explicit title equal to the workspace is preserved", () => {
-  assert.equal(titleFor("websites", WEBSITES), "websites — Websites — fcode");
-  assert.equal(titleFor("WEBSITES", WEBSITES), "WEBSITES — Websites — fcode");
+test("computeWindowTitle: an explicit title equal to the workspace is preserved without duplication", () => {
+  assert.equal(titleFor("websites", WEBSITES), "websites — fcode");
+  assert.equal(titleFor("WEBSITES", WEBSITES), "WEBSITES — fcode");
 });
 
 test("computeWindowTitle: no output ever repeats `desktop ·` or leaks UUID fragments", () => {

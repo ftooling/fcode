@@ -20,6 +20,11 @@ all=("${tables[@]}")
 competitor_tools=(opencode claude codex gemini aider)
 
 release="$(jq -r '.release' "$json")"
+version="$(awk -F'"' '/^version = / {print $2; exit}' "$root/Cargo.toml")"
+if [ "$release" != "$version" ]; then
+  echo "BENCH_DRIFT: results.json release $release does not match Cargo.toml version $version" >&2
+  exit 1
+fi
 version_median="$(jq -r '.warm_startup[] | select(.command == "fcode --version") | .median_ms' "$json")"
 help_median="$(jq -r '.warm_startup[] | select(.command == "fcode --help") | .median_ms' "$json")"
 opencode_version="$(jq -r '.warm_startup[] | select(.command == "opencode --version") | .median_ms' "$json")"
@@ -116,6 +121,76 @@ if [ "$(jq -r '.version' "$harness_json")" != "$release" ]; then
   echo "BENCH_DRIFT: harness evidence version does not match release $release" >&2
   fail=1
 fi
+
+# Failing probes must not be published as measured timings.
+for os in ubuntu windows; do
+  if [ "$os" = "ubuntu" ]; then rows_expr='.warm_startup[], .cold_startup[]'; else rows_expr='.windows.warm_startup[], .windows.cold_startup[]'; fi
+  failed="$(jq -r "[${rows_expr} | select(.exit_ok == false) | .command] | join(\", \")" "$json")"
+  if [ -n "$failed" ]; then
+    echo "BENCH_DRIFT: $os probes exited non-zero: $failed" >&2
+    fail=1
+  fi
+done
+
+# Check cold timings, RSS and footprint cells for every tool/OS against JSON.
+check_ms() {
+  local value="$1"
+  shift
+  [ "$value" = "null" ] && return 0
+  expect_any "$(printf '%.2f ms' "$value")" "$@"
+}
+check_mib() {
+  local bytes="$1"
+  shift
+  [ "$bytes" = "null" ] && return 0
+  expect_any "$(awk -v b="$bytes" 'BEGIN { printf "%.1f MiB", b / 1048576 }')" "$@"
+}
+check_mb() {
+  local bytes="$1"
+  shift
+  [ "$bytes" = "null" ] && return 0
+  expect_any "$(awk -v b="$bytes" 'BEGIN { printf "%.1f MB", b / 1000000 }')" "$@"
+}
+for os in ubuntu windows; do
+  prefix=""; [ "$os" = "windows" ] && prefix=".windows"
+  for tool in fcode "${competitor_tools[@]}"; do
+    if [ "$tool" = "fcode" ]; then
+      for kind in warm cold; do
+        if [ "$kind" = "warm" ]; then rows=".warm_startup"; else rows=".cold_startup"; fi
+        for probe in version help; do
+          value="$(jq -r "${prefix}${rows}[] | select(.command == \"fcode --${probe}\") | .median_ms" "$json")"
+          check_ms "$value" "${tables[@]}"
+        done
+      done
+      binary="$(jq -r "${prefix}.fcode_binary_bytes.fcode" "$json")"
+      check_mb "$binary" "${tables[@]}"
+    else
+      status="$(jq -r "${prefix}.competitors[\"$tool\"].status // empty" "$json")"
+      if [ "$status" = "measured" ]; then
+        for kind in warm cold; do
+          if [ "$kind" = "warm" ]; then rows=".warm_startup"; else rows=".cold_startup"; fi
+          for probe in version help; do
+            value="$(jq -r "${prefix}${rows}[] | select(.command == \"${tool} --${probe}\") | .median_ms" "$json")"
+            check_ms "$value" "${tables[@]}"
+          done
+        done
+        rss="$(jq -r "${prefix}.warm_startup[] | select(.command == \"${tool} --version\") | .peak_rss_bytes" "$json")"
+        check_mib "$rss" "${tables[@]}"
+        binary="$(jq -r "${prefix}.competitors[\"$tool\"].binary_bytes" "$json")"
+        tree="$(jq -r "${prefix}.competitors[\"$tool\"].installed_tree_bytes" "$json")"
+        check_mb "$binary" "${tables[@]}"
+        check_mb "$tree" "${tables[@]}"
+      fi
+    fi
+  done
+done
+# Ubuntu-only internal RSS values.
+for key in idle_kib ten_sessions_kib; do
+  value="$(jq -r ".internal.rss_kib.${key}" "$json")"
+  if [ "$value" != "null" ]; then
+    expect_any "$(awk -v k="$value" 'BEGIN { printf "%.1f MiB", k / 1024 }')" "${tables[@]}"
+  fi
+done
 
 # Reject un-updated values from earlier baselines and local hardware leaks.
 for stale in \

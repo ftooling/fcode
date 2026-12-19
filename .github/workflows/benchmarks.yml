@@ -210,8 +210,9 @@ jobs:
           ubuntu.source_run = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
           fs.writeFileSync("dist/results.json", `${JSON.stringify(ubuntu, null, 2)}\n`);
           NODE
-          cp artifacts/harness-bench-ubuntu.json dist/harness-bench-v1.0.2.json
-          node scripts/render-benchmarks.mjs dist/results.json dist/harness-bench-v1.0.2.json > dist/BENCHMARKS.md
+          version="$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
+          cp artifacts/harness-bench-ubuntu.json "dist/harness-bench-v${version}.json"
+          node scripts/render-benchmarks.mjs dist/results.json "dist/harness-bench-v${version}.json" > dist/BENCHMARKS.md
           cat dist/BENCHMARKS.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload neutral benchmark evidence
@@ -220,6 +221,6 @@ jobs:
           name: fcode-benchmarks-neutral
           path: |
             dist/results.json
-            dist/harness-bench-v1.0.2.json
+            dist/harness-bench-*.json
             dist/BENCHMARKS.md
           if-no-files-found: error

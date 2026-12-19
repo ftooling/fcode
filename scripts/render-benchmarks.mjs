@@ -10,6 +10,7 @@ const resultsPath = process.argv[2] ?? "dist/results.json";
 const harnessPath = process.argv[3] ?? "dist/harness-bench-v1.0.2.json";
 const results = JSON.parse(readFileSync(resultsPath, "utf8").replace(/^\uFEFF/, ""));
 const harness = JSON.parse(readFileSync(harnessPath, "utf8").replace(/^\uFEFF/, ""));
+const harnessName = harnessPath.split(/[\\/]/).pop() ?? "harness-bench.json";
 const windows = results.windows ?? {};
 const TOOLS = ["fcode", "opencode", "claude", "codex", "gemini", "aider"];
 
@@ -37,6 +38,7 @@ const startupCell = (tool, os, command, field = "median_ms") => {
   if (!info.installed) return absentLabel(info);
   const rows = os === "windows" ? windows.warm_startup : results.warm_startup;
   const row = startupRow(rows, command);
+  if (row?.exit_ok === false) return "N/A (command failed)";
   return row ? fmtMs(row[field]) : "N/A";
 };
 const coldCell = (tool, os, command) => {
@@ -44,6 +46,7 @@ const coldCell = (tool, os, command) => {
   if (!info.installed) return absentLabel(info);
   const rows = os === "windows" ? windows.cold_startup : results.cold_startup;
   const row = startupRow(rows, command);
+  if (row?.exit_ok === false) return "N/A (command failed)";
   return row ? fmtMs(row.median_ms) : "N/A";
 };
 const rssCell = (tool, os) => {
@@ -71,6 +74,11 @@ const versionCell = (tool, os) => {
 const internal = results.internal ?? {};
 const micro = internal.micro?.results ?? [];
 const microValue = (name) => micro.find((row) => row.name === name)?.value;
+const throughputValue = microValue("hash_edit_throughput");
+const throughputCell = throughputValue === undefined || throughputValue === null ? "N/A" : `${Number(throughputValue).toFixed(0)} edits/s`;
+const harnessCell = harness.passed === undefined || harness.total === undefined
+  ? "N/A"
+  : `${harness.passed}/${harness.total} (${harness.score_pct ?? 0}%)`;
 const runnerUbuntu = results.environment?.runner ?? "GitHub-hosted ubuntu-latest";
 const runnerWindows = windows.environment?.runner ?? "GitHub-hosted windows-latest";
 
@@ -115,12 +123,12 @@ const lines = [
   "",
   "| Metric | Value |",
   "|---|---:|",
-  `| Hash edit throughput | ${Number(microValue("hash_edit_throughput") ?? 0).toFixed(0)} edits/s |`,
+  `| Hash edit throughput | ${throughputCell} |`,
   `| MCP DuplexStream dispatch median | ${fmtMs(internal.mcp_dispatch?.median_ms)} |`,
   `| Hybrid memory median (1,000 events) | ${fmtMs(internal.hybrid_memory?.median_ms)} |`,
-  `| Hermes Harness-Bench | ${harness.passed}/${harness.total} (${harness.score_pct ?? 0}%) |`,
+  `| Hermes Harness-Bench | ${harnessCell} |`,
   "",
-  "Raw evidence: `results.json` and `harness-bench-v1.0.2.json` artifacts from this workflow run.",
+  `Raw evidence: \`results.json\` and \`${harnessName}\` artifacts from this workflow run.`,
   "",
   "No workstation CPU, RAM, hostname, or personal paths are recorded. Numbers are from standard GitHub-hosted public runners (ubuntu-latest + windows-latest). Cells marked `N/A (not installed)` or `N/A (install failed)` mean the official CLI package was not measured on that runner.",
   "",

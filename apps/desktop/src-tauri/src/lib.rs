@@ -1347,6 +1347,21 @@ fn ensure_config_file(
 /// Paths are derived only from fixed config/data roots (or the active
 /// canonical workspace), never from daemon-supplied path strings or arbitrary
 /// renderer-provided directories.
+fn daemon_data_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("FCODE_DATA_DIR") {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local")
+        .join("share")
+        .join("fcode")
+}
+
 fn resolve_config_target(
     workspace: &Path,
     kind: &str,
@@ -1354,8 +1369,10 @@ fn resolve_config_target(
 ) -> Result<PathBuf, String> {
     let config = fcode_provider::config_store::config_dir();
     match kind {
-        "mcp_file" => ensure_config_file(&data_dir(), "mcp.json", "{\n  \"servers\": []\n}\n"),
-        "mcp_folder" => ensure_config_dir(&data_dir(), &[]),
+        "mcp_file" => {
+            ensure_config_file(&daemon_data_dir(), "mcp.json", "{\n  \"servers\": []\n}\n")
+        }
+        "mcp_folder" => ensure_config_dir(&daemon_data_dir(), &[]),
         "plugins_file" => {
             ensure_config_file(&config, "plugins.json", "{\n  \"plugins\": {}\n}\n")
         }

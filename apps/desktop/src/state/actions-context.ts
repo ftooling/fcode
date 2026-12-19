@@ -60,7 +60,10 @@ export function computeWindowTitle(): string {
     if (!workspace || workspaceIsBrand) return "fcode";
     return `${workspace} — fcode`;
   }
-  if (workspaceIsBrand && cleanTitle.toLowerCase() === "fcode") return "fcode";
+  if (workspace && cleanTitle.toLowerCase() === workspace.toLowerCase()) {
+    if (workspaceIsBrand) return "fcode";
+    return `${cleanTitle} — fcode`;
+  }
   if (workspaceIsBrand) return `${cleanTitle} — fcode`;
   if (workspace) return `${cleanTitle} — ${workspace} — fcode`;
   return `${cleanTitle} — fcode`;

@@ -110,7 +110,7 @@ done
 
 say "warm startup (hyperfine, 3 warmups, 10 runs, isolated HOME)"
 hyperfine --warmup 3 --runs 10 --export-json "$startup_json" "${commands[@]}" --ignore-failure >/dev/null
-jq -c '.results[] | {command, median_ms:(.summary.time_wall_clock.median*1000), mean_ms:(.summary.time_wall_clock.mean*1000), p95_ms:((.measurements|map(.time_wall_clock.value)|sort|.[((length*0.95|ceil)-1)])*1000), max_ms:(.summary.time_wall_clock.max*1000), stddev_ms:(.summary.time_wall_clock.stddev*1000), peak_rss_bytes:.summary.memory_peak_resident.median}' "$startup_json"
+jq -c '.results[] | {command, median_ms:(.summary.time_wall_clock.median*1000), mean_ms:(.summary.time_wall_clock.mean*1000), p95_ms:((.measurements|map(.time_wall_clock.value)|sort|.[((length*0.95|ceil)-1)])*1000), max_ms:(.summary.time_wall_clock.max*1000), stddev_ms:(.summary.time_wall_clock.stddev*1000), peak_rss_bytes:.summary.memory_peak_resident.median, exit_ok: ((.exit_codes // [0]) | all(. == 0))}' "$startup_json"
 
 say "cold process startup (hyperfine, no warmup, 5 runs, isolated HOME)"
 hyperfine --runs 5 --export-json "$cold_json" "${commands[@]}" --ignore-failure >/dev/null
@@ -130,7 +130,7 @@ sizes_json="$(jq -n \
   '{fcode:$fcode,"fcode-daemon":$daemon,"fcode-tui":$tui,"fcode-mcp":$mcp}')"
 
 summarize_startup() {
-  jq '.results | map({command, median_ms:(.summary.time_wall_clock.median*1000), mean_ms:(.summary.time_wall_clock.mean*1000), max_ms:(.summary.time_wall_clock.max*1000), p95_ms:((.measurements|map(.time_wall_clock.value)|sort|.[((length*0.95|ceil)-1)])*1000), stddev_ms:(.summary.time_wall_clock.stddev*1000), peak_rss_bytes:.summary.memory_peak_resident.median})' "$1"
+  jq '.results | map({command, median_ms:(.summary.time_wall_clock.median*1000), mean_ms:(.summary.time_wall_clock.mean*1000), max_ms:(.summary.time_wall_clock.max*1000), p95_ms:((.measurements|map(.time_wall_clock.value)|sort|.[((length*0.95|ceil)-1)])*1000), stddev_ms:(.summary.time_wall_clock.stddev*1000), peak_rss_bytes:.summary.memory_peak_resident.median, exit_ok: ((.exit_codes // [0]) | all(. == 0))})' "$1"
 }
 
 jq -n \
@@ -150,7 +150,7 @@ jq -n \
   --argjson sizes "$sizes_json" \
   --argjson internal "$(jq 'del(.cpu, .cores, .memory, .os) | if (.micro | type) == "object" then .micro.workspace = "<isolated-workspace>" else . end' "$internal_json")" \
   --arg reproduction "scripts/bench-compare.sh benchmarks/results.json" \
-  '{schema_version:$schema_version, release:$release, generated_at:$generated_at, commit:$commit, branch:$branch, environment:{runner:$runner,platform:$platform,rustc:$rustc,cargo:$cargo,hyperfine:$hyperfine},competitors:$competitors, warm_startup:$warm, cold_startup:$cold, fcode_binary_bytes:$sizes, internal:$internal, reproduction:$reproduction, notes:["fcode and every installed CLI competitor run in the same job in an isolated temporary HOME/XDG directory.","Absent competitors are recorded honestly as installed:false with status install_failed or not_installed.","warm_startup uses 3 warmups and 10 runs; cold_startup uses no warmup and 5 runs.","peak_rss_bytes is hyperfine memory_peak_resident for one process, not a daemon idle RSS.","Run on GitHub-hosted standard runners; no local hardware identifiers are recorded."]}' \
+  '{schema_version:$schema_version, release:$release, generated_at:$generated_at, commit:$commit, branch:$branch, environment:{runner:$runner,platform:$platform,rustc:$rustc,cargo:$cargo,hyperfine:$hyperfine},competitors:$competitors, warm_startup:$warm, cold_startup:$cold, fcode_binary_bytes:$sizes, internal:$internal, reproduction:$reproduction, notes:["fcode and every installed CLI competitor run in the same job in an isolated temporary HOME/XDG directory.","Absent competitors are recorded honestly as installed:false with status install_failed or not_installed.","warm_startup uses 3 warmups and 10 runs; cold_startup uses no warmup and 5 runs; exit_ok records whether every timed probe exited with status 0.","peak_rss_bytes is hyperfine memory_peak_resident for one process, not a daemon idle RSS.","Run on GitHub-hosted standard runners; no local hardware identifiers are recorded."]}' \
   >"$out"
 
 say "done"

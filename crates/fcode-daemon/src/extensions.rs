@@ -289,6 +289,13 @@ fn validate_skill_name(name: &str) -> Result<(), String> {
 /// a failed atomic write.
 static PLUGINS_JSON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Serialize `plugins.json` read-modify-write operations with raw config edits.
+pub(crate) fn lock_plugins_json() -> std::sync::MutexGuard<'static, ()> {
+    PLUGINS_JSON_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub fn set_skill_enabled(
     workspace: &Path,
     plugins_json: &Path,
@@ -296,9 +303,7 @@ pub fn set_skill_enabled(
     enabled: bool,
 ) -> Result<(), String> {
     validate_skill_name(name)?;
-    let _guard = PLUGINS_JSON_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock_plugins_json();
     let skills = discover_skills_from(workspace, plugins_json);
     if !skills.iter().any(|skill| skill.name == name) {
         return Err(format!("skill `{name}` is not installed"));
@@ -612,7 +617,7 @@ pub fn discover_plugins(workspace: &Path) -> Vec<Plugin> {
             plugins.push(Plugin {
                 enabled: enabled.iter().any(|item| item == &name),
                 manifest,
-                path: entry.path().display().to_string(),
+                path: display_path(&entry.path()),
                 scope: scope.to_string(),
             });
         }
