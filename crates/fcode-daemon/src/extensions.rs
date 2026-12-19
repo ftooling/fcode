@@ -165,18 +165,38 @@ pub fn display_path(path: &Path) -> String {
 pub fn skill_roots(workspace: &Path) -> Vec<SkillRoot> {
     vec![
         SkillRoot {
-            path: display_path(&workspace.join(".fcode").join("skills")),
+            path: workspace
+                .join(".fcode")
+                .join("skills")
+                .display()
+                .to_string(),
             scope: "workspace".to_string(),
         },
         SkillRoot {
-            path: display_path(&workspace.join(".agents").join("skills")),
+            path: workspace
+                .join(".agents")
+                .join("skills")
+                .display()
+                .to_string(),
             scope: "workspace".to_string(),
         },
         SkillRoot {
-            path: display_path(&config_dir().join("skills")),
+            path: config_dir().join("skills").display().to_string(),
             scope: "global".to_string(),
         },
     ]
+}
+
+/// Redacted skill roots safe to include in API/UI payloads.
+#[must_use]
+pub fn skill_roots_display(workspace: &Path) -> Vec<SkillRoot> {
+    skill_roots(workspace)
+        .into_iter()
+        .map(|root| SkillRoot {
+            path: display_path(Path::new(&root.path)),
+            scope: root.scope,
+        })
+        .collect()
 }
 
 /// Skill discovery under workspace and global roots, plus built-in skills.

@@ -88,7 +88,7 @@ async fn extensions_list(
             crate::extensions::discover_skills_from(&cwd, &roots.plugins_file),
             crate::extensions::discover_plugins(&cwd),
             crate::extensions::load_workspaces(),
-            crate::extensions::skill_roots(&cwd),
+            crate::extensions::skill_roots_display(&cwd),
         ))
     })
     .await
@@ -154,7 +154,7 @@ async fn skills_list(
     let value = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, Json<Value>)> {
         let cwd = resolve_skill_cwd(raw_cwd)?;
         let skills = crate::extensions::discover_skills_from(&cwd, &roots.plugins_file);
-        let skill_roots = crate::extensions::skill_roots(&cwd);
+        let skill_roots = crate::extensions::skill_roots_display(&cwd);
         Ok(json!({
             "skills": skills,
             "roots": skill_roots,
@@ -213,7 +213,7 @@ async fn skills_add(
             "ok": true,
             "path": crate::extensions::display_path(&path),
             "skills": skills,
-            "roots": crate::extensions::skill_roots(&cwd),
+            "roots": crate::extensions::skill_roots_display(&cwd),
             "paths": skills_paths(&cwd, &roots),
         }))
     })
@@ -252,7 +252,7 @@ async fn skills_toggle(
             "name": name,
             "enabled": body.enabled,
             "skills": skills,
-            "roots": crate::extensions::skill_roots(&cwd),
+            "roots": crate::extensions::skill_roots_display(&cwd),
             "paths": skills_paths(&cwd, &roots),
         }))
     })
