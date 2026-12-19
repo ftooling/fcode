@@ -56,7 +56,7 @@ try {
   $env:DO_NOT_TRACK = "1"
   $env:FCODE_TELEMETRY = "0"
 
-  function Measure-CommandStats([string]$File, [string[]]$Arguments, [int]$Runs = 10, [int]$Warmups = 3) {
+  function Measure-CommandStats([string]$File, [string[]]$Arguments, [int]$Runs = 10, [int]$Warmups = 3, [bool]$TreeRss = $false) {
     $times = @()
     $rss = @()
     for ($i = 0; $i -lt ($Warmups + $Runs); $i += 1) {
@@ -69,11 +69,46 @@ try {
       $process = [System.Diagnostics.Process]::Start($psi)
       $null = $process.Handle
       $peak = 0
+      $treePeaks = @{}
       while (-not $process.HasExited) {
         try {
           $process.Refresh()
-          $sample = $process.PeakWorkingSet64
-          if ($sample -gt $peak) { $peak = $sample }
+          if ($TreeRss) {
+            $queue = New-Object 'System.Collections.Generic.Queue[int]'
+            $queue.Enqueue($process.Id)
+            $seen = @{}
+            while ($queue.Count -gt 0) {
+              $currentId = $queue.Dequeue()
+              if ($seen.ContainsKey($currentId)) { continue }
+              $seen[$currentId] = $true
+              $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $currentId" -ErrorAction SilentlyContinue
+              foreach ($child in $children) { $queue.Enqueue([int]$child.ProcessId) }
+            }
+            foreach ($targetId in $seen.Keys) {
+              try {
+                if ($targetId -eq $process.Id) {
+                  $sample = $process.PeakWorkingSet64
+                } else {
+                  $childProcess = [System.Diagnostics.Process]::GetProcessById([int]$targetId)
+                  $childProcess.Refresh()
+                  $sample = $childProcess.PeakWorkingSet64
+                  $childProcess.Dispose()
+                }
+                if (-not $treePeaks.ContainsKey($targetId) -or $sample -gt $treePeaks[$targetId]) {
+                  $treePeaks[$targetId] = $sample
+                }
+              } catch {
+                # Child exited between enumeration and sampling; keep its last peak.
+              }
+            }
+            $total = [int64]0
+            foreach ($value in $treePeaks.Values) { $total += [int64]$value }
+            if ($total -gt $peak) { $peak = $total }
+            Start-Sleep -Milliseconds 10
+          } else {
+            $sample = $process.PeakWorkingSet64
+            if ($sample -gt $peak) { $peak = $sample }
+          }
         } catch {
           # Process exited between HasExited and Refresh; the last sample stands.
         }
@@ -109,20 +144,32 @@ try {
   $nodeExe = (Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
   function Resolve-RuntimeTarget([string]$Source) {
     if ($Source.ToLowerInvariant().EndsWith(".exe")) {
-      return @{ file = $Source; prefix = @(); binary_bytes = (Get-Item $Source).Length }
+      $length = (Get-Item $Source).Length
+      return @{ file = $Source; prefix = @(); binary_bytes = $length; tree_rss = ($length -lt 262144) }
     }
     $text = Get-Content -LiteralPath $Source -Raw -ErrorAction SilentlyContinue
-    if ($text -and $nodeExe) {
+    if ($text) {
       $dir = Split-Path -Parent $Source
-      foreach ($match in [regex]::Matches($text, '(?:(?:%dp0%|\$basedir)[\\/])([^"''\r\n]+?\.(?:m?js|cjs))')) {
+      if ($nodeExe) {
+        foreach ($match in [regex]::Matches($text, '(?:(?:%dp0%|\$basedir)[\\/])([^"''\r\n]+?\.(?:m?js|cjs))')) {
+          $relative = ($match.Groups[1].Value -replace '/', '\')
+          $candidate = Join-Path $dir $relative
+          if (Test-Path -LiteralPath $candidate) {
+            return @{ file = $nodeExe; prefix = @($candidate); binary_bytes = (Get-Item $candidate).Length; tree_rss = $false }
+          }
+        }
+      }
+      foreach ($match in [regex]::Matches($text, '(?:(?:%dp0%|\$basedir)[\\/])([^"''\r\n]+?\.exe)')) {
         $relative = ($match.Groups[1].Value -replace '/', '\')
         $candidate = Join-Path $dir $relative
         if (Test-Path -LiteralPath $candidate) {
-          return @{ file = $nodeExe; prefix = @($candidate); binary_bytes = (Get-Item $candidate).Length }
+          $length = (Get-Item $candidate).Length
+          return @{ file = $candidate; prefix = @(); binary_bytes = $length; tree_rss = ($length -lt 262144) }
         }
       }
     }
-    return @{ file = $Source; prefix = @(); binary_bytes = (Get-Item $Source).Length }
+    $length = (Get-Item $Source).Length
+    return @{ file = $Source; prefix = @(); binary_bytes = $length; tree_rss = $true }
   }
 
   $competitorTools = @("opencode", "claude", "codex", "gemini", "aider")
@@ -154,12 +201,12 @@ try {
   }
 
   $startupTargets = @(
-    @{ label = "fcode"; file = (Join-Path $bin "fcode.exe"); prefix = @() }
+    @{ label = "fcode"; file = (Join-Path $bin "fcode.exe"); prefix = @(); tree_rss = $false }
   )
   foreach ($tool in $competitorTools) {
     if ($toolTargets.ContainsKey($tool)) {
       $runtime = $toolTargets[$tool]
-      $startupTargets += @{ label = $tool; file = $runtime.file; prefix = $runtime.prefix }
+      $startupTargets += @{ label = $tool; file = $runtime.file; prefix = $runtime.prefix; tree_rss = $runtime.tree_rss }
     }
   }
 
@@ -172,8 +219,8 @@ try {
     )) {
       $command = "$($target.label) $($probe.label)"
       $probeArgs = @($target.prefix) + @($probe.args)
-      $warm = Measure-CommandStats $target.file $probeArgs 10 3
-      $cold = Measure-CommandStats $target.file $probeArgs 5 0
+      $warm = Measure-CommandStats $target.file $probeArgs 10 3 $target.tree_rss
+      $cold = Measure-CommandStats $target.file $probeArgs 5 0 $target.tree_rss
       $warmStartup += [pscustomobject]@{
         command = $command
         median_ms = $warm.median_ms
@@ -237,7 +284,7 @@ try {
       "fcode and every installed CLI competitor run in the same job in an isolated temporary USERPROFILE/APPDATA.",
       "Absent competitors are recorded honestly as installed:false with status N/A (OS unsupported).",
       "warm_startup uses 3 warmups and 10 runs; cold_startup uses no warmup and 5 runs.",
-      "Windows process peak working set is reported per version/help probe; it is not a daemon idle RSS.",
+      "Windows process peak working set is reported per version/help probe; npm shims resolve to the real runtime entry point and thin launcher stubs are sampled across their child process tree. It is not a daemon idle RSS.",
       "Run on GitHub-hosted standard runners; no local hardware identifiers are recorded."
     )
   }
