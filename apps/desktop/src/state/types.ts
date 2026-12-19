@@ -263,6 +263,8 @@ export interface UiState {
   diffFilter: string;
   extensions: Json | null;
   pluginsRuntime: Json | null;
+  /** Selected tab inside Plugins & Skills. */
+  pluginsTab: "plugins" | "skills";
   settingsSection: SettingsSection;
   settingsHubOpen: boolean;
   automationsStudioOpen: boolean;
@@ -278,6 +280,8 @@ export interface UiState {
   schedules: ScheduleJob[];
   mcp: McpServer[];
   memory: Json[];
+  /** Memory-page filter query. */
+  memoryFilter: string;
   sideTab: string;
   inspector: string;
   polling: boolean;

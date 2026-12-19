@@ -1,13 +1,15 @@
 # Extensions: MCP, Plugins, Skills
 
-Status: v1.0.1. fcode's extension surfaces are small and declarative: skills are
+Status: v1.0.2. fcode's extension surfaces are small and declarative: skills are
 markdown, plugins are a TOML manifest plus a command list, connectors are
 one-click templates into the MCP registry. Every remote install is pinned to a
 full 40-character commit SHA, so a mutable upstream cannot change what runs on
 the next launch.
 
-The CLI commands below are mirrored in the desktop **Settings** tab (`/skills`,
-`/plugins`, `/connectors`).
+The CLI commands below are mirrored in the desktop **Settings** hub and the
+**Plugins & Skills** page, which keeps Plugins and Skills in separate tabs.
+Raw config files and skill/plugin folders open with one click from the desktop
+page (and `/mcp config` prints the raw MCP config in the TUI).
 
 ## Skills
 
@@ -16,17 +18,28 @@ precedence order:
 
 | Scope | Root |
 |---|---|
-| workspace | `<workspace>/.agents/skills/<name>/SKILL.md` |
-| user | `~/.config/fcode/skills/<name>/SKILL.md` |
+| built-in | shipped in the daemon binary (`/swarm`) |
+| workspace | `<workspace>/.fcode/skills/<name>/SKILL.md` |
+| workspace (legacy) | `<workspace>/.agents/skills/<name>/SKILL.md` |
+| global | `~/.config/fcode/skills/<name>/SKILL.md` |
 
 The description shown in listings comes from the front matter `description:`
-field, falling back to the first `# ` heading within the first 40 lines.
+field, falling back to the first `# ` heading within the first 40 lines. A
+workspace or global skill can never shadow the built-in `swarm` entry. Enable
+and disable toggles persist in `plugins.json` (`plugins.swarm` for the built-in
+command and `skills.<name>` for file skills). The desktop Skills tab can add a
+new workspace or global skill and open either skills folder directly; the TUI
+exposes the same list with `/skills`.
 
 ```bash
 fcode skills list                # discovered skills with scope and path
 fcode skills list --json
 fcode skills paths               # the roots being scanned
 ```
+
+The daemon also exposes the same discovery and management through
+`GET /api/v1/skills`, `POST /api/v1/skills`, and
+`POST /api/v1/skills/{name}/toggle`.
 
 ```bash
 # install a pinned skill into the user scope
@@ -48,8 +61,8 @@ Rules:
 - `.git` metadata is removed after checkout, so an update is a fresh pinned
   install.
 
-With no skills present, `list` prints
-`no skills found · add .agents/skills/<name>/SKILL.md`.
+With no installed skills present, `list` shows the built-in `swarm` entry and
+the hint `no skills found · add .fcode/skills/<name>/SKILL.md`.
 
 ## Plugins — Cordis-inspired DI runtime
 
@@ -57,7 +70,7 @@ A plugin is a directory containing an `fcode-plugin.toml` manifest:
 
 ```toml
 name = "journal-summary"
-version = "1.0.1"
+version = "1.0.2"
 description = "Draft a journal summary from the journal"
 capabilities = ["process", "files"]
 
@@ -90,7 +103,10 @@ args = ["--from-journal"]
 
 Enabled state lives in `~/.config/fcode/plugins-enabled.json`. A plugin that is
 discovered but not enabled is listed as `off`. The empty state hint is
-`no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml`.
+`no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml`. The desktop
+Plugins tab lists each plugin with its version, scope, enabled state and
+declared permissions (`process`, `files`, `network`), and offers raw config and
+global/workspace folder actions without mixing built-in skills into the list.
 
 ### CLI commands
 
@@ -177,6 +193,17 @@ Configuration: `~/.local/share/fcode/mcp.json`.
 }
 ```
 
+### Desktop MCP flow
+
+The desktop MCP page keeps the add flow to two clear tabs: **Local (stdio)**
+asks for a name, command and arguments, while **Remote (HTTP/SSE)** asks for a
+name, URL and optional Bearer/OAuth credentials. Environment variables, custom
+headers, scope and project path live under an **Advanced** fold. The list shows
+`Ready` / `Offline` / disabled status, transport and auth badges, and toggle or
+remove actions. **Open Raw Config** opens a schema-validated in-app editor plus
+an **Open in system editor** action; **Open config folder** reveals the live
+`mcp.json` location.
+
 ### Remote MCP servers
 
 `fcode mcp add` also accepts a remote endpoint:
@@ -193,7 +220,9 @@ is a visible tool error, never a silent skip.
 ### Open raw config
 
 Every registry edit has a raw escape hatch. The desktop MCP and provider panels
-open the exact `mcp.json` or `providers.toml` behind them, `fcode mcp inspect`
+open the exact `mcp.json`, `plugins.json`, or `providers.toml` behind them in a
+validated editor or the system default editor, and reveal the config folder;
+the TUI prints the raw MCP config with `/mcp config`. `fcode mcp inspect`
 prints a stored entry as stored, and the CLI writes the same files the panels
 read. Saves are validated on write; a file that fails validation is refused and
 the last known-good registry stays live.
@@ -226,11 +255,12 @@ stdio backed by the same policy engine as the daemon:
 are covered by the SHA-256 schema lock. Install one with
 `fcode mcp install fcode-git`.
 
-::: warning What v1.0.1 ships
+::: warning What v1.0.2 ships
 The MCP **server** (stdio), remote MCP clients over validated HTTPS endpoints,
 native presets, the schema lock, the SSRF guard, the Cordis-inspired plugin DI
-runtime (`inject`/`provide`, `[[middlewares]]`, `[[commands]]`), and the
-management surface.
+runtime (`inject`/`provide`, `[[middlewares]]`, `[[commands]]`), the simplified
+two-tab MCP flow, one-click raw config editing, and separate Plugins/Skills
+management in Desktop and TUI.
 :::
 
 ## Workspaces

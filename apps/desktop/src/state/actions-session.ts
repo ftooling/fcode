@@ -36,6 +36,19 @@ export function applyEvents(incoming: Json[]): void {
         state.cwd = data.cwd ?? state.cwd;
         syncWindowTitle();
         break;
+      case "session_renamed": {
+        const title = String(data.title ?? "").trim();
+        if (title) {
+          state.title = title;
+          if (state.session) {
+            state.sessions = state.sessions.map((row) =>
+              row.id === state.session ? { ...row, title } : row,
+            );
+          }
+        }
+        syncWindowTitle();
+        break;
+      }
       case "user_message": {
         const text = String(data.text ?? "");
         const attachImages =
@@ -492,6 +505,40 @@ export function editQueuedPrompt(id: string): void {
   hooks.renderChat();
 }
 
+/** Rename a session by id (or the active session when omitted). */
+export async function renameSession(title: string, sessionId?: string): Promise<boolean> {
+  const target = (sessionId ?? state.session ?? "").trim();
+  const trimmed = title.trim();
+  if (!target) {
+    hooks.toast(t("session.renameNoSession"));
+    return false;
+  }
+  if (!trimmed) {
+    hooks.toast(t("session.renameEmpty"));
+    return false;
+  }
+  try {
+    const res = await apiPost<Json>(`/api/v1/sessions/${encodeURIComponent(target)}/rename`, {
+      title: trimmed,
+    });
+    const finalTitle = String(res.session?.title ?? res.title ?? trimmed);
+    state.sessions = state.sessions.map((row) =>
+      row.id === target ? { ...row, title: finalTitle } : row,
+    );
+    if (state.session === target) {
+      state.title = finalTitle;
+      syncWindowTitle();
+      hooks.renderChat();
+    }
+    hooks.renderSidePanel();
+    hooks.toast(t("session.renamed"));
+    return true;
+  } catch (error) {
+    hooks.toast(t("session.renameFailedError", { error: String(error) }));
+    return false;
+  }
+}
+
 export async function handleSlash(line: string): Promise<void> {
   const [command, ...rest] = line.trim().split(/\s+/);
   const arg = rest.join(" ").trim();
@@ -541,6 +588,15 @@ export async function handleSlash(line: string): Promise<void> {
   if (command === "/swarm") {
     if (arg) await startSwarm(arg);
     else hooks.showSwarmModal();
+    return;
+  }
+  if (command === "/rename") {
+    if (!arg) {
+      if (hooks.openRenameSession) hooks.openRenameSession();
+      else hooks.toast(t("session.renameUsage"));
+    } else {
+      await renameSession(arg);
+    }
     return;
   }
   if (command === "/undo") {

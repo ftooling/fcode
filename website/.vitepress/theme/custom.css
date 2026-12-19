@@ -152,9 +152,9 @@ img.image-src,
   letter-spacing: -0.01em;
 }
 
+/* Let VitePress keep tables horizontally scrollable on narrow screens. */
 .vp-doc table {
-  display: table;
-  width: 100%;
+  max-width: 100%;
 }
 
 .vp-doc th {

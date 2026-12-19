@@ -9,7 +9,7 @@ test("generated specta bindings expose the daemon and pty commands", () => {
   const path = new URL("../src/bindings.ts", import.meta.url);
   assert.ok(existsSync(path), "pnpm tauri command generation must produce src/bindings.ts");
   const text = readFileSync(path, "utf8");
-  for (const command of ["daemonHealth", "daemonGet", "daemonPost", "daemonPatch", "daemonDelete", "workspaceInfo", "setWorkspace", "spawnShell", "writeShell", "listFiles", "addCustomProvider"]) {
+  for (const command of ["daemonHealth", "daemonGet", "daemonPost", "daemonPatch", "daemonDelete", "workspaceInfo", "setWorkspace", "spawnShell", "writeShell", "listFiles", "addCustomProvider", "openConfigPath"]) {
     assert.ok(text.includes(command), `missing ${command}`);
   }
 });

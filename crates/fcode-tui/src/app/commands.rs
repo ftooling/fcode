@@ -43,6 +43,10 @@ pub const COMMANDS: &[Command] = &[
         help: "Show session ID, environment, model, tokens, and resume command",
     },
     Command {
+        name: "/rename",
+        help: "Rename the active session: /rename <title>",
+    },
+    Command {
         name: "/copy",
         help: "Copy the latest assistant reply (or full transcript) to clipboard",
     },

@@ -119,6 +119,7 @@ The desktop menu mirrors the TUI registry, replacing `/theme` and `/quit` with
 | Command | Action |
 |---|---|
 | `/model <route>`, `/models` | switch route or open the model picker |
+| `/rename <title>` | rename the active session (also click the topbar title) |
 | `/tree`, `/branch`, `/cd`, `/undo` | sessions, branching, workspace, checkpoint revert |
 | `/permissions` | cycle **Ask → Plan → Auto-Edit → Swarm-Auto** |
 | `/reason` | cycle reasoning effort: low, medium, high, max, ultra |
@@ -141,8 +142,17 @@ skills, connectors, automations, privacy, updates, and shortcuts.
   `gemini_native`), chat models, and image models. The command checks the name,
   URL, env var, and model list before touching the file. Restart the daemon to
   load changes.
+- **Models** — full-width toolbar, provider-grouped rows with a single name,
+  provider/context/capability badges, one Default indicator or Set Default
+  action, and a dedicated Dynamic Swarm Routing card.
 - **MCP** — local stdio and remote `streamable_http`/`sse` servers, on the same
-  `mcp.json` registry the CLI edits, through `/api/v1/mcp`.
+  `mcp.json` registry the CLI edits, through `/api/v1/mcp`. The add form uses
+  Local (stdio) and Remote (HTTP/SSE) tabs with Advanced env/headers/scope,
+  and offers one-click raw config editing plus system editor/folder open.
+- **Memory** — searchable semantic memory with add and delete actions.
+- **Plugins & Skills** — separate tabs: Plugins lists version, scope, status,
+  permissions and reload/toggle/delete; Skills lists Built-in, Global and
+  Workspace sources, toggles them, scaffolds new skills, and opens folders.
 - **Skills, plugins, connectors** — discovery and management for the extension
   surfaces in [Extensions](Extensions-MCP-Plugins-Skills).
 - **Schedules** — add, list, enable, disable, remove the fail-closed cron jobs.
@@ -187,7 +197,7 @@ Windows sidecar and installer pipeline:
 
 ```bash
 just desktop-win     # xwin build of fcode/fcode-daemon/fcode-tui/fcode-mcp + NSIS bundle
-just stage-win       # stage binaries and fcode_1.0.1_x64-setup.exe for inspection
+just stage-win       # stage binaries and fcode_1.0.2_x64-setup.exe for inspection
 just visual-verify   # screenshot the running app for PR evidence
 ```
 

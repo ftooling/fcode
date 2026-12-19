@@ -31,7 +31,7 @@ cargo install --path crates/fcode-daemon --locked
 
 Prebuilt binaries, `SHA256SUMS.txt`, and the Windows NSIS installer ship on
 [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) starting at
-`v1.0.1` — see [Getting Started](Getting-Started) for one-line PowerShell, curl,
+`v1.0.2` — see [Getting Started](Getting-Started) for one-line PowerShell, curl,
 Homebrew, and Scoop commands.
 
 ## Which models can it reach?
@@ -127,17 +127,13 @@ disk.
 
 Four CoALA layers (`working`, `episodic`, `semantic`, `procedural`) over an
 append-only oplog, backed by FTS5 and sqlite-vec with reciprocal rank fusion.
-Hybrid queries measured at a 2.74 ms median over 1,000 events on the Ubuntu CI
+Hybrid queries measured at a 1.48 ms median over 1,000 events on the Ubuntu CI
 runner. See
 [Benchmarks and Standards](Benchmarks-and-Standards).
 
 ## How fast is it?
 
-On the dual-OS CI runners: `fcode --help` at a 0.90 ms median on Ubuntu
-(18.32 ms on Windows), 200 atomic anchored edits in 3.86 ms (51,828 edits/s),
-one MCP tool dispatch at 0.41 ms median. Binary footprint **23.3 MB** vs
-**270.5 MB** for `opencode v2.6.4`. All with methodology attached — see
-[Benchmarks and Standards](Benchmarks-and-Standards).
+On the dual-OS CI runners: `fcode --help` at a 0.93 ms median on Ubuntu (13.09 ms on Windows), 200 atomic anchored edits in 2.71 ms (73,922 edits/s), one MCP tool dispatch at 0.21 ms median. Binary footprint **23.5 MB** vs **270.5 MB** for `opencode v2.6.4`; all installable CLI competitors were measured in the same CI job (see the tables). All with methodology attached — see [Benchmarks and Standards](Benchmarks-and-Standards).
 
 ## Does it phone home?
 
@@ -158,7 +154,7 @@ remote daemon mode with token auth is on the roadmap, not shipped.
 ## Which platforms are supported?
 
 Linux and Windows are the tested paths: the benchmark and CI suites run on
-GitHub-hosted runners (`ubuntu-24.04` and `windows-latest`), plus a real Windows
+GitHub-hosted runners (`ubuntu-latest` and `windows-latest`), plus a real Windows
 E2E run for the installer and desktop. macOS builds, but shell execution there
 fails closed until the Seatbelt helper ships.
 

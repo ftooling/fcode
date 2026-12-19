@@ -251,6 +251,179 @@ pub(super) fn truncate(value: &str, max_chars: usize) -> String {
     truncated
 }
 
+/// Stored placeholder title for a session that has no user-facing title yet.
+pub(super) const UNTITLED_TITLE: &str = "New session";
+/// Older localized placeholders treated as untitled during migration.
+const LEGACY_UNTITLED_TITLES: &[&str] = &["yeni oturum"];
+
+fn is_placeholder_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(UNTITLED_TITLE)
+        || LEGACY_UNTITLED_TITLES
+            .iter()
+            .any(|legacy| trimmed.eq_ignore_ascii_case(legacy))
+}
+
+pub(super) fn workspace_basename(cwd: &str) -> String {
+    cwd.trim()
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+pub(super) fn is_untitled_title(title: &str, cwd: &str) -> bool {
+    let trimmed = title.trim();
+    if is_placeholder_title(trimmed) {
+        return true;
+    }
+    let workspace = workspace_basename(cwd);
+    !workspace.is_empty() && trimmed.eq_ignore_ascii_case(&workspace)
+}
+
+fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn cap_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let truncated: String = value.chars().take(max_chars).collect();
+    let cut = truncated
+        .rfind(char::is_whitespace)
+        .filter(|index| *index >= max_chars / 2)
+        .map_or(truncated.as_str(), |index| &truncated[..index]);
+    cut.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-'))
+        .to_string()
+}
+
+/// Deterministic, prompt-derived provisional title shown immediately after the
+/// first user message. It is never the workspace folder name alone.
+pub(super) fn provisional_title(prompt: &str, cwd: &str) -> String {
+    let joined = prompt
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = collapse_whitespace(
+        joined
+            .trim_start_matches(['#', '*', '-', '>', '`', ' '])
+            .trim_matches('`'),
+    );
+    if cleaned.is_empty() {
+        return UNTITLED_TITLE.to_string();
+    }
+    let mut title = cap_chars(&cleaned, 72);
+    let workspace = workspace_basename(cwd);
+    if title.is_empty() {
+        return UNTITLED_TITLE.to_string();
+    }
+    if title.eq_ignore_ascii_case(&workspace) || is_placeholder_title(&title) {
+        title = format!("Task: {}", cap_chars(&title, 64));
+    }
+    title
+}
+
+/// Validate a user-supplied rename (slash `/rename` or Desktop modal).
+pub(super) fn sanitize_manual_title(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("title must not contain control characters".to_string());
+    }
+    let title = collapse_whitespace(raw);
+    if title.is_empty() {
+        return Err("title must not be empty".to_string());
+    }
+    if title.chars().count() > 100 {
+        return Err("title must be at most 100 characters".to_string());
+    }
+    Ok(title)
+}
+
+/// Normalize the first line of a model-generated title. Returns `None` when the
+/// response is empty or still looks like the untitled placeholder.
+pub(super) fn sanitize_generated_title(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let line = line
+        .strip_prefix("Title:")
+        .or_else(|| line.strip_prefix("title:"))
+        .unwrap_or(line)
+        .trim();
+    let stripped = line
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '#' | ' '))
+        .trim_end_matches(['.', ':', ';']);
+    let collapsed = collapse_whitespace(stripped);
+    if collapsed.chars().count() < 2 || is_placeholder_title(&collapsed) {
+        return None;
+    }
+    let words: Vec<&str> = collapsed.split_whitespace().take(6).collect();
+    let limited = cap_chars(&words.join(" "), 80);
+    let final_title = limited.trim_matches(|c: char| matches!(c, '"' | '\'' | ' '));
+    if final_title.chars().count() < 2 {
+        None
+    } else {
+        Some(final_title.to_string())
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn provisional_title_is_prompt_summary_and_never_workspace_name() {
+        let title = provisional_title(
+            "  Please fix the login retry flow\nin the auth module  ",
+            "/workspace/fcode",
+        );
+        assert_eq!(title, "Please fix the login retry flow in the auth module");
+        assert_eq!(
+            provisional_title("fcode", "/workspace/fcode"),
+            "Task: fcode"
+        );
+        assert_eq!(provisional_title("   ", "/workspace/fcode"), UNTITLED_TITLE);
+        let long = provisional_title(&"word ".repeat(80), "/workspace/demo");
+        assert!(long.chars().count() <= 72, "provisional title is bounded");
+    }
+
+    #[test]
+    fn is_untitled_title_recognises_placeholder_and_workspace() {
+        assert!(is_untitled_title("New session", "/workspace/fcode"));
+        assert!(is_untitled_title("fcode", "/workspace/fcode"));
+        assert!(is_untitled_title("", "/workspace/fcode"));
+        assert!(!is_untitled_title("Fix login flow", "/workspace/fcode"));
+    }
+
+    #[test]
+    fn generated_title_sanitizer_is_strict_and_bounded() {
+        assert_eq!(
+            sanitize_generated_title("Title: \"Fix Login Retry Flow\"\n"),
+            Some("Fix Login Retry Flow".to_string())
+        );
+        assert_eq!(
+            sanitize_generated_title("one two three four five six seven eight"),
+            Some("one two three four five six".to_string())
+        );
+        assert_eq!(sanitize_generated_title("\n  \n"), None);
+        assert_eq!(sanitize_generated_title("New session"), None);
+    }
+
+    #[test]
+    fn manual_title_validation_trims_and_rejects_bad_input() {
+        assert_eq!(
+            sanitize_manual_title("  Fix   login  ").expect("valid"),
+            "Fix login"
+        );
+        assert!(sanitize_manual_title("").is_err());
+        assert!(sanitize_manual_title("line\nbreak").is_err());
+        assert!(sanitize_manual_title(&"x".repeat(101)).is_err());
+    }
+}
+
 pub(super) fn canonical_workspace(cwd: &str) -> Result<PathBuf, CoreError> {
     if cwd.trim().is_empty() {
         return Err(CoreError::InvalidRequest("cwd must not be empty".into()));

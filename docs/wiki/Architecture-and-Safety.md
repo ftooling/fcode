@@ -1,6 +1,6 @@
 # Architecture and Safety
 
-v1.0.1 added two capabilities that reach into the security-relevant parts of
+v1.0.2 added two capabilities that reach into the security-relevant parts of
 fcode: running the agent's execution tools inside a different environment, and
 placing user images into model context. Both stay inside the invariants the
 project already keeps: one daemon owns the journal, no hidden routing, and no
@@ -122,7 +122,7 @@ capability is a property of that route (see
 
 ## Presentation never hides the journal
 
-The v1.0.1 UI layer is a rendering concern on both clients:
+The v1.0.2 UI layer is a rendering concern on both clients:
 
 - Grouped tool summaries collapse consecutive same-category calls at render
   time. Each call keeps its own event in the journal, and expanding a group

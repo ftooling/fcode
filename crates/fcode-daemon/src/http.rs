@@ -110,6 +110,13 @@ pub struct ModelBody {
     pub model: String,
 }
 
+/// Rename request body.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RenameBody {
+    /// New human-readable session title (1..=100 characters).
+    pub title: String,
+}
+
 /// Branch request body.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct BranchBody {
@@ -201,6 +208,7 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/sessions/{id}/approvals", post(resolve_approval))
         .route("/api/v1/sessions/{id}/end", post(end_session))
         .route("/api/v1/sessions/{id}/model", post(set_model))
+        .route("/api/v1/sessions/{id}/rename", post(rename_session))
         .route("/api/v1/sessions/{id}/branch", post(branch_session))
         .route("/api/v1/sessions/{id}/undo", post(undo))
         .route("/api/v1/sessions/{id}/checkpoints", get(checkpoints))
@@ -290,7 +298,7 @@ fn origin_is_allowed(origin: &str) -> bool {
 /// OpenAPI document.
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "fcode daemon API", version = "1.0.1"),
+    info(title = "fcode daemon API", version = "1.0.2"),
     paths(
         health,
         list_sessions,
@@ -302,6 +310,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         resolve_approval,
         end_session,
         set_model,
+        rename_session,
         branch_session,
         undo,
         checkpoints,
@@ -317,6 +326,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         ApprovalBody,
         EndBody,
         ModelBody,
+        RenameBody,
         BranchBody,
         UndoBody,
         PermissionBody,
@@ -527,6 +537,20 @@ async fn set_model(
     let summary = state
         .engine
         .set_session_model(id, body.model)
+        .map_err(|e| api_error(&e))?;
+    Ok(Json(json!({ "session": summary })))
+}
+
+#[utoipa::path(post, path = "/api/v1/sessions/{id}/rename", request_body = RenameBody, responses((status = 200, description = "Renamed")))]
+async fn rename_session(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<RenameBody>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    let summary = state
+        .engine
+        .rename_session(id, body.title)
         .map_err(|e| api_error(&e))?;
     Ok(Json(json!({ "session": summary })))
 }

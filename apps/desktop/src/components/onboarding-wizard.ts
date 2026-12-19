@@ -94,7 +94,7 @@ export function renderOnboardingModal(opts: OnboardingOptions): HTMLElement {
 
   const header = (): string =>
     `<header class="onboarding-header">
-      <div class="onboarding-brand">fcode <span>v${escapeHtml(state.version || "1.0.1")}</span></div>
+      <div class="onboarding-brand">fcode <span>v${escapeHtml(state.version || "1.0.2")}</span></div>
       <h2>${escapeHtml(step === 1 ? "Welcome to fcode" : step === 2 ? "Connect your AI" : step === 3 ? "Privacy & diagnostics" : "Bundled tools")}</h2>
       <p>${escapeHtml(
         step === 1

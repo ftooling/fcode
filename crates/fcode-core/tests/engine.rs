@@ -49,6 +49,41 @@ impl ModelBackend for ScriptedBackend {
     }
 }
 
+struct TitleBackend {
+    title_started: Arc<Notify>,
+    title_release: Arc<Notify>,
+    title_result: String,
+    title_prompts: Mutex<Vec<String>>,
+}
+
+impl TitleBackend {
+    fn new(title_result: &str) -> Arc<Self> {
+        Arc::new(Self {
+            title_started: Arc::new(Notify::new()),
+            title_release: Arc::new(Notify::new()),
+            title_result: title_result.to_string(),
+            title_prompts: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[async_trait]
+impl ModelBackend for TitleBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Ok(reply("answer"))
+    }
+
+    async fn generate_title(&self, _model: &str, prompt: &str) -> Result<String, CoreError> {
+        self.title_prompts
+            .lock()
+            .expect("title prompts")
+            .push(prompt.to_string());
+        self.title_started.notify_one();
+        self.title_release.notified().await;
+        Ok(self.title_result.clone())
+    }
+}
+
 struct FailingBackend;
 
 #[async_trait]
@@ -98,6 +133,191 @@ fn request(dir: &std::path::Path) -> StartSessionRequest {
 
 fn engine(dir: &std::path::Path, backend: Arc<dyn ModelBackend>) -> SessionEngine {
     SessionEngine::open(dir.join("fcode.sqlite3"), backend).expect("engine")
+}
+
+fn untitled_request(dir: &std::path::Path) -> StartSessionRequest {
+    StartSessionRequest {
+        cwd: dir.display().to_string(),
+        model: "mock-alpha/model-fast".to_string(),
+        title: None,
+        prompt: None,
+    }
+}
+
+#[tokio::test]
+async fn first_prompt_gets_provisional_title_then_background_title() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = TitleBackend::new("Refine Login Retry Flow");
+    let engine = engine(dir.path(), backend.clone());
+    let started = engine
+        .start_session(untitled_request(dir.path()))
+        .await
+        .expect("start");
+    assert_eq!(started.summary.title, "New session");
+    let id = started.summary.id;
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(id, "Please fix the login retry flow in auth".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), backend.title_started.notified())
+        .await
+        .expect("title generation starts");
+    let snapshot = engine.snapshot(id).expect("snapshot");
+    assert!(
+        snapshot
+            .summary
+            .title
+            .starts_with("Please fix the login retry flow"),
+        "provisional title expected, got {}",
+        snapshot.summary.title
+    );
+    assert!(
+        snapshot
+            .events
+            .iter()
+            .any(|event| matches!(event.kind, SessionEventKind::SessionRenamed { .. }))
+    );
+    backend.title_release.notify_one();
+    let outcome = running.await.expect("join").expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    let mut title = String::new();
+    for _ in 0..100 {
+        title = engine.snapshot(id).expect("snapshot").summary.title;
+        if title == "Refine Login Retry Flow" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(title, "Refine Login Retry Flow");
+    assert_eq!(
+        backend
+            .title_prompts
+            .lock()
+            .expect("title prompts")
+            .first()
+            .map(String::as_str),
+        Some("Please fix the login retry flow in auth")
+    );
+}
+
+#[tokio::test]
+async fn manual_rename_wins_over_late_generated_title_and_failure_keeps_provisional() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = TitleBackend::new("Late Generated Title");
+    let engine = engine(dir.path(), backend.clone());
+    let started = engine
+        .start_session(untitled_request(dir.path()))
+        .await
+        .expect("start");
+    let id = started.summary.id;
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(id, "Build a release checklist".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), backend.title_started.notified())
+        .await
+        .expect("title generation starts");
+    let renamed = engine
+        .rename_session(id, "  Manual Title  ".into())
+        .expect("rename");
+    assert_eq!(renamed.title, "Manual Title");
+    backend.title_release.notify_one();
+    running.await.expect("join").expect("prompt");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        engine.snapshot(id).expect("snapshot").summary.title,
+        "Manual Title"
+    );
+
+    // A manual rename that happens to equal the provisional title is recorded
+    // as manual provenance and still blocks a late generated title.
+    let backend = TitleBackend::new("Generated Overwrite");
+    let engine = engine_with_name(dir.path(), "same-title.sqlite3", backend.clone());
+    let started = engine
+        .start_session(untitled_request(dir.path()))
+        .await
+        .expect("start");
+    let id = started.summary.id;
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(id, "Audit camera permissions".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), backend.title_started.notified())
+        .await
+        .expect("title generation starts");
+    let provisional = engine.snapshot(id).expect("snapshot").summary.title;
+    engine
+        .rename_session(id, provisional.clone())
+        .expect("same-title manual rename");
+    backend.title_release.notify_one();
+    running.await.expect("join").expect("prompt");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        engine.snapshot(id).expect("snapshot").summary.title,
+        provisional
+    );
+
+    // A manual rename before the first prompt locks even a placeholder title.
+    let backend = TitleBackend::new("Should Not Apply");
+    let engine = engine_with_name(dir.path(), "pre-rename.sqlite3", backend.clone());
+    let started = engine
+        .start_session(untitled_request(dir.path()))
+        .await
+        .expect("start");
+    let id = started.summary.id;
+    engine
+        .rename_session(id, "New session".into())
+        .expect("pre-prompt manual rename");
+    engine
+        .submit_prompt(id, "Change the deploy pipeline".into())
+        .await
+        .expect("prompt");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        engine.snapshot(id).expect("snapshot").summary.title,
+        "New session"
+    );
+
+    // A backend that does not implement title generation (error) keeps the
+    // deterministic provisional title.
+    let fallback = ScriptedBackend::new(vec![reply("ok")]);
+    let engine = engine_with_name(dir.path(), "fallback.sqlite3", fallback);
+    let started = engine
+        .start_session(untitled_request(dir.path()))
+        .await
+        .expect("start");
+    engine
+        .submit_prompt(started.summary.id, "Ship the billing report".into())
+        .await
+        .expect("prompt");
+    assert_eq!(
+        engine
+            .snapshot(started.summary.id)
+            .expect("snapshot")
+            .summary
+            .title,
+        "Ship the billing report"
+    );
+}
+
+fn engine_with_name(
+    dir: &std::path::Path,
+    name: &str,
+    backend: Arc<dyn ModelBackend>,
+) -> SessionEngine {
+    SessionEngine::open(dir.join(name), backend).expect("engine")
 }
 
 #[tokio::test]

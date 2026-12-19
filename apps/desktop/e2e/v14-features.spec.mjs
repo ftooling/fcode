@@ -146,8 +146,13 @@ test("persistent sidebar stays visible across Automations, MCP, Plugins, Models,
 
   await page.click("#side-tabs [data-tab='plugins']");
   const pluginsView = page.locator("[data-shell-view='plugins']");
-  await expect(pluginsView).toContainText("/swarm");
+  await expect(pluginsView.locator("[data-plugins-tab='plugins']")).toBeVisible();
+  await expect(pluginsView.locator("[data-plugins-tab='skills']")).toBeVisible();
+  await expect(pluginsView).toContainText("focus-mode");
   await expect(pluginsView.locator("[data-action='open-raw-config']")).toBeVisible();
+  await pluginsView.locator("[data-plugins-tab='skills']").click();
+  await expect(pluginsView).toContainText("/swarm");
+  await expect(pluginsView).toContainText("release-checklist");
 
   await page.click("#side-tabs [data-tab='models']");
   const modelsView = page.locator("[data-shell-view='models']");
@@ -410,8 +415,8 @@ test("inline form Enter submit never reloads page and Turkish plugin toggle neve
   await settingsView.locator("[data-set-locale='tr']").click();
   await expect(page.locator("html")).toHaveAttribute("lang", "tr");
 
-  await settingsView.locator("[data-settings='plugins']").click();
-  const swarmToggle = settingsView.locator("[data-plugin-toggle][data-plugin-name='swarm']");
+  await settingsView.locator("[data-settings='skills']").click();
+  const swarmToggle = settingsView.locator("[data-skill-toggle][data-skill-name='swarm']");
   await expect(swarmToggle).toHaveAttribute("data-enabled", "1");
   await swarmToggle.click();
   await expect(swarmToggle).toHaveAttribute("data-enabled", "0");

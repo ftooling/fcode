@@ -107,6 +107,8 @@ pub struct AppState {
     pub providers_rows: Vec<String>,
     /// Cached lines for `/plugins` overlay.
     pub plugins_rows: Vec<String>,
+    /// Cached lines for `/skills` overlay.
+    pub skills_rows: Vec<String>,
     /// Cached lines for `/usage` overlay.
     pub usage_rows: Vec<String>,
     /// Search query in the interactive help overlay.
@@ -196,6 +198,7 @@ impl Default for AppState {
             automations_rows: Vec::new(),
             providers_rows: Vec::new(),
             plugins_rows: Vec::new(),
+            skills_rows: Vec::new(),
             usage_rows: Vec::new(),
             help_query: String::new(),
             discovered_repos: Vec::new(),

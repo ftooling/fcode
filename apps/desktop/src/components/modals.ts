@@ -235,6 +235,48 @@ export function showHelpModal(): void {
   `);
 }
 
+export function showRenameSessionModal(options: {
+  initialTitle: string;
+  onRename: (title: string) => Promise<boolean>;
+}): void {
+  showModal(`
+    <h2>${escapeHtml(t("session.renameTitle"))}</h2>
+    <form id="rename-session-form">
+      <label for="rename-session-input">${escapeHtml(t("session.renameLabel"))}</label>
+      <input id="rename-session-input" type="text" maxlength="100" autocomplete="off" value="${escapeHtml(options.initialTitle)}" placeholder="${escapeHtml(t("session.renamePlaceholder"))}" />
+      <div id="rename-session-error" class="hint" style="color:var(--danger);min-height:1.2em"></div>
+      <div class="modal-actions">
+        <button class="ghost-button" type="button" data-close-modal="1">${escapeHtml(t("common.cancel"))}</button>
+        <button class="primary-button" type="submit">${escapeHtml(t("session.renameSave"))}</button>
+      </div>
+    </form>`);
+  const input = document.querySelector<HTMLInputElement>("#rename-session-input");
+  if (input) {
+    input.focus();
+    input.select();
+  }
+  $("#rename-session-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const field = document.querySelector<HTMLInputElement>("#rename-session-input");
+    const errorEl = document.querySelector<HTMLElement>("#rename-session-error");
+    const value = field?.value.trim() ?? "";
+    if (!value) {
+      if (errorEl) errorEl.textContent = t("session.renameEmpty");
+      field?.focus();
+      return;
+    }
+    const submit = document.querySelector<HTMLButtonElement>("#rename-session-form button[type='submit']");
+    if (submit) submit.disabled = true;
+    try {
+      const ok = await options.onRename(value);
+      if (ok) closeTopDialog();
+      else if (errorEl) errorEl.textContent = t("session.renameFailed");
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  });
+}
+
 export function showManualPathModal(onOpen: (path: string) => Promise<void>): void {
   showModal(`
     <h2>${escapeHtml(t("workspace.switcher.title"))}</h2>

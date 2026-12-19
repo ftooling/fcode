@@ -104,6 +104,11 @@ export async function apiPut<T = Json>(path: string, body: unknown): Promise<T> 
   return httpJson<T>("PUT", path, body);
 }
 
+export async function openConfigPath(kind: string, cwd?: string | null): Promise<string> {
+  if (!isTauri()) return "";
+  return unwrap(await commands.openConfigPath(kind, cwd ?? null));
+}
+
 export async function fetchWorkspaceInfo(): Promise<Json> {
   if (isTauri()) {
     return JSON.parse(unwrap(await commands.workspaceInfo())) as Json;
@@ -121,7 +126,7 @@ export async function fetchWorkspaceInfo(): Promise<Json> {
     cwd,
     branch,
     daemon: daemonBaseUrl(),
-    version: "1.0.1",
+    version: "1.0.2",
   };
 }
 

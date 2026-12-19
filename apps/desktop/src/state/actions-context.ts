@@ -23,6 +23,7 @@ export interface UiRenderHooks {
   showManualPath: () => void;
   showSwarmModal: () => void;
   closeModal: () => void;
+  openRenameSession?: () => void;
 }
 
 /** Live binding: reassigned once by `registerActionHooks` during boot. */

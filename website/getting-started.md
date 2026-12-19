@@ -1,8 +1,8 @@
-# Getting Started (v1.0.1)
+# Getting Started (v1.0.2)
 
 fcode is a native Rust coding-agent harness. One daemon owns the journal and the
 agent loop; the terminal, the desktop app, and editor integrations are clients of
-that daemon. This page covers v1.0.1 and gets you from a clone to a verified
+that daemon. This page covers v1.0.2 and gets you from a clone to a verified
 change.
 
 ## Requirements
@@ -32,11 +32,11 @@ Binary outputs:
 
 | Binary | Purpose |
 |---|---|
-| `target/release/fcode` | unified CLI (v1.0.1) |
-| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.1) |
-| `target/release/fcode-tui` | Ratatui client (v1.0.1) |
-| `target/release/fcode-mcp` | MCP server over stdio (v1.0.1) |
-| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.1) |
+| `target/release/fcode` | unified CLI (v1.0.2) |
+| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.2) |
+| `target/release/fcode-tui` | Ratatui client (v1.0.2) |
+| `target/release/fcode-mcp` | MCP server over stdio (v1.0.2) |
+| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.2) |
 
 To install the CLI and the daemon onto your `PATH` instead:
 

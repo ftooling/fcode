@@ -4,10 +4,10 @@
 the journal and the agent loop; a Ratatui terminal, a Tauri v2 desktop app, and
 a headless CLI are clients of that daemon.
 
-Version: **v1.0.1** · License: **AGPL-3.0-or-later** · Documentation:
+Version: **v1.0.2** · License: **AGPL-3.0-or-later** · Documentation:
 **https://ftooling.dev/fcode/** · Repository: **private**
 
-## What is in v1.0.1
+## What is in v1.0.2
 
 - `/connect` searches an embedded catalog of 330 providers (a models.dev
   snapshot) and connects one with `fcode providers add <id>`. Twenty-four
@@ -31,7 +31,7 @@ Version: **v1.0.1** · License: **AGPL-3.0-or-later** · Documentation:
   the telemetry SQLite roundtrip, brand-spec determinism, and dispatch
   throughput.
 
-### New in v1.0.1
+### New in v1.0.2
 
 - Choosing a WSL distribution (`wsl:<distro>`) or an SSH host routes `git_*`,
   `run_command`, and `project_diagnostics` inside that environment instead of

@@ -5,7 +5,7 @@ import { getLocale, t } from "../i18n";
 import { escapeHtml } from "../lib/format";
 import { THEME_OPTIONS } from "../lib/themes";
 import type { McpServer, SettingsSection, UiState } from "../state/types";
-import { renderPluginsManagerMarkup } from "./plugins-view";
+import { renderPluginsSection, renderSkillsSection } from "./plugins-view";
 import { renderTelemetryDashboardMarkup } from "./telemetry-dashboard";
 import { renderUpdaterSection } from "./updater-modal";
 
@@ -75,23 +75,59 @@ function modelRoute(item: any): string {
   return id || provider;
 }
 
-function modelLabel(item: any): string {
-  return String(item?.label ?? item?.display_name ?? item?.name ?? modelRoute(item) ?? "model");
+function modelProviderId(item: any, route: string): string {
+  return String(
+    item?.provider ?? item?.provider_id ?? item?.source ?? route.split("/")[0] ?? "",
+  ).trim();
+}
+
+function modelLabel(item: any, route: string, provider: string): string {
+  const raw = String(item?.label ?? item?.display_name ?? item?.name ?? item?.model ?? "").trim();
+  if (raw && raw !== route && raw.toLowerCase() !== provider.toLowerCase()) return raw;
+  const prefix = provider ? `${provider}/` : "";
+  const stripped = prefix && route.startsWith(prefix) ? route.slice(prefix.length) : route;
+  const modelId = String(item?.model ?? "").trim();
+  return modelId || stripped || route;
+}
+
+function providerDisplayName(state: UiState, providerId: string): string {
+  if (!providerId) return t("models.unknownProvider");
+  const s = state as any;
+  const pools = [...asArray(s.providers), ...asArray(s.providerManage), ...asArray(s.providerCatalog)];
+  const found = pools.find((entry) => {
+    const id = String(entry?.id ?? "").trim();
+    const name = String(entry?.name ?? "").trim();
+    return id === providerId || name.toLowerCase() === providerId.toLowerCase();
+  });
+  if (found) {
+    const name = String(found.name ?? found.id ?? providerId).trim();
+    if (name) return name;
+  }
+  return providerId;
 }
 
 function modelContext(item: any): string {
-  const ctx = item?.context_window ?? item?.contextWindow ?? item?.context;
-  if (typeof ctx === "number" && Number.isFinite(ctx)) return `${Math.round(ctx / 1024)}k ctx`;
+  const ctx = item?.context_window ?? item?.contextWindow ?? item?.context ?? item?.context_length;
+  if (typeof ctx === "number" && Number.isFinite(ctx)) {
+    return t("models.context", { size: `${Math.round(ctx / 1024)}K` });
+  }
   if (typeof ctx === "string" && ctx.trim()) return ctx;
   return "";
 }
 
 function modelCapabilities(item: any): string[] {
-  const caps = asArray(item?.capabilities ?? item?.tags ?? item?.modes);
-  const out = caps.map((c) => String(c)).filter(Boolean);
-  if (item?.reasoning) out.push("reasoning");
-  if (item?.vision) out.push("vision");
-  if (item?.tool_use || item?.tools) out.push("tools");
+  const out: string[] = [];
+  const add = (raw: string) => {
+    const value = raw.trim().toLowerCase();
+    if (!value || ["chat", "completion", "default", "text"].includes(value)) return;
+    if (["vision", "image", "images", "multimodal"].includes(value)) out.push(t("models.capability.vision"));
+    else if (["tools", "tool", "tool_use", "tool_call", "tools_call", "function_calling"].includes(value)) out.push(t("models.capability.tools"));
+    else if (["reasoning", "thinking", "thought"].includes(value)) out.push(t("models.capability.reasoning"));
+  };
+  for (const cap of asArray(item?.capabilities ?? item?.tags ?? item?.modes)) add(String(cap));
+  if (item?.reasoning) add("reasoning");
+  if (item?.vision) add("vision");
+  if (item?.tool_use || item?.tools) add("tools");
   return [...new Set(out)].slice(0, 4);
 }
 
@@ -102,19 +138,32 @@ function isModelReady(item: any): boolean {
   return true;
 }
 
-function collectModelOptions(state: UiState): Array<{ route: string; label: string; provider: string; ready: boolean; capabilities: string[]; context: string; raw: any }> {
+interface ModelOption {
+  route: string;
+  label: string;
+  provider: string;
+  providerName: string;
+  ready: boolean;
+  capabilities: string[];
+  context: string;
+  raw: any;
+}
+
+function collectModelOptions(state: UiState): ModelOption[] {
   const s = state as any;
   const rawModels = [...asArray(s.models), ...asArray(s.modelProfiles)];
   const seen = new Set<string>();
-  const out: Array<{ route: string; label: string; provider: string; ready: boolean; capabilities: string[]; context: string; raw: any }> = [];
+  const out: ModelOption[] = [];
   for (const item of rawModels) {
     const route = modelRoute(item);
     if (!route || seen.has(route)) continue;
     seen.add(route);
+    const provider = modelProviderId(item, route);
     out.push({
       route,
-      label: modelLabel(item),
-      provider: String(item?.provider ?? item?.provider_id ?? route.split("/")[0] ?? ""),
+      label: modelLabel(item, route, provider),
+      provider,
+      providerName: providerDisplayName(state, provider),
       ready: isModelReady(item),
       capabilities: modelCapabilities(item),
       context: modelContext(item),
@@ -125,19 +174,20 @@ function collectModelOptions(state: UiState): Array<{ route: string; label: stri
   for (const provider of asArray(s.providers)) {
     const pid = String(provider?.id ?? provider?.name ?? "").trim();
     for (const m of asArray(provider?.chat_models ?? provider?.models)) {
-      const id = String(m ?? "").trim();
-      if (!id) continue;
-      const route = id.includes("/") ? id : (pid ? `${pid}/${id}` : id);
+      const rawId = String(m ?? "").trim();
+      if (!rawId) continue;
+      const route = rawId.includes("/") ? rawId : (pid ? `${pid}/${rawId}` : rawId);
       if (seen.has(route)) continue;
       seen.add(route);
       out.push({
         route,
-        label: id,
+        label: modelLabel(typeof m === "string" ? { id: rawId } : m, route, pid),
         provider: pid || route.split("/")[0] || "",
-        ready: Boolean(provider?.ready ?? true),
-        capabilities: [],
-        context: "",
-        raw: { id, provider: pid },
+        providerName: providerDisplayName(state, pid || route.split("/")[0] || ""),
+        ready: Boolean(provider?.ready ?? false),
+        capabilities: modelCapabilities(typeof m === "object" ? m : {}),
+        context: modelContext(typeof m === "object" ? m : {}),
+        raw: { id: rawId, provider: pid },
       });
     }
   }
@@ -153,6 +203,7 @@ function renderMcpSection(state: UiState): string {
         <p class="hint">${escapeHtml(t("mcp.subtitle"))}</p>
       </div>
       <div class="row-actions">
+        <button type="button" class="ghost-button" data-action="open-config-folder" data-config-kind="mcp" ${MIN}>${escapeHtml(t("mcp.openConfigFolder"))}</button>
         <button type="button" class="ghost-button" data-action="open-raw-config" data-config-kind="mcp" ${MIN}>${escapeHtml(t("mcp.openRawConfig"))}</button>
         <button type="button" class="primary-button" data-action="toggle-mcp-add" ${MIN}>${escapeHtml(t("mcp.addServer"))}</button>
       </div>
@@ -163,7 +214,7 @@ function renderMcpSection(state: UiState): string {
           `<button type="button" class="preset-card" data-mcp-preset="${preset}" ${MIN}><b>${escapeHtml(preset)}</b><span>${escapeHtml(preset.replace(/^fcode-/, ""))}</span></button>`,
       ).join("")}
     </div>
-    <div class="section-title"><span>${escapeHtml(t("cordis.mcp"))}</span></div>
+    <div class="section-title"><span>${escapeHtml(t("cordis.mcp"))}</span><span class="hint">${servers.length}</span></div>
     <div class="mcp-server-list">
       ${servers
         .map((server, index) => {
@@ -171,18 +222,19 @@ function renderMcpSection(state: UiState): string {
           const name = String(server?.name ?? `server-${index}`);
           const transport = String(s?.transport ?? (s?.url ? "streamable_http" : "stdio"));
           const enabled = s?.enabled !== false && s?.status !== "disabled";
-          const status = enabled ? (String(s?.status ?? "ready")) : "disabled";
+          const ready = enabled && ["ready", "connected", undefined].includes(s?.status as string | undefined);
+          const statusLabel = enabled ? (ready ? t("status.ready") : t("status.offline")) : t("automation.disabled");
           const hasAuth = Boolean(s?.has_auth ?? s?.auth ?? s?.bearer_token ?? s?.headers);
           const meta = transport === "stdio"
             ? `${escapeHtml(server.scope ?? "global")} · ${escapeHtml(String(server.command ?? ""))}`
             : `${escapeHtml(server.scope ?? "global")} · ${escapeHtml(String(s?.url ?? ""))}`;
           return `<div class="side-item mcp-server-card" data-mcp-name="${escapeHtml(name)}">
             <span class="row">
-              <span class="name"><span class="status-dot ${status === "ready" || status === "connected" ? "ready" : "muted"}" aria-hidden="true"></span>${escapeHtml(name)}</span>
+              <span class="name"><span class="status-dot ${ready ? "ready" : "muted"}" aria-hidden="true"></span>${escapeHtml(name)}</span>
               <span class="row-actions">
                 <span class="badge transport-badge">${escapeHtml(transport)}</span>
-                ${hasAuth ? `<span class="badge auth-badge">auth</span>` : ""}
-                <span class="badge ${enabled ? "ready" : ""}">${escapeHtml(status)}</span>
+                ${hasAuth ? `<span class="badge auth-badge">${escapeHtml(t("mcp.authBadge"))}</span>` : ""}
+                <span class="badge ${ready ? "ready" : ""}">${escapeHtml(statusLabel)}</span>
                 <button type="button" class="ghost-button small" data-action="mcp-toggle" data-id="${escapeHtml(name)}" data-enabled="${enabled ? "1" : "0"}" ${MIN}>${escapeHtml(enabled ? t("common.disable") : t("common.enable"))}</button>
                 <button type="button" class="ghost-button small danger" data-action="mcp-remove" data-id="${escapeHtml(name)}" ${MIN}>${escapeHtml(t("common.remove"))}</button>
               </span>
@@ -194,39 +246,52 @@ function renderMcpSection(state: UiState): string {
     </div>
     <form id="mcp-form" class="side-form mcp-add-form">
       <div class="section-title"><span>${escapeHtml(t("mcp.addServer"))}</span></div>
-      <label for="mcp-name">${escapeHtml(t("common.name"))}</label>
+      <div class="mcp-tabs" role="tablist" aria-label="${escapeHtml(t("mcp.transportLabel"))}">
+        <button type="button" class="mcp-tab active" role="tab" aria-selected="true" data-mcp-tab="stdio">${escapeHtml(t("mcp.localTab"))}</button>
+        <button type="button" class="mcp-tab" role="tab" aria-selected="false" data-mcp-tab="remote">${escapeHtml(t("mcp.remoteTab"))}</button>
+      </div>
+      <input type="hidden" name="transport" value="stdio" data-mcp-transport>
+      <label for="mcp-name">${escapeHtml(t("mcp.nameLabel"))}</label>
       <input id="mcp-name" type="text" name="name" placeholder="${escapeHtml(t("settings.mcpNamePlaceholder"))}" ${MIN}>
-      <label for="mcp-transport">${escapeHtml(t("mcp.transportLabel"))}</label>
-      <select id="mcp-transport" name="transport" data-mcp-transport ${MIN}>
-        <option value="stdio">stdio (local process)</option>
-        <option value="streamable_http">streamable_http (remote MCP)</option>
-        <option value="sse">sse (remote MCP)</option>
-      </select>
       <div class="mcp-transport-fields" data-mcp-fields="stdio">
-        <label for="mcp-command">Command</label>
+        <label for="mcp-command">${escapeHtml(t("mcp.commandLabel"))}</label>
         <input id="mcp-command" type="text" name="command" placeholder="${escapeHtml(t("settings.mcpCommandPlaceholder"))}" ${MIN}>
-        <label for="mcp-args">Arguments</label>
+        <label for="mcp-args">${escapeHtml(t("mcp.argsLabel"))}</label>
         <input id="mcp-args" type="text" name="args" placeholder="${escapeHtml(t("mcp.argsPlaceholder"))}" ${MIN}>
       </div>
-      <div class="mcp-transport-fields" data-mcp-fields="remote">
-        <label for="mcp-url">URL</label>
+      <div class="mcp-transport-fields" data-mcp-fields="remote" hidden>
+        <label for="mcp-url">${escapeHtml(t("mcp.urlLabel"))}</label>
         <input id="mcp-url" type="url" name="url" placeholder="${escapeHtml(t("mcp.urlPlaceholder"))}" ${MIN}>
         <label for="mcp-auth-mode">${escapeHtml(t("mcp.authModeLabel"))}</label>
         <select id="mcp-auth-mode" name="auth_mode" data-mcp-auth-mode ${MIN}>
-          <option value="none">Auth: none</option>
-          <option value="bearer">Auth: bearer token</option>
-          <option value="headers">Auth: custom headers</option>
-          <option value="oauth">Auth: OAuth</option>
+          <option value="none">${escapeHtml(t("mcp.authNone"))}</option>
+          <option value="bearer">${escapeHtml(t("mcp.authBearer"))}</option>
+          <option value="oauth">${escapeHtml(t("mcp.authOAuth"))}</option>
         </select>
-        <label class="sr-only" for="mcp-bearer-token">${escapeHtml(t("mcp.bearerPlaceholder"))}</label>
-        <input id="mcp-bearer-token" type="password" name="bearer_token" placeholder="${escapeHtml(t("mcp.bearerPlaceholder"))}" ${MIN}>
-        <label class="sr-only" for="mcp-headers">${escapeHtml(t("mcp.headersPlaceholder"))}</label>
-        <textarea id="mcp-headers" name="headers" rows="2" placeholder="${escapeHtml(t("mcp.headersPlaceholder"))}" ${MIN}></textarea>
+        <div class="mcp-auth-field" data-mcp-auth-field="bearer" hidden>
+          <label for="mcp-bearer-token">${escapeHtml(t("mcp.bearerPlaceholder"))}</label>
+          <input id="mcp-bearer-token" type="password" name="bearer_token" placeholder="${escapeHtml(t("mcp.bearerPlaceholder"))}" ${MIN}>
+        </div>
+        <div class="mcp-auth-field" data-mcp-auth-field="oauth" hidden>
+          <label for="mcp-oauth-client-id">${escapeHtml(t("mcp.oauthClientLabel"))}</label>
+          <input id="mcp-oauth-client-id" type="text" name="oauth_client_id" placeholder="${escapeHtml(t("mcp.oauthClientPlaceholder"))}" ${MIN}>
+        </div>
       </div>
-      <label class="sr-only" for="mcp-scope">${escapeHtml(t("wizard.scope"))}</label>
-      <select id="mcp-scope" name="scope" ${MIN}><option value="global">${escapeHtml(t("settings.mcpScopeGlobal"))}</option><option value="project">${escapeHtml(t("settings.mcpScopeProject"))}</option></select>
-      <label class="sr-only" for="mcp-project">${escapeHtml(t("settings.mcpProjectPlaceholder"))}</label>
-      <input id="mcp-project" type="text" name="project" placeholder="${escapeHtml(t("settings.mcpProjectPlaceholder"))}" ${MIN}>
+      <details class="mcp-advanced">
+        <summary>${escapeHtml(t("mcp.advanced"))}</summary>
+        <div class="mcp-advanced-grid">
+          <div data-mcp-advanced-fields="stdio">
+            <label for="mcp-env">${escapeHtml(t("mcp.envLabel"))}</label>
+            <textarea id="mcp-env" name="env" rows="2" placeholder="${escapeHtml(t("mcp.envPlaceholder"))}" ${MIN}></textarea>
+          </div>
+          <label for="mcp-headers">${escapeHtml(t("mcp.headersLabel"))}</label>
+          <textarea id="mcp-headers" name="headers" rows="2" placeholder="${escapeHtml(t("mcp.headersPlaceholder"))}" ${MIN}></textarea>
+          <label for="mcp-scope">${escapeHtml(t("mcp.scopeLabel"))}</label>
+          <select id="mcp-scope" name="scope" ${MIN}><option value="global">${escapeHtml(t("settings.mcpScopeGlobal"))}</option><option value="project">${escapeHtml(t("settings.mcpScopeProject"))}</option></select>
+          <label for="mcp-project">${escapeHtml(t("mcp.projectLabel"))}</label>
+          <input id="mcp-project" type="text" name="project" placeholder="${escapeHtml(t("settings.mcpProjectPlaceholder"))}" ${MIN}>
+        </div>
+      </details>
       <button type="submit" class="primary-button" ${MIN}>${escapeHtml(t("cordis.addMcp"))}</button>
     </form>
   </div>`;
@@ -250,9 +315,9 @@ function renderCompactSection(section: string, state: UiState): string {
     case "automations":
       return `<div class="settings-section"><h3>${escapeHtml(tabLabel("automations"))}</h3><button type="button" data-action="open-automations" ${MIN}>${escapeHtml(t("automation.title"))}</button></div>`;
     case "plugins":
-      return `<div class="settings-section compact-plugins">${renderPluginsManagerMarkup(state)}</div>`;
+      return `<div class="settings-section compact-plugins">${renderPluginsSection(state)}</div>`;
     case "skills":
-      return `<div class="settings-section"><h3>${escapeHtml(tabLabel("skills"))}</h3><button type="button" data-action="open-settings-hub" ${MIN}>${escapeHtml(t("settings.manageSkills"))}</button></div>`;
+      return `<div class="settings-section compact-skills">${renderSkillsSection(state)}</div>`;
     case "connectors":
       return `<div class="settings-section"><h3>${escapeHtml(tabLabel("connectors"))}</h3><button type="button" data-action="open-settings-hub" ${MIN}>${escapeHtml(t("settings.manageConnectors"))}</button></div>`;
     case "telemetry":
@@ -328,7 +393,7 @@ function hubProviders(state: UiState): string {
     <div class="settings-row">
       <h2>${escapeHtml(tabLabel("providers"))}</h2>
       <div class="row-actions">
-        <button type="button" class="ghost-button" data-action="open-importer-modal" ${MIN}>1-Click Import (Claude / Codex / OpenCode)</button>
+        <button type="button" class="ghost-button" data-action="open-importer-modal" ${MIN}>${escapeHtml(t("settings.importProviders"))}</button>
         <button type="button" class="primary-button" data-action="open-provider-wizard" ${MIN}>${escapeHtml(t("wizard.openFull"))}</button>
       </div>
     </div>
@@ -371,66 +436,124 @@ export function renderModelsPage(state: UiState): string {
   const filtered = options.filter((item) => {
     if (readyOnly && !item.ready) return false;
     if (!q) return true;
-    const hay = `${item.route} ${item.label} ${item.provider} ${item.capabilities.join(" ")} ${item.context}`.toLowerCase();
+    const hay = `${item.route} ${item.label} ${item.provider} ${item.providerName} ${item.capabilities.join(" ")} ${item.context}`.toLowerCase();
     return hay.includes(q);
   });
 
+  const groups = new Map<string, { provider: string; providerName: string; items: ModelOption[] }>();
+  for (const item of filtered) {
+    const key = item.provider || "unknown";
+    const group = groups.get(key) ?? {
+      provider: key,
+      providerName: item.providerName || providerDisplayName(state, item.provider),
+      items: [],
+    };
+    group.items.push(item);
+    groups.set(key, group);
+  }
+
+  const defaultOption = options.find((item) => item.route === defaultModel);
+  const defaultLabel = defaultOption
+    ? `${defaultOption.providerName} · ${defaultOption.label}`
+    : (defaultModel || t("models.noneSelected"));
+
   const roleCards = ROLE_KEYS.map((role) => {
     const selected = String(overrides?.[role] ?? "");
-    const opts = [`<option value="">Auto / inherit default</option>`]
+    const selectedOption = options.find((item) => item.route === selected);
+    const selectedLabel = selectedOption
+      ? `${selectedOption.providerName} · ${selectedOption.label}`
+      : (selected || t("models.autoInherit"));
+    const roleLabel = t(`models.role.${role}`);
+    const opts = [`<option value="">${escapeHtml(t("models.autoInherit"))}</option>`]
       .concat(
         options.map((item) => {
-          const label = `${item.label} (${item.route})${!item.ready ? " — offline" : ""}`;
+          const label = `${item.providerName} · ${item.label}${!item.ready ? ` · ${t("status.offline")}` : ""}`;
           return `<option value="${escapeHtml(item.route)}" ${selected === item.route ? "selected" : ""}>${escapeHtml(label)}</option>`;
         }),
       )
       .join("");
     return `<div class="role-routing-card settings-card" data-role-card="${role}">
       <div class="role-routing-head">
-        <strong>${escapeHtml(role.charAt(0).toUpperCase() + role.slice(1))}</strong>
-        <span class="hint">${escapeHtml(selected || "Auto")}</span>
+        <strong>${escapeHtml(roleLabel)}</strong>
+        <span class="hint">${escapeHtml(selected ? selectedLabel : t("models.autoInherit"))}</span>
       </div>
-      <label class="sr-only" for="role-select-${role}">${escapeHtml(role)} model</label>
+      <label class="sr-only" for="role-select-${role}">${escapeHtml(roleLabel)}</label>
       <select id="role-select-${role}" data-role-select="${role}" ${MIN}>${opts}</select>
     </div>`;
   }).join("");
 
+  const groupsMarkup = [...groups.values()]
+    .map((group) => {
+      const readyCount = group.items.filter((item) => item.ready).length;
+      const rows = group.items
+        .map((item) => {
+          const active = item.route === defaultModel;
+          return `<div class="model-row model-catalog-row ${active ? "active" : ""}" data-model-route="${escapeHtml(item.route)}" data-model-label="${escapeHtml(item.label)}" title="${escapeHtml(item.route)}">
+            <span class="status-dot ${item.ready ? "ready" : "muted"}" aria-hidden="true"></span>
+            <div class="model-row-main">
+              <div class="model-row-title">
+                <div class="model-row-name"><strong>${escapeHtml(item.label)}</strong></div>
+                <div class="model-row-sub">
+                  <span class="model-provider-tag">${escapeHtml(group.providerName)}</span>
+                  ${item.context ? `<span class="badge">${escapeHtml(item.context)}</span>` : ""}
+                  ${item.capabilities.map((cap) => `<span class="badge">${escapeHtml(cap)}</span>`).join("")}
+                </div>
+              </div>
+            </div>
+            <div class="model-row-meta">
+              <span class="badge ${item.ready ? "ready" : "offline"}">${escapeHtml(item.ready ? t("status.ready") : t("status.offline"))}</span>
+              ${active
+                ? `<span class="badge ready default-pill" aria-label="${escapeHtml(t("models.defaultBadge"))}">${escapeHtml(t("models.defaultBadge"))}</span>`
+                : `<button type="button" class="ghost-button small default-action" data-action="set-default-model" data-model="${escapeHtml(item.route)}" aria-label="${escapeHtml(t("models.setDefault"))}" ${MIN}>${escapeHtml(t("models.setDefault"))}</button>`}
+            </div>
+          </div>`;
+        })
+        .join("");
+      return `<section class="model-provider-group" data-model-provider="${escapeHtml(group.provider)}">
+        <header class="model-provider-head">
+          <strong>${escapeHtml(group.providerName)}</strong>
+          <span class="hint">${escapeHtml(t("models.groupCount", { ready: readyCount, total: group.items.length }))}</span>
+        </header>
+        <div class="models-list">${rows}</div>
+      </section>`;
+    })
+    .join("");
+
   return `<div class="settings-page models-page">
-    <div class="settings-row">
+    <div class="models-page-head">
       <div>
-        <h2>${escapeHtml(tabLabel("models"))} · ${escapeHtml(t("settings.catalogTitle"))}</h2>
+        <h2>${escapeHtml(tabLabel("models"))}</h2>
         <p class="hint">${escapeHtml(t("models.pageSubtitle"))}</p>
       </div>
-      <label class="toggle-row"><input type="checkbox" data-setting="swarm_auto_routing" ${autoRouting ? "checked" : ""} ${MIN}> <span>${escapeHtml(t("settings.swarmAuto"))}</span></label>
     </div>
-    <div class="models-toolbar">
-      <input type="search" data-models-search aria-label="${escapeHtml(t("models.searchPlaceholder"))}" placeholder="${escapeHtml(t("models.searchPlaceholder"))}" value="${escapeHtml(filter)}" ${MIN}>
-      <label class="toggle-row"><input type="checkbox" data-models-ready-only ${readyOnly ? "checked" : ""} ${MIN}> <span>${escapeHtml(t("models.readyOnly"))}</span></label>
-      <span class="hint">${filtered.length} / ${options.length} models</span>
+    <div class="models-toolbar" role="toolbar" aria-label="${escapeHtml(tabLabel("models"))}">
+      <div class="models-search-field">
+        <input type="search" data-models-search aria-label="${escapeHtml(t("models.searchPlaceholder"))}" placeholder="${escapeHtml(t("models.searchPlaceholder"))}" value="${escapeHtml(filter)}" spellcheck="false" ${MIN}>
+      </div>
+      <label class="toggle-row models-ready-toggle"><input type="checkbox" data-models-ready-only ${readyOnly ? "checked" : ""} ${MIN}> <span>${escapeHtml(t("models.readyOnly"))}</span></label>
+      <span class="models-count" data-models-count>${escapeHtml(t("models.count", { shown: filtered.length, total: options.length }))}</span>
+      <button type="button" class="primary-button models-connect-button" data-action="open-provider-wizard" ${MIN}>${escapeHtml(t("models.connectProvider"))}</button>
     </div>
-    <div class="models-list" data-models-list>
-      ${filtered.map((item) => {
-        const active = item.route === defaultModel;
-        return `<div class="model-row ${active ? "active" : ""}" data-model-route="${escapeHtml(item.route)}">
-          <div class="model-row-main">
-            <span class="status-dot ${item.ready ? "ready" : "muted"}" aria-hidden="true"></span>
-            <div class="model-row-title">
-              <div class="model-row-name"><strong>${escapeHtml(item.label)}</strong> ${active ? `<span class="badge ready">${escapeHtml(t("models.defaultBadge"))}</span>` : ""}</div>
-              <div class="meta">${escapeHtml(item.route)}</div>
-            </div>
-          </div>
-          <div class="model-row-meta">
-            ${item.context ? `<span class="badge">${escapeHtml(item.context)}</span>` : ""}
-            ${item.capabilities.map((cap) => `<span class="badge">${escapeHtml(cap)}</span>`).join("")}
-            <span class="badge ${item.ready ? "ready" : ""}">${escapeHtml(item.ready ? "ready" : "offline")}</span>
-            <button type="button" class="ghost-button small" data-action="set-default-model" data-model="${escapeHtml(item.route)}" ${active ? "disabled" : ""} ${MIN}>${escapeHtml(active ? t("models.defaultBadge") : t("models.setDefault"))}</button>
-          </div>
-        </div>`;
-      }).join("") || `<div class="empty">${escapeHtml(t("models.noMatch"))}</div>`}
+    <div class="models-groups" data-models-list>
+      ${groupsMarkup || `<div class="empty">${escapeHtml(t("models.noMatch"))}</div>`}
     </div>
-    <div class="section-title"><span>${escapeHtml(t("models.roleRouting"))}</span></div>
-    <p class="hint">${escapeHtml(t("models.roleRoutingDesc"))}</p>
-    <div class="role-routing-grid">${roleCards}</div>
+    <section class="models-routing-card settings-card" aria-label="${escapeHtml(t("models.roleRouting"))}">
+      <div class="models-routing-head">
+        <div>
+          <h3>${escapeHtml(t("models.roleRouting"))}</h3>
+          <p class="hint">${escapeHtml(t("models.roleRoutingDesc"))}</p>
+        </div>
+        <label class="toggle-row models-auto-toggle">
+          <input type="checkbox" data-setting="swarm_auto_routing" ${autoRouting ? "checked" : ""} ${MIN}>
+          <span>${escapeHtml(autoRouting ? t("models.autoRoutingOn") : t("models.autoRoutingOff"))}</span>
+        </label>
+      </div>
+      <div class="models-default-summary">
+        <span class="hint">${escapeHtml(t("models.defaultModel"))}</span>
+        <strong>${escapeHtml(defaultLabel)}</strong>
+      </div>
+      <div class="role-routing-grid">${roleCards}</div>
+    </section>
   </div>`;
 }
 
@@ -438,12 +561,8 @@ function hubModels(state: UiState): string {
   return `<div class="hub-section">${renderModelsPage(state)}</div>`;
 }
 
-function hubSkills(): string {
-  return `<div class="hub-section">
-    <h2>${escapeHtml(tabLabel("skills"))}</h2>
-    <p>${escapeHtml(t("settings.skillsDesc"))}</p>
-    <button type="button" data-action="open-settings-hub" ${MIN}>${escapeHtml(t("settings.addSkill"))}</button>
-  </div>`;
+function hubSkills(state: UiState): string {
+  return `<div class="hub-section">${renderSkillsSection(state)}</div>`;
 }
 
 function hubConnectors(): string {
@@ -464,8 +583,8 @@ function hubAutomations(): string {
 
 function hubPrivacy(state: UiState): string {
   return `<div class="hub-section">
-    <h2>Privacy & Telemetry</h2>
-    <p class="hint">Control local diagnostics and optional OTLP export. Sensitive values are redacted before export.</p>
+    <h2>${escapeHtml(t("settings.privacyTitle"))}</h2>
+    <p class="hint">${escapeHtml(t("settings.privacyDesc"))}</p>
     ${renderTelemetryDashboardMarkup(state)}
   </div>`;
 }
@@ -514,9 +633,9 @@ function renderHubSection(section: SettingsSection, state: UiState, locale: "en"
     case "mcp":
       return renderMcpSection(state);
     case "plugins":
-      return `<div class="hub-plugins">${renderPluginsManagerMarkup(state)}</div>`;
+      return `<div class="hub-plugins">${renderPluginsSection(state)}</div>`;
     case "skills":
-      return hubSkills();
+      return hubSkills(state);
     case "connectors":
       return hubConnectors();
     case "automations":
@@ -540,7 +659,7 @@ export function renderSettingsHubModal(state: UiState): string {
   const section = String(s.settingsSection ?? "general") as SettingsSection;
   const locale = getLocale();
   const nav = HUB_NAV.map((key) => {
-    const label = key === "telemetry" ? "Privacy & Telemetry" : tabLabel(key);
+    const label = key === "telemetry" ? t("settings.privacyTitle") : tabLabel(key);
     if (key === "automations") {
       return `<button type="button" class="hub-nav-item" data-action="open-automations" ${MIN}>${escapeHtml(label)}</button>`;
     }
@@ -564,7 +683,7 @@ export function renderSettingsPage(state: UiState): string {
   const section = String(s.settingsSection ?? "general") as SettingsSection;
   const locale = getLocale();
   const nav = HUB_NAV.map((key) => {
-    const label = key === "telemetry" ? "Privacy & Telemetry" : tabLabel(key);
+    const label = key === "telemetry" ? t("settings.privacyTitle") : tabLabel(key);
     if (key === "automations") {
       return `<button type="button" class="hub-nav-item" data-action="open-automations" ${MIN}>${escapeHtml(label)}</button>`;
     }
@@ -575,7 +694,7 @@ export function renderSettingsPage(state: UiState): string {
     <div class="settings-row">
       <div>
         <h2>${escapeHtml(t("settings.title"))}</h2>
-        <p class="hint">Manage language, themes, providers, models, privacy, updates, and shortcuts.</p>
+        <p class="hint">${escapeHtml(t("settings.pageSubtitle"))}</p>
       </div>
     </div>
     <div class="settings-hub settings-appshell-layout">

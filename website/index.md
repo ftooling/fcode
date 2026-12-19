@@ -32,7 +32,7 @@ features:
 
 ## Install
 
-Installers and checksums for v1.0.1 are published on the
+Installers and checksums for v1.0.2 are published on the
 [GitHub releases page](https://github.com/ftooling/fcode/releases). The install
 scripts fetch a release and verify `SHA256SUMS.txt` before touching your `PATH`.
 
@@ -42,7 +42,7 @@ scripts fetch a release and verify `SHA256SUMS.txt` before touching your `PATH`.
 # scripts/install.ps1 — release channel
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 
-# options: -Version 1.0.1  -InstallDir <path>  -NoPath
+# options: -Version 1.0.2  -InstallDir <path>  -NoPath
 # default install dir: %LOCALAPPDATA%\fcode\bin
 ```
 
@@ -50,13 +50,13 @@ irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | 
 # scripts/install.sh — release channel
 curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
 
-# options: FCODE_VERSION=1.0.1  FCODE_PREFIX=~/.local  FCODE_NO_PATH=1
+# options: FCODE_VERSION=1.0.2  FCODE_PREFIX=~/.local  FCODE_NO_PATH=1
 # installs fcode, fcode-daemon, fcode-tui, fcode-mcp and verifies SHA256SUMS.txt
 ```
 
 ```text [Desktop · NSIS]
 # Windows installer produced by `just desktop-win`
-fcode_1.0.1_x64-setup.exe
+fcode_1.0.2_x64-setup.exe
 
 # Bundles the desktop app plus fcode, fcode-daemon, fcode-tui, and fcode-mcp.
 # Requires the WebView2 runtime.
@@ -125,34 +125,34 @@ Screenshots from the WebView2 and ConPTY verification runs.
 
 ## Benchmarks at a glance
 
-Measured live against the installed `opencode v2.6.4` on GitHub-hosted CI
-runners (`ubuntu-24.04` + `windows-latest`), same job as the v1.0.1 release
-build (`benchmarks/results.json`,
-[run 50414053062](https://github.com/ftooling/fcode/actions/runs/50414053062)):
+Measured live on GitHub-hosted CI runners (`ubuntu-latest` + `windows-latest`)
+against all installable CLI competitors in the same job
+(`benchmarks/results.json`,
+[run 50538051280](https://github.com/ftooling/fcode/actions/runs/50538051280)):
 
-| Startup | fcode 1.0.1 | opencode 2.6.4 |
-|---|---:|---:|
-| `--version` warm median (Ubuntu) | **0.96 ms** | 92.96 ms |
-| `--help` warm median (Ubuntu) | **0.90 ms** | 93.43 ms |
-| Peak RSS for `--version`, warm (Ubuntu) | **4.2 MiB** | 88.7 MiB |
-| CLI binary (Ubuntu / Windows) | **23.3 MB** / **17.2 MB** | 270.5 MB / 272.6 MB |
-| `--version` median (Windows) | **18.68 ms** | 119.48 ms |
+| Tool | Ubuntu `--version` warm | Windows `--version` warm | Ubuntu peak RSS | Cold `--version` (Ubuntu) | Binary (Ubuntu / Windows) |
+|---|---:|---:|---:|---:|---:|
+| `fcode` | 0.95 ms | 14.16 ms | 4.1 MiB | 0.99 ms | 23.5 MB / 17.2 MB |
+| `opencode` | 70.02 ms | 113.66 ms | 89.0 MiB | 71.86 ms | 270.5 MB / 272.6 MB |
+| `claude` | 9.28 ms | 33.18 ms | 40.3 MiB | 10.01 ms | 324.4 MB / 326.5 MB |
+| `codex` | 31.89 ms | 85.48 ms | 49.6 MiB | 31.56 ms | 0.0 MB / 0.0 MB |
+| `gemini` | 1030.72 ms | 1631.21 ms | 213.5 MiB | 1001.83 ms | 0.0 MB / 0.0 MB |
+| `aider` | 554.48 ms | 870.78 ms | 75.8 MiB | 541.99 ms | 0.0 MB / 0.1 MB |
 
 | Internal fcode metric | Measured |
 |---|---:|
-| Daemon RSS, idle (Ubuntu) | **13.6 MiB** |
-| Daemon RSS, 10 sessions (Ubuntu) | **14.3 MiB** |
-| Hash read (20k lines, Ubuntu) | **1.51 ms** |
-| 200 atomic LINE#HASH edits (Ubuntu) | **3.86 ms** |
-| Hash edit throughput (Ubuntu / Windows) | **51,828 / 45,006 edits/s** |
-| In-process MCP DuplexStream dispatch median | **0.41 ms** (500 samples) |
-| SQLite WAL + sqlite-vec (v0.1.9) + FTS5 RRF (`k=60`) median | **2.74 ms** (1,000 events) |
-| Hermes Harness-Bench | **7/7 (100.0%)** in **4.09 ms** |
+| Daemon RSS, idle (Ubuntu) | **13.4 MiB** |
+| Daemon RSS, 10 sessions (Ubuntu) | **13.7 MiB** |
+| Hash read (20k lines, Ubuntu) | **1.02 ms** |
+| 200 atomic LINE#HASH edits (Ubuntu) | **2.71 ms** |
+| Hash edit throughput (Ubuntu / Windows) | **73,922 / 49,966 edits/s** |
+| In-process MCP DuplexStream dispatch median | **0.21 ms** (500 samples) |
+| SQLite WAL + sqlite-vec (v0.1.9) + FTS5 RRF (`k=60`) median | **1.48 ms** (1,000 events) |
+| Hermes Harness-Bench | **7/7 (100.0%)** in **5.20 ms** |
 
-`claude`, `codex`, `cline`, `continue`, `zed`, and `aider` were not installed
-on the runners and are not claimed as measured. Full methodology, caveats, and
-architecture comparison across all 7 competitors:
-[Benchmarks](./benchmarks.md).
+Cells marked `N/A (not installed)` or `N/A (install failed)` mean the official CLI
+package was not measured on that runner. Full methodology, caveats, and architecture
+comparison: [Benchmarks](./benchmarks.md).
 
 ## Open standards
 

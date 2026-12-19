@@ -6,6 +6,7 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { apiDelete, apiGet, apiPost, isTauri } from "../api/client";
+import { openConfigTarget, openRawConfigModal, selectMcpTab } from "./raw-config";
 import { t } from "../i18n";
 import { escapeHtml, formatId, workspaceName, type Json } from "../lib/format";
 import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
@@ -37,6 +38,7 @@ import {
   showConfirmModal,
   showModal,
 } from "./modals";
+
 import { renderProviderWizardModal } from "./provider-wizard";
 import { renderSettingsHubModal } from "./settings-view";
 import { renderMissionControl } from "./swarm";
@@ -81,6 +83,22 @@ export async function handleSharedFormSubmit(
     ctx.onAfterChange();
     return true;
   }
+  if (form.id === "skill-create-form") {
+    const name = form.querySelector<HTMLInputElement>("input[name='name']")?.value.trim() ?? "";
+    const description = form.querySelector<HTMLInputElement>("input[name='description']")?.value.trim() ?? "";
+    const scope = form.querySelector<HTMLSelectElement>("select[name='scope']")?.value ?? "workspace";
+    if (!name) return true;
+    try {
+      await apiPost("/api/v1/skills", { name, description, scope, cwd: state.cwd });
+      await loadExtensions();
+      form.reset();
+      ctx.toast(t("skills.added"));
+      ctx.onAfterChange();
+    } catch (error) {
+      ctx.toast(t("skills.addFailedError", { error: String(error) }));
+    }
+    return true;
+  }
   if (form.id.startsWith("automation-studio-nl-form")) {
     const input = form.querySelector<HTMLInputElement>("input[name='prompt']");
     const desc = input?.value.trim() ?? "";
@@ -115,25 +133,38 @@ export async function handleSharedFormSubmit(
       payload.command = String(fd.get("command") || "").trim();
       const argsRaw = String(fd.get("args") || "").trim();
       payload.args = argsRaw ? argsRaw.split(/[\s,]+/).filter(Boolean) : [];
+      const envRaw = String(fd.get("env") || "").trim();
+      if (envRaw) {
+        try {
+          payload.env = JSON.parse(envRaw);
+        } catch {
+          ctx.toast(t("mcp.envInvalid"));
+          return true;
+        }
+      }
     } else {
       payload.url = String(fd.get("url") || "").trim();
       payload.auth_mode = String(fd.get("auth_mode") || "none");
       const token = String(fd.get("bearer_token") || "").trim();
+      const oauthClient = String(fd.get("oauth_client_id") || "").trim();
       const headersRaw = String(fd.get("headers") || "").trim();
       if (payload.auth_mode === "bearer" && token) payload.bearer_token = token;
-      if (payload.auth_mode === "headers" && headersRaw) {
+      if (payload.auth_mode === "oauth" && oauthClient) payload.oauth_client_id = oauthClient;
+      if (headersRaw) {
         try {
           payload.headers = JSON.parse(headersRaw);
+          if (payload.auth_mode === "none") payload.auth_mode = "headers";
         } catch {
-          ctx.toast("Headers must be valid JSON");
+          ctx.toast(t("mcp.headersInvalid"));
           return true;
         }
       }
     }
     await apiPost("/api/v1/mcp", payload);
-    ctx.toast(`MCP server saved: ${name}`);
+    ctx.toast(t("mcp.serverSaved", { name }));
     await refreshMcp();
     form.reset();
+    selectMcpTab(form, "stdio");
     ctx.onAfterChange();
     return true;
   }
@@ -405,6 +436,31 @@ export function bindModalInteractions(ctx: {
       closeModal();
       return;
     }
+    const mcpTab = target.closest<HTMLElement>("[data-mcp-tab]")?.dataset.mcpTab;
+    if (mcpTab) {
+      selectMcpTab(target.closest<HTMLFormElement>("form"), mcpTab);
+      return;
+    }
+    const pluginsTab = target.closest<HTMLElement>("[data-plugins-tab]")?.dataset.pluginsTab;
+    if (pluginsTab === "plugins" || pluginsTab === "skills") {
+      state.pluginsTab = pluginsTab;
+      openSettingsHubDialog();
+      return;
+    }
+    const skillToggle = target.closest<HTMLElement>("[data-skill-toggle]");
+    if (skillToggle) {
+      const name = skillToggle.dataset.skillName ?? "";
+      if (name) {
+        await apiPost(`/api/v1/skills/${encodeURIComponent(name)}/toggle`, {
+          enabled: skillToggle.dataset.enabled !== "1",
+          cwd: state.cwd,
+        });
+        await loadExtensions();
+        ctx.toast(t("skills.toggled"));
+        openSettingsHubDialog();
+      }
+      return;
+    }
     const localeBtn = target.closest<HTMLElement>("[data-set-locale]")?.dataset.setLocale;
     if (localeBtn === "en" || localeBtn === "tr") {
       await switchLocale(localeBtn);
@@ -414,7 +470,7 @@ export function bindModalInteractions(ctx: {
     if (tabBtn) {
       state.settingsSection = tabBtn as typeof state.settingsSection;
       if (tabBtn === "telemetry") await loadTelemetrySummary();
-      if (tabBtn === "plugins") await loadExtensions();
+      if (tabBtn === "plugins" || tabBtn === "skills") await loadExtensions();
       if (tabBtn === "providers") await loadProvidersManage();
       openSettingsHubDialog();
       return;
@@ -436,6 +492,24 @@ export function bindModalInteractions(ctx: {
     }
     const actionEl = target.closest<HTMLElement>("[data-action]");
     const action = actionEl?.dataset.action;
+    if (action === "open-raw-config") {
+      const kind = actionEl?.dataset.configKind ?? "mcp";
+      await openRawConfigModal(kind, ctx.toast);
+      return;
+    }
+    if (action === "open-config-folder") {
+      const kind = actionEl?.dataset.configKind ?? "mcp";
+      const scope = actionEl?.dataset.configScope ?? "global";
+      const targetKind = kind === "mcp"
+        ? "mcp_folder"
+        : kind === "skills"
+          ? (scope === "workspace" ? "skills_workspace" : "skills_global")
+          : kind === "plugins"
+            ? (scope === "workspace" ? "plugins_workspace" : "plugins_global")
+            : kind;
+      await openConfigTarget(targetKind, ctx.toast, { cwd: state.cwd });
+      return;
+    }
     if (action === "open-provider-wizard") {
       openWizardDialog();
       return;
@@ -638,6 +712,7 @@ export function bindModalInteractions(ctx: {
       if (
         form.id.startsWith("automation-studio-nl-form") ||
         form.id === "plugin-create-form" ||
+        form.id === "skill-create-form" ||
         form.id === "telemetry-otlp-form" ||
         form.id === "mcp-form"
       ) {
@@ -674,20 +749,12 @@ export function bindModalInteractions(ctx: {
         localStorage.setItem("fcode-orchestrator", state.orchestratorMode);
         await patchSettings({ swarm_auto_routing: checked });
         ctx.renderAll();
-      } else if (target.matches("#mcp-transport, [data-mcp-transport]")) {
-        const form = target.closest("form");
-        const val = (target as HTMLSelectElement).value;
-        form?.querySelectorAll<HTMLElement>("[data-mcp-fields]").forEach((el) => {
-          const mode = el.dataset.mcpFields;
-          el.hidden = mode === "stdio" ? val !== "stdio" : val === "stdio";
-        });
       } else if (target.matches("#mcp-auth-mode, [data-mcp-auth-mode]")) {
-        const form = target.closest("form");
+        const form = target.closest<HTMLFormElement>("form");
         const val = (target as HTMLSelectElement).value;
-        const bearer = form?.querySelector<HTMLInputElement>("#mcp-bearer-token") as HTMLElement | null;
-        const headers = form?.querySelector<HTMLTextAreaElement>("#mcp-headers") as HTMLElement | null;
-        if (bearer) bearer.hidden = val !== "bearer";
-        if (headers) headers.hidden = val !== "headers";
+        form?.querySelectorAll<HTMLElement>("[data-mcp-auth-field]").forEach((field) => {
+          field.hidden = field.dataset.mcpAuthField !== val;
+        });
       }
     } catch (error) {
       ctx.toast(String(error));

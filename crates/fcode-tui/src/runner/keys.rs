@@ -501,6 +501,7 @@ pub(super) fn handle_key(
         | Mode::Automations
         | Mode::Providers
         | Mode::Plugins
+        | Mode::Skills
         | Mode::Usage
         | Mode::SessionInfo => {
             if key.code == KeyCode::Esc {
@@ -724,12 +725,6 @@ pub(super) fn enter_workspace(
         state.set_status("workspace must be a directory");
         return Ok(());
     }
-    let title = format!(
-        "workspace · {}",
-        cwd.file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| cwd.display().to_string())
-    );
     let environment = if state.active_environment.trim().is_empty() {
         "local"
     } else {
@@ -738,7 +733,7 @@ pub(super) fn enter_workspace(
     let created = runtime.block_on(client.create_session_with_environment(
         &cwd.display().to_string(),
         &state.model,
-        &title,
+        "",
         &state.permission_mode,
         Some(environment),
     ))?;
@@ -748,7 +743,7 @@ pub(super) fn enter_workspace(
         .to_string();
     state.workspace = cwd.display().to_string();
     state.branch = detect_branch(&cwd);
-    state.title = title;
+    state.title = "new session".to_string();
     state.session_status = "loading".to_string();
     state.workspace_confirmed = true;
     state.switch_session(session.clone());

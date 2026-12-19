@@ -771,6 +771,31 @@ impl ModelBackend for ProviderBackend {
     async fn step(&self, request: ModelRequest) -> Result<ModelStep, CoreError> {
         self.step_internal(request, true).await
     }
+
+    async fn generate_title(&self, model: &str, prompt: &str) -> Result<String, CoreError> {
+        let (provider, model, variant) = parse_model(model)?;
+        self.policy(&provider)?
+            .authorize(&model, fcode_provider::ModelCapability::Chat)
+            .map_err(provider_error)?;
+        let bounded: String = prompt.chars().take(2_000).collect();
+        let messages = vec![
+            ChatMessage::text(
+                ChatRole::System,
+                "You name conversations. Reply with only a concise 3-6 word title. Use no quotes, no markdown, no trailing punctuation, and no explanation.",
+            ),
+            ChatMessage::text(
+                ChatRole::User,
+                format!(
+                    "Here is the first message of the conversation:\n\n<message>\n{bounded}\n</message>\n\nReply with only the title."
+                ),
+            ),
+        ];
+        let response = self
+            .infer(&provider, &model, variant.as_deref(), messages, Vec::new())
+            .await?;
+        let message = response.assistant_message().map_err(provider_error)?;
+        Ok(message.content.unwrap_or_default())
+    }
 }
 
 fn map_turn(turn: &ModelTurn) -> Option<ChatMessage> {

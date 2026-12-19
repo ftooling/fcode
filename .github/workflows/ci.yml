@@ -114,6 +114,12 @@ jobs:
           pnpm --dir website install --frozen-lockfile
           pnpm --dir website build
 
+      - name: Install Playwright Chromium
+        run: pnpm --dir website exec playwright install --with-deps chromium
+
+      - name: Website Playwright E2E
+        run: pnpm --dir website test:e2e
+
   hygiene:
     name: Hygiene & Brand Assets
     runs-on: ubuntu-24.04

@@ -6,7 +6,7 @@ and SSE to the daemon — it never owns a second history.
 
 ## `fcode --help`
 
-Verbatim output of `fcode --help` on v1.0.1:
+Verbatim output of `fcode --help` on v1.0.2:
 
 ```text
 fcode — native coding-agent harness
@@ -47,7 +47,7 @@ SWARM OPTIONS:
     --json
 
 The default route comes from `FCODE_MODEL`, falling back to the first ready
-provider. `fcode --version` prints the package version (`fcode 1.0.1`).
+provider. `fcode --version` prints the package version (`fcode 1.0.2`).
 ```
 
 ## Headless runs
@@ -161,8 +161,9 @@ lists.
 | `/agents` | open the swarm drawer and inter-agent messages |
 | `/research <topic>` | read-only repository research with a report |
 | `/memory remember\|search\|list\|prune` | CoALA memory and journal search |
-| `/mcp` | native presets and configured MCP servers |
-| `/plugins`, `/skills` | extension hubs |
+| `/mcp`, `/mcp config` | native presets and configured MCP servers; print raw MCP config |
+| `/plugins`, `/skills` | extension hubs (separate plugin list and skill sources) |
+| `/rename <title>` | rename the active session |
 | `/schedule` | scheduled fail-closed jobs |
 | `/theme` | theme request (terminal palette stays authoritative) |
 | `/mascot` | toggle formal mascot animation mode |
@@ -178,10 +179,11 @@ Unknown commands land in the status line as ``unknown command `/foo` ``.
 
 - **Palette** (<kbd>Ctrl</kbd>+<kbd>P</kbd>) — filterable list of every slash command.
 - **Model picker** — only routes whose provider is ready are selectable.
-- **Session tree** — parent links, branch switching, branch creation.
+- **Session tree** — session titles, parent links, branch switching, branch creation.
 - **Workspace picker** — directory browser; <kbd>Backspace</kbd> goes to the parent.
 - **Memory** — CoALA items and journal search hits.
 - **MCP** — configured servers with scope and enabled state.
+- **Skills** — built-in, global and workspace `SKILL.md` sources with enabled state.
 - **Help** — the key and command reference above.
 
 ### Status line

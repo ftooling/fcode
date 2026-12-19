@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::Once;
 use std::time::Duration;
 
-use fcode_protocol::{EventId, SessionEvent, SessionId, SessionStatus, SessionSummary, TurnId};
+use fcode_protocol::{
+    EventId, SessionEvent, SessionEventKind, SessionId, SessionStatus, SessionSummary, TitleOrigin,
+    TurnId,
+};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 use crate::error::MemoryError;
@@ -535,6 +538,28 @@ impl MemoryStore {
                 row_to_event,
             )
             .optional()?)
+    }
+
+    /// Origin of the most recent `SessionRenamed` event, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite or schema error.
+    pub fn latest_title_origin(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<TitleOrigin>, MemoryError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT kind_json FROM events WHERE session_id = ?1 ORDER BY seq DESC")?;
+        let rows = statement.query_map([session_id.to_string()], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let kind: SessionEventKind = serde_json::from_str(&row?)?;
+            if let SessionEventKind::SessionRenamed { origin, .. } = kind {
+                return Ok(Some(origin));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether any event exists after `seq`.

@@ -25,6 +25,7 @@ import { openUpdaterModal } from "./components/updater-modal";
 import { renderAutomationsPage } from "./components/automations";
 import { renderMcpPage, renderModelsPage, renderSettingsPage } from "./components/settings-view";
 import { renderPluginsPage } from "./components/plugins-view";
+import { renderMemoryPage } from "./components/memory-view";
 import { AppShellController, type ShellView } from "./ui/app-shell";
 import {
   $,
@@ -36,9 +37,10 @@ import {
   renderWorkspaceTabs,
   toast,
 } from "./components/shell";
+import { openRenameSessionDialog } from "./components/shell-events";
 import { initTerminal, toggleTerminal } from "./components/terminal";
 import { t } from "./i18n";
-import { displayWorkspacePath, escapeHtml, workspaceName, type Json } from "./lib/format";
+import { displayWorkspacePath, sessionDisplayTitle, workspaceName } from "./lib/format";
 import {
   applyUpdate,
   fetchEnvironments,
@@ -88,21 +90,6 @@ async function boot(): Promise<void> {
   const shell = new AppShellController({ root: document, initialView: "chat" });
   (window as unknown as { __fcodeShell?: AppShellController }).__fcodeShell = shell;
 
-  const renderMemoryPage = () => {
-    const el = document.querySelector<HTMLElement>('[data-shell-view="memory"]');
-    if (!el) return;
-    const ws = escapeHtml(workspaceName(state.cwd) || "Workspace");
-    const rows = state.memory
-      .map((item: Json) => {
-        const layer = escapeHtml(String(item.layer ?? "semantic"));
-        const idTitle = escapeHtml(String(item.id ?? ""));
-        const content = escapeHtml(String(item.content ?? ""));
-        return `<div class="memory-item"><div class="meta" title="${idTitle}">${layer}</div><div class="content">${content}</div></div>`;
-      })
-      .join("");
-    el.innerHTML = `<div class="shell-page memory-page"><div class="settings-row"><div><h2>${ws} Memory</h2><p class="hint">Semantic memory stored for this workspace.</p></div><button type="button" class="ghost-button" data-action="refresh-memory">Refresh</button></div><div class="memory-list">${rows || `<div class="empty">No memory entries yet.</div>`}</div></div>`;
-  };
-
   const renderShellView = (view: ShellView = (state.activeView as ShellView) || "chat") => {
     state.activeView = view;
     const target = view === "memory" ? "memory" : view;
@@ -114,7 +101,7 @@ async function boot(): Promise<void> {
     else if (view === "plugins") el.innerHTML = `<div class="shell-page plugins-page">${renderPluginsPage(state as never)}</div>`;
     else if (view === "models") el.innerHTML = `<div class="shell-page models-page">${renderModelsPage(state as never)}</div>`;
     else if (view === "settings") el.innerHTML = `<div class="shell-page settings-page">${renderSettingsPage(state as never)}</div>`;
-    else if (view === "memory") renderMemoryPage();
+    else if (view === "memory") el.innerHTML = renderMemoryPage(state as never);
   };
 
   const showShellView = (view: ShellView) => {
@@ -159,12 +146,13 @@ async function boot(): Promise<void> {
     showManualPath: () => showManualPathModal(openWorkspace),
     showSwarmModal: () => showSwarmModal(startSwarm),
     closeModal,
+    openRenameSession: () => openRenameSessionDialog(),
   });
 
   registerPaletteActions(() => [
-    { id: "new-session", title: "New draft session", hint: "Ctrl+N", run: newDraft },
-    { id: "open-folder", title: "Open folder", hint: "workspace", run: pickWorkspace },
-    { id: "providers", title: t("wizard.title"), hint: "providers", run: openWizardDialog },
+    { id: "new-session", title: t("chrome.newSession"), hint: "Ctrl+N", run: newDraft },
+    { id: "open-folder", title: t("chrome.openFolderMenu"), hint: t("palette.hint.workspace"), run: pickWorkspace },
+    { id: "providers", title: t("wizard.title"), hint: t("palette.hint.providers"), run: openWizardDialog },
     {
       id: "automations",
       title: t("automation.title"),
@@ -179,52 +167,61 @@ async function boot(): Promise<void> {
     },
     {
       id: "import",
-      title: "1-Click AI Config Import",
+      title: t("settings.importProviders"),
       hint: "/import",
       run: () => openImporterModal(toast),
     },
     {
       id: "updates",
-      title: "Software updates",
+      title: t("updater.title"),
       hint: "/update",
       run: () => openUpdaterModal(() => fetchUpdateStatus(true), () => applyUpdate()),
     },
     {
       id: "artifacts",
-      title: "Design artifacts drawer",
+      title: t("artifacts.title"),
       hint: "/artifacts",
       run: () => {
         state.artifactsOpen = true;
         renderChat();
         renderSidePanel();
         toast(state.artifacts.length > 0
-          ? `artifacts · ${state.artifacts.length} captured`
-          : "no artifacts captured in this session yet");
+          ? t("palette.artifactsCaptured", { count: state.artifacts.length })
+          : t("palette.artifactsEmpty"));
       },
     },
     {
       id: "settings-mcp",
-      title: "Settings · MCP servers",
-      hint: "settings",
+      title: `${t("settings.title")} · ${t("settings.tab.mcp")}`,
+      hint: t("palette.hint.settings"),
       run: () => {
         state.settingsSection = "mcp";
         showShellView("mcp");
       },
     },
-    { id: "swarm", title: t("swarm.start"), hint: "mission", run: () => showSwarmModal(startSwarm) },
+    { id: "swarm", title: t("swarm.start"), hint: t("palette.hint.mission"), run: () => showSwarmModal(startSwarm) },
     { id: "terminal", title: t("terminal.title"), hint: "Ctrl+`", run: () => toggleTerminal(undefined, toast) },
     {
       id: "theme",
       title: t("settings.theme"),
-      hint: "theme",
+      hint: t("palette.hint.theme"),
       run: () => {
         state.theme = state.theme === "dark" ? "light" : state.theme === "light" ? "system" : "dark";
         applyTheme();
         void patchSettings({ theme: state.theme });
-        toast(`theme · ${state.theme}`);
+        toast(`${t("settings.theme")} · ${state.theme}`);
       },
     },
-    { id: "help", title: "Keyboard and command help", hint: "/help", run: showHelpModal },
+    { id: "help", title: t("palette.help"), hint: "/help", run: showHelpModal },
+    ...state.sessions
+      .filter((row) => !row.title.startsWith("swarm "))
+      .slice(0, 30)
+      .map((row) => ({
+        id: `session:${row.id}`,
+        title: sessionDisplayTitle(row.title, row.cwd ?? state.cwd, t("chrome.newSessionLower")),
+        hint: t("palette.sessionHint"),
+        run: () => switchSession(row.id),
+      })),
   ]);
 
   mountBrandLockup($("#brand-lockup"));
@@ -242,7 +239,7 @@ async function boot(): Promise<void> {
     state.cwd = String(info.cwd ?? "");
     state.branch = String(info.branch ?? "main");
     state.daemon = String(info.daemon ?? "");
-    state.version = String(info.version ?? "1.0.1");
+    state.version = String(info.version ?? "1.0.2");
     $("#workspace-name").textContent = workspaceName(state.cwd) || t("sidebar.chooseFolder");
     $("#workspace-path").textContent = state.cwd ? displayWorkspacePath(state.cwd) : "";
     $("#branch").textContent = state.branch;

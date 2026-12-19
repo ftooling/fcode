@@ -19,8 +19,8 @@ pub mod session;
 
 pub use error::{ErrorCode, ProtocolError};
 pub use event::{
-    ApprovalDecision, ApprovalKind, EndReason, SessionEvent, SessionEventKind, TokenUsage,
-    event_fits_in_frame, validate_event_batch,
+    ApprovalDecision, ApprovalKind, EndReason, SessionEvent, SessionEventKind, TitleOrigin,
+    TokenUsage, event_fits_in_frame, validate_event_batch,
 };
 pub use ids::{ApprovalId, EventId, SessionId, ToolCallId, TurnId};
 pub use ipc::{

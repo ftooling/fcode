@@ -1,6 +1,6 @@
 # fcode Security Model
 
-Status: v1.0.1. Only boundaries implemented in the code are listed here.
+Status: v1.0.2. Only boundaries implemented in the code are listed here.
 
 ---
 

@@ -6,7 +6,7 @@ speaks HTTP and SSE to the daemon — it never owns a second history.
 
 ## `fcode --help`
 
-Verbatim output on v1.0.1:
+Verbatim output on v1.0.2:
 
 ```text
 fcode — native coding-agent harness
@@ -54,7 +54,7 @@ SWARM OPTIONS:
 There is no built-in default route. `fcode run` resolves `--model`, then
 `FCODE_MODEL`, then the first ready route; with nothing ready it stops and
 points at `fcode providers add <id>` instead of picking a provider on your
-behalf. `fcode --version` prints the package version (`fcode 1.0.1`).
+behalf. `fcode --version` prints the package version (`fcode 1.0.2`).
 
 ## Headless runs
 
@@ -180,8 +180,9 @@ lists.
 | `/agents` | open the swarm drawer and inter-agent messages |
 | `/research <topic>` | multi-step repository research with a report |
 | `/memory remember\|search\|list\|prune` | CoALA memory and journal search |
-| `/mcp` | native presets, remote servers, and configured MCP entries |
-| `/plugins`, `/skills` | extension hubs |
+| `/mcp`, `/mcp config` | native presets, remote servers, configured MCP entries; raw MCP config |
+| `/plugins`, `/skills` | extension hubs (plugins and skill sources separately) |
+| `/rename <title>` | rename the active session |
 | `/automations` | scheduled fail-closed jobs (`/schedule` is the alias) |
 | `/usage`, `/cost` | token usage and elapsed time |
 | `/telemetry` | local token and latency summary |
