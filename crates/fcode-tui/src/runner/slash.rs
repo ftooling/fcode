@@ -1558,8 +1558,10 @@ mod tests {
 
     #[test]
     fn skills_overlay_renders_sources_and_empty_hint() {
-        let mut state = AppState::default();
-        state.skills_rows = vec!["swarm  builtin  on  /swarm".to_string()];
+        let mut state = AppState {
+            skills_rows: vec!["swarm  builtin  on  /swarm".to_string()],
+            ..AppState::default()
+        };
         state.open_mode(Mode::Skills);
         assert_eq!(Mode::Skills.label(), "skills");
         let area = ratatui::layout::Rect::new(0, 0, 80, 24);

@@ -630,7 +630,7 @@ export function mockDaemon() {
         const promptMatch = /^\/api\/v1\/sessions\/([^/]+)\/prompt$/.exec(bare);
         const sid = promptMatch ? decodeURIComponent(promptMatch[1] ?? "") : sessions[0].id;
         const promptText = String(body.text ?? "");
-        if (scenario === "slow") await new Promise((resolve) => setTimeout(resolve, 2500));
+        if (scenario === "slow") await new Promise((resolve) => setTimeout(resolve, 5000));
         pushRuntimeEvent(sid, { type: "user_message", data: { text: promptText } });
         pushRuntimeEvent(sid, {
           type: "assistant_message",
