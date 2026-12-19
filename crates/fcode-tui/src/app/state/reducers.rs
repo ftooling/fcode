@@ -719,16 +719,18 @@ mod tests {
 
     #[test]
     fn external_session_rename_updates_active_session_tree_row() {
-        let mut state = AppState::default();
-        state.session = Some("s1".to_string());
-        state.sessions = vec![SessionRow {
-            id: "s1".to_string(),
-            parent: None,
-            title: "New session".to_string(),
-            status: "idle".to_string(),
-            model: "mock/model".to_string(),
-            last_seq: 0,
-        }];
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            sessions: vec![SessionRow {
+                id: "s1".to_string(),
+                parent: None,
+                title: "New session".to_string(),
+                status: "idle".to_string(),
+                model: "mock/model".to_string(),
+                last_seq: 0,
+            }],
+            ..AppState::default()
+        };
         state.apply_session_events(&[serde_json::json!({
             "seq": 1,
             "kind": {
