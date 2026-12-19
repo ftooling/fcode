@@ -140,7 +140,7 @@ jobs:
             pkg="${spec#*:}"
             prefix="$RUNNER_TEMP/npm-$tool"
             mkdir -p "$prefix"
-            if npm install --prefix "$prefix" --no-audit --no-fund "$pkg" >/dev/null 2>&1 && [ -f "$prefix/node_modules/.bin/$tool.cmd" -o -f "$prefix/node_modules/.bin/$tool" ]; then
+            if npm install --prefix "$prefix" --no-audit --no-fund "$pkg" >/dev/null 2>&1 && { [ -f "$prefix/node_modules/.bin/$tool.cmd" ] || [ -f "$prefix/node_modules/.bin/$tool" ]; }; then
               echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
               echo "FCODE_BENCH_TREE_$(printf '%s' "$tool" | tr '[:lower:]' '[:upper:]')=$prefix" >> "$GITHUB_ENV"
             else

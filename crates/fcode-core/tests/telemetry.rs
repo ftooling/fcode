@@ -183,7 +183,8 @@ fn engine_emits_one_gen_ai_span_per_turn() {
                 })
                 .await
                 .expect("turn");
-            assert_eq!(started.summary.last_seq, 3);
+            // SessionStarted + UserMessage + provisional SessionRenamed + AssistantMessage.
+            assert_eq!(started.summary.last_seq, 4);
         });
     });
     let spans = capture.spans.lock().expect("spans");
