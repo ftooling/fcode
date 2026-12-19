@@ -46,15 +46,15 @@ distinguishes shipped behavior from boundaries that intentionally fail closed.
 
 ## Verified v1.0.2 baseline
 
-From `benchmarks/results.json` and `benchmarks/harness-bench-v1.0.2.json` (2026-12-19T20:54:06Z):
+From `benchmarks/results.json` and `benchmarks/harness-bench-v1.0.2.json` (2026-12-19T23:18:56Z):
 
 | Measurement | Result |
 |---|---|
-| `fcode --version` (Ubuntu, warm) | `0.95 ms` |
-| `fcode --help` (Ubuntu, warm) | `0.93 ms` |
-| `opencode --version` (Ubuntu, warm) | `70.02 ms` |
-| `fcode --version` (Windows, warm) | `14.16 ms` |
-| Edit throughput | `73,922 edits/s` |
-| MCP `DuplexStream` | `0.21 ms` |
-| Hybrid memory | `1.48 ms` |
+| `fcode --version` (Ubuntu, warm) | `1.10 ms` |
+| `fcode --help` (Ubuntu, warm) | `1.01 ms` |
+| `opencode --version` (Ubuntu, warm) | `81.50 ms` |
+| `fcode --version` (Windows, warm) | `31.27 ms` |
+| Edit throughput | `57,201 edits/s` |
+| MCP `DuplexStream` | `0.33 ms` |
+| Hybrid memory | `2.18 ms` |
 | Hermes Harness-Bench | `7/7 (100.0%)` |

@@ -27,8 +27,8 @@
 
 Most coding agents wrap a Node.js or Python loop around shell calls and keep separate UI histories. `fcode` compiles into one native Rust workspace: a single daemon owns the append-only SQLite journal, and the CLI, Ratatui TUI, Tauri v2 Desktop app, ACP editor clients, and MCP servers stay in sync against that journal.
 
-- **No Python, Node, or Electron:** `fcode --version` starts in **0.95 ms** warm (**0.99 ms** cold, **4.1 MiB** peak RSS), and the idle daemon sits at **13.4 MiB**.
-- **Edits fail closed on drift:** Every file write uses `LINE#HASH` anchors (`73,922 edits/s`) with automatic checkpoints before mutation.
+- **No Python, Node, or Electron:** `fcode --version` starts in **1.10 ms** warm (**1.03 ms** cold, **4.1 MiB** peak RSS), and the idle daemon sits at **13.6 MiB**.
+- **Edits fail closed on drift:** Every file write uses `LINE#HASH` anchors (`57,201 edits/s`) with automatic checkpoints before mutation.
 - **Zero-config launch, 330 providers:** Pick up existing env keys or local servers automatically (`Ollama`, `LM Studio`, `llama.cpp`, `vLLM`), or connect via the searchable `/connect` catalog across OpenAI, Anthropic, Google Gemini, OpenRouter, Bedrock, Vertex, Azure, and custom compatible gateways.
 - **Built-in `/swarm` coordination:** An orchestrator, planner, cross-family critic, and git worktree workers run as real engine sessions with logical file locks and critic veto.
 - **Desktop and TUI parity:** 6 zero-credential internal MCP presets (`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`, `fcode-diagnostics`, `fcode-docs`), remote Streamable HTTP / SSE MCP servers, one-click raw config editing, integrated `portable-pty` terminal, 9 themes, and EN/TR UI locales. As of
@@ -75,19 +75,19 @@ fcode run "..."      # single-shot headless run
 
 Measured on GitHub-hosted standard CI runners (`ubuntu-latest` and
 `windows-latest`) against all installable CLI competitors in the same job
-([run 50538051280](https://github.com/ftooling/fcode/actions/runs/50538051280),
+([run 50552398228](https://github.com/ftooling/fcode/actions/runs/50552398228),
 [benchmarks/results.json](benchmarks/results.json)):
 
 | Tool | Ubuntu `--version` warm | Windows `--version` warm | Ubuntu peak RSS | Cold `--version` (Ubuntu) | Binary (Ubuntu / Windows) |
 |---|---:|---:|---:|---:|---:|
-| `fcode` | 0.95 ms | 14.16 ms | 4.1 MiB | 0.99 ms | 23.5 MB / 17.2 MB |
-| `opencode` | 70.02 ms | 113.66 ms | 89.0 MiB | 71.86 ms | 270.5 MB / 272.6 MB |
-| `claude` | 9.28 ms | 33.18 ms | 40.3 MiB | 10.01 ms | 324.4 MB / 326.5 MB |
-| `codex` | 31.89 ms | 85.48 ms | 49.6 MiB | 31.56 ms | 0.0 MB / 0.0 MB |
-| `gemini` | 1030.72 ms | 1631.21 ms | 213.5 MiB | 1001.83 ms | 0.0 MB / 0.0 MB |
-| `aider` | 554.48 ms | 870.78 ms | 75.8 MiB | 541.99 ms | 0.0 MB / 0.1 MB |
+| `fcode` | 1.10 ms | 31.27 ms | 4.1 MiB | 1.03 ms | 23.5 MB / 17.2 MB |
+| `opencode` | 81.50 ms | 196.18 ms | 88.9 MiB | 79.88 ms | 270.5 MB / 272.6 MB |
+| `claude` | 10.39 ms | 62.34 ms | 40.2 MiB | 9.45 ms | 324.4 MB / 326.5 MB |
+| `codex` | 36.83 ms | 115.63 ms | 48.9 MiB | 34.74 ms | 0.0 MB / 0.0 MB |
+| `gemini` | 1291.13 ms | 2642.90 ms | 211.4 MiB | 1244.44 ms | 0.0 MB / 0.0 MB |
+| `aider` | 613.87 ms | 1308.44 ms | 75.8 MiB | 615.78 ms | 0.0 MB / 0.1 MB |
 
-Internal engine metrics (`benchmarks/results.json` & `benchmarks/harness-bench-v1.0.2.json`): daemon idle **13.4 MiB** (10 sessions **13.7 MiB**), `LINE#HASH` **73,922 edits/s**, in-process MCP dispatch **0.21 ms** median, CoALA hybrid memory **1.48 ms** median (1,000 events), Hermes Harness-Bench **7/7 (100.0%)** in `5.20 ms`. Cells marked `N/A (not installed)` or `N/A (install failed)` mean the official CLI package was not measured on that runner. Full methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Internal engine metrics (`benchmarks/results.json` & `benchmarks/harness-bench-v1.0.2.json`): daemon idle **13.6 MiB** (10 sessions **14.3 MiB**), `LINE#HASH` **57,201 edits/s**, in-process MCP dispatch **0.33 ms** median, CoALA hybrid memory **2.18 ms** median (1,000 events), Hermes Harness-Bench **7/7 (100.0%)** in `4.63 ms`. Cells marked `N/A (not installed)` or `N/A (install failed)` mean the official CLI package was not measured on that runner. Full methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## How fcode compares
 

@@ -3,57 +3,57 @@
   "version": "1.0.2",
   "passed": 7,
   "total": 7,
-  "total_duration_ms": 5.2045829999999995,
+  "total_duration_ms": 4.630772,
   "score_pct": 100.0,
   "tasks": [
     {
       "id": "hash_edit_precision",
       "category": "edit",
       "passed": true,
-      "duration_us": 700,
+      "duration_us": 531,
       "detail": "exact replace on 2 anchored lines"
     },
     {
       "id": "stale_hash_rejection",
       "category": "edit",
       "passed": true,
-      "duration_us": 90,
+      "duration_us": 107,
       "detail": "rejected with stale anchor 2#00000000: current line hashes to f44e64e7"
     },
     {
       "id": "multi_line_atomic_edit",
       "category": "edit",
       "passed": true,
-      "duration_us": 375,
+      "duration_us": 433,
       "detail": "insert and delete committed in one atomic batch"
     },
     {
       "id": "swarm_lock_conflict_safety",
       "category": "swarm",
       "passed": true,
-      "duration_us": 2,
-      "detail": "normalized path conflict reported for 01a29015-5369-7357-953b-4643e333ad5a"
+      "duration_us": 3,
+      "detail": "normalized path conflict reported for 01a29099-ede0-76c0-a720-30a0a89fb443"
     },
     {
       "id": "telemetry_sqlite_roundtrip",
       "category": "memory",
       "passed": true,
-      "duration_us": 4002,
+      "duration_us": 3513,
       "detail": "clean empty summary on wal journal"
     },
     {
       "id": "brand_spec_determinism",
       "category": "brand",
       "passed": true,
-      "duration_us": 11,
+      "duration_us": 13,
       "detail": "16x10 spec sha256 8ba6d564"
     },
     {
       "id": "dispatch_overhead_throughput",
       "category": "perf",
       "passed": true,
-      "duration_us": 18,
-      "detail": "100 dispatch anchors in 18 us"
+      "duration_us": 24,
+      "detail": "100 dispatch anchors in 24 us"
     }
   ]
 }

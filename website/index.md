@@ -128,27 +128,27 @@ Screenshots from the WebView2 and ConPTY verification runs.
 Measured live on GitHub-hosted CI runners (`ubuntu-latest` + `windows-latest`)
 against all installable CLI competitors in the same job
 (`benchmarks/results.json`,
-[run 50538051280](https://github.com/ftooling/fcode/actions/runs/50538051280)):
+[run 50552398228](https://github.com/ftooling/fcode/actions/runs/50552398228)):
 
 | Tool | Ubuntu `--version` warm | Windows `--version` warm | Ubuntu peak RSS | Cold `--version` (Ubuntu) | Binary (Ubuntu / Windows) |
 |---|---:|---:|---:|---:|---:|
-| `fcode` | 0.95 ms | 14.16 ms | 4.1 MiB | 0.99 ms | 23.5 MB / 17.2 MB |
-| `opencode` | 70.02 ms | 113.66 ms | 89.0 MiB | 71.86 ms | 270.5 MB / 272.6 MB |
-| `claude` | 9.28 ms | 33.18 ms | 40.3 MiB | 10.01 ms | 324.4 MB / 326.5 MB |
-| `codex` | 31.89 ms | 85.48 ms | 49.6 MiB | 31.56 ms | 0.0 MB / 0.0 MB |
-| `gemini` | 1030.72 ms | 1631.21 ms | 213.5 MiB | 1001.83 ms | 0.0 MB / 0.0 MB |
-| `aider` | 554.48 ms | 870.78 ms | 75.8 MiB | 541.99 ms | 0.0 MB / 0.1 MB |
+| `fcode` | 1.10 ms | 31.27 ms | 4.1 MiB | 1.03 ms | 23.5 MB / 17.2 MB |
+| `opencode` | 81.50 ms | 196.18 ms | 88.9 MiB | 79.88 ms | 270.5 MB / 272.6 MB |
+| `claude` | 10.39 ms | 62.34 ms | 40.2 MiB | 9.45 ms | 324.4 MB / 326.5 MB |
+| `codex` | 36.83 ms | 115.63 ms | 48.9 MiB | 34.74 ms | 0.0 MB / 0.0 MB |
+| `gemini` | 1291.13 ms | 2642.90 ms | 211.4 MiB | 1244.44 ms | 0.0 MB / 0.0 MB |
+| `aider` | 613.87 ms | 1308.44 ms | 75.8 MiB | 615.78 ms | 0.0 MB / 0.1 MB |
 
 | Internal fcode metric | Measured |
 |---|---:|
-| Daemon RSS, idle (Ubuntu) | **13.4 MiB** |
-| Daemon RSS, 10 sessions (Ubuntu) | **13.7 MiB** |
-| Hash read (20k lines, Ubuntu) | **1.02 ms** |
-| 200 atomic LINE#HASH edits (Ubuntu) | **2.71 ms** |
-| Hash edit throughput (Ubuntu / Windows) | **73,922 / 49,966 edits/s** |
-| In-process MCP DuplexStream dispatch median | **0.21 ms** (500 samples) |
-| SQLite WAL + sqlite-vec (v0.1.9) + FTS5 RRF (`k=60`) median | **1.48 ms** (1,000 events) |
-| Hermes Harness-Bench | **7/7 (100.0%)** in **5.20 ms** |
+| Daemon RSS, idle (Ubuntu) | **13.6 MiB** |
+| Daemon RSS, 10 sessions (Ubuntu) | **14.3 MiB** |
+| Hash read (20k lines, Ubuntu) | **1.43 ms** |
+| 200 atomic LINE#HASH edits (Ubuntu) | **3.50 ms** |
+| Hash edit throughput (Ubuntu / Windows) | **57,201 / 33,720 edits/s** |
+| In-process MCP DuplexStream dispatch median | **0.33 ms** (500 samples) |
+| SQLite WAL + sqlite-vec (v0.1.9) + FTS5 RRF (`k=60`) median | **2.18 ms** (1,000 events) |
+| Hermes Harness-Bench | **7/7 (100.0%)** in **4.63 ms** |
 
 Cells marked `N/A (not installed)` or `N/A (install failed)` mean the official CLI
 package was not measured on that runner. Full methodology, caveats, and architecture

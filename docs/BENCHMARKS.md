@@ -7,8 +7,8 @@ were built/installed and measured together; unavailable tools are marked
 `N/A (not installed)` or `N/A (install failed)` and never guessed.
 
 Raw evidence: `benchmarks/results.json` (schema 1, release 1.0.2) and
-`benchmarks/harness-bench-v1.0.2.json`, from [run 50538051280](https://github.com/ftooling/fcode/actions/runs/50538051280)
-(commit `f64ed4f`, 2026-12-19T20:54:06Z).
+`benchmarks/harness-bench-v1.0.2.json`, from [run 50552398228](https://github.com/ftooling/fcode/actions/runs/50552398228)
+(commit `9990b0f`, 2026-12-19T23:18:56Z).
 
 ## Runners
 
@@ -18,7 +18,7 @@ Raw evidence: `benchmarks/results.json` (schema 1, release 1.0.2) and
 | Platform | Linux x86_64 | Windows x64 |
 | Rust | `rustc 1.100.1 (20ddd0171 2026-11-25)` | `rustc 1.100.1 (20ddd0171 2026-11-25)` |
 | Timer | `hyperfine 2.0.0` | .NET `Stopwatch` |
-| Generated at | 2026-12-19T20:54:06Z | 2026-12-19T20:54:06Z |
+| Generated at | 2026-12-19T23:18:56Z | 2026-12-19T23:18:56Z |
 
 Reproduce:
 
@@ -41,36 +41,36 @@ package could not be measured on that runner in this run.
 
 | Tool | Ubuntu `--version` | Ubuntu `--help` | Windows `--version` | Windows `--help` |
 |---|---:|---:|---:|---:|
-| `fcode` | 0.95 ms | 0.93 ms | 14.16 ms | 13.09 ms |
-| `opencode` | 70.02 ms | 71.69 ms | 113.66 ms | 122.80 ms |
-| `claude` | 9.28 ms | 33.54 ms | 33.18 ms | 71.01 ms |
-| `codex` | 31.89 ms | 32.57 ms | 85.48 ms | 87.92 ms |
-| `gemini` | 1030.72 ms | 1033.65 ms | 1631.21 ms | 1884.01 ms |
-| `aider` | 554.48 ms | 538.01 ms | 870.78 ms | 856.14 ms |
+| `fcode` | 1.10 ms | 1.01 ms | 31.27 ms | 31.29 ms |
+| `opencode` | 81.50 ms | 85.04 ms | 196.18 ms | 191.30 ms |
+| `claude` | 10.39 ms | 35.80 ms | 62.34 ms | 122.94 ms |
+| `codex` | 36.83 ms | 37.15 ms | 115.63 ms | 110.80 ms |
+| `gemini` | 1291.13 ms | 1242.84 ms | 2642.90 ms | 2661.53 ms |
+| `aider` | 613.87 ms | 627.22 ms | 1308.44 ms | 1381.21 ms |
 
-### Peak RSS for the `--version` probe
+### Peak RSS for the `--version` probe (Windows sampled working set)
 
 | Tool | Ubuntu `--version` peak RSS | Windows `--version` peak RSS |
 |---|---:|---:|
-| `fcode` | 4.1 MiB | 4.9 MiB |
-| `opencode` | 89.0 MiB | 80.0 MiB |
-| `claude` | 40.3 MiB | 19.6 MiB |
-| `codex` | 49.6 MiB | 35.1 MiB |
-| `gemini` | 213.5 MiB | 129.1 MiB |
+| `fcode` | 4.1 MiB | 2.3 MiB |
+| `opencode` | 88.9 MiB | 79.0 MiB |
+| `claude` | 40.2 MiB | 14.4 MiB |
+| `codex` | 48.9 MiB | 35.1 MiB |
+| `gemini` | 211.4 MiB | 128.7 MiB |
 | `aider` | 75.8 MiB | 86.1 MiB |
 
 ### Cold startup (no warmup, 5 runs; `--version` / `--help` median)
 
 | Tool | Ubuntu `--version` | Ubuntu `--help` | Windows `--version` | Windows `--help` |
 |---|---:|---:|---:|---:|
-| `fcode` | 0.99 ms | 0.97 ms | 15.50 ms | 13.24 ms |
-| `opencode` | 71.86 ms | 72.99 ms | 120.22 ms | 122.78 ms |
-| `claude` | 10.01 ms | 35.47 ms | 31.78 ms | 66.53 ms |
-| `codex` | 31.56 ms | 33.63 ms | 88.68 ms | 80.55 ms |
-| `gemini` | 1001.83 ms | 1045.54 ms | 1686.88 ms | 1864.90 ms |
-| `aider` | 541.99 ms | 550.90 ms | 879.52 ms | 714.84 ms |
+| `fcode` | 1.03 ms | 1.06 ms | 31.32 ms | 31.29 ms |
+| `opencode` | 79.88 ms | 77.75 ms | 186.37 ms | 190.93 ms |
+| `claude` | 9.45 ms | 34.82 ms | 53.67 ms | 105.96 ms |
+| `codex` | 34.74 ms | 36.78 ms | 124.26 ms | 109.47 ms |
+| `gemini` | 1244.44 ms | 1251.39 ms | 2632.72 ms | 2645.44 ms |
+| `aider` | 615.78 ms | 626.74 ms | 1309.13 ms | 1329.73 ms |
 
-### Installed footprint
+### Installed footprint (binary / package)
 
 | Tool | Version (Ubuntu) | Ubuntu binary | Ubuntu package | Version (Windows) | Windows binary | Windows package |
 |---|---|---:|---:|---|---:|---:|
@@ -89,15 +89,15 @@ MCP uses 500 in-process `DuplexStream` calls.
 
 | Metric | Ubuntu runner | Windows runner |
 |---|---:|---:|
-| Daemon RSS, idle | 13.4 MiB | N/A |
-| Daemon RSS, 10 sessions | 13.7 MiB | N/A |
-| Hash read, 20k lines | 1.02 ms | 1.06 ms |
-| 200 atomic LINE#HASH edits | 2.71 ms | 4.00 ms |
-| Hash edit throughput | 73,922 edits/s | 49,966 edits/s |
-| Repository search median | 20.04 ms | 0.93 ms |
-| In-process MCP dispatch median | 0.21 ms | N/A |
-| SQLite WAL + sqlite-vec + FTS5 RRF (`k=60`) median | 1.48 ms | N/A |
-| Hermes Harness-Bench | 7/7 (100.0%) in 5.20 ms | N/A |
+| Daemon RSS, idle | 13.6 MiB | N/A |
+| Daemon RSS, 10 sessions | 14.3 MiB | N/A |
+| Hash read, 20k lines | 1.43 ms | 1.74 ms |
+| 200 atomic LINE#HASH edits | 3.50 ms | 5.93 ms |
+| Hash edit throughput | 57,201 edits/s | 33,720 edits/s |
+| Repository search median | 24.44 ms | 2.06 ms |
+| In-process MCP dispatch median | 0.33 ms | N/A |
+| SQLite WAL + sqlite-vec + FTS5 RRF (`k=60`) median | 2.18 ms | N/A |
+| Hermes Harness-Bench | 7/7 (100.0%) in 4.63 ms | N/A |
 
 Raw evidence: `benchmarks/harness-bench-v1.0.2.json`.
 
