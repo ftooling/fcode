@@ -106,9 +106,28 @@ try {
     }
   }
 
+  $nodeExe = (Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+  function Resolve-RuntimeTarget([string]$Source) {
+    if ($Source.ToLowerInvariant().EndsWith(".exe")) {
+      return @{ file = $Source; prefix = @(); binary_bytes = (Get-Item $Source).Length }
+    }
+    $text = Get-Content -LiteralPath $Source -Raw -ErrorAction SilentlyContinue
+    if ($text -and $nodeExe) {
+      $dir = Split-Path -Parent $Source
+      foreach ($match in [regex]::Matches($text, '(?:(?:%dp0%|\$basedir)[\\/])([^"''\r\n]+?\.(?:m?js|cjs))')) {
+        $relative = ($match.Groups[1].Value -replace '/', '\')
+        $candidate = Join-Path $dir $relative
+        if (Test-Path -LiteralPath $candidate) {
+          return @{ file = $nodeExe; prefix = @($candidate); binary_bytes = (Get-Item $candidate).Length }
+        }
+      }
+    }
+    return @{ file = $Source; prefix = @(); binary_bytes = (Get-Item $Source).Length }
+  }
+
   $competitorTools = @("opencode", "claude", "codex", "gemini", "aider")
   $competitors = @{}
-  $toolSources = @{}
+  $toolTargets = @{}
   foreach ($tool in $competitorTools) {
     $found = Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $versionText = $null
@@ -116,7 +135,8 @@ try {
       try { $versionText = (& $found.Source --version 2>$null | Select-Object -First 1) } catch { $versionText = $null }
     }
     if ($found -and $found.Source -and -not [string]::IsNullOrWhiteSpace([string]$versionText)) {
-      $toolSources[$tool] = $found.Source
+      $runtime = Resolve-RuntimeTarget $found.Source
+      $toolTargets[$tool] = $runtime
       $treeVar = "FCODE_BENCH_TREE_$($tool.ToUpperInvariant())"
       $treeRoot = [Environment]::GetEnvironmentVariable($treeVar)
       if ([string]::IsNullOrWhiteSpace($treeRoot)) { $treeRoot = Split-Path -Parent $found.Source }
@@ -125,7 +145,7 @@ try {
         status = "measured"
         path = (Get-NeutralToolName $found.Source)
         version = ([string]$versionText).Trim()
-        binary_bytes = (Get-Item $found.Source).Length
+        binary_bytes = $runtime.binary_bytes
         installed_tree_bytes = (Get-TreeBytes $treeRoot)
       }
     } else {
@@ -134,11 +154,12 @@ try {
   }
 
   $startupTargets = @(
-    @{ label = "fcode"; file = (Join-Path $bin "fcode.exe") }
+    @{ label = "fcode"; file = (Join-Path $bin "fcode.exe"); prefix = @() }
   )
   foreach ($tool in $competitorTools) {
-    if ($toolSources.ContainsKey($tool)) {
-      $startupTargets += @{ label = $tool; file = $toolSources[$tool] }
+    if ($toolTargets.ContainsKey($tool)) {
+      $runtime = $toolTargets[$tool]
+      $startupTargets += @{ label = $tool; file = $runtime.file; prefix = $runtime.prefix }
     }
   }
 
@@ -150,8 +171,9 @@ try {
       @{ label = "--help"; args = @("--help") }
     )) {
       $command = "$($target.label) $($probe.label)"
-      $warm = Measure-CommandStats $target.file $probe.args 10 3
-      $cold = Measure-CommandStats $target.file $probe.args 5 0
+      $probeArgs = @($target.prefix) + @($probe.args)
+      $warm = Measure-CommandStats $target.file $probeArgs 10 3
+      $cold = Measure-CommandStats $target.file $probeArgs 5 0
       $warmStartup += [pscustomobject]@{
         command = $command
         median_ms = $warm.median_ms

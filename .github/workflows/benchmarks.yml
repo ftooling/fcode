@@ -65,8 +65,19 @@ jobs:
             fi
           done
 
-          python3 -m venv "$RUNNER_TEMP/aider-venv"
-          if "$RUNNER_TEMP/aider-venv/bin/pip" install --quiet setuptools wheel && "$RUNNER_TEMP/aider-venv/bin/pip" install --quiet aider-chat && [ -x "$RUNNER_TEMP/aider-venv/bin/aider" ]; then
+          aider_ok=false
+          for py in /opt/hostedtoolcache/Python/3.12.*/x64/bin/python3 /opt/hostedtoolcache/Python/3.13.*/x64/bin/python3 "$(command -v python3.12 || true)" "$(command -v python3.13 || true)" "$(command -v python3)"; do
+            [ -x "$py" ] || continue
+            rm -rf "$RUNNER_TEMP/aider-venv"
+            if "$py" -m venv "$RUNNER_TEMP/aider-venv" >/dev/null 2>&1 \
+              && "$RUNNER_TEMP/aider-venv/bin/pip" install --quiet setuptools wheel \
+              && "$RUNNER_TEMP/aider-venv/bin/pip" install --quiet aider-chat \
+              && [ -x "$RUNNER_TEMP/aider-venv/bin/aider" ]; then
+              aider_ok=true
+              break
+            fi
+          done
+          if $aider_ok; then
             echo "$RUNNER_TEMP/aider-venv/bin" >> "$GITHUB_PATH"
             echo "FCODE_BENCH_TREE_AIDER=$RUNNER_TEMP/aider-venv" >> "$GITHUB_ENV"
           else
