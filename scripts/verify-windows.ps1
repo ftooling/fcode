@@ -162,7 +162,7 @@ try {
       Fail "fcode --version exited $($verRes.ExitCode): $($verRes.Stderr)"
     }
     $versionText = "$($verRes.Stdout)`n$($verRes.Stderr)"
-    if ($versionText -notmatch "1\.0\.1") {
+    if ($versionText -notmatch "1\.0\.2") {
       Fail "fcode --version did not report 1.0.2: $versionText"
     }
     Write-Output $verRes.Stdout.Trim()
