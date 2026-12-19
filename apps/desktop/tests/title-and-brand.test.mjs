@@ -171,6 +171,14 @@ test("computeWindowTitle: no output ever repeats `desktop ·` or leaks UUID frag
   }
 });
 
+test("sessionDisplayTitle hides placeholders, UUIDs and duplicate workspace names", () => {
+  assert.equal(formatModule.cleanSessionTitle("desktop · Fix login"), "Fix login");
+  assert.equal(formatModule.cleanSessionTitle("01a2842c-1234-5678-9abc-def012345678"), "");
+  assert.equal(formatModule.cleanSessionTitle("new session"), "");
+  assert.equal(formatModule.sessionDisplayTitle("fcode", "/workspace/fcode", "New session"), "New session");
+  assert.equal(formatModule.sessionDisplayTitle("Fix login", "/workspace/fcode", "New session"), "Fix login");
+});
+
 // --- renderBrandLockup -------------------------------------------------------
 test("renderBrandLockup renders the clean integrated fcode mark + wordmark", () => {
   const lockup = renderBrandLockup("fcode");

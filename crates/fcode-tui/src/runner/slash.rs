@@ -1539,6 +1539,45 @@ mod tests {
     }
 
     #[test]
+    fn rename_reports_usage_and_requires_active_session() {
+        let (runtime, client, tx, active) = fixture();
+        let mut state = AppState::default();
+        dispatch_slash("/rename", &mut state, &runtime, &client, &tx, &active).expect("usage");
+        assert!(state.status.contains("usage: /rename"));
+        dispatch_slash(
+            "/rename New title",
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("no session");
+        assert!(state.status.contains("no active session"));
+    }
+
+    #[test]
+    fn skills_overlay_renders_sources_and_empty_hint() {
+        let mut state = AppState::default();
+        state.skills_rows = vec!["swarm  builtin  on  /swarm".to_string()];
+        state.open_mode(Mode::Skills);
+        assert_eq!(Mode::Skills.label(), "skills");
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        state.render(area, &mut buffer);
+        let mut rendered = String::new();
+        for y in 0..24 {
+            for x in 0..80 {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    rendered.push_str(cell.symbol());
+                }
+            }
+        }
+        assert!(rendered.contains("Skills") || rendered.contains("Yetenekler"));
+        assert!(rendered.contains("swarm"));
+    }
+
+    #[test]
     fn copy_copies_latest_assistant_reply_then_transcript() {
         fcode_tui::app::clipboard::clear();
         let (runtime, client, tx, active) = fixture();

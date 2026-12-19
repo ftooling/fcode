@@ -305,7 +305,7 @@ pub(super) fn provisional_title(prompt: &str, cwd: &str) -> String {
         .join(" ");
     let cleaned = collapse_whitespace(
         joined
-            .trim_start_matches(|c: char| matches!(c, '#' | '*' | '-' | '>' | '`' | ' '))
+            .trim_start_matches(['#', '*', '-', '>', '`', ' '])
             .trim_matches('`'),
     );
     if cleaned.is_empty() {

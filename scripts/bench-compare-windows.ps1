@@ -68,14 +68,22 @@ try {
       $watch = [System.Diagnostics.Stopwatch]::StartNew()
       $process = [System.Diagnostics.Process]::Start($psi)
       $null = $process.Handle
+      $peak = 0
+      while (-not $process.HasExited) {
+        try {
+          $process.Refresh()
+          $sample = $process.PeakWorkingSet64
+          if ($sample -gt $peak) { $peak = $sample }
+        } catch {
+          # Process exited between HasExited and Refresh; the last sample stands.
+        }
+      }
       $process.WaitForExit()
       $watch.Stop()
       $measured = $i -ge $Warmups
       if ($measured) {
         $times += $watch.Elapsed.TotalMilliseconds
-        $peak = 0
-        try { $peak = $process.PeakWorkingSet64 } catch { $peak = 0 }
-        if ($null -ne $peak -and $peak -gt 0) { $rss += $peak }
+        if ($peak -gt 0) { $rss += $peak }
       }
       $process.Dispose()
     }

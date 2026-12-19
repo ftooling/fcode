@@ -38,6 +38,7 @@ jobs:
 
       - name: Install benchmark tools and CLI competitors
         shell: bash
+        # zizmor: ignore[adhoc-packages] third-party CLI competitors are installed in an isolated runner prefix for benchmarking
         run: |
           set -euo pipefail
           cargo install hyperfine --locked
@@ -65,7 +66,7 @@ jobs:
           done
 
           python3 -m venv "$RUNNER_TEMP/aider-venv"
-          if "$RUNNER_TEMP/aider-venv/bin/pip" install --quiet aider-chat && [ -x "$RUNNER_TEMP/aider-venv/bin/aider" ]; then
+          if "$RUNNER_TEMP/aider-venv/bin/pip" install --quiet setuptools wheel && "$RUNNER_TEMP/aider-venv/bin/pip" install --quiet aider-chat && [ -x "$RUNNER_TEMP/aider-venv/bin/aider" ]; then
             echo "$RUNNER_TEMP/aider-venv/bin" >> "$GITHUB_PATH"
             echo "FCODE_BENCH_TREE_AIDER=$RUNNER_TEMP/aider-venv" >> "$GITHUB_ENV"
           else
@@ -111,6 +112,7 @@ jobs:
 
       - name: Install CLI competitors
         shell: bash
+        # zizmor: ignore[adhoc-packages] third-party CLI competitors are installed in an isolated runner prefix for benchmarking
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/opencode"
@@ -136,7 +138,7 @@ jobs:
           done
 
           python -m venv "$RUNNER_TEMP/aider-venv"
-          if "$RUNNER_TEMP/aider-venv/Scripts/python.exe" -m pip install --quiet aider-chat && { [ -f "$RUNNER_TEMP/aider-venv/Scripts/aider.exe" ] || [ -f "$RUNNER_TEMP/aider-venv/Scripts/aider" ]; }; then
+          if "$RUNNER_TEMP/aider-venv/Scripts/python.exe" -m pip install --quiet setuptools wheel && "$RUNNER_TEMP/aider-venv/Scripts/python.exe" -m pip install --quiet aider-chat && { [ -f "$RUNNER_TEMP/aider-venv/Scripts/aider.exe" ] || [ -f "$RUNNER_TEMP/aider-venv/Scripts/aider" ]; }; then
             echo "$RUNNER_TEMP/aider-venv/Scripts" >> "$GITHUB_PATH"
             echo "FCODE_BENCH_TREE_AIDER=$RUNNER_TEMP/aider-venv" >> "$GITHUB_ENV"
           else
@@ -190,7 +192,7 @@ jobs:
           fs.writeFileSync("dist/results.json", `${JSON.stringify(ubuntu, null, 2)}\n`);
           NODE
           cp artifacts/harness-bench-ubuntu.json dist/harness-bench-v1.0.2.json
-          node scripts/render-benchmarks.mjs dist/results.json dist/harness-bench-v1.0.1.json > dist/BENCHMARKS.md
+          node scripts/render-benchmarks.mjs dist/results.json dist/harness-bench-v1.0.2.json > dist/BENCHMARKS.md
           cat dist/BENCHMARKS.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload neutral benchmark evidence
@@ -199,6 +201,6 @@ jobs:
           name: fcode-benchmarks-neutral
           path: |
             dist/results.json
-            dist/harness-bench-v1.0.1.json
+            dist/harness-bench-v1.0.2.json
             dist/BENCHMARKS.md
           if-no-files-found: error
