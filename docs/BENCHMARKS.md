@@ -9,8 +9,8 @@ published marketing range is substituted.
 
 Raw evidence: `benchmarks/results.json` (schema 1, release 1.0.1) and
 `benchmarks/harness-bench-v1.0.1.json`, from
-[run 50351011986](https://github.com/ftooling/fcode/actions/runs/50351011986)
-(commit `bbd82bd`, 2026-12-18).
+[run 50414053062](https://github.com/ftooling/fcode/actions/runs/50414053062)
+(commit `c31ede3`, 2026-12-19).
 
 ## Runners
 
@@ -44,27 +44,27 @@ warmup, 5 runs):
 
 | Command | fcode | opencode |
 |---|---:|---:|
-| `--version` warm median | **1.36 ms** | 102.16 ms |
-| `--version` cold median | **1.42 ms** | 103.12 ms |
-| `--help` warm median | **1.35 ms** | 103.11 ms |
-| `--help` cold median | **1.31 ms** | 103.26 ms |
+| `--version` warm median | **0.96 ms** | 92.96 ms |
+| `--version` cold median | **0.99 ms** | 98.49 ms |
+| `--help` warm median | **0.90 ms** | 93.43 ms |
+| `--help` cold median | **0.96 ms** | 95.12 ms |
 
-Peak RSS for the `--version` probe is **4.0 MiB** warm / **4.1 MiB** cold for
-fcode and **88.9 MiB** warm / **89.1 MiB** cold for opencode. Peak RSS is one
+Peak RSS for the `--version` probe is **4.2 MiB** warm / **4.2 MiB** cold for
+fcode and **88.7 MiB** warm / **88.8 MiB** cold for opencode. Peak RSS is one
 process, not a daemon residency claim. Every sample is in the JSON.
 
 Windows medians (.NET `Stopwatch` inside the same job):
 
 | Command | fcode | opencode |
 |---|---:|---:|
-| `--version` median | **7.15 ms** | 111.82 ms |
-| `--help` median | **7.11 ms** | 114.20 ms |
+| `--version` median | **18.68 ms** | 119.48 ms |
+| `--help` median | **18.32 ms** | 121.23 ms |
 
 ## Binary footprint
 
 | Binary | Ubuntu | Windows |
 |---|---:|---:|
-| `fcode` | 23,172,552 B (**23.2 MB**) | 17,007,616 B (**17.0 MB**) |
+| `fcode` | 23,313,848 B (**23.3 MB**) | 17,170,944 B (**17.2 MB**) |
 | `opencode` v2.6.4 | 270,481,584 B (270.5 MB) | 272,583,048 B (272.6 MB) |
 
 The Windows NSIS installer (`just stage-win`) bundles the Tauri v2 Desktop app
@@ -76,8 +76,8 @@ RSS from `/proc/<pid>/status` (`VmRSS`):
 
 | State | RSS |
 |---|---:|
-| Idle | 13,784 KiB (**13.5 MiB**) |
-| 10 sessions | 14,544 KiB (**14.2 MiB**) |
+| Idle | 13,908 KiB (**13.6 MiB**) |
+| 10 sessions | 14,628 KiB (**14.3 MiB**) |
 
 Sessions are real daemon sessions in one workspace with no model inference
 running.
@@ -88,16 +88,16 @@ running.
 
 | Metric | Ubuntu | Windows |
 |---|---:|---:|
-| `hash_read` 20k lines | 1.90 ms | 1.38 ms |
-| `hash_edit` 200 atomic edits | 4.83 ms | 4.18 ms |
-| `hash_edit` throughput | **41,443 edits/s** | **47,826 edits/s** |
-| `repo_search` median | 28.27 ms | 1.27 ms |
+| `hash_read` 20k lines | 1.51 ms | 1.28 ms |
+| `hash_edit` 200 atomic edits | 3.86 ms | 4.44 ms |
+| `hash_edit` throughput | **51,828 edits/s** | **45,006 edits/s** |
+| `repo_search` median | 26.57 ms | 1.31 ms |
 
 ## MCP and hybrid memory (Ubuntu runner)
 
-- In-process `DuplexStream` MCP dispatch (500 samples): median **0.44 ms**.
+- In-process `DuplexStream` MCP dispatch (500 samples): median **0.41 ms**.
 - SQLite WAL + `sqlite-vec` v0.1.9 + FTS5 hybrid query with RRF `k=60`
-  (1,000 indexed events, 100 samples): median **2.94 ms**.
+  (1,000 indexed events, 100 samples): median **2.74 ms**.
 
 ## Harness-Bench v1.0.1
 
@@ -111,7 +111,7 @@ and dispatch throughput:
 | Scenarios | 7 |
 | Passed | **7/7** |
 | Pass rate | **100.0%** |
-| Duration | 4.65 ms |
+| Duration | 4.09 ms |
 
 Raw evidence: `benchmarks/harness-bench-v1.0.1.json`.
 

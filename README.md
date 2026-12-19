@@ -27,8 +27,8 @@
 
 Most coding agents wrap a Node.js or Python loop around shell calls and keep separate UI histories. `fcode` compiles into one native Rust workspace: a single daemon owns the append-only SQLite journal, and the CLI, Ratatui TUI, Tauri v2 Desktop app, ACP editor clients, and MCP servers stay in sync against that journal.
 
-- **No Python, Node, or Electron:** `fcode --version` starts in **1.36 ms** warm (**1.42 ms** cold, **4.0 MiB** peak RSS), and the idle daemon sits at **13.5 MiB**.
-- **Edits fail closed on drift:** Every file write uses `LINE#HASH` anchors (`41,443 edits/s`) with automatic checkpoints before mutation.
+- **No Python, Node, or Electron:** `fcode --version` starts in **0.96 ms** warm (**0.99 ms** cold, **4.2 MiB** peak RSS), and the idle daemon sits at **13.6 MiB**.
+- **Edits fail closed on drift:** Every file write uses `LINE#HASH` anchors (`51,828 edits/s`) with automatic checkpoints before mutation.
 - **Zero-config launch, 330 providers:** Pick up existing env keys or local servers automatically (`Ollama`, `LM Studio`, `llama.cpp`, `vLLM`), or connect via the searchable `/connect` catalog across OpenAI, Anthropic, Google Gemini, OpenRouter, Bedrock, Vertex, Azure, and custom compatible gateways.
 - **Built-in `/swarm` coordination:** An orchestrator, planner, cross-family critic, and git worktree workers run as real engine sessions with logical file locks and critic veto.
 - **Desktop and TUI parity:** 6 zero-credential internal MCP presets (`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`, `fcode-diagnostics`, `fcode-docs`), remote Streamable HTTP / SSE MCP servers, one-click raw config editing, integrated `portable-pty` terminal, 9 themes, and EN/TR UI locales. As of
@@ -75,19 +75,19 @@ fcode run "..."      # single-shot headless run
 
 Measured on GitHub-hosted standard CI runners (`ubuntu-24.04` and
 `windows-latest`) against the live-installed `opencode v2.6.4` in the same
-job ([run 50351011986](https://github.com/ftooling/fcode/actions/runs/50351011986),
+job ([run 50414053062](https://github.com/ftooling/fcode/actions/runs/50414053062),
 [benchmarks/results.json](benchmarks/results.json)):
 
 | Metric | fcode 1.0.1 | opencode 2.6.4 |
 |---|---:|---:|
-| `--version` warm median, Ubuntu | **1.36 ms** (4.0 MiB RSS) | 102.16 ms (88.9 MiB RSS) |
-| `--version` cold median, Ubuntu | **1.42 ms** (4.1 MiB RSS) | 103.12 ms (89.1 MiB RSS) |
-| `--help` warm median, Ubuntu | **1.35 ms** | 103.11 ms |
-| `--version` median, Windows | **7.15 ms** | 111.82 ms |
-| `--help` median, Windows | **7.11 ms** | 114.20 ms |
-| CLI binary, Ubuntu / Windows | **23.2 MB** / **17.0 MB** | 270.5 MB / 272.6 MB |
+| `--version` warm median, Ubuntu | **0.96 ms** (4.2 MiB RSS) | 92.96 ms (88.7 MiB RSS) |
+| `--version` cold median, Ubuntu | **0.99 ms** (4.2 MiB RSS) | 98.49 ms (88.8 MiB RSS) |
+| `--help` warm median, Ubuntu | **0.90 ms** | 93.43 ms |
+| `--version` median, Windows | **18.68 ms** | 119.48 ms |
+| `--help` median, Windows | **18.32 ms** | 121.23 ms |
+| CLI binary, Ubuntu / Windows | **23.3 MB** / **17.2 MB** | 270.5 MB / 272.6 MB |
 
-Internal engine metrics (`benchmarks/results.json` & `benchmarks/harness-bench-v1.0.1.json`): daemon idle **13.5 MiB** (10 sessions **14.2 MiB**), `LINE#HASH` **41,443 edits/s**, in-process MCP dispatch **0.44 ms** median, CoALA hybrid memory **2.94 ms** median (1,000 events), Hermes Harness-Bench **7/7 (100.0%)** in `4.65 ms`. `claude`, `codex`, `cline`, `continue`, `zed`, and `aider` were not installed on the runners (`installed:false`). Full methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Internal engine metrics (`benchmarks/results.json` & `benchmarks/harness-bench-v1.0.1.json`): daemon idle **13.6 MiB** (10 sessions **14.3 MiB**), `LINE#HASH` **51,828 edits/s**, in-process MCP dispatch **0.41 ms** median, CoALA hybrid memory **2.74 ms** median (1,000 events), Hermes Harness-Bench **7/7 (100.0%)** in `4.09 ms`. `claude`, `codex`, `cline`, `continue`, `zed`, and `aider` were not installed on the runners (`installed:false`). Full methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## How fcode compares
 

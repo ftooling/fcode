@@ -128,26 +128,26 @@ Screenshots from the WebView2 and ConPTY verification runs.
 Measured live against the installed `opencode v2.6.4` on GitHub-hosted CI
 runners (`ubuntu-24.04` + `windows-latest`), same job as the v1.0.1 release
 build (`benchmarks/results.json`,
-[run 50351011986](https://github.com/ftooling/fcode/actions/runs/50351011986)):
+[run 50414053062](https://github.com/ftooling/fcode/actions/runs/50414053062)):
 
 | Startup | fcode 1.0.1 | opencode 2.6.4 |
 |---|---:|---:|
-| `--version` warm median (Ubuntu) | **1.36 ms** | 102.16 ms |
-| `--help` warm median (Ubuntu) | **1.35 ms** | 103.11 ms |
-| Peak RSS for `--version`, warm (Ubuntu) | **4.0 MiB** | 88.9 MiB |
-| CLI binary (Ubuntu / Windows) | **23.2 MB** / **17.0 MB** | 270.5 MB / 272.6 MB |
-| `--version` median (Windows) | **7.15 ms** | 111.82 ms |
+| `--version` warm median (Ubuntu) | **0.96 ms** | 92.96 ms |
+| `--help` warm median (Ubuntu) | **0.90 ms** | 93.43 ms |
+| Peak RSS for `--version`, warm (Ubuntu) | **4.2 MiB** | 88.7 MiB |
+| CLI binary (Ubuntu / Windows) | **23.3 MB** / **17.2 MB** | 270.5 MB / 272.6 MB |
+| `--version` median (Windows) | **18.68 ms** | 119.48 ms |
 
 | Internal fcode metric | Measured |
 |---|---:|
-| Daemon RSS, idle (Ubuntu) | **13.5 MiB** |
-| Daemon RSS, 10 sessions (Ubuntu) | **14.2 MiB** |
-| Hash read (20k lines, Ubuntu) | **1.90 ms** |
-| 200 atomic LINE#HASH edits (Ubuntu) | **4.83 ms** |
-| Hash edit throughput (Ubuntu / Windows) | **41,443 / 47,826 edits/s** |
-| In-process MCP DuplexStream dispatch median | **0.44 ms** (500 samples) |
-| SQLite WAL + sqlite-vec (v0.1.9) + FTS5 RRF (`k=60`) median | **2.94 ms** (1,000 events) |
-| Hermes Harness-Bench | **7/7 (100.0%)** in **4.65 ms** |
+| Daemon RSS, idle (Ubuntu) | **13.6 MiB** |
+| Daemon RSS, 10 sessions (Ubuntu) | **14.3 MiB** |
+| Hash read (20k lines, Ubuntu) | **1.51 ms** |
+| 200 atomic LINE#HASH edits (Ubuntu) | **3.86 ms** |
+| Hash edit throughput (Ubuntu / Windows) | **51,828 / 45,006 edits/s** |
+| In-process MCP DuplexStream dispatch median | **0.41 ms** (500 samples) |
+| SQLite WAL + sqlite-vec (v0.1.9) + FTS5 RRF (`k=60`) median | **2.74 ms** (1,000 events) |
+| Hermes Harness-Bench | **7/7 (100.0%)** in **4.09 ms** |
 
 `claude`, `codex`, `cline`, `continue`, `zed`, and `aider` were not installed
 on the runners and are not claimed as measured. Full methodology, caveats, and

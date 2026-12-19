@@ -3,42 +3,42 @@
   "version": "1.0.1",
   "passed": 7,
   "total": 7,
-  "total_duration_ms": 4.645173,
-  "score_pct": 100,
+  "total_duration_ms": 4.085259,
+  "score_pct": 100.0,
   "tasks": [
     {
       "id": "hash_edit_precision",
       "category": "edit",
       "passed": true,
-      "duration_us": 529,
+      "duration_us": 330,
       "detail": "exact replace on 2 anchored lines"
     },
     {
       "id": "stale_hash_rejection",
       "category": "edit",
       "passed": true,
-      "duration_us": 143,
+      "duration_us": 68,
       "detail": "rejected with stale anchor 2#00000000: current line hashes to f44e64e7"
     },
     {
       "id": "multi_line_atomic_edit",
       "category": "edit",
       "passed": true,
-      "duration_us": 433,
+      "duration_us": 209,
       "detail": "insert and delete committed in one atomic batch"
     },
     {
       "id": "swarm_lock_conflict_safety",
       "category": "swarm",
       "passed": true,
-      "duration_us": 6,
-      "detail": "normalized path conflict reported for 01a28a3d-bd83-70ad-8b8a-f39898070f2d"
+      "duration_us": 3,
+      "detail": "normalized path conflict reported for 01a28b99-c096-75e5-a38d-5ab8bb90b73b"
     },
     {
       "id": "telemetry_sqlite_roundtrip",
       "category": "memory",
       "passed": true,
-      "duration_us": 3479,
+      "duration_us": 3406,
       "detail": "clean empty summary on wal journal"
     },
     {
@@ -52,8 +52,8 @@
       "id": "dispatch_overhead_throughput",
       "category": "perf",
       "passed": true,
-      "duration_us": 32,
-      "detail": "100 dispatch anchors in 31 us"
+      "duration_us": 47,
+      "detail": "100 dispatch anchors in 46 us"
     }
   ]
 }
