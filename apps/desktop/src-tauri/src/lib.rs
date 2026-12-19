@@ -1352,7 +1352,6 @@ fn resolve_config_target(
     kind: &str,
     cwd: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let workspace = canonical_workspace_path(workspace, cwd)?;
     let config = fcode_provider::config_store::config_dir();
     match kind {
         "mcp_file" => ensure_config_file(&data_dir(), "mcp.json", "{\n  \"servers\": []\n}\n"),
@@ -1363,8 +1362,14 @@ fn resolve_config_target(
         "providers_file" => ensure_config_file(&config, "providers.toml", "[providers]\n"),
         "skills_global" => ensure_config_dir(&config, &["skills"]),
         "plugins_global" => ensure_config_dir(&config, &["plugins"]),
-        "skills_workspace" => ensure_config_dir(&workspace, &[".fcode", "skills"]),
-        "plugins_workspace" => ensure_config_dir(&workspace, &[".fcode", "plugins"]),
+        "skills_workspace" => {
+            let workspace = canonical_workspace_path(workspace, cwd)?;
+            ensure_config_dir(&workspace, &[".fcode", "skills"])
+        }
+        "plugins_workspace" => {
+            let workspace = canonical_workspace_path(workspace, cwd)?;
+            ensure_config_dir(&workspace, &[".fcode", "plugins"])
+        }
         "config_folder" => ensure_config_dir(&config, &[]),
         other => Err(format!("unsupported config target `{other}`")),
     }
