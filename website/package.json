@@ -9,7 +9,8 @@
     "dev": "vitepress dev",
     "build": "vitepress build",
     "preview": "vitepress preview",
-    "test:e2e": "playwright test --config e2e/playwright.config.mjs"
+    "test:e2e": "playwright test --config e2e/playwright.config.mjs",
+    "test:e2e:install": "playwright install chromium"
   },
   "devDependencies": {
     "playwright": "1.66.0",

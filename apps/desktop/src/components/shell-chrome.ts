@@ -125,6 +125,11 @@ export function applyLocaleToChrome(): void {
   }
   const wsName = document.querySelector<HTMLElement>("#workspace-name");
   if (wsName && !state.cwd) wsName.textContent = t("sidebar.chooseFolder");
+  const sessionTitle = document.querySelector<HTMLElement>("#session-title");
+  if (sessionTitle) {
+    sessionTitle.title = state.session ? t("session.renameHint") : "";
+    if (!state.session) sessionTitle.textContent = t("chrome.newSessionLower");
+  }
   const newSessionBtn = document.querySelector<HTMLElement>("#new-session");
   if (newSessionBtn) {
     newSessionBtn.title = t("chrome.newSession");

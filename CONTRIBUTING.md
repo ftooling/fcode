@@ -68,8 +68,11 @@ This runs:
 - `cargo deny check`
 - `cargo xwin check --workspace --target x86_64-pc-windows-msvc`
 - Desktop `tsc --noEmit`, unit tests, Vite build, and Playwright E2E checks
-- VitePress documentation site build
+- VitePress documentation site build and Playwright website E2E
 - Repository hygiene, brand/alpha, `zizmor`, and `actionlint` checks
+
+Install the Chromium browser once before running website E2E locally:
+`pnpm --dir website test:e2e:install` (CI installs it explicitly).
 
 For UI changes on Windows, also run headless WebView2 verification (`scripts/verify-windows.ps1`) and deterministic screenshot/geometry checks.
 

@@ -51,6 +51,7 @@ website-check:
     pnpm --dir website build
 
 website-e2e:
+    pnpm --dir website build
     pnpm --dir website test:e2e
 
 ci: fmt-check lint test deny win-check desktop-check desktop-e2e docs-check brand-check hygiene-check website-check website-e2e ci-hardening

@@ -6,7 +6,7 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { apiDelete, apiGet, apiPost, isTauri } from "../api/client";
-import { openConfigTarget, openRawConfigModal, selectMcpTab } from "./raw-config";
+import { applyMcpAuthVisibility, openConfigTarget, openRawConfigModal, selectMcpTab } from "./raw-config";
 import { t } from "../i18n";
 import { escapeHtml, formatId, workspaceName, type Json } from "../lib/format";
 import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
@@ -24,6 +24,7 @@ import {
   refreshMcp,
   refreshSchedules,
   switchLocale,
+  switchModel,
   updateDiagnostics,
 } from "../state/actions";
 import { state } from "../state/store";
@@ -32,6 +33,7 @@ import { renderDiffPanel } from "./diff";
 import { attachImagePath, isImagePath } from "./image-attachments";
 import { openImporterModal } from "./importer-modal";
 import {
+  activeModalCard,
   closeModal,
   ensureNestedModal,
   refreshModal,
@@ -511,7 +513,21 @@ export function bindModalInteractions(ctx: {
       return;
     }
     if (action === "open-provider-wizard") {
-      openWizardDialog();
+      const providerId = actionEl?.dataset.providerId
+        || target.closest<HTMLElement>("[data-provider-id]")?.dataset.providerId;
+      await loadProvidersManage();
+      openWizardDialog(providerId);
+      return;
+    }
+    if (action === "set-default-model") {
+      const model = actionEl?.dataset.model
+        || target.closest<HTMLElement>("[data-model]")?.dataset.model;
+      if (model) {
+        await switchModel(model);
+        ctx.renderAll();
+        if (state.settingsHubOpen) openSettingsHubDialog();
+        else if (state.automationsStudioOpen) openAutomationsStudioDialog();
+      }
       return;
     }
     if (action === "open-automations" || action === "open-automations-studio") {
@@ -749,12 +765,22 @@ export function bindModalInteractions(ctx: {
         localStorage.setItem("fcode-orchestrator", state.orchestratorMode);
         await patchSettings({ swarm_auto_routing: checked });
         ctx.renderAll();
+        if (state.settingsHubOpen) openSettingsHubDialog();
+      } else if (target.matches("[data-models-ready-only]")) {
+        state.modelCatalogReadyOnly = (target as HTMLInputElement).checked;
+        ctx.renderAll();
+        if (state.settingsHubOpen) openSettingsHubDialog();
+      } else if (target.closest("[data-role-select]")) {
+        const roleSel = target.closest<HTMLSelectElement>("[data-role-select]");
+        const role = roleSel?.dataset.roleSelect;
+        if (role) {
+          state.swarmRoleOverrides = { ...state.swarmRoleOverrides, [role]: roleSel.value };
+          await patchSettings({ swarm_role_overrides: state.swarmRoleOverrides });
+          ctx.renderAll();
+          if (state.settingsHubOpen) openSettingsHubDialog();
+        }
       } else if (target.matches("#mcp-auth-mode, [data-mcp-auth-mode]")) {
-        const form = target.closest<HTMLFormElement>("form");
-        const val = (target as HTMLSelectElement).value;
-        form?.querySelectorAll<HTMLElement>("[data-mcp-auth-field]").forEach((field) => {
-          field.hidden = field.dataset.mcpAuthField !== val;
-        });
+        applyMcpAuthVisibility(target.closest<HTMLFormElement>("form"));
       }
     } catch (error) {
       ctx.toast(String(error));
@@ -763,6 +789,21 @@ export function bindModalInteractions(ctx: {
 
   const bindCardInput = (host: HTMLElement) => host.addEventListener("input", (event) => {
     const target = event.target as HTMLElement;
+    if (target.matches("[data-models-search]")) {
+      const active = target as HTMLInputElement;
+      state.modelCatalogFilter = active.value;
+      const selStart = active.selectionStart;
+      const selEnd = active.selectionEnd;
+      if (state.settingsHubOpen) openSettingsHubDialog();
+      else if (state.automationsStudioOpen) openAutomationsStudioDialog();
+      const cardNow = activeModalCard() ?? host;
+      const next = cardNow.querySelector<HTMLInputElement>("[data-models-search]");
+      if (next) {
+        next.focus({ preventScroll: true });
+        try { if (selStart !== null && selEnd !== null) next.setSelectionRange(selStart, selEnd); } catch { /* ignore */ }
+      }
+      return;
+    }
     if (target.matches("[data-provider-catalog-search]")) {
       state.providerCatalogFilter = (target as HTMLInputElement).value;
       const active = target as HTMLInputElement;

@@ -9,7 +9,7 @@ import { bindChatInteractions } from "./chat";
 import { closeCommandPalette, openCommandPalette, renderCommandPalette, runPaletteSelection } from "./command-palette";
 import { renderModelMenuMarkup } from "./composer";
 import { bindModalInteractions, handleSharedFormSubmit, handleSharedShellAction, openWizardDialog, renderInspectorView } from "./inspector-and-admin";
-import { openConfigTarget, openRawConfigModal, selectMcpTab } from "./raw-config";
+import { applyMcpAuthVisibility, openConfigTarget, openRawConfigModal, selectMcpTab } from "./raw-config";
 import { closeModal, showCloneRepoModal, showConfirmModal, showManualPathModal, showModal, showNewWorktreeModal, showRenameSessionModal, showSwarmModal } from "./modals";
 import { switchTerminalTab, toggleTerminal } from "./terminal";
 import { handleStarterPrompt } from "./welcome";
@@ -756,11 +756,7 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
         return;
       }
       if (target.matches("#mcp-auth-mode, [data-mcp-auth-mode]")) {
-        const form = target.closest<HTMLFormElement>("form");
-        const val = (target as HTMLSelectElement).value;
-        form?.querySelectorAll<HTMLElement>("[data-mcp-auth-field]").forEach((field) => {
-          field.hidden = field.dataset.mcpAuthField !== val;
-        });
+        applyMcpAuthVisibility(target.closest<HTMLFormElement>("form"));
         return;
       }
     } catch (error) {

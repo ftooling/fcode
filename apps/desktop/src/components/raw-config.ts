@@ -11,7 +11,15 @@ import { apiGet, apiPut, isTauri, openConfigPath } from "../api/client";
 import { t } from "../i18n";
 import { escapeHtml, type Json } from "../lib/format";
 import { state } from "../state/store";
-import { closeTopDialog, showModal } from "./modals";
+import { activeModalCard, closeTopDialog, showModal } from "./modals";
+
+export function applyMcpAuthVisibility(form: HTMLFormElement | null): void {
+  if (!form) return;
+  const mode = form.querySelector<HTMLSelectElement>("#mcp-auth-mode, [data-mcp-auth-mode]")?.value ?? "none";
+  form.querySelectorAll<HTMLElement>("[data-mcp-auth-field]").forEach((field) => {
+    field.hidden = field.dataset.mcpAuthField !== mode;
+  });
+}
 
 export function selectMcpTab(form: HTMLFormElement | null, tab: string): void {
   if (!form) return;
@@ -29,6 +37,7 @@ export function selectMcpTab(form: HTMLFormElement | null, tab: string): void {
   form.querySelectorAll<HTMLElement>("[data-mcp-advanced-fields]").forEach((fields) => {
     fields.hidden = fields.dataset.mcpAdvancedFields !== normalized;
   });
+  applyMcpAuthVisibility(form);
 }
 
 export async function openConfigTarget(
@@ -80,17 +89,18 @@ export async function openRawConfigModal(
     true,
   );
 
-  document.querySelector("#raw-config-system-open")?.addEventListener("click", async () => {
+  const scope: HTMLElement | Document = activeModalCard() ?? document;
+  scope.querySelector("#raw-config-system-open")?.addEventListener("click", async () => {
     let targetKind = "mcp_file";
     if (kind === "plugins") targetKind = "plugins_file";
     else if (kind === "providers") targetKind = "providers_file";
     await openConfigTarget(targetKind, toast, { pathHint: path });
   });
 
-  document.querySelector("#raw-config-save")?.addEventListener("click", async () => {
-    const editor = document.querySelector<HTMLTextAreaElement>("#raw-config-editor");
-    const errorEl = document.querySelector<HTMLElement>("#raw-config-error");
-    const save = document.querySelector<HTMLButtonElement>("#raw-config-save");
+  scope.querySelector("#raw-config-save")?.addEventListener("click", async () => {
+    const editor = scope.querySelector<HTMLTextAreaElement>("#raw-config-editor");
+    const errorEl = scope.querySelector<HTMLElement>("#raw-config-error");
+    const save = scope.querySelector<HTMLButtonElement>("#raw-config-save");
     if (!editor) return;
     if (errorEl) errorEl.textContent = "";
     if (save) save.disabled = true;
