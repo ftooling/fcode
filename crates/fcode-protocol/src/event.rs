@@ -62,6 +62,19 @@ pub struct TokenUsage {
     pub reasoning_tokens: Option<u64>,
 }
 
+/// Where a `SessionRenamed` title came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleOrigin {
+    /// Deterministic placeholder derived from the first prompt.
+    Provisional,
+    /// Bounded background model refinement.
+    Generated,
+    /// Explicit user rename; always wins over automatic titles.
+    #[default]
+    Manual,
+}
+
 /// One immutable event in a session journal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionEvent {
@@ -117,6 +130,9 @@ pub enum SessionEventKind {
     SessionRenamed {
         /// New human-readable title.
         title: String,
+        /// Provenance of the title; manual renames lock the title.
+        #[serde(default)]
+        origin: TitleOrigin,
     },
     /// A new session was branched from this session's journal.
     SessionBranched {

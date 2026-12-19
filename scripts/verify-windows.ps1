@@ -1,7 +1,7 @@
 ﻿# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
 #
-# Live Windows end-to-end verification for the v1.0.1 installer.
+# Live Windows end-to-end verification for the v1.0.2 installer.
 # Bounded timeouts, full stdout/stderr redirection, and process-tree cleanup.
 
 $ErrorActionPreference = "Stop"
@@ -338,7 +338,7 @@ default_model = "win-stub/win-model"
 
   $smokeRes = Invoke-BoundedProcess `
     -FilePath $nodeCmd `
-    -ArgumentList @("desktop-smoke.cjs", "C:/fcode-runtime/screenshots/desktop-v1.0.1.png") `
+    -ArgumentList @("desktop-smoke.cjs", "C:/fcode-runtime/screenshots/desktop-v1.0.2.png") `
     -TimeoutSec 60 `
     -OutFile (Join-Path $logs "verify-smoke.out.log") `
     -ErrFile (Join-Path $logs "verify-smoke.err.log") `

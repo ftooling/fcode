@@ -28,7 +28,18 @@ impl SessionEngine {
         let first_user_turn = history
             .iter()
             .all(|turn| turn.role != crate::backend::ModelRole::User);
-        let provisional = if first_user_turn && is_untitled_title(&summary.title, &summary.cwd) {
+        let manually_renamed = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.latest_title_origin(session_id)? == Some(TitleOrigin::Manual)
+        };
+        let provisional = if first_user_turn
+            && !manually_renamed
+            && is_untitled_title(&summary.title, &summary.cwd)
+        {
             let source = if text.trim().is_empty() && !images.is_empty() {
                 "Image prompt".to_string()
             } else {
@@ -74,7 +85,10 @@ impl SessionEngine {
                     let event = append_locked(
                         &store,
                         &mut projected,
-                        SessionEventKind::SessionRenamed { title },
+                        SessionEventKind::SessionRenamed {
+                            title,
+                            origin: TitleOrigin::Provisional,
+                        },
                     )?;
                     Some(JournalUpdate {
                         event,
@@ -86,8 +100,10 @@ impl SessionEngine {
                 (update, rename_update)
             };
             self.publish_event(update)?;
-            if let Some(rename_update) = rename_update {
-                self.publish_event(rename_update)?;
+            if let Some(rename_update) = rename_update
+                && let Err(error) = self.publish_event(rename_update)
+            {
+                tracing::warn!(%error, "provisional title published to journal but not broadcast");
             }
         }
         if let Some(title) = provisional {

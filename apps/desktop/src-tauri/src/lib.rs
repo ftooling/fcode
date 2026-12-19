@@ -1266,106 +1266,106 @@ async fn add_custom_provider(
     ))
 }
 
+fn canonical_workspace_path(workspace: &Path, cwd: Option<&str>) -> Result<PathBuf, String> {
+    let canonical_workspace = dunce::canonicalize(workspace)
+        .map_err(|error| format!("workspace path is not accessible: {error}"))?;
+    if !canonical_workspace.is_dir() {
+        return Err("workspace must be a directory".to_string());
+    }
+    if let Some(raw) = cwd.map(str::trim).filter(|value| !value.is_empty()) {
+        let canonical = dunce::canonicalize(raw)
+            .map_err(|error| format!("workspace path is not accessible: {error}"))?;
+        if canonical != canonical_workspace {
+            return Err("workspace path does not match the active workspace".to_string());
+        }
+    }
+    Ok(canonical_workspace)
+}
+
+fn ensure_config_dir(base: &Path, segments: &[&str]) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(base).map_err(|error| error.to_string())?;
+    let canonical_base = dunce::canonicalize(base).map_err(|error| error.to_string())?;
+    let mut current = canonical_base.clone();
+    for segment in segments {
+        current.push(segment);
+        std::fs::create_dir_all(&current).map_err(|error| error.to_string())?;
+        let canonical = dunce::canonicalize(&current).map_err(|error| error.to_string())?;
+        if !canonical.starts_with(&canonical_base) {
+            return Err(format!(
+                "refusing to open path outside {}",
+                canonical_base.display()
+            ));
+        }
+        current = canonical;
+    }
+    Ok(current)
+}
+
+fn ensure_config_file(
+    base: &Path,
+    file_name: &str,
+    default_content: &str,
+) -> Result<PathBuf, String> {
+    let directory = ensure_config_dir(base, &[])?;
+    let path = directory.join(file_name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            let canonical =
+                dunce::canonicalize(&path).map_err(|error| format!("invalid config path: {error}"))?;
+            if !canonical.starts_with(&directory) {
+                return Err(format!(
+                    "refusing to open path outside {}",
+                    directory.display()
+                ));
+            }
+            if metadata.is_dir() || !canonical.is_file() {
+                return Err("config path is not a regular file".to_string());
+            }
+            Ok(canonical)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
+                .open(&path)
+                .map_err(|error| format!("cannot create config file: {error}"))?;
+            file.write_all(default_content.as_bytes())
+                .map_err(|error| error.to_string())?;
+            Ok(path)
+        }
+        Err(error) => Err(format!("cannot inspect config path: {error}")),
+    }
+}
+
 /// Resolve an allowlisted raw-config file or folder for one-click opening.
-async fn resolve_config_target(
+///
+/// Paths are derived only from fixed config/data roots (or the active
+/// canonical workspace), never from daemon-supplied path strings or arbitrary
+/// renderer-provided directories.
+fn resolve_config_target(
     workspace: &Path,
     kind: &str,
     cwd: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let workspace_from_arg = || -> Result<PathBuf, String> {
-        let raw = cwd.map(str::trim).filter(|value| !value.is_empty());
-        let candidate = raw.map_or_else(|| workspace.to_path_buf(), PathBuf::from);
-        let canonical = dunce::canonicalize(&candidate)
-            .map_err(|error| format!("workspace path is not accessible: {error}"))?;
-        if !canonical.is_dir() {
-            return Err("workspace must be a directory".to_string());
-        }
-        Ok(canonical)
-    };
-    let raw_daemon_path = |kind: &'static str| async move {
-        let Ok(http) = client() else {
-            return None;
-        };
-        let response = http
-            .get(format!("{DAEMON_URL}/api/v1/config/raw?kind={kind}"))
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let value: Value = response.json().await.ok()?;
-        value["path"].as_str().map(PathBuf::from)
-    };
+    let workspace = canonical_workspace_path(workspace, cwd)?;
+    let config = fcode_provider::config_store::config_dir();
     match kind {
-        "mcp_file" | "mcp_folder" => {
-            let path = raw_daemon_path("mcp")
-                .await
-                .unwrap_or_else(|| data_dir().join("mcp.json"));
-            let parent = path
-                .parent()
-                .ok_or("mcp config path has no parent directory")?
-                .to_path_buf();
-            std::fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
-            if kind == "mcp_folder" {
-                return Ok(parent);
-            }
-            if !path.exists() {
-                std::fs::write(&path, "{\n  \"servers\": []\n}\n")
-                    .map_err(|error| error.to_string())?;
-            }
-            Ok(path)
-        }
+        "mcp_file" => ensure_config_file(&data_dir(), "mcp.json", "{\n  \"servers\": []\n}\n"),
+        "mcp_folder" => ensure_config_dir(&data_dir(), &[]),
         "plugins_file" => {
-            let path = raw_daemon_path("plugins")
-                .await
-                .unwrap_or_else(|| fcode_provider::config_store::config_dir().join("plugins.json"));
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            }
-            if !path.exists() {
-                std::fs::write(&path, "{\n  \"plugins\": {}\n}\n")
-                    .map_err(|error| error.to_string())?;
-            }
-            Ok(path)
+            ensure_config_file(&config, "plugins.json", "{\n  \"plugins\": {}\n}\n")
         }
-        "providers_file" => {
-            let path = raw_daemon_path("providers")
-                .await
-                .unwrap_or_else(provider_config_path);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            }
-            if !path.exists() {
-                std::fs::write(&path, "[providers]\n").map_err(|error| error.to_string())?;
-            }
-            Ok(path)
-        }
-        "skills_global" => {
-            let path = fcode_provider::config_store::config_dir().join("skills");
-            std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
-            Ok(path)
-        }
-        "plugins_global" => {
-            let path = fcode_provider::config_store::config_dir().join("plugins");
-            std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
-            Ok(path)
-        }
-        "skills_workspace" => {
-            let path = workspace_from_arg()?.join(".fcode").join("skills");
-            std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
-            Ok(path)
-        }
-        "plugins_workspace" => {
-            let path = workspace_from_arg()?.join(".fcode").join("plugins");
-            std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
-            Ok(path)
-        }
-        "config_folder" => {
-            let path = fcode_provider::config_store::config_dir();
-            std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
-            Ok(path)
-        }
+        "providers_file" => ensure_config_file(&config, "providers.toml", "[providers]\n"),
+        "skills_global" => ensure_config_dir(&config, &["skills"]),
+        "plugins_global" => ensure_config_dir(&config, &["plugins"]),
+        "skills_workspace" => ensure_config_dir(&workspace, &[".fcode", "skills"]),
+        "plugins_workspace" => ensure_config_dir(&workspace, &[".fcode", "plugins"]),
+        "config_folder" => ensure_config_dir(&config, &[]),
         other => Err(format!("unsupported config target `{other}`")),
     }
 }
@@ -1375,8 +1375,7 @@ fn open_path_in_os(path: &Path) -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
+        std::process::Command::new("explorer.exe")
             .arg(path)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
@@ -1411,7 +1410,7 @@ async fn open_config_path(
         .lock()
         .map_err(|error| error.to_string())?
         .clone();
-    let path = resolve_config_target(&workspace, &kind, cwd.as_deref()).await?;
+    let path = resolve_config_target(&workspace, &kind, cwd.as_deref())?;
     open_path_in_os(&path)?;
     Ok(path.display().to_string())
 }

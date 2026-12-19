@@ -1,21 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Minimum age before an inactive Cargo artifact directory is pruned.
 const STALE_ARTIFACT_AGE: Duration = Duration::from_secs(60 * 60);
 
+fn is_cargo_hash_dir_name(name: &str) -> bool {
+    (8..=32).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Remove stale Cargo artifact directories for this package.
 ///
-/// Cargo stores each target variant under `target/<profile>/build/<package>/<hash>/out`.
-/// When a package is built with a different feature/profile graph, the previous
-/// hash directory is not removed automatically and large debug binaries
-/// (hundreds of MB) accumulate over time. This build script runs under Cargo's
-/// target lock; pruning only siblings that have not been touched for an hour
-/// keeps current-invocation artifacts intact while bounding disk growth without
-/// touching other crates or source files.
+/// Newer Cargo layouts store each unit variant under
+/// `target/<profile>/build/<package>/<hash>/out`, where the package-scoped
+/// parent keeps all variants of this crate together. When a package is rebuilt
+/// with a different feature or test graph, previous hash directories accumulate
+/// large debug binaries (hundreds of MB) that Cargo does not reclaim on its own.
+///
+/// This build script runs under Cargo's target lock. It only prunes sibling hash
+/// directories when the parent directory is provably this package's own
+/// `build/<CARGO_PKG_NAME>/` directory and every candidate has a Cargo hash
+/// name. The classic layout `build/<package>-<hash>/out` shares its parent with
+/// every dependency crate, so it is intentionally never pruned.
 fn prune_stale_package_artifacts() {
     let Ok(out_dir) = std::env::var("OUT_DIR") else {
         return;
@@ -27,6 +36,19 @@ fn prune_stale_package_artifacts() {
     let Some(package_build_dir) = current_hash_dir.parent() else {
         return;
     };
+    let Ok(package_name) = std::env::var("CARGO_PKG_NAME") else {
+        return;
+    };
+    if package_build_dir.file_name().and_then(OsStr::to_str) != Some(package_name.as_str()) {
+        return;
+    }
+    if !current_hash_dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(is_cargo_hash_dir_name)
+    {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(package_build_dir) else {
         return;
     };
@@ -36,8 +58,14 @@ fn prune_stale_package_artifacts() {
         if !path.is_dir() || path == current_hash_dir {
             continue;
         }
-        // Only prune directories that look like Cargo hash artifact folders.
-        // Keep anything unexpected (for example a user-created folder) intact.
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        // Only prune Cargo hash artifact folders for this package. Keep
+        // anything unexpected (for example a user-created folder) intact.
+        if !is_cargo_hash_dir_name(name) {
+            continue;
+        }
         if !path.join("fingerprint").is_dir() && !path.join("out").is_dir() {
             continue;
         }

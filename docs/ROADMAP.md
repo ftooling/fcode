@@ -1,7 +1,19 @@
 # fcode Roadmap
 
-Status: v1.0.1 shipped. The milestones below are future work; none of them exist
+Status: v1.0.2 shipped. The milestones below are future work; none of them exist
 today.
+
+---
+
+## v1.0.2 — shipped
+
+- Prompt-derived session titles with background model refinement, manual rename
+  precedence, `SessionRenamed` provenance journal events, and rename across CLI,
+  TUI, and Desktop.
+- Desktop parity for Models, MCP raw configuration, Plugins/Skills separation,
+  Memory actions, Settings/Automations/Palette localization, and session search.
+- Multi-competitor neutral CI benchmarks across Ubuntu and Windows, website
+  Playwright E2E wired into local CI, and bounded Cargo build-artifact pruning.
 
 ---
 

@@ -237,6 +237,59 @@ async fn manual_rename_wins_over_late_generated_title_and_failure_keeps_provisio
         "Manual Title"
     );
 
+    // A manual rename that happens to equal the provisional title is recorded
+    // as manual provenance and still blocks a late generated title.
+    let backend = TitleBackend::new("Generated Overwrite");
+    let engine = engine_with_name(dir.path(), "same-title.sqlite3", backend.clone());
+    let started = engine
+        .start_session(untitled_request(dir.path()))
+        .await
+        .expect("start");
+    let id = started.summary.id;
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(id, "Audit camera permissions".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), backend.title_started.notified())
+        .await
+        .expect("title generation starts");
+    let provisional = engine.snapshot(id).expect("snapshot").summary.title;
+    engine
+        .rename_session(id, provisional.clone())
+        .expect("same-title manual rename");
+    backend.title_release.notify_one();
+    running.await.expect("join").expect("prompt");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        engine.snapshot(id).expect("snapshot").summary.title,
+        provisional
+    );
+
+    // A manual rename before the first prompt locks even a placeholder title.
+    let backend = TitleBackend::new("Should Not Apply");
+    let engine = engine_with_name(dir.path(), "pre-rename.sqlite3", backend.clone());
+    let started = engine
+        .start_session(untitled_request(dir.path()))
+        .await
+        .expect("start");
+    let id = started.summary.id;
+    engine
+        .rename_session(id, "New session".into())
+        .expect("pre-prompt manual rename");
+    engine
+        .submit_prompt(id, "Change the deploy pipeline".into())
+        .await
+        .expect("prompt");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        engine.snapshot(id).expect("snapshot").summary.title,
+        "New session"
+    );
+
     // A backend that does not implement title generation (error) keeps the
     // deterministic provisional title.
     let fallback = ScriptedBackend::new(vec![reply("ok")]);

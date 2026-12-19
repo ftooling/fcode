@@ -253,6 +253,17 @@ pub(super) fn truncate(value: &str, max_chars: usize) -> String {
 
 /// Stored placeholder title for a session that has no user-facing title yet.
 pub(super) const UNTITLED_TITLE: &str = "New session";
+/// Older localized placeholders treated as untitled during migration.
+const LEGACY_UNTITLED_TITLES: &[&str] = &["yeni oturum"];
+
+fn is_placeholder_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(UNTITLED_TITLE)
+        || LEGACY_UNTITLED_TITLES
+            .iter()
+            .any(|legacy| trimmed.eq_ignore_ascii_case(legacy))
+}
 
 pub(super) fn workspace_basename(cwd: &str) -> String {
     cwd.trim()
@@ -266,11 +277,7 @@ pub(super) fn workspace_basename(cwd: &str) -> String {
 
 pub(super) fn is_untitled_title(title: &str, cwd: &str) -> bool {
     let trimmed = title.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case(UNTITLED_TITLE)
-        || trimmed.eq_ignore_ascii_case("yeni oturum")
-        || trimmed.eq_ignore_ascii_case("new session")
-    {
+    if is_placeholder_title(trimmed) {
         return true;
     }
     let workspace = workspace_basename(cwd);
@@ -316,10 +323,7 @@ pub(super) fn provisional_title(prompt: &str, cwd: &str) -> String {
     if title.is_empty() {
         return UNTITLED_TITLE.to_string();
     }
-    if title.eq_ignore_ascii_case(&workspace)
-        || title.eq_ignore_ascii_case(UNTITLED_TITLE)
-        || title.eq_ignore_ascii_case("yeni oturum")
-    {
+    if title.eq_ignore_ascii_case(&workspace) || is_placeholder_title(&title) {
         title = format!("Task: {}", cap_chars(&title, 64));
     }
     title
@@ -353,7 +357,7 @@ pub(super) fn sanitize_generated_title(raw: &str) -> Option<String> {
         .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '#' | ' '))
         .trim_end_matches(['.', ':', ';']);
     let collapsed = collapse_whitespace(stripped);
-    if collapsed.chars().count() < 2 || collapsed.eq_ignore_ascii_case(UNTITLED_TITLE) {
+    if collapsed.chars().count() < 2 || is_placeholder_title(&collapsed) {
         return None;
     }
     let words: Vec<&str> = collapsed.split_whitespace().take(6).collect();

@@ -27,8 +27,8 @@
 
 Most coding agents wrap a Node.js or Python loop around shell calls and keep separate UI histories. `fcode` compiles into one native Rust workspace: a single daemon owns the append-only SQLite journal, and the CLI, Ratatui TUI, Tauri v2 Desktop app, ACP editor clients, and MCP servers stay in sync against that journal.
 
-- **No Python, Node, or Electron:** `fcode --version` starts in **0.96 ms** warm (**0.99 ms** cold, **4.2 MiB** peak RSS), and the idle daemon sits at **13.6 MiB**.
-- **Edits fail closed on drift:** Every file write uses `LINE#HASH` anchors (`51,828 edits/s`) with automatic checkpoints before mutation.
+- **No Python, Node, or Electron:** `fcode --version` starts in **0.95 ms** warm (**0.99 ms** cold, **4.1 MiB** peak RSS), and the idle daemon sits at **13.4 MiB**.
+- **Edits fail closed on drift:** Every file write uses `LINE#HASH` anchors (`73,922 edits/s`) with automatic checkpoints before mutation.
 - **Zero-config launch, 330 providers:** Pick up existing env keys or local servers automatically (`Ollama`, `LM Studio`, `llama.cpp`, `vLLM`), or connect via the searchable `/connect` catalog across OpenAI, Anthropic, Google Gemini, OpenRouter, Bedrock, Vertex, Azure, and custom compatible gateways.
 - **Built-in `/swarm` coordination:** An orchestrator, planner, cross-family critic, and git worktree workers run as real engine sessions with logical file locks and critic veto.
 - **Desktop and TUI parity:** 6 zero-credential internal MCP presets (`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`, `fcode-diagnostics`, `fcode-docs`), remote Streamable HTTP / SSE MCP servers, one-click raw config editing, integrated `portable-pty` terminal, 9 themes, and EN/TR UI locales. As of
@@ -73,21 +73,21 @@ fcode run "..."      # single-shot headless run
 
 ## Benchmarks (`v1.0.2`)
 
-Measured on GitHub-hosted standard CI runners (`ubuntu-24.04` and
-`windows-latest`) against the live-installed `opencode v2.6.4` in the same
-job ([run 50414053062](https://github.com/ftooling/fcode/actions/runs/50414053062),
+Measured on GitHub-hosted standard CI runners (`ubuntu-latest` and
+`windows-latest`) against all installable CLI competitors in the same job
+([run 50538051280](https://github.com/ftooling/fcode/actions/runs/50538051280),
 [benchmarks/results.json](benchmarks/results.json)):
 
-| Metric | fcode 1.0.2 | opencode 2.6.4 |
-|---|---:|---:|
-| `--version` warm median, Ubuntu | **0.96 ms** (4.2 MiB RSS) | 92.96 ms (88.7 MiB RSS) |
-| `--version` cold median, Ubuntu | **0.99 ms** (4.2 MiB RSS) | 98.49 ms (88.8 MiB RSS) |
-| `--help` warm median, Ubuntu | **0.90 ms** | 93.43 ms |
-| `--version` median, Windows | **18.68 ms** | 119.48 ms |
-| `--help` median, Windows | **18.32 ms** | 121.23 ms |
-| CLI binary, Ubuntu / Windows | **23.3 MB** / **17.2 MB** | 270.5 MB / 272.6 MB |
+| Tool | Ubuntu `--version` warm | Windows `--version` warm | Ubuntu peak RSS | Cold `--version` (Ubuntu) | Binary (Ubuntu / Windows) |
+|---|---:|---:|---:|---:|---:|
+| `fcode` | 0.95 ms | 14.16 ms | 4.1 MiB | 0.99 ms | 23.5 MB / 17.2 MB |
+| `opencode` | 70.02 ms | 113.66 ms | 89.0 MiB | 71.86 ms | 270.5 MB / 272.6 MB |
+| `claude` | 9.28 ms | 33.18 ms | 40.3 MiB | 10.01 ms | 324.4 MB / 326.5 MB |
+| `codex` | 31.89 ms | 85.48 ms | 49.6 MiB | 31.56 ms | 0.0 MB / 0.0 MB |
+| `gemini` | 1030.72 ms | 1631.21 ms | 213.5 MiB | 1001.83 ms | 0.0 MB / 0.0 MB |
+| `aider` | 554.48 ms | 870.78 ms | 75.8 MiB | 541.99 ms | 0.0 MB / 0.1 MB |
 
-Internal engine metrics (`benchmarks/results.json` & `benchmarks/harness-bench-v1.0.2.json`): daemon idle **13.6 MiB** (10 sessions **14.3 MiB**), `LINE#HASH` **51,828 edits/s**, in-process MCP dispatch **0.41 ms** median, CoALA hybrid memory **2.74 ms** median (1,000 events), Hermes Harness-Bench **7/7 (100.0%)** in `4.09 ms`. `claude`, `codex`, `cline`, `continue`, `zed`, and `aider` were not installed on the runners (`installed:false`). Full methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Internal engine metrics (`benchmarks/results.json` & `benchmarks/harness-bench-v1.0.2.json`): daemon idle **13.4 MiB** (10 sessions **13.7 MiB**), `LINE#HASH` **73,922 edits/s**, in-process MCP dispatch **0.21 ms** median, CoALA hybrid memory **1.48 ms** median (1,000 events), Hermes Harness-Bench **7/7 (100.0%)** in `5.20 ms`. Cells marked `N/A (not installed)` or `N/A (install failed)` mean the official CLI package was not measured on that runner. Full methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## How fcode compares
 

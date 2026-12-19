@@ -19,9 +19,12 @@ remain consistent across CLI, TUI, Desktop, ACP, and MCP surfaces.
 
 ## Decision
 
-1. Add `SessionEventKind::SessionRenamed { title: String }` to the protocol
-   schema. The event fits the existing IPC frame limits and is serialized with
-   the same schema version as other journal events.
+1. Add `SessionEventKind::SessionRenamed { title: String, origin: TitleOrigin }`
+   to the protocol schema, where `origin` is `provisional`, `generated`, or
+   `manual`. The event fits the existing IPC frame limits and is serialized with
+   the same schema version as other journal events. Manual origin locks the
+   title against provisional or generated overrides even if the user chose a
+   title equal to the placeholder or workspace name.
 2. Default a new session without an explicit title to the neutral placeholder
    `New session` instead of the workspace folder name.
 3. On the first user message of an untitled session, the engine appends a
@@ -32,9 +35,10 @@ remain consistent across CLI, TUI, Desktop, ACP, and MCP surfaces.
    provider backend uses a minimal no-tool chat request and asks for a 3-6 word
    title. Backends that do not implement title generation, or provider
    failures/timeouts, leave the provisional title untouched (no hidden fallback).
-5. A generated title is applied only when the current stored title still equals
-   the provisional title, so a manual rename always wins over a late model
-   response. Manual renames go through `SessionEngine::rename_session`
+5. A generated title is applied only when the latest `SessionRenamed` origin is
+   not `manual` and the current stored title still equals the provisional title,
+   so a manual rename always wins over a late model response. Manual renames go
+   through `SessionEngine::rename_session`
    (`POST /api/v1/sessions/{id}/rename`) and are validated to 1..=100
    characters without control characters or surrounding/duplicate whitespace.
 6. Clients subscribe to `session_renamed` journal events (and snapshots) to

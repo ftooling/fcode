@@ -52,6 +52,7 @@ jobs:
           echo "$RUNNER_TEMP/opencode" >> "$GITHUB_PATH"
           echo "FCODE_BENCH_TREE_OPENCODE=$RUNNER_TEMP/opencode" >> "$GITHUB_ENV"
 
+          failed_tools=""
           for spec in "claude:@anthropic-ai/claude-code" "codex:@openai/codex" "gemini:@google/gemini-cli"; do
             tool="${spec%%:*}"
             pkg="${spec#*:}"
@@ -61,7 +62,8 @@ jobs:
               echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
               echo "FCODE_BENCH_TREE_$(printf '%s' "$tool" | tr '[:lower:]' '[:upper:]')=$prefix" >> "$GITHUB_ENV"
             else
-              echo "::warning::$pkg unavailable on ubuntu-latest; recorded as N/A (OS unsupported)"
+              failed_tools="${failed_tools:+$failed_tools }$tool"
+              echo "::warning::$pkg install failed on ubuntu-latest; recorded as install_failed, not OS unsupported"
             fi
           done
 
@@ -81,8 +83,10 @@ jobs:
             echo "$RUNNER_TEMP/aider-venv/bin" >> "$GITHUB_PATH"
             echo "FCODE_BENCH_TREE_AIDER=$RUNNER_TEMP/aider-venv" >> "$GITHUB_ENV"
           else
-            echo "::warning::aider-chat unavailable on ubuntu-latest; recorded as N/A (OS unsupported)"
+            failed_tools="${failed_tools:+$failed_tools }aider"
+            echo "::warning::aider-chat install failed on ubuntu-latest; recorded as install_failed, not OS unsupported"
           fi
+          echo "FCODE_BENCH_INSTALL_FAILED=$failed_tools" >> "$GITHUB_ENV"
 
       - name: Build release binaries
         run: cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp -p fcode-bench
@@ -135,6 +139,7 @@ jobs:
           echo "$RUNNER_TEMP/opencode" >> "$GITHUB_PATH"
           echo "FCODE_BENCH_TREE_OPENCODE=$RUNNER_TEMP/opencode" >> "$GITHUB_ENV"
 
+          failed_tools=""
           for spec in "claude:@anthropic-ai/claude-code" "codex:@openai/codex" "gemini:@google/gemini-cli"; do
             tool="${spec%%:*}"
             pkg="${spec#*:}"
@@ -144,7 +149,8 @@ jobs:
               echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
               echo "FCODE_BENCH_TREE_$(printf '%s' "$tool" | tr '[:lower:]' '[:upper:]')=$prefix" >> "$GITHUB_ENV"
             else
-              echo "::warning::$pkg unavailable on windows-latest; recorded as N/A (OS unsupported)"
+              failed_tools="${failed_tools:+$failed_tools }$tool"
+              echo "::warning::$pkg install failed on windows-latest; recorded as install_failed, not OS unsupported"
             fi
           done
 
@@ -153,8 +159,10 @@ jobs:
             echo "$RUNNER_TEMP/aider-venv/Scripts" >> "$GITHUB_PATH"
             echo "FCODE_BENCH_TREE_AIDER=$RUNNER_TEMP/aider-venv" >> "$GITHUB_ENV"
           else
-            echo "::warning::aider-chat unavailable on windows-latest; recorded as N/A (OS unsupported)"
+            failed_tools="${failed_tools:+$failed_tools }aider"
+            echo "::warning::aider-chat install failed on windows-latest; recorded as install_failed, not OS unsupported"
           fi
+          echo "FCODE_BENCH_INSTALL_FAILED=$failed_tools" >> "$GITHUB_ENV"
 
       - name: Build Windows release binaries
         shell: bash

@@ -136,6 +136,26 @@ pub struct SkillRoot {
     pub scope: String,
 }
 
+/// Render a path for API/UI payloads without exposing the home directory
+/// prefix (the host username never leaves the daemon in display strings).
+#[must_use]
+pub fn display_path(path: &Path) -> String {
+    for home_var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(home_var)
+            && !home.is_empty()
+            && let Ok(relative) = path.strip_prefix(&home)
+        {
+            let rendered = relative.display().to_string();
+            return if rendered.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{rendered}")
+            };
+        }
+    }
+    path.display().to_string()
+}
+
 /// Workspace and global skill roots in precedence order.
 ///
 /// `.fcode/skills/` is the canonical workspace root. `.agents/skills/` is kept
@@ -145,23 +165,15 @@ pub struct SkillRoot {
 pub fn skill_roots(workspace: &Path) -> Vec<SkillRoot> {
     vec![
         SkillRoot {
-            path: workspace
-                .join(".fcode")
-                .join("skills")
-                .display()
-                .to_string(),
+            path: display_path(&workspace.join(".fcode").join("skills")),
             scope: "workspace".to_string(),
         },
         SkillRoot {
-            path: workspace
-                .join(".agents")
-                .join("skills")
-                .display()
-                .to_string(),
+            path: display_path(&workspace.join(".agents").join("skills")),
             scope: "workspace".to_string(),
         },
         SkillRoot {
-            path: config_dir().join("skills").display().to_string(),
+            path: display_path(&config_dir().join("skills")),
             scope: "global".to_string(),
         },
     ]
@@ -206,13 +218,7 @@ pub fn discover_skills_from(workspace: &Path, plugins_json: &Path) -> Vec<Skill>
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.is_empty()
-                || name.len() > 64
-                || name.starts_with('.')
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-            {
+            if validate_skill_name(&name).is_err() {
                 continue;
             }
             let description = std::fs::read_to_string(&file)
@@ -222,7 +228,7 @@ pub fn discover_skills_from(workspace: &Path, plugins_json: &Path) -> Vec<Skill>
             skills.push(Skill {
                 name: name.clone(),
                 description,
-                path: file.display().to_string(),
+                path: display_path(&file),
                 scope: root.scope.clone(),
                 builtin: false,
                 command: None,
@@ -261,6 +267,8 @@ fn validate_skill_name(name: &str) -> Result<(), String> {
 ///
 /// Returns an error for an invalid name, unreadable/corrupt `plugins.json`, or
 /// a failed atomic write.
+static PLUGINS_JSON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn set_skill_enabled(
     workspace: &Path,
     plugins_json: &Path,
@@ -268,6 +276,9 @@ pub fn set_skill_enabled(
     enabled: bool,
 ) -> Result<(), String> {
     validate_skill_name(name)?;
+    let _guard = PLUGINS_JSON_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let skills = discover_skills_from(workspace, plugins_json);
     if !skills.iter().any(|skill| skill.name == name) {
         return Err(format!("skill `{name}` is not installed"));
@@ -321,9 +332,14 @@ pub fn scaffold_skill(
         return Err(format!("skill `{name}` already exists"));
     }
     std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let clean_description = description.trim().replace(['\r', '\n'], " ");
+    let clean_description = description
+        .trim()
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<String>();
+    let escaped_description = clean_description.replace('\\', "\\\\").replace('"', "\\\"");
     let body = format!(
-        "---\nname: {name}\ndescription: {clean_description}\n---\n\n# {name}\n\n{clean_description}\n"
+        "---\nname: {name}\ndescription: \"{escaped_description}\"\n---\n\n# {name}\n\n{clean_description}\n"
     );
     let file = directory.join("SKILL.md");
     std::fs::write(&file, body).map_err(|error| error.to_string())?;
@@ -1097,6 +1113,43 @@ args = ["fmt"]
         assert!(created.is_file());
         assert!(created.starts_with(workspace.join(".fcode").join("skills")));
         assert!(scaffold_skill(Some(&workspace), "bad/name", "x").is_err());
+    }
+
+    #[test]
+    fn discovery_and_validation_rules_match_and_frontmatter_is_quoted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        let plugins_json = dir.path().join("plugins.json");
+        for name in ["Review", "a.b", "valid-skill"] {
+            let file = workspace
+                .join(".fcode")
+                .join("skills")
+                .join(name)
+                .join("SKILL.md");
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&file, "---\ndescription: test\n---\n").expect("write");
+        }
+        let discovered = discover_skills_from(&workspace, &plugins_json);
+        let names = discovered
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"valid-skill"));
+        assert!(!names.contains(&"Review"));
+        assert!(!names.contains(&"a.b"));
+        assert!(set_skill_enabled(&workspace, &plugins_json, "valid-skill", false).is_ok());
+        assert!(set_skill_enabled(&workspace, &plugins_json, "Review", false).is_err());
+        let created = scaffold_skill(
+            Some(&workspace),
+            "quoted",
+            "Use: \"quotes\" and \\ backslash",
+        )
+        .expect("scaffold");
+        let text = std::fs::read_to_string(created).expect("read");
+        assert!(
+            text.contains("description: \"Use: \\\"quotes\\\" and \\\\ backslash\""),
+            "frontmatter must quote and escape descriptions: {text}"
+        );
     }
 
     #[test]

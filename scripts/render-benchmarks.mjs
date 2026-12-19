@@ -23,35 +23,39 @@ const fmtRss = (bytes) => {
   return `${(Number(bytes) / 1024 / 1024).toFixed(1)} MiB`;
 };
 const startupRow = (rows, command) => (rows ?? []).find((row) => row.command === command);
+const absentLabel = (info) => {
+  const status = String(info?.status ?? "not_installed").replace(/_/g, " ");
+  return `N/A (${status})`;
+};
 const competitorInfo = (tool, os) => {
   if (tool === "fcode") return { installed: true, status: "measured", version: results.release ?? windows.release ?? "local" };
   const data = os === "windows" ? windows : results;
-  return data?.competitors?.[tool] ?? { installed: false, status: "N/A (OS unsupported)" };
+  return data?.competitors?.[tool] ?? { installed: false, status: "not_installed" };
 };
 const startupCell = (tool, os, command, field = "median_ms") => {
   const info = competitorInfo(tool, os);
-  if (!info.installed) return "N/A (OS unsupported)";
+  if (!info.installed) return absentLabel(info);
   const rows = os === "windows" ? windows.warm_startup : results.warm_startup;
   const row = startupRow(rows, command);
   return row ? fmtMs(row[field]) : "N/A";
 };
 const coldCell = (tool, os, command) => {
   const info = competitorInfo(tool, os);
-  if (!info.installed) return "N/A (OS unsupported)";
+  if (!info.installed) return absentLabel(info);
   const rows = os === "windows" ? windows.cold_startup : results.cold_startup;
   const row = startupRow(rows, command);
   return row ? fmtMs(row.median_ms) : "N/A";
 };
 const rssCell = (tool, os) => {
   const info = competitorInfo(tool, os);
-  if (!info.installed) return "N/A (OS unsupported)";
+  if (!info.installed) return absentLabel(info);
   const rows = os === "windows" ? windows.warm_startup : results.warm_startup;
   const row = startupRow(rows, `${tool} --version`);
   return row ? fmtRss(row.peak_rss_bytes) : "N/A";
 };
 const sizeCell = (tool, os, field) => {
   const info = competitorInfo(tool, os);
-  if (!info.installed) return "N/A (OS unsupported)";
+  if (!info.installed) return absentLabel(info);
   if (tool === "fcode") {
     const sizes = os === "windows" ? windows.fcode_binary_bytes : results.fcode_binary_bytes;
     return fmtMb(sizes?.fcode);
@@ -60,14 +64,14 @@ const sizeCell = (tool, os, field) => {
 };
 const versionCell = (tool, os) => {
   const info = competitorInfo(tool, os);
-  if (!info.installed) return "N/A (OS unsupported)";
+  if (!info.installed) return absentLabel(info);
   return info.version ?? "unknown";
 };
 
 const internal = results.internal ?? {};
 const micro = internal.micro?.results ?? [];
 const microValue = (name) => micro.find((row) => row.name === name)?.value;
-const runnerUbuntu = results.environment?.runner ?? "GitHub-hosted ubuntu-24.04";
+const runnerUbuntu = results.environment?.runner ?? "GitHub-hosted ubuntu-latest";
 const runnerWindows = windows.environment?.runner ?? "GitHub-hosted windows-latest";
 
 const lines = [
@@ -118,7 +122,7 @@ const lines = [
   "",
   "Raw evidence: `results.json` and `harness-bench-v1.0.2.json` artifacts from this workflow run.",
   "",
-  "No workstation CPU, RAM, hostname, or personal paths are recorded. Numbers are from standard GitHub-hosted public runners (ubuntu-24.04 + windows-latest). Cells marked `N/A (OS unsupported)` mean the official CLI package could not be installed/measured on that runner.",
+  "No workstation CPU, RAM, hostname, or personal paths are recorded. Numbers are from standard GitHub-hosted public runners (ubuntu-latest + windows-latest). Cells marked `N/A (not installed)` or `N/A (install failed)` mean the official CLI package was not measured on that runner.",
   "",
 ];
 

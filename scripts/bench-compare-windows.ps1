@@ -3,8 +3,8 @@
 #
 # Neutral Windows same-runner benchmark. Uses .NET Stopwatch so it runs on a
 # stock GitHub-hosted windows-latest runner. Measures fcode and every installed
-# CLI competitor in an isolated temp USERPROFILE/APPDATA; unavailable tools are
-# recorded honestly as N/A (OS unsupported).
+# CLI competitor in an isolated temp USERPROFILE/APPDATA; tools that could not
+# be installed or found are recorded honestly as install_failed / not_installed.
 
 param(
   [string]$BinDir = "",
@@ -59,6 +59,7 @@ try {
   function Measure-CommandStats([string]$File, [string[]]$Arguments, [int]$Runs = 10, [int]$Warmups = 3, [bool]$TreeRss = $false) {
     $times = @()
     $rss = @()
+    $failedRuns = 0
     for ($i = 0; $i -lt ($Warmups + $Runs); $i += 1) {
       $psi = New-Object System.Diagnostics.ProcessStartInfo
       $psi.FileName = $File
@@ -108,6 +109,7 @@ try {
           } else {
             $sample = $process.PeakWorkingSet64
             if ($sample -gt $peak) { $peak = $sample }
+            Start-Sleep -Milliseconds 1
           }
         } catch {
           # Process exited between HasExited and Refresh; the last sample stands.
@@ -115,6 +117,7 @@ try {
       }
       $process.WaitForExit()
       $watch.Stop()
+      if ($process.ExitCode -ne 0) { $failedRuns += 1 }
       $measured = $i -ge $Warmups
       if ($measured) {
         $times += $watch.Elapsed.TotalMilliseconds
@@ -138,6 +141,7 @@ try {
       max_ms = ($sorted | Select-Object -Last 1)
       stddev_ms = $stddev
       peak_rss_bytes = $peakRss
+      exit_ok = ($failedRuns -eq 0)
     }
   }
 
@@ -172,6 +176,7 @@ try {
     return @{ file = $Source; prefix = @(); binary_bytes = $length; tree_rss = $true }
   }
 
+  $installFailedTools = @(([string]$env:FCODE_BENCH_INSTALL_FAILED) -split '\s+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
   $competitorTools = @("opencode", "claude", "codex", "gemini", "aider")
   $competitors = @{}
   $toolTargets = @{}
@@ -196,7 +201,8 @@ try {
         installed_tree_bytes = (Get-TreeBytes $treeRoot)
       }
     } else {
-      $competitors[$tool] = @{ installed = $false; status = "N/A (OS unsupported)" }
+      $status = if ($installFailedTools -contains $tool) { "install_failed" } else { "not_installed" }
+      $competitors[$tool] = @{ installed = $false; status = $status }
     }
   }
 
@@ -229,6 +235,7 @@ try {
         max_ms = $warm.max_ms
         stddev_ms = $warm.stddev_ms
         peak_rss_bytes = $warm.peak_rss_bytes
+        exit_ok = $warm.exit_ok
       }
       $coldStartup += [pscustomobject]@{
         command = $command
@@ -238,6 +245,7 @@ try {
         max_ms = $cold.max_ms
         stddev_ms = $cold.stddev_ms
         peak_rss_bytes = $cold.peak_rss_bytes
+        exit_ok = $cold.exit_ok
       }
     }
   }
@@ -282,7 +290,7 @@ try {
     reproduction = "powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-compare-windows.ps1 -BinDir target\release -OutPath benchmarks\results-windows.json"
     notes = @(
       "fcode and every installed CLI competitor run in the same job in an isolated temporary USERPROFILE/APPDATA.",
-      "Absent competitors are recorded honestly as installed:false with status N/A (OS unsupported).",
+      "Absent competitors are recorded honestly as installed:false with status install_failed or not_installed.",
       "warm_startup uses 3 warmups and 10 runs; cold_startup uses no warmup and 5 runs.",
       "Windows process peak working set is reported per version/help probe; npm shims resolve to the real runtime entry point and thin launcher stubs are sampled across their child process tree. It is not a daemon idle RSS.",
       "Run on GitHub-hosted standard runners; no local hardware identifiers are recorded."

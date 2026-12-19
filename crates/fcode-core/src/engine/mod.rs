@@ -22,7 +22,7 @@ use fcode_memory::{MemoryStore, new_summary};
 use fcode_protocol::{
     ApprovalDecision, ApprovalId, EndReason, ErrorCode, MAX_PROMPT_BYTES, ProtocolError,
     SessionEvent, SessionEventKind, SessionId, SessionSnapshot, SessionStatus, SessionSummary,
-    ToolCallId, TurnId, event_fits_in_frame,
+    TitleOrigin, ToolCallId, TurnId, event_fits_in_frame,
 };
 use fs2::FileExt;
 use futures::FutureExt;
@@ -926,7 +926,7 @@ impl SessionEngine {
         title: String,
     ) -> Result<SessionSummary, CoreError> {
         let title = sanitize_manual_title(&title).map_err(CoreError::InvalidRequest)?;
-        self.apply_title(session_id, title, None, false)
+        self.apply_title(session_id, title, None, false, TitleOrigin::Manual)
     }
 
     fn apply_generated_title(
@@ -935,7 +935,13 @@ impl SessionEngine {
         expected_current: &str,
         title: String,
     ) -> Result<(), CoreError> {
-        self.apply_title(session_id, title, Some(expected_current), true)?;
+        self.apply_title(
+            session_id,
+            title,
+            Some(expected_current),
+            true,
+            TitleOrigin::Generated,
+        )?;
         Ok(())
     }
 
@@ -945,6 +951,7 @@ impl SessionEngine {
         title: String,
         expected_current: Option<&str>,
         skip_terminal: bool,
+        origin: TitleOrigin,
     ) -> Result<SessionSummary, CoreError> {
         let _transition = self
             .inner
@@ -961,19 +968,25 @@ impl SessionEngine {
             if skip_terminal && projected.status.is_terminal() {
                 return Ok(projected);
             }
+            let latest_origin = store.latest_title_origin(session_id)?;
+            if origin != TitleOrigin::Manual && latest_origin == Some(TitleOrigin::Manual) {
+                return Ok(projected);
+            }
             if let Some(expected) = expected_current
                 && projected.title != expected
             {
                 return Ok(projected);
             }
-            if projected.title == title {
+            if projected.title == title
+                && (origin != TitleOrigin::Manual || latest_origin == Some(TitleOrigin::Manual))
+            {
                 return Ok(projected);
             }
             projected.title = title.clone();
             let event = append_locked(
                 &store,
                 &mut projected,
-                SessionEventKind::SessionRenamed { title },
+                SessionEventKind::SessionRenamed { title, origin },
             )?;
             JournalUpdate {
                 event,

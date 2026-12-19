@@ -16,7 +16,7 @@ pub fn searchable_text(event: &SessionEvent) -> String {
             format!("{title} {cwd} {model}")
         }
         SessionEventKind::SessionResumed { .. } => String::new(),
-        SessionEventKind::SessionRenamed { title } => title.clone(),
+        SessionEventKind::SessionRenamed { title, .. } => title.clone(),
         SessionEventKind::SessionBranched { parent } => format!("branched from {parent}"),
         SessionEventKind::ModelChanged { from, to } => format!("model {from} -> {to}"),
         SessionEventKind::UserMessage { text, .. } => text.clone(),

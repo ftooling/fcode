@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 //
-// Live Windows WebView2 + real daemon interactive E2E for v1.0.1.
+// Live Windows WebView2 + real daemon interactive E2E for v1.0.2.
 // Verifies: WSL environment switch + remote browser + run_command ls in WSL,
 // composer image paste/lightbox + chat bubble image preview, queue Send now
 // (steer), tool group persistence, scroll anchoring, and no fake model switch.

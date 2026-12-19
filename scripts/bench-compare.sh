@@ -4,8 +4,8 @@
 #
 # Neutral same-runner competitor benchmark. Measures fcode and every
 # officially installed CLI competitor in an isolated HOME/XDG directory;
-# tools that are unavailable on the current OS are recorded honestly as
-# `N/A (OS unsupported)` instead of guessed numbers.
+# tools that could not be installed or found are recorded honestly as
+# `install_failed` / `not_installed` instead of guessed numbers.
 #
 # Usage: scripts/bench-compare.sh [output.json]
 # Default output: benchmarks/results.json
@@ -36,7 +36,7 @@ branch="$(git rev-parse --abbrev-ref HEAD)"
 generated="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # Record only the standard runner identity; never capture workstation CPU, RAM,
 # hostname, or kernel details in public benchmark evidence.
-runner="${BENCH_RUNNER:-GitHub-hosted ubuntu-24.04}"
+runner="${BENCH_RUNNER:-ubuntu-latest}"
 platform="Linux x86_64"
 rustc_version="$(rustc --version)"
 cargo_version="$(cargo --version)"
@@ -70,11 +70,18 @@ for tool in "${competitor_tools[@]}"; do
       <<<"$competitors_json")"
     printf 'measured %s %s\n' "$tool" "$version_text"
   else
+    failed_tools="${FCODE_BENCH_INSTALL_FAILED:-}"
+    if [[ " ${failed_tools} " == *" ${tool} "* ]]; then
+      status="install_failed"
+    else
+      status="not_installed"
+    fi
     competitors_json="$(jq \
       --arg tool "$tool" \
-      '.[$tool]={installed:false,status:"N/A (OS unsupported)"}' \
+      --arg status "$status" \
+      '.[$tool]={installed:false,status:$status}' \
       <<<"$competitors_json")"
-    printf '%s unavailable on this runner · N/A (OS unsupported)\n' "$tool"
+    printf '%s unavailable on this runner · %s\n' "$tool" "$status"
   fi
 done
 
@@ -143,7 +150,7 @@ jq -n \
   --argjson sizes "$sizes_json" \
   --argjson internal "$(jq 'del(.cpu, .cores, .memory, .os) | if (.micro | type) == "object" then .micro.workspace = "<isolated-workspace>" else . end' "$internal_json")" \
   --arg reproduction "scripts/bench-compare.sh benchmarks/results.json" \
-  '{schema_version:$schema_version, release:$release, generated_at:$generated_at, commit:$commit, branch:$branch, environment:{runner:$runner,platform:$platform,rustc:$rustc,cargo:$cargo,hyperfine:$hyperfine},competitors:$competitors, warm_startup:$warm, cold_startup:$cold, fcode_binary_bytes:$sizes, internal:$internal, reproduction:$reproduction, notes:["fcode and every installed CLI competitor run in the same job in an isolated temporary HOME/XDG directory.","Absent competitors are recorded honestly as installed:false with status N/A (OS unsupported).","warm_startup uses 3 warmups and 10 runs; cold_startup uses no warmup and 5 runs.","peak_rss_bytes is hyperfine memory_peak_resident for one process, not a daemon idle RSS.","Run on GitHub-hosted standard runners; no local hardware identifiers are recorded."]}' \
+  '{schema_version:$schema_version, release:$release, generated_at:$generated_at, commit:$commit, branch:$branch, environment:{runner:$runner,platform:$platform,rustc:$rustc,cargo:$cargo,hyperfine:$hyperfine},competitors:$competitors, warm_startup:$warm, cold_startup:$cold, fcode_binary_bytes:$sizes, internal:$internal, reproduction:$reproduction, notes:["fcode and every installed CLI competitor run in the same job in an isolated temporary HOME/XDG directory.","Absent competitors are recorded honestly as installed:false with status install_failed or not_installed.","warm_startup uses 3 warmups and 10 runs; cold_startup uses no warmup and 5 runs.","peak_rss_bytes is hyperfine memory_peak_resident for one process, not a daemon idle RSS.","Run on GitHub-hosted standard runners; no local hardware identifiers are recorded."]}' \
   >"$out"
 
 say "done"
