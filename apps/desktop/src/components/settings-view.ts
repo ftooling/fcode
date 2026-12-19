@@ -266,6 +266,7 @@ function renderMcpSection(state: UiState): string {
         <select id="mcp-auth-mode" name="auth_mode" data-mcp-auth-mode ${MIN}>
           <option value="none">${escapeHtml(t("mcp.authNone"))}</option>
           <option value="bearer">${escapeHtml(t("mcp.authBearer"))}</option>
+          <option value="headers">${escapeHtml(t("mcp.authHeaders"))}</option>
           <option value="oauth">${escapeHtml(t("mcp.authOAuth"))}</option>
         </select>
         <div class="mcp-auth-field" data-mcp-auth-field="bearer" hidden>
@@ -284,8 +285,12 @@ function renderMcpSection(state: UiState): string {
             <label for="mcp-env">${escapeHtml(t("mcp.envLabel"))}</label>
             <textarea id="mcp-env" name="env" rows="2" placeholder="${escapeHtml(t("mcp.envPlaceholder"))}" ${MIN}></textarea>
           </div>
-          <label for="mcp-headers">${escapeHtml(t("mcp.headersLabel"))}</label>
-          <textarea id="mcp-headers" name="headers" rows="2" placeholder="${escapeHtml(t("mcp.headersPlaceholder"))}" ${MIN}></textarea>
+          <div data-mcp-advanced-fields="remote" hidden>
+            <div class="mcp-auth-field" data-mcp-auth-field="headers" hidden>
+              <label for="mcp-headers">${escapeHtml(t("mcp.headersLabel"))}</label>
+              <textarea id="mcp-headers" name="headers" rows="2" placeholder="${escapeHtml(t("mcp.headersPlaceholder"))}" ${MIN}></textarea>
+            </div>
+          </div>
           <label for="mcp-scope">${escapeHtml(t("mcp.scopeLabel"))}</label>
           <select id="mcp-scope" name="scope" ${MIN}><option value="global">${escapeHtml(t("settings.mcpScopeGlobal"))}</option><option value="project">${escapeHtml(t("settings.mcpScopeProject"))}</option></select>
           <label for="mcp-project">${escapeHtml(t("mcp.projectLabel"))}</label>

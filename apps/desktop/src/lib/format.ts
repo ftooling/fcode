@@ -46,18 +46,13 @@ export function cleanSessionTitle(title: string | null | undefined): string {
   return cleaned;
 }
 
-/** Display title for session chrome; never shows the workspace name alone. */
+/** Display title for session chrome; empty/placeholder/UUID titles use the caller's untitled label. */
 export function sessionDisplayTitle(
   title: string | null | undefined,
-  cwd = "",
+  _cwd = "",
   untitledLabel = "New session",
 ): string {
-  const cleaned = cleanSessionTitle(title);
-  const workspace = workspaceName(cwd).trim();
-  if (!cleaned || (workspace && cleaned.toLowerCase() === workspace.toLowerCase())) {
-    return untitledLabel;
-  }
-  return cleaned;
+  return cleanSessionTitle(title) || untitledLabel;
 }
 
 /**

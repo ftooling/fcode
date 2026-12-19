@@ -152,10 +152,14 @@ export async function handleSharedFormSubmit(
       const headersRaw = String(fd.get("headers") || "").trim();
       if (payload.auth_mode === "bearer" && token) payload.bearer_token = token;
       if (payload.auth_mode === "oauth" && oauthClient) payload.oauth_client_id = oauthClient;
-      if (headersRaw) {
+      if (payload.auth_mode === "headers") {
         try {
-          payload.headers = JSON.parse(headersRaw);
-          if (payload.auth_mode === "none") payload.auth_mode = "headers";
+          const headers = headersRaw ? JSON.parse(headersRaw) : null;
+          if (!headers || typeof headers !== "object" || Array.isArray(headers) || Object.keys(headers).length === 0) {
+            ctx.toast(t("mcp.headersInvalid"));
+            return true;
+          }
+          payload.headers = headers;
         } catch {
           ctx.toast(t("mcp.headersInvalid"));
           return true;

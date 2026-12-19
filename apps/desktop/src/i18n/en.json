@@ -782,6 +782,7 @@
   "mcp.argsLabel": "Arguments",
   "mcp.authBadge": "auth",
   "mcp.authBearer": "Bearer token",
+  "mcp.authHeaders": "Custom headers",
   "mcp.authNone": "No authentication",
   "mcp.authOAuth": "OAuth",
   "mcp.commandLabel": "Command",

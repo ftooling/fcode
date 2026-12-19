@@ -112,6 +112,12 @@ impl AppState {
                 Some("session_renamed") => {
                     if let Some(title) = data["title"].as_str() {
                         self.title = title.to_string();
+                        if let Some(session) = self.session.as_deref()
+                            && let Some(row) =
+                                self.sessions.iter_mut().find(|row| row.id == session)
+                        {
+                            row.title = title.to_string();
+                        }
                     }
                 }
                 Some("user_message") => {
@@ -705,4 +711,32 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
         lines.push(String::new());
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_session_rename_updates_active_session_tree_row() {
+        let mut state = AppState::default();
+        state.session = Some("s1".to_string());
+        state.sessions = vec![SessionRow {
+            id: "s1".to_string(),
+            parent: None,
+            title: "New session".to_string(),
+            status: "idle".to_string(),
+            model: "mock/model".to_string(),
+            last_seq: 0,
+        }];
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "session_renamed",
+                "data": { "title": "Renamed elsewhere", "origin": "manual" }
+            }
+        })]);
+        assert_eq!(state.title, "Renamed elsewhere");
+        assert_eq!(state.sessions[0].title, "Renamed elsewhere");
+    }
 }

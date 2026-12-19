@@ -5,7 +5,7 @@
 //! and window-title sync used across the modularised action modules.
 
 import { isTauri } from "../api/client";
-import { workspaceName } from "../lib/format";
+import { cleanSessionTitle, workspaceName } from "../lib/format";
 import { state } from "./store";
 
 export interface UiRenderHooks {
@@ -42,27 +42,6 @@ export function pushSystemNote(text: string): void {
   state.messages.push({ role: "system", text, tools: [] });
 }
 
-/** Titles that mean "no real session title yet", in either supported locale. */
-const UNTITLED_TITLES = new Set(["new session", "yeni oturum"]);
-
-/**
- * Raw session UUIDs or truncated hex prefixes must never reach the title bar.
- * Segments allow 1-12 hex digits so full UUIDs (final 12-hex group) and any
- * truncated prefix are both rejected.
- */
-const RAW_UUID_TITLE = /^[0-9a-f]{8}(?:-[0-9a-f]{1,12}){0,4}-?$/i;
-
-/** Legacy `desktop · ` chrome prefix embedded in older daemon session titles. */
-const LEGACY_TITLE_PREFIX = /^desktop\s*·\s*/i;
-
-/** Reduce the stored session title to a clean human title, or "" if untitled. */
-function cleanSessionTitle(): string {
-  const title = (state.title ?? "").trim().replace(LEGACY_TITLE_PREFIX, "").trim();
-  if (!title || RAW_UUID_TITLE.test(title)) return "";
-  if (UNTITLED_TITLES.has(title.toLowerCase())) return "";
-  return title;
-}
-
 /**
  * Compose the window title cleanly:
  * - draft / no workspace and no session → `fcode`
@@ -70,18 +49,18 @@ function cleanSessionTitle(): string {
  * - active titled session in workspace → `<title> — <workspace> — fcode`
  *
  * `"new session"` / `"yeni oturum"`, empty titles, legacy `desktop · `
- * prefixes and raw session UUIDs count as untitled, and a title equal to the
- * workspace name (case-insensitive) is collapsed so the title bar never
- * repeats itself.
+ * prefixes and raw session UUIDs count as untitled. Explicit titles equal to
+ * the workspace name are preserved (ADR 0012).
  */
 export function computeWindowTitle(): string {
-  const cleanTitle = cleanSessionTitle();
+  const cleanTitle = cleanSessionTitle(state.title);
   const workspace = state.cwd ? workspaceName(state.cwd).trim() : "";
   const workspaceIsBrand = workspace.toLowerCase() === "fcode";
-  if (!cleanTitle || cleanTitle.toLowerCase() === workspace.toLowerCase()) {
+  if (!cleanTitle) {
     if (!workspace || workspaceIsBrand) return "fcode";
     return `${workspace} — fcode`;
   }
+  if (workspaceIsBrand && cleanTitle.toLowerCase() === "fcode") return "fcode";
   if (workspaceIsBrand) return `${cleanTitle} — fcode`;
   if (workspace) return `${cleanTitle} — ${workspace} — fcode`;
   return `${cleanTitle} — fcode`;

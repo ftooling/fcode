@@ -87,7 +87,10 @@ const formatModule = loadTsModule("src/lib/format.ts", {
 const testState = { title: "new session", cwd: "" };
 const contextModule = loadTsModule("src/state/actions-context.ts", {
   "../api/client": { isTauri: () => false },
-  "../lib/format": { workspaceName: formatModule.workspaceName },
+  "../lib/format": {
+    cleanSessionTitle: formatModule.cleanSessionTitle,
+    workspaceName: formatModule.workspaceName,
+  },
   "./store": { state: testState },
 });
 
@@ -127,8 +130,8 @@ test("computeWindowTitle: an fcode workspace never doubles the product name", ()
 });
 
 test("computeWindowTitle: legacy `desktop · ` prefix is stripped, never duplicated", () => {
-  assert.equal(titleFor("desktop · Websites", WEBSITES), "Websites — fcode");
-  assert.equal(titleFor("desktop·websites", WEBSITES), "Websites — fcode");
+  assert.equal(titleFor("desktop · Fix login", WEBSITES), "Fix login — Websites — fcode");
+  assert.equal(titleFor("desktop·fix login", WEBSITES), "fix login — Websites — fcode");
 });
 
 test("computeWindowTitle: raw UUIDs and hex prefixes never reach the title", () => {
@@ -145,9 +148,9 @@ test("computeWindowTitle: clean title without a workspace", () => {
   assert.equal(titleFor("Fix login", ""), "Fix login — fcode");
 });
 
-test("computeWindowTitle: a title equal to the workspace collapses case-insensitively", () => {
-  assert.equal(titleFor("websites", WEBSITES), "Websites — fcode");
-  assert.equal(titleFor("WEBSITES", WEBSITES), "Websites — fcode");
+test("computeWindowTitle: an explicit title equal to the workspace is preserved", () => {
+  assert.equal(titleFor("websites", WEBSITES), "websites — Websites — fcode");
+  assert.equal(titleFor("WEBSITES", WEBSITES), "WEBSITES — Websites — fcode");
 });
 
 test("computeWindowTitle: no output ever repeats `desktop ·` or leaks UUID fragments", () => {
@@ -171,11 +174,12 @@ test("computeWindowTitle: no output ever repeats `desktop ·` or leaks UUID frag
   }
 });
 
-test("sessionDisplayTitle hides placeholders, UUIDs and duplicate workspace names", () => {
+test("sessionDisplayTitle hides placeholders but preserves explicit workspace-named titles", () => {
   assert.equal(formatModule.cleanSessionTitle("desktop · Fix login"), "Fix login");
   assert.equal(formatModule.cleanSessionTitle("01a2842c-1234-5678-9abc-def012345678"), "");
   assert.equal(formatModule.cleanSessionTitle("new session"), "");
-  assert.equal(formatModule.sessionDisplayTitle("fcode", "/workspace/fcode", "New session"), "New session");
+  assert.equal(formatModule.sessionDisplayTitle("", "/workspace/fcode", "New session"), "New session");
+  assert.equal(formatModule.sessionDisplayTitle("fcode", "/workspace/fcode", "New session"), "fcode");
   assert.equal(formatModule.sessionDisplayTitle("Fix login", "/workspace/fcode", "New session"), "Fix login");
 });
 

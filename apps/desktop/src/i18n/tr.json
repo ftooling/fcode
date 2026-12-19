@@ -782,6 +782,7 @@
   "mcp.argsLabel": "Argümanlar",
   "mcp.authBadge": "kimlik doğrulama",
   "mcp.authBearer": "Bearer jetonu",
+  "mcp.authHeaders": "Özel başlıklar",
   "mcp.authNone": "Kimlik doğrulama yok",
   "mcp.authOAuth": "OAuth",
   "mcp.commandLabel": "Komut",

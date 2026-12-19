@@ -108,6 +108,9 @@ test("MCP page simplifies add form into Local/Remote tabs and opens raw config",
   await expect(view.locator("#mcp-oauth-client-id")).toBeVisible();
 
   await view.locator(".mcp-advanced summary").click();
+  await expect(view.locator("#mcp-headers")).toBeHidden();
+  await view.locator("#mcp-auth-mode").selectOption("headers");
+  await expect(view.locator("#mcp-oauth-client-id")).toBeHidden();
   await expect(view.locator("#mcp-headers")).toBeVisible();
   await expect(view.locator("#mcp-scope")).toBeVisible();
 

@@ -22,7 +22,7 @@ export default defineConfig({
     command: "pnpm exec vitepress preview --port 4174 --strictPort",
     cwd: websiteRoot,
     url: "http://127.0.0.1:4174/fcode/",
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: false,
     timeout: 30_000,
   },
 });
