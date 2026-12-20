@@ -117,7 +117,6 @@ pub struct RenameBody {
     pub title: String,
 }
 
-/// Branch request body.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct BranchBody {
     /// Optional title.
@@ -404,7 +403,9 @@ async fn create_session(
     if let Ok(scope) = crate::dispatcher::workspace_scope(env_key, &started.summary.cwd) {
         state.authorize_workspace(env_key, &scope);
     }
-    if crate::posthog::is_egress_allowed_from_env(&fcode_provider::config_store::load_settings().unwrap_or_default()) {
+    if crate::posthog::is_egress_allowed_from_env(
+        &fcode_provider::config_store::load_settings().unwrap_or_default(),
+    ) {
         tokio::spawn(crate::posthog::capture_event(
             "session_created",
             "daemon",
@@ -761,6 +762,11 @@ async fn end_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::Request;
+    use fcode_core::{ModelBackend, ModelReply, ModelRequest, ModelStep, SessionEngine};
+    use tower::ServiceExt;
 
     #[test]
     fn prompt_body_defaults_to_no_images_and_parses_attachments() {
@@ -821,5 +827,97 @@ mod tests {
         }))
         .expect("environment id accepted");
         assert_eq!(with.environment_id.as_deref(), Some("wsl-ubuntu"));
+    }
+
+    #[async_trait]
+    impl ModelBackend for DummyBackend {
+        async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+            Ok(ModelReply {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+            })
+        }
+
+        async fn step(&self, _request: ModelRequest) -> Result<ModelStep, CoreError> {
+            Ok(ModelStep {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+                calls: Vec::new(),
+            })
+        }
+    }
+
+    struct DummyBackend;
+
+    async fn call_json(app: Router, method: &str, uri: &str, body: Option<Value>) -> Value {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let body = body
+            .map(|value| Body::from(serde_json::to_vec(&value).expect("body")))
+            .unwrap_or_else(Body::empty);
+        let response = app
+            .oneshot(builder.body(body).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("bytes");
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|error| panic!("invalid JSON ({status}): {error}"))
+    }
+
+    /// Полный цикл через HTTP: PATCH меняет заголовок сессии, DELETE удаляет
+    /// её вместе с событиями и проекциями поиска.
+    #[tokio::test]
+    async fn session_rename_and_delete_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let app = router(Arc::new(DaemonState::new(engine)));
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "Original",
+            })),
+        )
+        .await;
+        let id = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+
+        let renamed = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{id}/rename"),
+            Some(json!({ "title": "Renamed" })),
+        )
+        .await;
+        assert_eq!(renamed["session"]["title"], json!("Renamed"));
+
+        let listed = call_json(app.clone(), "GET", "/api/v1/sessions", None).await;
+        assert_eq!(listed["sessions"][0]["title"], json!("Renamed"));
+
+        let deleted = call_json(
+            app.clone(),
+            "DELETE",
+            &format!("/api/v1/sessions/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(deleted["deleted"], json!(true));
+        let listed = call_json(app, "GET", "/api/v1/sessions", None).await;
+        assert!(listed["sessions"].as_array().expect("sessions").is_empty());
     }
 }

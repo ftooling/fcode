@@ -150,7 +150,8 @@ pub fn display_path(path: &Path) -> String {
             if normalized == prefix {
                 return "~".to_string();
             }
-            if let Some(rest) = normalized.strip_prefix(&format!("{prefix}/"))
+            if let Some(rest) = normalized
+                .strip_prefix(&format!("{prefix}/"))
                 .or_else(|| normalized.strip_prefix(&format!("{prefix}\\")))
             {
                 return format!("~/{rest}");

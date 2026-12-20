@@ -1038,7 +1038,10 @@ fn resolve_git_cwd(raw: Option<&str>) -> PathBuf {
 /// is addressed through a remote URI.
 fn remote_git_command(cwd: &str, args: &[&str]) -> Option<(String, Vec<String>)> {
     if let Some((distro, posix)) = parse_wsl_uri(cwd) {
-        let path = normalize_remote_base(&normalize_remote_posix_path(&format!("wsl:{distro}"), &posix));
+        let path = normalize_remote_base(&normalize_remote_posix_path(
+            &format!("wsl:{distro}"),
+            &posix,
+        ));
         let mut command = vec![
             "-d".to_string(),
             distro,
@@ -1056,7 +1059,10 @@ fn remote_git_command(cwd: &str, args: &[&str]) -> Option<(String, Vec<String>)>
             None
         }
     } else if let Some((alias, posix)) = parse_ssh_uri(cwd) {
-        let path = normalize_remote_base(&normalize_remote_posix_path(&format!("ssh:{alias}"), &posix));
+        let path = normalize_remote_base(&normalize_remote_posix_path(
+            &format!("ssh:{alias}"),
+            &posix,
+        ));
         let mut script = format!("git -C {} ", shell_quote(&path));
         for arg in args {
             script.push_str(&shell_quote(arg));
@@ -1155,7 +1161,10 @@ async fn git_branches(
 
 fn run_branch_script_remote(cwd: &str) -> Result<GitBranchesSummary, String> {
     if let Some((distro, posix)) = parse_wsl_uri(cwd) {
-        let path = normalize_remote_base(&normalize_remote_posix_path(&format!("wsl:{distro}"), &posix));
+        let path = normalize_remote_base(&normalize_remote_posix_path(
+            &format!("wsl:{distro}"),
+            &posix,
+        ));
         let script = remote_branch_script(&path);
         let output = Command::new("wsl.exe")
             .args(["-d", &distro, "--", "sh", "-lc", &script])
@@ -1164,10 +1173,16 @@ fn run_branch_script_remote(cwd: &str) -> Result<GitBranchesSummary, String> {
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
         }
-        return Ok(parse_remote_branch_list(cwd, &String::from_utf8_lossy(&output.stdout)));
+        return Ok(parse_remote_branch_list(
+            cwd,
+            &String::from_utf8_lossy(&output.stdout),
+        ));
     }
     if let Some((alias, posix)) = parse_ssh_uri(cwd) {
-        let path = normalize_remote_base(&normalize_remote_posix_path(&format!("ssh:{alias}"), &posix));
+        let path = normalize_remote_base(&normalize_remote_posix_path(
+            &format!("ssh:{alias}"),
+            &posix,
+        ));
         let script = remote_branch_script(&path);
         let output = Command::new("ssh")
             .args([
@@ -1184,7 +1199,10 @@ fn run_branch_script_remote(cwd: &str) -> Result<GitBranchesSummary, String> {
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
         }
-        return Ok(parse_remote_branch_list(cwd, &String::from_utf8_lossy(&output.stdout)));
+        return Ok(parse_remote_branch_list(
+            cwd,
+            &String::from_utf8_lossy(&output.stdout),
+        ));
     }
     Err("workspace is not a remote environment".to_string())
 }

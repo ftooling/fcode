@@ -660,9 +660,16 @@ mod tests {
         );
         let doc = ProvidersDocument { providers };
         let mut env = BTreeMap::new();
-        env.insert("CUSTOM_SECRET_KEY".to_string(), "tk-from-secrets-env".to_string());
+        env.insert(
+            "CUSTOM_SECRET_KEY".to_string(),
+            "tk-from-secrets-env".to_string(),
+        );
         let registry = ProviderPoolRegistry::from_document_and_env(&doc, &env);
-        assert!(registry.ready_provider_ids().contains(&"secretprovider".to_string()));
+        assert!(
+            registry
+                .ready_provider_ids()
+                .contains(&"secretprovider".to_string())
+        );
         assert!(registry.select_key("secretprovider").is_some());
     }
 }

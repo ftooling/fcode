@@ -1428,7 +1428,12 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "value: {value}");
-        assert!(value["error"].as_str().unwrap_or("").contains("unknown wire"));
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unknown wire")
+        );
         assert!(!dir.path().join("providers.toml").exists());
 
         let (status, value) = call(
@@ -1602,5 +1607,35 @@ mod tests {
         .await;
         assert_eq!(status_loopback, StatusCode::OK);
         assert_eq!(value_loopback["ok"], json!(true));
+    }
+
+    /// Сохранение через `/manage` обязано отклонять запись, которую
+    /// последующий reload не сможет загрузить, и не писать её в файл.
+    #[tokio::test]
+    async fn manage_rejects_entries_that_reload_cannot_load() {
+        let dir = tempfile::tempdir().expect("config tempdir");
+        let app = test_app(dir.path());
+        let (status, value) = call(
+            app,
+            "POST",
+            "/api/v1/providers/manage",
+            Some(json!({
+                "id": "bogus-wire",
+                "base_url": "http://127.0.0.1:12345/v1",
+                "wire": "bogus",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "value: {value}");
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("unknown wire")),
+            "unexpected error: {value}"
+        );
+        assert!(
+            !dir.path().join("providers.toml").exists(),
+            "rejected entry must not be persisted"
+        );
     }
 }

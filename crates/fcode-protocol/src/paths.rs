@@ -78,7 +78,9 @@ pub fn normalize_display_path(raw: &str) -> String {
     }
     if let Some(rest) = strip_prefix_ascii_ci(value, r"\\?\") {
         // `\\?\UNC\...` is normally caught above; guard against mixed separators.
-        if let Some(unc) = strip_prefix_ascii_ci(rest, "UNC\\").or_else(|| strip_prefix_ascii_ci(rest, "UNC/")) {
+        if let Some(unc) =
+            strip_prefix_ascii_ci(rest, "UNC\\").or_else(|| strip_prefix_ascii_ci(rest, "UNC/"))
+        {
             if let Some(wsl) = normalize_unc_wsl(unc) {
                 return wsl;
             }
@@ -161,10 +163,22 @@ mod tests {
 
     #[test]
     fn ordinary_paths_are_preserved() {
-        assert_eq!(normalize_display_path("/home/user/project"), "/home/user/project");
-        assert_eq!(normalize_display_path("  /workspace/acme-api  "), "/workspace/acme-api");
-        assert_eq!(normalize_display_path(r"C:\work\acme-api"), r"C:\work\acme-api");
-        assert_eq!(normalize_display_path("wsl://Ubuntu/home/user"), "wsl://Ubuntu/home/user");
+        assert_eq!(
+            normalize_display_path("/home/user/project"),
+            "/home/user/project"
+        );
+        assert_eq!(
+            normalize_display_path("  /workspace/acme-api  "),
+            "/workspace/acme-api"
+        );
+        assert_eq!(
+            normalize_display_path(r"C:\work\acme-api"),
+            r"C:\work\acme-api"
+        );
+        assert_eq!(
+            normalize_display_path("wsl://Ubuntu/home/user"),
+            "wsl://Ubuntu/home/user"
+        );
         assert_eq!(normalize_display_path(""), "");
     }
 }

@@ -355,16 +355,13 @@ pub fn parse_secrets_env(text: &str) -> BTreeMap<String, String> {
         };
         let key = key.trim();
         if key.is_empty()
-            || !key
-                .bytes()
-                .enumerate()
-                .all(|(index, byte)| {
-                    if index == 0 {
-                        byte.is_ascii_alphabetic() || byte == b'_'
-                    } else {
-                        byte.is_ascii_alphanumeric() || byte == b'_'
-                    }
-                })
+            || !key.bytes().enumerate().all(|(index, byte)| {
+                if index == 0 {
+                    byte.is_ascii_alphabetic() || byte == b'_'
+                } else {
+                    byte.is_ascii_alphanumeric() || byte == b'_'
+                }
+            })
         {
             continue;
         }
@@ -586,8 +583,14 @@ mod tests {
         let parsed = parse_secrets_env(
             "# comment\n\nexport FCODE_TEST_KEY=sk-demo-123\nQUOTED=\"value with spaces\"\nSINGLE='abc'\nINVALID LINE\n=empty\nEMPTY=\n",
         );
-        assert_eq!(parsed.get("FCODE_TEST_KEY").map(String::as_str), Some("sk-demo-123"));
-        assert_eq!(parsed.get("QUOTED").map(String::as_str), Some("value with spaces"));
+        assert_eq!(
+            parsed.get("FCODE_TEST_KEY").map(String::as_str),
+            Some("sk-demo-123")
+        );
+        assert_eq!(
+            parsed.get("QUOTED").map(String::as_str),
+            Some("value with spaces")
+        );
         assert_eq!(parsed.get("SINGLE").map(String::as_str), Some("abc"));
         assert!(!parsed.contains_key("EMPTY"));
         assert_eq!(parsed.len(), 3);
