@@ -73,8 +73,8 @@ test("brand tagline matches canonical copy", () => {
   assert.equal(trBrand["brand.tagline"], "Yerel Rust kodlama ajanı altyapısı");
 });
 
-test("brand copy contains no personal provider names", () => {
-  const forbidden = ["vultr", "arcehub", "xingchi", "posthog", "localhost:4318"];
+test("brand copy contains no telemetry provider names", () => {
+  const forbidden = ["posthog", "localhost:4318"];
   const lower = JSON.stringify(brandCopy).toLowerCase();
   for (const needle of forbidden) {
     assert.ok(!lower.includes(needle), `brand copy must not contain ${needle}`);

@@ -862,7 +862,10 @@ pub(super) fn enter_workspace(
         *active = Some(session);
     }
     state.close_mode();
-    state.set_status(format!("workspace opened · {}", cwd.display()));
+    state.set_status(format!(
+        "workspace opened · {}",
+        fcode_protocol::normalize_display_path(&cwd.display().to_string())
+    ));
     let _ = tx;
     Ok(())
 }

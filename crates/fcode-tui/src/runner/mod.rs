@@ -115,8 +115,12 @@ fn run() -> Result<(), String> {
             options.daemon
         )
     })?;
-    let cwd = dunce::canonicalize(&options.cwd)
-        .map_err(|error| format!("cwd {}: {error}", options.cwd.display()))?;
+    let cwd = dunce::canonicalize(&options.cwd).map_err(|error| {
+        format!(
+            "cwd {}: {error}",
+            fcode_protocol::normalize_display_path(&options.cwd.display().to_string())
+        )
+    })?;
     let session = options.session;
     let mut state = AppState {
         workspace: cwd.display().to_string(),

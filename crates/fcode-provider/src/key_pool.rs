@@ -401,6 +401,14 @@ impl KeyPool {
             .unwrap_or_default()
     }
 
+    /// Whether at least one enabled, healthy key resolves to a non-empty secret.
+    pub fn has_selectable_key(&self, now: jiff::Timestamp) -> bool {
+        let Ok(inner) = self.inner.read() else {
+            return false;
+        };
+        !inner.eligible_indices(now).is_empty()
+    }
+
     /// Selects the next usable key, advancing the rotation cursor and usage
     /// counters. Returns `None` when no key is currently eligible.
     pub fn select_key(&self, now: jiff::Timestamp) -> Option<SelectedKey> {

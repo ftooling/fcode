@@ -1,6 +1,6 @@
 # Security Model
 
-This page describes boundaries that exist in the code of v1.0.2: not
+This page describes boundaries that exist in the code of v1.0.3: not
 aspirational controls. The full contract lives in
 [`docs/SECURITY_MODEL.md`](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
 
@@ -30,8 +30,10 @@ falling back to a weaker path.
 - Shell child processes get a sanitized environment: variables containing
   `API_KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `SSH_AUTH_SOCK`, or
   `OPENCODE*` are removed.
-- `~/.config/fcode/secrets.env` is operator-owned mode `600`; product code never
-  reads it and it is never committed.
+- `~/.config/fcode/secrets.env` is operator-owned mode `600`; the daemon reads
+  it only as an operator-owned credential lookup for configured env-var names
+  (never from a workspace, and it is never committed). `DO_NOT_TRACK=1` and
+  `FCODE_TELEMETRY=0` disable diagnostics egress globally.
 - Multi-key isolation: every configured provider key is tracked as a secret and
   redacted across logs, errors, journal excerpts, telemetry, and plugin output,
   not only the key for the active route.

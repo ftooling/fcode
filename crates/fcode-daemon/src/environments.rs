@@ -15,8 +15,11 @@ use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::Json;
 use axum::routing::{get, post};
-use fcode_protocol::SessionId;
-use fcode_tools::git_scan::{WorkspaceGitSummary, scan_workspace_repos};
+use fcode_protocol::{SessionId, normalize_display_path};
+use fcode_tools::git_scan::{
+    GitBranchesSummary, WorkspaceGitSummary, list_git_branches, scan_workspace_repos,
+    switch_git_branch, validate_branch_name,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -622,17 +625,13 @@ pub fn normalize_remote_posix_path(env_id: &str, raw: &str) -> String {
     }
 }
 
-/// Strip Windows canonicalization prefixes for display: `\\?\UNC\` becomes
-/// `\\` and a bare `\\?\` is removed entirely.
+/// Strip Windows canonicalization prefixes for display.
+///
+/// Delegates to the single shared normalizer in `fcode-protocol` so the
+/// daemon, TUI, Desktop, and logs can never disagree about display paths.
 #[must_use]
 pub fn clean_display_path(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{rest}");
-    }
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        return rest.to_string();
-    }
-    raw.to_string()
+    normalize_display_path(raw)
 }
 
 /// Quote one argument for POSIX `sh` with single quotes, the escaping used
@@ -998,6 +997,252 @@ async fn git_repos(
     Ok(Json(summary))
 }
 
+#[derive(Debug, Deserialize)]
+struct BranchQuery {
+    cwd: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SwitchBranchBody {
+    cwd: Option<String>,
+    branch: String,
+    #[serde(default)]
+    create: bool,
+}
+
+fn git_error(error: String) -> (StatusCode, Json<Value>) {
+    let lower = error.to_ascii_lowercase();
+    let status = if lower.contains("invalid branch") || lower.contains("must not be empty") {
+        StatusCode::BAD_REQUEST
+    } else if lower.contains("overwritten by checkout")
+        || lower.contains("local changes")
+        || lower.contains("would be overwritten")
+    {
+        StatusCode::CONFLICT
+    } else if lower.contains("not a git repository") || lower.contains("does not exist") {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, Json(json!({ "error": error })))
+}
+
+fn resolve_git_cwd(raw: Option<&str>) -> PathBuf {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+/// Run git branch operations inside a WSL/SSH environment when the workspace
+/// is addressed through a remote URI.
+fn remote_git_command(cwd: &str, args: &[&str]) -> Option<(String, Vec<String>)> {
+    if let Some((distro, posix)) = parse_wsl_uri(cwd) {
+        let path = normalize_remote_base(&normalize_remote_posix_path(
+            &format!("wsl:{distro}"),
+            &posix,
+        ));
+        let mut command = vec![
+            "-d".to_string(),
+            distro,
+            "--".to_string(),
+            "git".to_string(),
+            "-C".to_string(),
+            path,
+        ];
+        command.extend(args.iter().map(ToString::to_string));
+        #[cfg(windows)]
+        return Some(("wsl.exe".to_string(), command));
+        #[cfg(not(windows))]
+        {
+            let _ = command;
+            None
+        }
+    } else if let Some((alias, posix)) = parse_ssh_uri(cwd) {
+        let path = normalize_remote_base(&normalize_remote_posix_path(
+            &format!("ssh:{alias}"),
+            &posix,
+        ));
+        let mut script = format!("git -C {} ", shell_quote(&path));
+        for arg in args {
+            script.push_str(&shell_quote(arg));
+            script.push(' ');
+        }
+        Some((
+            "ssh".to_string(),
+            vec![
+                "-o".to_string(),
+                "BatchMode=yes".to_string(),
+                "-o".to_string(),
+                "ConnectTimeout=8".to_string(),
+                "--".to_string(),
+                alias,
+                ssh_remote_command(script.trim_end()),
+            ],
+        ))
+    } else {
+        None
+    }
+}
+
+fn run_remote_git(args: &[&str], cwd: &str) -> Result<GitBranchesSummary, String> {
+    let Some((program, command_args)) = remote_git_command(cwd, args) else {
+        return Err("workspace is not a remote environment".to_string());
+    };
+    let output = Command::new(&program)
+        .args(&command_args)
+        .output()
+        .map_err(|error| format!("cannot run {program}: {error}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    Ok(parse_remote_branch_list(cwd, &stdout))
+}
+
+fn parse_remote_branch_list(cwd: &str, stdout: &str) -> GitBranchesSummary {
+    let mut branches = Vec::new();
+    let mut current = None;
+    let mut dirty = false;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("CURRENT\t") {
+            current = (!rest.trim().is_empty()).then(|| rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("DIRTY\t") {
+            dirty = rest.trim() == "1";
+        } else if let Some(rest) = line.strip_prefix("BRANCH\t") {
+            let mut parts = rest.splitn(3, '\t');
+            let remote = parts.next().unwrap_or("0") == "1";
+            let current_flag = matches!(parts.next().unwrap_or("0").trim(), "1" | "*");
+            let name = parts.next().unwrap_or("").trim();
+            if !name.is_empty() {
+                branches.push(fcode_tools::git_scan::GitBranchInfo {
+                    name: name.to_string(),
+                    current: current_flag,
+                    remote,
+                });
+            }
+        }
+    }
+    GitBranchesSummary {
+        cwd: PathBuf::from(cwd),
+        current,
+        dirty,
+        branches,
+    }
+}
+
+fn remote_branch_script(path: &str) -> String {
+    format!(
+        "cd {} || exit 1; printf 'CURRENT\\t%s\\n' \"$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)\"; if [ -n \"$(git status --porcelain 2>/dev/null)\" ]; then printf 'DIRTY\\t1\\n'; else printf 'DIRTY\\t0\\n'; fi; git for-each-ref --format='BRANCH%090%09%(HEAD)%09%(refname:short)' refs/heads 2>/dev/null; git for-each-ref --format='BRANCH%091%090%09%(refname:short)' refs/remotes 2>/dev/null | grep -v '/HEAD$' || true",
+        shell_quote(path)
+    )
+}
+
+async fn git_branches(
+    Query(query): Query<BranchQuery>,
+) -> Result<Json<GitBranchesSummary>, (StatusCode, Json<Value>)> {
+    let cwd = resolve_git_cwd(query.cwd.as_deref());
+    let cwd_text = cwd.to_string_lossy().into_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        if parse_ssh_uri(&cwd_text).is_some() {
+            return run_branch_script_remote(&cwd_text);
+        }
+        #[cfg(windows)]
+        if parse_wsl_uri(&cwd_text).is_some() {
+            return run_branch_script_remote(&cwd_text);
+        }
+        list_git_branches(&cwd)
+    })
+    .await
+    .map_err(|error| git_error(format!("git branch scan failed: {error}")))?
+    .map_err(git_error)?;
+    Ok(Json(result))
+}
+
+fn run_branch_script_remote(cwd: &str) -> Result<GitBranchesSummary, String> {
+    if let Some((distro, posix)) = parse_wsl_uri(cwd) {
+        let path = normalize_remote_base(&normalize_remote_posix_path(
+            &format!("wsl:{distro}"),
+            &posix,
+        ));
+        let script = remote_branch_script(&path);
+        let output = Command::new("wsl.exe")
+            .args(["-d", &distro, "--", "sh", "-lc", &script])
+            .output()
+            .map_err(|error| format!("cannot run wsl.exe: {error}"))?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
+        return Ok(parse_remote_branch_list(
+            cwd,
+            &String::from_utf8_lossy(&output.stdout),
+        ));
+    }
+    if let Some((alias, posix)) = parse_ssh_uri(cwd) {
+        let path = normalize_remote_base(&normalize_remote_posix_path(
+            &format!("ssh:{alias}"),
+            &posix,
+        ));
+        let script = remote_branch_script(&path);
+        let output = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "--",
+                &alias,
+                &ssh_remote_command(&script),
+            ])
+            .output()
+            .map_err(|error| format!("cannot run ssh: {error}"))?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
+        return Ok(parse_remote_branch_list(
+            cwd,
+            &String::from_utf8_lossy(&output.stdout),
+        ));
+    }
+    Err("workspace is not a remote environment".to_string())
+}
+
+async fn git_switch_branch(
+    Json(body): Json<SwitchBranchBody>,
+) -> Result<Json<GitBranchesSummary>, (StatusCode, Json<Value>)> {
+    validate_branch_name(&body.branch).map_err(git_error)?;
+    let cwd = resolve_git_cwd(body.cwd.as_deref());
+    let cwd_text = cwd.to_string_lossy().into_owned();
+    let branch = body.branch.clone();
+    let create = body.create;
+    let result = tokio::task::spawn_blocking(move || {
+        if parse_ssh_uri(&cwd_text).is_some() {
+            let args = if create {
+                vec!["switch", "-c", branch.as_str()]
+            } else {
+                vec!["switch", "--no-guess", branch.as_str()]
+            };
+            run_remote_git(&args, &cwd_text)?;
+            return run_branch_script_remote(&cwd_text);
+        }
+        #[cfg(windows)]
+        if parse_wsl_uri(&cwd_text).is_some() {
+            let args = if create {
+                vec!["switch", "-c", branch.as_str()]
+            } else {
+                vec!["switch", "--no-guess", branch.as_str()]
+            };
+            run_remote_git(&args, &cwd_text)?;
+            return run_branch_script_remote(&cwd_text);
+        }
+        switch_git_branch(&cwd, &branch, create)
+    })
+    .await
+    .map_err(|error| git_error(format!("git branch switch failed: {error}")))?
+    .map_err(git_error)?;
+    Ok(Json(result))
+}
+
 async fn environments() -> Result<Json<Vec<DiscoveredEnvironment>>, (StatusCode, Json<Value>)> {
     Ok(Json(discover().await?))
 }
@@ -1006,6 +1251,8 @@ async fn environments() -> Result<Json<Vec<DiscoveredEnvironment>>, (StatusCode,
 pub fn router() -> Router<Arc<DaemonState>> {
     Router::new()
         .route("/api/v1/git/repos", get(git_repos))
+        .route("/api/v1/git/branches", get(git_branches))
+        .route("/api/v1/git/branches/switch", post(git_switch_branch))
         .route("/api/v1/environments", get(environments))
         .route(
             "/api/v1/environments/active",
@@ -1096,16 +1343,16 @@ mod tests {
     #[test]
     fn parses_wsl_unc_paths_across_all_prefix_forms() {
         assert_eq!(
-            parse_wsl_unc_path(r"\\?\UNC\wsl.localhost\Ubuntu\home\dev\proj"),
-            Some(("Ubuntu".to_string(), "/home/dev/proj".to_string()))
+            parse_wsl_unc_path(r"\\?\UNC\wsl.localhost\Ubuntu\home\user\proj"),
+            Some(("Ubuntu".to_string(), "/home/user/proj".to_string()))
         );
         assert_eq!(
             parse_wsl_unc_path(r"\\wsl.localhost\Debian\src"),
             Some(("Debian".to_string(), "/src".to_string()))
         );
         assert_eq!(
-            parse_wsl_unc_path(r"\\wsl$\Ubuntu-24.04\home\dev"),
-            Some(("Ubuntu-24.04".to_string(), "/home/dev".to_string()))
+            parse_wsl_unc_path(r"\\wsl$\Ubuntu-24.04\home\user"),
+            Some(("Ubuntu-24.04".to_string(), "/home/user".to_string()))
         );
         assert_eq!(
             parse_wsl_unc_path(r"\\WSL.LOCALHOST\Ubuntu\mixed\Case"),
@@ -1116,76 +1363,189 @@ mod tests {
             Some(("Ubuntu".to_string(), "/".to_string()))
         );
         assert_eq!(parse_wsl_unc_path(r"\\?\UNC\server\share\dir"), None);
-        assert_eq!(parse_wsl_unc_path(r"C:\Users\dev\proj"), None);
+        assert_eq!(parse_wsl_unc_path(r"C:\Users\user\proj"), None);
         assert_eq!(parse_wsl_unc_path(r"\\wsl.localhost\\"), None);
     }
 
     #[test]
     fn cleans_windows_canonicalization_prefixes() {
         assert_eq!(
-            clean_display_path(r"\\?\UNC\wsl.localhost\Ubuntu\home\dev"),
-            r"\\wsl.localhost\Ubuntu\home\dev"
+            clean_display_path(r"\\?\UNC\wsl.localhost\Ubuntu\home\user"),
+            "wsl://Ubuntu/home/user"
         );
-        assert_eq!(clean_display_path(r"\\?\C:\Users\dev"), r"C:\Users\dev");
+        assert_eq!(clean_display_path(r"\\?\C:\Users\user"), r"C:\Users\user");
         assert_eq!(
             clean_display_path(r"\\wsl.localhost\Ubuntu"),
-            r"\\wsl.localhost\Ubuntu"
+            "wsl://Ubuntu"
         );
-        assert_eq!(clean_display_path("/home/dev"), "/home/dev");
+        assert_eq!(clean_display_path("/home/user"), "/home/user");
     }
 
     #[test]
     fn shell_quotes_posix_arguments() {
         assert_eq!(shell_quote("plain"), "'plain'");
-        assert_eq!(shell_quote("/home/dev dir"), "'/home/dev dir'");
+        assert_eq!(shell_quote("/home/user dir"), "'/home/user dir'");
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
         assert_eq!(shell_quote(""), "''");
     }
 
     #[test]
+    fn parses_remote_branch_list_marks_current_local_and_remote_branches() {
+        let raw = "CURRENT\tmain\nDIRTY\t1\nBRANCH\t0\t*\tmain\nBRANCH\t0\t \tfeat/v103\nBRANCH\t1\t0\torigin/main\n";
+        let parsed = parse_remote_branch_list("/home/user/project", raw);
+        assert_eq!(parsed.current.as_deref(), Some("main"));
+        assert!(parsed.dirty);
+        assert_eq!(parsed.branches.len(), 3);
+        assert!(
+            parsed
+                .branches
+                .iter()
+                .any(|b| b.name == "main" && b.current && !b.remote)
+        );
+        assert!(
+            parsed
+                .branches
+                .iter()
+                .any(|b| b.name == "feat/v103" && !b.current && !b.remote)
+        );
+        assert!(
+            parsed
+                .branches
+                .iter()
+                .any(|b| b.name == "origin/main" && !b.current && b.remote)
+        );
+    }
+
+    #[test]
+    fn remote_branch_script_quotes_spaces_and_single_quotes() {
+        let script = remote_branch_script("/home/user/it's project");
+        assert!(script.starts_with("cd '/home/user/it'\\''s project' || exit 1;"));
+        assert!(script.contains("git for-each-ref"));
+        assert!(script.contains("%09"));
+        assert!(!script.contains("BRANCH\\t"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_branch_script_emits_real_tabs_and_parses_remote_list() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-C"])
+                .arg(repo)
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Fixture"]);
+        run_git(&["config", "user.email", "fixture@example.invalid"]);
+        fs::write(repo.join("README.md"), "hello\n").expect("write");
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-q", "-m", "initial"]);
+        run_git(&["branch", "feat/wsl-live"]);
+
+        let script = remote_branch_script(&repo.display().to_string());
+        let output = Command::new("sh")
+            .args(["-lc", &script])
+            .output()
+            .expect("run branch script");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("BRANCH\t0\t*\tmain"), "stdout: {stdout}");
+        let parsed = parse_remote_branch_list(&repo.display().to_string(), &stdout);
+        assert_eq!(parsed.current.as_deref(), Some("main"));
+        assert!(
+            parsed
+                .branches
+                .iter()
+                .any(|branch| branch.name == "main" && branch.current && !branch.remote)
+        );
+        assert!(
+            parsed
+                .branches
+                .iter()
+                .any(|branch| branch.name == "feat/wsl-live" && !branch.current && !branch.remote)
+        );
+    }
+
+    #[test]
+    fn remote_git_command_builds_ssh_git_invocation() {
+        let (program, args) = remote_git_command(
+            "ssh:devbox/home/user/project",
+            &["switch", "--no-guess", "feat/v103"],
+        )
+        .expect("ssh command");
+        assert_eq!(program, "ssh");
+        assert_eq!(
+            &args[..6],
+            &[
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "--",
+                "devbox",
+            ]
+        );
+        assert!(args[6].contains("sh -lc"));
+        assert!(args[6].contains("git -C"));
+        assert!(args[6].contains("/home/user/project"));
+        assert!(args[6].contains("switch"));
+        assert!(args[6].contains("--no-guess"));
+        assert!(args[6].contains("feat/v103"));
+    }
+
+    #[test]
     fn parses_remote_browse_output() {
         let entries = parse_remote_browse_output(
-            "/home/dev/base/zeta\n\n/home/dev/base/alpha/\n/home/dev/base\n./nested\n",
-            "/home/dev/base",
+            "/home/user/base/zeta\n\n/home/user/base/alpha/\n/home/user/base\n./nested\n",
+            "/home/user/base",
         );
         assert_eq!(
             entries,
             vec![
                 RemoteDirEntry {
                     name: "alpha".to_string(),
-                    path: "/home/dev/base/alpha".to_string(),
+                    path: "/home/user/base/alpha".to_string(),
                     kind: "dir",
                 },
                 RemoteDirEntry {
                     name: "nested".to_string(),
-                    path: "/home/dev/base/nested".to_string(),
+                    path: "/home/user/base/nested".to_string(),
                     kind: "dir",
                 },
                 RemoteDirEntry {
                     name: "zeta".to_string(),
-                    path: "/home/dev/base/zeta".to_string(),
+                    path: "/home/user/base/zeta".to_string(),
                     kind: "dir",
                 },
             ]
         );
-        assert!(parse_remote_browse_output("", "/home/dev").is_empty());
+        assert!(parse_remote_browse_output("", "/home/user").is_empty());
     }
 
     #[test]
     fn remote_browse_helpers_build_batchmode_commands() {
         assert_eq!(
-            remote_browse_script("/home/dev"),
-            "find '/home/dev' -maxdepth 1 -mindepth 1 -type d"
+            remote_browse_script("/home/user"),
+            "find '/home/user' -maxdepth 1 -mindepth 1 -type d"
         );
         assert_eq!(
-            wsl_browse_args("Ubuntu", "/home/dev"),
+            wsl_browse_args("Ubuntu", "/home/user"),
             vec![
                 "-d",
                 "Ubuntu",
                 "--",
                 "sh",
                 "-lc",
-                "find '/home/dev' -maxdepth 1 -mindepth 1 -type d"
+                "find '/home/user' -maxdepth 1 -mindepth 1 -type d"
             ]
         );
         assert_eq!(
@@ -1200,9 +1560,12 @@ mod tests {
                 "sh -lc 'find '\\''/srv'\\'' -maxdepth 1 -mindepth 1 -type d'"
             ]
         );
-        assert_eq!(normalize_remote_base("/home/dev/"), "/home/dev");
+        assert_eq!(normalize_remote_base("/home/user/"), "/home/user");
         assert_eq!(normalize_remote_base("/"), "/");
-        assert_eq!(posix_parent("/home/dev/proj").as_deref(), Some("/home/dev"));
+        assert_eq!(
+            posix_parent("/home/user/proj").as_deref(),
+            Some("/home/user")
+        );
         assert_eq!(posix_parent("/home").as_deref(), Some("/"));
         assert_eq!(posix_parent("/"), None);
     }
@@ -1210,12 +1573,12 @@ mod tests {
     #[test]
     fn parses_workspace_uris_and_normalizes_remote_paths() {
         assert_eq!(
-            parse_wsl_uri("wsl://fcode-dev/home/dev/work/fcode"),
-            Some(("fcode-dev".to_string(), "/home/dev/work/fcode".to_string()))
+            parse_wsl_uri("wsl://fcode-dev/home/user/work/fcode"),
+            Some(("fcode-dev".to_string(), "/home/user/work/fcode".to_string()))
         );
         assert_eq!(
-            parse_wsl_uri(r"\\wsl.localhost\Ubuntu\home\dev"),
-            Some(("Ubuntu".to_string(), "/home/dev".to_string()))
+            parse_wsl_uri(r"\\wsl.localhost\Ubuntu\home\user"),
+            Some(("Ubuntu".to_string(), "/home/user".to_string()))
         );
         assert_eq!(
             parse_wsl_uri("wsl:fcode-dev"),
@@ -1226,21 +1589,21 @@ mod tests {
             Some(("prod".to_string(), "/srv/app".to_string()))
         );
         assert_eq!(
-            environment_id_for_path("wsl://fcode-dev/home/dev"),
+            environment_id_for_path("wsl://fcode-dev/home/user"),
             "wsl:fcode-dev"
         );
         assert_eq!(environment_id_for_path("ssh://prod/srv/app"), "ssh:prod");
-        assert_eq!(environment_id_for_path("/home/dev/project"), "local");
+        assert_eq!(environment_id_for_path("/home/user/project"), "local");
         assert_eq!(
-            normalize_remote_posix_path("wsl:fcode-dev", "wsl://fcode-dev/home/dev/work/fcode"),
-            "/home/dev/work/fcode"
+            normalize_remote_posix_path("wsl:fcode-dev", "wsl://fcode-dev/home/user/work/fcode"),
+            "/home/user/work/fcode"
         );
         assert_eq!(
             normalize_remote_posix_path(
                 "wsl:fcode-dev",
-                r"\\?\UNC\wsl.localhost\fcode-dev\home\dev"
+                r"\\?\UNC\wsl.localhost\fcode-dev\home\user"
             ),
-            "/home/dev"
+            "/home/user"
         );
         assert_eq!(
             normalize_remote_posix_path("ssh:prod", "ssh://prod/srv/app"),

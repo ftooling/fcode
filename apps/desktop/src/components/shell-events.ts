@@ -9,7 +9,8 @@ import { bindChatInteractions } from "./chat";
 import { closeCommandPalette, openCommandPalette, renderCommandPalette, runPaletteSelection } from "./command-palette";
 import { bindContextMenus, openProjectContextMenu, openSessionContextMenu } from "./context-menus";
 import { renderModelMenuMarkup } from "./composer";
-import { bindModalInteractions, handleSharedFormSubmit, handleSharedShellAction, openWizardDialog, renderInspectorView } from "./inspector-and-admin";
+import { bindModalInteractions, handleSharedFormSubmit, handleSharedShellAction, openUpdaterModalDialog, openWizardDialog, renderInspectorView } from "./inspector-and-admin";
+import { openReleaseNotesModal } from "./updater-modal";
 import { applyMcpAuthVisibility, openConfigTarget, openRawConfigModal, selectMcpTab } from "./raw-config";
 import { closeModal, showCloneRepoModal, showConfirmModal, showManualPathModal, showModal, showNewWorktreeModal, showRenameSessionModal, showSwarmModal } from "./modals";
 import { switchTerminalTab, toggleTerminal } from "./terminal";
@@ -20,9 +21,11 @@ import { t } from "../i18n";
 import { cleanSessionTitle, displayWorkspacePath, escapeHtml, type Json } from "../lib/format";
 import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
 import { bindGlobalKeymap } from "../shortcuts/keymap";
-import { applyUpdate, fetchEnvironments, fetchUpdateStatus, loadExtensions, loadMemory, loadProvidersManage, loadTelemetrySummary, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, renameSession, resolveApproval, revertEdit, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
+import { activeRepoCwd, applyUpdate, fetchEnvironments, fetchGitBranches, fetchSystemInfo, fetchUpdateStatus, fetchWorkspaceRepos, loadExtensions, loadMemory, loadProvidersManage, loadTelemetrySummary, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, renameSession, resolveApproval, revertEdit, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchGitBranch, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
+import { copySystemInfo, systemInfoMarkdown } from "../state/actions-settings";
+import { openExternalUrl } from "../api/client";
 import { collapsedProjects, state, togglePinnedWorkspace } from "../state/store";
-import { PERMISSION_MODES, SETTINGS_SECTIONS, type PermissionMode, type ReasoningEffort, type SettingsSection } from "../state/types";
+import { PERMISSION_MODES, REASONING_EFFORTS, SETTINGS_SECTIONS, type PermissionMode, type ReasoningEffort, type SettingsSection } from "../state/types";
 import { $, applyTheme, renderArtifactsDrawer, renderChat, renderModeMenu, renderModelButton, renderSidePanel, renderUpdatePill, renderWorkspaceTabs, setInspector, toast } from "./shell-chrome";
 import { bindComposerEvents } from "./shell-composer";
 import { closeAllFloatingSurfaces, closeFloatingSurface, openFloatingSurface } from "../ui/floating";
@@ -55,12 +58,87 @@ function cyclePermission(): void {
   applyPermissionMode(modes[(modes.indexOf(state.permissionMode) + 1) % modes.length]);
   toast(`permission · ${state.permissionMode}`);
 }
-function cycleReasoning(): void {
-  const efforts: ReasoningEffort[] = ["low", "medium", "high", "max", "ultra"];
-  state.reasoning = efforts[(efforts.indexOf(state.reasoning) + 1) % efforts.length];
+function applyReasoning(effort: ReasoningEffort): void {
+  state.reasoning = effort;
   localStorage.setItem("fcode-reasoning", state.reasoning);
   if (state.session) void switchModel(state.model);
-  toast(`effort · ${state.reasoning}`); renderChat();
+  const pill = document.querySelector<HTMLElement>("#reasoning-pill");
+  pill?.setAttribute("aria-expanded", "false");
+  toast(`effort · ${state.reasoning}`);
+  renderChat();
+}
+function cycleReasoning(): void {
+  const efforts: ReasoningEffort[] = [...REASONING_EFFORTS];
+  applyReasoning(efforts[(efforts.indexOf(state.reasoning) + 1) % efforts.length]!);
+}
+function closeReasoningMenu(focusPill = false): void {
+  const menu = document.querySelector<HTMLElement>("#reasoning-menu");
+  if (menu) closeFloatingSurface(menu, false);
+  document.querySelector("#reasoning-pill")?.setAttribute("aria-expanded", "false");
+  if (focusPill) document.querySelector<HTMLElement>("#reasoning-pill")?.focus();
+}
+function renderReasoningMenu(): void {
+  const menu = document.querySelector<HTMLElement>("#reasoning-menu");
+  if (!menu) return;
+  menu.innerHTML = `<div class="popover-title">${escapeHtml(t("reasoning.title"))}</div>${REASONING_EFFORTS.map((effort) => {
+    const active = state.reasoning === effort;
+    return `<button type="button" class="mode-option reasoning-option ${active ? "active" : ""}" data-reasoning-option="${effort}" data-effort="${effort}" role="menuitemradio" aria-checked="${active}"><span class="mode-option-copy"><strong>${escapeHtml(t(`model.effort.${effort}`))}</strong><small>${escapeHtml(t(`reasoning.${effort}.desc`))}</small></span><span class="mode-option-mark" aria-hidden="true">${active ? "✓" : ""}</span></button>`;
+  }).join("")}`;
+}
+function openReasoningMenu(): void {
+  const menu = document.querySelector<HTMLElement>("#reasoning-menu");
+  const anchor = document.querySelector<HTMLElement>("#reasoning-pill");
+  if (!menu || !anchor) return;
+  renderReasoningMenu();
+  menu.hidden = false;
+  anchor.setAttribute("aria-expanded", "true");
+  openFloatingSurface({
+    anchor,
+    surface: menu,
+    placement: "top-start",
+    margin: 8,
+    maxHeight: 320,
+    onClose: () => {
+      menu.hidden = true;
+      anchor.setAttribute("aria-expanded", "false");
+    },
+  });
+  menu.querySelector<HTMLElement>(".reasoning-option.active")?.focus();
+}
+function bindReasoningPicker(): void {
+  const anchor = document.querySelector<HTMLElement>("#reasoning-pill");
+  const menu = document.querySelector<HTMLElement>("#reasoning-menu");
+  if (!anchor || !menu) return;
+  anchor.addEventListener("click", () => {
+    if (!menu.hidden) closeReasoningMenu(true);
+    else openReasoningMenu();
+  });
+  anchor.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowDown" && event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    openReasoningMenu();
+  });
+  menu.addEventListener("click", (event) => {
+    const option = (event.target as HTMLElement).closest<HTMLElement>("[data-reasoning-option]")?.dataset.reasoningOption;
+    if (!option || !(REASONING_EFFORTS as readonly string[]).includes(option)) return;
+    applyReasoning(option as ReasoningEffort);
+    closeReasoningMenu(true);
+  });
+  menu.addEventListener("keydown", (event) => {
+    const options = [...document.querySelectorAll<HTMLButtonElement>("#reasoning-menu [data-reasoning-option]")];
+    if (options.length === 0) return;
+    const index = options.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      options[event.key === "ArrowDown" ? (index + 1) % options.length : (index - 1 + options.length) % options.length]?.focus();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      (document.activeElement as HTMLElement | null)?.click();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closeReasoningMenu(true);
+    }
+  });
 }
 function toggleSidebar(): void {
   const app = $("#app"); app.classList.toggle("sidebar-collapsed");
@@ -85,36 +163,187 @@ function bindModePicker(): void {
     else if (event.key === "Escape") { event.preventDefault(); closeModeMenu(true); }
   });
 }
+function closeRepoMenu(anchor?: HTMLElement | null): void {
+  const menu = document.querySelector<HTMLElement>("#repo-menu");
+  if (menu) {
+    menu.hidden = true;
+    closeFloatingSurface(menu, false);
+  }
+  closeAllFloatingSurfaces();
+  anchor?.focus();
+}
+
+function openCreateBranchDialog(cwd: string, dirty: boolean): void {
+  showModal(`<h2>${escapeHtml(t("repos.createBranch"))}</h2>
+    <p>${escapeHtml(t("repos.branchPickerHint"))}</p>
+    <form id="create-branch-form">
+      <label for="new-branch-name">${escapeHtml(t("repos.createBranchPrompt"))}</label>
+      <input id="new-branch-name" name="branch" type="text" placeholder="feat/my-change" autocomplete="off" spellcheck="false" />
+      <p class="form-error" id="create-branch-error" role="alert"></p>
+      <div class="modal-actions">
+        <button type="button" class="ghost-button" data-close-modal="1">${escapeHtml(t("common.cancel"))}</button>
+        <button type="submit" class="primary-button">${escapeHtml(t("repos.createBranchAction"))}</button>
+      </div>
+    </form>`);
+  const form = document.querySelector<HTMLFormElement>("#create-branch-form");
+  if (!form) return;
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const input = form.querySelector<HTMLInputElement>("#new-branch-name");
+    const errorEl = form.querySelector<HTMLElement>("#create-branch-error");
+    const name = input?.value.trim() ?? "";
+    if (!name || name.startsWith("-") || /[\s\\~^:?*[\]@]|\.\.|\/\/|^\/|\/$/.test(name)) {
+      if (errorEl) errorEl.textContent = t("repos.switchFailed", { error: name || "empty" });
+      input?.focus();
+      return;
+    }
+    closeModal();
+    const run = async () => {
+      const result = await switchGitBranch(name, { create: true, cwd });
+      if (result) await fetchWorkspaceRepos(state.cwd);
+    };
+    if (dirty) {
+      showConfirmModal({
+        title: t("repos.dirtyWarningTitle"),
+        message: t("repos.dirtyWarningMessage"),
+        confirmLabel: t("repos.createBranchAction"),
+        onConfirm: run,
+      });
+    } else {
+      void run();
+    }
+  });
+}
+
+async function openRepoPicker(anchor: HTMLElement, placement: "bottom-start" | "top-start"): Promise<void> {
+  const menu = document.querySelector<HTMLElement>("#repo-menu");
+  if (!menu) return;
+  if (!menu.hidden) {
+    closeRepoMenu(anchor);
+    return;
+  }
+  const repos = state.discoveredRepos;
+  if (repos.length === 0) {
+    toast(t("repos.noBranches"));
+    return;
+  }
+  const multi = repos.length > 1;
+  const selected = repos.find((repo) => String(repo.path) === state.selectedRepoPath) ?? repos.find((repo) => repo.is_root) ?? repos[0]!;
+  const repoPath = multi ? String(selected.path) : activeRepoCwd();
+  menu.hidden = false;
+  menu.innerHTML = `<div class="picker-empty" role="status">${escapeHtml(t("repos.loading"))}</div>`;
+  openFloatingSurface({
+    anchor,
+    surface: menu,
+    placement,
+    margin: 8,
+    maxHeight: 380,
+    onClose: () => { menu.hidden = true; },
+  });
+  const branches = await fetchGitBranches(repoPath);
+  if (menu.hidden) return;
+  const items: Array<{
+    id: string;
+    label: string;
+    subtitle?: string;
+    badge?: string;
+    badgeTone?: "ready" | "dirty" | "clean" | "neutral";
+    section?: string;
+    active?: boolean;
+    meta?: Record<string, string>;
+  }> = [];
+  if (multi) {
+    for (const repo of repos) {
+      items.push({
+        id: `repo:${repo.path}`,
+        label: repo.name,
+        subtitle: displayWorkspacePath(repo.relative_path || repo.path),
+        badge: repo.branch || state.branch || "main",
+        badgeTone: repo.dirty ? "dirty" : "clean",
+        section: t("repos.repositories"),
+        active: String(repo.path) === String(selected.path),
+        meta: { kind: "repo", path: String(repo.path) },
+      });
+    }
+  }
+  if (branches) {
+    const branchSection = multi ? `${t("repos.branches")} · ${selected.name}` : t("repos.branches");
+    for (const branch of branches.branches.filter((entry) => !entry.remote || entry.current)) {
+      items.push({
+        id: `branch:${branch.name}`,
+        label: branch.name,
+        subtitle: branch.remote ? t("repos.remoteBranch") : (branch.current ? t("repos.currentBranch") : undefined),
+        badge: branch.current ? t("repos.currentBranch") : undefined,
+        badgeTone: branch.current ? "ready" : "neutral",
+        section: branchSection,
+        active: branch.current,
+        meta: {
+          kind: "branch",
+          cwd: repoPath,
+          branch: branch.name,
+          current: branch.current ? "1" : "0",
+          dirty: branches.dirty ? "1" : "0",
+        },
+      });
+    }
+  }
+  items.push({
+    id: "__new_branch__",
+    label: t("repos.createBranch"),
+    subtitle: t("repos.branchPickerHint"),
+    badge: "+",
+    badgeTone: "neutral",
+    section: multi ? `${t("repos.branches")} · ${selected.name}` : t("repos.branches"),
+    meta: { kind: "new_branch", cwd: repoPath, dirty: branches?.dirty ? "1" : "0" },
+  });
+  mountSearchablePicker(menu, {
+    title: multi ? t("repos.repositoriesAndBranches") : t("repos.switchBranch"),
+    searchPlaceholder: multi ? t("repos.searchRepos") : t("repos.searchBranches"),
+    emptyText: t("repos.noBranches"),
+    items,
+    onSelect: (item) => {
+      const kind = item.meta?.kind ?? "";
+      if (kind === "repo") {
+        const path = item.meta?.path ?? item.id.replace(/^repo:/, "");
+        selectRepo(path);
+        closeAllFloatingSurfaces();
+        menu.hidden = true;
+        renderChat();
+        void openRepoPicker(anchor, placement);
+        return;
+      }
+      const cwd = item.meta?.cwd ?? repoPath;
+      const dirty = item.meta?.dirty === "1";
+      closeRepoMenu(anchor);
+      if (kind === "new_branch") {
+        openCreateBranchDialog(cwd, dirty);
+        return;
+      }
+      const branch = item.meta?.branch ?? item.id.replace(/^branch:/, "");
+      if (!branch || item.meta?.current === "1") return;
+      const run = async () => {
+        const result = await switchGitBranch(branch, { cwd });
+        if (result) await fetchWorkspaceRepos(state.cwd);
+      };
+      if (dirty) {
+        showConfirmModal({
+          title: t("repos.dirtyWarningTitle"),
+          message: t("repos.dirtyWarningMessage"),
+          confirmLabel: t("repos.switchBranch"),
+          onConfirm: run,
+        });
+      } else {
+        void run();
+      }
+    },
+    onEscape: () => closeRepoMenu(anchor),
+  });
+  menu.querySelector<HTMLInputElement>("[data-picker-search]")?.focus();
+}
+
 function bindRepoPicker(): void {
   const toggle = (anchor: HTMLElement, placement: "bottom-start" | "top-start") => {
-    if (state.discoveredRepos.length === 0) { openDiff(); return; }
-    const menu = $("#repo-menu");
-    if (!menu.hidden) { closeFloatingSurface(menu, false); return; }
-    const repos = state.discoveredRepos;
-    const selected = repos.find((repo) => repo.path === state.selectedRepoPath) ?? repos.find((repo) => repo.is_root) ?? repos[0];
-    mountSearchablePicker(menu, {
-      title: t("repos.switchRepo"),
-      searchPlaceholder: "Search repositories…",
-      items: repos.map((repo) => ({
-        id: repo.path,
-        label: repo.name,
-        subtitle: `${repo.relative_path || repo.path} · ${repo.branch || state.branch || "main"}`,
-        badge: t(repo.dirty ? "repos.dirty" : "repos.clean"),
-        badgeTone: repo.dirty ? "dirty" : "clean",
-        active: repo.path === selected?.path,
-        meta: { path: repo.path },
-      })),
-      onSelect: (item) => {
-        selectRepo(item.id);
-        menu.hidden = true;
-        closeAllFloatingSurfaces();
-        renderChat();
-      },
-      onEscape: () => { menu.hidden = true; closeAllFloatingSurfaces(); anchor.focus(); },
-    });
-    menu.hidden = false;
-    openFloatingSurface({ anchor, surface: menu, placement, margin: 8, onClose: () => { menu.hidden = true; } });
-    menu.querySelector<HTMLInputElement>("[data-picker-search]")?.focus();
+    void openRepoPicker(anchor, placement);
   };
   document.querySelector("#branch")?.addEventListener("click", (e) => toggle(e.currentTarget as HTMLElement, "bottom-start"));
   document.querySelector("#deck-branch")?.addEventListener("click", (e) => toggle(e.currentTarget as HTMLElement, "top-start"));
@@ -435,6 +664,14 @@ function bindInspectorChrome(): void {
   });
 }
 function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
+  document.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement | null;
+    const link = target?.closest?.<HTMLAnchorElement>("a[data-external-link], a[href^='http']");
+    if (link && (link.target === "_blank" || link.hasAttribute("data-external-link"))) {
+      event.preventDefault();
+      void openExternalUrl(link.href || link.getAttribute("href") || "");
+    }
+  });
   const updatePill = document.querySelector<HTMLButtonElement>("#update-pill");
   updatePill?.addEventListener("click", async () => {
     if (state.updateReady) {
@@ -455,7 +692,7 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
     renderUpdatePill();
   });
   $("#sidebar-toggle").addEventListener("click", toggleSidebar);
-  $("#reasoning-pill").addEventListener("click", cycleReasoning);
+  bindReasoningPicker();
   $("#theme-toggle").addEventListener("click", () => {
     state.theme = state.theme === "dark" ? "light" : state.theme === "light" ? "system" : "dark";
     applyTheme(); void patchSettings({ theme: state.theme }); toast(`theme · ${state.theme}`);
@@ -626,6 +863,7 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
     if (tabBtn && SETTINGS_SECTIONS.includes(tabBtn as SettingsSection)) {
       state.settingsSection = tabBtn as SettingsSection;
       if (tabBtn === "telemetry") await loadTelemetrySummary();
+      if (tabBtn === "about") await fetchSystemInfo();
       if (tabBtn === "plugins" || tabBtn === "skills") await loadExtensions();
       if (tabBtn === "providers") await loadProvidersManage();
       rerenderActive();
@@ -640,8 +878,8 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
       const pid = actionEl?.dataset.providerId ?? "";
       if (pid) {
         showConfirmModal({
-          title: t("common.delete"),
-          message: `Delete provider "${pid}" and its stored keys? This cannot be undone.`,
+          title: t("wizard.deleteConfirmTitle"),
+          message: t("wizard.deleteConfirmMessage", { provider: pid }),
           confirmLabel: t("common.delete"),
           onError: (err) => toast(String(err)),
           onConfirm: async () => {
@@ -649,9 +887,51 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
             await refreshCatalog();
             await loadProvidersManage();
             rerenderActive();
+            toast(t("wizard.deleted"));
           },
         });
       }
+      return;
+    }
+    if (action === "about-copy-system-info") {
+      await fetchSystemInfo();
+      const copied = await copySystemInfo();
+      toast(copied ? t("settings.aboutCopied") : t("settings.aboutCopyFailed"));
+      rerenderActive();
+      return;
+    }
+    if (action === "about-release-notes") {
+      await fetchUpdateStatus(false);
+      openReleaseNotesModal(state.updateStatus ?? undefined);
+      return;
+    }
+    if (action === "about-report-bug") {
+      await fetchSystemInfo();
+      try {
+        const res = await apiPost<Json>("/api/v1/telemetry/bug-report", {
+          title: `Bug report: fcode v${String((state.systemInfo as any)?.version ?? state.version).replace(/^v/i, "")}`,
+          notes: systemInfoMarkdown(),
+        });
+        const githubUrl = String(res.github_url ?? "");
+        if (githubUrl) {
+          await openExternalUrl(githubUrl);
+          toast(t("settings.aboutReportOpened"));
+        } else {
+          toast(t("settings.aboutReportFailed"));
+        }
+      } catch {
+        toast(t("settings.aboutReportFailed"));
+      }
+      return;
+    }
+    if (action === "about-check-updates") {
+      await fetchUpdateStatus(true);
+      openUpdaterModalDialog();
+      return;
+    }
+    if (target.closest("[data-update-notes]")) {
+      await fetchUpdateStatus(false);
+      openReleaseNotesModal(state.updateStatus ?? undefined);
       return;
     }
     if (target.closest("[data-update-check]")) {
@@ -683,6 +963,11 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
     }
     if (action === "open-automations" || action === "open-automations-studio") {
       showShellView("automations");
+      return;
+    }
+    if (action === "close-automations-studio") {
+      state.automationDraft = null;
+      rerenderActive();
       return;
     }
     if (action === "open-importer-modal") {
@@ -784,6 +1069,20 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
         const checked = (target as HTMLInputElement).checked;
         state.diagnosticsEnabled = checked;
         await updateDiagnostics(checked);
+        return;
+      }
+      if (target.matches("[data-setting='crash_reports_enabled']")) {
+        const checked = (target as HTMLInputElement).checked;
+        const previous = state.crashReportsEnabled;
+        state.crashReportsEnabled = checked;
+        const saved = await patchSettings({ crash_reports_enabled: checked });
+        if (!saved) {
+          state.crashReportsEnabled = previous;
+          toast(t("error.saveFailed", { name: t("settings.section.privacy") }));
+        } else {
+          toast(t("toast.settingsSaved"));
+        }
+        rerenderActive();
         return;
       }
       if (target.matches("[data-setting='mascot_enabled']")) {

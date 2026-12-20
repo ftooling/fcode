@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 //
-// Loopback-only mock GitHub Releases API used by the Windows v1.0.2 live
-// updater test to prove future v1.0.2 -> v1.0.3 updates detect, download,
+// Loopback-only mock GitHub Releases API used by the Windows v1.0.3 live
+// updater test to prove future v1.0.3 -> v1.0.4 updates detect, download,
 // and SHA-256 verify cleanly without touching real releases.
 
 const { createHash } = require("node:crypto");
@@ -11,8 +11,8 @@ const { createServer } = require("node:http");
 
 const portFile = process.argv[2] || "C:/fcode-runtime/update-mock.port";
 const hitsFile = process.argv[3] || "C:/fcode-runtime/update-mock.hits.log";
-const assetName = "fcode_1.0.3_x64-setup.exe";
-const payload = Buffer.from("mock fcode 1.0.3 installer payload\n", "utf8");
+const assetName = "fcode_1.0.4_x64-setup.exe";
+const payload = Buffer.from("mock fcode 1.0.4 installer payload\n", "utf8");
 const checksum = createHash("sha256").update(payload).digest("hex");
 
 writeFileSync(hitsFile, "", "utf8");
@@ -23,10 +23,10 @@ const server = createServer((request, response) => {
   const base = `http://127.0.0.1:${server.address().port}`;
   if (url.pathname === "/repos/ftooling/fcode/releases/latest") {
     const body = JSON.stringify({
-      tag_name: "v1.0.3",
-      name: "fcode v1.0.3",
-      html_url: "https://example.invalid/ftooling/fcode/releases/tag/v1.0.3",
-      body: "Mock update used to verify the v1.0.2 update pill and checksum flow.",
+      tag_name: "v1.0.4",
+      name: "fcode v1.0.4",
+      html_url: "https://example.invalid/ftooling/fcode/releases/tag/v1.0.4",
+      body: "Mock update used to verify the v1.0.3 update pill and checksum flow.",
       assets: [
         {
           name: "SHA256SUMS",

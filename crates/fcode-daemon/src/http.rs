@@ -300,7 +300,7 @@ fn origin_is_allowed(origin: &str) -> bool {
 /// OpenAPI document.
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "fcode daemon API", version = "1.0.2"),
+    info(title = "fcode daemon API", version = env!("CARGO_PKG_VERSION")),
     paths(
         health,
         list_sessions,
@@ -402,6 +402,15 @@ async fn create_session(
     let env_key = environment_id.as_deref().unwrap_or("local");
     if let Ok(scope) = crate::dispatcher::workspace_scope(env_key, &started.summary.cwd) {
         state.authorize_workspace(env_key, &scope);
+    }
+    if crate::posthog::is_egress_allowed_from_env(
+        &fcode_provider::config_store::load_settings().unwrap_or_default(),
+    ) {
+        tokio::spawn(crate::posthog::capture_event(
+            "session_created",
+            "daemon",
+            json!({ "app_mode": "daemon" }),
+        ));
     }
     Ok(Json(json!({
         "session": started.summary,

@@ -21,7 +21,7 @@ const structuredData = {
       description,
       url: `${site}/`,
       downloadUrl: `${site}/getting-started`,
-      softwareVersion: '1.0.2',
+      softwareVersion: '1.0.3',
       license: 'https://www.gnu.org/licenses/agpl-3.0.html',
       offers: {
         '@type': 'Offer',
@@ -97,11 +97,12 @@ export default defineConfig({
           { text: 'Extensions', link: '/extensions' },
           { text: 'Memory', link: '/memory' },
           { text: 'Security', link: '/security' },
+          { text: 'Privacy', link: '/privacy' },
           { text: 'Benchmarks', link: '/benchmarks' },
           { text: 'Open Standards', link: '/standards' },
         ],
       },
-      { text: 'v1.0.2', link: 'https://github.com/ftooling/fcode/releases' },
+      { text: 'v1.0.3', link: 'https://github.com/ftooling/fcode/releases' },
     ],
     sidebar: {
       '/': [
@@ -131,6 +132,7 @@ export default defineConfig({
             { text: 'Extensions: MCP, Plugins, Skills', link: '/extensions' },
             { text: 'Memory', link: '/memory' },
             { text: 'Security Model', link: '/security' },
+            { text: 'Privacy Policy', link: '/privacy' },
           ],
         },
         {

@@ -46,6 +46,7 @@ import { displayWorkspacePath, sessionDisplayTitle, workspaceName } from "./lib/
 import {
   applyUpdate,
   fetchEnvironments,
+  fetchSystemInfo,
   fetchUpdateStatus,
   fetchWorkspaceRepos,
   loadEvents,
@@ -127,7 +128,7 @@ async function boot(): Promise<void> {
       if (view === "mcp") void refreshMcp().then(guardRender);
       if (view === "plugins") void loadExtensions().then(guardRender);
       if (view === "models") void refreshCatalog().then(guardRender);
-      if (view === "settings") void loadProvidersManage().then(loadTelemetrySummary).then(guardRender);
+      if (view === "settings") void loadProvidersManage().then(loadTelemetrySummary).then(fetchSystemInfo).then(guardRender);
       if (view === "memory") void loadMemory().then(guardRender);
     }
     shell.show(view);
@@ -173,7 +174,7 @@ async function boot(): Promise<void> {
       id: "settings-hub",
       title: t("settings.title"),
       hint: "Ctrl+,",
-      run: () => loadProvidersManage().then(loadTelemetrySummary).then(openSettingsHubDialog),
+      run: () => loadProvidersManage().then(loadTelemetrySummary).then(fetchSystemInfo).then(openSettingsHubDialog),
     },
     {
       id: "import",
@@ -250,7 +251,7 @@ async function boot(): Promise<void> {
     state.cwd = String(info.cwd ?? "");
     state.branch = String(info.branch ?? "main");
     state.daemon = String(info.daemon ?? "");
-    state.version = String(info.version ?? "1.0.2");
+    state.version = String(info.version ?? "1.0.3");
     $("#workspace-name").textContent = workspaceName(state.cwd) || t("sidebar.chooseFolder");
     $("#workspace-path").textContent = state.cwd ? displayWorkspacePath(state.cwd) : "";
     $("#branch").textContent = state.branch;

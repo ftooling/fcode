@@ -3,9 +3,9 @@
 
 //! Modal overlay manager, focus restoration, and workspace/swarm/help dialogs.
 
-import { apiPost } from "../api/client";
+import { cloneRepoDesktop, createWorktreeDesktop, isTauri } from "../api/client";
 import { t } from "../i18n";
-import { escapeHtml, type Json } from "../lib/format";
+import { escapeHtml } from "../lib/format";
 import { closeManagedLayer, ensureManagedLayer } from "../ui/overlay";
 import { state } from "../state/store";
 
@@ -119,22 +119,41 @@ export function showModal(html: string, wide = false): void {
  * the copy). Same-dialog navigation and data refreshes use this instead;
  * genuinely new dialogs keep using `showModal`/`ensureNestedModal`.
  */
+function stableFocusSelector(node: Element | null): string | null {
+  if (!(node instanceof HTMLElement)) return null;
+  for (const attr of ["data-setting", "data-settings", "data-action", "data-tab", "data-set-locale"]) {
+    const value = node.getAttribute(attr);
+    if (value) {
+      const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      return `[${attr}="${escaped}"]`;
+    }
+  }
+  if (node.id) return `#${node.id.replace(/[^A-Za-z0-9_-]/g, "\\$&")}`;
+  return null;
+}
+
 export function refreshModal(html: string, wide = false): boolean {
   const nested = document.querySelector<HTMLElement>("#modal-nested");
   const activeCard = nested && !nested.hidden
     ? nested.querySelector<HTMLElement>("#modal-nested-card")
     : null;
   if (activeCard) {
-    const keepFocus = activeCard.contains(document.activeElement);
-    renderModalCard(activeCard, html, wide, closeNestedModal, !keepFocus);
+    const selector = activeCard.contains(document.activeElement)
+      ? stableFocusSelector(document.activeElement)
+      : null;
+    renderModalCard(activeCard, html, wide, closeNestedModal, !selector);
+    if (selector) activeCard.querySelector<HTMLElement>(selector)?.focus();
     return true;
   }
   const baseModal = document.querySelector<HTMLElement>("#modal");
   if (!baseModal || baseModal.hidden) return false;
   const card = document.querySelector<HTMLElement>("#modal-card");
   if (!card) return false;
-  const keepFocus = card.contains(document.activeElement);
-  renderModalCard(card, html, wide, closeModal, !keepFocus);
+  const selector = card.contains(document.activeElement)
+    ? stableFocusSelector(document.activeElement)
+    : null;
+  renderModalCard(card, html, wide, closeModal, !selector);
+  if (selector) card.querySelector<HTMLElement>(selector)?.focus();
   return true;
 }
 
@@ -321,9 +340,14 @@ export function showCloneRepoModal(
     const dest = ($("#clone-dest") as HTMLInputElement).value.trim();
     if (!url || !dest) return;
     try {
-      const res = await apiPost<Json>("/api/v1/workspaces/clone", { url, path: dest });
+      if (!isTauri()) throw new Error(t("modal.cloneDesktopOnly"));
+      const cleaned = dest.replace(/[\\/]+$/, "");
+      const index = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
+      const parent = index > 0 ? cleaned.slice(0, index) : state.cwd;
+      const name = index >= 0 ? cleaned.slice(index + 1) : cleaned;
+      const cloned = await cloneRepoDesktop(url, parent || state.cwd, name);
       closeModal();
-      await onOpen(String(res.path ?? dest));
+      await onOpen(String(cloned || dest));
       onNotify(t("modal.cloned"));
     } catch (error) {
       onNotify(t("modal.cloneFailed", { error: String(error) }));
@@ -354,9 +378,10 @@ export function showNewWorktreeModal(
     const path = ($("#worktree-path") as HTMLInputElement).value.trim();
     if (!branch || !path) return;
     try {
-      const res = await apiPost<Json>("/api/v1/workspaces/worktree", { cwd: state.cwd, branch, path });
+      if (!isTauri()) throw new Error(t("modal.worktreeDesktopOnly"));
+      const created = await createWorktreeDesktop(state.cwd, branch, path);
       closeModal();
-      await onOpen(String(res.path ?? path));
+      await onOpen(String(created || path));
       onNotify(t("modal.worktreeReady", { branch }));
     } catch (error) {
       onNotify(t("modal.worktreeFailed", { error: String(error) }));

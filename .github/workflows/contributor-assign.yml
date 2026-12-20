@@ -1,0 +1,61 @@
+name: Contributor assign
+
+on:
+  # Safe here: comment bodies are passed through env vars and never evaluated
+  # as shell code; only eligible labeled issues can be self-assigned.
+  issue_comment: # zizmor: ignore[dangerous-triggers]
+    types: [created]
+
+permissions: {}
+
+jobs:
+  assign:
+    name: Safe /assign command
+    if: github.event.issue.pull_request == null
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Assign issue to contributor when eligible
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          COMMENTER_TYPE: ${{ github.event.comment.user.type }}
+        run: |
+          set -euo pipefail
+          body="$(printf '%s' "${COMMENT_BODY}" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          if [ "${body}" != "/assign" ]; then
+            exit 0
+          fi
+          if [ "${COMMENTER_TYPE:-}" = "Bot" ]; then
+            exit 0
+          fi
+          issue_json="$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}")"
+          state="$(jq -r '.state // "unknown"' <<<"${issue_json}")"
+          if [ "${state}" != "open" ]; then
+            exit 0
+          fi
+          labels="$(jq -r '[.labels[].name] | join(",")' <<<"${issue_json}")"
+          if ! grep -Eq '(^|,)(good first issue|help wanted)(,|$)' <<<"${labels}"; then
+            gh issue comment "${ISSUE_NUMBER}" --body "Thanks for offering to help. This issue is not currently labeled \`good first issue\` or \`help wanted\`; a maintainer can apply one of those labels if it is open for contribution." >/dev/null 2>&1 || true
+            exit 0
+          fi
+          assignees="$(jq -r '[.assignees[].login] | join(",")' <<<"${issue_json}")"
+          if [ -n "${assignees}" ]; then
+            gh issue comment "${ISSUE_NUMBER}" --body "This issue is already assigned to @${assignees}. Please pick another open issue with \`help wanted\` or \`good first issue\`." >/dev/null 2>&1 || true
+            exit 0
+          fi
+          query="repo:${GH_REPO} is:issue is:open assignee:${COMMENTER}"
+          encoded="$(jq -rn --arg q "${query}" '$q|@uri')"
+          active="$(gh api "search/issues?q=${encoded}" --jq '.total_count // 0' 2>/dev/null || echo 0)"
+          if [ "${active}" -ge 2 ]; then
+            gh issue comment "${ISSUE_NUMBER}" --body "You already have ${active} open assigned issues. Please finish or hand those back before claiming another one." >/dev/null 2>&1 || true
+            exit 0
+          fi
+          gh issue edit "${ISSUE_NUMBER}" --add-assignee "${COMMENTER}" >/dev/null 2>&1 || true
+          gh issue comment "${ISSUE_NUMBER}" --body "Assigned to @${COMMENTER}. Welcome aboard. Read \`CONTRIBUTING.md\`, open a PR that references this issue, and run \`just ci\` before requesting review." >/dev/null 2>&1 || true

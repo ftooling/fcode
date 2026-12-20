@@ -19,7 +19,7 @@ use fcode_core::{
     PromptImage,
 };
 use fcode_provider::config_store::{
-    ProvidersDocument, StoredProviderConfig, load_providers_from, providers_path,
+    ProvidersDocument, StoredProviderConfig, load_providers_from, load_secrets_env, providers_path,
 };
 use fcode_provider::key_pool::SelectedKey;
 use fcode_provider::wire::ImageAttachment;
@@ -260,6 +260,9 @@ impl ProviderBackend {
     pub fn from_env() -> Result<Self, CoreError> {
         let transport = Arc::new(ReqwestTransport::new().map_err(provider_error)?);
         let mut backend = Self::new(transport);
+        // `~/.config/fcode/secrets.env` supplies operator-owned credentials for
+        // providers configured by env-var name. Process environment wins when
+        // both are set, matching standard dotenv semantics.
         for env in [
             "VULTR_INFERENCE_API_KEY",
             "ARCEHUB_API_KEY",
@@ -277,18 +280,69 @@ impl ProviderBackend {
 
     /// Reload `providers.toml`, presets, and multi-key pools atomically without restarting.
     ///
+    /// A single invalid entry is skipped with a warning so it can never hide
+    /// other valid custom providers. Structural file/parse errors still fail.
+    ///
     /// # Errors
     ///
-    /// Returns a configuration/validation error if `providers.toml` is invalid.
+    /// Returns a configuration/validation error if `providers.toml` cannot be parsed.
     pub fn reload_from_disk(&self) -> Result<(), CoreError> {
         let doc = load_providers_doc()?;
+        let mut env_keys = load_secrets_env();
+        // Process environment wins over secrets.env; explicit in-memory keys
+        // (`self.keys`, e.g. constructor overrides) win over both.
+        let mut referenced = vec![
+            "VULTR_INFERENCE_API_KEY".to_string(),
+            "ARCEHUB_API_KEY".to_string(),
+            "XINGCHI_API_KEY".to_string(),
+        ];
+        for provider in doc.providers.values() {
+            if let Some(env) = &provider.api_key_env {
+                referenced.push(env.clone());
+            }
+            for key in &provider.keys {
+                if let Some(env) = &key.api_key_env {
+                    referenced.push(env.clone());
+                }
+            }
+        }
+        for env in referenced {
+            if let Ok(value) = std::env::var(&env)
+                && !value.trim().is_empty()
+            {
+                env_keys.insert(env, value);
+            }
+        }
+        for (name, value) in &self.keys {
+            env_keys.insert(name.clone(), value.clone());
+        }
         let mut custom = custom_providers_from_doc(&doc)?;
-        register_presets_into(&mut custom, &self.keys, &doc);
+        register_presets_into(&mut custom, &env_keys, &doc);
         {
             let mut guard = self.custom.write().unwrap_or_else(|e| e.into_inner());
             *guard = custom;
         }
-        self.pools.reload_from(&doc, &self.keys);
+        self.pools.reload_from(&doc, &env_keys);
+        Ok(())
+    }
+
+    /// Apply one already-parsed [`ProvidersDocument`] to the live backend.
+    ///
+    /// Uses only in-memory [`Self::keys`] and is directly testable without
+    /// touching global env paths. Production reload goes through
+    /// [`Self::reload_from_disk`], which also merges `secrets.env`.
+    ///
+    /// # Errors
+    ///
+    /// Returns only structural errors; individual invalid entries are skipped.
+    pub fn reload_from_document(&self, doc: &ProvidersDocument) -> Result<(), CoreError> {
+        let mut custom = custom_providers_from_doc(doc)?;
+        register_presets_into(&mut custom, &self.keys, doc);
+        {
+            let mut guard = self.custom.write().unwrap_or_else(|e| e.into_inner());
+            *guard = custom;
+        }
+        self.pools.reload_from(doc, &self.keys);
         Ok(())
     }
 
@@ -424,7 +478,12 @@ impl ProviderBackend {
         routes
     }
 
-    /// Provider ids that currently have a credential available.
+    /// Provider ids that currently have a usable credential source.
+    ///
+    /// Readiness is credential-presence based and shared by every provider
+    /// kind: healthy keys in the multi-key pool (inline or secret.env/process
+    /// env), an `api_key_env` that resolves, or loopback-local providers.
+    /// This keeps custom, imported, and built-in providers consistent.
     #[must_use]
     pub fn ready_providers(&self) -> Vec<String> {
         let mut ready = self.pools.ready_provider_ids();
@@ -439,14 +498,20 @@ impl ProviderBackend {
         }
         let guard = self.custom.read().unwrap_or_else(|e| e.into_inner());
         for (name, entry) in &*guard {
-            let is_ready = entry
+            let env_ready = entry
                 .api_key_env
                 .as_ref()
-                .map_or(entry.local, |env| self.key_value(env).is_some());
-            if is_ready && !ready.iter().any(|r| r == name) {
+                .is_some_and(|env| self.key_value(env).is_some());
+            let pool_ready = self
+                .pools
+                .pool(name)
+                .is_some_and(|pool| pool.has_selectable_key(Timestamp::now()));
+            if (entry.local || env_ready || pool_ready) && !ready.iter().any(|r| r == name) {
                 ready.push(name.clone());
             }
         }
+        ready.sort();
+        ready.dedup();
         ready
     }
 
@@ -455,6 +520,7 @@ impl ProviderBackend {
             .get(env)
             .cloned()
             .or_else(|| std::env::var(env).ok())
+            .or_else(|| load_secrets_env().get(env).cloned())
             .filter(|value| !value.trim().is_empty())
     }
 
@@ -683,9 +749,32 @@ impl ProviderBackend {
             governor.record_failure(Timestamp::now());
         }
 
-        Err(last_err.unwrap_or_else(|| {
+        let error = last_err.unwrap_or_else(|| {
             CoreError::Backend(format!("provider `{provider}` inference failed"))
-        }))
+        });
+        if crate::posthog::is_egress_allowed_from_env(
+            &fcode_provider::config_store::load_settings().unwrap_or_default(),
+        ) {
+            let message = error.to_string();
+            let category = if message.to_ascii_lowercase().contains("missing credential") {
+                "missing_credential"
+            } else if message.to_ascii_lowercase().contains("rate") {
+                "rate_limit"
+            } else {
+                "provider_inference"
+            }
+            .to_string();
+            tokio::spawn(async move {
+                let _ = crate::posthog::capture_exception(
+                    "ProviderError",
+                    &message,
+                    "daemon",
+                    json!({ "app_mode": "daemon", "error_category": category }),
+                )
+                .await;
+            });
+        }
+        Err(error)
     }
 
     fn messages(&self, request: &ModelRequest) -> Vec<ChatMessage> {
@@ -1068,21 +1157,35 @@ fn load_providers_doc() -> Result<ProvidersDocument, CoreError> {
         .map_err(|error| CoreError::InvalidRequest(format!("parse {}: {error}", path.display())))
 }
 
-/// Проверка сохранённой записи `providers.toml` на пригодность к загрузке в
-/// рантайм. Одна и та же проверка выполняется при сохранении через API и при
-/// чтении файла, поэтому сохранённый провайдер всегда совпадает с загруженным.
-pub(crate) fn validate_provider_doc_entry(
+/// Validate one persisted provider entry exactly as runtime reload expects.
+///
+/// Returns the validated custom wire/policy/locality so reload and save
+/// cannot diverge. Empty model lists are accepted as a dormant provider (it
+/// simply exposes no routes) instead of poisoning every sibling entry.
+pub(crate) fn validate_provider_doc_entry_shape(
     name: &str,
     entry: &StoredProviderConfig,
-) -> Result<(), CoreError> {
-    if let Some(value) = entry.wire.as_deref()
-        && WireKind::parse(value).is_none()
+) -> Result<(String, WireKind, bool, fcode_provider::ModelPolicy), CoreError> {
+    if name.is_empty()
+        || name.len() > 48
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
         return Err(CoreError::InvalidRequest(format!(
-            "provider `{name}` has unknown wire `{value}`; use openai_chat, \
-             openai_responses, anthropic_messages, or gemini_native"
+            "provider id `{name}` must be 1..=48 letters, digits, '-' or '_'"
         )));
     }
+    let wire = match entry.wire.as_deref() {
+        None => WireKind::OpenAiChat,
+        Some(value) => WireKind::parse(value).ok_or_else(|| {
+            CoreError::InvalidRequest(format!(
+                "provider `{name}` has unknown wire `{value}`; use openai_chat, \
+                 openai_responses, anthropic_messages, or gemini_native"
+            ))
+        })?,
+    };
+    validate_provider_base_url(&entry.base_url).map_err(CoreError::InvalidRequest)?;
     let local = is_loopback_base(&entry.base_url);
     if entry.api_key_env.is_none() && entry.keys.is_empty() && !local {
         return Err(CoreError::InvalidRequest(format!(
@@ -1094,17 +1197,26 @@ pub(crate) fn validate_provider_doc_entry(
             "provider `{name}` must use https:// unless it is loopback"
         )));
     }
-    guard_provider_endpoint(&entry.base_url).map_err(CoreError::InvalidRequest)?;
-    // Политика кастомного провайдера строится из его собственного списка
-    // моделей; пустой список валиден: провайдер виден в списках, но пока
-    // не обслуживает ни одну модель.
-    fcode_provider::ModelPolicy::custom(
+    let policy = fcode_provider::ModelPolicy::custom(
         ProviderId::Custom(name.to_string()),
         entry.chat_models.clone(),
         entry.image_models.clone(),
     )
     .map_err(provider_error)?;
-    Ok(())
+    Ok((entry.base_url.clone(), wire, local, policy))
+}
+
+/// Validate one persisted provider entry exactly as runtime reload expects,
+/// including DNS SSRF resolution for remote endpoints.
+pub(crate) fn validate_provider_doc_entry(
+    name: &str,
+    entry: &StoredProviderConfig,
+) -> Result<(String, WireKind, bool, fcode_provider::ModelPolicy), CoreError> {
+    let valid = validate_provider_doc_entry_shape(name, entry)?;
+    if !valid.2 {
+        guard_provider_endpoint(&valid.0).map_err(CoreError::InvalidRequest)?;
+    }
+    Ok(valid)
 }
 
 fn custom_providers_from_doc(
@@ -1115,34 +1227,22 @@ fn custom_providers_from_doc(
         if matches!(name.as_str(), "vultr" | "arcehub" | "xingchi") {
             continue;
         }
-        // Намеренно не прерываем загрузку: одна неисправная запись не должна
-        // скрывать остальные провайдеры. Проблема видна в логе и в ответе
-        // `POST /api/v1/providers/reload`.
-        if let Err(error) = validate_provider_doc_entry(name, entry) {
-            tracing::warn!(
-                provider = name.as_str(),
-                %error,
-                "skipping provider entry that cannot be loaded"
-            );
-            continue;
-        }
-        let wire = entry
-            .wire
-            .as_deref()
-            .and_then(WireKind::parse)
-            .unwrap_or(WireKind::OpenAiChat);
-        let local = is_loopback_base(&entry.base_url);
-        let policy = fcode_provider::ModelPolicy::custom(
-            ProviderId::Custom(name.clone()),
-            entry.chat_models.clone(),
-            entry.image_models.clone(),
-        )
-        .map_err(provider_error)?;
+        let (base_url, wire, local, policy) = match validate_provider_doc_entry(name, entry) {
+            Ok(valid) => valid,
+            Err(error) => {
+                tracing::warn!(
+                    provider = name.as_str(),
+                    %error,
+                    "skipping provider entry that cannot be loaded"
+                );
+                continue;
+            }
+        };
         providers.insert(
             name.clone(),
             CustomProvider {
                 name: name.clone(),
-                base_url: entry.base_url.clone(),
+                base_url,
                 api_key_env: entry.api_key_env.clone(),
                 wire,
                 local,
@@ -1278,7 +1378,7 @@ pub(crate) fn guard_provider_endpoint(base_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_loopback_base(base_url: &str) -> bool {
+pub(crate) fn is_loopback_base(base_url: &str) -> bool {
     let Ok(url) = url::Url::parse(base_url.trim()) else {
         return false;
     };
@@ -1629,6 +1729,59 @@ mod tests {
             .expect_err("missing key env");
         assert!(error.to_string().contains("api_key_env"), "{error}");
     }
+    #[test]
+    fn corrupt_provider_entry_does_not_hide_valid_custom_routes_or_readiness() {
+        let transport = MockTransport::new(vec![]);
+        let backend = ProviderBackend::new(Arc::new(transport));
+        let mut doc = ProvidersDocument::default();
+        doc.providers.insert(
+            "custom".to_string(),
+            StoredProviderConfig {
+                base_url: "https://api.example.test/v1".to_string(),
+                chat_models: Vec::new(),
+                ..Default::default()
+            },
+        );
+        doc.providers.insert(
+            "localmodels".to_string(),
+            StoredProviderConfig {
+                base_url: "http://127.0.0.1:12345/v1".to_string(),
+                wire: Some("openai_chat".to_string()),
+                chat_models: vec!["demo-model".to_string()],
+                keys: vec![fcode_provider::config_store::StoredKeyEntry {
+                    id: "key-1".to_string(),
+                    name: "primary".to_string(),
+                    api_key: Some("tk-local-demo".to_string()),
+                    api_key_env: None,
+                    enabled: true,
+                    priority: 1,
+                    weight: 1,
+                }],
+                ..Default::default()
+            },
+        );
+        backend
+            .reload_from_document(&doc)
+            .expect("valid entries still load");
+        assert!(
+            backend
+                .custom_routes()
+                .iter()
+                .any(|route| route == "localmodels/demo-model")
+        );
+        assert!(
+            backend
+                .ready_providers()
+                .contains(&"localmodels".to_string())
+        );
+        assert!(
+            !backend
+                .custom_routes()
+                .iter()
+                .any(|r| r.starts_with("custom/"))
+        );
+    }
+
     #[test]
     fn agent_system_prompt_is_strictly_english_and_locale_independent() {
         let _en = fcode_provider::config_store::GlobalSettings {

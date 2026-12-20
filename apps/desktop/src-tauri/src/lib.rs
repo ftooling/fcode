@@ -457,7 +457,7 @@ fn workspace_info(state: State<'_, DesktopState>) -> Result<String, String> {
         .map_err(|error| error.to_string())?
         .clone();
     Ok(json!({
-        "cwd": workspace.display().to_string(),
+        "cwd": fcode_protocol::normalize_display_path(&workspace.display().to_string()),
         "branch": detect_branch(&workspace),
         "daemon": DAEMON_URL,
         "version": env!("CARGO_PKG_VERSION"),
@@ -475,7 +475,10 @@ fn set_workspace(state: State<'_, DesktopState>, path: String) -> Result<String,
     }
     *state.workspace.lock().map_err(|error| error.to_string())? = path.clone();
     remember_workspace(&path);
-    Ok(json!({"cwd": path.display().to_string(), "branch": detect_branch(&path)}).to_string())
+    Ok(json!({
+        "cwd": fcode_protocol::normalize_display_path(&path.display().to_string()),
+        "branch": detect_branch(&path)
+    }).to_string())
 }
 
 fn git_command() -> std::process::Command {
@@ -545,6 +548,74 @@ fn clone_repo(url: String, parent: String, name: String) -> Result<String, Strin
         ));
     }
     Ok(destination.display().to_string())
+}
+
+/// Create a worktree at an explicit destination using a validated branch
+/// name. Arguments are passed to git directly (never through a shell).
+#[tauri::command]
+#[specta::specta]
+fn create_worktree_at(repository: String, branch: String, path: String) -> Result<String, String> {
+    let branch = branch.trim().to_string();
+    if branch.is_empty()
+        || branch.len() > 200
+        || branch.starts_with('-')
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.ends_with('.')
+        || branch.ends_with(".lock")
+        || branch.contains("..")
+        || branch.contains("//")
+        || branch.contains("@{")
+        || branch.contains('\\')
+        || branch.contains(char::is_whitespace)
+        || !branch
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'))
+    {
+        return Err("invalid branch name".to_string());
+    }
+    let repository =
+        dunce::canonicalize(repository.trim()).map_err(|error| format!("repository: {error}"))?;
+    if !repository.join(".git").exists() {
+        return Err("repository must contain .git".to_string());
+    }
+    let target = PathBuf::from(path.trim());
+    if !target.is_absolute() {
+        return Err("worktree target path must be absolute".to_string());
+    }
+    if target.exists() {
+        return Err(format!("{} already exists", target.display()));
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| "worktree target has no parent folder".to_string())?;
+    let parent = dunce::canonicalize(parent)
+        .map_err(|error| format!("worktree parent folder: {error}"))?;
+    if !parent.is_dir() {
+        return Err("worktree parent must be a directory".to_string());
+    }
+    let name = target
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .ok_or_else(|| "worktree target needs a folder name".to_string())?;
+    let destination = parent.join(name);
+    let output = git_command()
+        .arg("-C")
+        .arg(&repository)
+        .args(["worktree", "add", "--quiet", "-b", &branch])
+        .arg(&destination)
+        .output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git worktree failed: {}",
+            stderr.chars().take(400).collect::<String>()
+        ));
+    }
+    Ok(fcode_protocol::normalize_display_path(
+        &destination.display().to_string(),
+    ))
 }
 
 #[tauri::command]
@@ -1392,6 +1463,62 @@ fn resolve_config_target(
     }
 }
 
+/// Open a validated external http(s) or mailto URL with the host browser.
+/// The URL is passed as a single argument (never through a shell) and its
+/// scheme is restricted so a compromised WebView cannot launch local files.
+#[tauri::command]
+#[specta::specta]
+fn open_external_url(url: String) -> Result<String, String> {
+    let raw = url.trim();
+    if raw.is_empty() || raw.len() > 2048 {
+        return Err("URL is empty or too long".to_string());
+    }
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_control() || matches!(b, b'"' | b'\'' | b'`' | b'\\'))
+    {
+        return Err("URL contains control characters or unsupported escaping".to_string());
+    }
+    let allowed = if raw.to_ascii_lowercase().starts_with("mailto:") {
+        raw.contains('@')
+    } else {
+        reqwest::Url::parse(raw).is_ok_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        })
+    };
+    if !allowed {
+        return Err("only http(s) and mailto URLs may be opened externally".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", raw])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|error| format!("cannot open URL: {error}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-u", raw])
+            .spawn()
+            .map_err(|error| format!("cannot open URL: {error}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(raw)
+            .spawn()
+            .map_err(|error| format!("cannot open URL: {error}"))?;
+    }
+    Ok(raw.to_string())
+}
+
 fn open_path_in_os(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -1461,22 +1588,17 @@ fn canonical_project_dir(path: &str, active_workspace: &Path) -> Result<PathBuf,
 
 #[cfg(windows)]
 fn parse_wsl_unc(path: &str) -> Option<(String, String)> {
-    let normalized = path.replace('/', "\\");
-    let lower = normalized.to_ascii_lowercase();
-    let rest = if lower.starts_with(r"\\?\unc\wsl.localhost\") {
-        &normalized[r"\\?\UNC\wsl.localhost\".len()..]
-    } else if lower.starts_with(r"\\wsl.localhost\") {
-        &normalized[r"\\wsl.localhost\".len()..]
-    } else if lower.starts_with(r"\\wsl$\") {
-        &normalized[r"\\wsl$\".len()..]
-    } else {
-        return None;
-    };
-    let (distro, tail) = rest.split_once('\\')?;
+    let normalized = fcode_protocol::normalize_display_path(path);
+    let rest = normalized.strip_prefix("wsl://")?;
+    let (distro, tail) = rest.split_once('/').unwrap_or((rest, ""));
     if distro.is_empty() {
         return None;
     }
-    let posix = format!("/{}", tail.replace('\\', "/"));
+    let posix = if tail.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", tail.trim_start_matches('/'))
+    };
     Some((distro.to_string(), posix))
 }
 
@@ -1654,10 +1776,12 @@ fn specta_builder() -> Builder<tauri::Wry> {
             add_custom_provider,
             clone_repo,
             create_worktree,
+            create_worktree_at,
             set_window_title,
             read_clipboard_image,
             read_image_path,
             open_config_path,
+            open_external_url,
             open_project_folder,
             open_project_terminal,
             install_staged_update

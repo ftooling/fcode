@@ -1,6 +1,6 @@
 # fcode Architecture
 
-Status: v1.0.2. Covers capability routing, key pools, plugin runtime, automation
+Status: v1.0.3. Covers capability routing, key pools, plugin runtime, automation
 routines, telemetry, and full EN/TR i18n.
 Scope: the native Rust engine, provider runtime, swarm, clients, and security
 boundaries that exist in this repository.
@@ -385,6 +385,6 @@ closed instead of guessing.
 - A hosted control plane.
 - Python/LiteLLM runtime paths.
 - Silent fallback between providers.
-- Token-level streaming or external MCP invocation in the v1.0.2 engine.
+- Token-level streaming or external MCP invocation in the v1.0.3 engine.
 
 The next milestones are in [`ROADMAP.md`](ROADMAP.md).

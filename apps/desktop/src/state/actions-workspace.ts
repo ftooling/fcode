@@ -26,7 +26,7 @@ import {
   remoteWorkspacePath,
   wslUncPath,
 } from "./environments";
-import type { DiscoveredEnvironment, DiscoveredRepo, ScheduleJob } from "./types";
+import type { DiscoveredEnvironment, DiscoveredRepo, GitBranchesSummary, ScheduleJob } from "./types";
 
 type UiMcp = UiStateAlias;
 type UiStateAlias = {
@@ -234,6 +234,57 @@ export function selectRepo(path: string): void {
   }
   hooks.renderWorkspaceTabs();
   hooks.toast(`repo · ${repo.name}`);
+}
+
+/** Resolve the git repository cwd the branch picker should operate on. */
+export function activeRepoCwd(): string {
+  if (state.selectedRepoPath) return state.selectedRepoPath;
+  const rootRepo = state.discoveredRepos.find((repo) => repo.is_root);
+  if (rootRepo) return String(rootRepo.path);
+  return state.cwd;
+}
+
+/** Fetch local/remote git branches for a repository (defaults to the active repo). */
+export async function fetchGitBranches(cwd = activeRepoCwd()): Promise<GitBranchesSummary | null> {
+  if (!cwd) return null;
+  try {
+    return await apiGet<GitBranchesSummary>(
+      `/api/v1/git/branches?cwd=${encodeURIComponent(cwd)}`,
+    );
+  } catch (error) {
+    hooks.toast(t("repos.branchesFailed", { error: String(error) }));
+    return null;
+  }
+}
+
+/** Switch to (or create) a git branch and refresh the workspace header. */
+export async function switchGitBranch(
+  branch: string,
+  options: { create?: boolean; cwd?: string } = {},
+): Promise<GitBranchesSummary | null> {
+  const cwd = options.cwd ?? activeRepoCwd();
+  const name = String(branch ?? "").trim();
+  if (!cwd || !name) return null;
+  try {
+    const result = await apiPost<GitBranchesSummary>("/api/v1/git/branches/switch", {
+      cwd,
+      branch: name,
+      create: Boolean(options.create),
+    });
+    state.branch = String(result.current ?? name);
+    const repo = state.discoveredRepos.find((item) => String(item.path) === cwd);
+    if (repo) repo.branch = state.branch;
+    hooks.renderChat();
+    hooks.toast(
+      options.create
+        ? t("repos.createdBranch", { branch: state.branch })
+        : t("repos.switchedBranch", { branch: state.branch }),
+    );
+    return result;
+  } catch (error) {
+    hooks.toast(t("repos.switchFailed", { error: String(error) }));
+    return null;
+  }
 }
 
 /** Remove a project from the sidebar workspace list without deleting any files. */

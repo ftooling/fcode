@@ -56,7 +56,7 @@ USAGE:
     fcode workspaces <COMMAND>   Recent, pinned, and remembered workspaces
     fcode tree                   List fcode git worktrees
     fcode bench [--json]         Run reproducible local micro-benchmarks
-    fcode doctor                 Diagnose credentials, daemon, and data dir
+    fcode doctor [--redact]      Diagnose credentials, daemon, and data dir
     fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
     fcode update [--check|--yes] Check and verify GitHub Releases updates
     --version, -h, --help

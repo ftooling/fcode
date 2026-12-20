@@ -165,18 +165,18 @@ test("environment parser keeps WSL/SSH URIs and project badges consistent", () =
   const environments = loadTsModule("src/state/environments.ts", {
     "../i18n": { t: (key, params) => (params ? `${key}:${params.name}` : key) },
   });
-  const wsl = environments.parseWorkspaceEnvironment("wsl://fcode-dev/home/dev/work/fcode");
+  const wsl = environments.parseWorkspaceEnvironment("wsl://fcode-dev/home/user/work/fcode");
   assert.equal(wsl.kind, "wsl");
   assert.equal(wsl.envId, "wsl:fcode-dev");
-  assert.equal(wsl.posixPath, "/home/dev/work/fcode");
-  const unc = environments.parseWorkspaceEnvironment("\\\\wsl.localhost\\fcode-dev\\home\\dev");
+  assert.equal(wsl.posixPath, "/home/user/work/fcode");
+  const unc = environments.parseWorkspaceEnvironment("\\\\wsl.localhost\\fcode-dev\\home\\user");
   assert.equal(unc.envId, "wsl:fcode-dev");
-  assert.equal(unc.posixPath, "/home/dev");
+  assert.equal(unc.posixPath, "/home/user");
   const ssh = environments.parseWorkspaceEnvironment("ssh://prod/srv/app");
   assert.equal(ssh.envId, "ssh:prod");
   assert.equal(ssh.posixPath, "/srv/app");
-  assert.equal(environments.workspaceEnvironmentId("/home/dev/proj"), "local");
-  assert.equal(environments.remoteWorkspacePath("wsl:fcode-dev", "fcode-dev", "/home/dev", true), "\\\\wsl.localhost\\fcode-dev\\home\\dev");
+  assert.equal(environments.workspaceEnvironmentId("/home/user/proj"), "local");
+  assert.equal(environments.remoteWorkspacePath("wsl:fcode-dev", "fcode-dev", "/home/user", true), "\\\\wsl.localhost\\fcode-dev\\home\\user");
   assert.equal(environments.remoteWorkspacePath("ssh:prod", "prod", "/srv/app", true), "ssh://prod/srv/app");
 });
 
@@ -235,25 +235,25 @@ const store = loadTsModule("src/state/store.ts", {
 
 test("isEphemeralWorkspacePath rejects platform temp and e2e workspaces", () => {
   for (const path of [
-    "C:\\Users\\dev\\AppData\\Local\\Temp\\fcode-123",
+    "C:\\Users\\user\\AppData\\Local\\Temp\\fcode-123",
     "C:\\Temp\\fcode-456",
     "/tmp/fcode-build",
-    "/home/dev/fcode-e2e-run",
+    "/home/user/fcode-e2e-run",
     "C:\\work\\fcode-win-789",
   ]) {
     assert.equal(store.isEphemeralWorkspacePath(path), true, path);
   }
-  assert.equal(store.isEphemeralWorkspacePath("/home/dev/work/fcode"), false);
+  assert.equal(store.isEphemeralWorkspacePath("/home/user/work/fcode"), false);
   assert.equal(store.isEphemeralWorkspacePath("C:\\work\\real-project"), false);
 });
 
 test("rememberWorkspace refuses ephemeral paths", () => {
   store.state.workspaces = [];
   store.rememberWorkspace("/tmp/fcode-scratch");
-  store.rememberWorkspace("/home/dev/work/real-project");
+  store.rememberWorkspace("/home/user/work/real-project");
   assert.deepEqual(
     store.state.workspaces.map((entry) => entry.path),
-    ["/home/dev/work/real-project"],
+    ["/home/user/work/real-project"],
   );
 });
 
@@ -262,13 +262,13 @@ test("loadWorkspaces prunes legacy temp entries from storage", () => {
     "fcode-workspaces",
     JSON.stringify([
       { path: "/tmp/fcode-legacy", name: "fcode-legacy", pinned: false, lastUsed: 1 },
-      { path: "/home/dev/work/keep", name: "keep", pinned: false, lastUsed: 2 },
+      { path: "/home/user/work/keep", name: "keep", pinned: false, lastUsed: 2 },
     ]),
   );
   const loaded = store.loadWorkspaces();
-  assert.deepEqual(loaded.map((entry) => entry.path), ["/home/dev/work/keep"]);
+  assert.deepEqual(loaded.map((entry) => entry.path), ["/home/user/work/keep"]);
   const persisted = JSON.parse(localStorage.getItem("fcode-workspaces"));
-  assert.deepEqual(persisted.map((entry) => entry.path), ["/home/dev/work/keep"]);
+  assert.deepEqual(persisted.map((entry) => entry.path), ["/home/user/work/keep"]);
 });
 
 // --- Queue actions -----------------------------------------------------------
@@ -350,7 +350,7 @@ function resetState() {
     events: [],
     lastSeq: 0,
     title: "test",
-    cwd: "/home/dev/work/project",
+    cwd: "/home/user/work/project",
     queuedPrompts: [],
     queuedPrompt: null,
   });
@@ -389,7 +389,7 @@ test("sendQueuedNow steers and cancels an active turn", async () => {
 test("same-model events never add a fake model switched system note", () => {
   resetState();
   sessionActions.applyEvents([
-    { seq: 1, kind: { type: "session_started", data: { cwd: "/home/dev/project", model: "mock/model#ultra", title: "t" } } },
+    { seq: 1, kind: { type: "session_started", data: { cwd: "/home/user/project", model: "mock/model#ultra", title: "t" } } },
     { seq: 2, kind: { type: "model_changed", data: { from: "mock/model#ultra", to: "mock/model#ultra" } } },
   ]);
   assert.equal(systemNotes.length, 0);

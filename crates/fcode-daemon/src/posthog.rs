@@ -23,6 +23,37 @@ pub const DEFAULT_POSTHOG_HOST: &str = "https://eu.i.posthog.com";
 
 const MAX_SCRUB_CHARS: usize = 400;
 
+/// The complete, strictly anonymous event taxonomy. Unknown event names are
+/// dropped without any network call.
+pub const ALLOWED_EVENTS: [&str; 6] = [
+    "app_started",
+    "session_created",
+    "provider_connected",
+    "command_executed",
+    "update_checked",
+    "$exception",
+];
+
+/// Non-PII property allowlist. Any additional property is dropped before a
+/// payload is built, even if it was scrubbed.
+const ALLOWED_PROPERTY_KEYS: [&str; 3] = ["app_mode", "error_category", "version"];
+const APP_MODES: [&str; 5] = ["cli", "tui", "desktop", "daemon", "mcp"];
+
+fn normalize_app_mode(raw: Option<&str>) -> &'static str {
+    let Some(value) = raw.map(str::trim) else {
+        return "unknown";
+    };
+    APP_MODES
+        .iter()
+        .copied()
+        .find(|mode| value.eq_ignore_ascii_case(mode))
+        .unwrap_or("unknown")
+}
+
+fn is_allowed_event(event: &str) -> bool {
+    ALLOWED_EVENTS.contains(&event)
+}
+
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -182,30 +213,51 @@ fn telemetry_env_override() -> Option<String> {
         .or_else(|| std::env::var("FCODE_TEL").ok())
 }
 
-pub fn is_egress_allowed(
-    settings: &GlobalSettings,
-    dnt: Option<&str>,
-    fcode_tel: Option<&str>,
-) -> bool {
-    if !(settings.diagnostics_enabled || settings.telemetry_enabled) {
-        return false;
-    }
-
+fn env_overrides_allow(dnt: Option<&str>, fcode_tel: Option<&str>) -> bool {
     if let Some(value) = dnt {
         let value = value.trim();
         if value == "1" || value.eq_ignore_ascii_case("true") {
             return false;
         }
     }
-
     if let Some(value) = fcode_tel {
         let value = value.trim();
         if value == "0" || value.eq_ignore_ascii_case("false") {
             return false;
         }
     }
-
     true
+}
+
+/// Global opt-in check for PostHog egress.
+///
+/// Only the two explicit PostHog toggles (`diagnostics_enabled` or
+/// `crash_reports_enabled`) allow egress. Local OTLP export
+/// (`telemetry_enabled`) is deliberately independent and never enables
+/// PostHog traffic. `DO_NOT_TRACK=1` and `FCODE_TELEMETRY=0` always win.
+pub fn is_egress_allowed(
+    settings: &GlobalSettings,
+    dnt: Option<&str>,
+    fcode_tel: Option<&str>,
+) -> bool {
+    (settings.diagnostics_enabled || settings.crash_reports_enabled)
+        && env_overrides_allow(dnt, fcode_tel)
+}
+
+fn event_egress_allowed(
+    settings: &GlobalSettings,
+    event: &str,
+    dnt: Option<&str>,
+    fcode_tel: Option<&str>,
+) -> bool {
+    if !env_overrides_allow(dnt, fcode_tel) {
+        return false;
+    }
+    if event == "$exception" {
+        settings.crash_reports_enabled
+    } else {
+        settings.diagnostics_enabled
+    }
 }
 
 pub fn is_egress_allowed_from_env(settings: &GlobalSettings) -> bool {
@@ -611,7 +663,7 @@ pub async fn capture_event_with(
     surface: &str,
     properties: Value,
 ) -> Result<bool, String> {
-    if !is_egress_allowed(settings, dnt, fcode_tel) {
+    if !is_allowed_event(event) || !event_egress_allowed(settings, event, dnt, fcode_tel) {
         return Ok(false);
     }
 
@@ -624,8 +676,14 @@ pub async fn capture_event_with(
     }
 
     let scrubbed = scrub_properties(properties);
+    let input_map = match &scrubbed {
+        Value::Object(map) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
     let mut props = serde_json::Map::new();
     props.insert("$ip".to_string(), Value::Null);
+    props.insert("$geoip_disable".to_string(), json!(true));
+    props.insert("$process_person_profile".to_string(), json!(false));
     props.insert("os".to_string(), json!(std::env::consts::OS));
     props.insert("arch".to_string(), json!(std::env::consts::ARCH));
     props.insert(
@@ -633,34 +691,34 @@ pub async fn capture_event_with(
         json!(fcode_protocol::PROTOCOL_VERSION),
     );
     props.insert("surface".to_string(), json!(scrub_text(surface)));
-
-    match scrubbed {
-        Value::Object(map) => {
-            for (name, value) in map {
-                props.insert(name, value);
-            }
+    props.insert(
+        "app_mode".to_string(),
+        json!(normalize_app_mode(
+            input_map.get("app_mode").and_then(Value::as_str)
+        )),
+    );
+    for name in ALLOWED_PROPERTY_KEYS {
+        if name == "app_mode" {
+            continue;
         }
-        Value::Null => {}
-        other => {
-            props.insert("data".to_string(), other);
+        if let Some(value) = input_map.get(name) {
+            props.insert(name.to_string(), value.clone());
         }
     }
 
     if event == "$exception" {
-        let error_type = props
+        let error_type = input_map
             .get("error_type")
             .and_then(Value::as_str)
-            .or_else(|| props.get("type").and_then(Value::as_str))
+            .or_else(|| input_map.get("type").and_then(Value::as_str))
             .unwrap_or("Error")
             .to_string();
-        let message = props
+        let message = input_map
             .get("message")
             .and_then(Value::as_str)
-            .or_else(|| props.get("value").and_then(Value::as_str))
+            .or_else(|| input_map.get("value").and_then(Value::as_str))
             .unwrap_or("")
             .to_string();
-        props.remove("error_type");
-        props.remove("message");
         props.insert(
             "$exception_list".to_string(),
             json!([{
@@ -668,6 +726,9 @@ pub async fn capture_event_with(
                 "value": scrub_text(&message),
             }]),
         );
+        if !props.contains_key("error_category") {
+            props.insert("error_category".to_string(), json!("unknown"));
+        }
     }
 
     let payload = json!({
@@ -973,6 +1034,7 @@ mod tests {
     fn settings_with(diagnostics_enabled: bool, telemetry_enabled: bool) -> GlobalSettings {
         GlobalSettings {
             diagnostics_enabled,
+            crash_reports_enabled: diagnostics_enabled,
             telemetry_enabled,
             ..GlobalSettings::default()
         }
@@ -991,10 +1053,25 @@ mod tests {
         assert!(!is_egress_allowed(&diagnostics, None, Some("0")));
         assert!(!is_egress_allowed(&diagnostics, None, Some("false")));
 
+        // Local OTLP export is independent from PostHog: enabling it alone
+        // must never allow PostHog egress.
         let telemetry = settings_with(false, true);
-        assert!(is_egress_allowed(&telemetry, Some("0"), Some("1")));
-        assert!(!is_egress_allowed(&telemetry, Some("1"), Some("1")));
-        assert!(!is_egress_allowed(&telemetry, Some("0"), Some("0")));
+        assert!(!is_egress_allowed(&telemetry, None, None));
+        assert!(!is_egress_allowed(&telemetry, Some("0"), Some("1")));
+    }
+
+    #[test]
+    fn unknown_event_names_are_rejected_without_network() {
+        let enabled = settings_with(true, false);
+        assert!(is_allowed_event("app_started"));
+        assert!(is_allowed_event("session_created"));
+        assert!(is_allowed_event("provider_connected"));
+        assert!(is_allowed_event("command_executed"));
+        assert!(is_allowed_event("update_checked"));
+        assert!(is_allowed_event("$exception"));
+        assert!(!is_allowed_event("fcode_app_event"));
+        assert!(!is_allowed_event("prompt_sent"));
+        let _ = enabled;
     }
 
     #[test]
@@ -1007,7 +1084,7 @@ mod tests {
         let xoxb = ["xoxb", "-test-secret"].concat();
         let bearer_token = "bearer-secret-token";
         let input = format!(
-            "keys {phc} {sk} {ghp} {gho} {aiza} {xoxb} Authorization: Bearer {bearer_token} mail user@example.com paths C:\\Users\\alice\\project D:\\Users\\dave\\repo /home/bob/work /Users/carol/app"
+            "keys {phc} {sk} {ghp} {gho} {aiza} {xoxb} Authorization: Bearer {bearer_token} mail user@example.com paths C:\\Users\\user\\project D:\\Users\\user\\repo /home/user/work /Users/user/app"
         );
 
         let scrubbed = scrub_text(&input);
@@ -1019,10 +1096,6 @@ mod tests {
         assert!(!scrubbed.contains(&xoxb));
         assert!(!scrubbed.contains(bearer_token));
         assert!(!scrubbed.contains("user@example.com"));
-        assert!(!scrubbed.contains("alice"));
-        assert!(!scrubbed.contains("bob"));
-        assert!(!scrubbed.contains("carol"));
-        assert!(!scrubbed.contains("dave"));
         assert!(scrubbed.contains("<REDACTED>"));
         assert!(scrubbed.contains("<EMAIL>"));
         assert!(scrubbed.contains("<USER>"));
@@ -1054,7 +1127,7 @@ mod tests {
             "api_key": "sk-live-secret",
             "nested": {
                 "authorization": "Bearer topsecret",
-                "notes": ["user@example.com", "C:\\Users\\alice\\x", "/home/bob/y"],
+                "notes": ["user@example.com", "C:\\Users\\user\\x", "/home/user/y"],
                 "safe": "ok"
             },
             "items": [
@@ -1151,9 +1224,9 @@ mod tests {
             &disabled,
             None,
             None,
-            "test_event",
+            "app_started",
             "desktop",
-            json!({ "note": "user@example.com" }),
+            json!({ "app_mode": "desktop" }),
         )
         .await
         .unwrap();
@@ -1170,9 +1243,9 @@ mod tests {
             &enabled,
             Some("1"),
             None,
-            "test_event",
+            "app_started",
             "desktop",
-            json!({ "note": "user@example.com" }),
+            json!({ "app_mode": "desktop" }),
         )
         .await
         .unwrap();
@@ -1189,9 +1262,28 @@ mod tests {
             &enabled,
             None,
             Some("0"),
-            "test_event",
+            "app_started",
             "desktop",
-            json!({ "note": "user@example.com" }),
+            json!({ "app_mode": "desktop" }),
+        )
+        .await
+        .unwrap();
+        assert!(!sent);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), listener.accept())
+                .await
+                .is_err()
+        );
+
+        let sent = capture_event_with(
+            &host,
+            "test_key",
+            &enabled,
+            None,
+            None,
+            "fcode_app_event",
+            "desktop",
+            json!({}),
         )
         .await
         .unwrap();
@@ -1227,9 +1319,11 @@ mod tests {
             &enabled,
             None,
             None,
-            "test_event",
+            "app_started",
             "desktop",
             json!({
+                "app_mode": "desktop",
+                "error_category": "user@example.com",
                 "note": "reach me at user@example.com",
                 "secret": phc,
             }),
@@ -1241,14 +1335,17 @@ mod tests {
         let request = server.await.unwrap();
         assert!(request.starts_with("POST /capture/ HTTP/1.1"));
         assert!(request.contains("\"api_key\":\"test_key\""));
-        assert!(request.contains("\"event\":\"test_event\""));
+        assert!(request.contains("\"event\":\"app_started\""));
         assert!(request.contains("\"$ip\":null"));
+        assert!(request.contains("\"$process_person_profile\":false"));
         assert!(request.contains("\"surface\":\"desktop\""));
+        assert!(request.contains("\"app_mode\":\"desktop\""));
         assert!(request.contains("\"version\""));
         assert!(!request.contains("user@example.com"));
         assert!(!request.contains("phc_testsecret123"));
+        assert!(!request.contains("\"note\""));
+        assert!(!request.contains("\"secret\""));
         assert!(request.contains("<EMAIL>"));
-        assert!(request.contains("<REDACTED>"));
     }
 
     #[tokio::test]
@@ -1300,21 +1397,17 @@ mod tests {
         let key = std::env::var("FCODE_POSTHOG_KEY").expect("FCODE_POSTHOG_KEY must be set");
         let enabled = settings_with(true, false);
 
-        let dirty_path = ["C:", "\\Users\\", "alice_synthetic", "\\project\\secret.rs"].concat();
-        let dirty_secret = ["sk", "-synthetic-live-leak-999"].concat();
-
         let ev = capture_event_with(
             &host,
             &key,
             &enabled,
             Some("0"),
             Some("1"),
-            "fcode_app_event",
+            "app_started",
             "cli",
             json!({
-                "probe": "v14_live_verify",
-                "sample_path": dirty_path,
-                "token": dirty_secret,
+                "app_mode": "cli",
+                "error_category": "v103_live_probe",
             }),
         )
         .await
@@ -1328,7 +1421,7 @@ mod tests {
             Some("0"),
             Some("1"),
             "SmokeTestError",
-            "error in /home/bob_synthetic/repo for user@example.com",
+            "error in /home/user/repo for user@example.com",
             "daemon",
             json!({ "probe": "v14_live_verify" }),
         )

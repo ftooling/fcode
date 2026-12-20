@@ -13,11 +13,11 @@ Expected output on a healthy install:
 
 ```text
 fcode doctor
-  ✓ data dir /home/you/.local/share/fcode
+  ✓ data dir /home/user/.local/share/fcode
   ✓ daemon http://127.0.0.1:8899
   ✓ credentials: openai, anthropic, ollama
-  ✓ fcode-daemon /home/you/.local/bin/fcode-daemon
-  ✓ fcode-tui /home/you/.local/bin/fcode-tui
+  ✓ fcode-daemon /home/user/.local/bin/fcode-daemon
+  ✓ fcode-tui /home/user/.local/bin/fcode-tui
 doctor: OK
 ```
 
@@ -29,7 +29,7 @@ reported with `! … not found next to fcode` but does not fail the run.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `install.sh` / `install.ps1` checksum mismatch or download error | interrupted download or pinned `FCODE_VERSION` missing | retry against [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) or set `FCODE_VERSION=1.0.2` |
+| `install.sh` / `install.ps1` checksum mismatch or download error | interrupted download or pinned `FCODE_VERSION` missing | retry against [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) or set `FCODE_VERSION=1.0.3` |
 | `fcode update --check` reports checks disabled | package-manager install or `FCODE_NO_UPDATE_CHECK=1` set | update through your package manager, unset the env var, or run `fcode update` |
 | `pnpm --dir website install --frozen-lockfile` fails in CI | `package.json` changed without the lockfile | commit the regenerated `website/pnpm-lock.yaml` |
 
@@ -37,7 +37,7 @@ reported with `! … not found next to fcode` but does not fail the run.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `missing credential: environment variable OPENAI_API_KEY` | the key is not in the environment | export it, or source `~/.config/fcode/secrets.env` from your shell profile |
+| `missing credential: environment variable OPENAI_API_KEY` | the key is not in the environment or `~/.config/fcode/secrets.env` | add it to `~/.config/fcode/secrets.env` or export it in your shell profile, then reload providers |
 | `missing credential for provider \`openai\`` | the preset's variable is unset | `export OPENAI_API_KEY=...`, or remove the preset you do not use |
 | `ModelNotAllowed` | the route is not on the allowlist | `fcode models` to list valid routes; a custom provider needs its own `chat_models` entry |
 | `fcode doctor` shows `! credentials: none` | no key found at all | set at least one of `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`; local Ollama, LM Studio, llama.cpp, and vLLM need none |

@@ -169,10 +169,13 @@ test("multi-repo parent detection lists all three child repositories", async ({ 
   await page.click("#deck-branch");
   const menu = page.locator("#repo-menu");
   await assertFloatingBounds(page, "#repo-menu", "repo-menu");
-  await expect(menu.locator("[data-picker-item]")).toHaveCount(3);
+  await expect(menu.locator("[data-picker-item^='repo:']")).toHaveCount(3);
   for (const name of ["EarthquakeSim", "Memoryze", "blog"]) {
     await expect(menu).toContainText(name);
   }
+  // The multi-repo picker also exposes branches and branch creation for the active repo.
+  await expect(menu.locator("[data-picker-item^='branch:']").first()).toBeVisible();
+  await expect(menu).toContainText("Create new branch");
 });
 
 test("environment picker exposes WSL and SSH targets inside SearchablePicker", async ({ page }) => {
@@ -591,11 +594,11 @@ test("project environment syncs badges, left-bottom picker, remote browser, and 
   await expect(page.locator("#environment-deck")).toContainText("WSL · Ubuntu-24.04");
 
   await browser.locator("[data-rb-entry]").first().click();
-  await expect(browser.locator(".remote-browser-path")).toContainText("/home/dev/fcode");
+  await expect(browser.locator(".remote-browser-path")).toContainText("/home/user/fcode");
   await browser.locator("[data-rb-select]").click();
   await expect(modal).toBeHidden();
   await expect(page.locator("#environment-deck")).toContainText("WSL · Ubuntu-24.04");
-  await expect(page.locator("#workspace-path")).toContainText("wsl://Ubuntu-24.04/home/dev/fcode");
+  await expect(page.locator("#workspace-path")).toContainText("wsl://Ubuntu-24.04/home/user/fcode");
   await expect(page.locator("#project-tree .env-badge", { hasText: "WSL" }).first()).toBeVisible();
   await expect(page.locator("#project-tree .env-badge", { hasText: "Local" }).first()).toBeVisible();
 

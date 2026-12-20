@@ -1,6 +1,6 @@
 # Swarm Orchestration
 
-Status: v1.0.2. A single agent loop handles one thread of work well. Larger tasks
+Status: v1.0.3. A single agent loop handles one thread of work well. Larger tasks
 need decomposition, an independent critic, and parallel exploration, and fcode
 ships those as the built-in `/swarm`: first-class engine sessions, not prompt
 tricks.
@@ -162,7 +162,7 @@ fcode swarm --cwd ~/repo --parallel 2 "Add a health-check endpoint and verify it
 # HTTP API
 curl -X POST http://127.0.0.1:8899/api/v1/swarms \
   -H 'content-type: application/json' \
-  -d '{"goal":"Add a health-check endpoint","cwd":"/home/me/repo","max_parallel":2}'
+  -d '{"goal":"Add a health-check endpoint","cwd":"/home/user/repo","max_parallel":2}'
 ```
 
 The desktop's **▲ Swarm** button posts the same request with `max_parallel: 2`
@@ -190,6 +190,6 @@ conflicts (`!! conflict on <path>`) and per-agent results.
   see.
 - The critic fallback is a different route, not necessarily a different model
   family.
-- The conflict bus is in-process and per-run; one daemon per journal in v1.0.2.
+- The conflict bus is in-process and per-run; one daemon per journal in v1.0.3.
 
 See [Providers & Models](./providers.md) for the routes involved.

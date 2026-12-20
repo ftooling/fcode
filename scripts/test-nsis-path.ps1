@@ -6,7 +6,7 @@
 # The real compiled NSIS hook is also exercised by scripts/verify-windows.ps1.
 
 $ErrorActionPreference = "Stop"
-$InstallDir = "C:\Users\demo\AppData\Local\fcode"
+$InstallDir = "C:\Users\user\AppData\Local\fcode"
 
 function Remove-FcodePath([string]$Path) {
   if ([string]::IsNullOrEmpty($Path)) { return "" }

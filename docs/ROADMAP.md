@@ -1,7 +1,33 @@
 # fcode Roadmap
 
-Status: v1.0.2 shipped. The milestones below are future work; none of them exist
+Status: v1.0.3 shipped. The milestones below are future work; none of them exist
 today.
+
+---
+
+## v1.0.3: shipped
+
+- Provider lifecycle root-cause fixes: corrupt or empty custom provider records
+  no longer abort reload, stale entries can be deleted, readiness accounts for
+  inline keys, key pools, and `secrets.env`, and wire-specific `/models`
+  discovery uses the right auth headers.
+- OpenCode config import understands nested `settings.baseURL`/`apiKey`,
+  object-shaped models, and `env` arrays, and reloads the backend after apply.
+- Desktop Settings/Automations navigation, spacing rhythm, Privacy & Telemetry
+  panel, About panel with Copy System Info, safe Markdown release notes modal,
+  external URL opener, provider deletion, stable hover grid, body-level portal
+  menus, richer remote explorer, branch/repository picker, reasoning popover,
+  and Tauri-backed clone/worktree flows.
+- Shared display-path normalization across Desktop, TUI, daemon, and CLI;
+  `fcode doctor --redact`; git branch list/switch APIs routed to local, WSL,
+  and SSH environments.
+- Strict anonymous telemetry boundary: allowed structured events only, strict
+  property filtering, separate crash-report opt-in, scrubbing, OTLP separation,
+  and `DO_NOT_TRACK=1` / `FCODE_TELEMETRY=0` overrides.
+- Repository hygiene and GitHub Free-Tier automation: issue forms, path
+  labeler, safe `/assign`, categorized release notes with tests, gitleaks in
+  CI and local hooks, generic path/secret guards, umbrella org profile, and
+  privacy documentation.
 
 ---
 

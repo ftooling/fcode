@@ -14,6 +14,7 @@ pub mod error;
 pub mod event;
 pub mod ids;
 pub mod ipc;
+pub mod paths;
 mod schema;
 pub mod session;
 
@@ -28,6 +29,7 @@ pub use ipc::{
     HelloResponse, IpcFrame, MAX_EVENT_PAGE, MAX_PROMPT_BYTES, MAX_SESSION_PAGE, MAX_TITLE_BYTES,
     ServerNotification, ServerResponse,
 };
+pub use paths::normalize_display_path;
 pub use session::{SessionSnapshot, SessionStatus, SessionSummary};
 
 /// The protocol version advertised by this workspace.

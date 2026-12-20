@@ -3,6 +3,8 @@ pre-commit:
   commands:
     git-guard:
       run: bash scripts/git-guard.sh pre-commit
+    hygiene:
+      run: bash scripts/check-repo-hygiene.sh
 commit-msg:
   commands:
     git-guard-message:

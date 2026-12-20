@@ -14,6 +14,11 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   RUST_TOOLCHAIN: "stable"
+  FCODE_GIT_COMMIT: ${{ github.sha }}
+  # Public PostHog project client key (not a secret in the security sense, but
+  # kept in repository secrets so no token literal lives in Git). Users must
+  # explicitly opt in before any event can egress.
+  FCODE_POSTHOG_KEY: ${{ secrets.FCODE_POSTHOG_KEY }}
 
 jobs:
   linux-x64:
@@ -201,6 +206,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      pull-requests: write
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -253,21 +259,33 @@ jobs:
               --title "fcode $GITHUB_REF_NAME" \
               --notes-file release-notes.md
           fi
-      - name: Publish changelog and release feed
+      - name: Open changelog and release feed PR
         continue-on-error: true
         env:
+          GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if git diff --quiet -- CHANGELOG.md website/public/releases.json; then
             echo "changelog and release feed already up to date"
             exit 0
           fi
+          branch="docs/release-notes-${GITHUB_REF_NAME}"
           git config user.name "Furkan Köykıran"
           git config user.email "furkankoykiran@gmail.com"
+          git checkout -B "${branch}"
           git add CHANGELOG.md website/public/releases.json
-          git commit -m "docs: update changelog and release feed for $GITHUB_REF_NAME"
-          git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:main"
+          git commit -m "docs(release): record ${GITHUB_REF_NAME} changelog and release feed"
+          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
+          existing="$(gh pr list --head "${branch}" --base main --state open --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+          if [ -n "${existing}" ]; then
+            echo "Updated existing changelog PR #${existing}"
+            exit 0
+          fi
+          gh pr create --base main --head "${branch}" \
+            --title "docs(release): record ${GITHUB_REF_NAME} changelog and release feed" \
+            --body "Automated release follow-up for ${GITHUB_REF_NAME}. Updates CHANGELOG.md and website/public/releases.json with the formatted release notes. Safe to merge after release checks pass."
       - name: Notify org profile refresh
         continue-on-error: true
         env:

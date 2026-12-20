@@ -145,6 +145,15 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
         fcode_protocol::PROTOCOL_VERSION,
         options.socket.display()
     );
+    if fcode_daemon::posthog::is_egress_allowed_from_env(
+        &fcode_provider::config_store::load_settings().unwrap_or_default(),
+    ) {
+        tokio::spawn(fcode_daemon::posthog::capture_event(
+            "app_started",
+            "daemon",
+            serde_json::json!({ "app_mode": "daemon" }),
+        ));
+    }
     let http_state = state.clone();
     let http_shutdown = shutdown.clone();
     let server = axum::serve(listener, http::router(std::sync::Arc::new(http_state)))

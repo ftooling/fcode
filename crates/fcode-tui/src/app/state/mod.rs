@@ -154,7 +154,7 @@ impl Default for AppState {
             .unwrap_or_else(|| "dark".to_string());
         Self {
             workspace: std::env::current_dir()
-                .map(|path| path.display().to_string())
+                .map(|path| fcode_protocol::normalize_display_path(&path.display().to_string()))
                 .unwrap_or_else(|_| ".".to_string()),
             branch: "main".to_string(),
             // Zero default bias: the runner resolves the first ready route

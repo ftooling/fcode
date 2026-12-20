@@ -1,0 +1,51 @@
+"desktop":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "apps/desktop/**"
+"tui":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/fcode-tui/**"
+"daemon":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/fcode-daemon/**"
+          - "crates/fcode-core/**"
+          - "crates/fcode-protocol/**"
+          - "crates/fcode-provider/**"
+          - "crates/fcode-tools/**"
+          - "crates/fcode-memory/**"
+          - "crates/fcode-mcp/**"
+          - "crates/fcode-acp/**"
+          - "crates/fcode-swarm/**"
+          - "crates/fcode-plugin/**"
+"ux":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "apps/desktop/src/styles/**"
+          - "apps/desktop/src/components/**"
+          - "crates/fcode-tui/src/app/**"
+"docs":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "website/**"
+          - "README.md"
+          - "CONTRIBUTING.md"
+          - "SECURITY.md"
+          - "CHANGELOG.md"
+"benchmarks":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "benchmarks/**"
+          - "scripts/bench*"
+          - "scripts/render-benchmarks.mjs"
+"security":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "SECURITY.md"
+          - "deny.toml"
+          - ".github/workflows/**"
+          - ".github/CODEOWNERS"
+          - "scripts/git-guard.sh"
+          - "scripts/check-repo-hygiene.sh"

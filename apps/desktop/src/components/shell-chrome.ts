@@ -522,7 +522,9 @@ export function renderChat(): void {
   perm.textContent = state.permissionMode;
   perm.dataset.mode = state.permissionMode;
   const reasoning = $("#reasoning-pill") as HTMLButtonElement;
-  reasoning.textContent = `${t("model.effort").toLowerCase()} · ${state.reasoning}`;
+  reasoning.textContent = `${t("model.effort").toLowerCase()} · ${t(`model.effort.${state.reasoning}`).toLowerCase()}`;
+  reasoning.title = `${t("reasoning.title")} · ${state.reasoning}`;
+  reasoning.setAttribute("aria-label", `${t("reasoning.title")}: ${t(`model.effort.${state.reasoning}`)}`);
   const branchEl = q("#branch");
   if (branchEl) branchEl.textContent = summary.sidebar;
   const deckBranch = q("#deck-branch-name");

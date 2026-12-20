@@ -3,44 +3,41 @@ changelog:
     labels:
       - skip-changelog
       - no-release-notes
+      - internal
   categories:
     - title: New Features
       labels:
-        - feature
         - enhancement
-        - "type: feature"
+        - feature
         - new-feature
     - title: UX & Parity
       labels:
         - ux
-        - ui
+        - desktop
+        - tui
         - parity
         - "area: desktop"
         - "area: tui"
-        - "type: ux"
     - title: Bug Fixes
       labels:
         - bug
         - fix
-        - "type: bug"
         - regression
     - title: Performance & Benchmarks
       labels:
-        - performance
         - benchmarks
+        - performance
         - benchmark
-        - "type: performance"
     - title: Security & Hygiene
       labels:
         - security
         - hygiene
         - ci
         - dependencies
-        - "type: security"
     - title: Documentation
       labels:
-        - documentation
         - docs
+        - documentation
     - title: Other Changes
       labels:
         - "*"

@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -399,6 +400,67 @@ fn collect_model_hint(value: &Value) -> Option<String> {
     }
 }
 
+fn quote_mcp_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    if arg
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\'))
+    {
+        format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        arg.to_string()
+    }
+}
+
+fn mcp_command_string(masked: &Value) -> String {
+    match masked.get("command") {
+        Some(Value::String(command)) => command.trim().to_string(),
+        Some(Value::Array(args)) => args
+            .iter()
+            .filter_map(Value::as_str)
+            .map(quote_mcp_arg)
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+fn mcp_server_preview(name: String, source: &str, masked: &Value) -> Value {
+    let command = mcp_command_string(masked);
+    let enabled = masked
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut server = json!({
+        "name": name,
+        "source": source,
+        "command": command,
+        "config": masked,
+        "enabled": enabled,
+    });
+    if command.is_empty()
+        && let Some(url) = masked
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.trim().is_empty())
+    {
+        let transport = match masked
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("sse") => "sse",
+            _ => "streamable_http",
+        };
+        server["transport"] = json!(transport);
+        server["url"] = json!(url);
+    }
+    server
+}
+
 fn extract_mcp_servers(value: &Value, source: &str, vault: &mut SecretVault) -> Vec<Value> {
     let mut out = Vec::new();
     let Some(map) = value.as_object() else {
@@ -416,18 +478,7 @@ fn extract_mcp_servers(value: &Value, source: &str, vault: &mut SecretVault) -> 
                     continue;
                 };
                 let masked = mask_json_value(entry, None, vault);
-                let command = masked
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                out.push(json!({
-                    "name": name,
-                    "source": source,
-                    "command": command,
-                    "config": masked,
-                    "enabled": true,
-                }));
+                out.push(mcp_server_preview(name, source, &masked));
             }
         }
         Value::Array(items) => {
@@ -438,23 +489,84 @@ fn extract_mcp_servers(value: &Value, source: &str, vault: &mut SecretVault) -> 
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("{source}-mcp-{idx}"));
-                let command = masked
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                out.push(json!({
-                    "name": name,
-                    "source": source,
-                    "command": command,
-                    "config": masked,
-                    "enabled": true,
-                }));
+                out.push(mcp_server_preview(name, source, &masked));
             }
         }
         _ => {}
     }
     out
+}
+
+fn string_field(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn imported_models(value: Option<&Value>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(text) = item.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+                    out.push(text.to_string());
+                    continue;
+                }
+                if let Some(entry) = item.as_object() {
+                    for key in ["modelID", "id", "model", "name"] {
+                        if let Some(text) = string_field(entry.get(key)) {
+                            out.push(text);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Value::Object(models) => {
+            let mut keys: Vec<&String> = models.keys().collect();
+            keys.sort();
+            for key in keys {
+                if let Some(entry) = models.get(key).and_then(Value::as_object)
+                    && let Some(model_id) = string_field(entry.get("modelID"))
+                {
+                    out.push(model_id);
+                } else if !key.trim().is_empty() {
+                    out.push(key.trim().to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn infer_wire(
+    package: Option<&str>,
+    raw: Option<&Value>,
+    settings: Option<&serde_json::Map<String, Value>>,
+) -> Option<String> {
+    if let Some(wire) = string_field(raw.and_then(|value| value.get("wire")))
+        .or_else(|| string_field(settings.and_then(|map| map.get("wire"))))
+    {
+        return Some(wire);
+    }
+    let package = package?.to_ascii_lowercase();
+    if package.contains("anthropic") {
+        Some("anthropic_messages".to_string())
+    } else if package.contains("google") || package.contains("gemini") {
+        Some("gemini_native".to_string())
+    } else if package.contains("openai") || package.contains("compatible") {
+        Some("openai_chat".to_string())
+    } else {
+        None
+    }
 }
 
 fn provider_entry_from_masked(
@@ -463,43 +575,49 @@ fn provider_entry_from_masked(
     vault: &mut SecretVault,
 ) -> Option<(StoredProviderConfig, Value)> {
     let obj = masked.as_object()?;
-    let base_url = obj
-        .get("base_url")
-        .or_else(|| obj.get("baseURL"))
-        .or_else(|| obj.get("url"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let settings = obj.get("settings").and_then(Value::as_object);
+    let fields = ["base_url", "baseURL", "baseUrl", "url"];
+    let base_url = fields
+        .iter()
+        .find_map(|key| string_field(obj.get(*key)))
+        .or_else(|| {
+            settings.and_then(|map| fields.iter().find_map(|key| string_field(map.get(*key))))
+        })
+        .unwrap_or_default();
     if base_url.is_empty() {
         return None;
     }
-    let api_key_env = obj
-        .get("api_key_env")
-        .or_else(|| obj.get("apiKeyEnv"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let api_key = obj
-        .get("api_key")
-        .or_else(|| obj.get("apiKey"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let wire = obj
-        .get("wire")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let chat_models = obj
-        .get("chat_models")
-        .or_else(|| obj.get("models"))
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
+    let api_key_env = string_field(obj.get("api_key_env"))
+        .or_else(|| string_field(obj.get("apiKeyEnv")))
+        .or_else(|| {
+            obj.get("env")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+                        })
+                })
                 .map(ToOwned::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        });
+    let api_key = string_field(obj.get("api_key"))
+        .or_else(|| string_field(obj.get("apiKey")))
+        .or_else(|| string_field(settings.and_then(|map| map.get("apiKey"))))
+        .or_else(|| string_field(settings.and_then(|map| map.get("api_key"))));
+    let wire = infer_wire(
+        string_field(obj.get("package"))
+            .or_else(|| string_field(obj.get("npm")))
+            .as_deref(),
+        Some(masked),
+        settings,
+    );
+    let mut chat_models = imported_models(obj.get("chat_models").or_else(|| obj.get("models")));
+    if chat_models.is_empty() {
+        chat_models = imported_models(settings.and_then(|map| map.get("models")));
+    }
 
     let mut cfg = StoredProviderConfig {
         base_url: base_url.clone(),
@@ -538,13 +656,14 @@ fn provider_entry_from_masked(
         "wire": cfg.wire,
         "chat_models": cfg.chat_models,
     });
-    if obj.get("api_key").is_some() || obj.get("apiKey").is_some() {
+    let masked_key = obj
+        .get("api_key")
+        .or_else(|| obj.get("apiKey"))
+        .or_else(|| settings.and_then(|map| map.get("apiKey")))
+        .or_else(|| settings.and_then(|map| map.get("api_key")))
+        .cloned();
+    if let Some(masked_key) = masked_key {
         // show masked placeholder, never raw
-        let masked_key = obj
-            .get("api_key")
-            .or_else(|| obj.get("apiKey"))
-            .cloned()
-            .unwrap_or(Value::Null);
         if let Some(map) = preview.as_object_mut() {
             map.insert("api_key".to_string(), masked_key);
         }
@@ -561,7 +680,7 @@ fn extract_providers(
     let Some(map) = value.as_object() else {
         return out;
     };
-    let Some(providers) = map.get("providers") else {
+    let Some(providers) = map.get("providers").or_else(|| map.get("provider")) else {
         return out;
     };
     let Some(pmap) = providers.as_object() else {
@@ -688,6 +807,19 @@ fn resolve_masked_json(value: &Value, vault: &SecretVault) -> Value {
     }
 }
 
+fn providers_path_with_override(fcode_config_dir: &Path, override_path: Option<&str>) -> PathBuf {
+    override_path
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fcode_config_dir.join("providers.toml"))
+}
+
+fn providers_path_for(fcode_config_dir: &Path) -> PathBuf {
+    let override_path = std::env::var(crate::provider_backend::PROVIDERS_FILE_ENV).ok();
+    providers_path_with_override(fcode_config_dir, override_path.as_deref())
+}
+
 type ImportPlanTuple = (
     ImportPreviewResult,
     Vec<(String, StoredProviderConfig)>,
@@ -710,7 +842,7 @@ fn collect_import_plan(
     }
     preview.sources = selected.iter().map(|k| k.id().to_string()).collect();
 
-    let existing_providers = load_providers_from(&fcode_config_dir.join("providers.toml"))
+    let existing_providers = load_providers_from(&providers_path_for(fcode_config_dir))
         .unwrap_or_default()
         .providers;
 
@@ -745,6 +877,15 @@ fn collect_import_plan(
             let masked = mask_json_value(&value, None, &mut vault);
 
             for (name, cfg, provider_preview) in extract_providers(&masked, kind.id(), &mut vault) {
+                if let Err(error) =
+                    crate::provider_backend::validate_provider_doc_entry_shape(&name, &cfg)
+                {
+                    push_unique(
+                        &mut preview.warnings,
+                        format!("provider `{name}` skipped: {error}"),
+                    );
+                    continue;
+                }
                 if let Some(prev_source) = seen_provider_names.get(&name) {
                     push_unique(
                         &mut preview.conflicts,
@@ -828,6 +969,7 @@ fn collect_import_plan(
 pub fn apply_import(
     home_dir: &Path,
     fcode_config_dir: &Path,
+    fcode_data_dir: &Path,
     sources: &[String],
 ) -> Result<ImportApplyResult, String> {
     let (preview, provider_configs, mcp_servers) =
@@ -839,7 +981,7 @@ pub fn apply_import(
 
     fs::create_dir_all(fcode_config_dir).map_err(|e| e.to_string())?;
 
-    let providers_path = fcode_config_dir.join("providers.toml");
+    let providers_path = providers_path_for(fcode_config_dir);
     let mut providers_doc = load_providers_from(&providers_path).unwrap_or_default();
     for (name, cfg) in provider_configs {
         if providers_doc.providers.contains_key(&name) {
@@ -868,7 +1010,7 @@ pub fn apply_import(
         result.default_model_set = true;
     }
 
-    let mcp_path = fcode_config_dir.join("mcp.json");
+    let mcp_path = fcode_data_dir.join("mcp.json");
     let mut existing_mcp = load_mcp_file(&mcp_path);
     let added = merge_mcp_servers(&mut existing_mcp, &mcp_servers);
     if added > 0 {
@@ -921,6 +1063,7 @@ async fn preview_handler(
 }
 
 async fn apply_handler(
+    State(state): State<Arc<DaemonState>>,
     Json(body): Json<ImportRequest>,
 ) -> Result<Json<ImportApplyResult>, (StatusCode, String)> {
     if !body.confirm {
@@ -936,9 +1079,31 @@ async fn apply_handler(
         )
     })?;
     let config_dir = fcode_provider::config_store::config_dir();
-    apply_import(&home, &config_dir, &body.sources)
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+    let data_dir = crate::schedule::data_dir();
+    let applied = apply_import(&home, &config_dir, &data_dir, &body.sources)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // Imported providers must become live immediately, otherwise they show up
+    // in the provider list but stay offline and absent from the model picker
+    // until the daemon restarts.
+    if applied.providers_added > 0 || applied.providers_updated > 0 {
+        if let Some(backend) = &state.provider
+            && let Err(error) = backend.reload_from_disk()
+        {
+            tracing::warn!(%error, "provider reload after import failed");
+        }
+        if crate::posthog::is_egress_allowed_from_env(
+            &fcode_provider::config_store::load_settings().unwrap_or_default(),
+        ) {
+            for _ in 0..applied.providers_added {
+                tokio::spawn(crate::posthog::capture_event(
+                    "provider_connected",
+                    "daemon",
+                    json!({ "app_mode": "daemon" }),
+                ));
+            }
+        }
+    }
+    Ok(Json(applied))
 }
 
 pub fn router() -> Router<Arc<DaemonState>> {
@@ -972,9 +1137,180 @@ mod tests {
     }
 
     #[test]
+    fn opencode_nested_provider_shape_imports_models_and_inline_key() {
+        let home = temp_dir("home-opencode-shape");
+        let config_dir = temp_dir("config-opencode-shape");
+        let data_dir = temp_dir("data-opencode-shape");
+        write(
+            &home.join(".config/opencode/opencode.json"),
+            r#"{
+  "providers": {
+    "gateway": {
+      "name": "Gateway",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "env": ["GATEWAY_API_KEY"],
+      "settings": {
+        "baseURL": "https://gateway.example/v1",
+        "apiKey": "fixture-imported-key-123456"
+      },
+      "models": {
+        "opencode/big-pickle": { "name": "Big Pickle", "modelID": "opencode/big-pickle" },
+        "opencode/fast": { "name": "Fast" }
+      }
+    }
+  }
+}"#,
+        );
+
+        let preview =
+            build_import_preview(&home, &config_dir, &["opencode".to_string()]).expect("preview");
+        let provider = preview
+            .providers
+            .iter()
+            .find(|entry| entry["name"] == "gateway")
+            .expect("gateway provider imported from nested OpenCode shape");
+        assert_eq!(provider["base_url"], json!("https://gateway.example/v1"));
+        assert!(
+            provider["chat_models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model == "opencode/big-pickle")
+        );
+        assert!(!preview.diff.contains("fixture-imported-key-123456"));
+
+        let applied =
+            apply_import(&home, &config_dir, &data_dir, &["opencode".to_string()]).expect("apply");
+        assert_eq!(applied.providers_added, 1);
+        let doc = load_providers_from(&config_dir.join("providers.toml")).expect("providers.toml");
+        let cfg = doc.providers.get("gateway").expect("gateway saved");
+        assert_eq!(cfg.base_url, "https://gateway.example/v1");
+        assert_eq!(
+            cfg.chat_models,
+            vec![
+                "opencode/big-pickle".to_string(),
+                "opencode/fast".to_string()
+            ]
+        );
+        assert_eq!(cfg.keys.len(), 1);
+        assert_eq!(
+            cfg.keys[0].api_key.as_deref(),
+            Some("fixture-imported-key-123456")
+        );
+
+        let pool = crate::provider_pool::ProviderPoolRegistry::from_document_and_env(
+            &doc,
+            &std::collections::BTreeMap::new(),
+        );
+        assert!(pool.ready_provider_ids().contains(&"gateway".to_string()));
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn opencode_mcp_array_command_and_enabled_flag_import_to_data_dir() {
+        let home = temp_dir("home-opencode-mcp-shape");
+        let config_dir = temp_dir("config-opencode-mcp-shape");
+        let data_dir = temp_dir("data-opencode-mcp-shape");
+        write(
+            &home.join(".config/opencode/opencode.json"),
+            r#"{
+  "mcp": {
+    "array-mcp": {
+      "type": "local",
+      "command": ["npx", "-y", "example-mcp", "path with space"],
+      "enabled": false
+    },
+    "remote-mcp": {
+      "type": "remote",
+      "url": "https://mcp.example.invalid/sse",
+      "enabled": true
+    }
+  }
+}"#,
+        );
+        let applied =
+            apply_import(&home, &config_dir, &data_dir, &["opencode".to_string()]).expect("apply");
+        assert_eq!(applied.mcp_servers_added, 2);
+        let mcp_json = fs::read_to_string(data_dir.join("mcp.json")).expect("mcp.json in data dir");
+        assert!(!config_dir.join("mcp.json").exists());
+        let value: Value = serde_json::from_str(&mcp_json).expect("valid mcp json");
+        let servers = value["servers"].as_array().expect("servers array");
+        let array_mcp = servers
+            .iter()
+            .find(|server| server["name"] == "array-mcp")
+            .expect("array-mcp saved");
+        assert!(array_mcp["command"].as_str().is_some_and(
+            |cmd| cmd.contains("npx -y example-mcp") && cmd.contains("path with space")
+        ));
+        assert_eq!(array_mcp["enabled"], json!(false));
+        let remote_mcp = servers
+            .iter()
+            .find(|server| server["name"] == "remote-mcp")
+            .expect("remote-mcp saved");
+        assert_eq!(remote_mcp["transport"], json!("streamable_http"));
+        assert_eq!(remote_mcp["url"], json!("https://mcp.example.invalid/sse"));
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(config_dir);
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn invalid_imported_provider_names_are_warned_and_not_counted() {
+        let home = temp_dir("home-invalid-provider");
+        let config_dir = temp_dir("config-invalid-provider");
+        let data_dir = temp_dir("data-invalid-provider");
+        write(
+            &home.join(".config/opencode/opencode.json"),
+            r#"{
+  "providers": {
+    "openai.com": {
+      "base_url": "https://api.example.com/v1",
+      "api_key": "fixture-imported-key",
+      "chat_models": ["m1"]
+    }
+  }
+}"#,
+        );
+        let preview =
+            build_import_preview(&home, &config_dir, &["opencode".to_string()]).expect("preview");
+        assert!(preview.providers.is_empty());
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("openai.com") && warning.contains("skipped"))
+        );
+        let applied =
+            apply_import(&home, &config_dir, &data_dir, &["opencode".to_string()]).expect("apply");
+        assert_eq!(applied.providers_added, 0);
+        assert!(!config_dir.join("providers.toml").exists());
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(config_dir);
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn providers_path_respects_explicit_override() {
+        let config_dir = Path::new("/tmp/fcode-config-helper");
+        assert_eq!(
+            providers_path_with_override(config_dir, None),
+            PathBuf::from("/tmp/fcode-config-helper/providers.toml")
+        );
+        assert_eq!(
+            providers_path_with_override(config_dir, Some("/tmp/custom-providers.toml")),
+            PathBuf::from("/tmp/custom-providers.toml")
+        );
+        assert_eq!(
+            providers_path_with_override(config_dir, Some("  ")),
+            PathBuf::from("/tmp/fcode-config-helper/providers.toml")
+        );
+    }
+
+    #[test]
     fn scan_preview_apply_masks_secrets_and_merges_non_destructively() {
         let home = temp_dir("home");
         let config_dir = temp_dir("config");
+        let data_dir = temp_dir("data");
         let workspace = temp_dir("workspace");
 
         // Existing fcode config should be preserved (non-destructive merge).
@@ -997,7 +1333,7 @@ default_model = "existing/model"
 "#,
         );
         write(
-            &config_dir.join("mcp.json"),
+            &data_dir.join("mcp.json"),
             r#"{"servers":[{"name":"existing-mcp","command":"echo ok","enabled":true}]}"#,
         );
 
@@ -1094,6 +1430,7 @@ args = ["server.js"]
         let applied = apply_import(
             &home,
             &config_dir,
+            &data_dir,
             &[
                 "claude".to_string(),
                 "codex".to_string(),
@@ -1126,7 +1463,8 @@ args = ["server.js"]
             fs::read_to_string(config_dir.join("settings.toml")).expect("settings.toml");
         assert!(settings_toml.contains("default_model = \"existing/model\""));
 
-        let mcp_json = fs::read_to_string(config_dir.join("mcp.json")).expect("mcp.json");
+        let mcp_json = fs::read_to_string(data_dir.join("mcp.json")).expect("mcp.json");
+        assert!(!config_dir.join("mcp.json").exists());
         assert!(mcp_json.contains("existing-mcp"));
         assert!(mcp_json.contains("claude-mcp"));
         assert!(mcp_json.contains("codex-mcp"));
@@ -1142,6 +1480,7 @@ args = ["server.js"]
         let applied2 = apply_import(
             &home,
             &config_dir,
+            &data_dir,
             &["claude".to_string(), "codex".to_string()],
         )
         .expect("reapply");
@@ -1150,6 +1489,7 @@ args = ["server.js"]
 
         let _ = fs::remove_dir_all(home);
         let _ = fs::remove_dir_all(config_dir);
+        let _ = fs::remove_dir_all(data_dir);
         let _ = fs::remove_dir_all(workspace);
     }
 
@@ -1157,6 +1497,7 @@ args = ["server.js"]
     fn apply_requires_confirm_and_preview_is_non_mutating() {
         let home = temp_dir("confirm-home");
         let config_dir = temp_dir("confirm-config");
+        let data_dir = temp_dir("confirm-data");
         write(
             &home.join(".claude/settings.json"),
             r#"{"providers":{"p":{"base_url":"https://example.com/v1","api_key":"sk-secret","chat_models":["m"]}}}"#,
@@ -1169,6 +1510,7 @@ args = ["server.js"]
         assert!(!config_dir.join("providers.toml").exists());
         assert!(!config_dir.join("settings.toml").exists());
         assert!(!config_dir.join("mcp.json").exists());
+        assert!(!data_dir.join("mcp.json").exists());
 
         // The HTTP handler enforces confirm; the core apply function is explicit.
         // Simulate handler contract:
@@ -1183,7 +1525,7 @@ args = ["server.js"]
                     "confirm must be true to apply import".to_string(),
                 ));
             }
-            apply_import(&home, &config_dir, &body.sources)
+            apply_import(&home, &config_dir, &data_dir, &body.sources)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e))
         })()
         .expect_err("confirm false must fail");
@@ -1193,6 +1535,7 @@ args = ["server.js"]
 
         let _ = fs::remove_dir_all(home);
         let _ = fs::remove_dir_all(config_dir);
+        let _ = fs::remove_dir_all(data_dir);
     }
 
     #[test]

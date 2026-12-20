@@ -84,8 +84,17 @@ scripts/bench-compare.sh benchmarks/results.json
 
 ---
 
-## 5. Commit and PR discipline
+## 5. Community workflow and claiming issues
+
+- Use the structured issue forms for bugs and feature requests. They ask for `fcode --version`, surface, OS/architecture, environment, and redacted diagnostics.
+- For bug reports, copy diagnostics with Desktop `Settings -> About -> Copy System Info` or run `fcode doctor --redact`.
+- Issues labeled `good first issue` or `help wanted` are open for contributors. Comment `/assign` on one of them to claim it (bot-free, Free-Tier compatible). Please keep at most two open assignments at a time.
+- First-time contributors are welcome. A maintainer will review PRs and help with any small hygiene fixes needed before merge.
+
+## 6. Commit and PR discipline
 
 - Follow [Conventional Commits](https://www.conventionalcommits.org/) or clear concise commit titles matching `ftooling/fcode` history.
 - Keep commits free of bot trailers or local temporary artifacts.
+- PRs are auto-labeled by changed paths and conventional title prefixes so `.github/release.yml` produces clean categorized release notes.
+- Fill in the pull request template, link the related issue, and include the root cause and verification evidence.
 - Changes touching the journal schema, provider routing/allowlists, shell/tool boundaries, swarm protocol, or new crates need an ADR under `docs/adr/`.

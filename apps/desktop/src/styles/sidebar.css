@@ -142,11 +142,25 @@ html[data-theme="solarized-light"] .brand-light-only { display: inline-block; }
 .shortcut-row span { margin-left: 4px; }
 
 /* ---------- project/session hover actions & full environment badges ---------- */
+/*
+ * Hover must never change layout geometry. The row is a fixed two-column grid:
+ * the main button gets the remaining width and a permanent 56px action slot
+ * is reserved for the two icon buttons. Actions fade with opacity only, so
+ * moving the pointer can never trigger a layout-shifting hover oscillation.
+ */
 .project-row {
   position: relative;
-  display: flex; align-items: center; gap: 2px; min-width: 0;
-  width: 100%; max-width: 100%; box-sizing: border-box; overflow: hidden;
-  border-radius: var(--radius-sm); padding: 0 4px 0 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 56px;
+  align-items: center;
+  gap: 0;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  padding: 0;
   transition: background var(--motion) var(--ease), color var(--motion) var(--ease);
 }
 .project-row:hover, .project-node:focus-within .project-row,
@@ -155,20 +169,18 @@ html[data-theme="solarized-light"] .brand-light-only { display: inline-block; }
   flex: 1 1 auto; width: 100%; min-width: 0; gap: 4px;
   box-sizing: border-box; padding: 2px 4px 2px 6px; background: transparent;
 }
-.project-node:hover .project-row .project-node-head,
-.project-node:focus-within .project-row .project-node-head,
-.project-row:focus-within .project-row .project-node-head {
-  padding-right: 60px;
-}
 .project-row .project-node-head:hover, .project-row .project-node-head.active {
   background: transparent; color: inherit;
 }
 .project-row-actions {
-  position: absolute; right: 4px; top: 0; bottom: 0; height: 100%;
-  display: inline-flex; align-items: center; gap: 0;
-  width: 56px; max-width: 56px; overflow: hidden;
-  opacity: 0; pointer-events: none; background: var(--elevated-2);
+  position: static;
+  display: inline-flex; align-items: center; justify-content: flex-end; gap: 0;
+  width: 56px; min-width: 56px; max-width: 56px; height: 28px;
+  overflow: hidden;
+  opacity: 0; pointer-events: none;
+  background: transparent;
   transition: opacity var(--motion) var(--ease);
+  will-change: opacity;
 }
 .project-node:hover .project-row-actions,
 .project-node:focus-within .project-row-actions,
@@ -181,7 +193,7 @@ html[data-theme="solarized-light"] .brand-light-only { display: inline-block; }
 .project-node-head .tree-count { margin-left: 0; flex: 0 0 auto; transition: opacity var(--motion) var(--ease); }
 .project-node:hover .project-node-head .tree-count,
 .project-node:focus-within .project-node-head .tree-count {
-  opacity: 0; width: 0; margin: 0; overflow: hidden;
+  opacity: 0.35;
 }
 .session-row .session-rename,
 .session-row .session-more {

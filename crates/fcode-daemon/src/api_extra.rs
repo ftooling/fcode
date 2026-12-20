@@ -36,6 +36,7 @@ pub fn router() -> Router<Arc<DaemonState>> {
     Router::new()
         .route("/api/v1/models", get(models))
         .route("/api/v1/providers", get(providers))
+        .route("/api/v1/system/info", get(system_info))
         .route("/api/v1/memory", get(memory_list).post(memory_put))
         .route("/api/v1/memory/search", get(memory_search))
         .route("/api/v1/memory/oplog", get(memory_oplog))
@@ -920,6 +921,59 @@ fn api_error(
         status,
         Json(json!({"code": code, "message": message.into()})),
     )
+}
+
+fn build_target_triple() -> &'static str {
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    {
+        "x86_64-pc-windows-msvc"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "windows"))]
+    {
+        "aarch64-pc-windows-msvc"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    {
+        "x86_64-apple-darwin"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        "aarch64-apple-darwin"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        "x86_64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        "aarch64-unknown-linux-gnu"
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_os = "windows"),
+        all(target_arch = "aarch64", target_os = "windows"),
+        all(target_arch = "x86_64", target_os = "macos"),
+        all(target_arch = "aarch64", target_os = "macos"),
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", target_os = "linux")
+    )))]
+    {
+        "unknown-target"
+    }
+}
+
+async fn system_info() -> Json<Value> {
+    Json(json!({
+        "version": fcode_protocol::PROTOCOL_VERSION,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "target": build_target_triple(),
+        "commit": option_env!("FCODE_GIT_COMMIT").unwrap_or("dev"),
+        "runtime": format!(
+            "Rust ({})",
+            if cfg!(debug_assertions) { "debug" } else { "release" }
+        ),
+        "daemon": "fcode-daemon",
+    }))
 }
 
 async fn models(State(state): State<Arc<DaemonState>>) -> Json<Value> {

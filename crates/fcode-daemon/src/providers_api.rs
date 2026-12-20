@@ -106,8 +106,6 @@ fn reload_pools(state: &DaemonState) {
     if let Some(backend) = &state.provider
         && let Err(error) = backend.reload_from_disk()
     {
-        // Молчаливый отказ запрещён: это единственный сигнал о том, что
-        // сохранённый конфиг не совпадает с загруженным.
         tracing::warn!(%error, "provider reload after config change failed");
     }
 }
@@ -287,6 +285,8 @@ struct DiscoverInput {
     base_url: Option<String>,
     #[serde(default)]
     api_key: Option<String>,
+    #[serde(default)]
+    wire: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -348,6 +348,8 @@ struct SettingsPatch {
     #[serde(default)]
     diagnostics_enabled: Option<bool>,
     #[serde(default)]
+    crash_reports_enabled: Option<bool>,
+    #[serde(default)]
     update_check_enabled: Option<bool>,
     #[serde(default)]
     onboarding_completed: Option<bool>,
@@ -375,6 +377,7 @@ fn settings_json(s: &GlobalSettings) -> Value {
         "telemetry_enabled": s.telemetry_enabled,
         "telemetry_export_traces": s.telemetry_enabled,
         "diagnostics_enabled": s.diagnostics_enabled,
+        "crash_reports_enabled": s.crash_reports_enabled,
         "update_check_enabled": s.update_check_enabled,
         "onboarding_completed": s.onboarding_completed,
     })
@@ -510,8 +513,23 @@ async fn manage_upsert(
         if cfg.wire.is_none() {
             cfg.wire = existing.wire.clone();
         }
+        if cfg.api_key_env.is_none() {
+            cfg.api_key_env = existing.api_key_env.clone();
+        }
+        if cfg.chat_models.is_empty() {
+            cfg.chat_models = existing.chat_models.clone();
+        }
+        if cfg.image_models.is_empty() {
+            cfg.image_models = existing.image_models.clone();
+        }
         if cfg.keys.is_empty() {
             cfg.keys = existing.keys.clone();
+        }
+        if cfg.rotation.is_none() {
+            cfg.rotation = existing.rotation.clone();
+        }
+        if cfg.cooldown_base_secs.is_none() {
+            cfg.cooldown_base_secs = existing.cooldown_base_secs;
         }
     }
     if cfg.base_url.is_empty() {
@@ -523,14 +541,16 @@ async fn manage_upsert(
         if cfg.chat_models.is_empty() {
             cfg.chat_models = preset.chat_models;
         }
+        if cfg.api_key_env.is_none() {
+            cfg.api_key_env = preset.api_key_env;
+        }
     }
     if !cfg.base_url.trim().is_empty() {
         crate::provider_backend::validate_provider_base_url(&cfg.base_url)
             .map_err(|reason| err(StatusCode::BAD_REQUEST, reason))?;
     }
-    // Валидируем запись так же, как её прочитает reload_from_disk: иначе
-    // сохранённый провайдер навсегда ломает перезагрузку бэкенда и не
-    // появляется ни в одном списке.
+    // Validate exactly as the runtime reload will read it, so a saved entry
+    // can never become invisible in the model picker after a silent failure.
     if let Err(error) = crate::provider_backend::validate_provider_doc_entry(&input.id, &cfg) {
         return Err(err(StatusCode::BAD_REQUEST, error.to_string()));
     }
@@ -571,6 +591,15 @@ async fn manage_upsert(
         )
     })?;
     reload_pools(&state);
+    if crate::posthog::is_egress_allowed_from_env(
+        &fcode_provider::config_store::load_settings().unwrap_or_default(),
+    ) {
+        tokio::spawn(crate::posthog::capture_event(
+            "provider_connected",
+            "daemon",
+            json!({ "app_mode": "daemon" }),
+        ));
+    }
 
     let ready = ready_set(&state);
     let entry = provider_entry(
@@ -606,9 +635,9 @@ async fn delete_provider(
     State(state): State<Arc<DaemonState>>,
     config_root: Option<Extension<ConfigRoot>>,
 ) -> ApiResult {
-    // Встроенные провайдеры восстанавливаются из каталога при каждой загрузке:
-    // удаление из файла не скрыло бы их, поэтому отклоняем сразу.
-    if matches!(id.as_str(), "vultr" | "arcehub" | "xingchi") {
+    if matches!(id.as_str(), "vultr" | "arcehub" | "xingchi")
+        || fcode_provider::PRESETS.iter().any(|preset| preset.id == id)
+    {
         return Err(err(
             StatusCode::BAD_REQUEST,
             "built-in provider cannot be deleted",
@@ -772,12 +801,17 @@ async fn test_key(
                 .as_ref()
                 .or(cfg.api_key_env.as_ref())
                 .ok_or_else(|| err(StatusCode::BAD_REQUEST, "no api key or env configured"))?;
-            std::env::var(env_name).map_err(|_| {
-                err(
-                    StatusCode::BAD_REQUEST,
-                    format!("env {env_name} is not set"),
-                )
-            })?
+            fcode_provider::config_store::load_secrets_env()
+                .get(env_name)
+                .filter(|value| !value.trim().is_empty())
+                .cloned()
+                .or_else(|| std::env::var(env_name).ok())
+                .ok_or_else(|| {
+                    err(
+                        StatusCode::BAD_REQUEST,
+                        format!("env {env_name} is not set"),
+                    )
+                })?
         }
     };
     let selected = SelectedKey {
@@ -822,6 +856,7 @@ async fn discover(
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "base_url is required"))?;
     crate::provider_backend::guard_provider_endpoint(&base_url)
         .map_err(|reason| err(StatusCode::BAD_REQUEST, reason))?;
+    let secrets_env = fcode_provider::config_store::load_secrets_env();
     let api_key = match input.api_key {
         Some(k) => k,
         None => {
@@ -835,19 +870,43 @@ async fn discover(
                         secret = k.clone();
                         break;
                     }
-                    if let Some(env) = key.api_key_env.as_ref().or(c.api_key_env.as_ref())
-                        && let Ok(k) = std::env::var(env)
+                    if let Some(env) = key
+                        .api_key_env
+                        .as_ref()
+                        .or(c.api_key_env.as_ref())
+                        .or(cfg.and_then(|cfg| cfg.api_key_env.as_ref()))
+                        && let Some(k) = secrets_env
+                            .get(env)
+                            .filter(|value| !value.trim().is_empty())
+                            .cloned()
+                            .or_else(|| std::env::var(env).ok())
                     {
                         secret = k;
                         break;
                     }
                 }
+                if secret.is_empty()
+                    && let Some(env) = c.api_key_env.as_deref()
+                {
+                    secret = secrets_env
+                        .get(env)
+                        .filter(|value| !value.trim().is_empty())
+                        .cloned()
+                        .or_else(|| std::env::var(env).ok())
+                        .unwrap_or_default();
+                }
             }
             secret
         }
     };
+    let wire = parse_wire(
+        input
+            .wire
+            .as_deref()
+            .or_else(|| cfg.and_then(|c| c.wire.as_deref())),
+    );
     let key_opt = (!api_key.trim().is_empty()).then_some(api_key.as_str());
-    match discover_models_remote(&*backend.transport(), &base_url, key_opt).await {
+    match discover_models_remote(&*backend.transport(), &base_url, wire, key_opt).await {
         Ok(models) => Ok(Json(json!({ "models": models }))),
         Err(e) => Err(err(StatusCode::BAD_GATEWAY, e.to_string())),
     }
@@ -1151,6 +1210,9 @@ async fn settings_patch(
     if let Some(v) = input.diagnostics_enabled {
         settings.diagnostics_enabled = v;
     }
+    if let Some(v) = input.crash_reports_enabled {
+        settings.crash_reports_enabled = v;
+    }
     if let Some(v) = input.update_check_enabled {
         settings.update_check_enabled = v;
     }
@@ -1345,6 +1407,61 @@ mod tests {
                 .iter()
                 .any(|p| p["id"] == "leaky")
         );
+    }
+
+    #[tokio::test]
+    async fn manage_rejects_unloadable_entries_and_accepts_valid_custom_provider() {
+        let dir = tempfile::tempdir().expect("config tempdir");
+        let app = test_app(dir.path());
+
+        let (status, value) = call(
+            app.clone(),
+            "POST",
+            "/api/v1/providers/manage",
+            Some(json!({
+                "id": "bad-wire",
+                "base_url": "http://127.0.0.1:12345/v1",
+                "wire": "bogus"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "value: {value}");
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unknown wire")
+        );
+        assert!(!dir.path().join("providers.toml").exists());
+
+        let (status, value) = call(
+            app,
+            "POST",
+            "/api/v1/providers/manage",
+            Some(json!({
+                "id": "localmodels",
+                "base_url": "http://127.0.0.1:12345/v1",
+                "wire": "openai_chat",
+                "chat_models": ["demo-model"],
+                "keys": [{
+                    "id": "key-1",
+                    "name": "primary",
+                    "api_key": "tk-local-demo",
+                    "enabled": true,
+                    "priority": 1,
+                    "weight": 1
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "value: {value}");
+        assert_eq!(value["provider"]["id"], json!("localmodels"));
+        let saved = load_providers_from(&dir.path().join("providers.toml")).expect("saved");
+        assert_eq!(
+            saved.providers["localmodels"].chat_models,
+            vec!["demo-model".to_string()]
+        );
+        assert_eq!(saved.providers["localmodels"].keys.len(), 1);
     }
 
     #[tokio::test]

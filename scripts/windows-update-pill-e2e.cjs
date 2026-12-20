@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 //
-// Live WebView2 CDP verification for the upgraded v1.0.2 Windows app:
+// Live WebView2 CDP verification for the upgraded v1.0.3 Windows app:
 // project hover actions stay inside the row/sidebar, first-click Model and
 // Environment popovers stay inside the viewport, @ mentions scroll, and the
-// top-right update pill detects, downloads, and SHA-256 verifies mock v1.0.3.
+// top-right update pill detects, downloads, and SHA-256 verifies mock v1.0.4.
 
 const { chromium } = require("playwright-core");
 
 const expectVersion = process.env.FCODE_E2E_UPDATE_EXPECT || "";
 const cdpUrl = process.env.FCODE_E2E_CDP_URL || "http://127.0.0.1:9222";
-const shot = process.env.FCODE_E2E_SHOT || "C:/fcode-runtime/screenshots/desktop-v1.0.2-update.png";
+const shot = process.env.FCODE_E2E_SHOT || "C:/fcode-runtime/screenshots/desktop-v1.0.3-update.png";
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -140,7 +140,7 @@ async function boundsInside(page, selector, label) {
   assert(activeScroll.top >= activeScroll.menuTop - 1 && activeScroll.bottom <= activeScroll.menuBottom + 1, "active mention is clipped");
   await page.keyboard.press("Escape");
 
-  // 4. Top-right update pill detects the mock v1.0.3 release and verifies it.
+  // 4. Top-right update pill detects the mock v1.0.4 release and verifies it.
   if (expectVersion) {
     const pill = page.locator("#update-pill");
     await waitUntil(() => pill.isVisible(), "update pill", 20000);

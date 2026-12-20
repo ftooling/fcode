@@ -4,7 +4,7 @@
 //! Catalog, settings sync, locale, telemetry, diagnostics, bug reports and
 //! update-management actions.
 
-import { apiGet, apiPatch, apiPost } from "../api/client";
+import { apiGet, apiPatch, apiPost, isTauri } from "../api/client";
 import { t, type Locale } from "../i18n";
 import type { Json } from "../lib/format";
 import { THEME_OPTIONS } from "../lib/themes";
@@ -103,6 +103,9 @@ export async function syncSettingsFromDaemon(): Promise<void> {
     if (typeof res.diagnostics_enabled === "boolean") {
       state.diagnosticsEnabled = res.diagnostics_enabled;
     }
+    if (typeof res.crash_reports_enabled === "boolean") {
+      state.crashReportsEnabled = res.crash_reports_enabled;
+    }
     if (typeof res.update_check_enabled === "boolean") {
       state.updateCheckEnabled = res.update_check_enabled;
     }
@@ -124,7 +127,7 @@ export async function syncSettingsFromDaemon(): Promise<void> {
   }
 }
 
-export async function patchSettings(patch: Json): Promise<void> {
+export async function patchSettings(patch: Json): Promise<boolean> {
   if (isThemeId(patch.theme)) {
     state.theme = patch.theme;
     localStorage.setItem("fcode-theme", state.theme);
@@ -132,6 +135,9 @@ export async function patchSettings(patch: Json): Promise<void> {
   }
   if (typeof patch.diagnostics_enabled === "boolean") {
     state.diagnosticsEnabled = patch.diagnostics_enabled;
+  }
+  if (typeof patch.crash_reports_enabled === "boolean") {
+    state.crashReportsEnabled = patch.crash_reports_enabled;
   }
   if (typeof patch.update_check_enabled === "boolean") {
     state.updateCheckEnabled = patch.update_check_enabled;
@@ -142,8 +148,9 @@ export async function patchSettings(patch: Json): Promise<void> {
   }
   try {
     await apiPatch(`/api/v1/settings?cwd=${encodeURIComponent(state.cwd)}`, patch);
+    return true;
   } catch {
-    // Local persistence still updated cleanly.
+    return false;
   }
 }
 
@@ -165,6 +172,52 @@ export async function switchLocale(locale: Locale): Promise<void> {
   if (state.automationsStudioOpen) hooks.openAutomationsStudio();
   await patchSettings({ locale });
   hooks.toast(t("toast.settingsSaved"));
+}
+
+export async function fetchSystemInfo(): Promise<void> {
+  try {
+    const res = await apiGet<Json>("/api/v1/system/info");
+    state.systemInfo = res && typeof res === "object" ? res : null;
+  } catch {
+    // Browser mock or older daemon: fall back to local navigator metadata.
+    state.systemInfo = null;
+  }
+  const os = String((state.systemInfo as any)?.os ?? navigator.platform ?? "unknown");
+  const arch = String((state.systemInfo as any)?.arch ?? "unknown");
+  state.systemInfo = {
+    version: String((state.systemInfo as any)?.version ?? state.version),
+    os,
+    arch,
+    target: String((state.systemInfo as any)?.target ?? "unknown"),
+    commit: String((state.systemInfo as any)?.commit ?? "dev"),
+    runtime: String((state.systemInfo as any)?.runtime ?? "web"),
+    daemon: String((state.systemInfo as any)?.daemon ?? "fcode-daemon"),
+    tauri: isTauri() ? "Tauri 2" : undefined,
+  };
+}
+
+export function systemInfoMarkdown(): string {
+  const info = state.systemInfo ?? {};
+  return [
+    "### fcode system info",
+    "",
+    `- fcode: v${String(info.version ?? state.version).replace(/^v/i, "")}`,
+    `- Commit: \`${String(info.commit ?? "dev")}\``,
+    `- Build target: \`${String(info.target ?? "unknown")}\``,
+    `- OS / Arch: ${String(info.os ?? "unknown")} / ${String(info.arch ?? "unknown")}`,
+    `- Runtime: ${String(info.runtime ?? "unknown")}${info.tauri ? ` / ${info.tauri}` : ""}`,
+    `- Daemon: \`${String(info.daemon ?? "fcode-daemon")}\``,
+  ].join("\n");
+}
+
+export async function copySystemInfo(): Promise<boolean> {
+  if (!state.systemInfo) await fetchSystemInfo();
+  try {
+    await navigator.clipboard?.writeText(systemInfoMarkdown());
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function loadTelemetrySummary(): Promise<void> {
