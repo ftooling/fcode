@@ -18,7 +18,9 @@ use fcode_core::{
     CoreError, ModelBackend, ModelReply, ModelRequest, ModelStep, ModelToolCall, ModelTurn,
     PromptImage,
 };
-use fcode_provider::config_store::{ProvidersDocument, load_providers_from, providers_path};
+use fcode_provider::config_store::{
+    ProvidersDocument, StoredProviderConfig, load_providers_from, providers_path,
+};
 use fcode_provider::key_pool::SelectedKey;
 use fcode_provider::wire::ImageAttachment;
 use fcode_provider::{
@@ -1066,6 +1068,45 @@ fn load_providers_doc() -> Result<ProvidersDocument, CoreError> {
         .map_err(|error| CoreError::InvalidRequest(format!("parse {}: {error}", path.display())))
 }
 
+/// Проверка сохранённой записи `providers.toml` на пригодность к загрузке в
+/// рантайм. Одна и та же проверка выполняется при сохранении через API и при
+/// чтении файла, поэтому сохранённый провайдер всегда совпадает с загруженным.
+pub(crate) fn validate_provider_doc_entry(
+    name: &str,
+    entry: &StoredProviderConfig,
+) -> Result<(), CoreError> {
+    if let Some(value) = entry.wire.as_deref()
+        && WireKind::parse(value).is_none()
+    {
+        return Err(CoreError::InvalidRequest(format!(
+            "provider `{name}` has unknown wire `{value}`; use openai_chat, \
+             openai_responses, anthropic_messages, or gemini_native"
+        )));
+    }
+    let local = is_loopback_base(&entry.base_url);
+    if entry.api_key_env.is_none() && entry.keys.is_empty() && !local {
+        return Err(CoreError::InvalidRequest(format!(
+            "provider `{name}` needs api_key_env or a key entry unless it is a loopback server"
+        )));
+    }
+    if !local && !entry.base_url.starts_with("https://") {
+        return Err(CoreError::InvalidRequest(format!(
+            "provider `{name}` must use https:// unless it is loopback"
+        )));
+    }
+    guard_provider_endpoint(&entry.base_url).map_err(CoreError::InvalidRequest)?;
+    // Политика кастомного провайдера строится из его собственного списка
+    // моделей; пустой список валиден: провайдер виден в списках, но пока
+    // не обслуживает ни одну модель.
+    fcode_provider::ModelPolicy::custom(
+        ProviderId::Custom(name.to_string()),
+        entry.chat_models.clone(),
+        entry.image_models.clone(),
+    )
+    .map_err(provider_error)?;
+    Ok(())
+}
+
 fn custom_providers_from_doc(
     doc: &ProvidersDocument,
 ) -> Result<BTreeMap<String, CustomProvider>, CoreError> {
@@ -1074,35 +1115,29 @@ fn custom_providers_from_doc(
         if matches!(name.as_str(), "vultr" | "arcehub" | "xingchi") {
             continue;
         }
-        let id = ProviderId::Custom(name.clone());
-        let wire = match entry.wire.as_deref() {
-            None => WireKind::OpenAiChat,
-            Some(value) => WireKind::parse(value).ok_or_else(|| {
-                CoreError::InvalidRequest(format!(
-                    "provider `{name}` has unknown wire `{value}`; use openai_chat, \
-                     openai_responses, anthropic_messages, or gemini_native"
-                ))
-            })?,
-        };
+        // Намеренно не прерываем загрузку: одна неисправная запись не должна
+        // скрывать остальные провайдеры. Проблема видна в логе и в ответе
+        // `POST /api/v1/providers/reload`.
+        if let Err(error) = validate_provider_doc_entry(name, entry) {
+            tracing::warn!(
+                provider = name.as_str(),
+                %error,
+                "skipping provider entry that cannot be loaded"
+            );
+            continue;
+        }
+        let wire = entry
+            .wire
+            .as_deref()
+            .and_then(WireKind::parse)
+            .unwrap_or(WireKind::OpenAiChat);
         let local = is_loopback_base(&entry.base_url);
-        if entry.api_key_env.is_none() && entry.keys.is_empty() && !local {
-            return Err(CoreError::InvalidRequest(format!(
-                "provider `{name}` needs api_key_env or a key entry unless it is a loopback server"
-            )));
-        }
-        if !local && !entry.base_url.starts_with("https://") {
-            return Err(CoreError::InvalidRequest(format!(
-                "provider `{name}` must use https:// unless it is loopback"
-            )));
-        }
-        guard_provider_endpoint(&entry.base_url).map_err(CoreError::InvalidRequest)?;
-        let config = fcode_provider::ProviderConfig::new(
-            id,
-            entry.base_url.clone(),
+        let policy = fcode_provider::ModelPolicy::custom(
+            ProviderId::Custom(name.clone()),
             entry.chat_models.clone(),
             entry.image_models.clone(),
-        );
-        let policy = config.validate().map_err(provider_error)?;
+        )
+        .map_err(provider_error)?;
         providers.insert(
             name.clone(),
             CustomProvider {
@@ -1638,5 +1673,96 @@ mod tests {
         let prompt_for_tr = format!("{prompt}\n\nWorkspace: /tmp/ws");
         assert_eq!(prompt_for_en, prompt_for_tr);
         let _ = (_en, _tr);
+    }
+
+    /// Одна неисправная запись в `providers.toml` не должна скрывать остальных
+    /// провайдеров: раньше загрузка падала целиком и список оставался пустым.
+    #[test]
+    fn invalid_doc_entry_does_not_hide_valid_providers() {
+        use fcode_provider::config_store::StoredKeyEntry;
+
+        let mut doc = ProvidersDocument::default();
+        doc.providers.insert(
+            "broken".to_string(),
+            StoredProviderConfig {
+                base_url: "https://api.example.invalid/v1".to_string(),
+                api_key_env: None,
+                wire: Some("openai_chat".to_string()),
+                chat_models: vec!["broken-model".to_string()],
+                image_models: Vec::new(),
+                rotation: None,
+                cooldown_base_secs: None,
+                keys: Vec::new(),
+                enabled_models: Vec::new(),
+                disabled_models: Vec::new(),
+                default_model: None,
+            },
+        );
+        doc.providers.insert(
+            "local-good".to_string(),
+            StoredProviderConfig {
+                base_url: "http://127.0.0.1:12345/v1".to_string(),
+                api_key_env: None,
+                wire: Some("openai_chat".to_string()),
+                chat_models: vec!["good-model".to_string()],
+                image_models: Vec::new(),
+                rotation: None,
+                cooldown_base_secs: None,
+                keys: vec![StoredKeyEntry {
+                    id: "key-1".to_string(),
+                    name: "primary".to_string(),
+                    api_key: Some("sk-test".to_string()),
+                    api_key_env: None,
+                    enabled: true,
+                    priority: 1,
+                    weight: 1,
+                }],
+                enabled_models: Vec::new(),
+                disabled_models: Vec::new(),
+                default_model: None,
+            },
+        );
+
+        let providers = custom_providers_from_doc(&doc).expect("load providers");
+        assert!(
+            providers.contains_key("local-good"),
+            "valid provider must survive a broken sibling: {providers:?}"
+        );
+        assert!(
+            !providers.contains_key("broken"),
+            "broken provider must not be registered: {providers:?}"
+        );
+    }
+
+    /// Сохранение обязано отклонять запись, которую не сможет загрузить reload.
+    #[test]
+    fn validate_provider_doc_entry_rejects_unloadable_records() {
+        let unloadable = StoredProviderConfig {
+            base_url: "https://api.example.invalid/v1".to_string(),
+            api_key_env: None,
+            wire: Some("openai_chat".to_string()),
+            chat_models: vec!["m".to_string()],
+            image_models: Vec::new(),
+            rotation: None,
+            cooldown_base_secs: None,
+            keys: Vec::new(),
+            enabled_models: Vec::new(),
+            disabled_models: Vec::new(),
+            default_model: None,
+        };
+        let error = validate_provider_doc_entry("nogw", &unloadable).expect_err("must reject");
+        assert!(
+            error.to_string().contains("api_key_env or a key entry"),
+            "unexpected error: {error}"
+        );
+
+        let mut bad_wire = unloadable.clone();
+        bad_wire.base_url = "http://127.0.0.1:12345/v1".to_string();
+        bad_wire.wire = Some("bogus".to_string());
+        let error = validate_provider_doc_entry("bad-wire", &bad_wire).expect_err("must reject");
+        assert!(
+            error.to_string().contains("unknown wire"),
+            "unexpected error: {error}"
+        );
     }
 }

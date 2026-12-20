@@ -25,7 +25,12 @@ export async function refreshCatalog(): Promise<void> {
       apiGet<Json>("/api/v1/models"),
       apiGet<{ sessions: SessionRow[] }>("/api/v1/sessions"),
     ]);
-    state.providers = [...(providers.builtin ?? []), ...(providers.custom ?? [])];
+    // Публичный список не помечает источник: builtin/custom нужны UI, чтобы
+    // показывать кнопку удаления только удаляемым провайдерам.
+    state.providers = [
+      ...(providers.builtin ?? []).map((item: Json) => ({ source: "builtin", ...item })),
+      ...(providers.custom ?? []).map((item: Json) => ({ source: "custom", ...item })),
+    ];
     state.presets = providers.presets ?? [];
     state.models = models.models ?? [];
     state.sessions = sessions.sessions ?? [];

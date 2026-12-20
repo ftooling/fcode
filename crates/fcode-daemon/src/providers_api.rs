@@ -103,8 +103,12 @@ fn ready_set(state: &DaemonState) -> BTreeSet<String> {
 
 /// Backend reload is authoritative; it rebuilds the pool from `providers.toml`.
 fn reload_pools(state: &DaemonState) {
-    if let Some(backend) = &state.provider {
-        let _ = backend.reload_from_disk();
+    if let Some(backend) = &state.provider
+        && let Err(error) = backend.reload_from_disk()
+    {
+        // Молчаливый отказ запрещён: это единственный сигнал о том, что
+        // сохранённый конфиг не совпадает с загруженным.
+        tracing::warn!(%error, "provider reload after config change failed");
     }
 }
 
@@ -524,6 +528,12 @@ async fn manage_upsert(
         crate::provider_backend::validate_provider_base_url(&cfg.base_url)
             .map_err(|reason| err(StatusCode::BAD_REQUEST, reason))?;
     }
+    // Валидируем запись так же, как её прочитает reload_from_disk: иначе
+    // сохранённый провайдер навсегда ломает перезагрузку бэкенда и не
+    // появляется ни в одном списке.
+    if let Err(error) = crate::provider_backend::validate_provider_doc_entry(&input.id, &cfg) {
+        return Err(err(StatusCode::BAD_REQUEST, error.to_string()));
+    }
 
     if let Some(cwd) = input.workspace_cwd.as_deref()
         && (input.default_model.is_some()
@@ -596,6 +606,14 @@ async fn delete_provider(
     State(state): State<Arc<DaemonState>>,
     config_root: Option<Extension<ConfigRoot>>,
 ) -> ApiResult {
+    // Встроенные провайдеры восстанавливаются из каталога при каждой загрузке:
+    // удаление из файла не скрыло бы их, поэтому отклоняем сразу.
+    if matches!(id.as_str(), "vultr" | "arcehub" | "xingchi") {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "built-in provider cannot be deleted",
+        ));
+    }
     let p_path = resolve_providers_path(config_root.as_ref().map(|Extension(r)| r));
     let mut doc = load_providers_from(&p_path).map_err(io_err)?;
     doc.providers.remove(&id);
@@ -1470,5 +1488,35 @@ mod tests {
         .await;
         assert_eq!(status_loopback, StatusCode::OK);
         assert_eq!(value_loopback["ok"], json!(true));
+    }
+
+    /// Сохранение через `/manage` обязано отклонять запись, которую
+    /// последующий reload не сможет загрузить, и не писать её в файл.
+    #[tokio::test]
+    async fn manage_rejects_entries_that_reload_cannot_load() {
+        let dir = tempfile::tempdir().expect("config tempdir");
+        let app = test_app(dir.path());
+        let (status, value) = call(
+            app,
+            "POST",
+            "/api/v1/providers/manage",
+            Some(json!({
+                "id": "bogus-wire",
+                "base_url": "http://127.0.0.1:12345/v1",
+                "wire": "bogus",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "value: {value}");
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("unknown wire")),
+            "unexpected error: {value}"
+        );
+        assert!(
+            !dir.path().join("providers.toml").exists(),
+            "rejected entry must not be persisted"
+        );
     }
 }

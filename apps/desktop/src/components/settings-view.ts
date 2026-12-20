@@ -411,6 +411,8 @@ function hubProviders(state: UiState): string {
           const ready = Boolean(provider?.ready);
           const keyCount = Array.isArray(provider?.keys) ? provider.keys.length : 0;
           const wire = escapeHtml(String(provider?.wire ?? "openai_chat"));
+          const providerId = String(provider?.id ?? "");
+          const source = String(provider?.source ?? "custom");
           return `<div class="provider-row">
             <div class="provider-row-main">
               <strong>${name}</strong>
@@ -420,7 +422,8 @@ function hubProviders(state: UiState): string {
               <span class="badge wire-badge">${wire}</span>
               <span class="badge ${ready ? "ready" : ""}">${escapeHtml(ready ? t("status.ready") : t("status.offline"))}</span>
               <span class="hint">${escapeHtml(t("pool.keyCount", { count: keyCount }))}</span>
-              <button type="button" class="ghost-button small" data-action="open-provider-wizard" data-provider-id="${escapeHtml(String(provider?.id ?? ""))}" ${MIN}>${escapeHtml(t("wizard.manage"))}</button>
+              <button type="button" class="ghost-button small" data-action="open-provider-wizard" data-provider-id="${escapeHtml(providerId)}" ${MIN}>${escapeHtml(t("wizard.manage"))}</button>
+              ${source === "custom" ? `<button type="button" class="icon-button small" data-action="delete-provider" data-provider-id="${escapeHtml(providerId)}" title="${escapeHtml(t("common.delete"))}" aria-label="${escapeHtml(t("common.delete"))}">${escapeHtml("\u2715")}</button>` : ""}
             </div>
           </div>`;
         })

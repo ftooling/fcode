@@ -1283,6 +1283,41 @@ mod tests {
         assert!(store.search("memory", 0).expect("zero").is_empty());
     }
 
+    #[test]
+    fn delete_session_removes_events_search_and_vector_projections() {
+        let (_dir, store) = temp_store();
+        let summary = new_summary("doomed", "/repo", "mock-provider/model");
+        store.upsert_session(&summary).expect("session");
+        let event = user_event(summary.id, 1, "find the memory leak");
+        store.append_event(&event).expect("event");
+        store
+            .upsert_embedding(event.id, &unit_vector(0))
+            .expect("embedding");
+        assert_eq!(store.search("memory", 10).expect("search").len(), 1);
+
+        store.delete_session(summary.id).expect("delete");
+        assert!(matches!(
+            store.session(summary.id),
+            Err(MemoryError::SessionNotFound(_))
+        ));
+        assert!(
+            store
+                .load_events(summary.id, 0, 10)
+                .expect("events")
+                .is_empty()
+        );
+        assert!(store.search("memory", 10).expect("search").is_empty());
+        assert!(
+            store
+                .vector_search(&unit_vector(0), 2)
+                .expect("vectors")
+                .is_empty()
+        );
+        assert!(matches!(
+            store.delete_session(summary.id),
+            Err(MemoryError::SessionNotFound(_))
+        ));
+    }
     fn unit_vector(index: usize) -> Vec<f32> {
         let mut embedding = vec![0.0; EMBEDDING_DIM];
         embedding[index] = 1.0;

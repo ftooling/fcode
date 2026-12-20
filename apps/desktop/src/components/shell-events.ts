@@ -636,6 +636,24 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
       openWizardDialog(wizardPreset);
       return;
     }
+    if (action === "delete-provider") {
+      const pid = actionEl?.dataset.providerId ?? "";
+      if (pid) {
+        showConfirmModal({
+          title: t("common.delete"),
+          message: `Delete provider "${pid}" and its stored keys? This cannot be undone.`,
+          confirmLabel: t("common.delete"),
+          onError: (err) => toast(String(err)),
+          onConfirm: async () => {
+            await apiDelete(`/api/v1/providers/${encodeURIComponent(pid)}`);
+            await refreshCatalog();
+            await loadProvidersManage();
+            rerenderActive();
+          },
+        });
+      }
+      return;
+    }
     if (target.closest("[data-update-check]")) {
       await fetchUpdateStatus(true);
       rerenderActive();
