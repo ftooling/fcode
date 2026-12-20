@@ -50,13 +50,17 @@ jobs:
           fi
           title="$(printf '%s' "${PR_TITLE}" | tr '[:upper:]' '[:lower:]')"
           labels=()
-          case "${title}" in
-            feat*|feature*) labels+=("enhancement") ;;
-            fix*) labels+=("bug") ;;
-            perf*) labels+=("benchmarks" "performance") ;;
-            docs*|doc*) labels+=("docs") ;;
-            ci*|build*|deps*) labels+=("ci") ;;
-          esac
+          if printf '%s' "${title}" | grep -Eq '^feat'; then
+            labels+=("enhancement")
+          elif printf '%s' "${title}" | grep -Eq '^fix'; then
+            labels+=("bug")
+          elif printf '%s' "${title}" | grep -Eq '^perf'; then
+            labels+=("benchmarks" "performance")
+          elif printf '%s' "${title}" | grep -Eq '^doc'; then
+            labels+=("docs")
+          elif printf '%s' "${title}" | grep -Eq '^(ci|build|deps)'; then
+            labels+=("ci")
+          fi
           if printf '%s' "${title}" | grep -Eq 'security|vulnerab|cve'; then
             labels+=("security")
           fi
