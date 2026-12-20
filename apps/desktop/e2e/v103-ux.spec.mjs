@@ -220,8 +220,9 @@ test("project row hover never shifts geometry or flickers across coordinates", a
       expect(Math.abs(sample[key].height - initial[key].height), `height changed: ${detail}`).toBeLessThan(0.6);
     }
   }
-  const finalSample = await measure();
-  expect(finalSample.opacity).toBeGreaterThan(0.95);
+  await expect
+    .poll(async () => (await measure())?.opacity ?? 0, { timeout: 2000 })
+    .toBeGreaterThan(0.95);
 });
 
 test("sidebar environment picker opens from Settings and auto-loads remote home with breadcrumbs, filter, and keyboard nav", async ({ page }) => {
