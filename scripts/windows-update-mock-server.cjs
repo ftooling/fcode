@@ -29,6 +29,10 @@ const server = createServer((request, response) => {
       body: "Mock update used to verify the v1.0.2 update pill and checksum flow.",
       assets: [
         {
+          name: "SHA256SUMS",
+          browser_download_url: `${base}/SHA256SUMS`,
+        },
+        {
           name: "SHA256SUMS.txt",
           browser_download_url: `${base}/SHA256SUMS.txt`,
         },
@@ -42,7 +46,7 @@ const server = createServer((request, response) => {
     response.end(body);
     return;
   }
-  if (url.pathname === "/SHA256SUMS.txt") {
+  if (url.pathname === "/SHA256SUMS" || url.pathname === "/SHA256SUMS.txt") {
     response.writeHead(200, { "content-type": "text/plain" });
     response.end(`${checksum}  ${assetName}\n`);
     return;

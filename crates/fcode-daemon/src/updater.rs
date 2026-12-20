@@ -360,7 +360,7 @@ fn asset_matches_platform(name: &str) -> bool {
 
 fn asset_is_checksums(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower == "sha256sums" || lower.ends_with(".sha256")
+    lower == "sha256sums" || lower == "sha256sums.txt" || lower.ends_with(".sha256")
 }
 
 fn summarize_notes(body: &str) -> Option<String> {
@@ -884,6 +884,14 @@ mod tests {
         assert!(!is_newer_version("1.3.0", "1.2.9"));
         assert!(!is_newer_version("1.2.0", "not-a-version"));
         assert!(!is_newer_version("garbage", "9.9.9"));
+    }
+
+    #[test]
+    fn checksum_asset_names_accept_sum_txt_and_sha256_suffixes() {
+        assert!(asset_is_checksums("SHA256SUMS"));
+        assert!(asset_is_checksums("SHA256SUMS.txt"));
+        assert!(asset_is_checksums("fcode-linux.sha256"));
+        assert!(!asset_is_checksums("fcode_1.0.2_x64-setup.exe"));
     }
 
     #[test]

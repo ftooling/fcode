@@ -289,7 +289,7 @@ default_model = "win-stub/win-model"
   if ($pill.ExitCode -ne 0) { Fail "update pill E2E failed: $($pill.Stderr)`n$($pill.Stdout)" }
 
   $hits = if (Test-Path $hitsFile) { Get-Content $hitsFile -Raw } else { "" }
-  foreach ($needle in @("/repos/ftooling/fcode/releases/latest", "/SHA256SUMS.txt", "/fcode_1.0.3_x64-setup.exe")) {
+  foreach ($needle in @("/repos/ftooling/fcode/releases/latest", "/SHA256SUMS", "/fcode_1.0.3_x64-setup.exe")) {
     if ($hits -notmatch [regex]::Escape($needle)) { Fail "mock update server missing request $needle; hits=$hits" }
   }
   $stagedMock = Join-Path $appData "updates\fcode_1.0.3_x64-setup.exe"
