@@ -202,6 +202,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           path: artifacts
@@ -214,7 +218,27 @@ jobs:
           find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > "$tmp_sums"
           mv "$tmp_sums" SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Create release
+      - name: Generate categorized release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$GITHUB_REF_NAME" \
+            -f target_commitish="$GITHUB_SHA" \
+            --jq .body > auto-notes.md
+          node scripts/generate-release-notes.mjs \
+            --tag "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --notes auto-notes.md \
+            --artifacts artifacts \
+            --date "$(date -u +%F)" \
+            --changelog CHANGELOG.md \
+            --feed website/public/releases.json \
+            --out release-notes.md
+          head -n 16 release-notes.md
+      - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -222,8 +246,34 @@ jobs:
           set -euo pipefail
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
           else
             gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "fcode $GITHUB_REF_NAME" \
-              --generate-notes
+              --notes-file release-notes.md
+          fi
+      - name: Publish changelog and release feed
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- CHANGELOG.md website/public/releases.json; then
+            echo "changelog and release feed already up to date"
+            exit 0
+          fi
+          git config user.name "Furkan Köykıran"
+          git config user.email "furkankoykiran@gmail.com"
+          git add CHANGELOG.md website/public/releases.json
+          git commit -m "docs: update changelog and release feed for $GITHUB_REF_NAME"
+          git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:main"
+      - name: Notify org profile refresh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api --method POST repos/ftooling/.github/dispatches -f event_type=fcode-release >/dev/null 2>&1; then
+            echo "org profile refresh dispatched"
+          else
+            echo "::notice::cross-repo dispatch skipped (token lacks organization scope)"
           fi

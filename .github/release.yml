@@ -1,0 +1,46 @@
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+      - no-release-notes
+  categories:
+    - title: New Features
+      labels:
+        - feature
+        - enhancement
+        - "type: feature"
+        - new-feature
+    - title: UX & Parity
+      labels:
+        - ux
+        - ui
+        - parity
+        - "area: desktop"
+        - "area: tui"
+        - "type: ux"
+    - title: Bug Fixes
+      labels:
+        - bug
+        - fix
+        - "type: bug"
+        - regression
+    - title: Performance & Benchmarks
+      labels:
+        - performance
+        - benchmarks
+        - benchmark
+        - "type: performance"
+    - title: Security & Hygiene
+      labels:
+        - security
+        - hygiene
+        - ci
+        - dependencies
+        - "type: security"
+    - title: Documentation
+      labels:
+        - documentation
+        - docs
+    - title: Other Changes
+      labels:
+        - "*"
