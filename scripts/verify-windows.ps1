@@ -17,6 +17,8 @@ $origFcodeHome = $env:FCODE_HOME
 $origFcodeData = $env:FCODE_DATA_DIR
 $origFcodeConfig = $env:FCODE_CONFIG_DIR
 $origWebViewProfile = $env:WEBVIEW2_USER_DATA_FOLDER
+$origWebViewArgs = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+$origCdpUrl = $env:FCODE_E2E_CDP_URL
 $env:FCODE_HOME = Join-Path $temp "fcode-home"
 $env:FCODE_DATA_DIR = Join-Path $temp "fcode-data"
 $env:FCODE_CONFIG_DIR = Join-Path $temp "fcode-config"
@@ -162,7 +164,7 @@ try {
       Fail "fcode --version exited $($verRes.ExitCode): $($verRes.Stderr)"
     }
     $versionText = "$($verRes.Stdout)`n$($verRes.Stderr)"
-    if ($versionText -notmatch "1\.0\.2") {
+    if ($versionText -notmatch "1\.0\.3") {
       Fail "fcode --version did not report 1.0.3: $versionText"
     }
     Write-Output $verRes.Stdout.Trim()
@@ -311,8 +313,14 @@ default_model = "win-stub/win-model"
   Write-Output "WSL fixture: $wslDistro :: $wslFixture"
 
   Write-Output "== desktop launch =="
-  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
-$env:FCODE_E2E_CDP_PORT = "9222"
+  $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+  $probe.Start()
+  $cdpPort = [int]$probe.LocalEndpoint.Port
+  $probe.Stop()
+  $cdpBase = "http://127.0.0.1:$cdpPort"
+  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$cdpPort"
+  $env:FCODE_E2E_CDP_PORT = "$cdpPort"
+  $env:FCODE_E2E_CDP_URL = $cdpBase
   $desktopExe = Join-Path $env:LOCALAPPDATA "fcode\fcode-desktop.exe"
   if (-not (Test-Path $desktopExe)) { $desktopExe = "C:\ProgramData\fcode\fcode-desktop.exe" }
   if (-not (Test-Path $desktopExe)) { Fail "fcode-desktop.exe missing from the install" }
@@ -330,11 +338,11 @@ $env:FCODE_E2E_CDP_PORT = "9222"
 
   $cdp = $false
   for ($i = 0; $i -lt 100 -and -not $cdp; $i += 1) {
-    try { Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:9222/json/version" -TimeoutSec 1 | Out-Null; $cdp = $true } catch { Start-Sleep -Milliseconds 250 }
+    try { Invoke-WebRequest -UseBasicParsing "$cdpBase/json/version" -TimeoutSec 1 | Out-Null; $cdp = $true } catch { Start-Sleep -Milliseconds 250 }
   }
   if (-not $cdp) {
     $desktopErrText = Get-Content $deskErr -Raw -ErrorAction SilentlyContinue
-    Fail "WebView2 CDP did not start within 25s: $desktopErrText"
+    Fail "WebView2 CDP did not start within 25s on $cdpBase: $desktopErrText"
   }
 
   $smokeRes = Invoke-BoundedProcess `
@@ -375,8 +383,9 @@ $env:FCODE_E2E_CDP_PORT = "9222"
   Write-Output "WINDOWS_E2E_OK"
 } finally {
   $env:FCODE_TEST_PATH = $null
-  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
+  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $origWebViewArgs
   $env:FCODE_E2E_CDP_PORT = $null
+  $env:FCODE_E2E_CDP_URL = $origCdpUrl
   $env:FCODE_E2E_WSL_DISTRO = $null
   $env:FCODE_E2E_WSL_PATH = $null
   $env:FCODE_E2E_SHOT = $null

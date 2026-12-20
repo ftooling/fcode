@@ -37,7 +37,8 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
   if (!distro || !wslPath) {
     throw new Error("FCODE_E2E_WSL_DISTRO and FCODE_E2E_WSL_PATH are required");
   }
-  const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
+  const cdpUrl = process.env.FCODE_E2E_CDP_URL || `http://127.0.0.1:${process.env.FCODE_E2E_CDP_PORT || 9222}`;
+  const browser = await chromium.connectOverCDP(cdpUrl);
   const context = browser.contexts()[0];
   const page = context.pages()[0];
   const errors = [];
