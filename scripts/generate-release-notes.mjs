@@ -22,6 +22,7 @@ const CATEGORY_ORDER = [
   "Performance & Benchmarks",
   "Security & Hygiene",
   "Documentation",
+  "New Contributors",
   "Other Changes",
 ];
 
@@ -97,6 +98,7 @@ function canonicalCategory(heading) {
     return "Security & Hygiene";
   }
   if (lower === "documentation" || lower === "docs") return "Documentation";
+  if (lower === "new contributors") return "New Contributors";
   return "Other Changes";
 }
 
@@ -122,9 +124,10 @@ export function formatReleaseNotes(autoNotes) {
       fullChangelog = line.replace(/^\*\*Full Changelog\*\*:\s*/i, "").trim();
       continue;
     }
-    if (line.startsWith("### ")) {
+    const heading = /^#{2,3}\s+(.+)$/.exec(line);
+    if (heading) {
       sawHeading = true;
-      current = canonicalCategory(line.slice(4));
+      current = canonicalCategory(heading[1]);
       continue;
     }
     if (/^[-*]\s+/.test(line)) {

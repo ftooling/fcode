@@ -65,10 +65,12 @@ scan_path_leaks() {
     done < <(grep -oE '(/home/|/Users/|[A-Za-z]:[\\/]+Users[\\/]+)[A-Za-z0-9_][A-Za-z0-9._-]*' <<<"$line" || true)
     if grep -qiE 'github\.com/[A-Za-z0-9_.-]+/(fcode|tap|fcode-scoop)' <<<"$line"; then
       local owner
-      owner="$(grep -ioE 'github\.com/[A-Za-z0-9_.-]+/' <<<"$line" | sed -E 's#github\.com/([^/]+)/#\1#' | tr '[:upper:]' '[:lower:]')"
-      if [ "$owner" != "ftooling" ]; then
-        fail "private legacy repository URL found in ${label}"
-      fi
+      while IFS= read -r owner; do
+        [ -n "$owner" ] || continue
+        if [ "$owner" != "ftooling" ]; then
+          fail "private legacy repository URL found in ${label}"
+        fi
+      done < <(grep -ioE 'github\.com/[A-Za-z0-9_.-]+/(fcode|tap|fcode-scoop)' <<<"$line" | sed -E 's#github\.com/([^/]+)/.*#\1#' | tr '[:upper:]' '[:lower:]')
     fi
     if grep -qF '\\?\UNC\' <<<"$line"; then
       fail "raw verbatim UNC path found in ${label}"

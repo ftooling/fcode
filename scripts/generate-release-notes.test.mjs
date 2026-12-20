@@ -34,6 +34,21 @@ test("release notes strip HTML comments and duplicate What's Changed headers", (
   assert.equal(fullChangelog, "https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.3");
 });
 
+test("release notes keep New Contributors heading with contributor bullets", () => {
+  const auto = `## What's Changed
+### New Features
+* feat: main change by @maintainer in https://github.com/ftooling/fcode/pull/21
+
+## New Contributors
+* @contributor made their first contribution in https://github.com/ftooling/fcode/pull/20
+
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.3`;
+  const { notes } = formatReleaseNotes(auto);
+  assert.ok(notes.includes("### New Contributors"));
+  assert.ok(notes.includes("@contributor made their first contribution"));
+  assert.ok(!notes.includes("\n## New Contributors"));
+});
+
 test("release notes drop What's Changed heading from flat uncategorized lists", () => {
   const auto = `## What's Changed
 - fix: repair flat notes by @contributor in https://github.com/ftooling/fcode/pull/27

@@ -4,6 +4,26 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-20
+
+### New Features
+
+* feat(v1.0.3): root-cause provider, desktop UX, privacy, and release polish by @furkankoykiran in https://github.com/ftooling/fcode/pull/21
+
+### Bug Fixes
+
+* fix(release): normalize checksum artifact names and record v1.0.2 changelog and feed by @furkankoykiran in https://github.com/ftooling/fcode/pull/19
+
+### New Contributors
+
+* @EarlVadim made their first contribution in https://github.com/ftooling/fcode/pull/20
+
+### Other Changes
+
+* Fix provider and session management in the desktop app by @EarlVadim in https://github.com/ftooling/fcode/pull/20
+
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.3
+
 ## [1.0.2] - 2026-12-20
 
 ### Highlights
