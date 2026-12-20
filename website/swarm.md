@@ -72,7 +72,7 @@ The critic must return:
 ```
 
 Only the literal `approve` (case-insensitive) passes. Missing or invalid JSON, a
-`revise` verdict, or a critic session failure vetoes the run — unless an explicit
+`revise` verdict, or a critic session failure vetoes the run: unless an explicit
 fallback is configured.
 
 ### Fallback
@@ -94,18 +94,18 @@ fallback.
 The swarm router declares worker capabilities and assigns each task to a
 model/worktree combination that can do it:
 
-1. **Capability declaration** — each worker declares its capabilities (read,
+1. **Capability declaration**: each worker declares its capabilities (read,
    write, edit, shell, image) at spawn time.
-2. **Model capability map** — the router maps routes to capability profiles
+2. **Model capability map**: the router maps routes to capability profiles
    (e.g., `openai/gpt-5.2` → `{read, write, tools}`).
-3. **Cascading selector** — when a task requires a capability, the router tries
+3. **Cascading selector**: when a task requires a capability, the router tries
    the primary route first; on rate limit, `ModelNotAllowed`, or timeout it
    walks the configured fallback list, for example `openai/gpt-5.2` →
    `anthropic/claude-sonnet-4-5` → `ollama/qwen2.5-coder:7b`. Every hop emits a
    visible `RouteChanged` event.
-4. **Worktree isolation** — each worker gets an isolated git worktree; the
+4. **Worktree isolation**: each worker gets an isolated git worktree; the
    file-lock bus prevents conflicts on declared paths.
-5. **Effort selector** — the planner can request an effort level (low, medium,
+5. **Effort selector**: the planner can request an effort level (low, medium,
    high, max, ultra), which the router maps to a model variant (e.g., `#high`).
 
 ## Critic/worktrees/file-lock bus
@@ -117,7 +117,7 @@ model/worktree combination that can do it:
   - never auto-merges and never force-removes a worktree.
 - Worktrees live under `<repo-parent>/.fcode-worktrees/`. A worker's tools are
   bound to that worktree root by the daemon dispatcher, and results are retained
-  for human review — cleanup is an explicit `git worktree remove` decision.
+  for human review: cleanup is an explicit `git worktree remove` decision.
 - **File-lock conflict bus**: Locks are keyed by repository-relative logical paths,
   normalized for `/`, `.`, and `..`. Two workers editing `src/lib.rs` in different
   worktrees must still collide.
@@ -129,7 +129,7 @@ On conflict:
 
 The guarantee is strongest for **declared write paths** in isolated worktrees:
 workers claim declared paths before execution. Paths discovered only after a
-worker runs are reported after the fact — they cannot undo a write that already
+worker runs are reported after the fact: they cannot undo a write that already
 happened. Shared-workspace runs are therefore forced serial, and independent
 concurrent runs do not share one global lock registry. Treat the bus as per-run
 prevention plus reporting, not as a distributed transaction.

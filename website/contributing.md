@@ -10,7 +10,7 @@ in the repository. This page is the navigable version of it.
 
 ## Ground rules
 
-- One atomic change per branch. Never push to `main` — open a pull request.
+- One atomic change per branch. Never push to `main`: open a pull request.
 - Never commit credentials, tokens, private keys, or absolute user paths.
 - Never rewrite published history or force-push without an explicit instruction.
 - Author and committer match the verified maintainer identity. No bots and no
@@ -26,7 +26,7 @@ Copyright (C) 2026 Furkan Köykıran
 
 ## Code invariants
 
-These are enforced by `deny.toml`, the test suite, or review — not by
+These are enforced by `deny.toml`, the test suite, or review: not by
 preference:
 
 | Invariant | Enforcement |
@@ -140,7 +140,7 @@ and publishes `website/.vitepress/dist` to GitHub Pages at
 scripts/sync-wiki.sh        # copies docs/wiki/*.md and pushes
 ```
 
-Edit the files under `docs/wiki/`, never the GitHub wiki directly — the script
+Edit the files under `docs/wiki/`, never the GitHub wiki directly: the script
 overwrites the wiki on every run. Links use GitHub wiki style: page names with
 no `.md` suffix.
 

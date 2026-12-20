@@ -2,7 +2,7 @@
    Copyright (C) 2026 Furkan Köykıran
 
    fcode brand theme for VitePress.
-   Palette source: DESIGN.md — Void Black #08080A, Bone White #F0F0F2,
+   Palette source: DESIGN.md: Void Black #08080A, Bone White #F0F0F2,
    Signal Crimson #FF3B30 and the application accent #58C4DC. */
 
 :root {
@@ -183,4 +183,89 @@ kbd {
   font-family: var(--vp-font-family-mono);
   font-size: 0.85em;
   text-align: center;
+}
+
+
+/* One consistent typography system shared with the Desktop and TUI. */
+:root {
+  --vp-font-family-base: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --vp-font-family-mono: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+body,
+button,
+input,
+select,
+textarea {
+  font-family: var(--vp-font-family-base);
+}
+
+code,
+pre,
+kbd,
+samp {
+  font-family: var(--vp-font-family-mono);
+}
+
+/* Crisp stacked wordmark: resting fcode, hover/click reveals f*ckcode with zero layout shift. */
+.brand-wordmark {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  user-select: none;
+  color: var(--vp-c-text-1);
+  font-weight: 700;
+  font-size: 1.05rem;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  padding: 0 0.15rem;
+  border-radius: 6px;
+}
+.brand-wordmark:focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 2px;
+}
+.wordmark-stack {
+  display: inline-grid;
+  align-items: baseline;
+  vertical-align: baseline;
+}
+.wordmark-face {
+  grid-area: 1 / 1;
+  display: inline-block;
+  white-space: nowrap;
+  transition: opacity 160ms ease;
+}
+.wordmark-playful {
+  opacity: 0;
+  color: var(--vp-c-text-1);
+}
+.brand-wordmark:hover .wordmark-formal,
+.brand-wordmark:focus-visible .wordmark-formal,
+.brand-wordmark.is-revealed .wordmark-formal {
+  opacity: 0;
+}
+.brand-wordmark:hover .wordmark-playful,
+.brand-wordmark:focus-visible .wordmark-playful,
+.brand-wordmark.is-revealed .wordmark-playful {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .wordmark-face {
+    transition: none;
+  }
+}
+
+/* Form controls and buttons: balanced padding, comfortable margins, focus rings. */
+.vp-doc input:not([type="checkbox"]):not([type="radio"]),
+.vp-doc select,
+.vp-doc textarea,
+.VPNavBarSearchButton,
+.VPLocalSearchBox input {
+  font-family: var(--vp-font-family-base);
+  border-radius: 8px;
+}
+.VPButton {
+  border-radius: 8px;
+  font-weight: 600;
 }

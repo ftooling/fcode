@@ -39,7 +39,7 @@ scripts fetch a release and verify `SHA256SUMS.txt` before touching your `PATH`.
 ::: code-group
 
 ```powershell [Windows PowerShell]
-# scripts/install.ps1 — release channel
+# scripts/install.ps1: release channel
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 
 # options: -Version 1.0.2  -InstallDir <path>  -NoPath
@@ -47,7 +47,7 @@ irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | 
 ```
 
 ```bash [Linux / macOS]
-# scripts/install.sh — release channel
+# scripts/install.sh: release channel
 curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
 
 # options: FCODE_VERSION=1.0.2  FCODE_PREFIX=~/.local  FCODE_NO_PATH=1
@@ -93,33 +93,37 @@ fcode run "Read the architecture, run the relevant tests, and report evidence."
 fcode swarm "Add a small health-check endpoint and verify it with the test suite."
 ```
 
+## About the name
+
+The formal name is `fcode`, which is what package managers, URLs, and search engines see. It also answers to `f*ckcode` when a build fails at the worst possible moment. Hover the wordmark in the top-left corner if you want the playful version, or leave it alone. The binaries and install commands stay plain `fcode` either way.
+
 ## In action
 
 Screenshots from the WebView2 and ConPTY verification runs.
 
-**Desktop — welcome screen**
+**Desktop: welcome screen**
 
 ![fcode desktop dark](/demo/desktop-dark.png)
 
 ![fcode desktop light](/demo/desktop-light.png)
 
-**Desktop — swarm topology and inter-agent messages**
+**Desktop: swarm topology and inter-agent messages**
 
 ![fcode swarm](/demo/desktop-swarm.png)
 
-**Desktop — automation planner**
+**Desktop: automation planner**
 
 ![fcode automations](/demo/desktop-automations.png)
 
-**Desktop — MCP manager**
+**Desktop: MCP manager**
 
 ![fcode MCP manager](/demo/desktop-mcp.png)
 
-**Desktop — settings hub**
+**Desktop: settings hub**
 
 ![fcode settings hub](/demo/desktop-settings.png)
 
-**TUI — welcome screen**
+**TUI: welcome screen**
 
 ![fcode TUI](/demo/tui-welcome.png)
 

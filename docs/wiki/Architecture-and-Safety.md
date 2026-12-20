@@ -143,8 +143,8 @@ supports it, falling back to an in-app buffer.
 
 ## See also
 
-- [Home](Home) — the rules the product does not bend.
-- [Desktop and TUI Guide](Desktop-and-TUI-Guide) — the same mechanisms as
+- [Home](Home): the rules the product does not bend.
+- [Desktop and TUI Guide](Desktop-and-TUI-Guide): the same mechanisms as
   user-facing behavior.
-- [Providers and Models](Providers-and-Models) — allowlists, routing, and the
+- [Providers and Models](Providers-and-Models): allowlists, routing, and the
   request path.

@@ -3,10 +3,10 @@
 Status: v1.0.2. Model routing in fcode stays explicit, and two rules hold
 everywhere:
 
-1. **Explicit model lists** — every provider carries its own list of model ids.
+1. **Explicit model lists**: every provider carries its own list of model ids.
    A route that is not on the list fails with `ModelNotAllowed` before any HTTP
    request is built.
-2. **No hidden fallback** — a route change is either an explicit `RouteChanged`
+2. **No hidden fallback**: a route change is either an explicit `RouteChanged`
    event or a user-visible error.
 
 First launch needs no configuration: presets register from environment
@@ -15,8 +15,8 @@ covers everything else.
 
 ## The `/connect` catalog
 
-`/connect` opens a searchable catalog of 330 known providers — hosted APIs,
-gateways, and local inference servers — from the TUI or the desktop. Each entry
+`/connect` opens a searchable catalog of 330 known providers: hosted APIs,
+gateways, and local inference servers: from the TUI or the desktop. Each entry
 supplies the base URL, one of the four wire protocols (`openai_chat`,
 `openai_responses`, `anthropic_messages`, `gemini_native`), and the name of the
 credential environment variable. Selecting an entry writes a `providers.toml`
@@ -59,7 +59,7 @@ live in `~/.config/fcode/providers.toml`.
 ### Example KeyPool config
 
 ```toml
-# ~/.config/fcode/providers.toml — global key pool
+# ~/.config/fcode/providers.toml: global key pool
 [providers.keypool]
 mode = "round_robin"        # round_robin | priority_failover | least_used
 cooldown_seconds = 300      # how long a key is excluded after an error
@@ -111,7 +111,7 @@ registration entirely.
 | `llamacpp` | none (loopback) | `openai_chat` |
 | `vllm` | none (loopback) | `openai_chat` |
 
-That is 16 credentialed presets plus 4 zero-key loopback servers — 20 in total.
+That is 16 credentialed presets plus 4 zero-key loopback servers: 20 in total.
 The `/connect` catalog carries the rest of the 330 entries as templates over the
 same four wire protocols.
 

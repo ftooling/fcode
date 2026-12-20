@@ -11,6 +11,13 @@ client-side history to reconcile.
 
 See [Home](Home) for the architecture sketch.
 
+## What is with the name?
+
+`fcode` is the formal name used by binaries, packages, URLs, and search. It also
+answers to `f*ckcode` when a release build breaks at 2 AM; the wordmark reveals
+that spelling on hover or click. The playful version is optional and never
+appears in commands, package IDs, or install steps.
+
 ## Is it free? What does it cost?
 
 The code is AGPL-3.0-or-later. fcode itself charges nothing; model usage is
@@ -31,7 +38,7 @@ cargo install --path crates/fcode-daemon --locked
 
 Prebuilt binaries, `SHA256SUMS.txt`, and the Windows NSIS installer ship on
 [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) starting at
-`v1.0.2` — see [Getting Started](Getting-Started) for one-line PowerShell, curl,
+`v1.0.2`: see [Getting Started](Getting-Started) for one-line PowerShell, curl,
 Homebrew, and Scoop commands.
 
 ## Which models can it reach?
@@ -48,7 +55,7 @@ tables in [Providers and Models](Providers-and-Models).
 
 ## Do I need an API key?
 
-Not for local servers — `ollama`, `lmstudio`, `llamacpp`, and `vllm` register
+Not for local servers: `ollama`, `lmstudio`, `llamacpp`, and `vllm` register
 with no credential and discover their models from the running server. For
 everything else, yes: the daemon starts without a key, but requests for that
 provider fail closed with `missing credential: environment variable …`.
@@ -97,7 +104,7 @@ restart denies orphaned requests. `plan` remains a strict read-only mode.
 
 ## Does the desktop let me pick reasoning effort?
 
-Yes — low, medium, high, max, ultra — but be aware the effort is stored as a
+Yes: low, medium, high, max, ultra, but be aware the effort is stored as a
 `#variant` suffix on the session route and stripped before the HTTP request. It
 is a client hint; it does not change what the provider receives.
 
@@ -133,7 +140,7 @@ runner. See
 
 ## How fast is it?
 
-On the dual-OS CI runners: `fcode --help` at a 1.01 ms median on Ubuntu (31.29 ms on Windows), 200 atomic anchored edits in 3.50 ms (57,201 edits/s), one MCP tool dispatch at 0.33 ms median. Binary footprint **23.5 MB** vs **270.5 MB** for `opencode v2.6.4`; all installable CLI competitors were measured in the same CI job (see the tables). All with methodology attached — see [Benchmarks and Standards](Benchmarks-and-Standards).
+On the dual-OS CI runners, `fcode --help` measured a 1.01 ms median on Ubuntu (31.29 ms on Windows), 200 atomic anchored edits took 3.50 ms (57,201 edits/s), and one MCP tool dispatch took 0.33 ms median. Binary footprint is **23.5 MB** vs **270.5 MB** for `opencode v2.6.4`; all installable CLI competitors were measured in the same CI job (see the tables). All with methodology attached; see [Benchmarks and Standards](Benchmarks-and-Standards).
 
 ## Does it phone home?
 
@@ -148,7 +155,7 @@ scrubbed issue bundle locally on demand.
 
 Because it binds to loopback only and the product targets a single-user machine.
 It accepts loopback `Host` values, rejects non-loopback `Origin` values, and
-sends no permissive CORS header. Do not expose port `8899` to a network —
+sends no permissive CORS header. Do not expose port `8899` to a network:
 remote daemon mode with token auth is on the roadmap, not shipped.
 
 ## Which platforms are supported?
@@ -173,7 +180,7 @@ for the invariants and the ADR policy.
 ## Where do I report a security issue?
 
 GitHub Private Vulnerability Reporting or security@ftooling.dev, never a public
-issue — see
+issue: see
 [SECURITY.md](https://github.com/ftooling/fcode/blob/main/SECURITY.md).
 
 ## See also

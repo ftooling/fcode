@@ -1,6 +1,6 @@
 # Security Model
 
-This page describes boundaries that exist in the code of v1.0.2 — not
+This page describes boundaries that exist in the code of v1.0.2: not
 aspirational controls. The full contract lives in
 [`docs/SECURITY_MODEL.md`](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
 
@@ -83,7 +83,7 @@ anything is registered:
 Every tool invocation carries the canonical session workspace. The dispatcher:
 
 1. builds a `Policy` for that root;
-2. resolves the target with `canonicalize` for existing paths — a denial fails
+2. resolves the target with `canonicalize` for existing paths: a denial fails
    closed instead of falling back to an unresolved lexical path;
 3. lexically normalizes `..` against the root and rejects any traversal that
    would leave it;
@@ -186,7 +186,7 @@ adversarial code.
   (`owner/repo` for GitHub).
 
 Read-only swarm roles may call `read_file`, `search`, `web_fetch`, and
-`docs_lookup` — nothing else.
+`docs_lookup`: nothing else.
 
 ## Read-only swarm roles
 
@@ -278,4 +278,4 @@ Telemetry is local-first and opt-in, with nothing to undo afterwards:
 ## Reporting a vulnerability
 
 See [`SECURITY.md`](https://github.com/ftooling/fcode/blob/main/SECURITY.md).
-Do not open a public issue — use GitHub Private Vulnerability Reporting.
+Do not open a public issue: use GitHub Private Vulnerability Reporting.

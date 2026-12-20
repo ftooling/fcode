@@ -17,7 +17,7 @@ current status:
 | `claude-bridge` | Claude Code | installed |
 
 Bridges are stdio-based MCP servers that respect the fcode journal and approval
-forwarding. No bridge binary is fabricated or downloaded implicitly — they must
+forwarding. No bridge binary is fabricated or downloaded implicitly: they must
 be staged locally or installed via `fcode mcp install --manifest`.
 
 ## Native presets (available now)

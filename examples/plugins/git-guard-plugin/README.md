@@ -3,7 +3,7 @@
 
 # git-guard-plugin
 
-Reference Cordis plugin for fcode v1.0.0. It guards the repository boundary in two
+Reference Cordis plugin for fcode. It guards the repository boundary in two
 ways: it denies dangerous tool calls *before* they run, and it exposes a small
 read-only `git status` command for operators.
 
@@ -12,7 +12,7 @@ read-only `git status` command for operators.
 | Field | Value |
 | --- | --- |
 | `name` | `git-guard-plugin` |
-| `version` | `1.0.0` |
+| `version` | `1.0.2` |
 | `capabilities` | `middleware.tool`, `commands.register`, `process` |
 | `inject` | `tools`, `middlewares`, `events` |
 | `provide` | `git-guard` |

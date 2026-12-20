@@ -2,14 +2,14 @@
 
 `fcode` is one binary: it starts the TUI, runs headless turns, orchestrates swarms,
 and manages the daemon. The TUI (`fcode-tui`) is a Ratatui client that speaks HTTP
-and SSE to the daemon — it never owns a second history.
+and SSE to the daemon: it never owns a second history.
 
 ## `fcode --help`
 
 Verbatim output of `fcode --help` on v1.0.2:
 
 ```text
-fcode — native coding-agent harness
+fcode: native coding-agent harness
 
 USAGE:
     fcode                        Start the interactive TUI
@@ -177,20 +177,20 @@ Unknown commands land in the status line as ``unknown command `/foo` ``.
 
 ### Overlays
 
-- **Palette** (<kbd>Ctrl</kbd>+<kbd>P</kbd>) — filterable list of every slash command.
-- **Model picker** — only routes whose provider is ready are selectable.
-- **Session tree** — session titles, parent links, branch switching, branch creation.
-- **Workspace picker** — directory browser; <kbd>Backspace</kbd> goes to the parent.
-- **Memory** — CoALA items and journal search hits.
-- **MCP** — configured servers with scope and enabled state.
-- **Skills** — built-in, global and workspace `SKILL.md` sources with enabled state.
-- **Help** — the key and command reference above.
+- **Palette** (<kbd>Ctrl</kbd>+<kbd>P</kbd>): filterable list of every slash command.
+- **Model picker**: only routes whose provider is ready are selectable.
+- **Session tree**: session titles, parent links, branch switching, branch creation.
+- **Workspace picker**: directory browser; <kbd>Backspace</kbd> goes to the parent.
+- **Memory**: CoALA items and journal search hits.
+- **MCP**: configured servers with scope and enabled state.
+- **Skills**: built-in, global and workspace `SKILL.md` sources with enabled state.
+- **Help**: the key and command reference above.
 
 ### Status line
 
 The status line reports the live state of the client: connection, palette hints,
 whether a turn is running, workspace confirmation, and errors pushed by the
-daemon. It is the quickest way to see why a prompt was refused — for example a
+daemon. It is the quickest way to see why a prompt was refused: for example a
 `/swarm` issued before the workspace is confirmed.
 
 ## Editor integration
@@ -222,3 +222,5 @@ max, ultra).
 `/usage` shows per-session token consumption and elapsed time from the local
 SQLite telemetry store. OTLP export is opt-in and off by default
 (`FCODE_OTEL_PROMPT_CAPTURE`).
+
+TUI session commands include `/new`, `/rename <title>`, `/delete confirm`, `/copy`, `/open`, and `/brand` (wordmark reveal). Typing `@` opens a fuzzy picker over git-tracked files; Tab or Enter inserts `@path`, and sending attaches the referenced file content as bounded context.

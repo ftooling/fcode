@@ -76,7 +76,7 @@ The critic must return:
 ```
 
 Only the literal `approve` (case-insensitive) passes. Missing or invalid JSON, a
-`revise` verdict, or a critic session failure vetoes the run — unless an
+`revise` verdict, or a critic session failure vetoes the run: unless an
 explicit fallback is configured.
 
 ### Fallback
@@ -104,7 +104,7 @@ its independent review more meaningful.
 
 Worktrees live under `<repo-parent>/.fcode-worktrees/`. A worker's tools are
 bound to that worktree root by the daemon dispatcher, and results are retained
-for human review — cleanup is an explicit `git worktree remove` decision.
+for human review: cleanup is an explicit `git worktree remove` decision.
 
 List them with:
 
@@ -131,7 +131,7 @@ On conflict:
 
 The guarantee is strongest for **declared write paths** in isolated worktrees:
 workers claim declared paths before execution. Paths discovered only after a
-worker runs are reported after the fact — they cannot undo a write that already
+worker runs are reported after the fact: they cannot undo a write that already
 happened. Shared-workspace runs are therefore forced serial, and independent
 concurrent runs do not share one global lock registry. Treat the bus as per-run
 prevention plus reporting, not as a distributed transaction.
@@ -140,7 +140,7 @@ prevention plus reporting, not as a distributed transaction.
 
 Planner, critic, architect, scout, reviewer, and researcher sessions are marked
 read-only through `ReadOnlyRegistry`. The dispatcher allows them exactly four
-tools — `read_file`, `search`, `web_fetch`, `docs_lookup` — and denies every
+tools: `read_file`, `search`, `web_fetch`, `docs_lookup`, and denies every
 other tool with a visible error the model can see. The role check runs **before**
 the session permission mode check.
 
@@ -213,7 +213,7 @@ Every resolved route lands in the run's events, and any later switch emits
   isolated results for review; it never force-merges or deletes a dirty worktree.
 - Planner and critic are read-only sessions. If a model ignores that and calls a
   write tool, the dispatcher denies it with a visible tool error.
-- A critic fallback, when configured, is a different route — not necessarily a
+- A critic fallback, when configured, is a different route: not necessarily a
   different model family.
 - The conflict bus is in-process and per-run; one daemon per journal.
 - Durable multi-process swarm locks and swarm synthesis with an approved apply
@@ -221,7 +221,7 @@ Every resolved route lands in the run's events, and any later switch emits
 
 ## See also
 
-- [Providers and Models](Providers-and-Models) — the routes a swarm can use.
+- [Providers and Models](Providers-and-Models): the routes a swarm can use.
 - [Security Model](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md)
-  — isolation rules and the shell policy.
-- [Troubleshooting](Troubleshooting) — runs that stop early or never start.
+ : isolation rules and the shell policy.
+- [Troubleshooting](Troubleshooting): runs that stop early or never start.

@@ -121,7 +121,7 @@ apply, is covered in [Architecture and Safety](Architecture-and-Safety).
 
 ## See also
 
-- [CLI and TUI](CLI-and-TUI) — every subcommand, key, and slash command.
-- [Desktop App](Desktop-App) — the AppShell, panels, and settings.
-- [Providers and Models](Providers-and-Models) — image-capable routes and
+- [CLI and TUI](CLI-and-TUI): every subcommand, key, and slash command.
+- [Desktop App](Desktop-App): the AppShell, panels, and settings.
+- [Providers and Models](Providers-and-Models): image-capable routes and
   attachment limits.

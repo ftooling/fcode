@@ -45,7 +45,7 @@ cargo install --path crates/fcode-daemon --locked
 
 That installs the `fcode-cli` package's two binaries: `fcode` and
 `fcode-daemon`. `fcode` launches its siblings from the same directory, so keep
-`fcode-tui` and `fcode-mcp` next to it — the release build above does exactly
+`fcode-tui` and `fcode-mcp` next to it: the release build above does exactly
 that.
 
 ::: tip Release-channel installs
@@ -91,7 +91,7 @@ with mode `600`, and export them from your shell profile. Product code never
 reads that file itself; it only sees what your environment already contains.
 
 Presets use their own variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
-`GEMINI_API_KEY`, …) — see [Providers and Models](Providers-and-Models). Custom
+`GEMINI_API_KEY`, …): see [Providers and Models](Providers-and-Models). Custom
 providers name their own variable in `providers.toml`.
 
 The daemon starts even when a key is missing. Requests for that provider then
@@ -155,7 +155,7 @@ fcode models      # the strict allowlist and readiness dots
 fcode doctor      # data dir, daemon, credentials, sibling binaries
 ```
 
-Readiness means a credential is present — not that a live request succeeded.
+Readiness means a credential is present: not that a live request succeeded.
 For an opt-in live turn on a local server, no key needed:
 
 ```bash
@@ -165,8 +165,8 @@ fcode run --model ollama/llama3.2:3b \
 
 ## Next steps
 
-- [CLI and TUI](CLI-and-TUI) — every command, flag, and key binding.
-- [Desktop App](Desktop-App) — the Tauri v2 workspace.
-- [Swarm Orchestration](Swarm-Orchestration) — plan, critic, workers, conflict bus.
-- [Providers and Models](Providers-and-Models) — catalog, presets, custom routes.
-- [Troubleshooting](Troubleshooting) — when something does not work.
+- [CLI and TUI](CLI-and-TUI): every command, flag, and key binding.
+- [Desktop App](Desktop-App): the Tauri v2 workspace.
+- [Swarm Orchestration](Swarm-Orchestration): plan, critic, workers, conflict bus.
+- [Providers and Models](Providers-and-Models): catalog, presets, custom routes.
+- [Troubleshooting](Troubleshooting): when something does not work.

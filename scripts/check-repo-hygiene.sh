@@ -79,6 +79,29 @@ while IFS= read -r file; do
   fi
 done < <(git ls-files '*.rs' '*.ts' '*.mts' '*.mjs' '*.cjs' '*.sh' '*.ps1')
 
+echo "Checking for em-dashes in public docs and UI copy..."
+em_dash="$(printf '\xe2\x80\x94')"
+if git grep -n "$em_dash" -- \
+  '*.md' '*.json' '*.ts' '*.mts' '*.mjs' '*.rs' '*.sh' '*.yml' '*.yaml' '*.css' \
+  ':(exclude)scripts/check-repo-hygiene.sh' ':(exclude)crates/fcode-mcp/schema-lock.json'; then
+  echo "HYGIENE_FAIL: em-dash found in public docs or UI copy; use commas, periods, colons, or clean separators" >&2
+  fail=1
+fi
+
+echo "Checking for AI-slop phrasing in public docs and UI copy..."
+if git grep -niE '(delve into|\bseamless(ly)?\b|\bleverage the\b|\bgame[- ]changer\b|\bunleash\b|\bempower(ing|ed|s)?\b|in today.?s fast-paced|\bit.?s important to note\b|\btapestry\b|\btestament to\b|navigate the landscape|cutting-edge|\brevolutionize\b|\belevate your\b|\bembark on\b|\bin conclusion\b)' -- \
+  README.md CONTRIBUTING.md SECURITY.md AGENTS.md docs/ website/ shared/ \
+  apps/desktop/src/i18n crates/fcode-tui/src/i18n ':(exclude)scripts/check-repo-hygiene.sh'; then
+  echo "HYGIENE_FAIL: classic AI-slop phrasing found in public docs or UI copy" >&2
+  fail=1
+fi
+
+echo "Checking for the legacy f*ccode double-c wordmark typo..."
+if git grep -n 'f\*ccode' -- README.md docs/ website/*.md website/.vitepress website/public shared/ apps/desktop/src/i18n crates/fcode-tui/src/i18n; then
+  echo "HYGIENE_FAIL: legacy f*ccode typo found in public docs or UI copy" >&2
+  fail=1
+fi
+
 if command -v cargo-machete >/dev/null 2>&1; then
   echo "Checking Rust dependencies with cargo-machete..."
   if ! cargo machete >/dev/null; then

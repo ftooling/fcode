@@ -102,7 +102,7 @@ so a slow or redirecting host fails rather than hanging the turn.
 | nothing starts | the workspace was not confirmed | check the TUI status line, then `/cd` into the repository first |
 
 A critic fallback only happens when you configured one, and then as an explicit
-`RouteChanged { from, to, reason }` event — never a silent swap.
+`RouteChanged { from, to, reason }` event: never a silent swap.
 
 ## TUI
 
@@ -149,7 +149,7 @@ A critic fallback only happens when you configured one, and then as an explicit
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `vitepress build` reports a dead link | a page was renamed or an anchor changed | links are checked with `ignoreDeadLinks: false`, so the build fails — fix the link |
+| `vitepress build` reports a dead link | a page was renamed or an anchor changed | links are checked with `ignoreDeadLinks: false`, so the build fails. Fix the link |
 | the site is served under the wrong path | `base` must match the Pages project path | it is `/fcode/` in `.vitepress/config.mts` |
 | wiki edits disappeared | `scripts/sync-wiki.sh` overwrites the GitHub wiki from `docs/wiki/` | edit the files in the repository, then rerun the script |
 | sync script refuses to run | `git config user.email` is not the maintainer identity | the script exits rather than pushing under the wrong identity |
@@ -163,6 +163,6 @@ A critic fallback only happens when you configured one, and then as an explicit
    open an issue with the doctor output attached.
 
 Security issues go to GitHub Private Vulnerability Reporting or
-security@ftooling.dev — see
-[SECURITY.md](https://github.com/ftooling/fcode/blob/main/SECURITY.md) — never
+security@ftooling.dev: see
+[SECURITY.md](https://github.com/ftooling/fcode/blob/main/SECURITY.md): never
 to a public issue.

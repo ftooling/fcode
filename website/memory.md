@@ -79,13 +79,13 @@ the active workspace; `/memory` switches to it.
 | `DELETE /api/v1/memory/{id}` | delete one item |
 
 All of them run on the loopback daemon at `http://127.0.0.1:8899`. The API is not
-token-authenticated — see [Security Model](./security.md) before exposing it.
+token-authenticated: see [Security Model](./security.md) before exposing it.
 
 ## Telemetry and usage
 
 `TelemetryStore` is a local SQLite store for token usage and provider/model
 counters. Inspect it with `/usage` in the TUI or desktop; it does not require a
-network collector. OTLP export is opt-in and off by default — fcode sends nothing
+network collector. OTLP export is opt-in and off by default: fcode sends nothing
 to a collector unless you configure it explicitly. Prompt and output capture
 remains separately opt-in via `FCODE_OTEL_PROMPT_CAPTURE`. All configured
 provider keys are redacted from stored records, spans, and logs, and telemetry

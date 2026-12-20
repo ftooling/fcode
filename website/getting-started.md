@@ -82,7 +82,7 @@ mode `600`, and export them from your shell profile. The product code never read
 that file itself; it only sees what your environment already contains.
 
 Preset providers use their own variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
-`GEMINI_API_KEY`, and so on — see [Providers & Models](./providers.md)). Custom
+`GEMINI_API_KEY`, and so on: see [Providers & Models](./providers.md)). Custom
 providers name their own variable in `providers.toml`.
 
 The daemon starts even when a key is missing. Requests for that provider then fail
@@ -161,7 +161,7 @@ fcode models      # the explicit model lists and readiness dots
 fcode doctor      # data dir, daemon, credentials, sibling binaries
 ```
 
-Readiness means a credential is present — not that a live request succeeded. For an
+Readiness means a credential is present: not that a live request succeeded. For an
 opt-in live check against a local server:
 
 ```bash
@@ -171,9 +171,9 @@ fcode run --model ollama/qwen2.5-coder:7b \
 
 ## Next steps
 
-- [CLI & TUI](./cli-tui.md) — every command, flag, and key binding.
-- [Desktop App](./desktop.md) — the Tauri v2 workspace.
-- [Swarm Orchestration](./swarm.md) — plan, critic, workers, conflict bus.
-- [Providers & Models](./providers.md) — the catalog, presets, and custom routes.
-- [Harness Bridges](./harness-bridges.md) — bounded delegation to other harnesses.
-- [Extensions](./extensions.md) — MCP, skills, plugins, connectors.
+- [CLI & TUI](./cli-tui.md): every command, flag, and key binding.
+- [Desktop App](./desktop.md): the Tauri v2 workspace.
+- [Swarm Orchestration](./swarm.md): plan, critic, workers, conflict bus.
+- [Providers & Models](./providers.md): the catalog, presets, and custom routes.
+- [Harness Bridges](./harness-bridges.md): bounded delegation to other harnesses.
+- [Extensions](./extensions.md): MCP, skills, plugins, connectors.

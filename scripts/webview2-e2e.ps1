@@ -21,6 +21,7 @@ if (-not $ready) {
   if (-not $ready) { throw "daemon did not become healthy" }
 }
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
+$env:FCODE_E2E_CDP_PORT = "9222"
 $desktop = Start-Process -FilePath "$bin\fcode-desktop.exe" -WorkingDirectory "C:\fcode-runtime\demo-repo" -PassThru
 $cdp = $false
 for ($i = 0; $i -lt 120 -and -not $cdp; $i++) {

@@ -37,8 +37,15 @@ const out = process.argv[2] || "C:/fcode-runtime/screenshots/desktop-v11.png";
   if (!title.includes("fcode") || title.includes("desktop ·") || /[0-9a-f]{8}-[0-9a-f]{4}-/i.test(title)) {
     throw new Error(`invalid window title: ${title}`);
   }
-  if (lowerBody.includes("f*ckcode") || lowerBody.includes("f*ccode")) {
-    throw new Error("glitch wordmark text detected");
+  if (lowerBody.includes("f*ccode")) {
+    throw new Error("legacy f*ccode wordmark typo detected");
+  }
+  const wordmark = await page.evaluate(() => ({
+    formal: document.querySelector("#wordmark .wordmark-formal")?.textContent?.trim() ?? "",
+    playful: document.querySelector("#wordmark .wordmark-playful")?.textContent?.trim() ?? "",
+  }));
+  if (wordmark.formal !== "fcode" || wordmark.playful !== "f*ckcode") {
+    throw new Error(`wordmark faces invalid: ${JSON.stringify(wordmark)}`);
   }
   const picker = await page.locator("#workspace-open").count();
   if (picker !== 1) throw new Error("native folder picker button is missing");

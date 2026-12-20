@@ -3,7 +3,7 @@
 
 # custom-statusline-plugin
 
-Reference Cordis plugin for fcode v1.0.0. It is fully declarative: a JSON Schema
+Reference Cordis plugin for fcode. It is fully declarative: a JSON Schema
 describing statusline settings, plus a trigger that emits one summary badge when
 a session ends.
 
@@ -12,7 +12,7 @@ a session ends.
 | Field | Value |
 | --- | --- |
 | `name` | `custom-statusline-plugin` |
-| `version` | `1.0.0` |
+| `version` | `1.0.2` |
 | `capabilities` | `ui.settings`, `automation.trigger` |
 | `inject` | `ui_schemas`, `triggers` |
 | `provide` | `custom-statusline` |

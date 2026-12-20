@@ -1,4 +1,4 @@
-# ADR 0001 — Native Rust Harness
+# ADR 0001: Native Rust Harness
 
 - Status: accepted
 - Date: 2026-12-14

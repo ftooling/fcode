@@ -53,6 +53,9 @@ function planResponse(parsed) {
   const toolMessages = after.filter((message) => message?.role === "tool");
   const images = imageCount(userMessage);
 
+  if (prompt.includes("Reply with only the title.")) {
+    return { text: "WSL fixture verification" };
+  }
   if (prompt.includes("SLOW_FIRST_TURN")) {
     return { delayMs: 3500, text: "SLOW_FIRST_DONE" };
   }
@@ -68,13 +71,23 @@ function planResponse(parsed) {
     };
   }
   if (prompt.includes("WSL_LS_TEST")) {
-    if (toolMessages.length > 0) return { text: "WSL_LS_TEST_DONE" };
+    if (toolMessages.length >= 3) return { text: "WSL_LS_TEST_DONE" };
     return {
       toolCalls: [
         {
           id: "call_wsl_ls_1",
           name: "run_command",
           arguments: JSON.stringify({ program: "ls", args: [] }),
+        },
+        {
+          id: "call_wsl_dot_ls_1",
+          name: "list_dir",
+          arguments: JSON.stringify({ path: "." }),
+        },
+        {
+          id: "call_wsl_dot_read_1",
+          name: "read_file",
+          arguments: JSON.stringify({ path: "./README.md" }),
         },
       ],
     };

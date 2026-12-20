@@ -1,8 +1,8 @@
 # Open Standards
 
 Status: v1.0.2. fcode speaks protocols it does not own. This page records what
-is actually pinned in the tree — crate versions come from `Cargo.lock`, protocol
-versions from the negotiation code — so you can check the claim against the
+is actually pinned in the tree: crate versions come from `Cargo.lock`, protocol
+versions from the negotiation code: so you can check the claim against the
 source.
 
 ## Standards conformance
@@ -50,7 +50,7 @@ What the server exposes:
 - Every path is canonicalized against the session workspace root.
 - OAuth resource metadata must be HTTPS and same-origin; private and IMDS
   addresses are rejected.
-- The stdio transport writes protocol frames only — no log noise on stdout.
+- The stdio transport writes protocol frames only: no log noise on stdout.
 
 ::: warning Server and validated client
 v1.0.2 ships the MCP **server**, remote MCP client support over HTTPS endpoints
@@ -105,7 +105,7 @@ gen_ai.usage.output_tokens   = ...
 ```
 
 Prompt and output text are privacy-sensitive and opt-in through
-`FCODE_OTEL_PROMPT_CAPTURE` — never enabled by default.
+`FCODE_OTEL_PROMPT_CAPTURE`: never enabled by default.
 
 A local SQLite `TelemetryStore` tracks token usage and provider/model counters,
 surfaced through `/usage`. OTLP export is opt-in and disabled by
@@ -151,9 +151,9 @@ edition 2024).
 - **No Python and no LiteLLM** anywhere in the runtime dependency tree.
 - **No Electron**; the desktop is Tauri v2 with the system webview.
 - **No token-level streaming to clients.** The protocol carries assistant
-  deltas, but the engine does not emit them in v1.0.2 — clients receive
+  deltas, but the engine does not emit them in v1.0.2: clients receive
   complete steps. We do not advertise partial-delta rendering.
-- **No default OTLP export** — telemetry is local SQLite unless opt-in OTLP
+- **No default OTLP export**: telemetry is local SQLite unless opt-in OTLP
   export is explicitly configured (see above).
 - **No cross-machine sync** of the journal.
 

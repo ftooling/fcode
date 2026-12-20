@@ -113,7 +113,7 @@ fcode models                     # the strict allowlist and readiness
 fcode is developed in a private repository and has no published release yet.
 The PowerShell, curl, Homebrew, Scoop, and NSIS installers are real scripts
 that download from GitHub Releases, so they fail until a `v*` tag exists. Build
-from source — see [Getting Started](Getting-Started).
+from source: see [Getting Started](Getting-Started).
 :::
 
 ## Contributing and security
@@ -121,5 +121,5 @@ from source — see [Getting Started](Getting-Started).
 See [Contributing](https://github.com/ftooling/fcode/blob/main/CONTRIBUTING.md)
 for the gates (`just ci`), the code invariants, and the ADR policy. Report
 vulnerabilities through GitHub Private Vulnerability Reporting or
-security@ftooling.dev, never in a public issue — see
+security@ftooling.dev, never in a public issue: see
 [SECURITY.md](https://github.com/ftooling/fcode/blob/main/SECURITY.md).

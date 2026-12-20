@@ -1,4 +1,4 @@
-# ADR 0002 — Environment and Provider Adaptations
+# ADR 0002: Environment and Provider Adaptations
 
 - Status: accepted
 - Date: 2026-12-14

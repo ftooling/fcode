@@ -82,7 +82,8 @@ export default defineConfig({
   },
   themeConfig: {
     logo: '/fcode-mark.svg',
-    siteTitle: 'fcode',
+    // The custom theme renders the stacked fcode / f*ckcode wordmark in the top-left lockup.
+    siteTitle: false,
     siteTitleString: 'fcode · native coding-agent harness',
     nav: [
       { text: 'Guide', link: '/getting-started' },

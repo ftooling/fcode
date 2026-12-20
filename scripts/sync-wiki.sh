@@ -64,7 +64,7 @@ repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" ||
 cd "$repo_root"
 
 # ---------------------------------------------------------------------------
-# 2. Maintainer identity — refuse to publish as anyone else
+# 2. Maintainer identity: refuse to publish as anyone else
 # ---------------------------------------------------------------------------
 user_name="$(git config --get user.name || true)"
 user_email="$(git config --get user.email || true)"

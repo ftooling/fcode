@@ -43,6 +43,35 @@ async function brokenImages(page) {
   );
 }
 
+
+test("brand wordmark rests on fcode, reveals f*ckcode with zero layout shift and no typo", async ({ page }) => {
+  const tracker = trackPage(page);
+  await page.goto(BASE, { waitUntil: "networkidle" });
+  const wordmark = page.locator(".brand-wordmark");
+  await expect(wordmark).toBeVisible();
+  await expect(wordmark).toHaveAttribute("aria-label", "fcode");
+  await expect(wordmark.locator(".wordmark-formal")).toHaveText("fcode");
+  await expect(wordmark.locator(".wordmark-playful")).toHaveText("f*ckcode");
+  expect(await page.content()).not.toContain("f*ccode");
+  expect(await page.locator("body").innerText()).not.toContain("f*ccode");
+
+  const beforeBox = await wordmark.boundingBox();
+  const beforeScroll = await page.evaluate(() => document.documentElement.scrollWidth);
+  await wordmark.hover();
+  await expect(wordmark.locator(".wordmark-playful")).toHaveCSS("opacity", "1");
+  const hoverBox = await wordmark.boundingBox();
+  expect(Math.abs((hoverBox?.width ?? 0) - (beforeBox?.width ?? 0))).toBeLessThanOrEqual(0.5);
+  await wordmark.click();
+  await expect(wordmark).toHaveClass(/is-revealed/);
+  await expect(wordmark.locator(".wordmark-playful")).toHaveCSS("opacity", "1");
+  const afterBox = await wordmark.boundingBox();
+  expect(Math.abs((afterBox?.width ?? 0) - (beforeBox?.width ?? 0))).toBeLessThanOrEqual(0.5);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(beforeScroll);
+  await expectNoOverflow(page, "wordmark reveal");
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+});
+
 test("search opens, returns results, and navigates to mcp and benchmark pages", async ({ page }) => {
   const tracker = trackPage(page);
   await page.goto(BASE, { waitUntil: "networkidle" });

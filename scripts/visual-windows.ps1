@@ -32,6 +32,7 @@ if (-not $ready) {
 }
 
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
+$env:FCODE_E2E_CDP_PORT = "9222"
 $desktop = Start-Process -FilePath "$bin\fcode-desktop.exe" -WorkingDirectory "C:\fcode-runtime\demo-repo" -PassThru
 $cdp = $false
 for ($i = 0; $i -lt 100 -and -not $cdp; $i++) {
@@ -63,6 +64,7 @@ public class WinSize {
 } finally {
   Pop-Location
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
+  $env:FCODE_E2E_CDP_PORT = $null
   $env:FCODE_HOME = $origFcodeHome
   $env:FCODE_DATA_DIR = $origFcodeData
   $env:FCODE_CONFIG_DIR = $origFcodeConfig

@@ -54,7 +54,7 @@ fcode skills install https://github.com/example/journal-summary-skill \
 Rules:
 
 - the source must be an `https://` Git URL with no whitespace and no `..`;
-- `--pin` must be exactly 40 hexadecimal characters — branch and tag names are
+- `--pin` must be exactly 40 hexadecimal characters: branch and tag names are
   rejected;
 - the repository must contain `SKILL.md` at its root, otherwise the install is
   rolled back;
@@ -64,7 +64,7 @@ Rules:
 With no installed skills present, `list` shows the built-in `swarm` entry and
 the hint `no skills found · add .fcode/skills/<name>/SKILL.md`.
 
-## Plugins — Cordis-inspired DI runtime
+## Plugins: Cordis-inspired DI runtime
 
 A plugin is a directory containing an `fcode-plugin.toml` manifest:
 
@@ -90,7 +90,7 @@ args = ["--from-journal"]
 - `name` must match `[a-z0-9_-]` and fit in 1..=48 bytes
 - `capabilities` must be one of: `process`, `files`, `network`
 - command names must match `[a-z0-9-]`
-- executables must be bare program names — a path separator or `..` is rejected
+- executables must be bare program names: a path separator or `..` is rejected
 - manifest is capped at 256 KiB
 - `version` follows semver
 
@@ -126,9 +126,9 @@ fcode plugins create journal-summary  # scaffold a new plugin manifest
 
 ### 3 examples in `examples/plugins/`
 
-1. **journal-summary** — generates a summary from the journal
-2. **health-check** — runs `just ci` and reports process/exit code
-3. **stats** — summarizes repository statistics (commits, contributors, etc.)
+1. **journal-summary**: generates a summary from the journal
+2. **health-check**: runs `just ci` and reports process/exit code
+3. **stats**: summarizes repository statistics (commits, contributors, etc.)
 
 Each example includes an `fcode-plugin.toml`, at least one command, and a
 demonstration of `[[middlewares]]` for cross-cutting concerns.

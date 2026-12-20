@@ -59,6 +59,34 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
     await page.waitForTimeout(300);
   }
 
+  // 0. Brand wordmark reveal: formal fcode, playful f*ckcode, zero shift/typo.
+  const wordmark = page.locator("#wordmark");
+  await wordmark.waitFor({ state: "visible" });
+  if ((await wordmark.locator(".wordmark-formal").innerText()).trim() !== "fcode") {
+    throw new Error("wordmark formal face is not fcode");
+  }
+  if ((await wordmark.locator(".wordmark-playful").innerText()).trim() !== "f*ckcode") {
+    throw new Error("wordmark playful face is not f*ckcode");
+  }
+  if ((await page.content()).includes("f*ccode")) {
+    throw new Error("legacy f*ccode typo present in DOM");
+  }
+  const wmBefore = await wordmark.boundingBox();
+  await wordmark.hover();
+  await page.waitForTimeout(300);
+  const playfulOpacity = await wordmark
+    .locator(".wordmark-playful")
+    .evaluate((element) => getComputedStyle(element).opacity);
+  if (Number.parseFloat(playfulOpacity) < 0.9) {
+    throw new Error(`wordmark hover did not reveal f*ckcode: opacity=${playfulOpacity}`);
+  }
+  const wmHover = await wordmark.boundingBox();
+  if (Math.abs((wmHover?.width ?? 0) - (wmBefore?.width ?? 0)) > 0.5) {
+    throw new Error(`wordmark hover shifted layout: ${wmBefore?.width} -> ${wmHover?.width}`);
+  }
+  await page.mouse.move(4, 4);
+  await page.waitForTimeout(200);
+
   // 1. Switch to the WSL environment via the clickable sidebar badge, browse
   // to the neutral fixture folder, and open it as the workspace.
   await page.locator("#environment-pill-sidebar").click();
@@ -79,6 +107,32 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
   await waitUntil(async () => (await page.locator("#workspace-path").innerText()).includes(`wsl://${distro}`), "clean wsl:// workspace path");
   await waitUntil(() => page.locator("#project-tree .env-badge", { hasText: "WSL" }).count(), "project env badge");
 
+  // 1b. Native custom context menu on right-click (never WebView2 browser menu).
+  const projectNode = page.locator("#project-tree [data-project-node]").first();
+  await projectNode.click({ button: "right" });
+  const contextMenu = page.locator("#fcode-context-menu");
+  await contextMenu.waitFor({ state: "visible", timeout: 5000 });
+  const menuText = await contextMenu.innerText();
+  for (const label of [
+    "New session",
+    "Open folder in file manager",
+    "Open terminal here",
+    "Copy project path",
+    "Switch environment",
+    "Inspect git repos",
+    "Refresh project",
+    "Remove from workspace list",
+  ]) {
+    if (!menuText.includes(label)) throw new Error(`project context menu missing: ${label}`);
+  }
+  const menuBox = await contextMenu.boundingBox();
+  const viewport = page.viewportSize();
+  if (!menuBox || menuBox.x < 8 || menuBox.y < 8 || menuBox.x + menuBox.width > viewport.width - 8 + 1 || menuBox.y + menuBox.height > viewport.height - 8 + 1) {
+    throw new Error(`context menu escaped viewport padding: ${JSON.stringify(menuBox)}`);
+  }
+  await page.keyboard.press("Escape");
+  await contextMenu.waitFor({ state: "hidden", timeout: 5000 });
+
   // 2. Shell-capable mode; switching modes must never produce fake model notes.
   await page.locator("#permission-pill").click();
   await page.locator("#mode-menu [data-mode-option='swarm-auto']").click();
@@ -93,9 +147,51 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
   await prompt.press("Enter");
   await waitUntil(async () => (await page.locator("#chat").innerText()).includes("WSL_LS_TEST_DONE"), "WSL ls turn", 30_000);
   const toolOutputs = await page.locator(".tool-card .tool-output").allTextContents();
-  if (!toolOutputs.some((text) => text.includes("README.md"))) {
-    throw new Error(`WSL run_command ls did not list the fixture README.md: ${JSON.stringify(toolOutputs)}`);
+  if (toolOutputs.some((text) => text.toLowerCase().includes("escapes"))) {
+    throw new Error(`WSL dot path produced escape error: ${JSON.stringify(toolOutputs.slice(-4))}`);
   }
+  if (!toolOutputs.some((text) => text.includes("README.md"))) {
+    throw new Error(`WSL run_command/list_dir did not list the fixture README.md: ${JSON.stringify(toolOutputs)}`);
+  }
+  if (!toolOutputs.some((text) => text.includes("hello from WSL fixture"))) {
+    throw new Error("WSL read_file './README.md' did not read the fixture file");
+  }
+
+  // 3c. Auto session title derived from the first prompt (not the workspace name).
+  await waitUntil(async () => {
+    const title = await page.locator("#session-title").innerText().catch(() => "");
+    const bodyText = await page.locator("#project-tree").innerText().catch(() => "");
+    return title.includes("WSL fixture verification") || bodyText.includes("WSL fixture verification");
+  }, "auto session title", 12_000);
+
+  // 3d. Models, MCP, Plugins/Skills, Memory, and Settings pages render live.
+  for (const check of [
+    ["models", "[data-shell-view='models']", "Models"],
+    ["mcp", "[data-shell-view='mcp']", "MCP"],
+    ["plugins", "[data-shell-view='plugins']", "Plugins"],
+    ["memory", "[data-shell-view='memory']", "Memory"],
+    ["settings", "[data-shell-view='settings']", "Settings"],
+  ]) {
+    const [tab, selector, marker] = check;
+    await page.locator(`#side-tabs [data-tab='${tab}']`).click();
+    await page.locator(selector).waitFor({ state: "visible", timeout: 8000 });
+    const pageText = await page.locator(selector).innerText();
+    if (!pageText.includes(marker)) throw new Error(`${tab} page missing ${marker}`);
+    if (tab === "plugins") {
+      await page.locator("[data-plugins-tab='skills']").click();
+      await page.locator("[data-plugins-section='skills']").waitFor({ state: "visible", timeout: 5000 });
+      const skillsText = await page.locator("[data-plugins-section='skills']").innerText();
+      if (!skillsText.includes("swarm")) throw new Error("skills tab missing built-in swarm");
+    }
+    if (tab === "mcp") {
+      const mcpText = await page.locator(selector).innerText();
+      for (const preset of ["fcode-filesystem", "fcode-git", "fcode-memory"]) {
+        if (!mcpText.includes(preset)) throw new Error(`MCP page missing preset ${preset}`);
+      }
+    }
+  }
+  await page.locator("#side-tabs [data-tab='sessions']").click();
+  await page.locator("[data-shell-view='chat']").waitFor({ state: "visible", timeout: 5000 });
 
   // 4. Image paste -> composer thumbnail/lightbox -> chat bubble preview/lightbox.
   await prompt.evaluate((element, dataUrl) => {
@@ -167,7 +263,13 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
   await page.waitForFunction(() => document.querySelector("#permission-pill")?.textContent?.trim() === "swarm-auto", null, { timeout: 5000 });
   await prompt.fill("LONG_SCROLL_TEST");
   await prompt.press("Enter");
-  await waitUntil(async () => (await page.locator("#chat").innerText()).includes("Line 140:"), "long scroll turn", 30_000);
+  try {
+    await waitUntil(async () => (await page.locator("#chat").innerText()).includes("Line 140:"), "long scroll turn", 30_000);
+  } catch (error) {
+    const tail = (await page.locator("#chat").innerText().catch(() => "")).slice(-1200);
+    const status = await page.locator("#session-status").innerText().catch(() => "");
+    throw new Error(`${error.message}; status=${status}; chatTail=${tail}`);
+  }
   const chat = page.locator("#chat");
   const metrics = await chat.evaluate((element) => ({
     scrollHeight: element.scrollHeight,
@@ -188,6 +290,21 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
   const afterTop = await chat.evaluate((element) => element.scrollTop);
   if (Math.abs(afterTop - beforeTop) > 40 || afterTop >= metrics.scrollHeight - metrics.clientHeight - 20) {
     throw new Error(`scroll position jumped while reading: before=${beforeTop} after=${afterTop}`);
+  }
+
+  // 6b. Project hover reveals + and starts a new session in that project.
+  const projectForHover = page.locator("#project-tree [data-project-node]").first();
+  await projectForHover.hover();
+  const newSessionAction = projectForHover.locator("[data-project-new-session]");
+  await newSessionAction.waitFor({ state: "visible", timeout: 5000 });
+  const actionBox = await newSessionAction.boundingBox();
+  if (!actionBox || actionBox.width < 24 || actionBox.height < 24) {
+    throw new Error(`project + action is too small: ${JSON.stringify(actionBox)}`);
+  }
+  await newSessionAction.click();
+  await waitUntil(async () => (await page.locator("#session-id").innerText()).includes("draft") || (await page.locator("#session-title").innerText()).toLowerCase().includes("new session") || (await page.locator("#session-title").innerText()).toLowerCase().includes("yeni oturum"), "new session from project + let", 8000);
+  if (!(await page.locator("[data-shell-view='chat']").isVisible())) {
+    throw new Error("project + did not keep the chat view active");
   }
 
   // 7. Switch back to This Computer and verify badge sync.

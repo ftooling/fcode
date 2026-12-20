@@ -5,19 +5,33 @@ today.
 
 ---
 
-## v1.0.2 — shipped
+## v1.0.2: shipped
 
 - Prompt-derived session titles with background model refinement, manual rename
   precedence, `SessionRenamed` provenance journal events, and rename across CLI,
   TUI, and Desktop.
 - Desktop parity for Models, MCP raw configuration, Plugins/Skills separation,
   Memory actions, Settings/Automations/Palette localization, and session search.
+- Native desktop context menus for projects, sessions, messages, selections,
+  and text fields; WebView2 browser-menu lockdown; project/session hover actions;
+  and a non-destructive workspace-list removal flow.
+- Git-tracked `@` file mentions with fuzzy matching, highlighted paths, chips,
+  and attached file context in the Desktop composer and TUI picker.
+- Central `shared/brand-copy.json` wordmark contract (`fcode`/`f*ckcode`,
+  `ftooling`/`f*cktooling`) with zero-shift hover/click reveal across Desktop,
+  TUI, docs site, and org profile.
+- Remote WSL/SSH path anchoring for `.`/`./` across tools, navigation sync from
+  every shell page, localized session/env badges, unified typography, and modern
+  form controls.
+- Automated organization README refresh, categorized release notes, changelog
+  and release-feed generation, and repository hygiene gates for em-dashes and
+  AI-slop phrasing.
 - Multi-competitor neutral CI benchmarks across Ubuntu and Windows, website
   Playwright E2E wired into local CI, and bounded Cargo build-artifact pruning.
 
 ---
 
-## v1.0.1 — shipped
+## v1.0.1: shipped
 
 - Compact Desktop redesign, collapsible project tree, drawer inspector, two-tier
   composer, dark/light/system themes, real engine approval card.
@@ -47,7 +61,7 @@ today.
 
 ---
 
-## After 1.0 — platform, distribution, and remaining engine milestones
+## After 1.0: platform, distribution, and remaining engine milestones
 
 Still-future engine items:
 

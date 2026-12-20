@@ -32,17 +32,17 @@ never modified just by adding or editing a routine.
 
 The Desktop Automations view is a planner, not a raw cron editor:
 
-- **Prompt bar** — describe the routine in natural language, for example
+- **Prompt bar**: describe the routine in natural language, for example
   "Every weekday at 09:00 UTC summarize failing tests in the workspace."
-- **Planner session** — the prompt bar opens a dedicated synthesis session with
+- **Planner session**: the prompt bar opens a dedicated synthesis session with
   `session_kind = "automation_planner"`. The planner produces a structured
   `AutomationRoutine` candidate (name, UTC cron schedule, prompt, workspace,
   route, enabled).
-- **Active Routines** — saved routines appear in the active list with schedule,
+- **Active Routines**: saved routines appear in the active list with schedule,
   workspace, enabled state, and `last_run`.
-- **Suggestions** — starter routines that can be opened and adjusted before
+- **Suggestions**: starter routines that can be opened and adjusted before
   saving.
-- **Edit with Planner** — reopening an existing routine feeds it back through an
+- **Edit with Planner**: reopening an existing routine feeds it back through an
   `automation_planner` session so edits stay in natural language and land as a
   reviewed structured change.
 

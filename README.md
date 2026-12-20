@@ -7,7 +7,7 @@
 
 <h1 align="center">fcode</h1>
 
-<p align="center"><strong>Native Rust coding-agent harness — CLI, Ratatui TUI, Tauri v2 Desktop, MCP, ACP, and multi-agent /swarm on one event-sourced engine.</strong></p>
+<p align="center"><strong>Native Rust coding-agent harness: CLI, Ratatui TUI, Tauri v2 Desktop, MCP, ACP, and multi-agent /swarm on one event-sourced engine.</strong></p>
 
 <p align="center">
   <a href="https://github.com/ftooling/fcode/releases/tag/v1.0.2"><img alt="Release v1.0.2" src="https://img.shields.io/badge/release-v1.0.2-58c4dc.svg" /></a>
@@ -34,6 +34,10 @@ Most coding agents wrap a Node.js or Python loop around shell calls and keep sep
 - **Desktop and TUI parity:** 6 zero-credential internal MCP presets (`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`, `fcode-diagnostics`, `fcode-docs`), remote Streamable HTTP / SSE MCP servers, one-click raw config editing, integrated `portable-pty` terminal, 9 themes, and EN/TR UI locales. As of
   v1.0.2 shell commands route over real WSL and SSH sessions, and clipboard
   images paste straight into multimodal models.
+
+## About the name
+
+`fcode` is the formal name used by binaries, packages, URLs, and search. The wordmark also has a playful `f*ckcode` reveal for days when the build fights back, but the playful spelling is optional and never appears in commands, package IDs, or install steps.
 
 ## Install
 

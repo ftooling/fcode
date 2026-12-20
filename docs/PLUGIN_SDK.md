@@ -89,7 +89,7 @@ order = 10
 
 `capabilities` is a list of strings. Each entry is checked against the known
 capability set when the manifest is loaded; an unknown capability fails the
-load. Capabilities are the **only** authority a plugin gets — the runtime never
+load. Capabilities are the **only** authority a plugin gets: the runtime never
 infers extra rights from `inject` or from a service name.
 
 | Capability | Grants |
@@ -149,7 +149,7 @@ Semantics:
 - a middleware panic is caught and treated as a denial for `pre_tool` and as a
   no-op for `post_tool`;
 - a plugin without `middlewares.register` cannot install a middleware even if
-  it lists `[[middlewares]]` — the manifest check wins.
+  it lists `[[middlewares]]`: the manifest check wins.
 
 ### 3.5 `[[commands]]`
 
@@ -182,7 +182,7 @@ Determinism rules:
 
 - phases run in order, once, for every enabled plugin;
 - `fcode plugins reload` runs `dispose` then the full sequence again;
-- `EffectScope` owns every subscription, timer, and hook a plugin registered —
+- `EffectScope` owns every subscription, timer, and hook a plugin registered:
   `dispose` ends the scope, so nothing leaks across a reload;
 - a failure in `start` or `ready` rolls back to `dispose` and marks the plugin
   `failed` with the reason;

@@ -29,9 +29,9 @@ move all provider configuration to a global store:
   `ApiKey` keeps a redacted `Debug` implementation and does not serialize.
 - **Global config layout** under `~/.config/fcode/` on Linux/macOS and
   `%APPDATA%\fcode\` on Windows:
-  - `providers.toml` — provider definitions, pools, and masked key references;
-  - `workspaces.toml` — workspace overrides;
-  - `settings.toml` — global preferences.
+  - `providers.toml`: provider definitions, pools, and masked key references;
+  - `workspaces.toml`: workspace overrides;
+  - `settings.toml`: global preferences.
 - **Zero `workspace/.fcode/` pollution**: v1.0.0 never reads or writes provider
   secrets under a workspace.
 - **New built-in relay route** recorded in the capability registry with a 1M

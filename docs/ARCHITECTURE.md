@@ -11,12 +11,12 @@ boundaries that exist in this repository.
 
 fcode separates four concerns that chat-style agents usually blur:
 
-1. **Intent and control** — user prompts, slash commands, model switches,
+1. **Intent and control**: user prompts, slash commands, model switches,
    branching, cancellation.
-2. **Durable truth** — an append-only session journal and projections.
-3. **Capability execution** — provider inference, repository tools, shell,
+2. **Durable truth**: an append-only session journal and projections.
+3. **Capability execution**: provider inference, repository tools, shell,
    worktrees, MCP/ACP boundaries.
-4. **Presentation** — TUI and desktop clients that replay the same journal.
+4. **Presentation**: TUI and desktop clients that replay the same journal.
 
 The daemon is the only journal writer. Clients never own a second history. A
 tool cannot run without a write-ahead claim. A provider cannot bypass the model
@@ -290,7 +290,7 @@ dirty worker worktree.
 - `GET /healthz`
 - sessions: list, create, snapshot, events, prompt, cancel, end, model switch,
   branch
-- `GET /api/v1/sessions/{id}/stream` — SSE replay + live events
+- `GET /api/v1/sessions/{id}/stream`: SSE replay + live events
 - swarms: start, list, view, events, stream
 - models, providers
 - memory: list, remember, search, oplog, delete

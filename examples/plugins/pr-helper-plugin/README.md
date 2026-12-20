@@ -3,7 +3,7 @@
 
 # pr-helper-plugin
 
-Reference Cordis plugin for fcode v1.0.0. It turns `git diff --stat` into both
+Reference Cordis plugin for fcode. It turns `git diff --stat` into both
 an operator slash command and a model-callable tool, so the agent can draft a
 pull request body without shelling out on its own.
 
@@ -12,7 +12,7 @@ pull request body without shelling out on its own.
 | Field | Value |
 | --- | --- |
 | `name` | `pr-helper-plugin` |
-| `version` | `1.0.0` |
+| `version` | `1.0.2` |
 | `capabilities` | `commands.register`, `tools.register`, `process` |
 | `inject` | `tools`, `commands`, `git-guard` |
 | `provide` | `pr-helper` |
@@ -43,7 +43,7 @@ parameters = { type = "object", properties = {}, additionalProperties = false }
 
 `pr_summary_stat` takes no arguments. The schema is a closed object
 (`additionalProperties = false`) with an empty `properties` map, so the model
-cannot smuggle extra flags into the invocation — the argument list is fixed at
+cannot smuggle extra flags into the invocation: the argument list is fixed at
 manifest load time.
 
 ## Dependency on git-guard

@@ -2,10 +2,10 @@
 
 fcode has two independent model boundaries, enforced in different places:
 
-1. **Built-in allowlist** — the static gate in `crates/fcode-provider`. Checked
+1. **Built-in allowlist**: the static gate in `crates/fcode-provider`. Checked
    at config load and again before every HTTP request; a miss is
    `ModelNotAllowed` with no network activity.
-2. **User-declared providers** — presets and `providers.toml` entries. They
+2. **User-declared providers**: presets and `providers.toml` entries. They
    carry their own explicit model list and never widen a built-in list.
 
 There is no hidden fallback between providers. A route change is either an
@@ -84,7 +84,7 @@ Ollama, LM Studio, llama.cpp, and vLLM need no key and no entry to start. The
 zero-key loopback presets register without a credential (`ollama` on
 `127.0.0.1:11434`, `lmstudio` on `1234`, `llamacpp` on `8080`, `vllm` on
 `8000`), and loopback detection is strict: `127.0.0.1`, `localhost`, and
-`[::1]` only — a private-network address never counts as local. Model lists
+`[::1]` only: a private-network address never counts as local. Model lists
 for a running local server are discovered from its own
 OpenAI-compatible endpoint (`POST /api/v1/providers/{id}/discover`), so a model
 you pulled this morning is routable without touching a config file.
@@ -237,7 +237,7 @@ require network access.
 
 ## See also
 
-- [Extensions](Extensions-MCP-Plugins-Skills) — connectors and MCP servers.
-- [Swarm Orchestration](Swarm-Orchestration) — which routes the plan, critic,
+- [Extensions](Extensions-MCP-Plugins-Skills): connectors and MCP servers.
+- [Swarm Orchestration](Swarm-Orchestration): which routes the plan, critic,
   and workers use by default.
-- [Troubleshooting](Troubleshooting) — `ModelNotAllowed` and missing credentials.
+- [Troubleshooting](Troubleshooting): `ModelNotAllowed` and missing credentials.

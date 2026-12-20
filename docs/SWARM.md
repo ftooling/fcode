@@ -203,9 +203,9 @@ Recommended settings:
 
 Transport:
 
-- `GET /api/v1/swarms/{id}` — full replay view;
-- `GET /api/v1/swarms/{id}/events?after_seq=N` — bounded polling;
-- `GET /api/v1/swarms/{id}/stream` — SSE replay + live, deduped by `seq`;
+- `GET /api/v1/swarms/{id}`: full replay view;
+- `GET /api/v1/swarms/{id}/events?after_seq=N`: bounded polling;
+- `GET /api/v1/swarms/{id}/stream`: SSE replay + live, deduped by `seq`;
 - TUI/desktop reducers rebuild the agent tree, conflicts, plan, and critic state.
 
 The event sink keeps a bounded 2048-event replay history per run.

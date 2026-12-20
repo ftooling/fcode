@@ -312,6 +312,7 @@ default_model = "win-stub/win-model"
 
   Write-Output "== desktop launch =="
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
+$env:FCODE_E2E_CDP_PORT = "9222"
   $desktopExe = Join-Path $env:LOCALAPPDATA "fcode\fcode-desktop.exe"
   if (-not (Test-Path $desktopExe)) { $desktopExe = "C:\ProgramData\fcode\fcode-desktop.exe" }
   if (-not (Test-Path $desktopExe)) { Fail "fcode-desktop.exe missing from the install" }
@@ -375,6 +376,7 @@ default_model = "win-stub/win-model"
 } finally {
   $env:FCODE_TEST_PATH = $null
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
+  $env:FCODE_E2E_CDP_PORT = $null
   $env:FCODE_E2E_WSL_DISTRO = $null
   $env:FCODE_E2E_WSL_PATH = $null
   $env:FCODE_E2E_SHOT = $null
