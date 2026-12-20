@@ -301,7 +301,8 @@ fn updater_overlay_renders_current_and_latest_versions() {
             current: "v1.0.2".into(),
             latest: "v1.4.1".into(),
             available: true,
-            url: "https://github.com/furkan/fcode/releases/tag/v1.4.1".into(),
+            url: "https://github.com/ftooling/fcode/releases/tag/v1.4.1".into(),
+            notes: "## What's Changed\n\n### Highlights\n\n- **Markdown** release notes render cleanly.\n".into(),
         }),
         ..AppState::default()
     };
@@ -312,6 +313,8 @@ fn updater_overlay_renders_current_and_latest_versions() {
     assert!(text.contains("v1.0.2"));
     assert!(text.contains("v1.4.1"));
     assert!(text.contains("update available"));
+    assert!(text.contains("What's Changed"));
+    assert!(!text.contains("## What's Changed"));
 }
 
 #[test]

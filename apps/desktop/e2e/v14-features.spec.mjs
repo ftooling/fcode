@@ -169,10 +169,13 @@ test("multi-repo parent detection lists all three child repositories", async ({ 
   await page.click("#deck-branch");
   const menu = page.locator("#repo-menu");
   await assertFloatingBounds(page, "#repo-menu", "repo-menu");
-  await expect(menu.locator("[data-picker-item]")).toHaveCount(3);
+  await expect(menu.locator("[data-picker-item^='repo:']")).toHaveCount(3);
   for (const name of ["EarthquakeSim", "Memoryze", "blog"]) {
     await expect(menu).toContainText(name);
   }
+  // The multi-repo picker also exposes branches and branch creation for the active repo.
+  await expect(menu.locator("[data-picker-item^='branch:']").first()).toBeVisible();
+  await expect(menu).toContainText("Create new branch");
 });
 
 test("environment picker exposes WSL and SSH targets inside SearchablePicker", async ({ page }) => {

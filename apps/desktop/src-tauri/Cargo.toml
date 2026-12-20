@@ -20,6 +20,7 @@ tauri-build = { version = "2", features = [] }
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 dunce = "1"
 fcode-provider = { path = "../../../crates/fcode-provider" }
+fcode-protocol = { path = "../../../crates/fcode-protocol" }
 png = "0.18"
 portable-pty = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

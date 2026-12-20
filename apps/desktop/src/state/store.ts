@@ -155,6 +155,8 @@ export const state: UiState = {
   telemetryOtlpEndpoint: "",
   telemetryEnabled: false,
   diagnosticsEnabled: false,
+  crashReportsEnabled: false,
+  systemInfo: null,
   updateCheckEnabled: true,
   onboardingCompleted: localStorage.getItem("fcode-onboarding-done") === "1",
   updateStatus: null,

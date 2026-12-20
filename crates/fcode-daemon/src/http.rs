@@ -404,6 +404,13 @@ async fn create_session(
     if let Ok(scope) = crate::dispatcher::workspace_scope(env_key, &started.summary.cwd) {
         state.authorize_workspace(env_key, &scope);
     }
+    if crate::posthog::is_egress_allowed_from_env(&fcode_provider::config_store::load_settings().unwrap_or_default()) {
+        tokio::spawn(crate::posthog::capture_event(
+            "session_created",
+            "daemon",
+            json!({ "app_mode": "daemon" }),
+        ));
+    }
     Ok(Json(json!({
         "session": started.summary,
         "turnId": started.turn_id,

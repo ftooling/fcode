@@ -49,7 +49,10 @@ fn parse_rotation(raw: Option<&str>) -> RotationStrategy {
     }
 }
 
-fn entry_from_stored(stored: &StoredKeyEntry) -> Option<PoolKeyEntry> {
+fn entry_from_stored(
+    stored: &StoredKeyEntry,
+    env_keys: &BTreeMap<String, String>,
+) -> Option<PoolKeyEntry> {
     let source = if let Some(key) = stored
         .api_key
         .as_deref()
@@ -61,7 +64,11 @@ fn entry_from_stored(stored: &StoredKeyEntry) -> Option<PoolKeyEntry> {
             .api_key_env
             .as_deref()
             .filter(|v| !v.trim().is_empty())?;
-        KeySource::Env(env_name.to_string())
+        if let Some(value) = lookup_env(env_name, env_keys) {
+            KeySource::Literal(value)
+        } else {
+            KeySource::Env(env_name.to_string())
+        }
     };
 
     let mut entry = PoolKeyEntry::new(stored.id.clone(), stored.name.clone(), source);
@@ -102,7 +109,7 @@ fn build_pool(
     let pool = KeyPool::new(rotation, cooldown_secs, Vec::new());
 
     for stored in stored_keys {
-        if let Some(entry) = entry_from_stored(stored) {
+        if let Some(entry) = entry_from_stored(stored, env_keys) {
             pool.add_key(entry);
         }
     }
@@ -375,18 +382,47 @@ pub async fn probe_provider_key(
 }
 
 /// Discover and return sorted, de-duplicated remote model identifiers.
+///
+/// Uses the wire-specific auth header (`x-api-key` for Anthropic, query key
+/// for Gemini, Bearer for OpenAI-compatible wires) so any properly configured
+/// provider can discover its models.
 pub async fn discover_models_remote(
     transport: &dyn HttpTransport,
     base_url: &str,
+    wire: WireKind,
     api_key: Option<&str>,
 ) -> Result<Vec<String>, CoreError> {
     crate::provider_backend::validate_provider_base_url(base_url)
         .map_err(|reason| CoreError::InvalidRequest(format!("blocked base URL: {reason}")))?;
-    let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let mut req = HttpRequest::get(url);
-    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
-        req = req.header("authorization", format!("Bearer {key}"));
-    }
+    let base = base_url.trim_end_matches('/');
+    let mut req = match wire {
+        WireKind::AnthropicMessages => {
+            let mut req = HttpRequest::get(format!("{base}/models"))
+                .header("anthropic-version", "2023-06-01");
+            if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+                req = req.header("x-api-key", key);
+            }
+            req
+        }
+        WireKind::GeminiNative => {
+            let mut req = HttpRequest::get(match api_key.filter(|k| !k.trim().is_empty()) {
+                Some(key) => format!("{base}/models?key={key}"),
+                None => format!("{base}/models"),
+            });
+            if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+                req = req.header("x-goog-api-key", key);
+            }
+            req
+        }
+        _ => {
+            let mut req = HttpRequest::get(format!("{base}/models"));
+            if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+                req = req.header("authorization", format!("Bearer {key}"));
+            }
+            req
+        }
+    };
+    let _ = &mut req;
 
     let resp = transport
         .send(req)
@@ -603,10 +639,30 @@ mod tests {
         let models = discover_models_remote(
             &transport,
             "https://api.example.test/v1/",
+            WireKind::OpenAiChat,
             Some("tk-super-secret-1234"),
         )
         .await
         .expect("discovery succeeds");
         assert_eq!(models, vec!["a-model".to_string(), "z-model".to_string()]);
+    }
+
+    #[test]
+    fn stored_env_key_resolves_from_secrets_map() {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "secretprovider".to_string(),
+            StoredProviderConfig {
+                base_url: "https://api.example.test/v1".to_string(),
+                api_key_env: Some("CUSTOM_SECRET_KEY".to_string()),
+                ..Default::default()
+            },
+        );
+        let doc = ProvidersDocument { providers };
+        let mut env = BTreeMap::new();
+        env.insert("CUSTOM_SECRET_KEY".to_string(), "tk-from-secrets-env".to_string());
+        let registry = ProviderPoolRegistry::from_document_and_env(&doc, &env);
+        assert!(registry.ready_provider_ids().contains(&"secretprovider".to_string()));
+        assert!(registry.select_key("secretprovider").is_some());
     }
 }

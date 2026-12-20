@@ -261,6 +261,6 @@
 .picker-badge-dirty { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 35%, transparent); }
 .picker-empty { padding: 10px 8px; color: var(--text-faint); font-size: 11px; }
 
-.env-popover, .repo-popover, .mode-popover { min-width: min(360px, calc(100vw - 16px)); }
+.env-popover, .repo-popover, .mode-popover, .reasoning-menu { min-width: min(360px, calc(100vw - 16px)); }
 .repo-option, .env-option { justify-content: flex-start; align-items: flex-start; gap: 6px; flex-direction: column; }
 .repo-option .badge, .env-option .badge { margin-top: 2px; }

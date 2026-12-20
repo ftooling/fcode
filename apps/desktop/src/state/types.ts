@@ -115,6 +115,30 @@ export interface DiscoveredRepo {
   is_root: boolean;
 }
 
+export interface GitBranchInfo {
+  name: string;
+  current: boolean;
+  remote: boolean;
+}
+
+export interface GitBranchesSummary {
+  cwd: string;
+  current?: string | null;
+  dirty: boolean;
+  branches: GitBranchInfo[];
+}
+
+export interface SystemInfo {
+  version?: string;
+  os?: string;
+  arch?: string;
+  target?: string;
+  commit?: string;
+  runtime?: string;
+  daemon?: string;
+  tauri?: string;
+}
+
 export interface DiscoveredEnvironment {
   id: string;
   name: string;
@@ -144,6 +168,7 @@ export interface UpdateStatus {
   update_available: boolean;
   release_url?: string | null;
   notes_summary?: string | null;
+  notes?: string | null;
   asset_name?: string | null;
 }
 
@@ -273,6 +298,8 @@ export interface UiState {
   telemetrySummary: Json | null;
   telemetryOtlpEndpoint: string;
   telemetryEnabled: boolean;
+  crashReportsEnabled: boolean;
+  systemInfo: SystemInfo | null;
   swarm: Json | null;
   swarmRuns: Json[];
   orchestratorMode: OrchestratorMode;

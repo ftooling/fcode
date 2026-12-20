@@ -6,6 +6,7 @@ import { escapeHtml } from "../lib/format";
 import { THEME_OPTIONS } from "../lib/themes";
 import type { McpServer, SettingsSection, UiState } from "../state/types";
 import { renderPluginsSection, renderSkillsSection } from "./plugins-view";
+import { renderAutomationsPage } from "./automations";
 import { renderTelemetryDashboardMarkup } from "./telemetry-dashboard";
 import { renderUpdaterSection } from "./updater-modal";
 
@@ -318,13 +319,13 @@ function renderCompactSection(section: string, state: UiState): string {
     case "appearance":
       return hubAppearance(state);
     case "automations":
-      return `<div class="settings-section"><h3>${escapeHtml(tabLabel("automations"))}</h3><button type="button" data-action="open-automations" ${MIN}>${escapeHtml(t("automation.title"))}</button></div>`;
+      return `<div class="settings-section"><h3>${escapeHtml(tabLabel("automations"))}</h3><p class="hint">${escapeHtml(t("settings.automationsDesc"))}</p><button type="button" data-settings="automations" ${MIN}>${escapeHtml(t("settings.openAutomations"))}</button></div>`;
     case "plugins":
       return `<div class="settings-section compact-plugins">${renderPluginsSection(state)}</div>`;
     case "skills":
       return `<div class="settings-section compact-skills">${renderSkillsSection(state)}</div>`;
     case "connectors":
-      return `<div class="settings-section"><h3>${escapeHtml(tabLabel("connectors"))}</h3><button type="button" data-action="open-settings-hub" ${MIN}>${escapeHtml(t("settings.manageConnectors"))}</button></div>`;
+      return hubConnectors(state);
     case "telemetry":
       return `<div class="settings-section compact-telemetry">${renderTelemetryDashboardMarkup(state)}</div>`;
     case "updates":
@@ -332,7 +333,7 @@ function renderCompactSection(section: string, state: UiState): string {
     case "shortcuts":
       return `<div class="settings-section"><h3>${escapeHtml(tabLabel("shortcuts"))}</h3><button type="button" data-action="open-settings-hub" ${MIN}>${escapeHtml(t("settings.viewShortcuts"))}</button></div>`;
     case "about":
-      return `<div class="settings-section"><h3>${escapeHtml(tabLabel("about"))}</h3><p>fcode ${escapeHtml(String((state as any).version ?? ""))}</p></div>`;
+      return hubAbout(state);
     default:
       return `<div class="settings-section"><p>${escapeHtml(t("settings.selectSection"))}</p></div>`;
   }
@@ -357,7 +358,7 @@ export function renderSettingsPanel(state: UiState): string {
 }
 
 function hubGeneral(locale: "en" | "tr"): string {
-  return `<div class="hub-section">
+  return `<div class="hub-section" data-settings-section="general">
     <h2>${escapeHtml(tabLabel("general"))}</h2>
     <div class="hub-block settings-card">
       <h3>${escapeHtml(t("settings.language"))}</h3>
@@ -375,7 +376,7 @@ function hubAppearance(state: UiState): string {
     (opt) =>
       `<option value="${escapeHtml(opt.id)}" ${state.theme === opt.id ? "selected" : ""}>${escapeHtml(opt.label)}</option>`,
   ).join("");
-  return `<div class="hub-section">
+  return `<div class="hub-section" data-settings-section="appearance">
     <h2>${escapeHtml(tabLabel("appearance"))}</h2>
     <div class="hub-block settings-card">
       <h3><label for="settings-theme-select">${escapeHtml(t("settings.theme"))}</label></h3>
@@ -391,10 +392,23 @@ function hubAppearance(state: UiState): string {
   </div>`;
 }
 
+function providerSource(provider: any): "builtin" | "preset" | "custom" {
+  const raw = String(provider?.source ?? "").toLowerCase();
+  if (raw === "builtin" || raw === "preset" || raw === "custom") return raw;
+  if (provider?.builtin) return "builtin";
+  return "custom";
+}
+
+function providerSourceLabel(source: "builtin" | "preset" | "custom"): string {
+  if (source === "builtin") return t("wizard.sourceBuiltin");
+  if (source === "preset") return t("wizard.sourcePreset");
+  return t("wizard.sourceCustom");
+}
+
 function hubProviders(state: UiState): string {
   const s = state as any;
   const providers: any[] = Array.isArray(s.providers) ? s.providers : [];
-  return `<div class="hub-section">
+  return `<div class="hub-section" data-settings-section="providers">
     <div class="settings-row">
       <h2>${escapeHtml(tabLabel("providers"))}</h2>
       <div class="row-actions">
@@ -402,7 +416,7 @@ function hubProviders(state: UiState): string {
         <button type="button" class="primary-button" data-action="open-provider-wizard" ${MIN}>${escapeHtml(t("wizard.openFull"))}</button>
       </div>
     </div>
-    <p>${escapeHtml(t("wizard.multiKeysHint"))}</p>
+    <p class="hint">${escapeHtml(t("wizard.multiKeysHint"))}</p>
     <div class="provider-list">
       ${providers
         .map((provider: any, index: number) => {
@@ -411,16 +425,20 @@ function hubProviders(state: UiState): string {
           const ready = Boolean(provider?.ready);
           const keyCount = Array.isArray(provider?.keys) ? provider.keys.length : 0;
           const wire = escapeHtml(String(provider?.wire ?? "openai_chat"));
-          return `<div class="provider-row">
+          const source = providerSource(provider);
+          const providerId = escapeHtml(String(provider?.id ?? ""));
+          return `<div class="provider-row" data-provider-id="${providerId}" data-provider-source="${source}">
             <div class="provider-row-main">
               <strong>${name}</strong>
               <span class="meta">${url}</span>
             </div>
             <div class="provider-row-meta">
+              <span class="badge source-badge">${escapeHtml(providerSourceLabel(source))}</span>
               <span class="badge wire-badge">${wire}</span>
               <span class="badge ${ready ? "ready" : ""}">${escapeHtml(ready ? t("status.ready") : t("status.offline"))}</span>
               <span class="hint">${escapeHtml(t("pool.keyCount", { count: keyCount }))}</span>
-              <button type="button" class="ghost-button small" data-action="open-provider-wizard" data-provider-id="${escapeHtml(String(provider?.id ?? ""))}" ${MIN}>${escapeHtml(t("wizard.manage"))}</button>
+              <button type="button" class="ghost-button small" data-action="open-provider-wizard" data-provider-id="${providerId}" ${MIN}>${escapeHtml(t("wizard.manage"))}</button>
+              ${source === "custom" ? `<button type="button" class="ghost-button small danger" data-action="delete-provider" data-provider-id="${providerId}" aria-label="${escapeHtml(t("wizard.deleteConfirmTitle"))}" ${MIN}>${escapeHtml(t("common.delete"))}</button>` : ""}
             </div>
           </div>`;
         })
@@ -563,33 +581,56 @@ export function renderModelsPage(state: UiState): string {
 }
 
 function hubModels(state: UiState): string {
-  return `<div class="hub-section">${renderModelsPage(state)}</div>`;
+  return `<div class="hub-section" data-settings-section="models">${renderModelsPage(state)}</div>`;
 }
 
-function hubSkills(state: UiState): string {
-  return `<div class="hub-section">${renderSkillsSection(state)}</div>`;
-}
-
-function hubConnectors(): string {
-  return `<div class="hub-section">
-    <h2>${escapeHtml(tabLabel("connectors"))}</h2>
-    <p>${escapeHtml(t("settings.connectorsDesc"))}</p>
-    <button type="button" data-action="open-settings-hub" ${MIN}>${escapeHtml(t("settings.addConnector"))}</button>
+function hubConnectors(state: UiState): string {
+  const s = state as any;
+  const connectors: any[] = Array.isArray(s.extensions?.connectors) ? s.extensions.connectors : [];
+  return `<div class="hub-section" data-settings-section="connectors">
+    <div class="settings-row">
+      <div>
+        <h2>${escapeHtml(tabLabel("connectors"))}</h2>
+        <p class="hint">${escapeHtml(t("settings.connectorsDesc"))}</p>
+      </div>
+      <div class="row-actions">
+        <button type="button" class="ghost-button small" data-action="open-config-folder" data-config-kind="mcp" ${MIN}>${escapeHtml(t("mcp.openConfigFolder"))}</button>
+        <button type="button" class="primary-button small" data-action="open-raw-config" data-config-kind="mcp" ${MIN}>${escapeHtml(t("mcp.openRawConfig"))}</button>
+      </div>
+    </div>
+    <div class="connector-list settings-card">
+      ${connectors
+        .map((connector: any) => {
+          const name = String(connector?.name ?? "connector");
+          const desc = String(connector?.description ?? "");
+          const env = String(connector?.credential_env ?? connector?.env ?? "");
+          return `<div class="side-item connector-card">
+            <span class="row"><span class="name">${escapeHtml(name)}</span>${env ? `<span class="badge">${escapeHtml(env)}</span>` : ""}</span>
+            <span class="meta">${escapeHtml(desc)}</span>
+          </div>`;
+        })
+        .join("") || `<div class="empty">${escapeHtml(t("cordis.noConnectors"))}</div>`}
+    </div>
   </div>`;
 }
 
-function hubAutomations(): string {
-  return `<div class="hub-section">
-    <h2>${escapeHtml(tabLabel("automations"))}</h2>
-    <p>${escapeHtml(t("settings.automationsDesc"))}</p>
-    <a class="hub-link" data-action="open-automations" href="#" ${MIN}>${escapeHtml(t("settings.openAutomations"))}</a>
+function hubAutomations(state: UiState): string {
+  return `<div class="hub-section" data-settings-section="automations">
+    <div class="settings-row"><div><h2>${escapeHtml(tabLabel("automations"))}</h2><p class="hint">${escapeHtml(t("settings.automationsDesc"))}</p></div></div>
+    <div class="hub-automations-inline">${renderAutomationsPage(state)}</div>
   </div>`;
 }
 
 function hubPrivacy(state: UiState): string {
-  return `<div class="hub-section">
-    <h2>${escapeHtml(t("settings.privacyTitle"))}</h2>
-    <p class="hint">${escapeHtml(t("settings.privacyDesc"))}</p>
+  const privacyUrl = "https://ftooling.dev/fcode/privacy";
+  return `<div class="hub-section" data-settings-section="telemetry">
+    <div class="settings-row">
+      <div>
+        <h2>${escapeHtml(t("settings.privacyTitle"))}</h2>
+        <p class="hint">${escapeHtml(t("settings.privacyIntro"))}</p>
+      </div>
+      <a class="ghost-button small" href="${privacyUrl}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.privacyPolicy"))}</a>
+    </div>
     ${renderTelemetryDashboardMarkup(state)}
   </div>`;
 }
@@ -601,27 +642,58 @@ function hubShortcuts(): string {
     [t("settings.sc.newChat"), "Ctrl/Cmd + N"],
     [t("settings.sc.settings"), "Ctrl/Cmd + ,"],
   ];
-  return `<div class="hub-section">
+  return `<div class="hub-section" data-settings-section="shortcuts">
     <h2>${escapeHtml(tabLabel("shortcuts"))}</h2>
-    <table class="shortcut-table">
-      <tbody>
-        ${shortcuts
-          .map(
-            ([label, keys]) =>
-              `<tr><td>${escapeHtml(label)}</td><td><kbd>${escapeHtml(keys)}</kbd></td></tr>`,
-          )
-          .join("")}
-      </tbody>
-    </table>
+    <div class="settings-card">
+      <table class="shortcut-table">
+        <tbody>
+          ${shortcuts
+            .map(
+              ([label, keys]) =>
+                `<tr><td>${escapeHtml(label)}</td><td><kbd>${escapeHtml(keys)}</kbd></td></tr>`,
+            )
+            .join("")}
+        </tbody>
+      </table>
+    </div>
   </div>`;
 }
 
 function hubAbout(state: UiState): string {
-  return `<div class="hub-section">
-    <h2>${escapeHtml(tabLabel("about"))}</h2>
-    <div class="settings-card">
-      <p><strong>${escapeHtml(t("settings.aboutFcode", { version: String((state as any).version ?? "") }))}</strong></p>
-      <p>${escapeHtml(t("settings.aboutBody"))}</p>
+  const info = state.systemInfo ?? {};
+  const version = `v${String(info.version ?? (state as any).version ?? "").replace(/^v/i, "")}`;
+  const website = "https://ftooling.dev/fcode/";
+  const docs = "https://ftooling.dev/fcode/getting-started";
+  const repo = "https://github.com/ftooling/fcode";
+  const privacy = "https://ftooling.dev/fcode/privacy";
+  const license = "https://github.com/ftooling/fcode/blob/main/LICENSE";
+  return `<div class="hub-section" data-settings-section="about">
+    <div class="about-hero settings-card">
+      <div class="about-badge" aria-hidden="true">f</div>
+      <div>
+        <h2>${escapeHtml(t("settings.aboutFcode", { version }))}</h2>
+        <p class="hint">${escapeHtml(t("settings.aboutBody"))}</p>
+        <p class="hint">${escapeHtml(t("settings.aboutTagline"))}</p>
+      </div>
+      <button type="button" class="primary-button small" data-action="about-copy-system-info" ${MIN}>${escapeHtml(t("settings.aboutCopySystemInfo"))}</button>
+    </div>
+    <dl class="about-facts settings-card">
+      <div><dt>${escapeHtml(t("settings.aboutVersion"))}</dt><dd><code>${escapeHtml(version)}</code></dd></div>
+      <div><dt>${escapeHtml(t("settings.aboutCommit"))}</dt><dd><code>${escapeHtml(String(info.commit ?? "dev"))}</code></dd></div>
+      <div><dt>${escapeHtml(t("settings.aboutTarget"))}</dt><dd><code>${escapeHtml(String(info.target ?? "unknown"))}</code></dd></div>
+      <div><dt>${escapeHtml(t("settings.aboutOsArch"))}</dt><dd><code>${escapeHtml(`${String(info.os ?? "unknown")} / ${String(info.arch ?? "unknown")}`)}</code></dd></div>
+      <div><dt>${escapeHtml(t("settings.aboutRuntime"))}</dt><dd><code>${escapeHtml(`${String(info.runtime ?? "unknown")}${info.tauri ? ` / ${info.tauri}` : ""}`)}</code></dd></div>
+      <div><dt>${escapeHtml(t("settings.aboutDaemon"))}</dt><dd><code>${escapeHtml(String(info.daemon ?? "fcode-daemon"))}</code></dd></div>
+    </dl>
+    <div class="about-link-grid settings-card">
+      <a href="${website}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutWebsite"))}</a>
+      <a href="${repo}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutRepository"))}</a>
+      <a href="${docs}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutDocumentation"))}</a>
+      <button type="button" class="link-button" data-action="about-release-notes" ${MIN}>${escapeHtml(t("settings.aboutReleaseNotes"))}</button>
+      <button type="button" class="link-button" data-action="about-report-bug" ${MIN}>${escapeHtml(t("settings.aboutReportBug"))}</button>
+      <a href="${privacy}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutPrivacy"))}</a>
+      <a href="${license}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutLicense"))}</a>
+      <button type="button" class="link-button" data-action="about-check-updates" ${MIN}>${escapeHtml(t("settings.aboutCheckUpdates"))}</button>
     </div>
   </div>`;
 }
@@ -635,19 +707,31 @@ function renderHubSection(section: SettingsSection, state: UiState, locale: "en"
     case "models":
       return hubModels(state);
     case "mcp":
-      return renderMcpSection(state);
+      return `<div class="hub-section" data-settings-section="mcp">
+        <div class="settings-row"><div><h2>${escapeHtml(tabLabel("mcp"))}</h2><p class="hint">${escapeHtml(t("mcp.pageSubtitle"))}</p></div></div>
+        ${renderMcpSection(state)}
+      </div>`;
     case "plugins":
-      return `<div class="hub-plugins">${renderPluginsSection(state)}</div>`;
+      return `<div class="hub-section" data-settings-section="plugins">
+        <div class="settings-row"><div><h2>${escapeHtml(tabLabel("plugins"))}</h2><p class="hint">${escapeHtml(t("plugins.managerDesc"))}</p></div></div>
+        <div class="hub-plugins">${renderPluginsSection(state)}</div>
+      </div>`;
     case "skills":
-      return hubSkills(state);
+      return `<div class="hub-section" data-settings-section="skills">
+        <div class="settings-row"><div><h2>${escapeHtml(tabLabel("skills"))}</h2><p class="hint">${escapeHtml(t("skills.desc"))}</p></div></div>
+        <div class="hub-plugins">${renderSkillsSection(state)}</div>
+      </div>`;
     case "connectors":
-      return hubConnectors();
+      return hubConnectors(state);
     case "automations":
-      return hubAutomations();
+      return hubAutomations(state);
     case "telemetry":
       return hubPrivacy(state);
     case "updates":
-      return `<div class="hub-updates">${renderUpdaterSection(NOOP_UPDATE_ACTION, NOOP_UPDATE_ACTION)}</div>`;
+      return `<div class="hub-section" data-settings-section="updates">
+        <div class="settings-row"><div><h2>${escapeHtml(tabLabel("updates"))}</h2><p class="hint">${escapeHtml(t("updater.modalDesc"))}</p></div></div>
+        <div class="hub-updates">${renderUpdaterSection(NOOP_UPDATE_ACTION, NOOP_UPDATE_ACTION)}</div>
+      </div>`;
     case "shortcuts":
       return hubShortcuts();
     case "about":
@@ -664,10 +748,7 @@ export function renderSettingsHubModal(state: UiState): string {
   const locale = getLocale();
   const nav = HUB_NAV.map((key) => {
     const label = key === "telemetry" ? t("settings.privacyTitle") : tabLabel(key);
-    if (key === "automations") {
-      return `<button type="button" class="hub-nav-item" data-action="open-automations" ${MIN}>${escapeHtml(label)}</button>`;
-    }
-    return `<button type="button" class="hub-nav-item ${String(section) === key ? "active" : ""}" data-settings="${key}" ${MIN}>${escapeHtml(label)}</button>`;
+    return `<button type="button" class="hub-nav-item ${String(section) === key ? "active" : ""}" data-settings="${key}" aria-current="${String(section) === key ? "page" : "false"}" ${MIN}>${escapeHtml(label)}</button>`;
   }).join("");
 
   return `<div class="settings-hub-wrap" data-settings-hub-modal>
@@ -688,13 +769,10 @@ export function renderSettingsPage(state: UiState): string {
   const locale = getLocale();
   const nav = HUB_NAV.map((key) => {
     const label = key === "telemetry" ? t("settings.privacyTitle") : tabLabel(key);
-    if (key === "automations") {
-      return `<button type="button" class="hub-nav-item" data-action="open-automations" ${MIN}>${escapeHtml(label)}</button>`;
-    }
-    return `<button type="button" class="hub-nav-item ${String(section) === key ? "active" : ""}" data-settings="${key}" ${MIN}>${escapeHtml(label)}</button>`;
+    return `<button type="button" class="hub-nav-item ${String(section) === key ? "active" : ""}" data-settings="${key}" aria-current="${String(section) === key ? "page" : "false"}" ${MIN}>${escapeHtml(label)}</button>`;
   }).join("");
 
-  return `<div class="settings-page appshell-settings">
+  return `<div class="settings-page appshell-settings" data-settings-section-active="${escapeHtml(section)}">
     <div class="settings-row">
       <div>
         <h2>${escapeHtml(t("settings.title"))}</h2>

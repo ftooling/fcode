@@ -39,9 +39,21 @@
   --sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
   --motion: 180ms;
-  --z-popover: 200;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 32px;
+  --section-gap: 24px;
+  --card-gap: 12px;
+  --heading-gap: 12px;
+  --hub-nav-width: 184px;
+  --z-popover: 450;
   --z-modal: 300;
   --z-nested-modal: 400;
+  --z-floating: 450;
   --z-toast: 500;
 }
 

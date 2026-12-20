@@ -176,7 +176,11 @@ test("WSL environment badge renders in full without truncation or hover-action c
     };
   });
   expect(afterHover.badgeClipped).toBe(false);
-  expect(afterHover.count.width).toBe(0);
+  // Hover must never shift row geometry; the action slot is permanently reserved.
+  expect(afterHover.badge.left).toBeCloseTo(report.badge.left, 1);
+  expect(afterHover.count.left).toBeCloseTo(report.count.left, 1);
+  expect(afterHover.head.left).toBeCloseTo(report.head.left, 1);
+  expect(afterHover.head.width).toBeCloseTo(report.head.width, 1);
   expect(afterHover.actions.left).toBeGreaterThanOrEqual(afterHover.badge.right - 1);
   expect(afterHover.actions.right).toBeLessThanOrEqual(afterHover.head.right + 1);
 });

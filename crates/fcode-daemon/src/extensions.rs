@@ -140,20 +140,24 @@ pub struct SkillRoot {
 /// prefix (the host username never leaves the daemon in display strings).
 #[must_use]
 pub fn display_path(path: &Path) -> String {
+    let normalized = fcode_protocol::normalize_display_path(&path.to_string_lossy());
     for home_var in ["HOME", "USERPROFILE"] {
         if let Ok(home) = std::env::var(home_var)
             && !home.is_empty()
-            && let Ok(relative) = path.strip_prefix(&home)
         {
-            let rendered = relative.display().to_string();
-            return if rendered.is_empty() {
-                "~".to_string()
-            } else {
-                format!("~/{rendered}")
-            };
+            let home = fcode_protocol::normalize_display_path(&home);
+            let prefix = home.trim_end_matches(['/', '\\']);
+            if normalized == prefix {
+                return "~".to_string();
+            }
+            if let Some(rest) = normalized.strip_prefix(&format!("{prefix}/"))
+                .or_else(|| normalized.strip_prefix(&format!("{prefix}\\")))
+            {
+                return format!("~/{rest}");
+            }
         }
     }
-    path.display().to_string()
+    normalized
 }
 
 /// Workspace and global skill roots in precedence order.

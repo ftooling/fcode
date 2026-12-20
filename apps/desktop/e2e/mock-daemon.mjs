@@ -8,6 +8,9 @@ export function mockDaemon() {
   const params = new URLSearchParams(location.search);
   const scenario = params.get("scenario") ?? "welcome";
   const cwd = scenario === "visuals" ? "/workspace/acme-api" : "/workspace/fcode";
+  const rawWorkspaceCwd = scenario === "verbatim"
+    ? "\\\\?\\UNC\\wsl.localhost\\fcode-dev\\home\\dev\\work\\fcode"
+    : cwd;
   const repoName = cwd.split("/").pop() ?? "fcode";
   const now = Date.now();
 
@@ -24,6 +27,7 @@ export function mockDaemon() {
   const settings = {
     onboarding_completed: scenario !== "onboarding",
     diagnostics_enabled: false,
+    crash_reports_enabled: false,
     update_check_enabled: true,
     telemetry_enabled: false,
     theme: "dark",
@@ -35,6 +39,7 @@ export function mockDaemon() {
   if (typeof persisted.theme === "string") settings.theme = persisted.theme;
   if (persisted.locale === "en" || persisted.locale === "tr") settings.locale = persisted.locale;
   if (typeof persisted.diagnostics_enabled === "boolean") settings.diagnostics_enabled = persisted.diagnostics_enabled;
+  if (typeof persisted.crash_reports_enabled === "boolean") settings.crash_reports_enabled = persisted.crash_reports_enabled;
   if (typeof persisted.update_check_enabled === "boolean") settings.update_check_enabled = persisted.update_check_enabled;
   if (typeof persisted.telemetry_enabled === "boolean") settings.telemetry_enabled = persisted.telemetry_enabled;
   if (typeof persisted.formal_mascot === "boolean") settings.formal_mascot = persisted.formal_mascot;
@@ -72,7 +77,7 @@ export function mockDaemon() {
 
   const rootRepo = {
     name: repoName,
-    path: cwd,
+    path: rawWorkspaceCwd,
     relative_path: repoName,
     branch: "main",
     dirty: false,
@@ -100,13 +105,16 @@ export function mockDaemon() {
 
   const updateStatus = () => ({
     update_available: scenario === "update",
-    latest_version: scenario === "update" ? "v1.5.0" : "v1.0.2",
-    current_version: "1.0.2",
+    latest_version: scenario === "update" ? "v1.5.0" : "v1.0.3",
+    current_version: "1.0.3",
     status: scenario === "update" ? "update_available" : "up_to_date",
     notes_summary: scenario === "update"
       ? "v1.5.0 · faster artifact previews, richer multi-repo discovery, and safer approvals."
-      : "fcode v1.0.2 is the current release.",
-    release_url: scenario === "update" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : null,
+      : "fcode v1.0.3 is the current release.",
+    notes: scenario === "update"
+      ? "## What's Changed\n\n### New Features\n\n- **Faster artifact previews** with sandboxed rendering\n- Rich multi-repo discovery ([#20](https://github.com/ftooling/fcode/pull/20))\n\n### Bug Fixes\n\n- Safer approvals and provider recovery"
+      : "## What's Changed\n\n### Bug Fixes\n\n- **Provider recovery** and branch switching polish",
+    release_url: scenario === "update" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : "https://github.com/ftooling/fcode/releases/tag/v1.0.3",
     asset_name: scenario === "update" ? "fcode_1.5.0_x64-setup.exe" : null,
   });
 
@@ -177,7 +185,7 @@ export function mockDaemon() {
 
   const wslCwd = "\\\\wsl.localhost\\fcode-dev\\home\\dev\\work\\fcode";
   const sessions = [
-    { id: "019b0000-0000-7000-8000-000000000001", title: scenario === "visuals" ? "Add rate-limit middleware" : "fcode", status: "idle", model: "mock-provider/mock-model-fast", last_seq: 9, cwd: scenario === "wsl" ? wslCwd : cwd, updated_at: new Date(now - 120000).toISOString() },
+    { id: "019b0000-0000-7000-8000-000000000001", title: scenario === "visuals" ? "Add rate-limit middleware" : "fcode", status: "idle", model: "mock-provider/mock-model-fast", last_seq: 9, cwd: scenario === "wsl" ? wslCwd : rawWorkspaceCwd, updated_at: new Date(now - 120000).toISOString() },
     { id: "019b0000-0000-7000-8000-000000000002", title: scenario === "visuals" ? "Document API headers" : "terminal grid audit", status: "active", model: "mock-provider/mock-model-pro", last_seq: 4, cwd, updated_at: new Date(now - 3600000).toISOString() },
     { id: "019b0000-0000-7000-8000-000000000003", title: scenario === "visuals" ? "swarm · release prep" : "swarm · provider docs", status: "completed", model: "mock-provider/mock-model-pro", last_seq: 22, cwd, updated_at: new Date(now - 86400000).toISOString() },
   ];
@@ -197,7 +205,7 @@ export function mockDaemon() {
     title: "fcode",
     status: "idle",
     model: "mock-provider/mock-model-fast",
-    cwd,
+    cwd: rawWorkspaceCwd,
     last_seq: 1,
   };
   // Lazy-session evidence: the array records every POST /api/v1/sessions.
@@ -381,17 +389,18 @@ export function mockDaemon() {
     title: scenario === "markdown" ? "Markdown & tool groups" : scenario === "dogfooding" ? "Dogfooding tool groups" : scenario === "longchat" ? "Long scroll transcript" : scenario === "visuals" ? "Add rate-limit middleware" : scenario === "chat" || scenario === "approval" || scenario === "swarm" ? "Harden approvals" : "fcode",
     status: scenario === "approval" ? "awaiting_approval" : "idle",
     model: "mock-provider/mock-model-fast",
-    cwd,
+    cwd: rawWorkspaceCwd,
     event_count: sessionEvents.length + 1,
     last_seq: sessionEvents.at(-1)?.seq ?? 1,
   };
   const providerCatalog = [
-    { id: "openai", name: "OpenAI", wire: "openai_responses", auth_kind: "api_key", env_var: "OPENAI_API_KEY", default_base_url: "https://api.openai.com/v1", popular: true, configured: false, models: ["gpt-5", "gpt-5-mini"] },
-    { id: "anthropic", name: "Anthropic", wire: "anthropic_messages", auth_kind: "api_key", env_var: "ANTHROPIC_API_KEY", default_base_url: "https://api.anthropic.com", popular: true, configured: false, models: ["claude-sonnet-4-20250514"] },
-    { id: "google", name: "Google Gemini", wire: "gemini_generate_content", auth_kind: "api_key", env_var: "GEMINI_API_KEY", default_base_url: "https://generativelanguage.googleapis.com/v1beta", popular: true, configured: false, models: ["gemini-2.5-pro", "gemini-2.5-flash"] },
-    { id: "openrouter", name: "OpenRouter", wire: "openai_chat", auth_kind: "api_key", env_var: "OPENROUTER_API_KEY", default_base_url: "https://openrouter.ai/api/v1", popular: true, configured: false, models: ["openai/gpt-5"] },
-    { id: "ollama", name: "Ollama (Local)", wire: "ollama_chat", auth_kind: "local_no_key", env_var: "", default_base_url: "http://127.0.0.1:11434/v1", popular: true, configured: false, models: ["qwen3:8b"] },
-    { id: "mock-provider", name: "Mock Provider", wire: "openai_chat", auth_kind: "api_key", env_var: "FCODE_TEST_API_KEY", default_base_url: "http://127.0.0.1:9/v1", popular: true, configured: true, models: ["mock-model-fast", "mock-model-pro"] },
+    { id: "openai", name: "OpenAI", wire: "openai_responses", auth_kind: "api_key", env_var: "OPENAI_API_KEY", default_base_url: "https://api.openai.com/v1", popular: true, configured: false, models: ["gpt-5", "gpt-5-mini"], source: "preset" },
+    { id: "anthropic", name: "Anthropic", wire: "anthropic_messages", auth_kind: "api_key", env_var: "ANTHROPIC_API_KEY", default_base_url: "https://api.anthropic.com", popular: true, configured: false, models: ["claude-sonnet-4-20250514"], source: "preset" },
+    { id: "google", name: "Google Gemini", wire: "gemini_generate_content", auth_kind: "api_key", env_var: "GEMINI_API_KEY", default_base_url: "https://generativelanguage.googleapis.com/v1beta", popular: true, configured: false, models: ["gemini-2.5-pro", "gemini-2.5-flash"], source: "preset" },
+    { id: "openrouter", name: "OpenRouter", wire: "openai_chat", auth_kind: "api_key", env_var: "OPENROUTER_API_KEY", default_base_url: "https://openrouter.ai/api/v1", popular: true, configured: false, models: ["openai/gpt-5"], source: "preset" },
+    { id: "ollama", name: "Ollama (Local)", wire: "ollama_chat", auth_kind: "local_no_key", env_var: "", default_base_url: "http://127.0.0.1:11434/v1", popular: true, configured: false, models: ["qwen3:8b"], source: "preset" },
+    { id: "mock-provider", name: "Mock Provider", wire: "openai_chat", auth_kind: "api_key", env_var: "FCODE_TEST_API_KEY", default_base_url: "http://127.0.0.1:9/v1", popular: true, configured: true, models: ["mock-model-fast", "mock-model-pro"], source: "custom", base_url: "http://127.0.0.1:9/v1", ready: true, keys: [{ id: "key-1", name: "primary" }] },
+    { id: "vultr", name: "Vultr", wire: "openai_chat", auth_kind: "api_key", env_var: "VULTR_API_KEY", default_base_url: "https://api.vultrinference.com/v1", popular: false, configured: true, models: [], source: "builtin", base_url: "https://api.vultrinference.com/v1", ready: true, keys: [] },
   ];
   const memoryItems = [
     { id: "m1", layer: "semantic", content: "Existing semantic invariant" },
@@ -495,8 +504,42 @@ export function mockDaemon() {
     plugins: JSON.stringify({ disabled: [] }, null, 2),
     providers: "[providers.mock-provider]\nbase_url = \"http://127.0.0.1:9/v1\"\n",
   };
+  const branchState = new Map();
+  const branchSeed = (repo) => {
+    const current = String(repo.branch || "main");
+    const names = [current, "main", "feat/v1.0.3", "release/v1.0.2"].filter((name, index, list) => list.indexOf(name) === index);
+    return {
+      cwd: String(repo.path),
+      current,
+      dirty: Boolean(repo.dirty),
+      branches: names.map((name) => ({ name, current: name === current, remote: false })),
+    };
+  };
+  for (const repo of gitRepos.repos) branchState.set(String(repo.path), branchSeed(repo));
+  const branchesFor = (cwdValue) => {
+    const key = String(cwdValue || cwd);
+    if (!branchState.has(key)) {
+      const repo = gitRepos.repos[0] ?? rootRepo;
+      branchState.set(key, branchSeed({ ...repo, path: key }));
+    }
+    return branchState.get(key);
+  };
+  const systemInfo = {
+    version: "1.0.3",
+    os: "linux",
+    arch: "x86_64",
+    target: "x86_64-unknown-linux-gnu",
+    commit: "a1b2c3d",
+    runtime: "Rust (release)",
+    daemon: "fcode-daemon",
+  };
   const responses = {
-    "/api/v1/providers": { builtin: [{ id: "mock-provider", ready: true, builtin: false }], providers: providerCatalog },
+    "/api/v1/system/info": systemInfo,
+    "/api/v1/providers": {
+      builtin: [{ id: "vultr", ready: true, builtin: true, source: "builtin" }],
+      custom: [{ id: "mock-provider", ready: true, builtin: false, source: "custom", base_url: "http://127.0.0.1:9/v1" }],
+      providers: providerCatalog,
+    },
     "/api/v1/providers/manage": { providers: providerCatalog },
     "/api/v1/providers/catalog": { providers: providerCatalog, total: providerCatalog.length },
     "/api/v1/models": { models: [
@@ -536,13 +579,18 @@ export function mockDaemon() {
   };
   const invoke = async (command, args = {}) => {
     if (command === "daemon_health") return "ok";
-    if (command === "workspace_info") return JSON.stringify({ cwd, branch: "main", daemon: "http://127.0.0.1:8899", version: "1.0.2" });
+    if (command === "workspace_info") return JSON.stringify({ cwd: rawWorkspaceCwd, branch: "main", daemon: "http://127.0.0.1:8899", version: "1.0.3" });
     if (command === "set_workspace") return JSON.stringify({ cwd: args.path ?? cwd, branch: "main" });
     if (command === "daemon_get") {
       const path = String(args.path ?? "");
       const bare = path.split("?")[0] ?? path;
       if (bare === "/api/v1/settings") return JSON.stringify(settings);
+      if (bare === "/api/v1/system/info") return JSON.stringify(systemInfo);
       if (bare === "/api/v1/git/repos") return JSON.stringify(gitRepos);
+      if (bare === "/api/v1/git/branches") {
+        const q = new URLSearchParams(path.split("?")[1] ?? "");
+        return JSON.stringify(branchesFor(q.get("cwd") || cwd));
+      }
       if (bare === "/api/v1/environments") return JSON.stringify({ environments });
       if (bare === "/api/v1/environments/active") {
         return JSON.stringify({
@@ -653,6 +701,29 @@ export function mockDaemon() {
       })();
       if (bare === "/api/v1/workspaces/authorize") {
         return JSON.stringify({ ok: true });
+      }
+      if (bare === "/api/v1/git/branches/switch") {
+        const target = branchesFor(body.cwd || cwd);
+        const branchName = String(body.branch || "").trim();
+        if (!branchName) throw new Error("branch name must not be empty");
+        if (!body.create && !target.branches.some((entry) => entry.name === branchName && !entry.remote)) {
+          throw new Error(`local branch \`${branchName}\` does not exist`);
+        }
+        if (body.create && !target.branches.some((entry) => entry.name === branchName)) {
+          target.branches.unshift({ name: branchName, current: false, remote: false });
+        }
+        target.current = branchName;
+        target.branches = target.branches.map((entry) => ({ ...entry, current: entry.name === branchName }));
+        const repo = gitRepos.repos.find((item) => String(item.path) === String(body.cwd || cwd));
+        if (repo) {
+          repo.branch = branchName;
+          repo.dirty = target.dirty;
+        }
+        if (String(body.cwd || cwd) === String(cwd)) {
+          // Keep workspace header and session metadata in sync.
+          rootRepo.branch = branchName;
+        }
+        return JSON.stringify(target);
       }
       if (bare === "/api/v1/sessions") {
         sessionPosts.push(body);
@@ -811,6 +882,14 @@ export function mockDaemon() {
     }
     if (command === "daemon_delete") {
       const path = String(args.path ?? "");
+      const providerMatch = /^\/api\/v1\/providers\/([^/]+)$/.exec(path);
+      if (providerMatch) {
+        const id = decodeURIComponent(providerMatch[1] ?? "");
+        const entry = providerCatalog.find((item) => item.id === id);
+        if (!entry || entry.source === "builtin") return JSON.stringify({ ok: false, error: "provider cannot be deleted" });
+        providerCatalog.splice(providerCatalog.indexOf(entry), 1);
+        return JSON.stringify({ ok: true, id });
+      }
       const memoryMatch = /^\/api\/v1\/memory\/([^/]+)$/.exec(path);
       if (memoryMatch) {
         const id = decodeURIComponent(memoryMatch[1] ?? "");
@@ -828,6 +907,13 @@ export function mockDaemon() {
       return JSON.stringify({ ok: true });
     }
     if (command === "open_project_folder" || command === "open_project_terminal") return String(args.path ?? "");
+    if (command === "open_external_url") {
+      window.__FCODE_OPENED_URLS = window.__FCODE_OPENED_URLS ?? [];
+      window.__FCODE_OPENED_URLS.push(String(args.url ?? ""));
+      return String(args.url ?? "");
+    }
+    if (command === "clone_repo") return `${String(args.parent ?? "/workspace")}/${String(args.name ?? "repo")}`;
+    if (command === "create_worktree_at") return String(args.path ?? "/workspace/fcode-wt");
     if (command === "open_config_path") return `/mock/${args.kind}`;
     if (command === "spawn_shell" || command === "write_shell") return null;
     if (command === "daemon_log_tail") return "";

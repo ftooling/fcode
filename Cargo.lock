@@ -977,11 +977,13 @@ dependencies = [
 name = "fcode-tools"
 version = "1.0.2"
 dependencies = [
+ "fcode-protocol",
  "gix",
  "ignore",
  "landlock",
  "nucleo-matcher",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror",

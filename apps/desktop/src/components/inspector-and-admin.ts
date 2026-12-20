@@ -5,7 +5,7 @@
 
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { apiDelete, apiGet, apiPost, isTauri } from "../api/client";
+import { apiDelete, apiGet, apiPost, isTauri, openExternalUrl } from "../api/client";
 import { applyMcpAuthVisibility, openConfigTarget, openRawConfigModal, selectMcpTab } from "./raw-config";
 import { t } from "../i18n";
 import { escapeHtml, formatId, workspaceName, type Json } from "../lib/format";
@@ -13,6 +13,8 @@ import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
 import {
   applyAutomationDraftAction,
   applyUpdate,
+  copySystemInfo,
+  fetchSystemInfo,
   fetchUpdateStatus,
   loadExtensions,
   loadMemory,
@@ -25,6 +27,7 @@ import {
   refreshSchedules,
   switchLocale,
   switchModel,
+  systemInfoMarkdown,
   updateDiagnostics,
 } from "../state/actions";
 import { state } from "../state/store";
@@ -44,7 +47,15 @@ import {
 import { renderProviderWizardModal } from "./provider-wizard";
 import { renderSettingsHubModal } from "./settings-view";
 import { renderMissionControl } from "./swarm";
-import { openUpdaterModal } from "./updater-modal";
+import { openReleaseNotesModal, openUpdaterModal } from "./updater-modal";
+
+/** Open the managed software-update modal from any shell/modal trigger. */
+export function openUpdaterModalDialog(): void {
+  openUpdaterModal(
+    () => fetchUpdateStatus(true),
+    () => applyUpdate(),
+  );
+}
 
 /** Shared inline/modal form handler so Enter in inline views never reloads the SPA. */
 export async function handleSharedFormSubmit(
@@ -472,13 +483,68 @@ export function bindModalInteractions(ctx: {
       await switchLocale(localeBtn);
       return;
     }
+    const actionEl = target.closest<HTMLElement>("[data-action]");
+    const action = actionEl?.dataset.action;
     const tabBtn = target.closest<HTMLElement>("[data-settings]")?.dataset.settings;
     if (tabBtn) {
       state.settingsSection = tabBtn as typeof state.settingsSection;
       if (tabBtn === "telemetry") await loadTelemetrySummary();
+      if (tabBtn === "about") await fetchSystemInfo();
       if (tabBtn === "plugins" || tabBtn === "skills") await loadExtensions();
       if (tabBtn === "providers") await loadProvidersManage();
       openSettingsHubDialog();
+      return;
+    }
+    if (action === "delete-provider") {
+      const pid = actionEl?.dataset.providerId ?? "";
+      if (pid) {
+        showConfirmModal({
+          title: t("common.delete"),
+          message: `Delete provider "${pid}" and its stored keys? This cannot be undone.`,
+          confirmLabel: t("common.delete"),
+          onError: (err) => ctx.toast(String(err)),
+          onConfirm: async () => {
+            await apiDelete(`/api/v1/providers/${encodeURIComponent(pid)}`);
+            await refreshCatalog();
+            await loadProvidersManage();
+            ctx.renderAll();
+            openSettingsHubDialog();
+          },
+        });
+      }
+      return;
+    }
+    if (action === "about-copy-system-info") {
+      await fetchSystemInfo();
+      const copied = await copySystemInfo();
+      ctx.toast(copied ? t("settings.aboutCopied") : t("settings.aboutCopyFailed"));
+      openSettingsHubDialog();
+      return;
+    }
+    if (action === "about-release-notes") {
+      await fetchUpdateStatus(false);
+      openReleaseNotesModal(state.updateStatus ?? undefined);
+      return;
+    }
+    if (action === "about-report-bug") {
+      await fetchSystemInfo();
+      const res = await apiPost<Json>("/api/v1/telemetry/bug-report", {
+        title: `Bug report: fcode v${String((state.systemInfo as any)?.version ?? state.version).replace(/^v/i, "")}`,
+        notes: systemInfoMarkdown(),
+      });
+      const githubUrl = String(res.github_url ?? "");
+      if (githubUrl) await openExternalUrl(githubUrl);
+      ctx.toast(t("telemetry.issueCopied"));
+      return;
+    }
+    if (action === "about-check-updates") {
+      await fetchUpdateStatus(true);
+      openUpdaterModalDialog();
+      return;
+    }
+    if (target.closest("[data-update-notes]")) {
+      await fetchUpdateStatus(false);
+      openReleaseNotesModal(state.updateStatus ?? undefined);
       return;
     }
     const wizardPreset = target.closest<HTMLElement>("[data-wizard-preset]")?.dataset.wizardPreset;
@@ -496,8 +562,6 @@ export function bindModalInteractions(ctx: {
       openSettingsHubDialog();
       return;
     }
-    const actionEl = target.closest<HTMLElement>("[data-action]");
-    const action = actionEl?.dataset.action;
     if (action === "open-raw-config") {
       const kind = actionEl?.dataset.configKind ?? "mcp";
       await openRawConfigModal(kind, ctx.toast);

@@ -3,6 +3,7 @@
 
 //! Typed daemon & Tauri transport client with automatic loopback HTTP fallback.
 
+import { invoke } from "@tauri-apps/api/core";
 import { commands } from "../bindings";
 import type { Json } from "../lib/format";
 import type { Result } from "../state/types";
@@ -122,6 +123,48 @@ export async function openProjectTerminal(path: string): Promise<string> {
 export async function installStagedUpdate(path: string): Promise<string> {
   if (!isTauri()) return "";
   return unwrap(await commands.installStagedUpdate(path));
+}
+
+/** Clone a repository through the validated Tauri bridge (desktop only). */
+export async function cloneRepoDesktop(url: string, parent: string, name: string): Promise<string> {
+  if (!isTauri()) throw new Error("desktop bridge unavailable");
+  try {
+    return await invoke<string>("clone_repo", { url, parent, name });
+  } catch (error) {
+    if (error instanceof Error) throw error;
+    return unwrap(await commands.cloneRepo(url, parent, name));
+  }
+}
+
+/** Create a git worktree through the validated Tauri bridge (desktop only). */
+export async function createWorktreeDesktop(repository: string, branch: string, path: string): Promise<string> {
+  if (!isTauri()) throw new Error("desktop bridge unavailable");
+  return invoke<string>("create_worktree_at", { repository, branch, path });
+}
+
+/** Open validated external http(s) / mailto links with the host browser. */
+export async function openExternalUrl(url: string): Promise<boolean> {
+  const raw = String(url ?? "").trim();
+  if (!raw) return false;
+  try {
+    const parsed = raw.toLowerCase().startsWith("mailto:")
+      ? null
+      : new URL(raw);
+    if (parsed && parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (!raw.toLowerCase().startsWith("mailto:") && !parsed) return false;
+  } catch {
+    return false;
+  }
+  if (isTauri()) {
+    try {
+      await invoke<string>("open_external_url", { url: raw });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  window.open(raw, "_blank", "noopener,noreferrer");
+  return true;
 }
 
 export async function fetchWorkspaceInfo(): Promise<Json> {

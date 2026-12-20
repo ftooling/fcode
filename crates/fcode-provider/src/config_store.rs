@@ -280,9 +280,12 @@ pub struct GlobalSettings {
     /// OTLP collector endpoint used when telemetry is enabled.
     #[serde(default)]
     pub otlp_endpoint: Option<String>,
-    /// Opt-in anonymous PostHog crash/usage diagnostics (distinct from local OTLP ledger).
+    /// Opt-in anonymous PostHog usage diagnostics (distinct from local OTLP ledger).
     #[serde(default)]
     pub diagnostics_enabled: bool,
+    /// Opt-in anonymous PostHog crash reports. Off by default.
+    #[serde(default)]
+    pub crash_reports_enabled: bool,
     /// Opt-in background GitHub Releases update check.
     #[serde(default = "default_true")]
     pub update_check_enabled: bool,
@@ -309,6 +312,7 @@ impl Default for GlobalSettings {
             telemetry_enabled: false,
             otlp_endpoint: None,
             diagnostics_enabled: false,
+            crash_reports_enabled: false,
             update_check_enabled: default_true(),
             onboarding_completed: false,
             swarm_auto_routing: default_true(),
@@ -322,6 +326,69 @@ impl Default for GlobalSettings {
 #[must_use]
 pub fn providers_path() -> PathBuf {
     config_dir().join("providers.toml")
+}
+
+/// `config_dir()/secrets.env`: operator-owned KEY=VALUE file for provider
+/// credentials. Missing files are treated as empty; malformed lines are
+/// skipped rather than failing daemon startup.
+#[must_use]
+pub fn secrets_env_path() -> PathBuf {
+    config_dir().join("secrets.env")
+}
+
+/// Parse `KEY=VALUE` lines from a `secrets.env` document.
+///
+/// Blank lines, `#` comments, an optional leading `export `, and matching
+/// single/double quotes around the value are accepted. Keys must be valid
+/// environment variable names (`[A-Za-z_][A-Za-z0-9_]*`).
+#[must_use]
+pub fn parse_secrets_env(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim();
+        let Some((key, raw_value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .enumerate()
+                .all(|(index, byte)| {
+                    if index == 0 {
+                        byte.is_ascii_alphabetic() || byte == b'_'
+                    } else {
+                        byte.is_ascii_alphanumeric() || byte == b'_'
+                    }
+                })
+        {
+            continue;
+        }
+        let mut value = raw_value.trim().to_string();
+        if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            value = value[1..value.len() - 1].to_string();
+        }
+        if value.is_empty() {
+            continue;
+        }
+        out.insert(key.to_string(), value);
+    }
+    out
+}
+
+/// Load `secrets.env` from the active fcode config directory.
+#[must_use]
+pub fn load_secrets_env() -> BTreeMap<String, String> {
+    fs::read_to_string(secrets_env_path())
+        .map(|text| parse_secrets_env(&text))
+        .unwrap_or_default()
 }
 
 /// `config_dir()/workspaces.toml`.
@@ -513,6 +580,18 @@ pub fn save_settings(settings: &GlobalSettings) -> Result<(), ProviderError> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn secrets_env_parses_export_quotes_comments_and_invalid_lines() {
+        let parsed = parse_secrets_env(
+            "# comment\n\nexport FCODE_TEST_KEY=sk-demo-123\nQUOTED=\"value with spaces\"\nSINGLE='abc'\nINVALID LINE\n=empty\nEMPTY=\n",
+        );
+        assert_eq!(parsed.get("FCODE_TEST_KEY").map(String::as_str), Some("sk-demo-123"));
+        assert_eq!(parsed.get("QUOTED").map(String::as_str), Some("value with spaces"));
+        assert_eq!(parsed.get("SINGLE").map(String::as_str), Some("abc"));
+        assert!(!parsed.contains_key("EMPTY"));
+        assert_eq!(parsed.len(), 3);
+    }
 
     #[test]
     fn config_dir_follows_documented_precedence() {

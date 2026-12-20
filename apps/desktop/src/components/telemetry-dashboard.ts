@@ -58,56 +58,77 @@ export function renderTelemetryDashboardMarkup(state: UiState): string {
 
   const otlpEndpoint = escapeHtml(String(s.telemetryOtlpEndpoint ?? summary.otlp_endpoint ?? ""));
   const otlpEnabled = Boolean(s.telemetryEnabled ?? summary.telemetry_enabled);
+  const privacyUrl = "https://ftooling.dev/fcode/privacy";
 
-  return `<div class="telemetry-dashboard">
-    <div class="telemetry-cards">
-      <div class="telemetry-card"><span>${escapeHtml(t("telemetry.requestsLabel"))}</span><strong>${fmt(num(summary.total_requests))}</strong></div>
-      <div class="telemetry-card"><span>${escapeHtml(t("telemetry.tokensIn"))}</span><strong>${fmt(num(summary.total_input_tokens))}</strong></div>
-      <div class="telemetry-card"><span>${escapeHtml(t("telemetry.tokensOut"))}</span><strong>${fmt(num(summary.total_output_tokens))}</strong></div>
-      <div class="telemetry-card"><span>${escapeHtml(t("telemetry.errorsLabel"))}</span><strong>${fmt(num(summary.total_errors))}</strong></div>
-      <div class="telemetry-card"><span>${escapeHtml(t("telemetry.avgLatency"))}</span><strong>${fmt(num(summary.avg_latency_ms))} ms</strong></div>
-      <div class="telemetry-card"><span>${escapeHtml(t("telemetry.p95Latency"))}</span><strong>${fmt(num(summary.p95_latency_ms))} ms</strong></div>
-    </div>
-    <section class="telemetry-section">
-      <h3>${escapeHtml(t("telemetry.byModel"))}</h3>
-      <div class="usage-bars">${bars(byModel)}</div>
-    </section>
-    <section class="telemetry-section">
-      <h3>${escapeHtml(t("telemetry.operations"))}</h3>
-      <div class="operation-counts">
-        ${operations
-          .map(
-            ([op, count]) =>
-              `<div class="operation-count"><span>${escapeHtml(op)}</span><strong>${fmt(count)}</strong></div>`,
-          )
-          .join("")}
-      </div>
-    </section>
-    <section class="telemetry-section">
-      <h3>${escapeHtml(t("telemetry.exportSection"))}</h3>
-      <div class="telemetry-actions">
-        <button type="button" data-action="telemetry-export" ${MIN}>${escapeHtml(t("telemetry.exportJson"))}</button>
-      </div>
-      <form id="telemetry-otlp-form" class="telemetry-otlp-form">
-        <input type="text" name="endpoint" placeholder="https://otlp.example.com:4318" value="${otlpEndpoint}" ${MIN}>
-        <label><input type="checkbox" name="opt_in" ${otlpEnabled ? "checked" : ""} ${MIN}> ${escapeHtml(t("telemetry.optInOtlp"))}</label>
-        <button type="submit" ${MIN}>${escapeHtml(t("telemetry.saveSettings"))}</button>
-        <button type="button" data-action="telemetry-push" ${MIN}>${escapeHtml(t("telemetry.pushNow"))}</button>
-      </form>
-    </section>
-    <section class="telemetry-section telemetry-diagnostics">
-      <h3>PostHog Cloud EU Diagnostics &amp; Crash Reporting</h3>
-      <label>
+  return `<div class="telemetry-dashboard privacy-panel">
+    <section class="privacy-card settings-card" data-privacy-block="toggles">
+      <label class="privacy-toggle">
         <input type="checkbox" data-setting="diagnostics_enabled" ${state.diagnosticsEnabled ? "checked" : ""} ${MIN}>
-        Enable anonymous diagnostics &amp; crash reporting (strict opt-in)
+        <span>
+          <strong>${escapeHtml(t("settings.privacyUsageTitle"))}</strong>
+          <small>${escapeHtml(t("settings.privacyUsageDesc"))}</small>
+        </span>
       </label>
-      <p class="telemetry-privacy-note">
-        Off by default. Prompts, API keys and file paths are NEVER uploaded.
-        Setting <code>DO_NOT_TRACK=1</code> disables all diagnostics egress, even when this option is on.
-      </p>
+      <label class="privacy-toggle">
+        <input type="checkbox" data-setting="crash_reports_enabled" ${state.crashReportsEnabled ? "checked" : ""} ${MIN}>
+        <span>
+          <strong>${escapeHtml(t("settings.privacyCrashTitle"))}</strong>
+          <small>${escapeHtml(t("settings.privacyCrashDesc"))}</small>
+        </span>
+      </label>
+    </section>
+
+    <section class="privacy-card settings-card" data-privacy-block="legal">
+      <h3>${escapeHtml(t("settings.privacyEgressTitle"))}</h3>
+      <ul class="privacy-list">
+        <li>${escapeHtml(t("settings.privacyEu"))}</li>
+        <li>${escapeHtml(t("settings.privacyNever"))}</li>
+        <li>${escapeHtml(t("settings.privacyOverrides"))}</li>
+      </ul>
       <div class="telemetry-actions">
-        <button type="button" data-action="telemetry-bug-report" ${MIN}>Report Issue (GitHub Draft)</button>
+        <a class="ghost-button small" href="${privacyUrl}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.privacyPolicy"))}</a>
+        <button type="button" class="ghost-button small" data-action="telemetry-bug-report" ${MIN}>${escapeHtml(t("settings.privacyReport"))}</button>
       </div>
     </section>
+
+    <details class="privacy-advanced settings-card" data-privacy-advanced>
+      <summary>${escapeHtml(t("settings.privacyAdvanced"))}</summary>
+      <p class="hint">${escapeHtml(t("settings.privacyAdvancedDesc"))}</p>
+      <div class="telemetry-cards">
+        <div class="telemetry-card"><span>${escapeHtml(t("telemetry.requestsLabel"))}</span><strong>${fmt(num(summary.total_requests))}</strong></div>
+        <div class="telemetry-card"><span>${escapeHtml(t("telemetry.tokensIn"))}</span><strong>${fmt(num(summary.total_input_tokens))}</strong></div>
+        <div class="telemetry-card"><span>${escapeHtml(t("telemetry.tokensOut"))}</span><strong>${fmt(num(summary.total_output_tokens))}</strong></div>
+        <div class="telemetry-card"><span>${escapeHtml(t("telemetry.errorsLabel"))}</span><strong>${fmt(num(summary.total_errors))}</strong></div>
+        <div class="telemetry-card"><span>${escapeHtml(t("telemetry.avgLatency"))}</span><strong>${fmt(num(summary.avg_latency_ms))} ms</strong></div>
+        <div class="telemetry-card"><span>${escapeHtml(t("telemetry.p95Latency"))}</span><strong>${fmt(num(summary.p95_latency_ms))} ms</strong></div>
+      </div>
+      <section class="telemetry-section">
+        <h3>${escapeHtml(t("telemetry.byModel"))}</h3>
+        <div class="usage-bars">${bars(byModel)}</div>
+      </section>
+      <section class="telemetry-section">
+        <h3>${escapeHtml(t("telemetry.operations"))}</h3>
+        <div class="operation-counts">
+          ${operations
+            .map(
+              ([op, count]) =>
+                `<div class="operation-count"><span>${escapeHtml(op)}</span><strong>${fmt(count)}</strong></div>`,
+            )
+            .join("")}
+        </div>
+      </section>
+      <section class="telemetry-section">
+        <h3>${escapeHtml(t("telemetry.exportSection"))}</h3>
+        <div class="telemetry-actions">
+          <button type="button" data-action="telemetry-export" ${MIN}>${escapeHtml(t("telemetry.exportJson"))}</button>
+        </div>
+        <form id="telemetry-otlp-form" class="telemetry-otlp-form">
+          <input type="text" name="endpoint" placeholder="https://otlp.example.com:4318" value="${otlpEndpoint}" ${MIN}>
+          <label><input type="checkbox" name="opt_in" ${otlpEnabled ? "checked" : ""} ${MIN}> ${escapeHtml(t("telemetry.optInOtlp"))}</label>
+          <button type="submit" ${MIN}>${escapeHtml(t("telemetry.saveSettings"))}</button>
+          <button type="button" data-action="telemetry-push" ${MIN}>${escapeHtml(t("telemetry.pushNow"))}</button>
+        </form>
+      </section>
+    </details>
   </div>`;
 }

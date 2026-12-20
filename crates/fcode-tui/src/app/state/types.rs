@@ -323,6 +323,8 @@ pub struct UpdateBannerInfo {
     pub available: bool,
     /// Release URL or note.
     pub url: String,
+    /// Full Markdown release notes body for the in-app renderer.
+    pub notes: String,
 }
 
 /// Artifact row.

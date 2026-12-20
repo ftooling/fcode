@@ -97,8 +97,10 @@ pub struct UpdateCheckResult {
     pub update_available: bool,
     /// Human-facing release page URL.
     pub release_url: Option<String>,
-    /// Truncated release-notes summary.
+    /// Truncated plain-text release-notes summary (kept for older clients).
     pub notes_summary: Option<String>,
+    /// Full release notes body in Markdown for the in-app renderer.
+    pub notes: Option<String>,
     /// Asset file name selected for the current platform.
     pub asset_name: Option<String>,
     /// Direct download URL for the platform asset.
@@ -123,6 +125,7 @@ fn base_result(config: &UpdateConfig, status: &str, error: Option<String>) -> Up
         update_available: false,
         release_url: None,
         notes_summary: None,
+        notes: None,
         asset_name: None,
         asset_url: None,
         checksum_url: None,
@@ -413,10 +416,16 @@ fn result_from_release(config: &UpdateConfig, body: &Value) -> UpdateCheckResult
         }
     }
 
-    let notes_summary = body
-        .get("body")
-        .and_then(Value::as_str)
-        .and_then(summarize_notes);
+    let notes_text = body.get("body").and_then(Value::as_str);
+    let notes_summary = notes_text.and_then(summarize_notes);
+    let notes = notes_text.map(|raw| {
+        let cleaned = raw.replace('\u{feff}', "");
+        if cleaned.chars().count() > 16_000 {
+            cleaned.chars().take(16_000).collect()
+        } else {
+            cleaned
+        }
+    });
     let release_url = body
         .get("html_url")
         .and_then(Value::as_str)
@@ -434,6 +443,7 @@ fn result_from_release(config: &UpdateConfig, body: &Value) -> UpdateCheckResult
         update_available,
         release_url,
         notes_summary,
+        notes,
         asset_name,
         asset_url,
         checksum_url,
@@ -698,6 +708,15 @@ async fn status_handler(Query(query): Query<StatusQuery>) -> Json<Value> {
     );
     let config = UpdateConfig::load();
     let result = check_updates(&config, force_refresh).await;
+    if crate::posthog::is_egress_allowed_from_env(
+        &fcode_provider::config_store::load_settings().unwrap_or_default(),
+    ) {
+        tokio::spawn(crate::posthog::capture_event(
+            "update_checked",
+            "daemon",
+            json!({ "app_mode": "daemon" }),
+        ));
+    }
     Json(json!({ "ok": true, "update": result }))
 }
 

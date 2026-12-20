@@ -3,9 +3,9 @@
 
 //! Modal overlay manager, focus restoration, and workspace/swarm/help dialogs.
 
-import { apiPost } from "../api/client";
+import { cloneRepoDesktop, createWorktreeDesktop, isTauri } from "../api/client";
 import { t } from "../i18n";
-import { escapeHtml, type Json } from "../lib/format";
+import { escapeHtml } from "../lib/format";
 import { closeManagedLayer, ensureManagedLayer } from "../ui/overlay";
 import { state } from "../state/store";
 
@@ -321,9 +321,14 @@ export function showCloneRepoModal(
     const dest = ($("#clone-dest") as HTMLInputElement).value.trim();
     if (!url || !dest) return;
     try {
-      const res = await apiPost<Json>("/api/v1/workspaces/clone", { url, path: dest });
+      if (!isTauri()) throw new Error(t("modal.cloneDesktopOnly"));
+      const cleaned = dest.replace(/[\\/]+$/, "");
+      const index = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
+      const parent = index > 0 ? cleaned.slice(0, index) : state.cwd;
+      const name = index >= 0 ? cleaned.slice(index + 1) : cleaned;
+      const cloned = await cloneRepoDesktop(url, parent || state.cwd, name);
       closeModal();
-      await onOpen(String(res.path ?? dest));
+      await onOpen(String(cloned || dest));
       onNotify(t("modal.cloned"));
     } catch (error) {
       onNotify(t("modal.cloneFailed", { error: String(error) }));
@@ -354,9 +359,10 @@ export function showNewWorktreeModal(
     const path = ($("#worktree-path") as HTMLInputElement).value.trim();
     if (!branch || !path) return;
     try {
-      const res = await apiPost<Json>("/api/v1/workspaces/worktree", { cwd: state.cwd, branch, path });
+      if (!isTauri()) throw new Error(t("modal.worktreeDesktopOnly"));
+      const created = await createWorktreeDesktop(state.cwd, branch, path);
       closeModal();
-      await onOpen(String(res.path ?? path));
+      await onOpen(String(created || path));
       onNotify(t("modal.worktreeReady", { branch }));
     } catch (error) {
       onNotify(t("modal.worktreeFailed", { error: String(error) }));

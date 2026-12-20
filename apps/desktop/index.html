@@ -90,16 +90,15 @@
               <div id="slash-menu" class="slash-menu" hidden></div>
               <div id="mention-menu" class="slash-menu" hidden></div>
               <div class="composer-deck" aria-label="Composer context">
-                <button class="deck-pill" id="environment-pill" title="Runtime environment"><span class="deck-dot"></span><span id="environment-deck">Local</span></button>
-                <div id="env-menu" class="popover env-popover" hidden></div>
+                <button class="deck-pill" id="environment-pill" title="Runtime environment" aria-haspopup="true" aria-expanded="false"><span class="deck-dot"></span><span id="environment-deck">Local</span></button>
                 <button class="deck-pill" id="deck-workspace" title="Project folder"><span aria-hidden="true">▸</span><span id="deck-workspace-name">workspace</span><span class="deck-caret">▾</span></button>
                 <button class="deck-pill" id="deck-branch" title="Git branch and worktree"><span class="mono-icon" aria-hidden="true">git</span><span id="deck-branch-name">main</span></button>
                 <div class="model-picker" id="model-picker">
-                  <button id="model-button" class="deck-pill model-trigger" title="Choose model and reasoning effort" aria-haspopup="menu" aria-controls="model-menu" aria-expanded="false">
+                  <button id="model-button" class="deck-pill model-trigger" title="Choose model" aria-haspopup="menu" aria-controls="model-menu" aria-expanded="false">
                     <span class="model-trigger-label" id="model-button-label" data-model-label>choose model</span>
                     <span class="deck-caret" aria-hidden="true">▾</span>
                   </button>
-                  <button id="reasoning-pill" class="deck-pill effort-trigger" title="Reasoning effort">effort · high</button>
+                  <button id="reasoning-pill" class="deck-pill effort-trigger" title="Reasoning effort" aria-haspopup="menu" aria-controls="reasoning-menu" aria-expanded="false">effort · high</button>
                   <div id="model-menu" class="popover model-menu" hidden>
                     <input id="model-search" aria-label="Search provider or model" placeholder="Search provider or model…" spellcheck="false" />
                     <div id="model-list" class="model-list" role="menu" aria-label="Models"></div>
@@ -174,6 +173,8 @@
       </section>
 
       <div id="session-info" class="popover session-info" role="dialog" aria-label="Session info" hidden></div>
+      <div id="env-menu" class="popover env-popover floating-portal" role="menu" aria-label="Runtime environment" hidden></div>
+      <div id="reasoning-menu" class="popover reasoning-menu floating-portal" role="menu" aria-label="Reasoning effort" hidden></div>
       <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
       <div id="modal" class="modal" hidden><div class="modal-card" id="modal-card" role="dialog" aria-modal="true" aria-label="fcode dialog"></div></div>
       <div id="command-palette" class="command-palette" role="dialog" aria-modal="true" aria-label="Command palette" hidden>

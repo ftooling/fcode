@@ -365,7 +365,13 @@ impl AppState {
             Line::from(brand),
             Line::from(vec![
                 Span::styled(
-                    format!("  {}", truncate(&self.workspace, width.saturating_sub(48))),
+                    format!(
+                        "  {}",
+                        truncate(
+                            &clean_remote_path(&self.workspace),
+                            width.saturating_sub(48)
+                        )
+                    ),
                     Style::default().fg(TEXT),
                 ),
                 Span::styled(
@@ -994,7 +1000,7 @@ impl AppState {
 }
 
 pub fn clean_tool_output(value: &str) -> String {
-    let mut text = value.replace("\\\\?\\", "");
+    let mut text = fcode_protocol::normalize_display_path(value);
     let stripped = text.split_once('|').and_then(|(prefix, rest)| {
         (prefix.len() <= 12
             && prefix.contains('#')
@@ -1010,36 +1016,13 @@ pub fn clean_tool_output(value: &str) -> String {
 }
 
 /// Clean a Windows/WSL remote path for display without touching the real
-/// filesystem path semantics.
-///
-/// - `\\?\UNC\wsl.localhost\Ubuntu\home\me\repo` -> `wsl://Ubuntu/home/me/repo`
-/// - `\\?\C:\repo` -> `C:/repo`
-/// - ordinary paths remain unchanged.
+/// filesystem path semantics. Delegates to the shared `fcode-protocol`
+/// normalizer so Desktop, daemon, and TUI display strings match.
 #[must_use]
 pub fn clean_remote_path(value: &str) -> String {
-    let mut text = value.trim().replace('\\', "/");
-    let lower = text.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("?/unc/") {
-        text = text[rest.len() + "?/unc/".len()..].to_string();
-    } else if let Some(rest) = lower.strip_prefix("?/") {
-        text = text[rest.len() + "?/".len()..].to_string();
-    }
-    let lower = text.to_ascii_lowercase();
-    if lower.starts_with("wsl.localhost/") || lower.starts_with("wsl$/") {
-        let offset = if lower.starts_with("wsl.localhost/") {
-            "wsl.localhost/".len()
-        } else {
-            "wsl$/".len()
-        };
-        let after = &text[offset..];
-        let (distro, tail) = after.split_once('/').unwrap_or((after, ""));
-        return if tail.is_empty() {
-            format!("wsl://{distro}")
-        } else {
-            format!("wsl://{distro}/{tail}")
-        };
-    }
-    text.trim_end_matches('/').to_string()
+    fcode_protocol::normalize_display_path(value)
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// Category used to collapse a run of consecutive tool calls into one line.
@@ -1082,11 +1065,7 @@ fn tool_group_summary(tools: &[ToolCard]) -> String {
 /// Friendly path rendering for tool cards.
 #[must_use]
 pub fn friendly_path(value: &str) -> String {
-    let cleaned = value.replace("\\\\?\\", "");
-    if cleaned.is_empty() {
-        return cleaned;
-    }
-    cleaned
+    fcode_protocol::normalize_display_path(value)
 }
 
 fn split_ordered(line: &str) -> Option<(&str, &str)> {
@@ -1463,7 +1442,7 @@ fn code_spans(line: &str) -> Vec<Span<'static>> {
     spans
 }
 
-fn markdown_lines(text: &str, width: usize, base: Style) -> Vec<Line<'static>> {
+pub(crate) fn markdown_lines(text: &str, width: usize, base: Style) -> Vec<Line<'static>> {
     let width = width.max(16);
     let mut out = Vec::new();
     let mut in_code = false;

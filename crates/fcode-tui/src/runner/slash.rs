@@ -1322,11 +1322,19 @@ pub(super) fn refresh_update(
 ) {
     match runtime.block_on(client.update_status(true)) {
         Ok(value) => {
+            let update = value.get("update").unwrap_or(&value);
+            let notes = update
+                .get("notes")
+                .and_then(|v| v.as_str())
+                .or_else(|| update.get("notes_summary").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
             let info = fcode_tui::app::UpdateBannerInfo {
-                current: value["current_version"].as_str().unwrap_or("").to_string(),
-                latest: value["latest_version"].as_str().unwrap_or("").to_string(),
-                available: value["update_available"].as_bool().unwrap_or(false),
-                url: value["release_url"].as_str().unwrap_or("").to_string(),
+                current: update["current_version"].as_str().unwrap_or("").to_string(),
+                latest: update["latest_version"].as_str().unwrap_or("").to_string(),
+                available: update["update_available"].as_bool().unwrap_or(false),
+                url: update["release_url"].as_str().unwrap_or("").to_string(),
+                notes,
             };
             state.set_status(if info.available {
                 format!(

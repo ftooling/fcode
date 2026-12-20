@@ -69,27 +69,28 @@ export function cleanPathPrefix(raw: string): string {
   const value = String(raw ?? "").trim();
   if (!value) return value;
 
-  const uncWsl = /^\\\\\?\\UNC\\([^\\]+)\\(.*)$/i.exec(value);
+  const uncWsl = /^\\\\\?\\UNC\\([^\\/]+)(?:[\\/](.*))?$/i.exec(value);
   if (uncWsl) {
-    const server = uncWsl[1];
-    const rest = uncWsl[2].replace(/\\/g, "/");
+    const server = uncWsl[1]!;
+    const tail = uncWsl[2] ?? "";
     if (/^(?:wsl\.localhost|wsl\$)$/i.test(server)) {
+      const rest = tail.replace(/\\/g, "/").replace(/\/+$/, "");
       const [distro, ...segments] = rest.split("/").filter(Boolean);
       if (distro) {
         return `wsl://${distro}${segments.length ? `/${segments.join("/")}` : ""}`;
       }
     }
-    return `\\\\${server}\\${rest.replace(/\//g, "\\")}`;
+    return tail ? `\\\\${server}\\${tail.replace(/\//g, "\\")}` : `\\\\${server}`;
   }
 
-  const plainWsl = /^\\\\(?:wsl\.localhost|wsl\$)\\([^\\]+)(?:\\|$)(.*)$/i.exec(value);
+  const plainWsl = /^\\\\(?:wsl\.localhost|wsl\$)\\([^\\/]+)(?:[\\/](.*))?$/i.exec(value);
   if (plainWsl) {
-    const distro = plainWsl[1];
-    const rest = plainWsl[2].replace(/\\/g, "/");
+    const distro = plainWsl[1]!;
+    const rest = (plainWsl[2] ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
     return `wsl://${distro}${rest ? `/${rest}` : ""}`;
   }
 
-  if (/^\\\\\?\\/.test(value)) return value.slice(4);
+  if (/^\\\\\?\\/.test(value)) return value.slice(4).replace(/^[\\/]+/, "");
   return value;
 }
 

@@ -220,7 +220,10 @@ impl AppState {
         let mut lines = vec![Line::from(Span::styled(
             format!(
                 " {}",
-                truncate(&self.dir_path, usize::from(rect.width).saturating_sub(6))
+                truncate(
+                    &super::render::clean_remote_path(&self.dir_path),
+                    usize::from(rect.width).saturating_sub(6)
+                )
             ),
             Style::default().fg(ACCENT),
         ))];
@@ -764,7 +767,10 @@ impl AppState {
                             Style::default().fg(if active { SUCCESS } else { BORDER }),
                         ),
                         Span::styled(
-                            truncate(&repo.path, usize::from(rect.width).saturating_sub(18)),
+                            truncate(
+                                &super::render::clean_remote_path(&repo.path),
+                                usize::from(rect.width).saturating_sub(18),
+                            ),
                             Style::default()
                                 .fg(if selected { ACCENT } else { TEXT })
                                 .add_modifier(if selected {
@@ -1071,9 +1077,9 @@ impl AppState {
 
     pub fn render_updates(&self, area: Rect, buffer: &mut Buffer) {
         let is_tr = matches!(self.locale, crate::i18n::Locale::Tr);
-        let rect = self.overlay(area, 12, buffer);
-        let lines = if let Some(info) = &self.update_info {
-            vec![
+        let rect = self.overlay(area, 18, buffer);
+        let mut lines = if let Some(info) = &self.update_info {
+            let mut lines = vec![
                 Line::from(vec![
                     Span::styled(
                         if is_tr { "geçerli " } else { "current " },
@@ -1117,15 +1123,27 @@ impl AppState {
                     Style::default().fg(ACCENT),
                 )),
                 Line::from(""),
-                Line::from(Span::styled(
-                    if is_tr {
-                        "c yeniden denetle · Enter/a uygula · Esc kapat"
-                    } else {
-                        "c re-check · Enter/a apply · Esc close"
-                    },
-                    Style::default().fg(BORDER),
-                )),
-            ]
+            ];
+            if !info.notes.trim().is_empty() {
+                let width = usize::from(rect.width).saturating_sub(6).max(16);
+                let available_rows = usize::from(rect.height).saturating_sub(8);
+                let notes = crate::app::render::markdown_lines(
+                    &info.notes,
+                    width,
+                    Style::default().fg(TEXT),
+                );
+                lines.extend(notes.into_iter().take(available_rows.max(2)));
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(Span::styled(
+                if is_tr {
+                    "c yeniden denetle · Enter/a uygula · Esc kapat"
+                } else {
+                    "c re-check · Enter/a apply · Esc close"
+                },
+                Style::default().fg(BORDER),
+            )));
+            lines
         } else {
             vec![
                 Line::from(Span::styled(
@@ -1147,6 +1165,7 @@ impl AppState {
                 )),
             ]
         };
+        lines.truncate(usize::from(rect.height).saturating_sub(2).max(1));
         Paragraph::new(lines)
             .block(
                 Block::default()
