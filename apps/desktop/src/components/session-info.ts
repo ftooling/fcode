@@ -113,11 +113,11 @@ export function collectSessionInfo(
     ? { input: summaryInput, output: summaryOutput, cached: summaryCached }
     : usageTotals(source);
 
-  const model = source.model || String(summary.model ?? "") || "—";
+  const model = source.model || String(summary.model ?? "") || "-";
   const provider = String(
     summary.provider ??
       summary.provider_id ??
-      (model.includes("/") ? model.split("/")[0] : "—"),
+      (model.includes("/") ? model.split("/")[0] : "-"),
   );
   const startedAt = parseTimestamp(
     summary.created_at ?? summary.started_at ?? summary.created,
@@ -125,15 +125,15 @@ export function collectSessionInfo(
   const finishedAt = parseTimestamp(summary.updated_at ?? summary.finished_at);
   const terminal = source.sessionStatus === "ended" || source.sessionStatus === "failed";
   const end = terminal ? finishedAt : now;
-  const elapsed = startedAt !== null && end !== null ? formatElapsed(end - startedAt) : "—";
+  const elapsed = startedAt !== null && end !== null ? formatElapsed(end - startedAt) : "-";
 
   return {
     hasSession: Boolean(source.session),
     sessionId: String(source.session ?? ""),
     title: String(source.title ?? ""),
     environment: environmentLabel,
-    workspacePath: displayWorkspacePath(source.cwd) || "—",
-    branch: source.branch || String(summary.branch ?? "") || "—",
+    workspacePath: displayWorkspacePath(source.cwd) || "-",
+    branch: source.branch || String(summary.branch ?? "") || "-",
     provider,
     model,
     effort: source.reasoning,
@@ -235,7 +235,7 @@ export function buildSessionTranscript(source: UiState = state): string {
     if (message.text.trim()) lines.push(message.text.trim(), "");
     for (const tool of message.tools ?? []) {
       const status = tool.ok === undefined ? "running" : tool.ok ? "ok" : "error";
-      lines.push(`- Tool \`${tool.tool}\` (\`${tool.target}\`) — ${status}`);
+      lines.push(`- Tool \`${tool.tool}\` (\`${tool.target}\`): ${status}`);
       if (tool.output.trim()) {
         lines.push("", "```", tool.output.trim(), "```");
       }

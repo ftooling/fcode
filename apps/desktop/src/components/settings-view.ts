@@ -9,7 +9,7 @@ import { renderPluginsSection, renderSkillsSection } from "./plugins-view";
 import { renderTelemetryDashboardMarkup } from "./telemetry-dashboard";
 import { renderUpdaterSection } from "./updater-modal";
 
-const MIN = 'style="min-height:28px;"';
+const MIN = "";
 
 /** Updater callbacks are owned by the shell wiring; the panel renders markup only. */
 const NOOP_UPDATE_ACTION = async (): Promise<void> => {};
@@ -617,11 +617,10 @@ function hubShortcuts(): string {
 }
 
 function hubAbout(state: UiState): string {
-  const version = escapeHtml(String((state as any).version ?? ""));
   return `<div class="hub-section">
     <h2>${escapeHtml(tabLabel("about"))}</h2>
     <div class="settings-card">
-      <p><strong>fcode</strong> ${version}</p>
+      <p><strong>${escapeHtml(t("settings.aboutFcode", { version: String((state as any).version ?? "") }))}</strong></p>
       <p>${escapeHtml(t("settings.aboutBody"))}</p>
     </div>
   </div>`;
@@ -677,7 +676,7 @@ export function renderSettingsHubModal(state: UiState): string {
       <button type="button" class="icon-button" data-close-modal="1" aria-label="${escapeHtml(t("common.close"))}">×</button>
     </div>
     <div class="settings-hub">
-      <nav class="settings-hub-nav" aria-label="Settings sections">${nav}</nav>
+      <nav class="settings-hub-nav" aria-label="${escapeHtml(t("settings.sectionsAria"))}">${nav}</nav>
       <div class="settings-hub-pane">${renderHubSection(section, state, locale)}</div>
     </div>
   </div>`;
@@ -703,7 +702,7 @@ export function renderSettingsPage(state: UiState): string {
       </div>
     </div>
     <div class="settings-hub settings-appshell-layout">
-      <nav class="settings-hub-nav settings-appshell-nav" aria-label="Settings sections">${nav}</nav>
+      <nav class="settings-hub-nav settings-appshell-nav" aria-label="${escapeHtml(t("settings.sectionsAria"))}">${nav}</nav>
       <div class="settings-hub-pane settings-appshell-pane">${renderHubSection(section, state, locale)}</div>
     </div>
   </div>`;

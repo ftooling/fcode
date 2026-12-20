@@ -56,7 +56,7 @@ function parseVersion(value: string): number | null {
 function cleanLabel(value: string): string {
   return value
     .replace(/\bv\d+\b/gi, "")
-    .replace(/^[\s\-–—:|]+|[\s\-–—:|]+$/g, "")
+    .replace(/^[\s\-–\u2014:|]+|[\s\-–\u2014:|]+$/g, "")
     .trim();
 }
 

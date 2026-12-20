@@ -129,3 +129,31 @@
 .approval-actions button { min-height: 28px; }
 .approval-actions .primary-button { background: var(--amber); color: #17130a; }
 body.light .approval-actions .primary-button { color: #ffffff; }
+
+/* ---------- @ file mentions ---------- */
+.mention-chips { display: flex; flex-wrap: wrap; gap: 4px; padding: 7px 9px 0; }
+.mention-chip {
+  display: inline-flex; align-items: center; gap: 3px; min-height: 24px; max-width: 100%;
+  padding: 1px 3px 1px 7px; border: 1px solid var(--hairline); border-radius: 6px;
+  background: var(--elevated-2); color: var(--text-secondary);
+  font-family: var(--mono); font-size: 9.5px;
+}
+.mention-chip-token { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mention-chip-remove {
+  width: 20px; height: 20px; min-width: 20px; min-height: 20px; padding: 0;
+  display: inline-grid; place-items: center; border: 0; border-radius: 4px;
+  color: var(--text-faint); font-size: 12px;
+}
+.mention-chip-remove:hover, .mention-chip-remove:focus-visible { color: var(--danger); background: var(--danger-soft); }
+.mention-menu-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 11px 6px; color: var(--text-faint); font-size: 9.5px;
+  letter-spacing: 0.06em; text-transform: uppercase;
+}
+.mention-menu-head small { color: var(--text-faint); font-size: 9.5px; letter-spacing: 0; text-transform: none; }
+.mention-item { align-items: center; }
+.mention-item code { min-width: 0; flex: 1; overflow-wrap: anywhere; white-space: normal; }
+.mention-item code mark { padding: 0 1px; border-radius: 2px; background: color-mix(in srgb, var(--teal) 28%, transparent); color: var(--teal); }
+.mention-dir { color: var(--text-faint); }
+.mention-base { color: var(--text); }
+.mention-empty { padding: 10px 12px; color: var(--text-faint); font-size: 11px; }

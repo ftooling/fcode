@@ -48,8 +48,6 @@ const BUNDLED_MCPS = [
   "fcode-docs",
 ] as const;
 
-const STEP_LABELS = ["Language", "Connect", "Privacy", "Tools"] as const;
-
 function settingsUrl(): string {
   return `/api/v1/settings?cwd=${encodeURIComponent(state.cwd)}`;
 }
@@ -76,14 +74,19 @@ export function renderOnboardingModal(opts: OnboardingOptions): HTMLElement {
   overlay.className = "onboarding-modal";
   overlay.setAttribute("role", "dialog");
   overlay.setAttribute("aria-modal", "true");
-  overlay.setAttribute("aria-label", "Welcome to fcode");
+  overlay.setAttribute("aria-label", t("onboarding.ariaLabel"));
 
   const card = document.createElement("div");
   card.className = "onboarding-card";
   overlay.appendChild(card);
 
   const stepper = (): string =>
-    `<nav class="onboarding-stepper" aria-label="Setup progress">${STEP_LABELS.map(
+    `<nav class="onboarding-stepper" aria-label="${escapeHtml(t("onboarding.progress"))}">${[
+      t("onboarding.step.language"),
+      t("onboarding.step.connect"),
+      t("onboarding.step.privacy"),
+      t("onboarding.step.tools"),
+    ].map(
       (label, index) => {
         const number = index + 1;
         const stateClass = number === step ? " active" : number < step ? " done" : "";
@@ -95,15 +98,15 @@ export function renderOnboardingModal(opts: OnboardingOptions): HTMLElement {
   const header = (): string =>
     `<header class="onboarding-header">
       <div class="onboarding-brand">fcode <span>v${escapeHtml(state.version || "1.0.2")}</span></div>
-      <h2>${escapeHtml(step === 1 ? "Welcome to fcode" : step === 2 ? "Connect your AI" : step === 3 ? "Privacy & diagnostics" : "Bundled tools")}</h2>
+      <h2>${escapeHtml(step === 1 ? t("onboarding.title") : step === 2 ? t("onboarding.heading.connect") : step === 3 ? t("onboarding.heading.privacy") : t("onboarding.heading.tools"))}</h2>
       <p>${escapeHtml(
         step === 1
-          ? "Pick your language and theme. You can change both later in Settings."
+          ? t("onboarding.subtitle")
           : step === 2
-            ? "Connect a provider, or import an existing configuration in one click. Credentials stay on this machine."
+            ? t("onboarding.desc.connect")
             : step === 3
-              ? "Optional diagnostics only. No prompts, no keys, and no file contents are ever uploaded."
-              : "These internal MCP servers are bundled, active, and require zero credentials.",
+              ? t("onboarding.desc.privacy")
+              : t("onboarding.desc.tools"),
       )}</p>
     </header>`;
 
@@ -121,14 +124,14 @@ export function renderOnboardingModal(opts: OnboardingOptions): HTMLElement {
   const stepTwo = (): string =>
     `<section class="onboarding-body">
       <button type="button" class="onboarding-choice wide" data-onboarding-provider>
-        <strong>Connect a provider</strong>
-        <span>Open the Provider Wizard to add an API key or local model.</span>
+        <strong>${escapeHtml(t("onboarding.connectProvider"))}</strong>
+        <span>${escapeHtml(t("onboarding.connectProviderDesc"))}</span>
       </button>
       <button type="button" class="onboarding-choice wide accent" data-onboarding-import>
-        <strong>1-Click AI Config Import (Claude / Codex / OpenCode)</strong>
-        <span>Detect existing configs, preview a secret-masked diff, then apply. Secrets are replaced with ${"${IMPORT_SECRET_N}"} placeholders.</span>
+        <strong>${escapeHtml(t("onboarding.importTitle"))}</strong>
+        <span>${escapeHtml(t("onboarding.importDesc", { placeholder: "${IMPORT_SECRET_N}" }))}</span>
       </button>
-      <p class="onboarding-hint">You can skip this and connect a provider later in Settings → Providers.</p>
+      <p class="onboarding-hint">${escapeHtml(t("onboarding.skipLater"))}</p>
     </section>`;
 
   const stepThree = (): string =>
@@ -138,7 +141,7 @@ export function renderOnboardingModal(opts: OnboardingOptions): HTMLElement {
         <span><strong>${escapeHtml(t("onboarding.privacy.title"))}</strong><small>${escapeHtml(t("onboarding.privacy.summary"))}</small></span>
       </label>
       <div class="onboarding-privacy-note">
-        <code>DO_NOT_TRACK=1</code> is honored globally. Prompts, API keys, file contents, and workspace paths are never uploaded — only counters and error codes.
+        <code>DO_NOT_TRACK=1</code> ${escapeHtml(t("onboarding.privacyNote"))}
       </div>
     </section>`;
 
@@ -147,12 +150,12 @@ export function renderOnboardingModal(opts: OnboardingOptions): HTMLElement {
       const active = mcpServers.some((server) => server.toLowerCase() === name);
       return `<li class="onboarding-mcp${active ? " active" : ""}">
         <span class="onboarding-mcp-check">${active ? "✓" : "·"}</span>
-        <span><strong>${escapeHtml(name)}</strong><small>${active ? "Active · zero credentials" : "Bundled · ready"}</small></span>
+        <span><strong>${escapeHtml(name)}</strong><small>${escapeHtml(active ? t("onboarding.toolsActive") : t("onboarding.toolsReady"))}</small></span>
       </li>`;
     }).join("");
     return `<section class="onboarding-body">
       <ul class="onboarding-mcp-list">${items}</ul>
-      <p class="onboarding-hint">Bundled internal tools need no setup and no credentials. They are available immediately.</p>
+      <p class="onboarding-hint">${escapeHtml(t("onboarding.mcpReadyNote"))}</p>
     </section>`;
   };
 

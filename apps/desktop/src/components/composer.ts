@@ -186,7 +186,7 @@ export function renderAttachmentsMarkup(state: UiState): string {
       const thumbMarkup = src
         ? `<img class="attachment-thumb" data-image-preview="1" src="${escapeHtml(src)}" alt="${escapeHtml(name)}" title="${escapeHtml(t("chat.previewImage", { name }))}" loading="lazy" />`
         : "";
-      return `<span class="attachment-chip chip${isImage ? " attachment-image" : ""}" data-attachment-id="${escapeHtml(id)}" data-id="${escapeHtml(id)}" role="listitem">${thumbMarkup}<span class="attachment-details"><span class="attachment-name">${escapeHtml(name)}</span><span class="attachment-meta">${dimensionsMarkup}${kindMarkup}${sizeMarkup}</span></span><button type="button" class="attachment-remove" data-attachment-remove="${escapeHtml(id)}" data-action="remove-attachment" data-id="${escapeHtml(id)}" aria-label="${escapeHtml(t("composer.context.remove", { name }))}" style="min-height:28px;min-width:28px">×</button></span>`;
+      return `<span class="attachment-chip chip${isImage ? " attachment-image" : ""}" data-attachment-id="${escapeHtml(id)}" data-id="${escapeHtml(id)}" role="listitem">${thumbMarkup}<span class="attachment-details"><span class="attachment-name">${escapeHtml(name)}</span><span class="attachment-meta">${dimensionsMarkup}${kindMarkup}${sizeMarkup}</span></span><button type="button" class="attachment-remove" data-attachment-remove="${escapeHtml(id)}" data-action="remove-attachment" data-id="${escapeHtml(id)}" aria-label="${escapeHtml(t("composer.context.remove", { name }))}" style="min-width:28px">×</button></span>`;
     })
     .join("");
 
@@ -373,7 +373,7 @@ export function renderModelMenuMarkup(
   const record = recordOf(state);
   const orchestratorMode = orchestratorModeOf(record);
   const isAuto = orchestratorMode === "auto";
-  const orchestratorBar = `<div class="orchestrator-bar" role="group" aria-label="${escapeHtml(t("model.orchestrator"))}"><span class="orchestrator-bar-label">${escapeHtml(t("model.orchestrator"))}</span><button type="button" class="orchestrator-option${isAuto ? " is-active active selected" : ""}" data-orchestrator-mode="auto" aria-pressed="${isAuto}" style="min-height:28px">${escapeHtml(t("model.orchestrator.auto"))}</button><button type="button" class="orchestrator-option${!isAuto ? " is-active active selected" : ""}" data-orchestrator-mode="manual" aria-pressed="${!isAuto}" style="min-height:28px">${escapeHtml(t("composer.manual"))}</button><span class="orchestrator-badge routing-badge">${escapeHtml(isAuto ? t("composer.autoRouting") : t("composer.manualRouting"))}</span></div>`;
+  const orchestratorBar = `<div class="orchestrator-bar" role="group" aria-label="${escapeHtml(t("model.orchestrator"))}"><span class="orchestrator-bar-label">${escapeHtml(t("model.orchestrator"))}</span><button type="button" class="orchestrator-option${isAuto ? " is-active active selected" : ""}" data-orchestrator-mode="auto" aria-pressed="${isAuto}">${escapeHtml(t("model.orchestrator.auto"))}</button><button type="button" class="orchestrator-option${!isAuto ? " is-active active selected" : ""}" data-orchestrator-mode="manual" aria-pressed="${!isAuto}">${escapeHtml(t("composer.manual"))}</button><span class="orchestrator-badge routing-badge">${escapeHtml(isAuto ? t("composer.autoRouting") : t("composer.manualRouting"))}</span></div>`;
 
   const modelsRaw = Array.isArray(record.models) ? record.models : [];
   const selectedRoute = selectedRouteOf(record);

@@ -50,15 +50,8 @@
 .shell-page {
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  padding: 20px clamp(16px, 4vw, 56px) 28px;
-}
-.shell-page .settings-page,
-.shell-page .automations-page,
-.shell-page .plugins-page,
-.shell-page .models-page,
-.shell-page .mcp-page {
-  max-width: 1120px;
+  width: 100%;
+  padding: 0;
 }
 .shell-view-chat { min-height: 0; }
 .topbar {

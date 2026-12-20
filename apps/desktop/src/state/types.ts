@@ -282,6 +282,8 @@ export interface UiState {
   memory: Json[];
   /** Memory-page filter query. */
   memoryFilter: string;
+  /** Git-tracked + non-ignored workspace files for `@` mentions. */
+  workspaceFiles: string[];
   sideTab: string;
   inspector: string;
   polling: boolean;

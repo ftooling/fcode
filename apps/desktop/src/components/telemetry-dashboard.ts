@@ -5,7 +5,7 @@ import { getLocale, t } from "../i18n";
 import { escapeHtml } from "../lib/format";
 import type { UiState } from "../state/types";
 
-const MIN = 'style="min-height:28px;"';
+const MIN = "";
 
 function num(value: any): number {
   const parsed = Number(value);

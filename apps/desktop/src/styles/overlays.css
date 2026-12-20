@@ -204,7 +204,7 @@
 .main-views { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .shell-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .shell-view[hidden] { display: none; }
-.shell-view:not([data-shell-view="chat"]) { overflow: auto; padding: 20px clamp(16px, 4vw, 48px); }
+.shell-view:not([data-shell-view="chat"]) { overflow: auto; padding: 24px clamp(18px, 4vw, 56px) 40px; }
 .in-chat-swarm-card {
   margin: 0 0 10px;
   border: 1px solid var(--hairline);

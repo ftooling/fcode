@@ -30,7 +30,7 @@ export function renderMemoryPage(state: UiState): string {
       </article>`;
     })
     .join("");
-  return `<div class="shell-page memory-page">
+  return `<div class="memory-page">
     <div class="settings-row memory-page-header">
       <div>
         <h2>${escapeHtml(t("memory.title"))}</h2>

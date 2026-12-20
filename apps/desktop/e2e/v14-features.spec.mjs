@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
-// Focused Playwright coverage for the v1.4.0 desktop UX guarantees. Every
+// Focused Playwright coverage for the v1.0.2 desktop UX guarantees. Every
 // test runs against the deterministic browser daemon mock and stays inside a
 // single page context, so no real network, daemon, or credentials are needed.
 
@@ -249,7 +249,7 @@ test("onboarding wizard opens Connect a provider on top and keeps simple privacy
   await expect(page.locator("html")).toHaveAttribute("lang", "tr");
 
   await wizard.locator("[data-onboarding-next]").click();
-  await expect(wizard).toContainText("Connect your AI");
+  await expect(wizard).toContainText("Yapay zekânı bağla");
   await wizard.locator("[data-onboarding-provider]").click();
   await expect(page.locator("#modal-nested")).toBeVisible();
   await expect(page.locator("#modal-nested-card .provider-wizard")).toBeVisible();
@@ -262,14 +262,14 @@ test("onboarding wizard opens Connect a provider on top and keeps simple privacy
   await page.locator("#modal-nested-card [data-provider-catalog-search]").fill("openai");
   await page.locator("#modal-nested-card [data-close-modal]").first().click();
   await expect(page.locator("#modal-nested")).toBeHidden();
-  await expect(wizard).toContainText("Connect your AI");
+  await expect(wizard).toContainText("Yapay zekânı bağla");
 
   await wizard.locator("[data-onboarding-next]").click();
-  await expect(wizard).toContainText("Privacy & diagnostics");
+  await expect(wizard).toContainText("Gizlilik ve tanılama");
   await expect(wizard).not.toContainText("PostHog Cloud EU");
   await expect(wizard).not.toContainText("localhost:4318");
   await wizard.locator("[data-onboarding-next]").click();
-  await expect(wizard).toContainText("Bundled tools");
+  await expect(wizard).toContainText("Yerleşik araçlar");
   await expect(wizard.locator(".onboarding-mcp.active")).toHaveCount(6);
   await expect(wizard).toContainText("fcode-docs");
 

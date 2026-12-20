@@ -448,8 +448,11 @@ export function renderChat(): void {
   titleEl.title = state.session ? t("session.renameHint") : "";
   const sessionLabel = $("#session-id");
   const ws = workspaceName(state.cwd).trim();
-  // Never render a raw session UUID; keep the topbar human-readable.
-  sessionLabel.textContent = state.session ? (ws ? `session · ${ws}` : "session active") : t("chrome.draftNoSession");
+  // Never render a raw session UUID; keep the topbar human-readable and
+  // localized in every locale (no English `session` leaking into TR mode).
+  sessionLabel.textContent = state.session
+    ? (ws ? t("chrome.sessionLabel", { workspace: ws }) : t("chrome.sessionActive"))
+    : t("chrome.draftNoSession");
   const statusEl = $("#session-status");
   const rawStatus = state.approval?.state === "pending" ? "awaiting approval" : state.pending ? "active" : humanStatus(state.sessionStatus);
   const statusText = state.approval?.state === "pending"
@@ -514,8 +517,15 @@ export function renderChat(): void {
 }
 
 export function renderSidePanel(): void {
+  const activeTab =
+    state.sideTab === "automations"
+      ? "schedules"
+      : state.sideTab === "chat"
+        ? "sessions"
+        : state.sideTab;
   for (const btn of document.querySelectorAll<HTMLButtonElement>("#side-tabs button")) {
-    const active = btn.dataset.tab === state.sideTab;
+    if (!btn.dataset.tab) continue;
+    const active = btn.dataset.tab === activeTab;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", String(active));
   }

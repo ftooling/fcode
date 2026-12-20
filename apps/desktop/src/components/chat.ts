@@ -344,7 +344,7 @@ function flashCopied(button: HTMLElement): void {
 }
 
 /** Fill the composer with a user message for editing and resending. */
-function loadIntoComposer(text: string): void {
+export function loadIntoComposer(text: string): void {
   if (typeof document === "undefined" || typeof document.querySelector !== "function") return;
   const prompt = document.querySelector<HTMLTextAreaElement>("#prompt");
   if (!prompt) return;

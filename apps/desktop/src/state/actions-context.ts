@@ -6,6 +6,7 @@
 
 import { isTauri } from "../api/client";
 import { cleanSessionTitle, workspaceName } from "../lib/format";
+import type { ShellView } from "../ui/app-shell";
 import { state } from "./store";
 
 export interface UiRenderHooks {
@@ -24,6 +25,8 @@ export interface UiRenderHooks {
   showSwarmModal: () => void;
   closeModal: () => void;
   openRenameSession?: () => void;
+  /** Switch the central AppShell view from state actions (session/project open). */
+  showShellView?: (view: ShellView) => void;
 }
 
 /** Live binding: reassigned once by `registerActionHooks` during boot. */
@@ -45,8 +48,8 @@ export function pushSystemNote(text: string): void {
 /**
  * Compose the window title cleanly:
  * - draft / no workspace and no session → `fcode`
- * - workspace open, draft/untitled session → `<workspace> — fcode`
- * - active titled session in workspace → `<title> — <workspace> — fcode`
+ * - workspace open, draft/untitled session → `<workspace> · fcode`
+ * - active titled session in workspace → `<title> · <workspace> · fcode`
  *
  * `"new session"` / `"yeni oturum"`, empty titles, legacy `desktop · `
  * prefixes and raw session UUIDs count as untitled. Explicit titles equal to
@@ -58,15 +61,15 @@ export function computeWindowTitle(): string {
   const workspaceIsBrand = workspace.toLowerCase() === "fcode";
   if (!cleanTitle) {
     if (!workspace || workspaceIsBrand) return "fcode";
-    return `${workspace} — fcode`;
+    return `${workspace} · fcode`;
   }
   if (workspace && cleanTitle.toLowerCase() === workspace.toLowerCase()) {
     if (workspaceIsBrand) return "fcode";
-    return `${cleanTitle} — fcode`;
+    return `${cleanTitle} · fcode`;
   }
-  if (workspaceIsBrand) return `${cleanTitle} — fcode`;
-  if (workspace) return `${cleanTitle} — ${workspace} — fcode`;
-  return `${cleanTitle} — fcode`;
+  if (workspaceIsBrand) return `${cleanTitle} · fcode`;
+  if (workspace) return `${cleanTitle} · ${workspace} · fcode`;
+  return `${cleanTitle} · fcode`;
 }
 
 /** Mirror the current session/workspace context into the OS window title. */

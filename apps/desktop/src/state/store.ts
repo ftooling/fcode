@@ -88,6 +88,31 @@ export function persistLocale(locale: Locale): void {
 
 export const collapsedProjects = new Set<string>();
 
+/** Projects removed from the sidebar workspace list (never deleted on disk). */
+export const dismissedProjects = new Set<string>();
+
+export function dismissWorkspace(path: string): void {
+  dismissedProjects.add(path);
+  state.workspaces = state.workspaces.filter((entry) => entry.path !== path);
+  saveWorkspaces();
+}
+
+export function restoreDismissedProject(path: string): void {
+  dismissedProjects.delete(path);
+}
+
+export function rememberWorkspace(path: string, pinned = false): void {
+  if (!path || isEphemeralWorkspacePath(path)) return;
+  dismissedProjects.delete(path);
+  const name = workspaceName(path);
+  const existing = state.workspaces.find((entry) => entry.path === path);
+  state.workspaces = [
+    { path, name, pinned: pinned || existing?.pinned || false, lastUsed: Date.now() },
+    ...state.workspaces.filter((entry) => entry.path !== path),
+  ].slice(0, 12);
+  saveWorkspaces();
+}
+
 export const state: UiState = {
   cwd: "",
   branch: "",
@@ -154,6 +179,7 @@ export const state: UiState = {
   mcp: [],
   memory: [],
   memoryFilter: "",
+  workspaceFiles: [],
   sideTab: "sessions",
   inspector: "swarm",
   polling: false,
@@ -216,17 +242,6 @@ export function pickReadyChatModel(): void {
 
 export function hasReadyChatModel(): boolean {
   return state.models.some((item) => item.capability === "chat" && Boolean(item.ready));
-}
-
-export function rememberWorkspace(path: string, pinned = false): void {
-  if (!path || isEphemeralWorkspacePath(path)) return;
-  const name = workspaceName(path);
-  const existing = state.workspaces.find((entry) => entry.path === path);
-  state.workspaces = [
-    { path, name, pinned: pinned || existing?.pinned || false, lastUsed: Date.now() },
-    ...state.workspaces.filter((entry) => entry.path !== path),
-  ].slice(0, 12);
-  saveWorkspaces();
 }
 
 export function togglePinnedWorkspace(path: string): void {

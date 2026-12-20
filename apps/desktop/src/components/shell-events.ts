@@ -7,6 +7,7 @@ import type { ApprovalDecision } from "./approval";
 import { extractArtifactsFromMarkdown } from "./artifacts-panel";
 import { bindChatInteractions } from "./chat";
 import { closeCommandPalette, openCommandPalette, renderCommandPalette, runPaletteSelection } from "./command-palette";
+import { bindContextMenus, openProjectContextMenu, openSessionContextMenu } from "./context-menus";
 import { renderModelMenuMarkup } from "./composer";
 import { bindModalInteractions, handleSharedFormSubmit, handleSharedShellAction, openWizardDialog, renderInspectorView } from "./inspector-and-admin";
 import { applyMcpAuthVisibility, openConfigTarget, openRawConfigModal, selectMcpTab } from "./raw-config";
@@ -271,8 +272,8 @@ function bindModelPicker(): void {
     if (model) { closeFloatingSurface(menu, false); closeAllFloatingSurfaces(); void switchModel(model); }
   });
 }
-function bindWorkspaceChrome(): void {
-  $("#new-session").addEventListener("click", newDraft);
+function bindWorkspaceChrome(showShellView: (view: ShellView) => void): void {
+  $("#new-session").addEventListener("click", () => { showShellView("chat"); newDraft(); });
   $("#workspace-open").addEventListener("click", () => void pickWorkspace());
   $("#tree-open").addEventListener("click", () => void pickWorkspace());
   $("#deck-workspace").addEventListener("click", () => void pickWorkspace());
@@ -332,11 +333,35 @@ function bindWorkspaceChrome(): void {
       openRenameSessionDialog(renameId);
       return;
     }
+    const sessionMenuId = target.closest<HTMLElement>("[data-session-menu]")?.dataset.sessionMenu;
+    if (sessionMenuId) {
+      event.stopPropagation();
+      openSessionContextMenu(sessionMenuId, target.closest<HTMLElement>("[data-session-menu]"));
+      return;
+    }
+    const projectNew = target.closest<HTMLElement>("[data-project-new-session]")?.dataset.projectNewSession;
+    if (projectNew) {
+      event.stopPropagation();
+      if (projectNew !== state.cwd) {
+        void openWorkspace(projectNew).then(() => { showShellView("chat"); newDraft(); });
+      } else {
+        showShellView("chat");
+        newDraft();
+      }
+      return;
+    }
+    const projectMenuPath = target.closest<HTMLElement>("[data-project-menu]")?.dataset.projectMenu;
+    if (projectMenuPath) {
+      event.stopPropagation();
+      openProjectContextMenu(projectMenuPath, target.closest<HTMLElement>("[data-project-menu]"));
+      return;
+    }
     const session = target.closest<HTMLElement>("[data-tree-session]")?.dataset.treeSession;
     if (session) { void switchSession(session).catch((error) => toast(String(error))); setInspector(false); return; }
     const project = target.closest<HTMLElement>("[data-tree-project]")?.dataset.treeProject;
     if (!project) return;
     if (project !== state.cwd) { void openWorkspace(project); return; }
+    showShellView("chat");
     if (collapsedProjects.has(project)) collapsedProjects.delete(project); else collapsedProjects.add(project);
     renderChat();
   });
@@ -804,12 +829,13 @@ function bindSessionInfoChrome(): void {
 }
 export function bindEvents(showShellView: (view: ShellView) => void = () => {}): void {
   bindComposerEvents({ onCyclePermission: cyclePermission });
+  bindContextMenus({ openRenameSessionDialog });
   bindModePicker();
   bindRepoPicker();
   bindEnvPicker();
   bindSidebarTabs(showShellView);
   bindModelPicker();
-  bindWorkspaceChrome();
+  bindWorkspaceChrome(showShellView);
   bindChatChrome(showShellView);
   bindInspectorChrome();
   bindUtilityChrome(showShellView);

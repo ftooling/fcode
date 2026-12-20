@@ -17,7 +17,7 @@ import {
 import { t } from "../i18n";
 import { displayWorkspacePath, modelWithEffort, workspaceName, type Json } from "../lib/format";
 import { openRemoteBrowserModal } from "../ui/remote-browser";
-import { rememberWorkspace, state } from "./store";
+import { dismissWorkspace, rememberWorkspace, state } from "./store";
 import { el, hooks, syncWindowTitle } from "./actions-context";
 import { refreshCatalog } from "./actions-settings";
 import { newDraft, switchSession } from "./actions-session";
@@ -81,6 +81,7 @@ export async function openWorkspace(path: string): Promise<void> {
     syncWindowTitle();
     newDraft();
     await refreshCatalog();
+    await loadWorkspaceFiles();
     if (!isSsh) {
       await fetchWorkspaceRepos(state.cwd);
     }
@@ -235,6 +236,25 @@ export function selectRepo(path: string): void {
   hooks.toast(`repo · ${repo.name}`);
 }
 
+/** Remove a project from the sidebar workspace list without deleting any files. */
+export function removeProjectFromWorkspaceList(path: string): void {
+  const clean = String(path ?? "").trim();
+  if (!clean) return;
+  dismissWorkspace(clean);
+  hooks.renderChat();
+  hooks.renderSidePanel();
+  hooks.toast(t("project.removed", { project: workspaceName(clean) || clean }));
+}
+
+/** Re-discover repositories and sessions for a project. */
+export async function refreshProject(path: string): Promise<void> {
+  const target = String(path ?? "").trim() || state.cwd;
+  await fetchWorkspaceRepos(target);
+  await refreshCatalog();
+  hooks.renderChat();
+  hooks.toast(t("project.refreshed"));
+}
+
 export async function fetchEnvironments(): Promise<void> {
   try {
     const res = await apiGet<DiscoveredEnvironment[] | { environments?: DiscoveredEnvironment[] }>(
@@ -272,6 +292,24 @@ export async function selectEnvironment(idOrName: string): Promise<void> {
       onSelect: (path) => openWorkspace(path),
       onError: (error) => hooks.toast(`remote browse failed: ${String(error)}`),
     });
+  }
+}
+
+/** Refresh the git-tracked file list used by the composer `@` mention picker. */
+export async function loadWorkspaceFiles(): Promise<void> {
+  if (!state.cwd) {
+    state.workspaceFiles = [];
+    return;
+  }
+  try {
+    const res = await apiGet<{ files?: string[] }>(
+      `/api/v1/files?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(state.activeEnvironmentId || "local")}&limit=5000`,
+    );
+    if (Array.isArray(res.files)) {
+      state.workspaceFiles = res.files.map(String);
+    }
+  } catch {
+    // Keep the previous list when the daemon is offline or older.
   }
 }
 

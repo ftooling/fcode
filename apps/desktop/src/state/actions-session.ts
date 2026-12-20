@@ -4,11 +4,13 @@
 //! Session lifecycle, event journal, prompting, slash dispatch, approvals,
 //! undo and swarm actions.
 
-import { apiGet, apiPost, isTauri, openSseStream } from "../api/client";
+import { apiDelete, apiGet, apiPost, isTauri, openSseStream } from "../api/client";
 import type { ApprovalDecision } from "../components/approval";
 import { parseDiff } from "../components/chat";
 import { t } from "../i18n";
 import { formatId, humanStatus, modelWithEffort, statusClass, workspaceName, type Json } from "../lib/format";
+import { parseMentionPaths } from "../lib/mentions";
+import { buildTranscriptMarkdown } from "../lib/session-transcript";
 import { dequeuePrompt, enqueuePrompt, removeQueuedPrompt, setBaseModel, state } from "./store";
 import { el, hooks, pushSystemNote, syncWindowTitle } from "./actions-context";
 import { handleSettingsSlash, patchSettings, refreshCatalog } from "./actions-settings";
@@ -208,9 +210,11 @@ export async function loadSessionSummary(): Promise<void> {
   const idEl = el("#session-id");
   if (idEl) {
     // Human-readable chrome only: never leak a raw session UUID (or hex
-    // prefix) into the title bar area.
+    // prefix) into the title bar area. Localized on every locale switch.
     const workspace = state.cwd ? workspaceName(state.cwd).trim() : "";
-    idEl.textContent = workspace ? `session · ${workspace}` : "session active";
+    idEl.textContent = workspace
+      ? t("chrome.sessionLabel", { workspace })
+      : t("chrome.sessionActive");
   }
   const statusEl = el("#session-status");
   if (statusEl) {
@@ -239,6 +243,9 @@ export async function loadSwarm(): Promise<void> {
 }
 
 export function newDraft(): void {
+  // Any draft action from a secondary page must return to the chat view and
+  // resync the sidebar highlight before resetting the transcript.
+  hooks.showShellView?.("chat");
   closeSse?.();
   closeSse = null;
   state.selectionEpoch += 1;
@@ -331,6 +338,9 @@ export function attachSessionStream(sessionId: string): void {
 }
 
 export async function switchSession(id: string): Promise<void> {
+  // Selecting a session from any page (including Automations/MCP/Settings)
+  // immediately returns to the chat surface and keeps nav highlight in sync.
+  hooks.showShellView?.("chat");
   const epoch = ++state.selectionEpoch;
   state.session = id;
   state.events = [];
@@ -394,6 +404,41 @@ export async function sendPrompt(text: string): Promise<void> {
   await submitPromptText(trimmed);
 }
 
+/** Resolve `@path` mentions into a bounded attached-file context block. */
+async function buildMentionContext(text: string): Promise<string> {
+  if (!text.includes("@")) return "";
+  if (state.workspaceFiles.length === 0 && state.cwd) {
+    try {
+      const files = await apiGet<{ files?: string[] }>(
+        `/api/v1/files?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(state.activeEnvironmentId || "local")}&limit=5000`,
+      );
+      if (Array.isArray(files.files)) state.workspaceFiles = files.files.map(String);
+    } catch {
+      return "";
+    }
+  }
+  const paths = parseMentionPaths(text, state.workspaceFiles);
+  if (paths.length === 0) return "";
+  const blocks: string[] = [];
+  let budget = 48 * 1024;
+  for (const mentioned of paths.slice(0, 8)) {
+    if (budget <= 0) break;
+    try {
+      const res = await apiGet<{ content?: string; truncated?: boolean }>(
+        `/api/v1/files/content?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(state.activeEnvironmentId || "local")}&path=${encodeURIComponent(mentioned)}`,
+      );
+      const raw = String(res.content ?? "");
+      const slice = raw.slice(0, Math.min(budget, 16_000));
+      budget -= slice.length;
+      blocks.push(`<file path="${mentioned}">\n${slice}\n</file>`);
+    } catch {
+      blocks.push(`- ${mentioned}`);
+    }
+  }
+  if (blocks.length === 0) return "";
+  return `\n\n${t("composer.mentionContextHeader")}\n${blocks.join("\n")}`;
+}
+
 /** Deliver a prompt to the active session; never re-routes slash input. */
 async function submitPromptText(trimmed: string): Promise<void> {
   const session = state.session!;
@@ -418,7 +463,8 @@ async function submitPromptText(trimmed: string): Promise<void> {
   const attachmentContext = filePaths.length
     ? `\n\nAttached files (read them before acting):\n${filePaths.map((path) => `- ${path}`).join("\n")}`
     : "";
-  const promptText = `${trimmed}${attachmentContext}`;
+  const mentionContext = await buildMentionContext(trimmed);
+  const promptText = `${trimmed}${attachmentContext}${mentionContext}`;
   pendingUserImages = imageViews;
   pendingUserPromptText = promptText;
   state.attachments = [];
@@ -536,6 +582,90 @@ export async function renameSession(title: string, sessionId?: string): Promise<
   } catch (error) {
     hooks.toast(t("session.renameFailedError", { error: String(error) }));
     return false;
+  }
+}
+
+/** Duplicate / fork a session from its journal and switch to the copy. */
+export async function forkSession(sessionId?: string, title?: string): Promise<void> {
+  const target = (sessionId ?? state.session ?? "").trim();
+  if (!target) {
+    hooks.toast(t("session.renameNoSession"));
+    return;
+  }
+  try {
+    const res = await apiPost<Json>(
+      `/api/v1/sessions/${encodeURIComponent(target)}/branch`,
+      { title: title ?? null },
+    );
+    const createdId = String(res.session?.id ?? res.id ?? "").trim();
+    await refreshCatalog();
+    if (createdId) await switchSession(createdId);
+    hooks.toast(t("session.forked"));
+  } catch (error) {
+    hooks.toast(t("session.forkFailed", { error: String(error) }));
+  }
+}
+
+/** Delete a session journal without touching workspace files on disk. */
+export async function deleteSession(sessionId?: string): Promise<boolean> {
+  const target = (sessionId ?? state.session ?? "").trim();
+  if (!target) return false;
+  try {
+    await apiDelete(`/api/v1/sessions/${encodeURIComponent(target)}`);
+    state.sessions = state.sessions.filter((row) => row.id !== target);
+    if (state.session === target) newDraft();
+    hooks.renderChat();
+    hooks.renderSidePanel();
+    hooks.toast(t("session.deleted"));
+    return true;
+  } catch (error) {
+    hooks.toast(t("session.deleteFailed", { error: String(error) }));
+    return false;
+  }
+}
+
+/** Export one session journal as a Markdown download. */
+export async function exportSessionTranscript(sessionId?: string): Promise<void> {
+  const target = (sessionId ?? state.session ?? "").trim();
+  if (!target) return;
+  try {
+    const [snapshot, page] = await Promise.all([
+      apiGet<Json>(`/api/v1/sessions/${encodeURIComponent(target)}`),
+      apiGet<{ events?: Json[] }>(
+        `/api/v1/sessions/${encodeURIComponent(target)}/events?after_seq=0&limit=1000`,
+      ),
+    ]);
+    const summary = (snapshot.summary ?? snapshot.session?.summary ?? snapshot.session ?? {}) as Json;
+    const environment = state.activeEnvironmentId && state.activeEnvironmentId !== "local"
+      ? state.activeEnvironmentId
+      : t("env.local");
+    const transcript = buildTranscriptMarkdown(
+      {
+        title: String(summary.title ?? (target === state.session ? state.title : "")),
+        sessionId: target,
+        cwd: String(summary.cwd ?? state.cwd ?? ""),
+        environment,
+        branch: String(summary.branch ?? state.branch ?? ""),
+        model: String(summary.model ?? state.model ?? ""),
+      },
+      page.events ?? [],
+    );
+    if (typeof document === "undefined" || typeof URL === "undefined" || typeof Blob === "undefined") {
+      throw new Error("download unavailable");
+    }
+    const blob = new Blob([transcript], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `fcode-session-${target.slice(0, 8)}.md`;
+    anchor.style.display = "none";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1_500);
+    hooks.toast(t("session.exported"));
+  } catch (error) {
+    hooks.toast(t("session.exportFailed", { error: String(error) }));
   }
 }
 

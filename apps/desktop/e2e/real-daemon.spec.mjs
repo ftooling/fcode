@@ -416,6 +416,10 @@ test.beforeAll(async () => {
   fs.mkdirSync(tmpWorkspace, { recursive: true });
   fs.mkdirSync(tmpConfig, { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: tmpWorkspace });
+  fs.writeFileSync(path.join(tmpWorkspace, "README.md"), "# Real E2E workspace\n\nMention target.\n");
+  fs.mkdirSync(path.join(tmpWorkspace, "src"), { recursive: true });
+  fs.writeFileSync(path.join(tmpWorkspace, "src", "main.rs"), "fn main() {}\n");
+  execFileSync("git", ["-C", tmpWorkspace, "add", "README.md", "src/main.rs"]);
 
   // OpenAI-compatible upstream stub on an ephemeral port.
   stubServer = startStubServer();
@@ -695,12 +699,58 @@ test("real daemon queue: Edit, Send now/steer, and Cancel reach RPC + journal ev
   expect(userTexts.some((text) => text.includes("follow-up to steer"))).toBe(true);
   expect(userTexts.some((text) => text.includes("CANCELLED_QUEUE_PROMPT"))).toBe(false);
 
+  // Stop the lingering second slow turn so the provider concurrency slot is free.
+  await page.locator("#stop-button").click();
+  await expect(page.locator("#working-bar")).toBeHidden({ timeout: 10_000 });
+
   // Mode switching must never surface a fake `model switched · X → X` note.
   await page.locator("#permission-pill").click();
   await page.locator("#mode-menu [data-mode-option='plan']").click();
   await expect(page.locator("#permission-pill")).toHaveText("plan");
   await expect(page.locator("#chat")).not.toContainText("model switched");
 
+  expect(errors).toEqual([]);
+});
+
+test("real daemon @ mentions attach git-tracked file context after picker selection", async ({
+  page,
+}) => {
+  const errors = attachDiagnostics(page);
+  await openApp(page);
+  await ensureEchoProvider(page);
+  await expect(page.locator("#model-button-label")).toContainText("local-echo/", {
+    timeout: 10_000,
+  });
+  const prompt = page.locator("#prompt");
+  await prompt.click();
+  await prompt.type("@");
+  const menu = page.locator("#mention-menu");
+  await expect(menu).toBeVisible();
+  await prompt.type("readme");
+  await expect(menu.locator(".mention-item").first()).toHaveAttribute("data-mention-file", "README.md");
+  await page.keyboard.press("Tab");
+  await expect(prompt).toHaveValue("@README.md ");
+  await expect(page.locator("#mention-chips")).toContainText("@README.md");
+  // Let any prior cancelled slow-turn slot release before the next inference.
+  await page.waitForTimeout(5500);
+  await prompt.type("summarize this file");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".message.assistant").last()).toContainText(STUB_REPLY, {
+    timeout: 20_000,
+  });
+  const sessionsBody = await (await page.request.get(`${baseURL}/api/v1/sessions`)).json();
+  const rows = Array.isArray(sessionsBody) ? sessionsBody : (sessionsBody.sessions ?? []);
+  const session = rows[0];
+  expect(session).toBeTruthy();
+  const eventsBody = await (
+    await page.request.get(`${baseURL}/api/v1/sessions/${session.id}/events?after_seq=0&limit=200`)
+  ).json();
+  const userTexts = (eventsBody.events ?? [])
+    .map((event) => event.kind)
+    .filter((kind) => kind?.type === "user_message")
+    .map((kind) => kind.data?.text ?? "");
+  expect(userTexts.some((text) => text.includes('<file path="README.md">'))).toBe(true);
+  expect(userTexts.some((text) => text.includes("Mention target."))).toBe(true);
   expect(errors).toEqual([]);
 });
 

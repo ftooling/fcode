@@ -5,6 +5,7 @@ import { escapeHtml, workspaceName } from "../lib/format";
 import type { UiState } from "../state/types";
 import { hasReadyChatModel } from "../state/store";
 import { renderDualMascotHero } from "./mascot";
+import { WORDMARK, renderWordmarkMarkup } from "./brand-lockup";
 
 const STARTER_ONBOARD_PROMPT =
   "Read the repository architecture and write a concise onboarding note in docs/ONBOARDING.md.";
@@ -104,18 +105,18 @@ export function renderWelcomeMarkup(state: UiState): string {
   const quickActionsMarkup = quickActions
     .map(
       (item) =>
-        `<button type="button" class="ghost-button small welcome-quick-action" data-action="${escapeHtml(item.action)}" style="min-height:28px">${item.label}</button>`,
+        `<button type="button" class="ghost-button small welcome-quick-action" data-action="${escapeHtml(item.action)}">${item.label}</button>`,
     )
     .join("");
 
   const starterCardsMarkup = starterCards
     .map(
       (card) =>
-        `<button type="button" class="welcome-card" data-example="${escapeHtml(card.prompt)}" style="min-height:28px"><strong class="welcome-card-title">${card.title}</strong><span class="welcome-card-desc">${card.description}</span></button>`,
+        `<button type="button" class="welcome-card" data-example="${escapeHtml(card.prompt)}"><strong class="welcome-card-title">${card.title}</strong><span class="welcome-card-desc">${card.description}</span></button>`,
     )
     .join("");
 
-  return `<div class="chat-inner"><section class="welcome" aria-label="${escapeHtml(t("welcome.getStarted"))}"><div class="welcome-hero">${renderDualMascotHero(state.activity === "error" ? "error" : "idle")}<div class="welcome-copy"><div class="welcome-kicker">${escapeHtml(kicker)}</div><h1 class="welcome-title"><span id="welcome-wordmark" class="brand-name">fcode</span></h1><p class="welcome-subtitle">${escapeHtml(t("welcome.subtitle"))}</p></div></div><div class="welcome-quick-actions">${quickActionsMarkup}</div><div class="welcome-grid">${starterCardsMarkup}</div></section></div>`;
+  return `<div class="chat-inner"><section class="welcome" aria-label="${escapeHtml(t("welcome.getStarted"))}"><div class="welcome-hero">${renderDualMascotHero(state.activity === "error" ? "error" : "idle")}<div class="welcome-copy"><div class="welcome-kicker">${escapeHtml(kicker)}</div><h1 class="welcome-title"><span id="welcome-wordmark" class="brand-name wordmark" role="img" tabindex="0" aria-label="${WORDMARK.formal}" data-formal="${WORDMARK.formal}" data-playful="${WORDMARK.playful}">${renderWordmarkMarkup()}</span></h1><p class="welcome-subtitle">${escapeHtml(t("welcome.subtitle"))}</p></div></div><div class="welcome-quick-actions">${quickActionsMarkup}</div><div class="welcome-grid">${starterCardsMarkup}</div></section></div>`;
 }
 
 export async function handleStarterPrompt(

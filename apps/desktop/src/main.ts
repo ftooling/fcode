@@ -27,6 +27,7 @@ import { renderMcpPage, renderModelsPage, renderSettingsPage } from "./component
 import { renderPluginsPage } from "./components/plugins-view";
 import { renderMemoryPage } from "./components/memory-view";
 import { AppShellController, type ShellView } from "./ui/app-shell";
+import { installWebViewContextMenuLockdown } from "./ui/webview-lockdown";
 import {
   $,
   applyLocaleToChrome,
@@ -54,6 +55,7 @@ import {
   loadSessionSummary,
   loadSwarm,
   loadTelemetrySummary,
+  loadWorkspaceFiles,
   newDraft,
   openWorkspace,
   patchSettings,
@@ -96,18 +98,23 @@ async function boot(): Promise<void> {
     const el = document.querySelector<HTMLElement>(`[data-shell-view="${target}"]`);
     if (!el) return;
     if (view === "chat") return;
-    if (view === "automations") el.innerHTML = `<div class="shell-page automations-page">${renderAutomationsPage(state as never)}</div>`;
-    else if (view === "mcp") el.innerHTML = `<div class="shell-page mcp-page">${renderMcpPage(state as never)}</div>`;
-    else if (view === "plugins") el.innerHTML = `<div class="shell-page plugins-page">${renderPluginsPage(state as never)}</div>`;
-    else if (view === "models") el.innerHTML = `<div class="shell-page models-page">${renderModelsPage(state as never)}</div>`;
-    else if (view === "settings") el.innerHTML = `<div class="shell-page settings-page">${renderSettingsPage(state as never)}</div>`;
+    if (view === "automations") el.innerHTML = renderAutomationsPage(state as never);
+    else if (view === "mcp") el.innerHTML = renderMcpPage(state as never);
+    else if (view === "plugins") el.innerHTML = renderPluginsPage(state as never);
+    else if (view === "models") el.innerHTML = renderModelsPage(state as never);
+    else if (view === "settings") el.innerHTML = renderSettingsPage(state as never);
     else if (view === "memory") el.innerHTML = renderMemoryPage(state as never);
   };
 
+  const viewTab = (view: ShellView): string => {
+    if (view === "chat") return "sessions";
+    if (view === "automations") return "schedules";
+    return view;
+  };
   const showShellView = (view: ShellView) => {
     const seq = ++state.viewSequence;
     state.activeView = view;
-    state.sideTab = view === "chat" ? "sessions" : view;
+    state.sideTab = viewTab(view);
     const guardRender = () => {
       if (state.viewSequence === seq && state.activeView === view) {
         renderShellView(view);
@@ -147,6 +154,7 @@ async function boot(): Promise<void> {
     showSwarmModal: () => showSwarmModal(startSwarm),
     closeModal,
     openRenameSession: () => openRenameSessionDialog(),
+    showShellView,
   });
 
   registerPaletteActions(() => [
@@ -229,6 +237,7 @@ async function boot(): Promise<void> {
   startMascotAnimation(() => state.formal);
   applyTheme();
   applyLocaleToChrome();
+  installWebViewContextMenuLockdown();
   bindImagePreviewClicks();
   bindEvents(showShellView);
   void bindDropTarget(renderChat, toast);
@@ -269,6 +278,7 @@ async function boot(): Promise<void> {
     await refreshSchedules();
     await refreshMcp();
     await loadExtensions();
+    await loadWorkspaceFiles();
     syncWindowTitle();
     if (state.cwd) await fetchWorkspaceRepos(state.cwd);
     await fetchEnvironments();

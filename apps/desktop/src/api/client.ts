@@ -109,6 +109,16 @@ export async function openConfigPath(kind: string, cwd?: string | null): Promise
   return unwrap(await commands.openConfigPath(kind, cwd ?? null));
 }
 
+export async function openProjectFolder(path: string): Promise<string> {
+  if (!isTauri()) return "";
+  return unwrap(await commands.openProjectFolder(path));
+}
+
+export async function openProjectTerminal(path: string): Promise<string> {
+  if (!isTauri()) return "";
+  return unwrap(await commands.openProjectTerminal(path));
+}
+
 export async function fetchWorkspaceInfo(): Promise<Json> {
   if (isTauri()) {
     return JSON.parse(unwrap(await commands.workspaceInfo())) as Json;

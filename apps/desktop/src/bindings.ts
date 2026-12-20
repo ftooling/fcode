@@ -158,6 +158,22 @@ async openConfigPath(kind: string, cwd: string | null) : Promise<Result<string, 
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async openProjectFolder(path: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("open_project_folder", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async openProjectTerminal(path: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("open_project_terminal", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 

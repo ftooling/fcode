@@ -1,17 +1,36 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
-//! Modular brand lockup.
+//! Modular brand lockup and central wordmark markup.
 //!
 //! Each product ships a single integrated mark (for fcode the red-notched
-//! `f`) paired with a static wordmark and tagline. Future tools such as fsec
-//! register their own integrated mark; no extra emblem layers are rendered,
-//! so the sidebar never stacks triple icons.
+//! `f`) paired with the crisp formal wordmark and tagline. The wordmark
+//! strings come from `shared/brand-copy.json` so Desktop, TUI, website, and
+//! the org site share one typo-free contract (`fcode` / `f*ckcode`).
+
+import brandCopy from "../../../../shared/brand-copy.json";
+
+export interface WordmarkCopy {
+  formal: string;
+  playful: string;
+  org: string;
+  orgPlayful: string;
+}
+
+const sharedWordmark = (brandCopy as { wordmark?: WordmarkCopy }).wordmark;
+
+/** Canonical wordmark strings shared across every surface. */
+export const WORDMARK: WordmarkCopy = {
+  formal: sharedWordmark?.formal ?? "fcode",
+  playful: sharedWordmark?.playful ?? "f*ckcode",
+  org: sharedWordmark?.org ?? "ftooling",
+  orgPlayful: sharedWordmark?.orgPlayful ?? "f*cktooling",
+};
 
 export interface ToolBrand {
-  /** Product id used by data attributes and tests. */
+  /** Product id used for data attributes and tests. */
   id: string;
-  /** Display name, also used as the static accessible label. */
+  /** Display name, also used as the accessible label. */
   name: string;
   /** Short product descriptor. */
   tagline: string;
@@ -32,6 +51,11 @@ export const TOOL_BRANDS: Record<string, ToolBrand> = {
   },
 };
 
+/** Stacked formal/playful wordmark markup with zero layout shift. */
+export function renderWordmarkMarkup(words: Pick<WordmarkCopy, "formal" | "playful"> = WORDMARK): string {
+  return `<span class="wordmark-stack"><span class="wordmark-face wordmark-formal" aria-hidden="true">${words.formal}</span><span class="wordmark-face wordmark-playful" aria-hidden="true">${words.playful}</span></span>`;
+}
+
 /** Render the sidebar lockup for a registered product. */
 export function renderBrandLockup(product = "fcode"): string {
   const brand = TOOL_BRANDS[product] ?? TOOL_BRANDS.fcode;
@@ -40,7 +64,7 @@ export function renderBrandLockup(product = "fcode"): string {
     <img src="${brand.markLight}" alt="" class="brand-mark brand-light-only" data-brand="product-mark-light" width="26" height="26" />
     <div class="brand-copy">
       <span class="brand-line">
-        <span class="brand-name" id="wordmark" role="img" aria-label="${brand.name}">${brand.name}</span>
+        <span class="brand-name wordmark" id="wordmark" role="img" tabindex="0" aria-label="${brand.name}" data-formal="${WORDMARK.formal}" data-playful="${WORDMARK.playful}">${renderWordmarkMarkup()}</span>
       </span>
       <span class="brand-tag">${brand.tagline}</span>
     </div>`;

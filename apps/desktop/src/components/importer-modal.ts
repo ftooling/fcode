@@ -56,24 +56,24 @@ function overlayMarkup(): string {
   return `<div class="onboarding-card">
     <header class="onboarding-header">
       <div class="onboarding-brand">fcode</div>
-      <h2>1-Click AI Config Import</h2>
-      <p>Detect Claude Code, Codex, or OpenCode configs. Secrets are masked as ${"${IMPORT_SECRET_N}"} before preview and never leave this machine unmasked.</p>
+      <h2>${escapeHtml(t("importer.title"))}</h2>
+      <p>${escapeHtml(t("importer.desc", { placeholder: "${IMPORT_SECRET_N}" }))}</p>
     </header>
     <section class="onboarding-body">
-      <div data-import-sources class="import-sources"><span class="import-muted">Scanning…</span></div>
+      <div data-import-sources class="import-sources"><span class="import-muted">${escapeHtml(t("importer.scanning"))}</span></div>
       <div class="import-actions">
-        <button type="button" class="ghost-button small" data-import-preview>${escapeHtml(t("common.add"))} preview diff</button>
-        <button type="button" class="primary-button small" data-import-apply disabled>${escapeHtml(t("common.confirm"))} &amp; Apply Import</button>
+        <button type="button" class="ghost-button small" data-import-preview>${escapeHtml(t("importer.preview"))}</button>
+        <button type="button" class="primary-button small" data-import-apply disabled>${escapeHtml(t("importer.apply"))}</button>
       </div>
       <div data-import-status class="import-status" role="status" aria-live="polite"></div>
       <div data-import-diff-wrap hidden>
-        <h3>Migration diff (secret-masked)</h3>
+        <h3>${escapeHtml(t("importer.diffTitle"))}</h3>
         <pre class="importer-diff" data-import-diff></pre>
         <div data-import-conflicts class="import-conflicts"></div>
       </div>
     </section>
     <footer class="onboarding-footer">
-      <span class="import-muted">Nothing is written until you confirm.</span>
+      <span class="import-muted">${escapeHtml(t("importer.nothingWritten"))}</span>
       <button type="button" class="ghost-button small" data-import-close>${escapeHtml(t("common.close"))}</button>
     </footer>
   </div>`;
@@ -86,7 +86,7 @@ export function openImporterModal(onDone: (msg: string) => void): void {
   overlay.className = "onboarding-modal importer-modal";
   overlay.setAttribute("role", "dialog");
   overlay.setAttribute("aria-modal", "true");
-  overlay.setAttribute("aria-label", "Import AI configuration");
+  overlay.setAttribute("aria-label", t("importer.ariaLabel"));
   overlay.innerHTML = overlayMarkup();
   document.body.appendChild(overlay);
   const layer = pushManagedOverlay(overlay, {
@@ -118,7 +118,7 @@ export function openImporterModal(onDone: (msg: string) => void): void {
   const renderSources = () => {
     if (!sourceList) return;
     if (sources.length === 0) {
-      sourceList.innerHTML = `<span class="import-muted">No importable configuration found.</span>`;
+      sourceList.innerHTML = `<span class="import-muted">${escapeHtml(t("importer.noSources"))}</span>`;
       return;
     }
     sourceList.innerHTML = sources
@@ -142,7 +142,7 @@ export function openImporterModal(onDone: (msg: string) => void): void {
       setStatus(`Detected ${found} importable source${found === 1 ? "" : "s"}.`);
     } catch (error) {
       sourceList!.innerHTML = `<span class="import-error">${escapeHtml(String(error))}</span>`;
-      setStatus("Could not scan for configurations.", "error");
+      setStatus(t("importer.scanFailed"), "error");
     }
   };
 
@@ -165,7 +165,7 @@ export function openImporterModal(onDone: (msg: string) => void): void {
   previewButton?.addEventListener("click", () => {
     const selected = selectedSources();
     if (selected.length === 0) {
-      setStatus("Select at least one detected source first.", "error");
+      setStatus(t("importer.selectSource"), "error");
       return;
     }
     setStatus("Building secret-masked preview…");
@@ -177,7 +177,7 @@ export function openImporterModal(onDone: (msg: string) => void): void {
   applyButton?.addEventListener("click", () => {
     const selected = selectedSources();
     if (selected.length === 0) {
-      setStatus("Select at least one detected source first.", "error");
+      setStatus(t("importer.selectSource"), "error");
       return;
     }
     setStatus("Applying import…");

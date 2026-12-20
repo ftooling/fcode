@@ -22,7 +22,7 @@ const PRESETS: Record<string, WizardPreset> = {
 
 const WIRES = ["openai_chat", "openai_responses", "anthropic_messages", "gemini_native", "bedrock", "vertex", "azure", "ollama"];
 const ROTATIONS = ["round_robin", "priority_failover", "least_used"];
-const MIN = 'style="min-height:28px;"';
+const MIN = "";
 
 type CatalogEntry = {
   id: string;

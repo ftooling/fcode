@@ -151,7 +151,7 @@ test("approval card allow, deny, and inspect paths transition truthfully", async
   await page.click("[data-approval-inspect]");
   await expect(page.locator(".approval-args")).toContainText("apps/desktop/src/main.ts");
   await page.click("[data-approval='deny']");
-  // v1.4.0: the banner must disappear as soon as the decision is accepted.
+  // v1.0.2: the banner must disappear as soon as the decision is accepted.
   await expect(page.locator(".approval-card")).toHaveCount(0);
   await expect(page.locator("#chat")).toContainText("approval denied");
   await audit(page, "approval denied");
@@ -162,7 +162,7 @@ test("approval allow path resolves and keeps the session usable", async ({ page 
   await page.addInitScript(mockDaemon);
   await page.goto(url("approval"), { waitUntil: "networkidle" });
   await page.click("[data-approval='approve']");
-  // v1.4.0: the banner must disappear as soon as the decision is accepted.
+  // v1.0.2: the banner must disappear as soon as the decision is accepted.
   await expect(page.locator(".approval-card")).toHaveCount(0);
   await expect(page.locator("#working-bar")).toBeHidden();
 });
@@ -174,7 +174,7 @@ test("theme choice persists across a reload", async ({ page }) => {
   await page.click("#theme-toggle");
   await expect(page.locator("body")).toHaveClass(/light/);
   await expect(page.locator("[data-brand='product-mark-light']")).toBeVisible();
-  await expect(page.locator("#wordmark")).toHaveText("fcode");
+  await expect(page.locator("#wordmark .wordmark-formal")).toHaveText("fcode");
   await page.reload({ waitUntil: "networkidle" });
   await expect(page.locator("body")).toHaveClass(/light/);
   await expect(page.locator("[data-brand='product-mark-light']")).toBeVisible();
@@ -197,7 +197,7 @@ test("composer supports slash, mention, permission, theme, and working scanner",
   await expect(page.locator("#working-timer")).toContainText("s");
   const initial = await page.locator("#permission-pill").textContent();
   await page.click("#permission-pill");
-  // v1.4.0: the pill opens a selectable mode dropdown instead of cycling.
+  // v1.0.2: the pill opens a selectable mode dropdown instead of cycling.
   await expect(page.locator("#mode-menu")).toBeVisible();
   await expect(page.locator("#permission-pill")).toHaveText(initial ?? "");
   await page.click("#mode-menu [data-mode-option='plan']");

@@ -1437,6 +1437,154 @@ async fn open_config_path(
     Ok(path.display().to_string())
 }
 
+/// Resolve a project folder for the host opener. Empty input reuses the
+/// active workspace; any other path must be absolute, canonical, and a
+/// directory. No daemon-supplied or relative path is ever trusted.
+fn canonical_project_dir(path: &str, active_workspace: &Path) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    let raw = if trimmed.is_empty() {
+        active_workspace.to_path_buf()
+    } else {
+        let candidate = PathBuf::from(trimmed);
+        if !candidate.is_absolute() {
+            return Err("project path must be absolute".to_string());
+        }
+        candidate
+    };
+    let canonical = dunce::canonicalize(&raw)
+        .map_err(|error| format!("project path is not accessible: {error}"))?;
+    if !canonical.is_dir() {
+        return Err("project path must be a directory".to_string());
+    }
+    Ok(canonical)
+}
+
+#[cfg(windows)]
+fn parse_wsl_unc(path: &str) -> Option<(String, String)> {
+    let normalized = path.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+    let rest = if lower.starts_with(r"\\?\unc\wsl.localhost\") {
+        &normalized[r"\\?\UNC\wsl.localhost\".len()..]
+    } else if lower.starts_with(r"\\wsl.localhost\") {
+        &normalized[r"\\wsl.localhost\".len()..]
+    } else if lower.starts_with(r"\\wsl$\") {
+        &normalized[r"\\wsl$\".len()..]
+    } else {
+        return None;
+    };
+    let (distro, tail) = rest.split_once('\\')?;
+    if distro.is_empty() {
+        return None;
+    }
+    let posix = format!("/{}", tail.replace('\\', "/"));
+    Some((distro.to_string(), posix))
+}
+
+fn spawn_project_terminal(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        use std::process::Command;
+        let display = path.display().to_string();
+        if let Some((distro, posix)) = parse_wsl_unc(&display) {
+            let status = Command::new("wsl.exe")
+                .args(["-d", &distro, "--cd", &posix])
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .spawn();
+            if status.is_ok() {
+                return Ok(());
+            }
+        }
+        if Command::new("wt.exe")
+            .arg("-d")
+            .arg(&display)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let quoted = display.replace('\'', "''");
+        Command::new("powershell.exe")
+            .args([
+                "-NoExit",
+                "-NoProfile",
+                "-Command",
+                &format!("Set-Location -LiteralPath '{quoted}'"),
+            ])
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .map_err(|error| format!("cannot open terminal: {error}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-a")
+            .arg("Terminal")
+            .arg(path)
+            .spawn()
+            .map_err(|error| format!("cannot open terminal: {error}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::process::Command;
+        let quoted = path.display().to_string().replace('\'', "'\\''");
+        let shell_cmd = format!("cd '{quoted}' && exec ${{SHELL:-sh}}");
+        let mut attempts: Vec<Command> = Vec::new();
+        for program in ["x-terminal-emulator", "xterm"] {
+            let mut cmd = Command::new(program);
+            cmd.args(["-e", "sh", "-lc"]).arg(&shell_cmd);
+            attempts.push(cmd);
+        }
+        let mut gnome = Command::new("gnome-terminal");
+        gnome.arg("--working-directory").arg(path);
+        attempts.push(gnome);
+        let mut konsole = Command::new("konsole");
+        konsole.arg("--workdir").arg(path);
+        attempts.push(konsole);
+        for mut command in attempts {
+            if command.spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        Err("no terminal emulator found".to_string())
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+fn open_project_folder(
+    state: State<'_, DesktopState>,
+    path: String,
+) -> Result<String, String> {
+    let workspace = state
+        .workspace
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone();
+    let dir = canonical_project_dir(&path, &workspace)?;
+    open_path_in_os(&dir)?;
+    Ok(dir.display().to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn open_project_terminal(
+    state: State<'_, DesktopState>,
+    path: String,
+) -> Result<String, String> {
+    let workspace = state
+        .workspace
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone();
+    let dir = canonical_project_dir(&path, &workspace)?;
+    spawn_project_terminal(&dir)?;
+    Ok(dir.display().to_string())
+}
+
 fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
@@ -1457,7 +1605,9 @@ fn specta_builder() -> Builder<tauri::Wry> {
             set_window_title,
             read_clipboard_image,
             read_image_path,
-            open_config_path
+            open_config_path,
+            open_project_folder,
+            open_project_terminal
         ])
         .events(collect_events![PtyOutput])
 }
@@ -1500,6 +1650,28 @@ pub fn run() {
 
     tauri::async_runtime::spawn(ensure_daemon_running());
 
+    let mut context = tauri::generate_context!();
+    // Live E2E verification can opt into a loopback-only WebView2 CDP port via
+    // an explicit numeric environment variable. Production launches leave this
+    // unset so remote debugging is never enabled by default.
+    if let Ok(port) = std::env::var("FCODE_E2E_CDP_PORT") {
+        if let Ok(port) = port.trim().parse::<u16>() {
+            if port >= 1024 {
+                if let Some(window) = context.config_mut().app.windows.first_mut() {
+                    let base = window
+                        .additional_browser_args
+                        .take()
+                        .unwrap_or_else(|| {
+                            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required".to_string()
+                        });
+                    window.additional_browser_args = Some(format!(
+                        "{base} --remote-debugging-port={port} --remote-allow-origins=*"
+                    ));
+                }
+            }
+        }
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(DesktopState::default())
@@ -1512,7 +1684,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("run fcode desktop");
 }
 
