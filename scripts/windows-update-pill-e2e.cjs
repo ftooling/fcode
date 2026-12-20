@@ -9,6 +9,7 @@
 const { chromium } = require("playwright-core");
 
 const expectVersion = process.env.FCODE_E2E_UPDATE_EXPECT || "";
+const cdpUrl = process.env.FCODE_E2E_CDP_URL || "http://127.0.0.1:9222";
 const shot = process.env.FCODE_E2E_SHOT || "C:/fcode-runtime/screenshots/desktop-v1.0.2-update.png";
 
 function assert(condition, message) {
@@ -53,7 +54,7 @@ async function boundsInside(page, selector, label) {
 }
 
 (async () => {
-  const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
+  const browser = await chromium.connectOverCDP(cdpUrl);
   const context = browser.contexts()[0];
   const page = context.pages()[0];
   const errors = [];

@@ -267,8 +267,14 @@ default_model = "win-stub/win-model"
   Set-Content -Path (Join-Path $appConfig "providers.toml") -Value $providersToml -Encoding ASCII
   Set-Content -Path (Join-Path $appConfig "settings.toml") -Value $settingsToml -Encoding ASCII
 
-  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
-  $env:FCODE_E2E_CDP_PORT = "9222"
+  $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+  $probe.Start()
+  $cdpPort = [int]$probe.LocalEndpoint.Port
+  $probe.Stop()
+  $cdpBase = "http://127.0.0.1:$cdpPort"
+  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$cdpPort"
+  $env:FCODE_E2E_CDP_PORT = "$cdpPort"
+  $env:FCODE_E2E_CDP_URL = $cdpBase
   $desktopExe = Join-Path $env:LOCALAPPDATA "fcode\fcode-desktop.exe"
   $deskOut = Join-Path $logs "update-desktop.out.log"
   $deskErr = Join-Path $logs "update-desktop.err.log"
@@ -277,9 +283,9 @@ default_model = "win-stub/win-model"
     -RedirectStandardOutput $deskOut -RedirectStandardError $deskErr -PassThru
   $cdp = $false
   for ($i = 0; $i -lt 100 -and -not $cdp; $i += 1) {
-    try { Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:9222/json/version" -TimeoutSec 1 | Out-Null; $cdp = $true } catch { Start-Sleep -Milliseconds 250 }
+    try { Invoke-WebRequest -UseBasicParsing "$cdpBase/json/version" -TimeoutSec 1 | Out-Null; $cdp = $true } catch { Start-Sleep -Milliseconds 250 }
   }
-  if (-not $cdp) { Fail "upgraded v1.0.2 WebView2 CDP did not start" }
+  if (-not $cdp) { Fail "upgraded v1.0.2 WebView2 CDP did not start on $cdpBase" }
 
   $env:FCODE_E2E_UPDATE_EXPECT = "v1.0.3"
   $env:FCODE_E2E_SHOT = "C:/fcode-runtime/screenshots/desktop-v1.0.2-update.png"
@@ -303,6 +309,7 @@ default_model = "win-stub/win-model"
   $env:FCODE_CONFIG_DIR = $origFcodeConfig
   $env:FCODE_UPDATE_API_URL = $origUpdateApi
   $env:FCODE_E2E_CDP_PORT = $origCdpPort
+  $env:FCODE_E2E_CDP_URL = $null
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $origWebViewArgs
   $env:FCODE_E2E_UPDATE_EXPECT = $null
   $env:FCODE_E2E_SHOT = $null
