@@ -254,6 +254,7 @@ impl AppState {
             Mode::Setup => self.render_setup(area, buffer),
             Mode::Telemetry => self.render_telemetry(area, buffer),
             Mode::SessionInfo => self.render_session_info(area, buffer),
+            Mode::Mention => self.render_mentions(area, buffer),
             Mode::Help => self.render_help(area, buffer),
             Mode::Chat => {}
         }
@@ -874,7 +875,14 @@ impl AppState {
 
     fn render_input(&self, area: Rect, buffer: &mut Buffer) {
         let width = usize::from(area.width).saturating_sub(4);
-        let hint = if self.pending {
+        let hint = if self.mode == Mode::Mention {
+            match self.locale {
+                crate::i18n::Locale::Tr => "yaz filtrele · ↑↓ seç · Tab/Enter ekle · Esc kapat",
+                crate::i18n::Locale::En => {
+                    "type to filter · ↑↓ select · Tab/Enter attach · Esc close"
+                }
+            }
+        } else if self.pending {
             "agent is working · Ctrl+C cancels the foreground turn · Tab swarm"
         } else if self.input.starts_with('/') {
             "Enter run command · Esc close · ↑↓ select · /cd workspace"

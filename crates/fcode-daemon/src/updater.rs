@@ -876,12 +876,12 @@ mod tests {
     #[test]
     fn version_comparison_is_numeric_and_v_tolerant() {
         assert!(is_newer_version("1.2.0", "1.2.1"));
-        assert!(is_newer_version("v1.2.0", "v1.3.0"));
+        assert!(is_newer_version("v1.2.0", "v1.0.2"));
         assert!(is_newer_version("1.9.0", "1.10.0"));
         assert!(is_newer_version("1.2.3", "v2.0.0"));
         assert!(!is_newer_version("1.2.0", "1.2.0"));
-        assert!(!is_newer_version("v1.3.0", "1.3.0"));
-        assert!(!is_newer_version("1.3.0", "1.2.9"));
+        assert!(!is_newer_version("v1.0.2", "1.0.2"));
+        assert!(!is_newer_version("1.0.2", "1.2.9"));
         assert!(!is_newer_version("1.2.0", "not-a-version"));
         assert!(!is_newer_version("garbage", "9.9.9"));
     }
@@ -1063,7 +1063,7 @@ mod tests {
             api_base: "https://api.github.com".to_string(),
             disabled: false,
             cache_path: dir.path().join("update-check.json"),
-            current_version: "1.4.0".to_string(),
+            current_version: "1.0.2".to_string(),
         };
         assert!(validate_updater_url(&config, "https://objects.githubusercontent.com/a/b").is_ok());
         assert!(validate_updater_url(&config, "http://127.0.0.1:9999/evil.exe").is_err());

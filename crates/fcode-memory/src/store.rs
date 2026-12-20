@@ -201,6 +201,48 @@ impl MemoryStore {
             .ok_or_else(|| MemoryError::SessionNotFound(session_id.to_string()))
     }
 
+    /// Delete one session and all of its journal events, FTS rows, and vector
+    /// embeddings in a single transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::SessionNotFound`] when the session does not
+    /// exist, or a SQLite error.
+    pub fn delete_session(&self, session_id: SessionId) -> Result<(), MemoryError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let exists: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+            [session_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            return Err(MemoryError::SessionNotFound(session_id.to_string()));
+        }
+        let event_ids: Vec<String> = {
+            let mut statement =
+                transaction.prepare("SELECT id FROM events WHERE session_id = ?1")?;
+            let rows = statement.query_map([session_id.to_string()], |row| row.get(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        for event_id in event_ids {
+            transaction.execute("DELETE FROM memory_vectors WHERE event_id = ?1", [event_id])?;
+        }
+        transaction.execute(
+            "DELETE FROM events_fts WHERE session_id = ?1",
+            [session_id.to_string()],
+        )?;
+        transaction.execute(
+            "DELETE FROM sessions WHERE id = ?1",
+            [session_id.to_string()],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// List sessions, newest first.
     ///
     /// # Errors

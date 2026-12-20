@@ -67,6 +67,16 @@ impl DaemonClient {
         decode(response).await
     }
 
+    async fn delete(&self, path: &str) -> Result<Value, String> {
+        let response = self
+            .http
+            .delete(format!("{}{path}", self.base))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        decode(response).await
+    }
+
     /// Health probe.
     pub async fn health(&self) -> Result<Value, String> {
         self.get("/healthz").await
@@ -209,6 +219,37 @@ impl DaemonClient {
             &format!("/api/v1/sessions/{session}/branch"),
             json!({"title": title}),
         )
+        .await
+    }
+
+    /// Delete a session journal.
+    pub async fn delete_session(&self, session: &str) -> Result<Value, String> {
+        self.delete(&format!("/api/v1/sessions/{session}")).await
+    }
+
+    /// List git-tracked workspace files for `@` mentions.
+    pub async fn files(&self, cwd: &str, environment_id: &str) -> Result<Value, String> {
+        self.get(&format!(
+            "/api/v1/files?cwd={}&environment_id={}&limit=5000",
+            urlencode(cwd),
+            urlencode(environment_id)
+        ))
+        .await
+    }
+
+    /// Read one workspace file for a referenced `@path` mention.
+    pub async fn file_content(
+        &self,
+        cwd: &str,
+        environment_id: &str,
+        path: &str,
+    ) -> Result<Value, String> {
+        self.get(&format!(
+            "/api/v1/files/content?cwd={}&environment_id={}&path={}",
+            urlencode(cwd),
+            urlencode(environment_id),
+            urlencode(path)
+        ))
         .await
     }
 
@@ -508,6 +549,8 @@ pub enum UiEvent {
         /// Final stored title.
         title: String,
     },
+    /// Workspace file index for `@` mentions.
+    Files(Vec<String>),
     /// Fatal poller error.
     Error(String),
 }

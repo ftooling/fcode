@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use fcode_mcp::{FcodeMcpServer, Preset, serve_stdio};
 
 const HELP: &str = "\
-fcode-mcp — native MCP server for fcode repository tools
+fcode-mcp: native MCP server for fcode repository tools
 
 USAGE:
     fcode-mcp [OPTIONS]

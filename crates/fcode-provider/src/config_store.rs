@@ -3,8 +3,8 @@
 
 //! Unified global and workspace-scoped configuration storage.
 //!
-//! Every persisted file lives strictly inside [`config_dir`] —
-//! `FCODE_CONFIG_DIR`, `%APPDATA%\fcode` on Windows, or `~/.config/fcode` —
+//! Every persisted file lives strictly inside [`config_dir`]:
+//! `FCODE_CONFIG_DIR`, `%APPDATA%\fcode` on Windows, or `~/.config/fcode`:
 //! and **never** inside `workspace/.fcode/`. Workspace overrides are stored in
 //! `workspaces.toml` under the SHA-256 hex digest of the canonicalized
 //! workspace path ([`canonical_workspace_key`]), so opening a repository never

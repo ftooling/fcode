@@ -250,6 +250,8 @@ pub enum Mode {
     Telemetry,
     /// Session identity, environment, model, and token breakdown.
     SessionInfo,
+    /// `@` file mention picker.
+    Mention,
     /// Help.
     Help,
 }
@@ -282,6 +284,7 @@ impl Mode {
             Self::Setup => "setup",
             Self::Telemetry => "telemetry",
             Self::SessionInfo => "session",
+            Self::Mention => "files",
             Self::Help => "help",
         }
     }

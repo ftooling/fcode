@@ -31,7 +31,7 @@ pub(super) const DEFAULT_MODEL: &str = "";
 pub(super) const DEFAULT_DAEMON: &str = "http://127.0.0.1:8899";
 
 const HELP: &str = "\
-fcode — native coding-agent harness
+fcode: native coding-agent harness
 
 USAGE:
     fcode                        Start the interactive TUI

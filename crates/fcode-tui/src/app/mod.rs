@@ -12,6 +12,7 @@ pub mod clipboard;
 pub mod commands;
 pub mod input;
 pub mod mascot;
+pub mod mentions;
 pub mod overlays;
 pub mod render;
 pub mod state;

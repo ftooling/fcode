@@ -707,6 +707,47 @@ materializes it on first `GET /api/v1/config/raw?kind=mcp`)"
             state.open_mode(Mode::SessionInfo);
             state.set_status("session · Esc closes · /copy copies the transcript");
         }
+        "/delete" => {
+            if rest != "confirm" {
+                state.set_status("run /delete confirm to remove the active session journal");
+            } else if let Some(session) = state.session.clone() {
+                match runtime.block_on(client.delete_session(&session)) {
+                    Ok(_) => {
+                        state.sessions.retain(|row| row.id != session);
+                        state.session = None;
+                        state.title = "new session".to_string();
+                        state.messages.clear();
+                        state.diff.clear();
+                        state.session_status = "idle".to_string();
+                        if let Ok(mut active) = active_session.lock() {
+                            *active = None;
+                        }
+                        state.set_status("session deleted · next prompt starts a new session");
+                    }
+                    Err(error) => state.set_status(format!("delete failed: {error}")),
+                }
+            } else {
+                state.set_status("no active session to delete");
+            }
+        }
+        "/open" => {
+            let target = if rest.is_empty() {
+                state.workspace.clone()
+            } else if rest.starts_with('/') || rest.contains(':') {
+                rest.to_string()
+            } else {
+                format!("{}/{}", state.workspace.trim_end_matches(['/', '\\']), rest)
+            };
+            match open_folder_in_os(std::path::Path::new(&target)) {
+                Ok(()) => state.set_status(format!("opened folder · {target}")),
+                Err(error) => state.set_status(format!("open failed: {error}")),
+            }
+        }
+        "/brand" => {
+            state.animation.playful = !state.animation.playful;
+            let mark = state.animation.wordmark_text();
+            state.set_status(format!("wordmark · {mark}"));
+        }
         "/rename" => {
             if rest.is_empty() {
                 state.set_status("usage: /rename <new title>");
@@ -1425,6 +1466,34 @@ fn connect_row(provider: &fcode_provider::FullCatalogProvider) -> String {
         "{} · {} [{}] · auth {auth} · wire {} · env {env} · {base} → `fcode providers add {}`",
         provider.id, provider.name, provider.tier, provider.wire, provider.id
     )
+}
+
+fn open_folder_in_os(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|error| error.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|error| error.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

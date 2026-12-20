@@ -135,6 +135,10 @@ pub struct AppState {
     pub tokens_out: u64,
     /// Whether the workspace picker is browsing a remote environment.
     pub remote_cd: bool,
+    /// Cached git-tracked workspace files for `@` mentions.
+    pub mention_files: Vec<String>,
+    /// Whether the mention file index is loading.
+    pub mention_loading: bool,
 }
 
 impl Default for AppState {
@@ -212,6 +216,8 @@ impl Default for AppState {
             tokens_in: 0,
             tokens_out: 0,
             remote_cd: false,
+            mention_files: Vec::new(),
+            mention_loading: false,
         }
     }
 }

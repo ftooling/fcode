@@ -1,5 +1,11 @@
 {
   "productName": "fcode",
+  "wordmark": {
+    "formal": "fcode",
+    "playful": "f*ckcode",
+    "org": "ftooling",
+    "orgPlayful": "f*cktooling"
+  },
   "locales": {
     "en": {
       "brand.tagline": "Native Rust coding-agent harness",
@@ -11,7 +17,7 @@
       "mode.ask.label": "Ask",
       "mode.ask.desc": "Ask for approval before editing or running tools.",
       "mode.plan.label": "Plan",
-      "mode.plan.desc": "Read-only planning — inspect the repo, propose a plan, change nothing.",
+      "mode.plan.desc": "Read-only planning: inspect the repo, propose a plan, change nothing.",
       "mode.auto-edit.label": "Auto Edit",
       "mode.auto-edit.desc": "Edits apply automatically; risky commands still ask first.",
       "mode.swarm-auto.label": "Swarm Auto",
@@ -37,7 +43,7 @@
       "mode.ask.label": "Sor",
       "mode.ask.desc": "Düzenlemeden veya araç çalıştırmadan önce onay iste.",
       "mode.plan.label": "Planla",
-      "mode.plan.desc": "Salt okunur planlama — depoyu incele, plan öner, hiçbir şeyi değiştirme.",
+      "mode.plan.desc": "Salt okunur planlama: depoyu incele, plan öner, hiçbir şeyi değiştirme.",
       "mode.auto-edit.label": "Otomatik Düzenle",
       "mode.auto-edit.desc": "Düzenlemeler otomatik uygulanır; riskli komutlar yine de önce sorar.",
       "mode.swarm-auto.label": "Swarm Otomatik",

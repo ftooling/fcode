@@ -10,7 +10,7 @@ use fcode_daemon::{DaemonState, ProviderBackend, WorkspaceDispatcher, http, ipc}
 use tokio_util::sync::CancellationToken;
 
 const HELP: &str = "\
-fcode-daemon — native fcode session daemon
+fcode-daemon: native fcode session daemon
 
 USAGE:
     fcode-daemon [OPTIONS]

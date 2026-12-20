@@ -800,6 +800,37 @@ impl SessionEngine {
         Ok(())
     }
 
+    /// Delete a session and its journal. Active turns reject the deletion so
+    /// a running turn can never write into a vanished session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::SessionNotFound`] for an unknown session,
+    /// [`CoreError::SessionBusy`] while a turn is active, or a store error.
+    pub fn delete_session(&self, session_id: SessionId) -> Result<(), CoreError> {
+        if self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&session_id)
+        {
+            return Err(CoreError::SessionBusy(session_id));
+        }
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.delete_session(session_id)?;
+        Ok(())
+    }
+
     /// List sessions, newest first.
     ///
     /// # Errors

@@ -201,7 +201,10 @@ pub fn router(state: Arc<DaemonState>) -> Router {
     Router::new()
         .route("/healthz", get(health))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
-        .route("/api/v1/sessions/{id}", get(snapshot_session))
+        .route(
+            "/api/v1/sessions/{id}",
+            get(snapshot_session).delete(delete_session),
+        )
         .route("/api/v1/sessions/{id}/events", get(session_events))
         .route("/api/v1/sessions/{id}/prompt", post(submit_prompt))
         .route("/api/v1/sessions/{id}/cancel", post(cancel_turn))
@@ -411,6 +414,19 @@ async fn snapshot_session(
     let id = parse_session(&id)?;
     let snapshot = state.engine.snapshot(id).map_err(|e| api_error(&e))?;
     Ok(Json(json!(snapshot)))
+}
+
+#[utoipa::path(delete, path = "/api/v1/sessions/{id}", responses((status = 200, description = "Deleted")))]
+async fn delete_session(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    state.engine.delete_session(id).map_err(|e| api_error(&e))?;
+    state.permissions.clear(id);
+    state.read_only.clear(id);
+    state.approvals.clear_session(id);
+    Ok(Json(json!({ "deleted": true, "id": id })))
 }
 
 #[utoipa::path(get, path = "/api/v1/sessions/{id}/events", responses((status = 200, description = "Events")))]

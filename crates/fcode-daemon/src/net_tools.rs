@@ -157,7 +157,7 @@ fn decode_entities(text: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
-        .replace("&mdash;", "—")
+        .replace("&mdash;", "-")
         .replace("&ndash;", "–")
         .replace("&hellip;", "…")
 }

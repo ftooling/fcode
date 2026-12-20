@@ -496,6 +496,60 @@ pub(super) fn handle_key(
             }
             Ok(None)
         }
+        Mode::Mention => {
+            let query = fcode_tui::app::mentions::mention_query(&state.input, state.cursor)
+                .unwrap_or_default();
+            let matches =
+                fcode_tui::app::mentions::fuzzy_match_files(&state.mention_files, &query, 60);
+            match key.code {
+                KeyCode::Esc => {
+                    state.mode = Mode::Chat;
+                    state.selection = 0;
+                }
+                KeyCode::Up => state.selection = state.selection.saturating_sub(1),
+                KeyCode::Down => {
+                    state.selection = (state.selection + 1).min(matches.len().saturating_sub(1));
+                }
+                KeyCode::Backspace => {
+                    state.backspace();
+                    if fcode_tui::app::mentions::mention_query(&state.input, state.cursor).is_none()
+                    {
+                        state.mode = Mode::Chat;
+                    }
+                    state.selection = 0;
+                }
+                KeyCode::Char(ch) => {
+                    state.insert_char(ch);
+                    if fcode_tui::app::mentions::mention_query(&state.input, state.cursor).is_none()
+                    {
+                        state.mode = Mode::Chat;
+                    }
+                    state.selection = 0;
+                }
+                KeyCode::Left => state.cursor_left(),
+                KeyCode::Right => state.cursor_right(),
+                KeyCode::Home => state.cursor_home(),
+                KeyCode::End => state.cursor_end(),
+                KeyCode::Tab | KeyCode::Enter => {
+                    if let Some(file) = matches.get(state.selection) {
+                        let (input, cursor) = fcode_tui::app::mentions::apply_mention(
+                            &state.input,
+                            state.cursor,
+                            file,
+                        );
+                        state.set_input(input);
+                        state.cursor = cursor;
+                        state.mode = Mode::Chat;
+                        state.selection = 0;
+                        state.set_status(format!("attached @{file}"));
+                    } else {
+                        state.set_status("no matching file · Esc closes");
+                    }
+                }
+                _ => {}
+            }
+            Ok(None)
+        }
         Mode::Memory
         | Mode::Mcp
         | Mode::Automations
@@ -614,10 +668,18 @@ fn handle_chat_key(
             if state.input == "/" {
                 state.mode = Mode::Slash;
                 state.selection = 0;
+            } else if ch == '@' {
+                let chars: Vec<char> = state.input.chars().collect();
+                let cursor = state.cursor.min(chars.len());
+                let boundary =
+                    cursor <= 1 || chars.get(cursor - 2).is_some_and(|c| c.is_whitespace());
+                if boundary {
+                    open_mention_picker(state, runtime, client, tx);
+                }
             }
         }
         KeyCode::Enter => {
-            let line = state.input.trim().to_string();
+            let mut line = state.input.trim().to_string();
             if line.is_empty() {
                 return Ok(None);
             }
@@ -625,6 +687,9 @@ fn handle_chat_key(
             state.remember_prompt(&line);
             if line.starts_with('/') {
                 return dispatch_slash(&line, state, runtime, client, tx, active_session);
+            }
+            if line.contains('@') {
+                line = enrich_prompt_with_mentions(state, runtime, client, &line);
             }
             if state.pending {
                 let position = state.queue_followup(line);
@@ -801,8 +866,81 @@ pub(super) fn command_takes_no_args(name: &str) -> bool {
             | "/steer"
             | "/session"
             | "/copy"
+            | "/open"
+            | "/brand"
             | "/help"
             | "/quit"
+    )
+}
+
+fn open_mention_picker(
+    state: &mut AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+    tx: &mpsc::SyncSender<UiEvent>,
+) {
+    state.mode = Mode::Mention;
+    state.selection = 0;
+    if state.mention_files.is_empty() && !state.mention_loading {
+        state.mention_loading = true;
+        let client = client.clone();
+        let tx = tx.clone();
+        let cwd = state.workspace.clone();
+        let environment = if state.active_environment.trim().is_empty() {
+            "local".to_string()
+        } else {
+            state.active_environment.clone()
+        };
+        runtime.spawn(async move {
+            let files = match client.files(&cwd, &environment).await {
+                Ok(value) => value["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| entry.as_str().map(str::to_string))
+                    .collect::<Vec<_>>(),
+                Err(_) => Vec::new(),
+            };
+            client::push_event(&tx, UiEvent::Files(files)).await;
+        });
+    }
+}
+
+fn enrich_prompt_with_mentions(
+    state: &AppState,
+    runtime: &tokio::runtime::Runtime,
+    client: &DaemonClient,
+    line: &str,
+) -> String {
+    let paths = fcode_tui::app::mentions::parse_mention_paths(line, &state.mention_files);
+    if paths.is_empty() {
+        return line.to_string();
+    }
+    let environment = if state.active_environment.trim().is_empty() {
+        "local".to_string()
+    } else {
+        state.active_environment.clone()
+    };
+    let mut blocks = Vec::new();
+    let mut budget = 48 * 1024usize;
+    for path in paths.iter().take(8) {
+        if budget == 0 {
+            break;
+        }
+        match runtime.block_on(client.file_content(&state.workspace, &environment, path)) {
+            Ok(value) => {
+                let content = value["content"].as_str().unwrap_or("");
+                let limit = budget.min(16_000);
+                let slice: String = content.chars().take(limit).collect();
+                budget = budget.saturating_sub(slice.chars().count());
+                blocks.push(format!("<file path=\"{path}\">\n{slice}\n</file>"));
+            }
+            Err(_) => blocks.push(format!("- {path}")),
+        }
+    }
+    format!(
+        "{line}\n\nReferenced files (attached context):\n{}",
+        blocks.join("\n")
     )
 }
 
@@ -877,6 +1015,17 @@ mod tests {
             &active,
         )
         .expect("key");
+        assert_eq!(state.mode, Mode::Mention);
+        assert_eq!(state.input, "@");
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("esc");
         assert_eq!(state.mode, Mode::Chat);
         assert_eq!(state.input, "@");
     }

@@ -30,7 +30,7 @@ use ratatui::layout::Rect;
 use serde_json::Value;
 
 const HELP: &str = "\
-fcode-tui — live Ratatui client
+fcode-tui: live Ratatui client
 
 USAGE:
     fcode-tui [OPTIONS]
@@ -429,6 +429,10 @@ pub(super) fn apply_ui_event(
         UiEvent::Usage(rows) => {
             state.usage_rows = rows;
             state.open_mode(Mode::Usage);
+        }
+        UiEvent::Files(files) => {
+            state.mention_files = files;
+            state.mention_loading = false;
         }
         UiEvent::Renamed { title } => {
             state.title = title.clone();

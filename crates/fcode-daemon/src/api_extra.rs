@@ -52,6 +52,8 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/mcp/{name}", delete(mcp_remove))
         .route("/api/v1/mcp/{name}/toggle", post(mcp_toggle))
         .route("/api/v1/extensions", get(extensions_list))
+        .route("/api/v1/files", get(workspace_files))
+        .route("/api/v1/files/content", get(workspace_file_content))
         .route("/api/v1/skills", get(skills_list).post(skills_add))
         .route("/api/v1/skills/{name}/toggle", post(skills_toggle))
         .route("/api/v1/connectors", post(connector_add))
@@ -71,6 +73,81 @@ struct ExtensionsQuery {
     cwd: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct WorkspaceFilesQuery {
+    cwd: Option<String>,
+    environment_id: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceFileContentQuery {
+    cwd: String,
+    environment_id: Option<String>,
+    path: String,
+}
+
+fn resolved_environment_id(state: &DaemonState, requested: Option<String>) -> String {
+    requested
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| state.environments.active())
+}
+
+async fn workspace_files(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<WorkspaceFilesQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let env_id = resolved_environment_id(&state, query.environment_id);
+    let cwd = query
+        .cwd
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default()
+        });
+    let list_limit = query.limit.unwrap_or(5000).clamp(1, 20_000);
+    let all = crate::dispatcher::list_workspace_files(&env_id, &cwd, 20_000)
+        .await
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "files", error))?;
+    let total = all.len();
+    let needle = query.q.unwrap_or_default().trim().to_ascii_lowercase();
+    let filtered = if needle.is_empty() {
+        all
+    } else {
+        all.into_iter()
+            .filter(|file| file.to_ascii_lowercase().contains(&needle))
+            .collect()
+    };
+    let truncated = filtered.len() > list_limit;
+    let files = filtered.into_iter().take(list_limit).collect::<Vec<_>>();
+    Ok(Json(json!({
+        "files": files,
+        "total": total,
+        "truncated": truncated,
+        "environment_id": env_id,
+    })))
+}
+
+async fn workspace_file_content(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<WorkspaceFileContentQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let env_id = resolved_environment_id(&state, query.environment_id);
+    let (content, truncated) =
+        crate::dispatcher::read_workspace_file(&env_id, &query.cwd, &query.path, 64 * 1024)
+            .await
+            .map_err(|error| api_error(StatusCode::BAD_REQUEST, "file_content", error))?;
+    Ok(Json(json!({
+        "path": query.path,
+        "content": content,
+        "truncated": truncated,
+    })))
+}
+
 async fn extensions_list(
     roots: Option<Extension<ConfigRoots>>,
     Query(query): Query<ExtensionsQuery>,
@@ -81,24 +158,30 @@ async fn extensions_list(
         std::path::PathBuf::from,
     );
     let roots_for_paths = roots.clone();
-    let (skills, plugins, workspaces, skill_roots) = tokio::task::spawn_blocking(move || {
-        let cwd = dunce::canonicalize(&raw_cwd)
-            .map_err(|error| api_error(StatusCode::BAD_REQUEST, "cwd", error.to_string()))?;
-        Ok::<_, (StatusCode, Json<Value>)>((
-            crate::extensions::discover_skills_from(&cwd, &roots.plugins_file),
-            crate::extensions::discover_plugins(&cwd),
-            crate::extensions::load_workspaces(),
-            crate::extensions::skill_roots_display(&cwd),
-        ))
-    })
-    .await
-    .map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "extensions",
-            error.to_string(),
-        )
-    })??;
+    let (skills, plugins, workspaces, skill_roots, cwd_text) =
+        tokio::task::spawn_blocking(move || {
+            let cwd = dunce::canonicalize(&raw_cwd)
+                .map_err(|error| api_error(StatusCode::BAD_REQUEST, "cwd", error.to_string()))?;
+            let cwd_text = cwd.to_string_lossy().to_string();
+            Ok::<_, (StatusCode, Json<Value>)>((
+                crate::extensions::discover_skills_from(&cwd, &roots.plugins_file),
+                crate::extensions::discover_plugins(&cwd),
+                crate::extensions::load_workspaces(),
+                crate::extensions::skill_roots_display(&cwd),
+                cwd_text,
+            ))
+        })
+        .await
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "extensions",
+                error.to_string(),
+            )
+        })??;
+    let files = crate::dispatcher::list_workspace_files("local", &cwd_text, 5000)
+        .await
+        .unwrap_or_default();
     let connectors = crate::extensions::CONNECTORS
         .iter()
         .map(|connector| {
@@ -122,6 +205,7 @@ async fn extensions_list(
         "plugins": plugins,
         "connectors": connectors,
         "workspaces": workspaces,
+        "files": files,
     })))
 }
 

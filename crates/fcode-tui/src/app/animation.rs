@@ -38,6 +38,8 @@ pub struct AnimationState {
     pub tokens: u64,
     /// Active phase label (`thinking`, `running tool`, agent role).
     pub phase: String,
+    /// Playful wordmark reveal (`fcode` -> `f*ckcode`), toggled via `/brand`.
+    pub playful: bool,
 }
 
 impl Default for AnimationState {
@@ -49,6 +51,7 @@ impl Default for AnimationState {
             last_elapsed: None,
             tokens: 0,
             phase: String::new(),
+            playful: false,
         }
     }
 }
@@ -125,16 +128,28 @@ impl AnimationState {
         } else {
             WORDMARK_REST
         };
+        let words = fcode_brand::copy::wordmark();
+        let text = if self.playful && !self.formal {
+            words.playful()
+        } else {
+            words.formal()
+        };
+        let (first, remainder) = text.split_at(1.min(text.len()));
         vec![
-            Span::styled("f".to_string(), Style::default().fg(accent)),
-            Span::styled("code".to_string(), Style::default().fg(rest)),
+            Span::styled(first.to_string(), Style::default().fg(accent)),
+            Span::styled(remainder.to_string(), Style::default().fg(rest)),
         ]
     }
 
     /// Static accessible wordmark for logs and snapshots.
     #[must_use]
     pub fn wordmark_text(&self) -> String {
-        "fcode".to_string()
+        let words = fcode_brand::copy::wordmark();
+        if self.playful && !self.formal {
+            words.playful().to_string()
+        } else {
+            words.formal().to_string()
+        }
     }
 
     /// OpenCode-style moving block scanner.
@@ -238,6 +253,30 @@ mod tests {
             assert!(!rendered.contains('*') && !rendered.contains('▏'));
             anim.advance();
         }
+    }
+
+    #[test]
+    fn playful_wordmark_reveals_f_ckcode_without_double_c_typo() {
+        let anim = AnimationState {
+            playful: true,
+            ..AnimationState::default()
+        };
+        let text: String = anim
+            .wordmark_with(false)
+            .into_iter()
+            .map(|span| span.content.to_string())
+            .collect();
+        assert_eq!(text, "f*ckcode");
+        assert!(!text.contains("f*ccode"));
+        assert_eq!(anim.wordmark_text(), "f*ckcode");
+
+        // Formal mode always stays on the clean resting wordmark.
+        let formal = AnimationState {
+            playful: true,
+            formal: true,
+            ..AnimationState::default()
+        };
+        assert_eq!(formal.wordmark_text(), "fcode");
     }
 
     #[test]

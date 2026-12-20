@@ -1178,43 +1178,261 @@ fn remote_posix_cwd(env_id: &str, cwd: &Path) -> String {
     }
 }
 
+/// Whether a remote tool path is a relative POSIX path rather than an
+/// absolute path, URI, Windows drive path, or WSL UNC path.
+fn is_relative_remote_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !(lower.starts_with("wsl:") || lower.starts_with("ssh:"))
+}
+
 /// Resolve a remote tool path under the session workspace root and reject
-/// traversal outside that root. Paths may be relative or absolute POSIX.
+/// traversal outside that root.
+///
+/// Relative paths (including `.`, `./`, `./src`, empty, and `src/main.rs`)
+/// anchor at `root` instead of `/`, so the workspace root itself always
+/// resolves cleanly. Absolute paths (POSIX, `wsl://`, `ssh://`, WSL UNC, and
+/// Windows drive paths mapped to `/mnt/<drive>`) must remain inside `root`.
 fn resolve_remote_under_root(root: &str, raw: &str, env_id: &str) -> Result<String, CoreError> {
-    let root = environments::normalize_remote_base(root);
-    let clean = environments::normalize_remote_posix_path(env_id, raw);
-    let candidate = if clean.starts_with('/') {
-        clean
-    } else if clean.is_empty() {
-        root.clone()
+    let root_clean = if root.trim().is_empty() {
+        "/".to_string()
     } else {
-        format!("{}/{}", root.trim_end_matches('/'), clean)
+        environments::normalize_remote_posix_path(env_id, root)
     };
-    let mut stack: Vec<&str> = Vec::new();
-    for component in candidate.split('/') {
+    let root_norm = environments::normalize_remote_base(&root_clean);
+    let relative = is_relative_remote_path(raw);
+    let cleaned = if relative {
+        raw.trim().replace('\\', "/")
+    } else {
+        environments::normalize_remote_posix_path(env_id, raw)
+    };
+    let base: Vec<&str> = root_norm
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let mut stack: Vec<String> = if relative {
+        base.iter().map(|part| (*part).to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    for component in cleaned.split('/') {
         match component {
             "" | "." => {}
             ".." => {
-                if stack.pop().is_none() {
+                if relative {
+                    if stack.len() <= base.len() {
+                        return Err(CoreError::Workspace(format!(
+                            "remote path `{raw}` escapes the workspace root"
+                        )));
+                    }
+                    stack.pop();
+                } else if stack.pop().is_none() {
                     return Err(CoreError::Workspace(format!(
                         "remote path `{raw}` escapes the workspace root"
                     )));
                 }
             }
-            part => stack.push(part),
+            part => stack.push(part.to_string()),
         }
     }
     let normalized = format!("/{}", stack.join("/"));
-    let root_norm = root.trim_end_matches('/');
-    if normalized != root_norm
-        && !normalized.starts_with(&format!("{root_norm}/"))
-        && !root_norm.is_empty()
+    let root_norm = root_norm.trim_end_matches('/');
+    let root_boundary = if root_norm.is_empty() { "/" } else { root_norm };
+    if root_boundary != "/"
+        && normalized != root_boundary
+        && !normalized.starts_with(&format!("{root_boundary}/"))
     {
         return Err(CoreError::Workspace(format!(
-            "remote path `{raw}` escapes `{root}`"
+            "remote path `{raw}` escapes `{root_boundary}`"
         )));
     }
     Ok(normalized)
+}
+
+/// List workspace files for `@` file mentions. Local repositories use
+/// `git ls-files` (tracked plus untracked, non-ignored) so `.gitignore` is
+/// honored exactly; non-git folders fall back to `ignore::WalkBuilder`.
+/// Remote WSL/SSH workspaces run the same `git ls-files` inside the remote
+/// shell with a bounded fallback walk.
+///
+/// # Errors
+///
+/// Returns a message when the workspace cannot be inspected or the remote
+/// shell fails.
+pub async fn list_workspace_files(
+    env_id: &str,
+    cwd: &str,
+    limit: usize,
+) -> Result<Vec<String>, String> {
+    let limit = limit.clamp(1, 20_000);
+    if env_id != DEFAULT_ENVIRONMENT_ID {
+        let root = remote_posix_cwd(env_id, Path::new(cwd));
+        if root.trim().is_empty() {
+            return Err("workspace path is empty".to_string());
+        }
+        let script = "git -c core.quotepath=false ls-files --cached --others --exclude-standard 2>/dev/null || find . -type f -not -path './.git/*' -not -path './node_modules/*' -not -path './target/*' 2>/dev/null";
+        let output = remote_stdout(env_id, Path::new(&root), script)
+            .await
+            .map_err(remote_output_message)?;
+        let mut files = output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| line.strip_prefix("./").unwrap_or(line).replace('\\', "/"))
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>();
+        files.sort();
+        files.dedup();
+        files.truncate(limit);
+        return Ok(files);
+    }
+    let cwd = cwd.to_string();
+    tokio::task::spawn_blocking(move || list_workspace_files_blocking(&cwd, limit))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn list_workspace_files_blocking(cwd: &str, limit: usize) -> Result<Vec<String>, String> {
+    let root = PathBuf::from(cwd);
+    if !root.is_dir() {
+        return Err(format!("workspace is not a directory: {cwd}"));
+    }
+    if let Ok(output) = std::process::Command::new("git")
+        .args([
+            "-C",
+            cwd,
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        && output.status.success()
+    {
+        let mut files = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>();
+        files.sort();
+        files.dedup();
+        files.truncate(limit);
+        return Ok(files);
+    }
+    let mut files = Vec::new();
+    let walker = ignore::WalkBuilder::new(&root)
+        .hidden(false)
+        .require_git(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            entry.depth() == 0 || !matches!(name.as_ref(), ".git" | "node_modules" | "target")
+        })
+        .build();
+    for entry in walker.flatten() {
+        if files.len() >= limit {
+            break;
+        }
+        if !entry.path().is_file() {
+            continue;
+        }
+        if let Ok(relative) = entry.path().strip_prefix(&root) {
+            files.push(relative.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    files.sort();
+    files.dedup();
+    files.truncate(limit);
+    Ok(files)
+}
+
+/// Read one workspace file (bounded) for a referenced `@path` mention across
+/// local, WSL, and SSH workspaces. Traversal outside the workspace is rejected
+/// by the same policy / remote containment rules used by tools.
+///
+/// # Errors
+///
+/// Returns a message for invalid paths, escapes, or IO failures.
+pub async fn read_workspace_file(
+    env_id: &str,
+    cwd: &str,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Result<(String, bool), String> {
+    let max_bytes = max_bytes.clamp(1, 256 * 1024);
+    if env_id != DEFAULT_ENVIRONMENT_ID {
+        let root = remote_posix_cwd(env_id, Path::new(cwd));
+        let path = resolve_remote_under_root(&root, raw_path, env_id)
+            .map_err(|error| error.to_string())?;
+        let script = format!("cat -- {}", environments::shell_quote(&path));
+        let output = remote_stdout(env_id, Path::new(&root), &script)
+            .await
+            .map_err(remote_output_message)?;
+        return Ok(truncate_utf8_prefix(&output, max_bytes));
+    }
+    let cwd = cwd.to_string();
+    let raw_path = raw_path.to_string();
+    tokio::task::spawn_blocking(move || {
+        let policy = Policy::new(&cwd).map_err(|error| error.to_string())?;
+        let candidate = Path::new(&raw_path);
+        let candidate = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            policy.root().join(candidate)
+        };
+        let path = policy
+            .authorize_path(candidate, Access::Read)
+            .map_err(|error| error.to_string())?;
+        if !path.is_file() {
+            return Err(format!("not a file: {raw_path}"));
+        }
+        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+        let truncated = bytes.len() > max_bytes;
+        let mut end = bytes.len().min(max_bytes);
+        while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
+            end -= 1;
+        }
+        Ok((
+            String::from_utf8_lossy(&bytes[..end]).into_owned(),
+            truncated,
+        ))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
+fn remote_output_message(error: RemoteOutputError) -> String {
+    match error {
+        RemoteOutputError::TimedOut => "remote command timed out".to_string(),
+        RemoteOutputError::Failed(message) => message,
+    }
 }
 
 fn remote_shell_command(
@@ -1536,6 +1754,93 @@ mod permission_tests {
             .await
             .expect_err("shell denied");
         assert!(error.to_string().contains("denied in plan"), "{error}");
+    }
+
+    #[test]
+    fn remote_paths_anchor_dot_and_relative_paths_to_workspace_root() {
+        let root = "/home/dev/work/fcode";
+        for raw in [".", "./", " ./ ", ""] {
+            assert_eq!(
+                resolve_remote_under_root(root, raw, "wsl:fcode-dev").expect("root"),
+                root,
+                "raw={raw:?}"
+            );
+        }
+        assert_eq!(
+            resolve_remote_under_root(root, "./src/main.rs", "wsl:fcode-dev").expect("rel"),
+            "/home/dev/work/fcode/src/main.rs"
+        );
+        assert_eq!(
+            resolve_remote_under_root(root, "src/main.rs", "ssh:prod").expect("rel ssh"),
+            "/home/dev/work/fcode/src/main.rs"
+        );
+        assert_eq!(
+            resolve_remote_under_root(root, ".", "ssh:prod").expect("dot ssh"),
+            root
+        );
+        // Absolute paths inside the root remain valid and normalize dot segments.
+        assert_eq!(
+            resolve_remote_under_root(root, "/home/dev/work/fcode/./Cargo.toml", "wsl:fcode-dev")
+                .expect("abs"),
+            "/home/dev/work/fcode/Cargo.toml"
+        );
+        assert_eq!(
+            resolve_remote_under_root(
+                root,
+                "wsl://fcode-dev/home/dev/work/fcode/src",
+                "wsl:fcode-dev"
+            )
+            .expect("uri"),
+            "/home/dev/work/fcode/src"
+        );
+        assert_eq!(
+            resolve_remote_under_root(
+                root,
+                r"\\wsl.localhost\fcode-dev\home\dev\work\fcode\src",
+                "wsl:fcode-dev"
+            )
+            .expect("unc"),
+            "/home/dev/work/fcode/src"
+        );
+        // Traversal and absolute escapes are rejected.
+        for raw in [
+            "../outside",
+            "./../../outside",
+            "src/../../outside",
+            "..",
+            "/etc/passwd",
+            "/home/dev/work/other/file",
+            "/home/dev/work/fcode/../../outside",
+            "../fcode-other/x",
+        ] {
+            assert!(
+                matches!(
+                    resolve_remote_under_root(root, raw, "wsl:fcode-dev"),
+                    Err(CoreError::Workspace(_))
+                ),
+                "raw={raw:?} should escape"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_paths_handle_posix_root_workspace() {
+        assert_eq!(
+            resolve_remote_under_root("/", ".", "ssh:prod").expect("root dot"),
+            "/"
+        );
+        assert_eq!(
+            resolve_remote_under_root("/", "etc/hosts", "ssh:prod").expect("rel under /"),
+            "/etc/hosts"
+        );
+        assert_eq!(
+            resolve_remote_under_root("/", "/etc/hosts", "ssh:prod").expect("abs under /"),
+            "/etc/hosts"
+        );
+        assert!(matches!(
+            resolve_remote_under_root("/", "..", "ssh:prod"),
+            Err(CoreError::Workspace(_))
+        ));
     }
 
     #[test]

@@ -393,6 +393,72 @@ impl AppState {
             .render(rect, buffer);
     }
 
+    pub fn render_mentions(&self, area: Rect, buffer: &mut Buffer) {
+        let is_tr = matches!(self.locale, crate::i18n::Locale::Tr);
+        let query = super::mentions::mention_query(&self.input, self.cursor).unwrap_or_default();
+        let matches = super::mentions::fuzzy_match_files(&self.mention_files, &query, 60);
+        let height = u16::try_from(matches.len().min(12) + 3)
+            .unwrap_or(14)
+            .clamp(5, 15);
+        let rect = self.overlay(area, height, buffer);
+        let visible = usize::from(rect.height.saturating_sub(3)).max(1);
+        let selected = self.selection.min(matches.len().saturating_sub(1));
+        let offset = window_offset(matches.len(), selected, visible);
+        let mut lines = vec![Line::from(Span::styled(
+            format!(" @{query}"),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))];
+        if matches.is_empty() {
+            let hint = if self.mention_loading {
+                if is_tr {
+                    "dosyalar yükleniyor…"
+                } else {
+                    "loading files…"
+                }
+            } else if is_tr {
+                "eşleşen dosya yok"
+            } else {
+                "no matching files"
+            };
+            lines.push(Line::from(Span::styled(
+                format!("  {hint}"),
+                Style::default().fg(MUTED),
+            )));
+        } else {
+            for (index, file) in matches.iter().enumerate().skip(offset).take(visible) {
+                let active = index == selected;
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if active { " ▸ " } else { "   " },
+                        Style::default().fg(ACCENT),
+                    ),
+                    Span::styled(
+                        format!("@{file}"),
+                        Style::default()
+                            .fg(if active { ACCENT } else { TEXT })
+                            .add_modifier(if active {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                ]));
+            }
+        }
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(if is_tr {
+                        " Dosyalar · Tab/Enter ekle · Esc kapat "
+                    } else {
+                        " Files · Tab/Enter attach · Esc close "
+                    })
+                    .border_style(Style::default().fg(ACCENT)),
+            )
+            .render(rect, buffer);
+    }
+
     pub fn render_help(&self, area: Rect, buffer: &mut Buffer) {
         let is_tr = matches!(self.locale, crate::i18n::Locale::Tr);
         let query = self.help_query.to_ascii_lowercase();

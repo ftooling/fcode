@@ -26,6 +26,7 @@ path = "src/fcode.rs"
 fs2 = "0.4"
 dunce = "1"
 glob = "0.3"
+ignore = "0.4"
 async-trait.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 fcode-acp.workspace = true

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use fcode_acp::{AcpProtocol, EchoExecutor, UnconfiguredExecutor, serve_stdio};
 
 const HELP: &str = "\
-fcode-acp — Agent Client Protocol v1/v2 server
+fcode-acp: Agent Client Protocol v1/v2 server
 
 USAGE:
     fcode-acp [OPTIONS]

@@ -309,7 +309,7 @@ fn print_swarm_event(event: &Value) {
             truncate(data["reason"].as_str().unwrap_or(""), 120)
         ),
         Some("critic_reviewed") => println!(
-            "  critic: {} — {}",
+            "  critic: {}: {}",
             if data["approved"].as_bool().unwrap_or(false) {
                 "approved"
             } else {
