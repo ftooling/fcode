@@ -21,7 +21,7 @@ body:
     id: version
     attributes:
       label: fcode version & OS
-      placeholder: "v1.0.0 on Windows 11 / Ubuntu 24.04 / macOS 15"
+      placeholder: "v1.0.2 on Windows 11 / Ubuntu 24.04 / macOS 15"
     validations:
       required: true
   - type: textarea

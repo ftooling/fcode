@@ -131,7 +131,7 @@ fn repo_picker_overlay_renders_repositories_and_branches() {
         discovered_repos: vec![
             RepoRow {
                 path: "/workspace/fcode".into(),
-                branch: "release/v1.4.0".into(),
+                branch: "release/v1.0.2".into(),
                 active: true,
             },
             RepoRow {
@@ -147,7 +147,7 @@ fn repo_picker_overlay_renders_repositories_and_branches() {
     let text = render(&state, 120, 36);
     assert!(text.contains("Repositories"));
     assert!(text.contains("/workspace/fcode"));
-    assert!(text.contains("release/v1.4.0"));
+    assert!(text.contains("release/v1.0.2"));
     assert!(text.contains("fcode-web"));
 }
 
@@ -184,7 +184,7 @@ fn session_info_overlay_renders_identity_environment_and_resume_hint() {
         session: Some("019b0000-0000-7000-8000-0000000000aa".into()),
         active_environment: "wsl:Ubuntu".into(),
         workspace: "/home/dev/fcode".into(),
-        branch: "release/v1.4.0".into(),
+        branch: "release/v1.0.2".into(),
         model: "mock-alpha/model-fast".into(),
         tokens_in: 128,
         tokens_out: 64,
@@ -298,7 +298,7 @@ fn telemetry_overlay_renders_local_first_diagnostics() {
 fn updater_overlay_renders_current_and_latest_versions() {
     let mut state = AppState {
         update_info: Some(UpdateBannerInfo {
-            current: "v1.4.0".into(),
+            current: "v1.0.2".into(),
             latest: "v1.4.1".into(),
             available: true,
             url: "https://github.com/furkan/fcode/releases/tag/v1.4.1".into(),
@@ -309,7 +309,7 @@ fn updater_overlay_renders_current_and_latest_versions() {
     state.open_mode(Mode::Updates);
     let text = render(&state, 120, 36);
     assert!(text.contains("Update"));
-    assert!(text.contains("v1.4.0"));
+    assert!(text.contains("v1.0.2"));
     assert!(text.contains("v1.4.1"));
     assert!(text.contains("update available"));
 }
