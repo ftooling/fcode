@@ -35,6 +35,7 @@ import {
   bindEvents,
   renderChat,
   renderSidePanel,
+  renderUpdatePill,
   renderWorkspaceTabs,
   toast,
 } from "./components/shell";
@@ -141,6 +142,7 @@ async function boot(): Promise<void> {
     renderSidePanel,
     renderInspector: () => renderInspectorView(startSwarm),
     renderWorkspaceTabs,
+    renderUpdatePill,
     applyTheme,
     applyLocaleToChrome,
     toast,

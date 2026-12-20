@@ -464,6 +464,26 @@ export function mockDaemon() {
     "crates/fcode-tui/src/app/mentions.rs",
     "docs/ARCHITECTURE.md",
     "website/index.md",
+    "apps/desktop/src/components/shell-chrome.ts",
+    "apps/desktop/src/components/shell-events.ts",
+    "apps/desktop/src/components/context-menus.ts",
+    "apps/desktop/src/components/updater-modal.ts",
+    "apps/desktop/src/lib/mentions.ts",
+    "apps/desktop/src/state/actions-session.ts",
+    "apps/desktop/src/state/actions-workspace.ts",
+    "apps/desktop/src/styles/sidebar.css",
+    "apps/desktop/src/styles/composer.css",
+    "apps/desktop/src/ui/floating.ts",
+    "apps/desktop/src/ui/context-menu.ts",
+    "apps/desktop/src/ui/picker.ts",
+    "crates/fcode-daemon/src/api_extra.rs",
+    "crates/fcode-daemon/src/http.rs",
+    "crates/fcode-daemon/src/state.rs",
+    "crates/fcode-daemon/src/updater.rs",
+    "crates/fcode-tui/src/runner/keys.rs",
+    "crates/fcode-tui/src/runner/mod.rs",
+    "crates/fcode-brand/src/copy.rs",
+    "shared/brand-copy.json",
   ];
   const fileContents = {
     "README.md": "# fcode\n\nNative Rust coding-agent harness.\n",
@@ -727,7 +747,7 @@ export function mockDaemon() {
       }
       if (bare === "/api/v1/update/apply") {
         window.__FCODE_UPDATE_APPLIES = Number(window.__FCODE_UPDATE_APPLIES ?? 0) + 1;
-        return JSON.stringify({ ok: true, message: "update downloaded · sha256 verified" });
+        return JSON.stringify({ ok: true, path: "/mock/updates/fcode_1.5.0_x64-setup.exe", message: "update downloaded · sha256 verified" });
       }
       if (bare === "/api/v1/telemetry/diagnostics") {
         if (typeof body.diagnostics_enabled === "boolean") {

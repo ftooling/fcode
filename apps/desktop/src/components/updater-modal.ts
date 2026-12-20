@@ -19,12 +19,12 @@ type UpdateCallback = () => Promise<void>;
 let sectionOnCheck: UpdateCallback = async () => {};
 let sectionOnApply: UpdateCallback = async () => {};
 
-const STATUS_LABELS: Record<UpdateStatus["status"], string> = {
-  up_to_date: "Up to date",
-  update_available: "Update available",
-  unavailable: "Unavailable",
-  disabled: "Disabled",
-};
+function statusLabel(status: UpdateStatus["status"]): string {
+  if (status === "up_to_date") return t("updater.upToDate");
+  if (status === "update_available") return t("updater.available");
+  if (status === "disabled") return t("updater.unavailable");
+  return t("updater.unavailable");
+}
 
 function currentStatus(): UpdateStatus {
   return (
@@ -49,11 +49,11 @@ export function renderUpdaterSection(onCheck: UpdateCallback, onApply: UpdateCal
 
 function updaterCardMarkup(status: UpdateStatus): string {
   const current = String(status.current_version || `v${state.version}`);
-  const label = STATUS_LABELS[status.status] ?? status.status;
+  const label = statusLabel(status.status);
   const canApply = status.status === "update_available" && status.update_available;
   const notes = status.notes_summary
     ? escapeHtml(status.notes_summary)
-    : "No release notes are available for this build.";
+    : escapeHtml(t("updater.noNotes"));
   const releaseUrl = status.release_url ? String(status.release_url) : "";
 
   return `<div class="updater-card" data-updater-card>
@@ -62,15 +62,15 @@ function updaterCardMarkup(status: UpdateStatus): string {
       <span class="updater-status status-${escapeHtml(status.status)}">${escapeHtml(label)}</span>
     </div>
     <div class="updater-meta">
-      <span>Running <strong>${escapeHtml(current)}</strong></span>
-      <span>Latest <strong>${escapeHtml(releaseTag(status))}</strong></span>
-      ${status.asset_name ? `<span>Asset <code>${escapeHtml(status.asset_name)}</code></span>` : ""}
+      <span>${escapeHtml(t("updater.running"))} <strong>${escapeHtml(current)}</strong></span>
+      <span>${escapeHtml(t("updater.latest"))} <strong>${escapeHtml(releaseTag(status))}</strong></span>
+      ${status.asset_name ? `<span>${escapeHtml(t("updater.asset"))} <code>${escapeHtml(status.asset_name)}</code></span>` : ""}
     </div>
     <p class="updater-notes">${notes}</p>
-    ${releaseUrl ? `<a class="updater-release" href="${escapeHtml(releaseUrl)}" target="_blank" rel="noopener noreferrer">View release notes ↗</a>` : ""}
+    ${releaseUrl ? `<a class="updater-release" href="${escapeHtml(releaseUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t("updater.viewNotes"))}</a>` : ""}
     <div class="updater-actions">
-      <button type="button" class="ghost-button small" data-update-check>Check Now</button>
-      <button type="button" class="primary-button small" data-update-apply${canApply ? "" : " disabled"}>Download &amp; SHA256 Verify</button>
+      <button type="button" class="ghost-button small" data-update-check>${escapeHtml(t("updater.checkNow"))}</button>
+      <button type="button" class="primary-button small" data-update-apply${canApply ? "" : " disabled"}>${escapeHtml(t("updater.downloadVerify"))}</button>
     </div>
   </div>`;
 }
@@ -97,19 +97,19 @@ export function openUpdaterModal(onCheck: UpdateCallback, onApply: UpdateCallbac
   overlay.className = "onboarding-modal updater-modal";
   overlay.setAttribute("role", "dialog");
   overlay.setAttribute("aria-modal", "true");
-  overlay.setAttribute("aria-label", "Software updates");
+  overlay.setAttribute("aria-label", t("updater.modalTitle"));
 
   const card = document.createElement("div");
   card.className = "onboarding-card";
   overlay.appendChild(card);
   card.innerHTML = `<header class="onboarding-header">
       <div class="onboarding-brand">fcode</div>
-      <h2>Software updates</h2>
-      <p>Check GitHub Releases for a newer build. Downloads are verified against the published SHA256 checksum before use.</p>
+      <h2>${escapeHtml(t("updater.modalTitle"))}</h2>
+      <p>${escapeHtml(t("updater.modalDesc"))}</p>
     </header>
     <section class="onboarding-body" data-updater-body>${updaterCardMarkup(currentStatus())}</section>
     <footer class="onboarding-footer">
-      <span class="import-muted">Checks are opt-in and can be disabled in Settings.</span>
+      <span class="import-muted">${escapeHtml(t("updater.privacyNote"))}</span>
       <button type="button" class="ghost-button small" data-updater-close>${escapeHtml(t("common.close"))}</button>
     </footer>`;
   document.body.appendChild(overlay);

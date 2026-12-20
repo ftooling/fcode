@@ -23,7 +23,7 @@ import { bindGlobalKeymap } from "../shortcuts/keymap";
 import { applyUpdate, fetchEnvironments, fetchUpdateStatus, loadExtensions, loadMemory, loadProvidersManage, loadTelemetrySummary, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, renameSession, resolveApproval, revertEdit, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
 import { collapsedProjects, state, togglePinnedWorkspace } from "../state/store";
 import { PERMISSION_MODES, SETTINGS_SECTIONS, type PermissionMode, type ReasoningEffort, type SettingsSection } from "../state/types";
-import { $, applyTheme, renderArtifactsDrawer, renderChat, renderModeMenu, renderModelButton, renderSidePanel, renderWorkspaceTabs, setInspector, toast } from "./shell-chrome";
+import { $, applyTheme, renderArtifactsDrawer, renderChat, renderModeMenu, renderModelButton, renderSidePanel, renderUpdatePill, renderWorkspaceTabs, setInspector, toast } from "./shell-chrome";
 import { bindComposerEvents } from "./shell-composer";
 import { closeAllFloatingSurfaces, closeFloatingSurface, openFloatingSurface } from "../ui/floating";
 import { mountSearchablePicker } from "../ui/picker";
@@ -40,7 +40,7 @@ function openModeMenu(): void {
   const anchor = $("#permission-pill");
   menu.hidden = false;
   anchor.setAttribute("aria-expanded", "true");
-  openFloatingSurface({ anchor, surface: menu, placement: "bottom-end", margin: 8, onClose: () => { anchor.setAttribute("aria-expanded", "false"); } });
+  openFloatingSurface({ anchor, surface: menu, placement: "bottom-end", margin: 8, onClose: () => { menu.hidden = true; anchor.setAttribute("aria-expanded", "false"); } });
   menu.querySelector<HTMLElement>(".mode-option.active")?.focus();
 }
 function applyPermissionMode(mode: PermissionMode): void {
@@ -90,8 +90,6 @@ function bindRepoPicker(): void {
     if (state.discoveredRepos.length === 0) { openDiff(); return; }
     const menu = $("#repo-menu");
     if (!menu.hidden) { closeFloatingSurface(menu, false); return; }
-    menu.hidden = false;
-    openFloatingSurface({ anchor, surface: menu, placement, margin: 8 });
     const repos = state.discoveredRepos;
     const selected = repos.find((repo) => repo.path === state.selectedRepoPath) ?? repos.find((repo) => repo.is_root) ?? repos[0];
     mountSearchablePicker(menu, {
@@ -114,6 +112,8 @@ function bindRepoPicker(): void {
       },
       onEscape: () => { menu.hidden = true; closeAllFloatingSurfaces(); anchor.focus(); },
     });
+    menu.hidden = false;
+    openFloatingSurface({ anchor, surface: menu, placement, margin: 8, onClose: () => { menu.hidden = true; } });
     menu.querySelector<HTMLInputElement>("[data-picker-search]")?.focus();
   };
   document.querySelector("#branch")?.addEventListener("click", (e) => toggle(e.currentTarget as HTMLElement, "bottom-start"));
@@ -127,21 +127,10 @@ function bindEnvPicker(): void {
   );
   const menu = $("#env-menu");
   const show = (anchor: HTMLElement) => {
-    menu.hidden = false;
     const envs = [...state.discoveredEnvironments];
     if (!envs.some((env) => env.id === "local" || env.kind === "local")) {
       envs.unshift({ id: "local", name: t("env.local"), kind: "local", source: "local" });
     }
-    for (const node of anchors) node.setAttribute("aria-expanded", "true");
-    openFloatingSurface({
-      anchor,
-      surface: menu,
-      placement: "top-start",
-      margin: 8,
-      onClose: () => {
-        for (const node of anchors) node.setAttribute("aria-expanded", "false");
-      },
-    });
     mountSearchablePicker(menu, {
       title: t("env.pickerTitle"),
       searchPlaceholder: "Search environments…",
@@ -151,6 +140,18 @@ function bindEnvPicker(): void {
       }),
       onSelect: (item) => { void selectEnvironment(item.id); menu.hidden = true; closeAllFloatingSurfaces(); },
       onEscape: () => { menu.hidden = true; closeAllFloatingSurfaces(); anchor.focus(); },
+    });
+    menu.hidden = false;
+    for (const node of anchors) node.setAttribute("aria-expanded", "true");
+    openFloatingSurface({
+      anchor,
+      surface: menu,
+      placement: "top-start",
+      margin: 8,
+      onClose: () => {
+        menu.hidden = true;
+        for (const node of anchors) node.setAttribute("aria-expanded", "false");
+      },
     });
     menu.querySelector<HTMLInputElement>("[data-picker-search]")?.focus();
   };
@@ -217,11 +218,10 @@ function bindModelPicker(): void {
 
   button.addEventListener("click", () => {
     if (!menu.hidden) { closeFloatingSurface(menu, false); button.setAttribute("aria-expanded", "false"); return; }
-    menu.hidden = false;
-    button.setAttribute("aria-expanded", "true");
-    openFloatingSurface({ anchor: button, surface: menu, placement: "top-start", margin: 8, onClose: () => button.setAttribute("aria-expanded", "false") });
     list.innerHTML = renderModelMenuMarkup(state);
     search.value = "";
+    button.setAttribute("aria-expanded", "true");
+    openFloatingSurface({ anchor: button, surface: menu, placement: "top-start", margin: 8, maxHeight: 360, onClose: () => { menu.hidden = true; button.setAttribute("aria-expanded", "false"); } });
     search.focus();
   });
   search.addEventListener("input", () => { list.innerHTML = renderModelMenuMarkup(state, search.value); });
@@ -280,9 +280,6 @@ function bindWorkspaceChrome(showShellView: (view: ShellView) => void): void {
   const wsButton = $("#workspace-menu-button");
   const wsMenu = $("#workspace-menu");
   const openWs = () => {
-    wsMenu.hidden = false;
-    wsButton.setAttribute("aria-expanded", "true");
-    openFloatingSurface({ anchor: wsButton, surface: wsMenu, placement: "bottom-start", margin: 8, onClose: () => wsButton.setAttribute("aria-expanded", "false") });
     mountSearchablePicker(wsMenu, {
       title: t("workspace.switcher.title"),
       searchPlaceholder: t("workspace.switcher.search") || "Search workspaces…",
@@ -302,6 +299,9 @@ function bindWorkspaceChrome(showShellView: (view: ShellView) => void): void {
       onSelect: (item) => { wsMenu.hidden = true; closeAllFloatingSurfaces(); void openWorkspace(item.id); },
       onEscape: () => { wsMenu.hidden = true; closeAllFloatingSurfaces(); wsButton.focus(); },
     });
+    wsMenu.hidden = false;
+    wsButton.setAttribute("aria-expanded", "true");
+    openFloatingSurface({ anchor: wsButton, surface: wsMenu, placement: "bottom-start", margin: 8, maxHeight: 360, onClose: () => { wsMenu.hidden = true; wsButton.setAttribute("aria-expanded", "false"); } });
     wsMenu.querySelector<HTMLInputElement>("[data-picker-search]")?.focus();
   };
   wsButton.addEventListener("click", () => { if (wsMenu.hidden) openWs(); else closeFloatingSurface(wsMenu, false); });
@@ -435,6 +435,25 @@ function bindInspectorChrome(): void {
   });
 }
 function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
+  const updatePill = document.querySelector<HTMLButtonElement>("#update-pill");
+  updatePill?.addEventListener("click", async () => {
+    if (state.updateReady) {
+      const staged = state.updateStagedPath;
+      if (staged) {
+        try {
+          const { installStagedUpdate } = await import("../api/client");
+          const installed = await installStagedUpdate(staged);
+          if (installed) toast(t("updater.installing"));
+          else toast(t("updater.installerOpened"));
+        } catch (error) {
+          toast(`update install failed: ${String(error)}`);
+        }
+      }
+      return;
+    }
+    await applyUpdate();
+    renderUpdatePill();
+  });
   $("#sidebar-toggle").addEventListener("click", toggleSidebar);
   $("#reasoning-pill").addEventListener("click", cycleReasoning);
   $("#theme-toggle").addEventListener("click", () => {

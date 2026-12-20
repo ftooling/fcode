@@ -95,7 +95,8 @@
 .slash-menu {
   max-width: 880px; margin: 0 auto 5px;
   border: 1px solid var(--hairline-strong); border-radius: var(--radius);
-  background: var(--elevated); box-shadow: var(--shadow); overflow: hidden; max-height: 260px; overflow-y: auto;
+  background: var(--elevated); box-shadow: var(--shadow); overflow: hidden; max-height: 300px; overflow-y: auto;
+  overscroll-behavior: contain; scrollbar-width: thin;
 }
 .slash-item { display: flex; align-items: baseline; gap: 9px; width: 100%; min-height: 30px; padding: 6px 11px; text-align: left; border-bottom: 1px solid var(--hairline); }
 .slash-item:last-child { border-bottom: 0; }

@@ -95,7 +95,7 @@ function positionMenu(anchor: HTMLTextAreaElement, menu: HTMLElement, existing: 
     existing.reposition();
     return existing;
   }
-  return openFloatingSurface({ anchor, surface: menu, placement: "top-start", margin: 8, offset: 8, onClose: () => { menu.hidden = true; } });
+  return openFloatingSurface({ anchor, surface: menu, placement: "top-start", margin: 8, offset: 8, maxHeight: 300, onClose: () => { menu.hidden = true; } });
 }
 
 export function resetSlashIndex(): void {
@@ -191,7 +191,7 @@ export function updateMentionMenu(): void {
       updateMentionMenu();
     });
   }
-  const matches = fuzzyMatchFiles(state.workspaceFiles, needle, 12);
+  const matches = fuzzyMatchFiles(state.workspaceFiles, needle, 100);
   mentionIndex = Math.min(mentionIndex, Math.max(0, matches.length - 1));
   if (matches.length === 0) {
     menu.innerHTML = `<div class="mention-empty">${escapeHtml(state.workspaceFiles.length === 0 ? t("composer.mentionLoading") : t("composer.mentionEmpty"))}</div>`;

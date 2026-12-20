@@ -27,6 +27,8 @@ export interface UiRenderHooks {
   openRenameSession?: () => void;
   /** Switch the central AppShell view from state actions (session/project open). */
   showShellView?: (view: ShellView) => void;
+  /** Re-render the top-right update pill after update status changes. */
+  renderUpdatePill?: () => void;
 }
 
 /** Live binding: reassigned once by `registerActionHooks` during boot. */

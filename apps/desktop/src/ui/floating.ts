@@ -145,6 +145,8 @@ export interface FloatingSurfaceOptions {
   placement?: Placement;
   offset?: number;
   margin?: number;
+  /** Optional cap for scrollable surfaces such as pickers and mention lists. */
+  maxHeight?: number;
   onClose?: () => void;
 }
 
@@ -189,11 +191,14 @@ export class FloatingController {
   readonly placement: Placement;
   readonly offset: number;
   readonly margin: number;
+  readonly maxHeight?: number;
   readonly onClose?: () => void;
 
   private opened = false;
   private doc?: Document;
   private win?: Window;
+  private resizeObserver?: ResizeObserver;
+  private rafId: number | null = null;
 
   constructor(options: FloatingSurfaceOptions) {
     this.anchor = options.anchor;
@@ -201,6 +206,9 @@ export class FloatingController {
     this.placement = normalizePlacement(options.placement);
     this.offset = Math.max(0, options.offset ?? DEFAULT_OFFSET);
     this.margin = Math.max(0, options.margin ?? DEFAULT_MARGIN);
+    this.maxHeight = options.maxHeight === undefined
+      ? undefined
+      : Math.max(0, options.maxHeight);
     this.onClose = options.onClose;
   }
 
@@ -224,7 +232,12 @@ export class FloatingController {
 
     this.surface.hidden = false;
     this.surface.removeAttribute("aria-hidden");
+    // Measure the fully populated surface before revealing it so async or
+    // first-click content can never be clipped off-screen.
+    this.surface.style.visibility = "hidden";
     this.reposition();
+    this.surface.style.visibility = "visible";
+    this.observeContent();
 
     doc.addEventListener("keydown", this.handleKeyDown, true);
     doc.addEventListener("mousedown", this.handleOutsidePointer, true);
@@ -253,11 +266,56 @@ export class FloatingController {
       this.win.removeEventListener("scroll", this.handleViewportChange, true);
     }
 
+    this.disconnectContentObserver();
     activeControllers.delete(this);
     this.surface.hidden = true;
+    this.surface.style.visibility = "";
 
     if (restoreFocus) focusElement(this.anchor);
     this.onClose?.();
+  }
+
+  private observeContent(): void {
+    this.disconnectContentObserver();
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver(() => this.scheduleReposition());
+      this.resizeObserver.observe(this.surface);
+      const first = this.surface.firstElementChild;
+      if (first) this.resizeObserver.observe(first);
+    }
+    const win = this.win;
+    if (win && typeof win.requestAnimationFrame === "function") {
+      this.rafId = win.requestAnimationFrame(() => {
+        this.rafId = null;
+        if (this.opened) this.reposition();
+      });
+    }
+  }
+
+  private disconnectContentObserver(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = undefined;
+    if (this.rafId !== null && this.win) {
+      try {
+        this.win.cancelAnimationFrame(this.rafId);
+      } catch {
+        // Older engines may not expose cancelAnimationFrame.
+      }
+      this.rafId = null;
+    }
+  }
+
+  private scheduleReposition(): void {
+    if (!this.opened || this.rafId !== null) return;
+    const win = this.win;
+    if (!win || typeof win.requestAnimationFrame !== "function") {
+      this.reposition();
+      return;
+    }
+    this.rafId = win.requestAnimationFrame(() => {
+      this.rafId = null;
+      if (this.opened) this.reposition();
+    });
   }
 
   reposition(): void {
@@ -268,6 +326,7 @@ export class FloatingController {
     const surface = this.surface;
     const style = surface.style;
     const viewport = readViewport(doc);
+    const previousScrollTop = surface.scrollTop;
 
     // Measure in fixed viewport coordinates before final placement so CSS
     // ancestor padding/width constraints never skew the box size.
@@ -282,7 +341,8 @@ export class FloatingController {
 
     const rect = surface.getBoundingClientRect();
     const width = rect.width || surface.offsetWidth || 0;
-    const height = rect.height || surface.offsetHeight || 0;
+    const rawHeight = rect.height || surface.offsetHeight || 0;
+    const height = this.maxHeight === undefined ? rawHeight : Math.min(rawHeight, this.maxHeight);
 
     const geometry = computeFloatingGeometry(
       this.anchor.getBoundingClientRect(),
@@ -290,6 +350,9 @@ export class FloatingController {
       viewport,
       { placement: this.placement, offset: this.offset, margin: this.margin },
     );
+    if (this.maxHeight !== undefined) {
+      geometry.maxHeight = Math.min(geometry.maxHeight, this.maxHeight);
+    }
 
     style.left = `${geometry.left}px`;
     style.top = `${geometry.top}px`;
@@ -298,6 +361,9 @@ export class FloatingController {
     style.overflowY = "auto";
     style.zIndex = "var(--z-popover, 200)";
     surface.dataset.placement = geometry.placement;
+    if (surface.scrollTop !== previousScrollTop) {
+      surface.scrollTop = previousScrollTop;
+    }
   }
 
   destroy(): void {
@@ -319,8 +385,13 @@ export class FloatingController {
     this.close(false);
   };
 
-  private handleViewportChange = (): void => {
-    if (this.opened) this.reposition();
+  private handleViewportChange = (event?: Event): void => {
+    if (!this.opened) return;
+    if (event?.type === "scroll") {
+      const target = event.target as Node | null;
+      if (target && (target === this.surface || this.surface.contains(target))) return;
+    }
+    this.reposition();
   };
 }
 

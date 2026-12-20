@@ -169,6 +169,7 @@ export function applyLocaleToChrome(): void {
   }
   const hint = document.querySelector<HTMLElement>(".composer-hints .hint");
   if (hint) hint.textContent = t("composer.hintLine");
+  renderUpdatePill();
 }
 
 export function setInspector(open: boolean): void {
@@ -192,6 +193,32 @@ export function renderWorkspaceTabs(): void {
     return `<button class="workspace-tab ${e.path === state.cwd ? "active" : ""}" data-workspace="${escapeHtml(e.path)}" title="${escapeHtml(displayPath)}" aria-label="${escapeHtml(label)}">${escapeHtml(e.name)}</button>`;
   }).join("");
 }
+/** Render the localized top-right update pill when a newer release exists. */
+export function renderUpdatePill(): void {
+  const pill = document.querySelector<HTMLButtonElement>("#update-pill");
+  const label = document.querySelector<HTMLElement>("#update-pill-label");
+  if (!pill || !label) return;
+  const status = state.updateStatus;
+  const available = Boolean(status && status.status === "update_available" && status.update_available);
+  if (!available) {
+    pill.hidden = true;
+    label.textContent = "";
+    pill.removeAttribute("title");
+    return;
+  }
+  const rawVersion = status?.latest_version ? String(status.latest_version) : "";
+  const version = rawVersion ? (rawVersion.startsWith("v") ? rawVersion : `v${rawVersion}`) : "v?";
+  const text = state.updateReady
+    ? t("updater.pillRestart")
+    : t("updater.pillAvailable", { version });
+  pill.hidden = false;
+  pill.dataset.updateVersion = version;
+  pill.dataset.updateReady = String(state.updateReady);
+  label.textContent = text;
+  pill.title = text;
+  pill.setAttribute("aria-label", text);
+}
+
 export function renderModelButton(): void {
   const model = state.model || t("chrome.chooseModel");
   const label = $("#model-button-label");
@@ -512,6 +539,7 @@ export function renderChat(): void {
   const prompt = q<HTMLTextAreaElement>("#prompt");
   if (prompt) prompt.placeholder = composerPlaceholder();
   $("#approval-indicator").hidden = state.approval?.state !== "pending";
+  renderUpdatePill();
   renderModelButton();
   const attHtml = renderAttachmentsMarkup(state);
   const attEl = $("#attachments");

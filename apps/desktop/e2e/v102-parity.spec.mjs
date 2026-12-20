@@ -165,16 +165,152 @@ test("WSL environment badge renders in full without truncation or hover-action c
     const badgeEl = element.querySelector(".env-badge");
     const countEl = element.querySelector(".tree-count");
     const actions = element.querySelector(".project-row-actions");
+    const head = element.querySelector(".project-node-head");
     const rect = (el) => el.getBoundingClientRect();
     return {
       badge: rect(badgeEl).toJSON(),
       count: rect(countEl).toJSON(),
       actions: rect(actions).toJSON(),
+      head: rect(head).toJSON(),
       badgeClipped: badgeEl.scrollWidth > badgeEl.clientWidth + 1,
     };
   });
   expect(afterHover.badgeClipped).toBe(false);
-  expect(afterHover.actions.left).toBeGreaterThanOrEqual(afterHover.count.right - 1);
+  expect(afterHover.count.width).toBe(0);
+  expect(afterHover.actions.left).toBeGreaterThanOrEqual(afterHover.badge.right - 1);
+  expect(afterHover.actions.right).toBeLessThanOrEqual(afterHover.head.right + 1);
+});
+
+test("project hover actions stay strictly inside the row pill and sidebar border", async ({ page }) => {
+  await page.setViewportSize({ width: 1120, height: 760 });
+  await open(page, "wsl", true);
+  const node = page.locator("#project-tree [data-project-node*='fcode-dev']");
+  await expect(node).toBeVisible();
+  await expect(node.locator(".env-badge")).toHaveText("WSL · fcode-dev");
+  await node.hover();
+  await expect(node.locator("[data-project-new-session]")).toBeVisible();
+  await expect(node.locator("[data-project-menu]")).toBeVisible();
+  const geometry = await node.evaluate((element) => {
+    const rect = (el) => el.getBoundingClientRect();
+    const row = element.querySelector(".project-row");
+    const plus = element.querySelector("[data-project-new-session]");
+    const more = element.querySelector("[data-project-menu]");
+    const sidebar = document.querySelector("#sidebar");
+    return {
+      row: rect(row).toJSON(),
+      plus: rect(plus).toJSON(),
+      more: rect(more).toJSON(),
+      sidebar: rect(sidebar).toJSON(),
+      overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    };
+  });
+  expect(geometry.plus.right).toBeLessThanOrEqual(geometry.row.right + 1);
+  expect(geometry.more.right).toBeLessThanOrEqual(geometry.row.right + 1);
+  expect(geometry.more.right).toBeLessThanOrEqual(geometry.sidebar.right - 4 + 1);
+  expect(geometry.row.right).toBeLessThanOrEqual(geometry.sidebar.right - 4 + 1);
+  expect(geometry.overflowX).toBeLessThanOrEqual(0);
+});
+
+test("first click opens every floating picker fully inside the viewport bounds", async ({ page }) => {
+  await page.setViewportSize({ width: 1120, height: 760 });
+  const pickers = [
+    { selector: "#model-button", surface: "#model-menu", label: "model-menu" },
+    { selector: "#environment-pill", surface: "#env-menu", label: "env-menu" },
+    { selector: "#permission-pill", surface: "#mode-menu", label: "mode-menu" },
+    { selector: "#deck-branch", surface: "#repo-menu", label: "repo-menu" },
+  ];
+  for (const picker of pickers) {
+    await open(page, "multirepo", true);
+    await page.click(picker.selector);
+    const surface = page.locator(picker.surface);
+    await expect(surface, `${picker.label} visible on first click`).toBeVisible();
+    const rect = await surface.evaluate((node) => {
+      const r = node.getBoundingClientRect();
+      return {
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        visibility: getComputedStyle(node).visibility,
+      };
+    });
+    expect(rect.visibility, `${picker.label} revealed only after clamp`).toBe("visible");
+    expect(rect.left, `${picker.label} left >= 8`).toBeGreaterThanOrEqual(8 - 1);
+    expect(rect.top, `${picker.label} top >= 8`).toBeGreaterThanOrEqual(8 - 1);
+    expect(rect.right, `${picker.label} right <= innerWidth - 8`).toBeLessThanOrEqual(rect.innerWidth - 8 + 1);
+    expect(rect.bottom, `${picker.label} bottom <= innerHeight - 8`).toBeLessThanOrEqual(rect.innerHeight - 8 + 1);
+  }
+
+  await open(page, "multirepo", true);
+  await page.locator("#project-tree [data-tree-project='/workspace/fcode']").click({ button: "right" });
+  await expectMenuInViewport(page);
+});
+
+test("mention picker scrolls with wheel and ArrowDown through more than 15 git files", async ({ page }) => {
+  await open(page, "slow", false);
+  const prompt = page.locator("#prompt");
+  await prompt.click();
+  await prompt.type("@");
+  const menu = page.locator("#mention-menu");
+  await expect(menu).toBeVisible();
+  await expect(menu.locator("[data-mention-file]")).toHaveCount(30);
+  const metrics = await menu.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return {
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+      maxHeight: Number.parseFloat(style.maxHeight || "0"),
+      overflowY: style.overflowY,
+    };
+  });
+  expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight);
+  expect(metrics.maxHeight).toBeGreaterThan(120);
+  expect(metrics.maxHeight).toBeLessThanOrEqual(320);
+  expect(metrics.overflowY).toBe("auto");
+
+  await menu.hover();
+  await page.mouse.wheel(0, 240);
+  await expect.poll(() => menu.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+
+  await menu.evaluate((el) => { el.scrollTop = 0; });
+  await prompt.focus();
+  for (let index = 0; index < 16; index += 1) {
+    await page.keyboard.press("ArrowDown");
+  }
+  const active = await menu.evaluate((el) => {
+    const activeItem = el.querySelector(".mention-item.active");
+    const r = activeItem.getBoundingClientRect();
+    const m = el.getBoundingClientRect();
+    return { top: r.top, bottom: r.bottom, menuTop: m.top, menuBottom: m.bottom, scrollTop: el.scrollTop };
+  });
+  expect(active.scrollTop).toBeGreaterThan(0);
+  expect(active.top).toBeGreaterThanOrEqual(active.menuTop - 1);
+  expect(active.bottom).toBeLessThanOrEqual(active.menuBottom + 1);
+});
+
+test("top-right update pill surfaces available release, localizes, and stages verified update", async ({ page }) => {
+  await open(page, "update", true);
+  const pill = page.locator("#update-pill");
+  await expect(pill).toBeVisible();
+  await expect(pill).toContainText("Update to v1.5.0");
+  await expect(pill).toHaveAttribute("aria-label", "Update to v1.5.0");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+  const box = await pill.boundingBox();
+  const viewport = page.viewportSize();
+  expect(box).not.toBeNull();
+  expect(box.x + box.width).toBeLessThanOrEqual(viewport.width - 8);
+
+  await page.click("#side-tabs [data-tab='settings']");
+  await page.locator("[data-set-locale='tr']").click();
+  await page.click("#side-tabs [data-tab='sessions']");
+  await expect(pill).toBeVisible();
+  await expect(pill).toContainText("v1.5.0 sürümüne güncelle");
+  await pill.click();
+  await expect(page.locator("#toast")).toContainText("sha256 verified");
+  await expect(pill).toContainText("Güncellemek için yeniden başlat");
+  expect(await page.evaluate(() => Number(window.__FCODE_UPDATE_APPLIES ?? 0))).toBeGreaterThanOrEqual(1);
 });
 
 test("session context menu supports rename, copy, fork, export, and safe delete", async ({ page }) => {
@@ -360,8 +496,8 @@ test("composer @ mentions use the git file index, fuzzy picker, chips, and send 
   await prompt.type("@");
   const menu = page.locator("#mention-menu");
   await expect(menu).toBeVisible();
-  await expect(menu.locator("[data-mention-file]")).toHaveCount(10);
-  await prompt.type("cmps");
+  await expect(menu.locator("[data-mention-file]")).toHaveCount(30);
+  await prompt.type("shcmps");
   await expect(menu.locator(".mention-item").first()).toHaveAttribute("data-mention-file", "apps/desktop/src/components/shell-composer.ts");
   await expect(menu.locator("mark").first()).toBeVisible();
   await page.keyboard.press("Tab");

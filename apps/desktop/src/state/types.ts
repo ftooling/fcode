@@ -294,6 +294,10 @@ export interface UiState {
   updateCheckEnabled: boolean;
   onboardingCompleted: boolean;
   updateStatus: UpdateStatus | null;
+  /** True once the verified update asset is staged and ready to install. */
+  updateReady: boolean;
+  /** Local path of the staged verified update asset. */
+  updateStagedPath: string;
   discoveredRepos: DiscoveredRepo[];
   selectedRepoPath: string | null;
   discoveredEnvironments: DiscoveredEnvironment[];

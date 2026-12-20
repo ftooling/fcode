@@ -202,6 +202,7 @@ export async function fetchUpdateStatus(refresh = false): Promise<void> {
   try {
     const res = await apiGet<Json>(`/api/v1/update/status${refresh ? "?refresh=1" : ""}`);
     state.updateStatus = (res.update ?? res) as UpdateStatus;
+    hooks.renderUpdatePill?.();
     if (state.sideTab === "settings") hooks.renderSidePanel();
     if (state.settingsHubOpen && state.settingsSection === "updates") hooks.openSettingsHub();
   } catch {
@@ -212,8 +213,16 @@ export async function fetchUpdateStatus(refresh = false): Promise<void> {
 export async function applyUpdate(): Promise<void> {
   try {
     const res = await apiPost<Json>("/api/v1/update/apply", {});
-    if (res.ok === false) hooks.toast(`update failed: ${String(res.error ?? "unknown")}`);
-    else hooks.toast(String(res.message ?? "update downloaded · sha256 verified"));
+    if (res.ok === false) {
+      state.updateReady = false;
+      state.updateStagedPath = "";
+      hooks.toast(`update failed: ${String(res.error ?? "unknown")}`);
+    } else {
+      state.updateReady = true;
+      state.updateStagedPath = String(res.path ?? "");
+      hooks.toast(String(res.message ?? "update downloaded · sha256 verified"));
+    }
+    hooks.renderUpdatePill?.();
     await fetchUpdateStatus(true);
   } catch (error) {
     hooks.toast(`update failed: ${String(error)}`);

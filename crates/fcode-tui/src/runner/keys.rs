@@ -115,6 +115,12 @@ pub(super) fn handle_key(
                 KeyCode::Down => {
                     state.selection = (state.selection + 1).min(matches.len().saturating_sub(1));
                 }
+                KeyCode::PageDown => {
+                    state.selection = (state.selection + 10).min(matches.len().saturating_sub(1));
+                }
+                KeyCode::PageUp => {
+                    state.selection = state.selection.saturating_sub(10);
+                }
                 KeyCode::Backspace => {
                     state.backspace();
                     state.selection = 0;
@@ -500,7 +506,7 @@ pub(super) fn handle_key(
             let query = fcode_tui::app::mentions::mention_query(&state.input, state.cursor)
                 .unwrap_or_default();
             let matches =
-                fcode_tui::app::mentions::fuzzy_match_files(&state.mention_files, &query, 60);
+                fcode_tui::app::mentions::fuzzy_match_files(&state.mention_files, &query, 200);
             match key.code {
                 KeyCode::Esc => {
                     state.mode = Mode::Chat;

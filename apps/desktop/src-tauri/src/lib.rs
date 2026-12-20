@@ -1585,6 +1585,58 @@ fn open_project_terminal(
     Ok(dir.display().to_string())
 }
 
+/// Launch a SHA256-verified update asset staged by the daemon inside the
+/// fixed data-directory `updates/` folder. Rejects any path outside that
+/// folder so a compromised renderer cannot execute arbitrary files.
+#[tauri::command]
+#[specta::specta]
+fn install_staged_update(path: String) -> Result<String, String> {
+    let candidate = dunce::canonicalize(path.trim())
+        .map_err(|error| format!("staged update is not accessible: {error}"))?;
+    if !candidate.is_file() {
+        return Err("staged update must be a file".to_string());
+    }
+    let mut staging_roots = vec![data_dir().join("updates")];
+    // The standalone daemon historically stages under the home data folder;
+    // accept that fixed user-owned location as well as the desktop data dir.
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        staging_roots.push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("fcode")
+                .join("updates"),
+        );
+    }
+    let inside_staging = staging_roots.iter().any(|staging| {
+        dunce::canonicalize(staging)
+            .is_ok_and(|root| candidate.starts_with(&root))
+    });
+    if !inside_staging {
+        return Err("staged update must be a file inside the update staging folder".to_string());
+    }
+    #[cfg(windows)]
+    {
+        let extension = candidate
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if extension != "exe" {
+            return Err("Windows staged updates must be an .exe installer".to_string());
+        }
+        std::process::Command::new(&candidate)
+            .arg("/S")
+            .spawn()
+            .map_err(|error| format!("cannot launch update installer: {error}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        open_path_in_os(&candidate)?;
+    }
+    Ok(candidate.display().to_string())
+}
+
 fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
@@ -1607,7 +1659,8 @@ fn specta_builder() -> Builder<tauri::Wry> {
             read_image_path,
             open_config_path,
             open_project_folder,
-            open_project_terminal
+            open_project_terminal,
+            install_staged_update
         ])
         .events(collect_events![PtyOutput])
 }

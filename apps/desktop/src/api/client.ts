@@ -119,6 +119,11 @@ export async function openProjectTerminal(path: string): Promise<string> {
   return unwrap(await commands.openProjectTerminal(path));
 }
 
+export async function installStagedUpdate(path: string): Promise<string> {
+  if (!isTauri()) return "";
+  return unwrap(await commands.installStagedUpdate(path));
+}
+
 export async function fetchWorkspaceInfo(): Promise<Json> {
   if (isTauri()) {
     return JSON.parse(unwrap(await commands.workspaceInfo())) as Json;

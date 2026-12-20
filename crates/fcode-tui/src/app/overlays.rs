@@ -396,7 +396,7 @@ impl AppState {
     pub fn render_mentions(&self, area: Rect, buffer: &mut Buffer) {
         let is_tr = matches!(self.locale, crate::i18n::Locale::Tr);
         let query = super::mentions::mention_query(&self.input, self.cursor).unwrap_or_default();
-        let matches = super::mentions::fuzzy_match_files(&self.mention_files, &query, 60);
+        let matches = super::mentions::fuzzy_match_files(&self.mention_files, &query, 200);
         let height = u16::try_from(matches.len().min(12) + 3)
             .unwrap_or(14)
             .clamp(5, 15);

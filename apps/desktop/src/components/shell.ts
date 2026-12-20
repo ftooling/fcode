@@ -12,6 +12,7 @@ export {
   renderWorkspaceTabs,
   renderModelButton,
   renderModeMenu,
+  renderUpdatePill,
   renderArtifactsDrawer,
   renderChat,
   renderSidePanel,

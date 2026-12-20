@@ -158,6 +158,8 @@ export const state: UiState = {
   updateCheckEnabled: true,
   onboardingCompleted: localStorage.getItem("fcode-onboarding-done") === "1",
   updateStatus: null,
+  updateReady: false,
+  updateStagedPath: "",
   discoveredRepos: [],
   selectedRepoPath: null,
   discoveredEnvironments: [],
