@@ -102,8 +102,11 @@ function Verify-ReleaseAsset([string]$Version, [string]$FileName, [string]$Desti
   $expected = $null
   foreach ($line in Get-Content $sumsPath) {
     $parts = $line.Trim() -split '\s+', 2
-    if ($parts.Count -eq 2 -and ($parts[1].TrimStart('*') -eq $FileName)) {
-      $expected = $parts[0].ToLowerInvariant()
+    if ($parts.Count -eq 2) {
+      $entryName = ($parts[1].Trim().TrimStart('*')) -replace '^\./', ''
+      if ($entryName -eq $FileName) {
+        $expected = $parts[0].ToLowerInvariant()
+      }
     }
   }
   if (-not $expected) { Fail "$FileName missing from v$Version SHA256SUMS.txt" }
