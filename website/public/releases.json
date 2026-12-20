@@ -1,4 +1,13 @@
 {
   "schema_version": 1,
-  "releases": []
+  "releases": [
+    {
+      "tag": "v1.0.2",
+      "version": "1.0.2",
+      "name": "fcode v1.0.2",
+      "published_at": "2026-12-20T00:00:00Z",
+      "url": "https://github.com/ftooling/fcode/releases/tag/v1.0.2",
+      "notes": "<!-- Release notes generated using configuration in .github/release.yml at v1.0.2 -->\n\n## What's Changed\n### Other Changes\n* feat: v1.0.2 polish (session titles, models, MCP/raw config, plugins/skills, benchmarks, website E2E) by @furkankoykiran in https://github.com/ftooling/fcode/pull/17\n\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.1...v1.0.2"
+    }
+  ]
 }

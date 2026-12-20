@@ -58,7 +58,8 @@ function parseChecksums(artifactsDir) {
     .map((line) => {
       const match = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
       if (!match) return null;
-      return { hash: match[1].toLowerCase(), name: match[2].trim() };
+      const name = match[2].trim().replace(/^\.\//, "");
+      return { hash: match[1].toLowerCase(), name };
     })
     .filter(Boolean);
 }
