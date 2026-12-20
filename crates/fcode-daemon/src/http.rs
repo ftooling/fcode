@@ -400,6 +400,10 @@ async fn create_session(
     if let Some(env_id) = environment_id.as_deref() {
         state.environments.bind_session(started.summary.id, env_id);
     }
+    let env_key = environment_id.as_deref().unwrap_or("local");
+    if let Ok(scope) = crate::dispatcher::workspace_scope(env_key, &started.summary.cwd) {
+        state.authorize_workspace(env_key, &scope);
+    }
     Ok(Json(json!({
         "session": started.summary,
         "turnId": started.turn_id,

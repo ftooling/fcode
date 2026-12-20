@@ -64,7 +64,7 @@ export function renderBrandLockup(product = "fcode"): string {
     <img src="${brand.markLight}" alt="" class="brand-mark brand-light-only" data-brand="product-mark-light" width="26" height="26" />
     <div class="brand-copy">
       <span class="brand-line">
-        <span class="brand-name wordmark" id="wordmark" role="img" tabindex="0" aria-label="${brand.name}" data-formal="${WORDMARK.formal}" data-playful="${WORDMARK.playful}">${renderWordmarkMarkup()}</span>
+        <span class="brand-name wordmark" id="wordmark" role="button" tabindex="0" aria-pressed="false" aria-label="${brand.name}" data-formal="${WORDMARK.formal}" data-playful="${WORDMARK.playful}">${renderWordmarkMarkup()}</span>
       </span>
       <span class="brand-tag">${brand.tagline}</span>
     </div>`;

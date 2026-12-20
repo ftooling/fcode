@@ -20,7 +20,8 @@ function toggle(): void {
   <span
     class="brand-wordmark wordmark"
     :class="{ 'is-revealed': revealed }"
-    role="img"
+    role="button"
+    :aria-pressed="String(revealed)"
     :aria-label="formal"
     tabindex="0"
     @click="toggle"

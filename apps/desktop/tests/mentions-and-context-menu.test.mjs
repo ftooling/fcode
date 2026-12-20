@@ -91,6 +91,14 @@ test("parseMentionPaths resolves escaped-space tokens and ignores unknown files"
   assert.equal(mentions.mentionToken("docs/My Guide.md"), "@docs/My\\ Guide.md");
 });
 
+test("mentionToken escapes @ in filenames so tokens round-trip", () => {
+  const list = ["src/email@handler.ts"];
+  const token = mentions.mentionToken("src/email@handler.ts");
+  assert.equal(token, "@src/email\\@handler.ts");
+  assert.deepEqual(mentions.parseMentionPaths(`read ${token}`, list), ["src/email@handler.ts"]);
+  assert.deepEqual(mentions.parseMentionPaths("mail user@comp", list), []);
+});
+
 function setupDom() {
   const dom = new JSDOM("<!doctype html><html><body><button id='anchor'>anchor</button></body></html>", {
     url: "http://localhost/",

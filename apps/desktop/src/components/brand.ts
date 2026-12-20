@@ -45,6 +45,8 @@ function paintStatic(): void {
     if (!target) continue;
     ensureMarkup(target);
     bindReveal(target);
+    target.setAttribute("role", "button");
+    if (target.getAttribute?.("aria-pressed") !== "true") target.setAttribute("aria-pressed", "false");
     target.setAttribute("aria-label", target.dataset.formal || "fcode");
     target.dataset.wordmark = target.dataset.formal || "fcode";
   }

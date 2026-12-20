@@ -160,9 +160,10 @@ const body = renderBody(args, autoNotes, checksums);
 
 if (args.dryRun) {
   process.stdout.write(body);
+  const dryRunSuffix = `.dry-run-${process.pid}-${Date.now()}`;
   if (args.changelog) {
     mkdirSync(dirname(resolve(args.changelog)), { recursive: true });
-    const tmp = `${args.changelog}.dry-run`;
+    const tmp = `${args.changelog}${dryRunSuffix}`;
     writeFileSync(tmp, existsSync(args.changelog) ? readFileSync(args.changelog, "utf8") : "# Changelog\n");
     const changed = updateChangelog(tmp, args, autoNotes);
     console.error(`DRY_RUN: changelog would ${changed ? "change" : "stay unchanged"} (${tmp})`);
@@ -170,7 +171,7 @@ if (args.dryRun) {
   }
   if (args.feed) {
     mkdirSync(dirname(resolve(args.feed)), { recursive: true });
-    const tmp = `${args.feed}.dry-run`;
+    const tmp = `${args.feed}${dryRunSuffix}`;
     if (existsSync(args.feed)) writeFileSync(tmp, readFileSync(args.feed, "utf8"));
     else writeFileSync(tmp, `${JSON.stringify({ schema_version: 1, releases: [] }, null, 2)}\n`);
     const changed = updateFeed(tmp, args, autoNotes);

@@ -99,9 +99,12 @@ pub fn mention_query(input: &str, cursor_chars: usize) -> Option<String> {
         .rsplit(|ch: char| ch.is_whitespace())
         .next()
         .unwrap_or("");
-    token
-        .strip_prefix('@')
-        .map(|query| query.replace("\\.", ".").replace("\\ ", " "))
+    token.strip_prefix('@').map(|query| {
+        query
+            .replace("\\@", "@")
+            .replace("\\.", ".")
+            .replace("\\ ", " ")
+    })
 }
 
 /// Replace the active `@query` token with the chosen file mention.
@@ -117,7 +120,10 @@ pub fn apply_mention(input: &str, cursor_chars: usize, file: &str) -> (String, u
         .find(|(_, ch)| ch.is_whitespace())
         .map_or(0, |(index, ch)| index + ch.len_utf8());
     let prefix = &before[..token_start];
-    let escaped = file.replace('\\', "\\\\").replace(' ', "\\ ");
+    let escaped = file
+        .replace('\\', "\\\\")
+        .replace(' ', "\\ ")
+        .replace('@', "\\@");
     let replaced = format!("{prefix}@{escaped} ");
     let cursor_chars = replaced.chars().count();
     (format!("{replaced}{after}"), cursor_chars)
@@ -136,7 +142,10 @@ pub fn parse_mention_paths(text: &str, files: &[String]) -> Vec<String> {
         let Some(raw) = token.strip_prefix('@') else {
             continue;
         };
-        let path = raw.replace("\\.", ".").replace("\\ ", " ");
+        let path = raw
+            .replace("\\@", "@")
+            .replace("\\.", ".")
+            .replace("\\ ", " ");
         if known.contains(path.as_str()) && seen.insert(path.clone()) {
             out.push(path);
         }
@@ -188,5 +197,18 @@ mod tests {
             parse_mention_paths(text, &files()),
             vec!["src/main.rs".to_string()]
         );
+    }
+
+    #[test]
+    fn mention_tokens_escape_at_and_reject_mid_word_at() {
+        let input = "check @comp";
+        let cursor = input.chars().count();
+        let (next, _) = apply_mention(input, cursor, "src/email@handler.rs");
+        assert_eq!(next, "check @src/email\\@handler.rs ");
+        assert_eq!(
+            parse_mention_paths(&next, &["src/email@handler.rs".to_string()]),
+            vec!["src/email@handler.rs".to_string()]
+        );
+        assert!(mention_query("mail user@comp", 14).is_none());
     }
 }

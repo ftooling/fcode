@@ -439,3 +439,72 @@ async fn raw_config_mcp_rejects_ssrf_and_restricts_file_mode() {
         assert_eq!(mode & 0o077, 0, "mcp.json must not be group/world readable");
     }
 }
+
+#[tokio::test]
+async fn workspace_files_require_explicit_authorization() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    std::fs::write(workspace.join("README.md"), "hello").expect("write file");
+    let app = test_app(dir.path());
+
+    let missing_cwd = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/files?environment_id=local")
+                .header("host", "127.0.0.1:8899")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("files without cwd");
+    assert_eq!(missing_cwd.status(), StatusCode::BAD_REQUEST);
+
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/files?cwd={}&environment_id=local",
+                workspace.display()
+            ))
+            .header("host", "127.0.0.1:8899")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .expect("files without authorization");
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let authorized = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/workspaces/authorize")
+                .header("host", "127.0.0.1:8899")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"cwd": workspace.display().to_string(), "environment_id": "local"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("authorize workspace");
+    assert_eq!(authorized.status(), StatusCode::OK);
+
+    let listed = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/files?cwd={}&environment_id=local",
+                workspace.display()
+            ))
+            .header("host", "127.0.0.1:8899")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .expect("files after authorization");
+    assert_eq!(listed.status(), StatusCode::OK);
+    let body = read_json(listed).await;
+    assert_eq!(body["files"], json!(["README.md"]));
+}

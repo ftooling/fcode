@@ -301,9 +301,15 @@ export async function loadWorkspaceFiles(): Promise<void> {
     state.workspaceFiles = [];
     return;
   }
+  const envId = state.activeEnvironmentId || "local";
+  try {
+    await apiPost("/api/v1/workspaces/authorize", { cwd: state.cwd, environment_id: envId });
+  } catch {
+    // Older daemons do not require explicit workspace authorization.
+  }
   try {
     const res = await apiGet<{ files?: string[] }>(
-      `/api/v1/files?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(state.activeEnvironmentId || "local")}&limit=5000`,
+      `/api/v1/files?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(envId)}&limit=5000`,
     );
     if (Array.isArray(res.files)) {
       state.workspaceFiles = res.files.map(String);
@@ -361,9 +367,17 @@ export async function refreshMcp(): Promise<void> {
 }
 
 export async function loadExtensions(): Promise<void> {
+  const envId = state.activeEnvironmentId || "local";
+  if (state.cwd) {
+    try {
+      await apiPost("/api/v1/workspaces/authorize", { cwd: state.cwd, environment_id: envId });
+    } catch {
+      // Metadata discovery still works if authorization is unavailable.
+    }
+  }
   try {
     const [ext, runtime] = await Promise.all([
-      apiGet<Json>(`/api/v1/extensions?cwd=${encodeURIComponent(state.cwd)}`),
+      apiGet<Json>(`/api/v1/extensions?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(envId)}`),
       apiGet<Json>("/api/v1/plugins").catch(() => null),
     ]);
     state.extensions = ext;

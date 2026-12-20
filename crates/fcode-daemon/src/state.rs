@@ -3,7 +3,7 @@
 
 //! Shared daemon state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use fcode_core::SessionEngine;
@@ -45,6 +45,11 @@ pub struct DaemonState {
     pub approvals: Arc<ApprovalBroker>,
     /// Active and per-session execution environment selection.
     pub environments: Arc<EnvironmentRegistry>,
+    /// Explicitly authorized `(environment_id, workspace_scope)` pairs for
+    /// workspace file/mention APIs. Populated by the desktop client when a
+    /// workspace opens and by session creation; raw cwd query values are never
+    /// trusted on their own.
+    authorized_workspaces: Arc<Mutex<BTreeSet<(String, String)>>>,
 }
 
 impl DaemonState {
@@ -68,7 +73,25 @@ impl DaemonState {
             permissions: Arc::new(PermissionRegistry::new()),
             approvals: ApprovalBroker::new(),
             environments: Arc::new(EnvironmentRegistry::new()),
+            authorized_workspaces: Arc::new(Mutex::new(BTreeSet::new())),
         }
+    }
+
+    /// Authorize one normalized workspace scope for file/mention APIs.
+    pub fn authorize_workspace(&self, env_id: &str, scope: &str) {
+        self.authorized_workspaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((env_id.to_string(), scope.to_string()));
+    }
+
+    /// Whether a workspace scope was explicitly authorized.
+    #[must_use]
+    pub fn workspace_authorized(&self, env_id: &str, scope: &str) -> bool {
+        self.authorized_workspaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&(env_id.to_string(), scope.to_string()))
     }
 
     /// Attach the real provider backend for catalog/readiness endpoints.

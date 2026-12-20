@@ -317,6 +317,18 @@ fn event_loop(
                 .map_err(|error| error.to_string())?;
         }
         while let Ok(event) = rx.try_recv() {
+            if let UiEvent::PromptReady { text } = event {
+                if state.pending {
+                    let position = state.queue_followup(text);
+                    state.set_status(format!(
+                        "queued follow-up #{position} · /steer to send now · /queue clear to drop"
+                    ));
+                } else {
+                    submit_text(state, runtime, client, tx, active_session, text);
+                }
+                generation.store(state.selection_generation, Ordering::SeqCst);
+                continue;
+            }
             let turn_completed = matches!(&event, UiEvent::PromptDone { ok: true, .. });
             apply_ui_event(state, event, active_session);
             // Drain follow-ups only after a turn completes normally. A user
@@ -434,6 +446,7 @@ pub(super) fn apply_ui_event(
             state.mention_files = files;
             state.mention_loading = false;
         }
+        UiEvent::PromptReady { .. } => {}
         UiEvent::Renamed { title } => {
             state.title = title.clone();
             if let Some(session) = state.session.as_deref()

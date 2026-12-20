@@ -600,6 +600,14 @@ impl SessionEngine {
                 self.publish_event(update)?;
             }
         }
+        // Re-check the session and reserve the active slot under the same
+        // transition lock used by `delete_session`, so deletion cannot remove
+        // the row between admission validation and turn execution.
+        let admission_transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let summary = {
             let store = self
                 .inner
@@ -628,6 +636,7 @@ impl SessionEngine {
             },
         );
         drop(active);
+        drop(admission_transition);
         let guard = ActiveGuard {
             inner: Arc::clone(&self.inner),
             session_id,
@@ -808,6 +817,13 @@ impl SessionEngine {
     /// Returns [`CoreError::SessionNotFound`] for an unknown session,
     /// [`CoreError::SessionBusy`] while a turn is active, or a store error.
     pub fn delete_session(&self, session_id: SessionId) -> Result<(), CoreError> {
+        // Hold the transition lock across the active check and row deletion so
+        // prompt admission cannot reserve a turn for a session being deleted.
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self
             .inner
             .active
@@ -817,11 +833,6 @@ impl SessionEngine {
         {
             return Err(CoreError::SessionBusy(session_id));
         }
-        let _transition = self
-            .inner
-            .transition
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let store = self
             .inner
             .store

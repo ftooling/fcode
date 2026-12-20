@@ -631,6 +631,9 @@ export function mockDaemon() {
           return {};
         }
       })();
+      if (bare === "/api/v1/workspaces/authorize") {
+        return JSON.stringify({ ok: true });
+      }
       if (bare === "/api/v1/sessions") {
         sessionPosts.push(body);
         return JSON.stringify({ session: createdSession });

@@ -353,16 +353,15 @@ function messageMenu(target: HTMLElement, x: number, y: number, anchor?: HTMLEle
   const match = /^message:(\d+)$/.exec(key);
   const index = match ? Number(match[1]) : -1;
   const message = index >= 0 ? state.messages[index] : undefined;
-  const selection = window.getSelection()?.toString() ?? "";
-  const selectedText = selection.trim() ? selection : message?.text ?? "";
+  const messageText = message?.text ?? "";
   const code = codeTextNear(target);
   const items: ContextMenuItem[] = [
     {
       id: "copy-message",
       label: t("contextMenu.copyMessage"),
       icon: "⎘",
-      disabled: !selectedText.trim(),
-      onSelect: () => void copyText(selectedText).then((ok) => { if (ok) toast(t("chat.copied")); }),
+      disabled: !messageText.trim(),
+      onSelect: () => void copyText(messageText).then((ok) => { if (ok) toast(t("chat.copied")); }),
     },
   ];
   if (code.trim()) {
@@ -432,8 +431,17 @@ function openForElement(target: HTMLElement, x: number, y: number, anchor?: HTML
     editableMenu(target, x, y);
     return true;
   }
+  const readOnlyField = target.closest<HTMLInputElement | HTMLTextAreaElement>("input, textarea");
+  if (readOnlyField && readOnlyField.readOnly) {
+    const start = readOnlyField.selectionStart ?? 0;
+    const end = readOnlyField.selectionEnd ?? 0;
+    if (end > start) {
+      selectionMenu(readOnlyField.value.slice(start, end), target, x, y);
+      return true;
+    }
+  }
   const selection = window.getSelection()?.toString() ?? "";
-  if (selection.trim() && target.closest("#chat, .message, .code-block, pre")) {
+  if (selection.trim()) {
     selectionMenu(selection, target, x, y);
     return true;
   }

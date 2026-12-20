@@ -153,5 +153,5 @@ export function parseMentionPaths(text: string, files: string[]): string[] {
 
 /** Escape spaces in a mention token so `@` paths stay a single token. */
 export function mentionToken(path: string): string {
-  return `@${path.replace(/([\\\s])/g, "\\$1")}`;
+  return `@${path.replace(/([\\\s@])/g, "\\$1")}`;
 }

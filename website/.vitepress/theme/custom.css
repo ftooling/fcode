@@ -211,6 +211,7 @@ samp {
 .brand-wordmark {
   display: inline-flex;
   align-items: center;
+  min-height: 28px;
   cursor: pointer;
   user-select: none;
   color: var(--vp-c-text-1);

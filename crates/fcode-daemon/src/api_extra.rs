@@ -52,6 +52,7 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/mcp/{name}", delete(mcp_remove))
         .route("/api/v1/mcp/{name}/toggle", post(mcp_toggle))
         .route("/api/v1/extensions", get(extensions_list))
+        .route("/api/v1/workspaces/authorize", post(authorize_workspace))
         .route("/api/v1/files", get(workspace_files))
         .route("/api/v1/files/content", get(workspace_file_content))
         .route("/api/v1/skills", get(skills_list).post(skills_add))
@@ -71,6 +72,14 @@ pub fn router() -> Router<Arc<DaemonState>> {
 #[derive(Debug, Deserialize)]
 struct ExtensionsQuery {
     cwd: Option<String>,
+    environment_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthorizeWorkspaceBody {
+    cwd: String,
+    #[serde(default)]
+    environment_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +104,45 @@ fn resolved_environment_id(state: &DaemonState, requested: Option<String>) -> St
         .unwrap_or_else(|| state.environments.active())
 }
 
+fn authorized_workspace_scope(
+    state: &DaemonState,
+    env_id: &str,
+    cwd: &str,
+) -> Result<String, (StatusCode, Json<Value>)> {
+    let scope = crate::dispatcher::workspace_scope(env_id, cwd)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "cwd", error))?;
+    if !state.workspace_authorized(env_id, &scope) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "workspace_not_authorized",
+            "workspace must be authorized before listing or reading files",
+        ));
+    }
+    Ok(scope)
+}
+
+async fn authorize_workspace(
+    State(state): State<Arc<DaemonState>>,
+    Json(body): Json<AuthorizeWorkspaceBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let env_id = resolved_environment_id(&state, body.environment_id);
+    if body.cwd.trim().is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "cwd",
+            "cwd must not be empty",
+        ));
+    }
+    let scope = crate::dispatcher::workspace_scope(&env_id, &body.cwd)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "cwd", error))?;
+    state.authorize_workspace(&env_id, &scope);
+    Ok(Json(json!({
+        "ok": true,
+        "cwd": scope,
+        "environment_id": env_id,
+    })))
+}
+
 async fn workspace_files(
     State(state): State<Arc<DaemonState>>,
     Query(query): Query<WorkspaceFilesQuery>,
@@ -104,13 +152,10 @@ async fn workspace_files(
         .cwd
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| {
-            std::env::current_dir()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default()
-        });
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "cwd", "cwd is required"))?;
+    let scope = authorized_workspace_scope(&state, &env_id, &cwd)?;
     let list_limit = query.limit.unwrap_or(5000).clamp(1, 20_000);
-    let all = crate::dispatcher::list_workspace_files(&env_id, &cwd, 20_000)
+    let all = crate::dispatcher::list_workspace_files(&env_id, &scope, 20_000)
         .await
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, "files", error))?;
     let total = all.len();
@@ -137,8 +182,9 @@ async fn workspace_file_content(
     Query(query): Query<WorkspaceFileContentQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let env_id = resolved_environment_id(&state, query.environment_id);
+    let scope = authorized_workspace_scope(&state, &env_id, &query.cwd)?;
     let (content, truncated) =
-        crate::dispatcher::read_workspace_file(&env_id, &query.cwd, &query.path, 64 * 1024)
+        crate::dispatcher::read_workspace_file(&env_id, &scope, &query.path, 64 * 1024)
             .await
             .map_err(|error| api_error(StatusCode::BAD_REQUEST, "file_content", error))?;
     Ok(Json(json!({
@@ -149,10 +195,12 @@ async fn workspace_file_content(
 }
 
 async fn extensions_list(
+    State(state): State<Arc<DaemonState>>,
     roots: Option<Extension<ConfigRoots>>,
     Query(query): Query<ExtensionsQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let roots = ConfigRoots::resolve(roots);
+    let env_id = resolved_environment_id(&state, query.environment_id);
     let raw_cwd = query.cwd.map_or_else(
         || std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         std::path::PathBuf::from,
@@ -179,9 +227,14 @@ async fn extensions_list(
                 error.to_string(),
             )
         })??;
-    let files = crate::dispatcher::list_workspace_files("local", &cwd_text, 5000)
-        .await
-        .unwrap_or_default();
+    let files = match crate::dispatcher::workspace_scope(&env_id, &cwd_text) {
+        Ok(scope) if state.workspace_authorized(&env_id, &scope) => {
+            crate::dispatcher::list_workspace_files(&env_id, &scope, 5000)
+                .await
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
     let connectors = crate::extensions::CONNECTORS
         .iter()
         .map(|connector| {

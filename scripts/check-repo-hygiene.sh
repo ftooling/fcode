@@ -44,6 +44,7 @@ if git grep -niE '(arcehub|xingchi|deepseek-v4\.1-flash-1017|1017)' -- \
   ':!crates/fcode-daemon/src/cli/providers.rs' \
   ':!crates/fcode-brand/src/copy.rs' \
   ':!apps/desktop/tests/copy-parity.test.mjs' \
+  ':(exclude,glob)crates/**/src/**' \
   apps/desktop/src/ apps/desktop/e2e/ apps/desktop/tests/; then
   echo "HYGIENE_FAIL: personal/deprecated provider literal leaked outside runtime adapter layer" >&2
   fail=1

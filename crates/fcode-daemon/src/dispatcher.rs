@@ -1165,7 +1165,7 @@ fn wsl_posix_cwd(cwd: &Path) -> String {
     environments::normalize_remote_posix_path("wsl:", &raw)
 }
 
-fn remote_posix_cwd(env_id: &str, cwd: &Path) -> String {
+pub(crate) fn remote_posix_cwd(env_id: &str, cwd: &Path) -> String {
     if env_id.starts_with("wsl") {
         return wsl_posix_cwd(cwd);
     }
@@ -1257,6 +1257,30 @@ fn resolve_remote_under_root(root: &str, raw: &str, env_id: &str) -> Result<Stri
         )));
     }
     Ok(normalized)
+}
+
+/// Normalize a workspace root for the authorized-workspace registry and for
+/// file/mention APIs. Local roots are canonicalized existing directories;
+/// remote roots are normalized POSIX paths derived from the environment.
+pub(crate) fn workspace_scope(env_id: &str, cwd: &str) -> Result<String, String> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return Err("workspace path is empty".to_string());
+    }
+    if env_id == DEFAULT_ENVIRONMENT_ID {
+        let canonical = dunce::canonicalize(trimmed).map_err(|error| error.to_string())?;
+        if !canonical.is_dir() {
+            return Err(format!("workspace is not a directory: {trimmed}"));
+        }
+        return Ok(canonical.display().to_string());
+    }
+    let root = remote_posix_cwd(env_id, Path::new(trimmed));
+    if root.trim().is_empty() {
+        return Err("workspace path is empty".to_string());
+    }
+    Ok(environments::normalize_remote_base(
+        &environments::normalize_remote_posix_path(env_id, &root),
+    ))
 }
 
 /// List workspace files for `@` file mentions. Local repositories use

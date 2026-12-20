@@ -1664,9 +1664,8 @@ pub fn run() {
                         .unwrap_or_else(|| {
                             "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required".to_string()
                         });
-                    window.additional_browser_args = Some(format!(
-                        "{base} --remote-debugging-port={port} --remote-allow-origins=*"
-                    ));
+                    window.additional_browser_args =
+                        Some(format!("{base} --remote-debugging-port={port}"));
                 }
             }
         }

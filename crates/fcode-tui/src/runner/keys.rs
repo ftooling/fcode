@@ -530,7 +530,7 @@ pub(super) fn handle_key(
                 KeyCode::Right => state.cursor_right(),
                 KeyCode::Home => state.cursor_home(),
                 KeyCode::End => state.cursor_end(),
-                KeyCode::Tab | KeyCode::Enter => {
+                KeyCode::Tab => {
                     if let Some(file) = matches.get(state.selection) {
                         let (input, cursor) = fcode_tui::app::mentions::apply_mention(
                             &state.input,
@@ -544,6 +544,24 @@ pub(super) fn handle_key(
                         state.set_status(format!("attached @{file}"));
                     } else {
                         state.set_status("no matching file · Esc closes");
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(file) = matches.get(state.selection) {
+                        let (input, cursor) = fcode_tui::app::mentions::apply_mention(
+                            &state.input,
+                            state.cursor,
+                            file,
+                        );
+                        state.set_input(input);
+                        state.cursor = cursor;
+                        state.mode = Mode::Chat;
+                        state.selection = 0;
+                        state.set_status(format!("attached @{file}"));
+                    } else {
+                        state.mode = Mode::Chat;
+                        state.selection = 0;
+                        return handle_chat_key(key, state, runtime, client, tx, active_session);
                     }
                 }
                 _ => {}
@@ -679,7 +697,7 @@ fn handle_chat_key(
             }
         }
         KeyCode::Enter => {
-            let mut line = state.input.trim().to_string();
+            let line = state.input.trim().to_string();
             if line.is_empty() {
                 return Ok(None);
             }
@@ -688,8 +706,30 @@ fn handle_chat_key(
             if line.starts_with('/') {
                 return dispatch_slash(&line, state, runtime, client, tx, active_session);
             }
-            if line.contains('@') {
-                line = enrich_prompt_with_mentions(state, runtime, client, &line);
+            let mention_paths =
+                fcode_tui::app::mentions::parse_mention_paths(&line, &state.mention_files);
+            if !mention_paths.is_empty() {
+                let environment = if state.active_environment.trim().is_empty() {
+                    "local".to_string()
+                } else {
+                    state.active_environment.clone()
+                };
+                let client = client.clone();
+                let tx = tx.clone();
+                let workspace = state.workspace.clone();
+                state.set_status("resolving mentions…");
+                runtime.spawn(async move {
+                    let enriched = enrich_prompt_with_mentions_async(
+                        &client,
+                        &workspace,
+                        &environment,
+                        &line,
+                        &mention_paths,
+                    )
+                    .await;
+                    client::push_event(&tx, UiEvent::PromptReady { text: enriched }).await;
+                });
+                return Ok(None);
             }
             if state.pending {
                 let position = state.queue_followup(line);
@@ -892,6 +932,7 @@ fn open_mention_picker(
             state.active_environment.clone()
         };
         runtime.spawn(async move {
+            let _ = client.authorize_workspace(&cwd, &environment).await;
             let files = match client.files(&cwd, &environment).await {
                 Ok(value) => value["files"]
                     .as_array()
@@ -901,33 +942,38 @@ fn open_mention_picker(
                     .collect::<Vec<_>>(),
                 Err(_) => Vec::new(),
             };
-            client::push_event(&tx, UiEvent::Files(files)).await;
+            // The bounded channel can be transiently full during heavy
+            // streaming; retry for a few seconds so a dropped Files event can
+            // never latch the picker on "loading files…".
+            let mut pending = UiEvent::Files(files);
+            for _ in 0..750 {
+                match tx.try_send(pending) {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                        pending = returned;
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                }
+            }
         });
     }
 }
 
-fn enrich_prompt_with_mentions(
-    state: &AppState,
-    runtime: &tokio::runtime::Runtime,
+async fn enrich_prompt_with_mentions_async(
     client: &DaemonClient,
+    workspace: &str,
+    environment: &str,
     line: &str,
+    paths: &[String],
 ) -> String {
-    let paths = fcode_tui::app::mentions::parse_mention_paths(line, &state.mention_files);
-    if paths.is_empty() {
-        return line.to_string();
-    }
-    let environment = if state.active_environment.trim().is_empty() {
-        "local".to_string()
-    } else {
-        state.active_environment.clone()
-    };
     let mut blocks = Vec::new();
     let mut budget = 48 * 1024usize;
     for path in paths.iter().take(8) {
         if budget == 0 {
             break;
         }
-        match runtime.block_on(client.file_content(&state.workspace, &environment, path)) {
+        match client.file_content(workspace, environment, path).await {
             Ok(value) => {
                 let content = value["content"].as_str().unwrap_or("");
                 let limit = budget.min(16_000);

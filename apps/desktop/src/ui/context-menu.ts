@@ -46,6 +46,32 @@ interface ActiveMenuState {
 }
 
 let active: ActiveMenuState | null = null;
+let clearClickSuppression: (() => void) | null = null;
+
+function releaseClickSuppression(): void {
+  clearClickSuppression?.();
+  clearClickSuppression = null;
+}
+
+/** Swallow the click that follows an outside mousedown dismissal. */
+function suppressNextClick(doc: Document): void {
+  releaseClickSuppression();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const cleanup = () => {
+    doc.removeEventListener("click", suppressor, true);
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    clearClickSuppression = null;
+  };
+  const suppressor = (event: Event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    cleanup();
+  };
+  doc.addEventListener("click", suppressor, true);
+  timer = setTimeout(cleanup, 400);
+  clearClickSuppression = cleanup;
+}
 
 function escapeMarkup(value: string): string {
   return String(value)
@@ -117,6 +143,7 @@ function closeMenu(restoreFocus = false): void {
   const state = active;
   if (!state) return;
   active = null;
+  releaseClickSuppression();
   const { doc, win, surface, anchor, returnFocus, onClose } = state;
   doc.removeEventListener("keydown", handleKeyDown, true);
   doc.removeEventListener("mousedown", handleOutsidePointer, true);
@@ -153,7 +180,13 @@ function handleKeyDown(event: KeyboardEvent): void {
     else if (event.key === "ArrowUp") nextIndex = current <= 0 ? items.length - 1 : current - 1;
     else if (event.key === "Home") nextIndex = 0;
     else nextIndex = items.length - 1;
-    items[nextIndex]?.focus();
+    const next = items[nextIndex];
+    next?.focus();
+    try {
+      next?.scrollIntoView?.({ block: "nearest" });
+    } catch {
+      // Scroll helpers are best-effort in headless environments.
+    }
     return;
   }
   if (event.key === "Enter" || event.key === " ") {
@@ -170,7 +203,12 @@ function handleOutsidePointer(event: Event): void {
   const target = event.target as Node | null;
   if (!target) return;
   if (state.surface.contains(target) || state.anchor?.contains(target)) return;
+  const doc = state.doc;
+  const primaryMouseDown =
+    event.type === "mousedown" &&
+    ((event as MouseEvent).button === 0 || (event as MouseEvent).button === undefined);
   closeMenu(false);
+  if (primaryMouseDown) suppressNextClick(doc);
 }
 
 function handleOutsideContext(event: Event): void {
@@ -188,7 +226,13 @@ function handleWindowBlur(): void {
   closeMenu(false);
 }
 
-function handleViewportChange(): void {
+function handleViewportChange(event?: Event): void {
+  const state = active;
+  if (!state) return;
+  if (event?.type === "scroll") {
+    const target = event.target as Node | null;
+    if (target && (target === state.surface || state.surface.contains(target))) return;
+  }
   closeMenu(false);
 }
 
@@ -251,6 +295,7 @@ function readViewport(doc: Document): { width: number; height: number } {
  */
 export function openContextMenu(options: ContextMenuOptions): void {
   if (typeof document === "undefined") return;
+  releaseClickSuppression();
   closeMenu(false);
   const items = options.items.filter((item) => item.separator || item.label);
   if (items.length === 0) return;
@@ -258,7 +303,7 @@ export function openContextMenu(options: ContextMenuOptions): void {
   const doc = document;
   const win = doc.defaultView ?? (typeof window !== "undefined" ? window : undefined);
   const surface = ensureSurface(doc);
-  renderSurface(surface, items, options.label ?? "");
+  renderSurface(surface, items, options.label ?? "Menu");
   surface.hidden = false;
   surface.removeAttribute("aria-hidden");
   positionSurface(surface, options.x, options.y, readViewport(doc));

@@ -116,7 +116,7 @@ export function renderWelcomeMarkup(state: UiState): string {
     )
     .join("");
 
-  return `<div class="chat-inner"><section class="welcome" aria-label="${escapeHtml(t("welcome.getStarted"))}"><div class="welcome-hero">${renderDualMascotHero(state.activity === "error" ? "error" : "idle")}<div class="welcome-copy"><div class="welcome-kicker">${escapeHtml(kicker)}</div><h1 class="welcome-title"><span id="welcome-wordmark" class="brand-name wordmark" role="img" tabindex="0" aria-label="${WORDMARK.formal}" data-formal="${WORDMARK.formal}" data-playful="${WORDMARK.playful}">${renderWordmarkMarkup()}</span></h1><p class="welcome-subtitle">${escapeHtml(t("welcome.subtitle"))}</p></div></div><div class="welcome-quick-actions">${quickActionsMarkup}</div><div class="welcome-grid">${starterCardsMarkup}</div></section></div>`;
+  return `<div class="chat-inner"><section class="welcome" aria-label="${escapeHtml(t("welcome.getStarted"))}"><div class="welcome-hero">${renderDualMascotHero(state.activity === "error" ? "error" : "idle")}<div class="welcome-copy"><div class="welcome-kicker">${escapeHtml(kicker)}</div><h1 class="welcome-title"><span id="welcome-wordmark" class="brand-name wordmark" role="button" tabindex="0" aria-pressed="false" aria-label="${WORDMARK.formal}" data-formal="${WORDMARK.formal}" data-playful="${WORDMARK.playful}">${renderWordmarkMarkup()}</span></h1><p class="welcome-subtitle">${escapeHtml(t("welcome.subtitle"))}</p></div></div><div class="welcome-quick-actions">${quickActionsMarkup}</div><div class="welcome-grid">${starterCardsMarkup}</div></section></div>`;
 }
 
 export async function handleStarterPrompt(

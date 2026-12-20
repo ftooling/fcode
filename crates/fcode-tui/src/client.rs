@@ -228,6 +228,19 @@ impl DaemonClient {
     }
 
     /// List git-tracked workspace files for `@` mentions.
+    /// Authorize one workspace before listing/reading mention files.
+    pub async fn authorize_workspace(
+        &self,
+        cwd: &str,
+        environment_id: &str,
+    ) -> Result<Value, String> {
+        self.post(
+            "/api/v1/workspaces/authorize",
+            json!({"cwd": cwd, "environment_id": environment_id}),
+        )
+        .await
+    }
+
     pub async fn files(&self, cwd: &str, environment_id: &str) -> Result<Value, String> {
         self.get(&format!(
             "/api/v1/files?cwd={}&environment_id={}&limit=5000",
@@ -551,6 +564,11 @@ pub enum UiEvent {
     },
     /// Workspace file index for `@` mentions.
     Files(Vec<String>),
+    /// An enriched prompt is ready to submit or queue after async mention loads.
+    PromptReady {
+        /// Final prompt text including attached file context.
+        text: String,
+    },
     /// Fatal poller error.
     Error(String),
 }

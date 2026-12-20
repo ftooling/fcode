@@ -166,8 +166,13 @@ html[data-theme="solarized-light"] .brand-light-only { display: inline-block; }
 .session-row:hover .session-rename, .session-row:focus-within .session-rename, .session-row.active .session-rename { opacity: 0.8; }
 .session-row:hover .session-more, .session-row:focus-within .session-more { opacity: 0.8; }
 
+@media (pointer: coarse) {
+  .project-row-actions { width: 56px; opacity: 1; }
+  .session-row .session-rename, .session-row .session-more { opacity: 0.8; }
+}
+
 /* ---------- brand wordmark: formal resting face + zero-shift playful reveal ---------- */
-.brand-name.wordmark { cursor: pointer; user-select: none; }
+.brand-name.wordmark { cursor: pointer; user-select: none; display: inline-flex; align-items: center; min-height: 28px; margin-block: -4px; }
 .wordmark-stack { display: inline-grid; align-items: baseline; vertical-align: baseline; }
 .wordmark-face {
   grid-area: 1 / 1; display: inline-block; white-space: nowrap;

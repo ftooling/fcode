@@ -123,6 +123,18 @@ export function applyLocaleToChrome(): void {
       if (sibling) sibling.textContent = text;
     } else node.textContent = text;
   }
+  const chromeAttrs: Array<[string, string]> = [
+    ["#environment-pill-sidebar", t("chrome.runtimeEnvironment")],
+    ["#theme-toggle", t("chrome.toggleTheme")],
+    ["#sidebar-toggle", t("chrome.toggleSidebar")],
+    ["#session-info-btn", t("chrome.sessionInfo")],
+  ];
+  for (const [sel, text] of chromeAttrs) {
+    const node = document.querySelector<HTMLElement>(sel);
+    if (!node) continue;
+    node.title = text;
+    node.setAttribute("aria-label", text);
+  }
   const wsName = document.querySelector<HTMLElement>("#workspace-name");
   if (wsName && !state.cwd) wsName.textContent = t("sidebar.chooseFolder");
   const sessionTitle = document.querySelector<HTMLElement>("#session-title");
@@ -151,7 +163,10 @@ export function applyLocaleToChrome(): void {
   if (cmdInput) cmdInput.placeholder = t("chrome.palettePlaceholder");
   updateEnvironmentLabels();
   const prompt = document.querySelector<HTMLTextAreaElement>("#prompt");
-  if (prompt) prompt.placeholder = composerPlaceholder();
+  if (prompt) {
+    prompt.placeholder = composerPlaceholder();
+    prompt.setAttribute("aria-label", t("composer.promptLabel"));
+  }
   const hint = document.querySelector<HTMLElement>(".composer-hints .hint");
   if (hint) hint.textContent = t("composer.hintLine");
 }
@@ -173,7 +188,8 @@ export function setInspector(open: boolean): void {
 export function renderWorkspaceTabs(): void {
   $("#workspace-tabs").innerHTML = state.workspaces.slice(0, 4).map((e) => {
     const displayPath = displayWorkspacePath(e.path);
-    return `<button class="workspace-tab ${e.path === state.cwd ? "active" : ""}" data-workspace="${escapeHtml(e.path)}" title="${escapeHtml(displayPath)}" aria-label="${escapeHtml(e.pinned ? `${e.name} (pinned)` : e.name)}">${escapeHtml(e.name)}</button>`;
+    const label = e.pinned ? t("workspace.pinned", { name: e.name }) : e.name;
+    return `<button class="workspace-tab ${e.path === state.cwd ? "active" : ""}" data-workspace="${escapeHtml(e.path)}" title="${escapeHtml(displayPath)}" aria-label="${escapeHtml(label)}">${escapeHtml(e.name)}</button>`;
   }).join("");
 }
 export function renderModelButton(): void {
@@ -183,7 +199,13 @@ export function renderModelButton(): void {
   label.dataset.modelLabel = model;
   const button = $("#model-button");
   button.title = `${model} · ${state.reasoning} · ${state.orchestratorMode}`;
-  button.setAttribute("aria-label", `Model: ${model}. ${t("model.effort")}: ${state.reasoning}. ${t("model.orchestrator")}: ${state.orchestratorMode}.`);
+  button.setAttribute("aria-label", t("chrome.modelAria", {
+    model,
+    effort: t("model.effort"),
+    reasoning: state.reasoning,
+    orchestrator: t("model.orchestrator"),
+    mode: state.orchestratorMode,
+  }));
 }
 
 const MODES: PermissionMode[] = ["ask", "plan", "auto-edit", "swarm-auto"];

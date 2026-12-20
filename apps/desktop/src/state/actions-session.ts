@@ -408,9 +408,15 @@ export async function sendPrompt(text: string): Promise<void> {
 async function buildMentionContext(text: string): Promise<string> {
   if (!text.includes("@")) return "";
   if (state.workspaceFiles.length === 0 && state.cwd) {
+    const envId = state.activeEnvironmentId || "local";
+    try {
+      await apiPost("/api/v1/workspaces/authorize", { cwd: state.cwd, environment_id: envId });
+    } catch {
+      // Older daemons may not expose explicit authorization.
+    }
     try {
       const files = await apiGet<{ files?: string[] }>(
-        `/api/v1/files?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(state.activeEnvironmentId || "local")}&limit=5000`,
+        `/api/v1/files?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(envId)}&limit=5000`,
       );
       if (Array.isArray(files.files)) state.workspaceFiles = files.files.map(String);
     } catch {

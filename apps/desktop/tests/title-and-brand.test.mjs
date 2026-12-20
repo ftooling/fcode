@@ -197,6 +197,8 @@ test("renderBrandLockup renders the integrated mark and stacked formal/playful w
   assert.match(lockup, /\/fcode-mark\.svg/, "dark integrated mark");
   assert.match(lockup, /\/fcode-mark-light\.svg/, "light integrated mark");
   assert.match(lockup, /id="wordmark"/);
+  assert.match(lockup, /role="button"/);
+  assert.match(lockup, /aria-pressed="false"/);
   assert.match(lockup, /aria-label="fcode"/);
   assert.match(lockup, /native coding-agent harness/, "tagline present");
   assert.match(lockup, /wordmark-formal[^>]*>fcode</, "resting formal face");

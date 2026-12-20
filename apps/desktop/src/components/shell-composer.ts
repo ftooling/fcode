@@ -109,18 +109,33 @@ export function updateSlashMenu(): void {
   if (!prompt.value.startsWith("/") || prompt.value.includes("\n")) {
     menu.hidden = true;
     resetSlashIndex();
+    if (prompt.getAttribute("aria-controls") === "slash-menu") {
+      prompt.setAttribute("aria-expanded", "false");
+      prompt.removeAttribute("aria-activedescendant");
+      prompt.removeAttribute("aria-controls");
+    }
     return;
   }
   const needle = prompt.value.slice(1).toLowerCase();
   const matches = slashCommands(state.cwd).filter((command) => !needle || command.command.slice(1).startsWith(needle));
   slashIndex = Math.min(slashIndex, Math.max(0, matches.length - 1));
-  menu.innerHTML = matches.map((command, index) => `<button class="slash-item ${index === slashIndex ? "active" : ""}" data-command="${command.command}"><code>${command.command}</code><span>${escapeHtml(command.description)}</span></button>`).join("");
+  menu.setAttribute("role", "listbox");
+  menu.setAttribute("aria-label", t("composer.slashLabel"));
+  menu.innerHTML = matches.map((command, index) => `<button type="button" role="option" id="slash-option-${index}" class="slash-item ${index === slashIndex ? "active" : ""}" aria-selected="${index === slashIndex}" data-command="${command.command}"><code>${command.command}</code><span>${escapeHtml(command.description)}</span></button>`).join("");
   if (matches.length === 0) {
     menu.hidden = true;
     slashFloat?.close(false);
     slashFloat = null;
+    if (prompt.getAttribute("aria-controls") === "slash-menu") {
+      prompt.setAttribute("aria-expanded", "false");
+      prompt.removeAttribute("aria-activedescendant");
+      prompt.removeAttribute("aria-controls");
+    }
     return;
   }
+  prompt.setAttribute("aria-expanded", "true");
+  prompt.setAttribute("aria-controls", "slash-menu");
+  prompt.setAttribute("aria-activedescendant", `slash-option-${slashIndex}`);
   slashFloat = positionMenu(prompt, menu, slashFloat);
 }
 
@@ -147,7 +162,7 @@ export function updateMentionChips(prompt?: HTMLTextAreaElement | null): void {
 function mentionQueryAtCaret(prompt: HTMLTextAreaElement): string | null {
   const caret = prompt.selectionStart ?? prompt.value.length;
   const before = prompt.value.slice(0, caret);
-  const match = /@((?:\\.|[^\s@])*)$/.exec(before);
+  const match = /(?:^|\s)@((?:\\.|[^\s@])*)$/.exec(before);
   if (!match) return null;
   return (match[1] ?? "").replace(/\\(.)/g, "$1");
 }
@@ -162,6 +177,11 @@ export function updateMentionMenu(): void {
     mentionIndex = 0;
     mentionFloat?.close(false);
     mentionFloat = null;
+    if (prompt.getAttribute("aria-controls") === "mention-menu") {
+      prompt.setAttribute("aria-expanded", "false");
+      prompt.removeAttribute("aria-activedescendant");
+      prompt.removeAttribute("aria-controls");
+    }
     return;
   }
   if (state.workspaceFiles.length === 0 && !mentionLoading) {
@@ -179,12 +199,16 @@ export function updateMentionMenu(): void {
     menu.innerHTML = `<div class="mention-menu-head"><span>${escapeHtml(t("composer.mentionsTitle"))}</span><small>${escapeHtml(t("composer.mentionHint"))}</small></div>${matches
       .map(
         (match, index) =>
-          `<button type="button" class="slash-item mention-item ${index === mentionIndex ? "active" : ""}" role="option" aria-selected="${index === mentionIndex}" data-mention-file="${escapeHtml(match.file)}" data-file="${escapeHtml(match.file)}"><code>@${renderHighlightedMention(match.file, needle)}</code></button>`,
+          `<button type="button" role="option" id="mention-option-${index}" class="slash-item mention-item ${index === mentionIndex ? "active" : ""}" aria-selected="${index === mentionIndex}" data-mention-file="${escapeHtml(match.file)}" data-file="${escapeHtml(match.file)}"><code>@${renderHighlightedMention(match.file, needle)}</code></button>`,
       )
       .join("")}`;
   }
   menu.setAttribute("role", "listbox");
   menu.setAttribute("aria-label", t("mention.label"));
+  prompt.setAttribute("aria-expanded", "true");
+  prompt.setAttribute("aria-controls", "mention-menu");
+  if (matches.length > 0) prompt.setAttribute("aria-activedescendant", `mention-option-${mentionIndex}`);
+  else prompt.removeAttribute("aria-activedescendant");
   mentionFloat = positionMenu(prompt, menu, mentionFloat);
 }
 
@@ -270,6 +294,10 @@ export function bindComposerEvents({ onCyclePermission }: ComposerBindings): voi
           item.classList.toggle("active", active);
           item.setAttribute("aria-selected", String(active));
         });
+        prompt.setAttribute(
+          "aria-activedescendant",
+          `${isMention ? "mention-option" : "slash-option"}-${next}`,
+        );
         items[next]?.scrollIntoView({ block: "nearest" });
         return;
       }
@@ -285,6 +313,9 @@ export function bindComposerEvents({ onCyclePermission }: ComposerBindings): voi
         mentionFloat?.close(false);
         slashMenu.hidden = true;
         mentionMenu.hidden = true;
+        prompt.setAttribute("aria-expanded", "false");
+        prompt.removeAttribute("aria-activedescendant");
+        prompt.removeAttribute("aria-controls");
         return;
       }
     }
@@ -328,6 +359,7 @@ export function bindComposerEvents({ onCyclePermission }: ComposerBindings): voi
       prompt.style.height = `${Math.min(prompt.scrollHeight, 180)}px`;
       updateSlashMenu();
       updateMentionMenu();
+      updateMentionChips(prompt);
       return;
     }
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
@@ -335,6 +367,16 @@ export function bindComposerEvents({ onCyclePermission }: ComposerBindings): voi
       submit();
     }
   });
+  const refreshMenusAtCaret = () => {
+    updateSlashMenu();
+    updateMentionMenu();
+  };
+  prompt.addEventListener("keyup", (event) => {
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End") {
+      refreshMenusAtCaret();
+    }
+  });
+  prompt.addEventListener("click", refreshMenusAtCaret);
   $("#send").addEventListener("click", submit);
   $("#slash-menu").addEventListener("click", (event) => {
     const command = (event.target as HTMLElement).closest<HTMLElement>("[data-command]")?.dataset.command;
@@ -351,7 +393,10 @@ export function bindComposerEvents({ onCyclePermission }: ComposerBindings): voi
     const caret = prompt.selectionStart ?? prompt.value.length;
     const before = prompt.value.slice(0, caret);
     const after = prompt.value.slice(caret);
-    const replaced = before.replace(/@((?:\\.|[^\s@])*)$/, `${mentionToken(file)} `);
+    const replaced = before.replace(
+      /(^|\s)@((?:\\.|[^\s@])*)$/,
+      (_match, lead: string) => `${lead}${mentionToken(file)} `,
+    );
     prompt.value = `${replaced}${after}`;
     const nextCaret = replaced.length;
     try {
