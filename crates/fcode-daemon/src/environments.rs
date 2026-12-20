@@ -1133,7 +1133,7 @@ fn parse_remote_branch_list(cwd: &str, stdout: &str) -> GitBranchesSummary {
 
 fn remote_branch_script(path: &str) -> String {
     format!(
-        "cd {} || exit 1; printf 'CURRENT\\t%s\\n' \"$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)\"; if [ -n \"$(git status --porcelain 2>/dev/null)\" ]; then printf 'DIRTY\\t1\\n'; else printf 'DIRTY\\t0\\n'; fi; git for-each-ref --format='BRANCH\\t0\\t%(HEAD)\\t%(refname:short)' refs/heads 2>/dev/null; git for-each-ref --format='BRANCH\\t1\\t0\\t%(refname:short)' refs/remotes 2>/dev/null | grep -v '/HEAD$' || true",
+        "cd {} || exit 1; printf 'CURRENT\\t%s\\n' \"$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)\"; if [ -n \"$(git status --porcelain 2>/dev/null)\" ]; then printf 'DIRTY\\t1\\n'; else printf 'DIRTY\\t0\\n'; fi; git for-each-ref --format='BRANCH%090%09%(HEAD)%09%(refname:short)' refs/heads 2>/dev/null; git for-each-ref --format='BRANCH%091%090%09%(refname:short)' refs/remotes 2>/dev/null | grep -v '/HEAD$' || true",
         shell_quote(path)
     )
 }
@@ -1222,7 +1222,8 @@ async fn git_switch_branch(
             } else {
                 vec!["switch", "--no-guess", branch.as_str()]
             };
-            return run_remote_git(&args, &cwd_text);
+            run_remote_git(&args, &cwd_text)?;
+            return run_branch_script_remote(&cwd_text);
         }
         #[cfg(windows)]
         if parse_wsl_uri(&cwd_text).is_some() {
@@ -1231,7 +1232,8 @@ async fn git_switch_branch(
             } else {
                 vec!["switch", "--no-guess", branch.as_str()]
             };
-            return run_remote_git(&args, &cwd_text);
+            run_remote_git(&args, &cwd_text)?;
+            return run_branch_script_remote(&cwd_text);
         }
         switch_git_branch(&cwd, &branch, create)
     })
@@ -1419,6 +1421,58 @@ mod tests {
         let script = remote_branch_script("/home/user/it's project");
         assert!(script.starts_with("cd '/home/user/it'\\''s project' || exit 1;"));
         assert!(script.contains("git for-each-ref"));
+        assert!(script.contains("%09"));
+        assert!(!script.contains("BRANCH\\t"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_branch_script_emits_real_tabs_and_parses_remote_list() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-C"])
+                .arg(repo)
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Fixture"]);
+        run_git(&["config", "user.email", "fixture@example.invalid"]);
+        fs::write(repo.join("README.md"), "hello\n").expect("write");
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-q", "-m", "initial"]);
+        run_git(&["branch", "feat/wsl-live"]);
+
+        let script = remote_branch_script(&repo.display().to_string());
+        let output = Command::new("sh")
+            .args(["-lc", &script])
+            .output()
+            .expect("run branch script");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("BRANCH\t0\t*\tmain"), "stdout: {stdout}");
+        let parsed = parse_remote_branch_list(&repo.display().to_string(), &stdout);
+        assert_eq!(parsed.current.as_deref(), Some("main"));
+        assert!(
+            parsed
+                .branches
+                .iter()
+                .any(|branch| branch.name == "main" && branch.current && !branch.remote)
+        );
+        assert!(
+            parsed
+                .branches
+                .iter()
+                .any(|branch| branch.name == "feat/wsl-live" && !branch.current && !branch.remote)
+        );
     }
 
     #[test]

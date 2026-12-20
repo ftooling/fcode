@@ -289,6 +289,30 @@ impl ProviderBackend {
     pub fn reload_from_disk(&self) -> Result<(), CoreError> {
         let doc = load_providers_doc()?;
         let mut env_keys = load_secrets_env();
+        // Process environment wins over secrets.env; explicit in-memory keys
+        // (`self.keys`, e.g. constructor overrides) win over both.
+        let mut referenced = vec![
+            "VULTR_INFERENCE_API_KEY".to_string(),
+            "ARCEHUB_API_KEY".to_string(),
+            "XINGCHI_API_KEY".to_string(),
+        ];
+        for provider in doc.providers.values() {
+            if let Some(env) = &provider.api_key_env {
+                referenced.push(env.clone());
+            }
+            for key in &provider.keys {
+                if let Some(env) = &key.api_key_env {
+                    referenced.push(env.clone());
+                }
+            }
+        }
+        for env in referenced {
+            if let Ok(value) = std::env::var(&env)
+                && !value.trim().is_empty()
+            {
+                env_keys.insert(env, value);
+            }
+        }
         for (name, value) in &self.keys {
             env_keys.insert(name.clone(), value.clone());
         }
@@ -1138,7 +1162,7 @@ fn load_providers_doc() -> Result<ProvidersDocument, CoreError> {
 /// Returns the validated custom wire/policy/locality so reload and save
 /// cannot diverge. Empty model lists are accepted as a dormant provider (it
 /// simply exposes no routes) instead of poisoning every sibling entry.
-pub(crate) fn validate_provider_doc_entry(
+pub(crate) fn validate_provider_doc_entry_shape(
     name: &str,
     entry: &StoredProviderConfig,
 ) -> Result<(String, WireKind, bool, fcode_provider::ModelPolicy), CoreError> {
@@ -1161,6 +1185,7 @@ pub(crate) fn validate_provider_doc_entry(
             ))
         })?,
     };
+    validate_provider_base_url(&entry.base_url).map_err(CoreError::InvalidRequest)?;
     let local = is_loopback_base(&entry.base_url);
     if entry.api_key_env.is_none() && entry.keys.is_empty() && !local {
         return Err(CoreError::InvalidRequest(format!(
@@ -1172,7 +1197,6 @@ pub(crate) fn validate_provider_doc_entry(
             "provider `{name}` must use https:// unless it is loopback"
         )));
     }
-    guard_provider_endpoint(&entry.base_url).map_err(CoreError::InvalidRequest)?;
     let policy = fcode_provider::ModelPolicy::custom(
         ProviderId::Custom(name.to_string()),
         entry.chat_models.clone(),
@@ -1180,6 +1204,19 @@ pub(crate) fn validate_provider_doc_entry(
     )
     .map_err(provider_error)?;
     Ok((entry.base_url.clone(), wire, local, policy))
+}
+
+/// Validate one persisted provider entry exactly as runtime reload expects,
+/// including DNS SSRF resolution for remote endpoints.
+pub(crate) fn validate_provider_doc_entry(
+    name: &str,
+    entry: &StoredProviderConfig,
+) -> Result<(String, WireKind, bool, fcode_provider::ModelPolicy), CoreError> {
+    let valid = validate_provider_doc_entry_shape(name, entry)?;
+    if !valid.2 {
+        guard_provider_endpoint(&valid.0).map_err(CoreError::InvalidRequest)?;
+    }
+    Ok(valid)
 }
 
 fn custom_providers_from_doc(
@@ -1341,7 +1378,7 @@ pub(crate) fn guard_provider_endpoint(base_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_loopback_base(base_url: &str) -> bool {
+pub(crate) fn is_loopback_base(base_url: &str) -> bool {
     let Ok(url) = url::Url::parse(base_url.trim()) else {
         return false;
     };

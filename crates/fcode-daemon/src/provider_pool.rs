@@ -41,6 +41,22 @@ fn lookup_env(name: &str, env_keys: &BTreeMap<String, String>) -> Option<String>
         .filter(|v| !v.trim().is_empty())
 }
 
+/// Resolve one env var with explicit precedence: map entries (already
+/// resolved by the caller) win over the process environment.
+fn default_entry(env_name: &str, env_keys: &BTreeMap<String, String>) -> Option<PoolKeyEntry> {
+    let source = if let Some(secret) = env_keys.get(env_name).filter(|v| !v.trim().is_empty()) {
+        KeySource::Literal(secret.clone())
+    } else if std::env::var(env_name)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        KeySource::Env(env_name.to_string())
+    } else {
+        return None;
+    };
+    Some(PoolKeyEntry::new(DEFAULT_KEY_ID, DEFAULT_KEY_NAME, source))
+}
+
 fn parse_rotation(raw: Option<&str>) -> RotationStrategy {
     match raw.unwrap_or("round_robin") {
         "priority_failover" | "priority" => RotationStrategy::PriorityFailover,
@@ -78,27 +94,6 @@ fn entry_from_stored(
     Some(entry)
 }
 
-fn default_entry(env_name: &str, env_keys: &BTreeMap<String, String>) -> Option<PoolKeyEntry> {
-    if let Some(secret) = env_keys.get(env_name).filter(|v| !v.trim().is_empty()) {
-        return Some(PoolKeyEntry::new(
-            DEFAULT_KEY_ID,
-            DEFAULT_KEY_NAME,
-            KeySource::Literal(secret.clone()),
-        ));
-    }
-    if std::env::var(env_name)
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        return Some(PoolKeyEntry::new(
-            DEFAULT_KEY_ID,
-            DEFAULT_KEY_NAME,
-            KeySource::Env(env_name.to_string()),
-        ));
-    }
-    None
-}
-
 fn build_pool(
     rotation: RotationStrategy,
     cooldown_secs: u64,
@@ -128,6 +123,7 @@ fn build_pool(
 struct PoolEntry {
     pool: KeyPool,
     rotation: RotationStrategy,
+    local: bool,
 }
 
 fn build_registry(
@@ -149,6 +145,7 @@ fn build_registry(
             PoolEntry {
                 pool,
                 rotation: RotationStrategy::RoundRobin,
+                local: false,
             },
         );
     }
@@ -166,7 +163,14 @@ fn build_registry(
         });
 
         let pool = build_pool(rotation, cooldown_secs, keys, fallback_env, env_keys);
-        pools.insert(id.clone(), PoolEntry { pool, rotation });
+        pools.insert(
+            id.clone(),
+            PoolEntry {
+                pool,
+                rotation,
+                local: crate::provider_backend::is_loopback_base(&provider.base_url),
+            },
+        );
     }
 
     pools
@@ -249,9 +253,8 @@ impl ProviderPoolRegistry {
 
         guard
             .iter()
-            .filter(|(id, entry)| {
-                let loopback = id.contains("loopback") || id.contains("local");
-                loopback
+            .filter(|(_id, entry)| {
+                entry.local
                     || entry
                         .pool
                         .summaries(now)
@@ -405,10 +408,7 @@ pub async fn discover_models_remote(
             req
         }
         WireKind::GeminiNative => {
-            let mut req = HttpRequest::get(match api_key.filter(|k| !k.trim().is_empty()) {
-                Some(key) => format!("{base}/models?key={key}"),
-                None => format!("{base}/models"),
-            });
+            let mut req = HttpRequest::get(format!("{base}/models"));
             if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
                 req = req.header("x-goog-api-key", key);
             }
@@ -698,6 +698,8 @@ mod tests {
         .await
         .expect("gemini discovery");
         let request = captured.lock().expect("request").take().expect("captured");
+        assert!(request.url.ends_with("/v1/models"));
+        assert!(!request.url.contains("key="));
         assert_eq!(request.header_value("x-goog-api-key"), Some("tk-gemini"));
 
         discover_models_remote(
@@ -713,6 +715,33 @@ mod tests {
             request.header_value("authorization"),
             Some("Bearer tk-openai")
         );
+    }
+
+    #[test]
+    fn readiness_uses_base_url_not_provider_name_substring() {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "local-gateway".to_string(),
+            StoredProviderConfig {
+                base_url: "https://api.example.test/v1".to_string(),
+                api_key_env: Some("FCODE_TEST_UNSET_LOCAL_GATEWAY_KEY".to_string()),
+                wire: Some("openai_chat".to_string()),
+                ..Default::default()
+            },
+        );
+        providers.insert(
+            "ollama-custom".to_string(),
+            StoredProviderConfig {
+                base_url: "http://127.0.0.1:11434/v1".to_string(),
+                wire: Some("openai_chat".to_string()),
+                ..Default::default()
+            },
+        );
+        let doc = ProvidersDocument { providers };
+        let registry = ProviderPoolRegistry::from_document_and_env(&doc, &BTreeMap::new());
+        let ready = registry.ready_provider_ids();
+        assert!(!ready.contains(&"local-gateway".to_string()));
+        assert!(ready.contains(&"ollama-custom".to_string()));
     }
 
     #[test]

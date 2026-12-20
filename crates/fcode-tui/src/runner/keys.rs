@@ -842,7 +842,7 @@ pub(super) fn enter_workspace(
         state.active_environment.trim()
     };
     let created = runtime.block_on(client.create_session_with_environment(
-        &fcode_protocol::normalize_display_path(&cwd.display().to_string()),
+        &cwd.display().to_string(),
         &state.model,
         "",
         &state.permission_mode,
@@ -852,7 +852,7 @@ pub(super) fn enter_workspace(
         .as_str()
         .ok_or("daemon did not return a session id")?
         .to_string();
-    state.workspace = fcode_protocol::normalize_display_path(&cwd.display().to_string());
+    state.workspace = cwd.display().to_string();
     state.branch = detect_branch(&cwd);
     state.title = "new session".to_string();
     state.session_status = "loading".to_string();

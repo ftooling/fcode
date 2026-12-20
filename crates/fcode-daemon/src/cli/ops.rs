@@ -95,10 +95,7 @@ pub(super) fn cmd_tree(_args: Vec<String>) -> Result<(), String> {
 
 pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
     let redact = args.iter().any(|arg| arg == "--redact");
-    if let Some(unknown) = args
-        .iter()
-        .find(|arg| !matches!(arg.as_str(), "--redact" | "--json"))
-    {
+    if let Some(unknown) = args.iter().find(|arg| !matches!(arg.as_str(), "--redact")) {
         return Err(format!("unknown doctor flag `{unknown}`"));
     }
     let clean = |text: &str| {

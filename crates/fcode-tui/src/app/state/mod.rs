@@ -409,7 +409,7 @@ impl AppState {
         if !path.is_dir() {
             return false;
         }
-        self.dir_path = fcode_protocol::normalize_display_path(&path.display().to_string());
+        self.dir_path = path.display().to_string();
         self.refresh_dir_entries();
         true
     }

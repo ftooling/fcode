@@ -123,7 +123,7 @@ fn run() -> Result<(), String> {
     })?;
     let session = options.session;
     let mut state = AppState {
-        workspace: fcode_protocol::normalize_display_path(&cwd.display().to_string()),
+        workspace: cwd.display().to_string(),
         branch: detect_branch(&cwd),
         model: options.model,
         session: session.clone(),
