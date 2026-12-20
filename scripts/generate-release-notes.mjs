@@ -38,7 +38,7 @@ function parseArgs(argv) {
 
 function clean(text) {
   return String(text ?? "")
-    .replace(/\s*—\s*/g, ": ")
+    .replace(/\s*\u2014\s*/g, ": ")
     .replace(/\s*–\s*/g, "- ")
     .replace(/[ \t]+$/gm, "")
     .trim();

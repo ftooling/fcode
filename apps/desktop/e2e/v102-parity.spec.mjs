@@ -350,7 +350,7 @@ test("Turkish locale localizes the session badge and project environment badge",
   const badgeMetrics = await envBadge.evaluate((el) => ({ clipped: el.scrollWidth > el.clientWidth + 1 }));
   expect(badgeMetrics.clipped).toBe(false);
   const text = await page.locator("body").innerText();
-  expect(text).not.toContain("—");
+  expect(text).not.toContain("\u2014");
 });
 
 test("composer @ mentions use the git file index, fuzzy picker, chips, and send file context", async ({ page }) => {
