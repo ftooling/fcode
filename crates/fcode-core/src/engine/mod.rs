@@ -601,8 +601,18 @@ impl SessionEngine {
             }
         }
         // Re-check the session and reserve the active slot under the same
-        // transition lock used by `delete_session`, so deletion cannot remove
-        // the row between admission validation and turn execution.
+        // locks used by `delete_session`, so deletion cannot remove the row
+        // between admission validation and turn execution. Lock order is
+        // `active` then `transition` (matching `end_session`) to avoid a
+        // submit/end lock inversion.
+        let mut active = self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.contains_key(&session_id) {
+            return Err(CoreError::SessionBusy(session_id));
+        }
         let admission_transition = self
             .inner
             .transition
@@ -618,14 +628,6 @@ impl SessionEngine {
         };
         if !summary.status.accepts_prompts() {
             return Err(CoreError::SessionClosed(session_id));
-        }
-        let mut active = self
-            .inner
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.contains_key(&session_id) {
-            return Err(CoreError::SessionBusy(session_id));
         }
         active.insert(
             session_id,
@@ -817,22 +819,21 @@ impl SessionEngine {
     /// Returns [`CoreError::SessionNotFound`] for an unknown session,
     /// [`CoreError::SessionBusy`] while a turn is active, or a store error.
     pub fn delete_session(&self, session_id: SessionId) -> Result<(), CoreError> {
-        // Hold the transition lock across the active check and row deletion so
-        // prompt admission cannot reserve a turn for a session being deleted.
+        // Hold the active lock then transition across the check and deletion
+        // so prompt admission cannot reserve a turn for a session being deleted.
+        let active = self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.contains_key(&session_id) {
+            return Err(CoreError::SessionBusy(session_id));
+        }
         let _transition = self
             .inner
             .transition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self
-            .inner
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(&session_id)
-        {
-            return Err(CoreError::SessionBusy(session_id));
-        }
         let store = self
             .inner
             .store
