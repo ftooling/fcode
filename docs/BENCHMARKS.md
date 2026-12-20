@@ -6,7 +6,8 @@ same CI job on GitHub-hosted standard runners, inside an isolated temporary
 were built/installed and measured together; unavailable tools are marked
 `N/A (not installed)` or `N/A (install failed)` and never guessed.
 
-Raw evidence: `benchmarks/results.json` (schema 1, release 1.0.2) and
+This page publishes the recorded v1.0.2 run; v1.0.3 carries the evidence forward
+without claiming a new benchmark run. Raw evidence: `benchmarks/results.json` (schema 1, release 1.0.2) and
 `benchmarks/harness-bench-v1.0.2.json`, from [run 50552398228](https://github.com/ftooling/fcode/actions/runs/50552398228)
 (commit `9990b0f`, 2026-12-19T23:18:56Z).
 

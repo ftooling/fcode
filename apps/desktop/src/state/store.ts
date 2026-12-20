@@ -117,7 +117,7 @@ export const state: UiState = {
   cwd: "",
   branch: "",
   daemon: "",
-  version: "1.0.2",
+  version: "1.0.3",
   daemonOnline: false,
   locale: loadStoredLocale(),
   session: null,

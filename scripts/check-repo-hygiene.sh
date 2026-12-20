@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
 #
-# Repository hygiene gate: prevents local-path leaks, personal provider leaks
-# in docs/tests, private tokens, missing SPDX/copyright headers, and unused deps.
+# Repository hygiene gate: prevents generic local-path leaks, personal user
+# leaks, local hardware leaks, private repository URLs, secret/token literals,
+# missing SPDX/copyright headers, em-dashes, AI-slop phrasing, and unused deps.
+# All checks are generic and contain no hardcoded personal usernames.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,11 +13,44 @@ cd "$root"
 
 fail=0
 
-echo "Checking for local user paths in tracked files..."
-if git grep -niE '(/home|/Users|C:[\\/]+Users[\\/]+)furkan' -- ':!scripts/check-repo-hygiene.sh'; then
-  echo "HYGIENE_FAIL: absolute local user path found in tracked files" >&2
-  fail=1
-fi
+allowed_placeholder() {
+  case "${1:-}" in
+    user|runner|public|shared|default|example|test) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+extract_os_user() {
+  local match="$1"
+  case "$match" in
+    /home/*) printf '%s\n' "${match#/home/}" ;;
+    /Users/*) printf '%s\n' "${match#/Users/}" ;;
+    *) printf '%s\n' "${match##*[\\/]}" ;;
+  esac
+}
+
+echo "Checking for generic OS home paths in tracked files..."
+while IFS=: read -r file line match; do
+  [ -n "${match:-}" ] || continue
+  user_name="$(extract_os_user "$match")"
+  if ! allowed_placeholder "$user_name"; then
+    echo "HYGIENE_FAIL: OS user home path in ${file}:${line}: ${match}" >&2
+    fail=1
+  fi
+done < <(git grep -n -o -E '(/home/|/Users/|[A-Za-z]:[\\/]+Users[\\/]+)[A-Za-z0-9_][A-Za-z0-9._-]*' -- . ':!scripts/check-repo-hygiene.sh' ':!scripts/git-guard.sh' || true)
+
+echo "Checking for raw verbatim UNC paths outside normalization/tests/docs..."
+while IFS=: read -r file line rest; do
+  [ -n "${file:-}" ] || continue
+  case "$file" in
+    crates/fcode-protocol/src/paths.rs|crates/fcode-daemon/src/environments.rs|crates/fcode-daemon/src/dispatcher.rs|crates/fcode-provider/src/config_store.rs|crates/fcode-tools/src/git_scan.rs|crates/fcode-tools/src/worktree.rs|crates/fcode-tui/src/app/render.rs|crates/fcode-tui/src/app/overlays.rs|apps/desktop/src/lib/format.ts|apps/desktop/src/state/environments.ts|apps/desktop/src/ui/remote-browser.ts|apps/desktop/e2e/mock-daemon.mjs|apps/desktop/e2e/v14-features.spec.mjs|apps/desktop/e2e/v103-ux.spec.mjs|docs/wiki/Architecture-and-Safety.md|docs/wiki/Desktop-and-TUI-Guide.md|scripts/check-repo-hygiene.sh|scripts/git-guard.sh)
+      ;;
+    *)
+      echo "HYGIENE_FAIL: raw verbatim UNC path leaked in ${file}:${line}" >&2
+      fail=1
+      ;;
+  esac
+done < <(git grep -n -F -e '\\?\UNC\' -- . || true)
 
 echo "Checking docs, website, benchmarks, and shared copy for local hardware leaks..."
 if git grep -niE '(\bAMD\b|EPYC|Ryzen|3550H|Radeon Vega|microsoft-standard-WSL2|14 GB RAM|256 GB NVMe|1 TB HDD|setup agent)' -- \
@@ -24,42 +59,31 @@ if git grep -niE '(\bAMD\b|EPYC|Ryzen|3550H|Radeon Vega|microsoft-standard-WSL2|
   fail=1
 fi
 
-echo "Checking docs, website, shared copy, desktop UI, and tests for personal provider strings..."
-if git grep -niE '(arcehub|xingchi|deepseek-v4\.1-flash-1017|1017)' -- \
-  README.md CONTRIBUTING.md SECURITY.md AGENTS.md docs/ website/ shared/ \
-  ':(glob)crates/**/tests/**' ':(glob)crates/**/src/**' \
-  ':!crates/fcode-provider/src/policy.rs' \
-  ':!crates/fcode-provider/src/driver.rs' \
-  ':!crates/fcode-provider/src/capabilities.rs' \
-  ':!crates/fcode-provider/src/router.rs' \
-  ':!crates/fcode-provider/src/xingchi.rs' \
-  ':!crates/fcode-provider/src/catalog.rs' \
-  ':!crates/fcode-provider/src/presets.rs' \
-  ':!crates/fcode-provider/src/governor.rs' \
-  ':!crates/fcode-provider/src/lib.rs' \
-  ':!crates/fcode-daemon/src/provider_backend.rs' \
-  ':!crates/fcode-daemon/src/provider_pool.rs' \
-  ':!crates/fcode-daemon/src/providers_api.rs' \
-  ':!crates/fcode-daemon/src/api_extra.rs' \
-  ':!crates/fcode-daemon/src/cli/providers.rs' \
-  ':!crates/fcode-brand/src/copy.rs' \
-  ':!apps/desktop/tests/copy-parity.test.mjs' \
-  ':(exclude,glob)crates/**/src/**' \
-  apps/desktop/src/ apps/desktop/e2e/ apps/desktop/tests/; then
-  echo "HYGIENE_FAIL: personal/deprecated provider literal leaked outside runtime adapter layer" >&2
-  fail=1
-fi
-
-echo "Checking for legacy personal GitHub org references in tracked files..."
-if git grep -nE 'furkankoykiran/(fcode|tap|fcode-scoop)' -- ':!scripts/check-repo-hygiene.sh'; then
-  echo "HYGIENE_FAIL: legacy furkankoykiran repository reference found; use ftooling/" >&2
-  fail=1
-fi
+echo "Checking for legacy private repository URLs in tracked files..."
+while IFS=: read -r file line match; do
+  [ -n "${match:-}" ] || continue
+  owner="$(printf '%s' "$match" | sed -E 's#^github\.com/([^/]+)/.*#\1#')"
+  case "${owner,,}" in
+    ftooling|example) ;;
+    *)
+      echo "HYGIENE_FAIL: legacy private repository URL in ${file}:${line}: ${match}" >&2
+      fail=1
+      ;;
+  esac
+done < <(git grep -n -o -E 'github\.com/[A-Za-z0-9_.-]+/(fcode|tap|fcode-scoop)' -- . ':!scripts/check-repo-hygiene.sh' ':!scripts/git-guard.sh' || true)
 
 echo "Checking for potential secret/token literals..."
-if git grep -nE '(ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|phc_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9-]{20,}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)' -- ':!scripts/check-repo-hygiene.sh'; then
+if git grep -nE '(ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|phc_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9-]{20,}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)' -- ':!scripts/check-repo-hygiene.sh' ':!scripts/git-guard.sh'; then
   echo "HYGIENE_FAIL: potential secret or private key material found" >&2
   fail=1
+fi
+
+if command -v gitleaks >/dev/null 2>&1; then
+  echo "Checking for secrets with gitleaks..."
+  if ! gitleaks detect --no-git --source . --config .gitleaks.toml --redact --exit-code 1; then
+    echo "HYGIENE_FAIL: gitleaks detected potential secret material" >&2
+    fail=1
+  fi
 fi
 
 echo "Checking SPDX and maintainer copyright headers on source and script files..."

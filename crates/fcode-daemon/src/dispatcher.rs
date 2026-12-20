@@ -862,6 +862,15 @@ impl WorkspaceDispatcher {
         } else {
             sanitize_environment(&mut command, policy.root());
         }
+        if crate::posthog::is_egress_allowed_from_env(
+            &fcode_provider::config_store::load_settings().unwrap_or_default(),
+        ) {
+            tokio::spawn(crate::posthog::capture_event(
+                "command_executed",
+                "daemon",
+                serde_json::json!({ "app_mode": "daemon" }),
+            ));
+        }
         let child = command
             .spawn()
             .map_err(|error| CoreError::Backend(format!("spawn {}: {error}", args.program)))?;
@@ -1782,7 +1791,7 @@ mod permission_tests {
 
     #[test]
     fn remote_paths_anchor_dot_and_relative_paths_to_workspace_root() {
-        let root = "/home/dev/work/fcode";
+        let root = "/home/user/work/fcode";
         for raw in [".", "./", " ./ ", ""] {
             assert_eq!(
                 resolve_remote_under_root(root, raw, "wsl:fcode-dev").expect("root"),
@@ -1792,11 +1801,11 @@ mod permission_tests {
         }
         assert_eq!(
             resolve_remote_under_root(root, "./src/main.rs", "wsl:fcode-dev").expect("rel"),
-            "/home/dev/work/fcode/src/main.rs"
+            "/home/user/work/fcode/src/main.rs"
         );
         assert_eq!(
             resolve_remote_under_root(root, "src/main.rs", "ssh:prod").expect("rel ssh"),
-            "/home/dev/work/fcode/src/main.rs"
+            "/home/user/work/fcode/src/main.rs"
         );
         assert_eq!(
             resolve_remote_under_root(root, ".", "ssh:prod").expect("dot ssh"),
@@ -1804,27 +1813,27 @@ mod permission_tests {
         );
         // Absolute paths inside the root remain valid and normalize dot segments.
         assert_eq!(
-            resolve_remote_under_root(root, "/home/dev/work/fcode/./Cargo.toml", "wsl:fcode-dev")
+            resolve_remote_under_root(root, "/home/user/work/fcode/./Cargo.toml", "wsl:fcode-dev")
                 .expect("abs"),
-            "/home/dev/work/fcode/Cargo.toml"
+            "/home/user/work/fcode/Cargo.toml"
         );
         assert_eq!(
             resolve_remote_under_root(
                 root,
-                "wsl://fcode-dev/home/dev/work/fcode/src",
+                "wsl://fcode-dev/home/user/work/fcode/src",
                 "wsl:fcode-dev"
             )
             .expect("uri"),
-            "/home/dev/work/fcode/src"
+            "/home/user/work/fcode/src"
         );
         assert_eq!(
             resolve_remote_under_root(
                 root,
-                r"\\wsl.localhost\fcode-dev\home\dev\work\fcode\src",
+                r"\\wsl.localhost\fcode-dev\home\user\work\fcode\src",
                 "wsl:fcode-dev"
             )
             .expect("unc"),
-            "/home/dev/work/fcode/src"
+            "/home/user/work/fcode/src"
         );
         // Traversal and absolute escapes are rejected.
         for raw in [
@@ -1833,8 +1842,8 @@ mod permission_tests {
             "src/../../outside",
             "..",
             "/etc/passwd",
-            "/home/dev/work/other/file",
-            "/home/dev/work/fcode/../../outside",
+            "/home/user/work/other/file",
+            "/home/user/work/fcode/../../outside",
             "../fcode-other/x",
         ] {
             assert!(
@@ -1877,7 +1886,7 @@ mod permission_tests {
 
         let wsl_unc = remote_command(
             "wsl:fcode-dev",
-            Path::new(r"\\?\UNC\wsl.localhost\fcode-dev\home\dev\fcode"),
+            Path::new(r"\\?\UNC\wsl.localhost\fcode-dev\home\user\fcode"),
             "git",
             &["status".into(), "--short".into()],
         )
@@ -1891,12 +1900,12 @@ mod permission_tests {
             .collect();
         assert_eq!(args[..5], ["-d", "fcode-dev", "--", "sh", "-lc"]);
         assert!(args[5].contains(
-            "cd '/home/dev/fcode' && GIT_PAGER=cat PAGER=cat exec 'git' 'status' '--short'"
+            "cd '/home/user/fcode' && GIT_PAGER=cat PAGER=cat exec 'git' 'status' '--short'"
         ));
 
         assert_eq!(
-            wsl_posix_cwd(Path::new(r"C:\Users\dev\repo")),
-            "/mnt/c/Users/dev/repo"
+            wsl_posix_cwd(Path::new(r"C:\Users\user\repo")),
+            "/mnt/c/Users/user/repo"
         );
 
         let ssh_cmd = remote_command("ssh:prod", Path::new("/srv/app"), "ls", &["-la".into()])

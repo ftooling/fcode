@@ -73,7 +73,7 @@ into a distro plus in-distro path, and display paths go through
 
 | Raw | Shown |
 |---|---|
-| `\\?\UNC\wsl.localhost\Ubuntu\home\dev\proj` | `wsl://Ubuntu/home/dev/proj` (desktop, TUI, session info) |
+| `\\?\UNC\wsl.localhost\Ubuntu\home\user\proj` | `wsl://Ubuntu/home/user/proj` (desktop, TUI, session info) |
 | `\\?\C:\work\acme-api` | `C:/work/acme-api` (display only) |
 
 This is presentation only. Execution and the journal keep the canonical path,
@@ -122,7 +122,7 @@ capability is a property of that route (see
 
 ## Presentation never hides the journal
 
-The v1.0.2 UI layer is a rendering concern on both clients:
+The v1.0.3 UI layer is a rendering concern on both clients:
 
 - Grouped tool summaries collapse consecutive same-category calls at render
   time. Each call keeps its own event in the journal, and expanding a group

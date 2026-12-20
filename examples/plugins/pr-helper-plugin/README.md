@@ -12,7 +12,7 @@ pull request body without shelling out on its own.
 | Field | Value |
 | --- | --- |
 | `name` | `pr-helper-plugin` |
-| `version` | `1.0.2` |
+| `version` | `1.0.3` |
 | `capabilities` | `commands.register`, `tools.register`, `process` |
 | `inject` | `tools`, `commands`, `git-guard` |
 | `provide` | `pr-helper` |

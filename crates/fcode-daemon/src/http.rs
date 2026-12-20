@@ -300,7 +300,7 @@ fn origin_is_allowed(origin: &str) -> bool {
 /// OpenAPI document.
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "fcode daemon API", version = "1.0.2"),
+    info(title = "fcode daemon API", version = env!("CARGO_PKG_VERSION")),
     paths(
         health,
         list_sessions,

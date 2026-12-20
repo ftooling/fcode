@@ -183,7 +183,7 @@ fn session_info_overlay_renders_identity_environment_and_resume_hint() {
     let mut state = AppState {
         session: Some("019b0000-0000-7000-8000-0000000000aa".into()),
         active_environment: "wsl:Ubuntu".into(),
-        workspace: "/home/dev/fcode".into(),
+        workspace: "/home/user/fcode".into(),
         branch: "release/v1.0.2".into(),
         model: "mock-alpha/model-fast".into(),
         tokens_in: 128,
@@ -196,7 +196,7 @@ fn session_info_overlay_renders_identity_environment_and_resume_hint() {
     assert!(text.contains("Session"), "session overlay title missing");
     assert!(text.contains("019b0000-0000-7000-8000-0000000000aa"));
     assert!(text.contains("WSL:Ubuntu"), "environment badge missing");
-    assert!(text.contains("/home/dev/fcode"));
+    assert!(text.contains("/home/user/fcode"));
     assert!(text.contains("fcode --resume"));
     assert!(text.contains("/copy copies"));
 }

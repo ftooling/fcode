@@ -1,31 +1,101 @@
 name: Bug report
-description: Report a reproducible bug in fcode CLI, TUI, Desktop, or Daemon
+description: Report a reproducible bug in fcode CLI, TUI, Desktop, Daemon, or MCP
 title: "[bug]: "
-labels: ["bug"]
+labels: ["bug", "needs-triage"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Do not paste API keys, tokens, or private source code.
+
+        Fast diagnostics (copy and paste into the field below):
+        - Desktop: Settings -> About -> Copy System Info
+        - CLI/TUI: `fcode --version && fcode doctor --redact`
   - type: textarea
     id: summary
     attributes:
       label: What happened
-      description: Describe what you expected versus what happened.
+      description: Describe the observed behavior and what you expected instead.
+      placeholder: "When I open ..., I expected ... but instead ..."
     validations:
       required: true
   - type: textarea
     id: repro
     attributes:
       label: Steps to reproduce
-      description: Minimal commands, inputs, or UI steps. Never paste API keys or tokens.
+      description: Minimal commands, inputs, or UI clicks. Mention whether the issue is deterministic.
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Observe ...
     validations:
       required: true
   - type: input
     id: version
     attributes:
-      label: fcode version & OS
-      placeholder: "v1.0.2 on Windows 11 / Ubuntu 24.04 / macOS 15"
+      label: fcode version
+      description: Output of `fcode --version` or the version shown in Settings -> About.
+      placeholder: "v1.0.3"
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      description: Where did the issue happen?
+      options:
+        - Desktop
+        - TUI
+        - CLI
+        - Daemon / MCP
+    validations:
+      required: true
+  - type: input
+    id: os_arch
+    attributes:
+      label: OS and architecture
+      placeholder: "Windows 11 x64 / Ubuntu 24.04 x64 / macOS 15 arm64"
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment
+      description: Where was fcode running?
+      options:
+        - Local
+        - WSL
+        - SSH
     validations:
       required: true
   - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (redacted)
+      description: Paste the output of `fcode doctor --redact` or Desktop Settings -> About -> Copy System Info. Never include API keys or secrets.
+      placeholder: |
+        fcode doctor (redacted)
+        ✓ data dir ~/.local/share/fcode
+        ✓ daemon http://127.0.0.1:8899
+        ...
+      render: text
+  - type: textarea
     id: logs
     attributes:
-      label: Scrubbed report (`fcode bug-report`)
-      description: Optional output from `fcode bug-report` (keys and local paths are redacted).
+      label: Logs or stack trace
+      description: Optional scrubbed log excerpt or crash trace from the daemon or Desktop.
+      render: text
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or recordings
+      description: Drag and drop images or short recordings that show the defect. Redact personal paths, emails, and keys first.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I removed API keys, tokens, personal paths, and private source code from this report.
+          required: true

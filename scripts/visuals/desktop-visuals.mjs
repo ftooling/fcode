@@ -56,16 +56,8 @@ async function screenshot(page, name) {
   const size = statSync(target).size;
   if (size < 4096) throw new Error(`screenshot ${name} is suspiciously small (${size} bytes)`);
   const body = await page.locator("body").innerText();
-  const privateTerms = [
-    ["arce", "hub"].join(""),
-    ["xing", "chi"].join(""),
-    "/home/" + ["fur", "kan"].join(""),
-    "c:\\users\\" + ["fur", "kan"].join(""),
-  ];
-  if (
-    /\bAMD\b|EPYC|Ryzen|Radeon/i.test(body) ||
-    privateTerms.some((term) => body.toLowerCase().includes(term))
-  ) {
+  const homeLeak = /(?:[A-Za-z]:[\\/]+Users[\\/]+|\/home\/|\/Users\/)(?!user\b|runner\b|public\b|shared\b)[A-Za-z0-9_][A-Za-z0-9._-]*/i;
+  if (/\bAMD\b|EPYC|Ryzen|Radeon/i.test(body) || homeLeak.test(body)) {
     throw new Error(`personal/local leak detected in ${name}`);
   }
   return { name, bytes: size };

@@ -1,6 +1,6 @@
 # fcode Security Model
 
-Status: v1.0.2. Only boundaries implemented in the code are listed here.
+Status: v1.0.3. Only boundaries implemented in the code are listed here.
 
 ---
 
@@ -27,8 +27,10 @@ side effect passes through a daemon-side gate.
 - Shell child processes get a sanitized environment: variables containing
   `API_KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `SSH_AUTH_SOCK`, or
   `OPENCODE*` are removed.
-- `~/.config/fcode/secrets.env` is operator-owned mode `600`; it is never read
-  by the product code or committed.
+- `~/.config/fcode/secrets.env` is operator-owned mode `600`; the daemon reads
+  it only as an operator-owned credential lookup for configured env-var names
+  (never from a workspace, and it is never committed). `DO_NOT_TRACK=1` and
+  `FCODE_TELEMETRY=0` disable diagnostics egress globally.
 - Multi-key redaction covers every configured provider key, not only the active
   route: all configured key values are redacted from logs, errors, journal
   excerpts, telemetry, and plugin output.

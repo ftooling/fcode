@@ -1,8 +1,8 @@
-# Getting Started (v1.0.2)
+# Getting Started (v1.0.3)
 
 fcode is a native Rust coding-agent harness. One daemon owns the journal and the
 agent loop; the terminal, the desktop app, and editor integrations are clients of
-that daemon. This page covers v1.0.2 and gets you from a clone to a verified
+that daemon. This page covers v1.0.3 and gets you from a clone to a verified
 change.
 
 ## Requirements
@@ -32,11 +32,11 @@ Binary outputs:
 
 | Binary | Purpose |
 |---|---|
-| `target/release/fcode` | unified CLI (v1.0.2) |
-| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.2) |
-| `target/release/fcode-tui` | Ratatui client (v1.0.2) |
-| `target/release/fcode-mcp` | MCP server over stdio (v1.0.2) |
-| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.2) |
+| `target/release/fcode` | unified CLI (v1.0.3) |
+| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.3) |
+| `target/release/fcode-tui` | Ratatui client (v1.0.3) |
+| `target/release/fcode-mcp` | MCP server over stdio (v1.0.3) |
+| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.3) |
 
 To install the CLI and the daemon onto your `PATH` instead:
 
@@ -77,9 +77,10 @@ ANTHROPIC_API_KEY=...
 GEMINI_API_KEY=...
 ```
 
-Keep them in a local, non-committed file such as `~/.config/fcode/secrets.env` with
-mode `600`, and export them from your shell profile. The product code never reads
-that file itself; it only sees what your environment already contains.
+Keep them in a local, non-committed file at `~/.config/fcode/secrets.env` with
+mode `600`. The daemon automatically resolves configured env-var names from that
+file as well as from the process environment; workspace files are never used for
+credential lookup.
 
 Preset providers use their own variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 `GEMINI_API_KEY`, and so on: see [Providers & Models](./providers.md)). Custom

@@ -10,13 +10,6 @@ use std::process::Command;
 use fcode_protocol::normalize_display_path;
 use serde::{Deserialize, Serialize};
 
-fn serialize_display_path<S>(path: &PathBuf, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    serializer.serialize_str(&normalize_display_path(&path.to_string_lossy()))
-}
-
 fn serialize_display_path_ref<S>(path: &Path, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
@@ -41,7 +34,7 @@ pub struct DiscoveredRepo {
     /// Directory name of the repository.
     pub name: String,
     /// Absolute (or root-relative) path to the repository.
-    #[serde(serialize_with = "serialize_display_path")]
+    #[serde(serialize_with = "serialize_display_path_ref")]
     pub path: PathBuf,
     /// Repository path relative to the scanned workspace root.
     pub relative_path: String,
@@ -57,7 +50,7 @@ pub struct DiscoveredRepo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceGitSummary {
     /// Root that was scanned.
-    #[serde(serialize_with = "serialize_display_path")]
+    #[serde(serialize_with = "serialize_display_path_ref")]
     pub root: PathBuf,
     /// Whether the scanned root itself is a git repository.
     pub is_root_git: bool,

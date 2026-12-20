@@ -174,7 +174,7 @@ fcode swarm --cwd ~/repo --parallel 2 "Add a health-check endpoint and verify it
 # HTTP API
 curl -X POST http://127.0.0.1:8899/api/v1/swarms \
   -H 'content-type: application/json' \
-  -d '{"goal":"Add a health-check endpoint","cwd":"/home/me/repo","max_parallel":2}'
+  -d '{"goal":"Add a health-check endpoint","cwd":"/home/user/repo","max_parallel":2}'
 ```
 
 The desktop's **▲ Swarm** button posts the same request with `max_parallel: 2`

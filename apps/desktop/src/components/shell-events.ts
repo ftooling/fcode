@@ -231,7 +231,7 @@ async function openRepoPicker(anchor: HTMLElement, placement: "bottom-start" | "
   const selected = repos.find((repo) => String(repo.path) === state.selectedRepoPath) ?? repos.find((repo) => repo.is_root) ?? repos[0]!;
   const repoPath = multi ? String(selected.path) : activeRepoCwd();
   menu.hidden = false;
-  menu.innerHTML = `<div class="picker-empty">${escapeHtml(t("repos.loading"))}</div>`;
+  menu.innerHTML = `<div class="picker-empty" role="status">${escapeHtml(t("repos.loading"))}</div>`;
   openFloatingSurface({
     anchor,
     surface: menu,
@@ -907,13 +907,21 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
     }
     if (action === "about-report-bug") {
       await fetchSystemInfo();
-      const res = await apiPost<Json>("/api/v1/telemetry/bug-report", {
-        title: `Bug report: fcode v${String((state.systemInfo as any)?.version ?? state.version).replace(/^v/i, "")}`,
-        notes: systemInfoMarkdown(),
-      });
-      const githubUrl = String(res.github_url ?? "");
-      if (githubUrl) await openExternalUrl(githubUrl);
-      toast(t("telemetry.issueCopied"));
+      try {
+        const res = await apiPost<Json>("/api/v1/telemetry/bug-report", {
+          title: `Bug report: fcode v${String((state.systemInfo as any)?.version ?? state.version).replace(/^v/i, "")}`,
+          notes: systemInfoMarkdown(),
+        });
+        const githubUrl = String(res.github_url ?? "");
+        if (githubUrl) {
+          await openExternalUrl(githubUrl);
+          toast(t("settings.aboutReportOpened"));
+        } else {
+          toast(t("settings.aboutReportFailed"));
+        }
+      } catch {
+        toast(t("settings.aboutReportFailed"));
+      }
       return;
     }
     if (action === "about-check-updates") {
@@ -1061,6 +1069,20 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
         const checked = (target as HTMLInputElement).checked;
         state.diagnosticsEnabled = checked;
         await updateDiagnostics(checked);
+        return;
+      }
+      if (target.matches("[data-setting='crash_reports_enabled']")) {
+        const checked = (target as HTMLInputElement).checked;
+        const previous = state.crashReportsEnabled;
+        state.crashReportsEnabled = checked;
+        const saved = await patchSettings({ crash_reports_enabled: checked });
+        if (!saved) {
+          state.crashReportsEnabled = previous;
+          toast(t("error.saveFailed", { name: t("settings.section.privacy") }));
+        } else {
+          toast(t("toast.settingsSaved"));
+        }
+        rerenderActive();
         return;
       }
       if (target.matches("[data-setting='mascot_enabled']")) {

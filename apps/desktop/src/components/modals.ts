@@ -119,22 +119,41 @@ export function showModal(html: string, wide = false): void {
  * the copy). Same-dialog navigation and data refreshes use this instead;
  * genuinely new dialogs keep using `showModal`/`ensureNestedModal`.
  */
+function stableFocusSelector(node: Element | null): string | null {
+  if (!(node instanceof HTMLElement)) return null;
+  for (const attr of ["data-setting", "data-settings", "data-action", "data-tab", "data-set-locale"]) {
+    const value = node.getAttribute(attr);
+    if (value) {
+      const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      return `[${attr}="${escaped}"]`;
+    }
+  }
+  if (node.id) return `#${node.id.replace(/[^A-Za-z0-9_-]/g, "\\$&")}`;
+  return null;
+}
+
 export function refreshModal(html: string, wide = false): boolean {
   const nested = document.querySelector<HTMLElement>("#modal-nested");
   const activeCard = nested && !nested.hidden
     ? nested.querySelector<HTMLElement>("#modal-nested-card")
     : null;
   if (activeCard) {
-    const keepFocus = activeCard.contains(document.activeElement);
-    renderModalCard(activeCard, html, wide, closeNestedModal, !keepFocus);
+    const selector = activeCard.contains(document.activeElement)
+      ? stableFocusSelector(document.activeElement)
+      : null;
+    renderModalCard(activeCard, html, wide, closeNestedModal, !selector);
+    if (selector) activeCard.querySelector<HTMLElement>(selector)?.focus();
     return true;
   }
   const baseModal = document.querySelector<HTMLElement>("#modal");
   if (!baseModal || baseModal.hidden) return false;
   const card = document.querySelector<HTMLElement>("#modal-card");
   if (!card) return false;
-  const keepFocus = card.contains(document.activeElement);
-  renderModalCard(card, html, wide, closeModal, !keepFocus);
+  const selector = card.contains(document.activeElement)
+    ? stableFocusSelector(document.activeElement)
+    : null;
+  renderModalCard(card, html, wide, closeModal, !selector);
+  if (selector) card.querySelector<HTMLElement>(selector)?.focus();
   return true;
 }
 

@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -457,49 +458,127 @@ fn extract_mcp_servers(value: &Value, source: &str, vault: &mut SecretVault) -> 
     out
 }
 
+fn string_field(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn imported_models(value: Option<&Value>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(text) = item.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+                    out.push(text.to_string());
+                    continue;
+                }
+                if let Some(entry) = item.as_object() {
+                    for key in ["modelID", "id", "model", "name"] {
+                        if let Some(text) = string_field(entry.get(key)) {
+                            out.push(text);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Value::Object(models) => {
+            let mut keys: Vec<&String> = models.keys().collect();
+            keys.sort();
+            for key in keys {
+                if let Some(entry) = models.get(key).and_then(Value::as_object)
+                    && let Some(model_id) = string_field(entry.get("modelID"))
+                {
+                    out.push(model_id);
+                } else if !key.trim().is_empty() {
+                    out.push(key.trim().to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn infer_wire(
+    package: Option<&str>,
+    raw: Option<&Value>,
+    settings: Option<&serde_json::Map<String, Value>>,
+) -> Option<String> {
+    if let Some(wire) = string_field(raw.and_then(|value| value.get("wire")))
+        .or_else(|| string_field(settings.and_then(|map| map.get("wire"))))
+    {
+        return Some(wire);
+    }
+    let package = package?.to_ascii_lowercase();
+    if package.contains("anthropic") {
+        Some("anthropic_messages".to_string())
+    } else if package.contains("google") || package.contains("gemini") {
+        Some("gemini_native".to_string())
+    } else if package.contains("openai") || package.contains("compatible") {
+        Some("openai_chat".to_string())
+    } else {
+        None
+    }
+}
+
 fn provider_entry_from_masked(
     name: &str,
     masked: &Value,
     vault: &mut SecretVault,
 ) -> Option<(StoredProviderConfig, Value)> {
     let obj = masked.as_object()?;
-    let base_url = obj
-        .get("base_url")
-        .or_else(|| obj.get("baseURL"))
-        .or_else(|| obj.get("url"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let settings = obj.get("settings").and_then(Value::as_object);
+    let fields = ["base_url", "baseURL", "baseUrl", "url"];
+    let base_url = fields
+        .iter()
+        .find_map(|key| string_field(obj.get(*key)))
+        .or_else(|| {
+            settings.and_then(|map| fields.iter().find_map(|key| string_field(map.get(*key))))
+        })
+        .unwrap_or_default();
     if base_url.is_empty() {
         return None;
     }
-    let api_key_env = obj
-        .get("api_key_env")
-        .or_else(|| obj.get("apiKeyEnv"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let api_key = obj
-        .get("api_key")
-        .or_else(|| obj.get("apiKey"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let wire = obj
-        .get("wire")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let chat_models = obj
-        .get("chat_models")
-        .or_else(|| obj.get("models"))
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
+    let api_key_env = string_field(obj.get("api_key_env"))
+        .or_else(|| string_field(obj.get("apiKeyEnv")))
+        .or_else(|| {
+            obj.get("env")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+                        })
+                })
                 .map(ToOwned::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        });
+    let api_key = string_field(obj.get("api_key"))
+        .or_else(|| string_field(obj.get("apiKey")))
+        .or_else(|| string_field(settings.and_then(|map| map.get("apiKey"))))
+        .or_else(|| string_field(settings.and_then(|map| map.get("api_key"))));
+    let wire = infer_wire(
+        string_field(obj.get("package"))
+            .or_else(|| string_field(obj.get("npm")))
+            .as_deref(),
+        Some(masked),
+        settings,
+    );
+    let mut chat_models = imported_models(obj.get("chat_models").or_else(|| obj.get("models")));
+    if chat_models.is_empty() {
+        chat_models = imported_models(settings.and_then(|map| map.get("models")));
+    }
 
     let mut cfg = StoredProviderConfig {
         base_url: base_url.clone(),
@@ -538,13 +617,14 @@ fn provider_entry_from_masked(
         "wire": cfg.wire,
         "chat_models": cfg.chat_models,
     });
-    if obj.get("api_key").is_some() || obj.get("apiKey").is_some() {
+    let masked_key = obj
+        .get("api_key")
+        .or_else(|| obj.get("apiKey"))
+        .or_else(|| settings.and_then(|map| map.get("apiKey")))
+        .or_else(|| settings.and_then(|map| map.get("api_key")))
+        .cloned();
+    if let Some(masked_key) = masked_key {
         // show masked placeholder, never raw
-        let masked_key = obj
-            .get("api_key")
-            .or_else(|| obj.get("apiKey"))
-            .cloned()
-            .unwrap_or(Value::Null);
         if let Some(map) = preview.as_object_mut() {
             map.insert("api_key".to_string(), masked_key);
         }
@@ -561,7 +641,7 @@ fn extract_providers(
     let Some(map) = value.as_object() else {
         return out;
     };
-    let Some(providers) = map.get("providers") else {
+    let Some(providers) = map.get("providers").or_else(|| map.get("provider")) else {
         return out;
     };
     let Some(pmap) = providers.as_object() else {
@@ -921,6 +1001,7 @@ async fn preview_handler(
 }
 
 async fn apply_handler(
+    State(state): State<Arc<DaemonState>>,
     Json(body): Json<ImportRequest>,
 ) -> Result<Json<ImportApplyResult>, (StatusCode, String)> {
     if !body.confirm {
@@ -936,9 +1017,30 @@ async fn apply_handler(
         )
     })?;
     let config_dir = fcode_provider::config_store::config_dir();
-    apply_import(&home, &config_dir, &body.sources)
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+    let applied = apply_import(&home, &config_dir, &body.sources)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // Imported providers must become live immediately, otherwise they show up
+    // in the provider list but stay offline and absent from the model picker
+    // until the daemon restarts.
+    if applied.providers_added > 0 || applied.providers_updated > 0 {
+        if let Some(backend) = &state.provider
+            && let Err(error) = backend.reload_from_disk()
+        {
+            tracing::warn!(%error, "provider reload after import failed");
+        }
+        if crate::posthog::is_egress_allowed_from_env(
+            &fcode_provider::config_store::load_settings().unwrap_or_default(),
+        ) {
+            for _ in 0..applied.providers_added {
+                tokio::spawn(crate::posthog::capture_event(
+                    "provider_connected",
+                    "daemon",
+                    json!({ "app_mode": "daemon" }),
+                ));
+            }
+        }
+    }
+    Ok(Json(applied))
 }
 
 pub fn router() -> Router<Arc<DaemonState>> {
@@ -969,6 +1071,73 @@ mod tests {
             fs::create_dir_all(parent).expect("create parent");
         }
         fs::write(path, contents).expect("write file");
+    }
+
+    #[test]
+    fn opencode_nested_provider_shape_imports_models_and_inline_key() {
+        let home = temp_dir("home-opencode-shape");
+        let config_dir = temp_dir("config-opencode-shape");
+        write(
+            &home.join(".config/opencode/opencode.json"),
+            r#"{
+  "providers": {
+    "gateway": {
+      "name": "Gateway",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "env": ["GATEWAY_API_KEY"],
+      "settings": {
+        "baseURL": "https://gateway.example/v1",
+        "apiKey": "fixture-imported-key-123456"
+      },
+      "models": {
+        "opencode/big-pickle": { "name": "Big Pickle", "modelID": "opencode/big-pickle" },
+        "opencode/fast": { "name": "Fast" }
+      }
+    }
+  }
+}"#,
+        );
+
+        let preview =
+            build_import_preview(&home, &config_dir, &["opencode".to_string()]).expect("preview");
+        let provider = preview
+            .providers
+            .iter()
+            .find(|entry| entry["name"] == "gateway")
+            .expect("gateway provider imported from nested OpenCode shape");
+        assert_eq!(provider["base_url"], json!("https://gateway.example/v1"));
+        assert!(
+            provider["chat_models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model == "opencode/big-pickle")
+        );
+        assert!(!preview.diff.contains("fixture-imported-key-123456"));
+
+        let applied = apply_import(&home, &config_dir, &["opencode".to_string()]).expect("apply");
+        assert_eq!(applied.providers_added, 1);
+        let doc = load_providers_from(&config_dir.join("providers.toml")).expect("providers.toml");
+        let cfg = doc.providers.get("gateway").expect("gateway saved");
+        assert_eq!(cfg.base_url, "https://gateway.example/v1");
+        assert_eq!(
+            cfg.chat_models,
+            vec![
+                "opencode/big-pickle".to_string(),
+                "opencode/fast".to_string()
+            ]
+        );
+        assert_eq!(cfg.keys.len(), 1);
+        assert_eq!(
+            cfg.keys[0].api_key.as_deref(),
+            Some("fixture-imported-key-123456")
+        );
+
+        let pool = crate::provider_pool::ProviderPoolRegistry::from_document_and_env(
+            &doc,
+            &std::collections::BTreeMap::new(),
+        );
+        assert!(pool.ready_provider_ids().contains(&"gateway".to_string()));
     }
 
     #[test]

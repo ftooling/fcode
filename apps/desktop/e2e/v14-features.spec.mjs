@@ -594,11 +594,11 @@ test("project environment syncs badges, left-bottom picker, remote browser, and 
   await expect(page.locator("#environment-deck")).toContainText("WSL · Ubuntu-24.04");
 
   await browser.locator("[data-rb-entry]").first().click();
-  await expect(browser.locator(".remote-browser-path")).toContainText("/home/dev/fcode");
+  await expect(browser.locator(".remote-browser-path")).toContainText("/home/user/fcode");
   await browser.locator("[data-rb-select]").click();
   await expect(modal).toBeHidden();
   await expect(page.locator("#environment-deck")).toContainText("WSL · Ubuntu-24.04");
-  await expect(page.locator("#workspace-path")).toContainText("wsl://Ubuntu-24.04/home/dev/fcode");
+  await expect(page.locator("#workspace-path")).toContainText("wsl://Ubuntu-24.04/home/user/fcode");
   await expect(page.locator("#project-tree .env-badge", { hasText: "WSL" }).first()).toBeVisible();
   await expect(page.locator("#project-tree .env-badge", { hasText: "Local" }).first()).toBeVisible();
 

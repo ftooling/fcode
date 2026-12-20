@@ -1,0 +1,65 @@
+name: Issue triage
+
+on:
+  issues:
+    types: [opened, reopened]
+
+permissions: {}
+
+jobs:
+  triage:
+    name: Triage labels and area detection
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Apply needs-triage and form-derived area labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          case "${ISSUE_ACTOR}" in
+            *'[bot]') exit 0 ;;
+          esac
+          gh issue edit "${ISSUE_NUMBER}" --add-label "needs-triage" >/dev/null 2>&1 || true
+          # Parse the structured YAML issue form sections without trusting raw markup.
+          section() {
+            printf '%s\n' "${ISSUE_BODY}" | awk -v name="$1" '
+              index($0, "### " name) == 1 { capture=1; next }
+              capture && /^### / { exit }
+              capture { print }
+            '
+          }
+          labels=()
+          surface="$(section "Surface" | tr '[:upper:]' '[:lower:]')"
+          case "${surface}" in
+            *desktop*) labels+=("desktop") ;;
+            *tui*) labels+=("tui") ;;
+            *daemon*|*mcp*) labels+=("daemon") ;;
+            *cli*) labels+=("daemon") ;;
+            *documentation*) labels+=("docs") ;;
+          esac
+          environment="$(section "Environment" | tr '[:upper:]' '[:lower:]')"
+          case "${environment}" in
+            *wsl*) labels+=("wsl" "linux") ;;
+            *ssh*) labels+=("ssh") ;;
+            *local*) : ;;
+          esac
+          os_arch="$(section "OS and architecture" | tr '[:upper:]' '[:lower:]')"
+          case "${os_arch}" in
+            *windows*) labels+=("windows") ;;
+            *macos*|*darwin*) labels+=("macos") ;;
+            *linux*|*ubuntu*|*debian*) labels+=("linux") ;;
+          esac
+          # Deduplicate before calling the API.
+          unique="$(printf '%s\n' "${labels[@]}" | awk 'NF && !seen[$0]++')"
+          while IFS= read -r label; do
+            [ -n "${label}" ] || continue
+            gh issue edit "${ISSUE_NUMBER}" --add-label "${label}" >/dev/null 2>&1 || true
+          done <<<"${unique}"

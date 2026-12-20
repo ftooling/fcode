@@ -227,7 +227,7 @@ function renderBreadcrumbs(session: RemoteBrowserSession): string {
     ${crumbs
       .map(
         (crumb, index) =>
-          `<button type="button" class="remote-browser-crumb${index === crumbs.length - 1 ? " active" : ""}" data-rb-crumb="${escapeHtml(crumb.path)}" title="${escapeHtml(crumb.path)}">${escapeHtml(crumb.label)}</button>${index < crumbs.length - 1 ? `<span class="remote-browser-crumb-sep" aria-hidden="true">/</span>` : ""}`,
+          `<button type="button" class="remote-browser-crumb${index === crumbs.length - 1 ? " active" : ""}" data-rb-crumb="${escapeHtml(crumb.path)}" title="${escapeHtml(crumb.path)}"${index === crumbs.length - 1 ? ' aria-current="page"' : ""}>${escapeHtml(crumb.label)}</button>${index < crumbs.length - 1 ? `<span class="remote-browser-crumb-sep" aria-hidden="true">/</span>` : ""}`,
       )
       .join("")}
   </nav>`;
@@ -236,6 +236,7 @@ function renderBreadcrumbs(session: RemoteBrowserSession): string {
 function renderRemoteBrowserMarkup(session: RemoteBrowserSession): string {
   const displayPath = displayWorkspacePath(session.path) || "/";
   const entries = filteredEntries(session);
+  const hasFilter = session.filter.trim().length > 0;
   const suggestions = [...new Set([
     ...(session.parent ? [session.parent] : []),
     ...session.entries.map((entry) => entry.path),
@@ -246,7 +247,7 @@ function renderRemoteBrowserMarkup(session: RemoteBrowserSession): string {
     : session.error
       ? `<div class="remote-browser-status error" role="alert">${escapeHtml(t("remoteBrowser.error", { error: session.error }))}</div>`
       : entries.length === 0
-        ? `<div class="remote-browser-status">${escapeHtml(t("remoteBrowser.empty"))}</div>`
+        ? `<div class="remote-browser-status">${escapeHtml(t(hasFilter ? "remoteBrowser.noMatches" : "remoteBrowser.empty"))}</div>`
         : entries
             .map(
               (entry, index) =>
@@ -283,7 +284,7 @@ function renderRemoteBrowserMarkup(session: RemoteBrowserSession): string {
         <span class="hint remote-browser-keyboard-hint">${escapeHtml(t("remoteBrowser.keyboardHint"))}</span>
       </div>
       ${recent}
-      <div class="remote-browser-list" role="listbox" aria-label="${escapeHtml(t("remoteBrowser.entries"))}">${list}</div>
+      <div class="remote-browser-list" role="group" aria-label="${escapeHtml(t("remoteBrowser.entries"))}">${list}</div>
       <div class="modal-actions">
         <button type="button" class="ghost-button" data-close-modal="1">${escapeHtml(t("common.cancel"))}</button>
         <button type="button" class="primary-button" data-rb-select ${canSelect ? "" : "disabled"}>${escapeHtml(t("remoteBrowser.open"))}</button>

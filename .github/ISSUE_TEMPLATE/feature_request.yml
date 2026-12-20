@@ -1,19 +1,54 @@
 name: Feature request
 description: Propose an improvement or protocol integration for fcode
 title: "[feat]: "
-labels: ["enhancement"]
+labels: ["enhancement", "needs-triage"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping shape fcode. Describe the workflow or pain point first, then the behavior you want.
   - type: textarea
     id: problem
     attributes:
       label: Problem
       description: What workflow or pain point does this address?
+      placeholder: "I use fcode with ... and currently ..."
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
       label: Proposed behavior
-      description: How should this work across CLI, TUI, or Desktop?
+      description: How should this work across CLI, TUI, Desktop, or Daemon/MCP?
     validations:
       required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Primary surface
+      options:
+        - Desktop
+        - TUI
+        - CLI
+        - Daemon / MCP
+        - Providers
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds or other designs you considered.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Mockups, links, or examples. Do not paste API keys or private source code.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and discussions for this request.
+          required: true

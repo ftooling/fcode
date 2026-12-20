@@ -59,16 +59,16 @@ export function openReleaseNotesModal(status: UpdateStatus = currentStatus()): v
   overlay.className = "onboarding-modal release-notes-modal";
   overlay.setAttribute("role", "dialog");
   overlay.setAttribute("aria-modal", "true");
-  overlay.setAttribute("aria-label", t("updater.notesTitle"));
+  overlay.setAttribute("aria-label", `${t("updater.notesTitle")} · ${releaseTag(status)}`);
   const card = document.createElement("div");
   card.className = "onboarding-card release-notes-card";
   overlay.appendChild(card);
   card.innerHTML = `<header class="onboarding-header">
       <div class="onboarding-brand">fcode</div>
-      <h2>${escapeHtml(t("updater.notesTitle"))} · ${escapeHtml(releaseTag(status))}</h2>
+      <h2 tabindex="-1" data-release-notes-heading>${escapeHtml(t("updater.notesTitle"))} · ${escapeHtml(releaseTag(status))}</h2>
       <p>${escapeHtml(t("updater.modalDesc"))}</p>
     </header>
-    <section class="onboarding-body release-notes-scroll">${renderReleaseNotesMarkup(status)}</section>
+    <section class="onboarding-body release-notes-scroll" tabindex="0" aria-label="${escapeHtml(t("updater.notesTitle"))}">${renderReleaseNotesMarkup(status)}</section>
     <footer class="onboarding-footer">
       <span class="import-muted">${escapeHtml(t("updater.privacyNote"))}</span>
       <button type="button" class="ghost-button small" data-release-notes-close>${escapeHtml(t("common.close"))}</button>
@@ -76,7 +76,7 @@ export function openReleaseNotesModal(status: UpdateStatus = currentStatus()): v
   document.body.appendChild(overlay);
   const layer = pushManagedOverlay(overlay, {
     dialog: card,
-    initialFocus: card.querySelector<HTMLElement>("[data-release-notes-close]"),
+    initialFocus: card.querySelector<HTMLElement>("[data-release-notes-heading]"),
   });
   card.querySelector<HTMLElement>("[data-release-notes-close]")?.addEventListener("click", () => layer.close());
   overlay.addEventListener("click", (event) => {
@@ -110,7 +110,7 @@ function updaterCardMarkup(status: UpdateStatus): string {
       ${status.asset_name ? `<span>${escapeHtml(t("updater.asset"))} <code>${escapeHtml(status.asset_name)}</code></span>` : ""}
     </div>
     <p class="updater-notes-label">${escapeHtml(t("updater.notesTitle"))}</p>
-    <div class="updater-notes markdown-body" data-updater-notes>${notes}</div>
+    <div class="updater-notes markdown-body" data-updater-notes tabindex="0" role="region" aria-label="${escapeHtml(t("updater.notesTitle"))}">${notes}</div>
     ${(hasNotes || releaseUrl) ? `<button type="button" class="link-button updater-release" data-update-notes ${MIN}>${escapeHtml(t("updater.viewNotes"))}</button>` : ""}
     <div class="updater-actions">
       <button type="button" class="ghost-button small" data-update-check>${escapeHtml(t("updater.checkNow"))}</button>

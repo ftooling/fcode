@@ -184,7 +184,7 @@ export async function fetchWorkspaceInfo(): Promise<Json> {
     cwd,
     branch,
     daemon: daemonBaseUrl(),
-    version: "1.0.2",
+    version: "1.0.3",
   };
 }
 

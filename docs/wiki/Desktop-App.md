@@ -223,7 +223,7 @@ Windows sidecar and installer pipeline:
 
 ```bash
 just desktop-win     # xwin build of fcode/fcode-daemon/fcode-tui/fcode-mcp + NSIS bundle
-just stage-win       # stage binaries and fcode_1.0.2_x64-setup.exe for inspection
+just stage-win       # stage binaries and fcode_1.0.3_x64-setup.exe for inspection
 just visual-verify   # screenshot the running app for PR evidence
 ```
 

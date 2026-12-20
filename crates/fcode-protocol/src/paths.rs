@@ -89,15 +89,15 @@ pub fn normalize_display_path(raw: &str) -> String {
         let cleaned = rest.trim_start_matches(['\\', '/']);
         return cleaned.to_string();
     }
-    if let Some(rest) = strip_prefix_ascii_ci(value, r"\\wsl.localhost\") {
-        if let Some(wsl) = normalize_wsl_tail(rest) {
-            return wsl;
-        }
+    if let Some(rest) = strip_prefix_ascii_ci(value, r"\\wsl.localhost\")
+        && let Some(wsl) = normalize_wsl_tail(rest)
+    {
+        return wsl;
     }
-    if let Some(rest) = strip_prefix_ascii_ci(value, r"\\wsl$\") {
-        if let Some(wsl) = normalize_wsl_tail(rest) {
-            return wsl;
-        }
+    if let Some(rest) = strip_prefix_ascii_ci(value, r"\\wsl$\")
+        && let Some(wsl) = normalize_wsl_tail(rest)
+    {
+        return wsl;
     }
     value.to_string()
 }

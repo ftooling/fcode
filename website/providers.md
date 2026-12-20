@@ -1,6 +1,6 @@
 # Providers & Models
 
-Status: v1.0.2. Model routing in fcode stays explicit, and two rules hold
+Status: v1.0.3. Model routing in fcode stays explicit, and two rules hold
 everywhere:
 
 1. **Explicit model lists**: every provider carries its own list of model ids.

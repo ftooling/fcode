@@ -875,16 +875,14 @@ async fn discover(
                         .as_ref()
                         .or(c.api_key_env.as_ref())
                         .or(cfg.and_then(|cfg| cfg.api_key_env.as_ref()))
-                    {
-                        if let Some(k) = secrets_env
+                        && let Some(k) = secrets_env
                             .get(env)
                             .filter(|value| !value.trim().is_empty())
                             .cloned()
                             .or_else(|| std::env::var(env).ok())
-                        {
-                            secret = k;
-                            break;
-                        }
+                    {
+                        secret = k;
+                        break;
                     }
                 }
                 if secret.is_empty()

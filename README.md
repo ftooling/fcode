@@ -10,7 +10,7 @@
 <p align="center"><strong>Native Rust coding-agent harness: CLI, Ratatui TUI, Tauri v2 Desktop, MCP, ACP, and multi-agent /swarm on one event-sourced engine.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/ftooling/fcode/releases/tag/v1.0.2"><img alt="Release v1.0.2" src="https://img.shields.io/badge/release-v1.0.2-58c4dc.svg" /></a>
+  <a href="https://github.com/ftooling/fcode/releases/tag/v1.0.3"><img alt="Release v1.0.3" src="https://img.shields.io/badge/release-v1.0.3-58c4dc.svg" /></a>
   <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7dd3a8.svg" /></a>
   <a href="https://www.rust-lang.org/"><img alt="Rust 1.90+" src="https://img.shields.io/badge/Rust-1.90+-d97757.svg" /></a>
   <a href="docs/STANDARDS.md"><img alt="MCP 2026-07-28" src="https://img.shields.io/badge/MCP-2026--07--28-b48ead.svg" /></a>
@@ -32,8 +32,10 @@ Most coding agents wrap a Node.js or Python loop around shell calls and keep sep
 - **Zero-config launch, 330 providers:** Pick up existing env keys or local servers automatically (`Ollama`, `LM Studio`, `llama.cpp`, `vLLM`), or connect via the searchable `/connect` catalog across OpenAI, Anthropic, Google Gemini, OpenRouter, Bedrock, Vertex, Azure, and custom compatible gateways.
 - **Built-in `/swarm` coordination:** An orchestrator, planner, cross-family critic, and git worktree workers run as real engine sessions with logical file locks and critic veto.
 - **Desktop and TUI parity:** 6 zero-credential internal MCP presets (`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`, `fcode-diagnostics`, `fcode-docs`), remote Streamable HTTP / SSE MCP servers, one-click raw config editing, integrated `portable-pty` terminal, 9 themes, and EN/TR UI locales. As of
-  v1.0.2 shell commands route over real WSL and SSH sessions, and clipboard
-  images paste straight into multimodal models.
+  v1.0.3 shell commands route over real WSL and SSH sessions, clipboard
+  images paste straight into multimodal models, providers can be imported from
+  OpenCode configs or deleted safely, and custom/loopback providers report real
+  readiness with inline or pooled credentials.
 
 ## About the name
 
@@ -61,7 +63,7 @@ scoop bucket add fcode https://github.com/ftooling/scoop-bucket.git && scoop ins
 cargo install --git https://github.com/ftooling/fcode.git fcode-cli
 ```
 
-Windows Desktop installer (`fcode_1.0.2_x64-setup.exe`, bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp` with `SHA256SUMS.txt`) is published under [Releases](https://github.com/ftooling/fcode/releases/tag/v1.0.2).
+Windows Desktop installer (`fcode_1.0.3_x64-setup.exe`, bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp` with `SHA256SUMS.txt`) is published under [Releases](https://github.com/ftooling/fcode/releases/tag/v1.0.3).
 
 ```bash
 fcode                # interactive TUI in the current workspace
@@ -75,9 +77,10 @@ fcode run "..."      # single-shot headless run
 |---|---|---|
 | ![Desktop dark](assets/demo/desktop-dark.png) | ![Desktop light](assets/demo/desktop-light.png) | ![Ratatui TUI](assets/demo/tui-welcome.png) |
 
-## Benchmarks (`v1.0.2`)
+## Benchmarks (`v1.0.2` evidence)
 
-Measured on GitHub-hosted standard CI runners (`ubuntu-latest` and
+Benchmark evidence was recorded on v1.0.2; v1.0.3 carries these results forward
+without claiming a new benchmark run. Measured on GitHub-hosted standard CI runners (`ubuntu-latest` and
 `windows-latest`) against all installable CLI competitors in the same job
 ([run 50552398228](https://github.com/ftooling/fcode/actions/runs/50552398228),
 [benchmarks/results.json](benchmarks/results.json)):

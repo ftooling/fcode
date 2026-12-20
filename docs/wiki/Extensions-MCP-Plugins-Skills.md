@@ -72,7 +72,7 @@ raw config and global/workspace folder actions.
 
 ```toml
 name = "release-notes"
-version = "1.0.2"
+version = "1.0.3"
 description = "Draft release notes from the journal"
 capabilities = ["process", "files"]
 
@@ -151,7 +151,7 @@ Configuration: `~/.local/share/fcode/mcp.json`.
       "name": "project-tools",
       "command": "./bin/mcp",
       "scope": "project",
-      "project": "/home/me/repo",
+      "project": "/home/user/repo",
       "enabled": true
     }
   ]
@@ -233,7 +233,7 @@ engine as the daemon:
 - The stdio server never writes protocol noise to stdout.
 
 ::: warning Runtime boundary
-v1.0.2 ships the MCP server, native presets, remote server management, the
+v1.0.3 ships the MCP server, native presets, remote server management, the
 schema lock, the SSRF guard, the bridge contract, and the refined management
 surface (two-tab add flow, raw config editor/system-open, Plugins/Skills tabs).
 The daemon's own agent tool loop still uses the native `fcode-tools` set:

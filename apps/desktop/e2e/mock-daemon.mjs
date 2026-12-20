@@ -9,7 +9,7 @@ export function mockDaemon() {
   const scenario = params.get("scenario") ?? "welcome";
   const cwd = scenario === "visuals" ? "/workspace/acme-api" : "/workspace/fcode";
   const rawWorkspaceCwd = scenario === "verbatim"
-    ? "\\\\?\\UNC\\wsl.localhost\\fcode-dev\\home\\dev\\work\\fcode"
+    ? "\\\\?\\UNC\\wsl.localhost\\fcode-dev\\home\\user\\work\\fcode"
     : cwd;
   const repoName = cwd.split("/").pop() ?? "fcode";
   const now = Date.now();
@@ -163,12 +163,12 @@ export function mockDaemon() {
   });
 
   const bugReport = (title) => {
-    const safeTitle = String(title || "Bug report: fcode v1.0.2");
+    const safeTitle = String(title || "Bug report: fcode v1.0.3");
     const markdown = [
       `# ${safeTitle}`,
       "",
       "## Environment",
-      "- Version: 1.0.2",
+      "- Version: 1.0.3",
       "- Workspace: /home/<USER>/workspace/fcode",
       "- Runtime: desktop mock",
       "",
@@ -183,7 +183,7 @@ export function mockDaemon() {
     };
   };
 
-  const wslCwd = "\\\\wsl.localhost\\fcode-dev\\home\\dev\\work\\fcode";
+  const wslCwd = "\\\\wsl.localhost\\fcode-dev\\home\\user\\work\\fcode";
   const sessions = [
     { id: "019b0000-0000-7000-8000-000000000001", title: scenario === "visuals" ? "Add rate-limit middleware" : "fcode", status: "idle", model: "mock-provider/mock-model-fast", last_seq: 9, cwd: scenario === "wsl" ? wslCwd : rawWorkspaceCwd, updated_at: new Date(now - 120000).toISOString() },
     { id: "019b0000-0000-7000-8000-000000000002", title: scenario === "visuals" ? "Document API headers" : "terminal grid audit", status: "active", model: "mock-provider/mock-model-pro", last_seq: 4, cwd, updated_at: new Date(now - 3600000).toISOString() },
@@ -223,7 +223,7 @@ export function mockDaemon() {
   ];
   const approvalEvent = { seq: 6, kind: { type: "approval_requested", data: { approval_id: "019b0000-0000-7000-8000-0000000000aa", turn_id: "t2", kind: "file_edit", summary: "edit_file · apps/desktop/src/main.ts", arguments: { path: "apps/desktop/src/main.ts", edits: [{ op: "replace", line: 12, text: "const next = true;" }] } } } };
   const markdownText = [
-    "## v1.0.2 verification matrix",
+    "## v1.0.3 verification matrix",
     "",
     "| Tool | Status |",
     "| --- | --- |",
@@ -247,7 +247,7 @@ export function mockDaemon() {
   ].join("\n");
   const markdownEvents = [
     { seq: 1, kind: { type: "session_started", data: { cwd, model: "mock-provider/mock-model-fast", title: "Markdown & tool groups" } } },
-    { seq: 2, kind: { type: "user_message", data: { text: "Render the v1.0.2 matrix and inspect twelve files." } } },
+    { seq: 2, kind: { type: "user_message", data: { text: "Render the v1.0.3 matrix and inspect twelve files." } } },
     { seq: 3, kind: { type: "assistant_message", data: { text: markdownText, reasoning: "Tables, fenced artifacts, and read-only calls are folded separately.", model: "mock-provider/mock-model-fast", usage: { input_tokens: 900, output_tokens: 420 } } } },
   ];
   let markdownSeq = 4;
@@ -409,7 +409,7 @@ export function mockDaemon() {
     {
       id: "builtin:swarm",
       name: "swarm",
-      version: "1.0.2",
+      version: "1.0.3",
       enabled: true,
       builtin: true,
       description: "Built-in /swarm multi-agent coordinator skill",
@@ -601,7 +601,7 @@ export function mockDaemon() {
       if (bare === "/api/v1/environments/browse") {
         const q = new URLSearchParams(path.split("?")[1] ?? "");
         const envId = q.get("env") || activeEnvironmentId;
-        const requested = q.get("path") || "/home/dev";
+        const requested = q.get("path") || "/home/user";
         return JSON.stringify({
           env: envId,
           cwd: requested,

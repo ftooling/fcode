@@ -252,7 +252,7 @@ export async function fetchGitBranches(cwd = activeRepoCwd()): Promise<GitBranch
       `/api/v1/git/branches?cwd=${encodeURIComponent(cwd)}`,
     );
   } catch (error) {
-    hooks.toast(`git branches failed: ${String(error)}`);
+    hooks.toast(t("repos.branchesFailed", { error: String(error) }));
     return null;
   }
 }

@@ -93,26 +93,48 @@ pub(super) fn cmd_tree(_args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) async fn cmd_doctor(_args: Vec<String>) -> Result<(), String> {
+pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
+    let redact = args.iter().any(|arg| arg == "--redact");
+    if let Some(unknown) = args
+        .iter()
+        .find(|arg| !matches!(arg.as_str(), "--redact" | "--json"))
+    {
+        return Err(format!("unknown doctor flag `{unknown}`"));
+    }
+    let clean = |text: &str| {
+        if redact {
+            crate::posthog::scrub_text(text)
+        } else {
+            text.to_string()
+        }
+    };
+    let clean_path = |path: &std::path::Path| {
+        let normalized = fcode_protocol::normalize_display_path(&path.display().to_string());
+        clean(&normalized)
+    };
     let mut failures = 0;
-    println!("fcode doctor");
+    println!("fcode doctor{}", if redact { " (redacted)" } else { "" });
     let data = data_dir();
     match std::fs::create_dir_all(&data).and_then(|()| {
         let probe = data.join(".doctor");
         std::fs::write(&probe, b"ok")?;
         std::fs::remove_file(probe)
     }) {
-        Ok(()) => println!("  ✓ data dir {}", data.display()),
+        Ok(()) => println!("  ✓ data dir {}", clean_path(&data)),
         Err(error) => {
             failures += 1;
-            println!("  ✗ data dir {}: {error}", data.display());
+            println!(
+                "  ✗ data dir {}: {}",
+                clean_path(&data),
+                clean(&error.to_string())
+            );
         }
     }
     match ensure_daemon().await {
-        Ok(api) => println!("  ✓ daemon {}", api.base),
+        Ok(api) => println!("  ✓ daemon {}", clean(&api.base)),
         Err(error) => {
             failures += 1;
-            println!("  ✗ daemon: {error}");
+            println!("  ✗ daemon: {}", clean(&error));
         }
     }
     match ProviderBackend::from_env() {
@@ -133,13 +155,13 @@ pub(super) async fn cmd_doctor(_args: Vec<String>) -> Result<(), String> {
         }
         Err(error) => {
             failures += 1;
-            println!("  ✗ provider config: {error}");
+            println!("  ✗ provider config: {}", clean(&error.to_string()));
         }
     }
     for name in ["fcode-daemon", "fcode-tui"] {
         let path = sibling(name);
         if path.exists() {
-            println!("  ✓ {} {}", name, path.display());
+            println!("  ✓ {} {}", name, clean_path(&path));
         } else {
             println!("  ! {} not found next to fcode", name);
         }

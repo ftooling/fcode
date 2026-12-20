@@ -35,6 +35,7 @@ desktop-e2e:
 
 docs-check:
     scripts/check-bench-claims.sh
+    node --test scripts/generate-release-notes.test.mjs
 
 brand-check:
     scripts/check-brand-assets.sh
@@ -77,7 +78,7 @@ stage-win: win-binaries desktop-win
     cp target/x86_64-pc-windows-msvc/release/fcode.exe /mnt/c/fcode-runtime/bin/
     cp target/x86_64-pc-windows-msvc/release/fcode-mcp.exe /mnt/c/fcode-runtime/bin/
     cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/fcode-desktop.exe /mnt/c/fcode-runtime/bin/
-    cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/fcode_1.0.2_x64-setup.exe /mnt/c/fcode-runtime/bin/
+    cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/fcode_1.0.3_x64-setup.exe /mnt/c/fcode-runtime/bin/
 
 visual-verify:
     #!/usr/bin/env bash

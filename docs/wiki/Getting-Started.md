@@ -49,7 +49,7 @@ That installs the `fcode-cli` package's two binaries: `fcode` and
 that.
 
 ::: tip Release-channel installs
-Prebuilt binaries, `SHA256SUMS.txt`, and `fcode_1.0.2_x64-setup.exe` ship on
+Prebuilt binaries, `SHA256SUMS.txt`, and `fcode_1.0.3_x64-setup.exe` ship on
 [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) and verify
 checksums automatically during `install.sh` / `install.ps1` execution.
 :::
@@ -65,11 +65,13 @@ fcode providers add <id>     # connect one catalog provider
 fcode providers              # credential readiness for everything registered
 ```
 
-The wizard registers a preset, writes the credential environment variable to
-`~/.config/fcode/secrets.env`, and validates the route before it saves. If you
-already have a running Ollama, LM Studio, llama.cpp, or vLLM server, there is
-nothing to configure: the zero-credential loopback presets register
-automatically and the model list is discovered from the server itself.
+The wizard registers a preset or custom provider in `~/.config/fcode/providers.toml`
+and validates the route before it saves. Credentials can live inline, in the
+process environment, or in the operator-owned `~/.config/fcode/secrets.env` file
+(mode `600`), which the daemon reads on reload. If you already have a running
+Ollama, LM Studio, llama.cpp, or vLLM server, there is nothing to configure: the
+zero-credential loopback presets register automatically and the model list is
+discovered from the server itself.
 
 `/import` brings in an existing config or workspace instead. Language is `en`
 or `tr` for every string, error message, and the mascot animation; the TUI
@@ -86,9 +88,10 @@ ANTHROPIC_API_KEY=...
 GEMINI_API_KEY=...
 ```
 
-Keep them in a local, non-committed file such as `~/.config/fcode/secrets.env`
-with mode `600`, and export them from your shell profile. Product code never
-reads that file itself; it only sees what your environment already contains.
+Keep them in a local, non-committed file at `~/.config/fcode/secrets.env` with
+mode `600`. The daemon resolves configured env-var names from that operator-owned
+file as well as from the process environment; workspace files are never used for
+credential lookup.
 
 Presets use their own variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 `GEMINI_API_KEY`, …): see [Providers and Models](Providers-and-Models). Custom

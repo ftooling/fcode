@@ -499,8 +499,8 @@ export function bindModalInteractions(ctx: {
       const pid = actionEl?.dataset.providerId ?? "";
       if (pid) {
         showConfirmModal({
-          title: t("common.delete"),
-          message: `Delete provider "${pid}" and its stored keys? This cannot be undone.`,
+          title: t("wizard.deleteConfirmTitle"),
+          message: t("wizard.deleteConfirmMessage", { provider: pid }),
           confirmLabel: t("common.delete"),
           onError: (err) => ctx.toast(String(err)),
           onConfirm: async () => {
@@ -528,13 +528,21 @@ export function bindModalInteractions(ctx: {
     }
     if (action === "about-report-bug") {
       await fetchSystemInfo();
-      const res = await apiPost<Json>("/api/v1/telemetry/bug-report", {
-        title: `Bug report: fcode v${String((state.systemInfo as any)?.version ?? state.version).replace(/^v/i, "")}`,
-        notes: systemInfoMarkdown(),
-      });
-      const githubUrl = String(res.github_url ?? "");
-      if (githubUrl) await openExternalUrl(githubUrl);
-      ctx.toast(t("telemetry.issueCopied"));
+      try {
+        const res = await apiPost<Json>("/api/v1/telemetry/bug-report", {
+          title: `Bug report: fcode v${String((state.systemInfo as any)?.version ?? state.version).replace(/^v/i, "")}`,
+          notes: systemInfoMarkdown(),
+        });
+        const githubUrl = String(res.github_url ?? "");
+        if (githubUrl) {
+          await openExternalUrl(githubUrl);
+          ctx.toast(t("settings.aboutReportOpened"));
+        } else {
+          ctx.toast(t("settings.aboutReportFailed"));
+        }
+      } catch {
+        ctx.toast(t("settings.aboutReportFailed"));
+      }
       return;
     }
     if (action === "about-check-updates") {
@@ -827,6 +835,18 @@ export function bindModalInteractions(ctx: {
         const checked = (target as HTMLInputElement).checked;
         state.diagnosticsEnabled = checked;
         await updateDiagnostics(checked);
+      } else if (target.matches("[data-setting='crash_reports_enabled']")) {
+        const checked = (target as HTMLInputElement).checked;
+        const previous = state.crashReportsEnabled;
+        state.crashReportsEnabled = checked;
+        const saved = await patchSettings({ crash_reports_enabled: checked });
+        if (!saved) {
+          state.crashReportsEnabled = previous;
+          ctx.toast(t("error.saveFailed", { name: t("settings.section.privacy") }));
+        } else {
+          ctx.toast(t("toast.settingsSaved"));
+        }
+        openSettingsHubDialog();
       } else if (target.matches("[data-setting='swarm_auto_routing']")) {
         const checked = (target as HTMLInputElement).checked;
         state.orchestratorMode = checked ? "auto" : "manual";

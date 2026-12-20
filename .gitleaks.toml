@@ -1,0 +1,29 @@
+# Gitleaks configuration for the ftooling/fcode repository.
+# Uses the default ruleset and only allowlists explicit synthetic fixtures and
+# schema/lock files that are validated by tests rather than real credentials.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic test fixtures and generated lock/schema files"
+paths = [
+  '''node_modules/''',
+  '''target/''',
+  '''\.git/''',
+  '''\.fcode-campaign/''',
+  '''apps/desktop/dist/''',
+  '''website/\.vitepress/cache/''',
+  '''website/\.vitepress/dist/''',
+  '''crates/fcode-daemon/src/posthog\.rs''',
+  '''crates/fcode-daemon/src/importer\.rs''',
+  '''crates/fcode-daemon/src/provider_backend\.rs''',
+  '''crates/fcode-daemon/tests/mcp_and_raw_config\.rs''',
+  '''apps/desktop/src/i18n/.*\.json''',
+]
+regexTarget = "match"
+regexes = [
+  '''sk-test''',
+  '''tk-''',
+  '''phc_testsecret123''',
+]

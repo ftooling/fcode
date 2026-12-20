@@ -41,7 +41,7 @@ cat >"$workspace/package.json" <<'EOF'
 {
   "name": "acme-api",
   "private": true,
-  "version": "1.0.2",
+  "version": "1.0.3",
   "scripts": { "test": "node --test" }
 }
 EOF

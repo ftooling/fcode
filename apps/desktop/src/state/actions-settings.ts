@@ -4,7 +4,7 @@
 //! Catalog, settings sync, locale, telemetry, diagnostics, bug reports and
 //! update-management actions.
 
-import { apiGet, apiPatch, apiPost } from "../api/client";
+import { apiGet, apiPatch, apiPost, isTauri } from "../api/client";
 import { t, type Locale } from "../i18n";
 import type { Json } from "../lib/format";
 import { THEME_OPTIONS } from "../lib/themes";
@@ -127,7 +127,7 @@ export async function syncSettingsFromDaemon(): Promise<void> {
   }
 }
 
-export async function patchSettings(patch: Json): Promise<void> {
+export async function patchSettings(patch: Json): Promise<boolean> {
   if (isThemeId(patch.theme)) {
     state.theme = patch.theme;
     localStorage.setItem("fcode-theme", state.theme);
@@ -148,8 +148,9 @@ export async function patchSettings(patch: Json): Promise<void> {
   }
   try {
     await apiPatch(`/api/v1/settings?cwd=${encodeURIComponent(state.cwd)}`, patch);
+    return true;
   } catch {
-    // Local persistence still updated cleanly.
+    return false;
   }
 }
 
@@ -191,6 +192,7 @@ export async function fetchSystemInfo(): Promise<void> {
     commit: String((state.systemInfo as any)?.commit ?? "dev"),
     runtime: String((state.systemInfo as any)?.runtime ?? "web"),
     daemon: String((state.systemInfo as any)?.daemon ?? "fcode-daemon"),
+    tauri: isTauri() ? "Tauri 2" : undefined,
   };
 }
 

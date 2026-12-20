@@ -22,8 +22,15 @@ competitor_tools=(opencode claude codex gemini aider)
 release="$(jq -r '.release' "$json")"
 version="$(awk -F'"' '/^version = / {print $2; exit}' "$root/Cargo.toml")"
 if [ "$release" != "$version" ]; then
-  echo "BENCH_DRIFT: results.json release $release does not match Cargo.toml version $version" >&2
-  exit 1
+  # Benchmark evidence may come from an older release when a patch release does
+  # not rerun the full competitor suite. Published surfaces must still label it
+  # as historical evidence; evidence newer than the workspace version is drift.
+  oldest="$(printf '%s\n%s\n' "$release" "$version" | sort -V | head -n1)"
+  if [ "$oldest" != "$release" ]; then
+    echo "BENCH_DRIFT: results.json release $release is newer than Cargo.toml version $version" >&2
+    exit 1
+  fi
+  echo "BENCH_NOTICE: benchmark evidence recorded on release $release; current version is $version" >&2
 fi
 version_median="$(jq -r '.warm_startup[] | select(.command == "fcode --version") | .median_ms' "$json")"
 help_median="$(jq -r '.warm_startup[] | select(.command == "fcode --help") | .median_ms' "$json")"

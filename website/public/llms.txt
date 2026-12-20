@@ -2,7 +2,7 @@
 
 > Native Rust coding-agent harness: one event-sourced SQLite daemon behind a
 > Ratatui terminal UI, a Tauri v2 desktop app, a CLI, and built-in `/swarm`
-> orchestration. Release: v1.0.2. License: AGPL-3.0-or-later. Publisher: ftooling.
+> orchestration. Release: v1.0.3. License: AGPL-3.0-or-later. Publisher: ftooling.
 
 `fcode` keeps a single append-only SQLite journal as the source of truth. The
 daemon is the sole journal writer, so CLI, TUI, Desktop, ACP, and MCP clients

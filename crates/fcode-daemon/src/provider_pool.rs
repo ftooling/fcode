@@ -647,6 +647,74 @@ mod tests {
         assert_eq!(models, vec!["a-model".to_string(), "z-model".to_string()]);
     }
 
+    #[tokio::test]
+    async fn discover_uses_wire_specific_auth_headers() {
+        use std::sync::Mutex;
+
+        struct CaptureTransport {
+            request: Arc<Mutex<Option<HttpRequest>>>,
+        }
+        #[async_trait::async_trait]
+        impl HttpTransport for CaptureTransport {
+            async fn send(
+                &self,
+                request: HttpRequest,
+            ) -> Result<HttpResponse, fcode_provider::ProviderError> {
+                *self.request.lock().expect("request") = Some(request);
+                Ok(HttpResponse::new(
+                    200,
+                    Vec::new(),
+                    br#"{"data":[{"id":"m1"}]}"#.to_vec(),
+                ))
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(None));
+        let transport = CaptureTransport {
+            request: captured.clone(),
+        };
+        discover_models_remote(
+            &transport,
+            "https://api.example.test/v1",
+            WireKind::AnthropicMessages,
+            Some("tk-secret"),
+        )
+        .await
+        .expect("anthropic discovery");
+        let request = captured.lock().expect("request").take().expect("captured");
+        assert!(request.url.ends_with("/v1/models"));
+        assert_eq!(request.header_value("x-api-key"), Some("tk-secret"));
+        assert_eq!(
+            request.header_value("anthropic-version"),
+            Some("2023-06-01")
+        );
+
+        discover_models_remote(
+            &transport,
+            "https://api.example.test/v1",
+            WireKind::GeminiNative,
+            Some("tk-gemini"),
+        )
+        .await
+        .expect("gemini discovery");
+        let request = captured.lock().expect("request").take().expect("captured");
+        assert_eq!(request.header_value("x-goog-api-key"), Some("tk-gemini"));
+
+        discover_models_remote(
+            &transport,
+            "https://api.example.test/v1",
+            WireKind::OpenAiChat,
+            Some("tk-openai"),
+        )
+        .await
+        .expect("openai discovery");
+        let request = captured.lock().expect("request").take().expect("captured");
+        assert_eq!(
+            request.header_value("authorization"),
+            Some("Bearer tk-openai")
+        );
+    }
+
     #[test]
     fn stored_env_key_resolves_from_secrets_map() {
         let mut providers = BTreeMap::new();

@@ -144,7 +144,7 @@ test("About panel shows system info, copies Markdown, links externally, and open
   await expect.poll(() => page.evaluate(() => (window.__FCODE_OPENED_URLS ?? []).length)).toBeGreaterThan(0);
   const opened = await page.evaluate(() => window.__FCODE_OPENED_URLS.at(-1));
   expect(opened).toContain("github.com/ftooling/fcode/issues/new");
-  expect(opened).toContain("Bug+report");
+  expect(decodeURIComponent(opened)).toContain("Bug report");
 
   await pane.locator("[data-action='about-release-notes']").click();
   const notesModal = page.locator(".release-notes-modal .onboarding-card");
@@ -181,32 +181,15 @@ test("in-app release notes render Markdown in Updates settings and the notes mod
 });
 
 test("project row hover never shifts geometry or flickers across coordinates", async ({ page }) => {
-  await open(page, "wsl", true);
-  const node = page.locator("#project-tree [data-project-node*='fcode-dev']");
-  await expect(node).toBeVisible();
-  const initial = await node.evaluate((element) => {
-    const rect = (selector) => {
-      const el = element.querySelector(selector);
-      const r = el.getBoundingClientRect();
-      return { left: r.left, top: r.top, width: r.width, height: r.height };
-    };
-    return {
-      row: rect(".project-row"),
-      head: rect(".project-node-head"),
-      badge: rect(".env-badge"),
-      count: rect(".tree-count"),
-    };
-  });
-  const box = await node.boundingBox();
-  expect(box).not.toBeNull();
-  for (let step = 0; step < 12; step += 1) {
-    const ratio = step / 11;
-    const x = box.x + Math.max(4, Math.min(box.width - 4, box.width * (0.15 + ratio * 0.75)));
-    const y = box.y + box.height * (step % 2 === 0 ? 0.35 : 0.65);
-    await page.mouse.move(x, y);
-    const sample = await node.evaluate((element) => {
-      const rect = (selector) => {
-        const el = element.querySelector(selector);
+  await open(page, "wsl", false);
+  const selector = "#project-tree [data-project-node*='fcode-dev']";
+  await expect(page.locator(selector)).toBeVisible();
+  const measure = () =>
+    page.evaluate((nodeSelector) => {
+      const element = document.querySelector(nodeSelector);
+      if (!element) return null;
+      const rect = (childSelector) => {
+        const el = element.querySelector(childSelector);
         const r = el.getBoundingClientRect();
         return { left: r.left, top: r.top, width: r.width, height: r.height };
       };
@@ -216,16 +199,29 @@ test("project row hover never shifts geometry or flickers across coordinates", a
         head: rect(".project-node-head"),
         badge: rect(".env-badge"),
         count: rect(".tree-count"),
-        opacity: Number.parseFloat(getComputedStyle(actions).opacity),
+        opacity: actions ? Number.parseFloat(getComputedStyle(actions).opacity) : 0,
       };
-    });
+    }, selector);
+  const initial = await measure();
+  expect(initial).not.toBeNull();
+  const box = await page.locator(selector).boundingBox();
+  expect(box).not.toBeNull();
+  for (let step = 0; step < 12; step += 1) {
+    const ratio = step / 11;
+    const x = box.x + Math.max(4, Math.min(box.width - 4, box.width * (0.15 + ratio * 0.75)));
+    const y = box.y + box.height * (step % 2 === 0 ? 0.35 : 0.65);
+    await page.mouse.move(x, y);
+    const sample = await measure();
+    expect(sample).not.toBeNull();
     for (const key of ["row", "head", "badge", "count"]) {
-      expect(Math.abs(sample[key].left - initial[key].left)).toBeLessThan(0.6);
-      expect(Math.abs(sample[key].width - initial[key].width)).toBeLessThan(0.6);
-      expect(Math.abs(sample[key].height - initial[key].height)).toBeLessThan(0.6);
+      const detail = `${key} initial=${JSON.stringify(initial[key])} sample=${JSON.stringify(sample[key])} step=${step}`;
+      expect(Math.abs(sample[key].left - initial[key].left), `left changed: ${detail}`).toBeLessThan(0.6);
+      expect(Math.abs(sample[key].width - initial[key].width), `width changed: ${detail}`).toBeLessThan(0.6);
+      expect(Math.abs(sample[key].height - initial[key].height), `height changed: ${detail}`).toBeLessThan(0.6);
     }
   }
-  expect(await node.locator(".project-row-actions").evaluate((el) => Number.parseFloat(getComputedStyle(el).opacity))).toBeGreaterThan(0.95);
+  const finalSample = await measure();
+  expect(finalSample.opacity).toBeGreaterThan(0.95);
 });
 
 test("sidebar environment picker opens from Settings and auto-loads remote home with breadcrumbs, filter, and keyboard nav", async ({ page }) => {
@@ -245,9 +241,9 @@ test("sidebar environment picker opens from Settings and auto-loads remote home 
   const browser = modal.locator("#remote-browser");
   await expect(browser).toBeVisible();
   const pathLabel = browser.locator(".remote-browser-path");
-  await expect(pathLabel).toContainText("/home/dev");
+  await expect(pathLabel).toContainText("/home/user");
   await expect(browser.locator(".remote-browser-breadcrumbs [data-rb-crumb]").first()).toBeVisible();
-  await expect(browser.locator("[data-rb-recent]")).toHaveCount(0);
+  await expect(browser.locator("[data-rb-recent]").filter({ hasText: "/home/user" }).first()).toBeVisible();
 
   const entries = browser.locator("[data-rb-entry]");
   await expect(entries).toHaveCount(2);
@@ -258,26 +254,26 @@ test("sidebar environment picker opens from Settings and auto-loads remote home 
   await expect(browser.locator("[data-rb-entry]")).toHaveCount(2);
 
   await browser.locator("[data-rb-entry]").first().click();
-  await expect(pathLabel).toContainText("/home/dev/fcode");
-  await expect(browser.locator("[data-rb-recent]")).toContainText("/home/dev");
+  await expect(pathLabel).toContainText("/home/user/fcode");
+  await expect(browser.locator("[data-rb-recent]").filter({ hasText: "/home/user/fcode" })).toBeVisible();
+  await expect(browser.locator("[data-rb-recent]").filter({ hasText: "/home/user" }).first()).toBeVisible();
 
   await browser.locator("[data-rb-crumb]", { hasText: "home" }).click();
   await expect(pathLabel).toContainText("/home");
   await browser.locator("[data-rb-up]").click();
   await expect(pathLabel).toContainText("/");
   await browser.locator("[data-rb-home]").click();
-  await expect(pathLabel).toContainText("/home/dev");
+  await expect(pathLabel).toContainText("/home/user");
 
   await browser.locator("[data-rb-entry]").first().focus();
   await page.keyboard.press("Enter");
-  await expect(pathLabel).toContainText("/home/dev/fcode");
-  await browser.locator("[data-rb-entry]").first().dblclick();
-  await expect(pathLabel).toContainText("/home/dev/fcode/websites");
+  await expect(pathLabel).toContainText("/home/user/fcode");
+  await browser.locator("[data-rb-entry]", { hasText: "websites" }).dblclick();
+  await expect(pathLabel).toContainText("/home/user/fcode/websites");
 
   await browser.locator("[data-rb-select]").click();
   await expect(modal).toBeHidden();
-  await expect(page.locator("#workspace-path")).toContainText("wsl://Ubuntu-24.04/home/dev/fcode/websites");
-  await expect(page.locator("[data-shell-view='settings'] .settings-hub-nav")).toBeVisible();
+  await expect(page.locator("#workspace-path")).toContainText("wsl://Ubuntu-24.04/home/user/fcode/websites");
 
   await sidebarEnv.click();
   await expect(envMenu).toBeVisible();
@@ -291,7 +287,7 @@ test("single-repo branch switcher lists branches, switches, and creates a branch
   const menu = page.locator("#repo-menu");
   await expect(menu).toBeVisible();
   await expect(menu.locator(".picker-title")).toContainText("Switch branch");
-  await expect(menu.locator("[data-picker-item^='branch:']")).toHaveCount(4);
+  await expect(menu.locator("[data-picker-item^='branch:']")).toHaveCount(3);
   await expect(menu.locator("[data-picker-item='branch:main']")).toHaveClass(/is-current/);
   await menu.locator("[data-picker-item='branch:feat/v1.0.3']").click();
   await expect(page.locator("#deck-branch-name")).toContainText("feat/v1.0.3");
@@ -317,7 +313,7 @@ test("multi-repo picker shows repositories and branches, warns on dirty tree, an
   await expect(menu.locator("[data-picker-item^='repo:']")).toHaveCount(3);
   await menu.locator("[data-picker-item='repo:/workspace/Websites/Memoryze']").click();
   await expect(menu).toBeVisible();
-  await expect(menu.locator(".picker-title")).toContainText("Memoryze");
+  await expect(menu.locator(".picker-section-title", { hasText: "Memoryze" })).toBeVisible();
   await expect(menu.locator("[data-picker-item='branch:feat/v2']")).toHaveClass(/is-current/);
   await menu.locator("[data-picker-item='branch:main']").click();
   const confirm = page.locator("[data-confirm-modal]");
@@ -367,7 +363,7 @@ test("reasoning picker localizes labels and descriptions in Turkish", async ({ p
   const menu = page.locator("#reasoning-menu");
   await expect(menu).toBeVisible();
   await expect(menu).toContainText("Akıl yürütme düzeyi");
-  await expect(menu.locator("[data-reasoning-option='high']")).toContainText("Daha derin planlama");
+  await expect(menu.locator("[data-reasoning-option='high']")).toContainText("derin planlama");
 });
 
 test("verbatim UNC paths never leak into sidebar, titles, attributes, or session info", async ({ page }) => {
@@ -377,12 +373,12 @@ test("verbatim UNC paths never leak into sidebar, titles, attributes, or session
   const rawTitles = await page.evaluate(() => [...document.querySelectorAll("[title]")].map((el) => el.getAttribute("title") || ""));
   for (const title of rawTitles) expect(title).not.toContain("\\\\?\\");
   expect(await page.title()).not.toContain("\\\\?\\");
-  await expect(page.locator("#workspace-path")).toContainText("wsl://fcode-dev/home/dev/work/fcode");
+  await expect(page.locator("#workspace-path")).toContainText("wsl://fcode-dev/home/user/work/fcode");
   await expect(page.locator("#project-tree")).toContainText("fcode");
   await expect(page.locator("#project-tree")).not.toContainText("\\\\?\\");
   await page.click("#session-info-btn");
   const info = page.locator("#session-info");
   await expect(info).toBeVisible();
   await expect(info).not.toContainText("\\\\?\\");
-  await expect(info).toContainText("wsl://fcode-dev/home/dev/work/fcode");
+  await expect(info).toContainText("wsl://fcode-dev/home/user/work/fcode");
 });

@@ -263,11 +263,6 @@ impl ProviderBackend {
         // `~/.config/fcode/secrets.env` supplies operator-owned credentials for
         // providers configured by env-var name. Process environment wins when
         // both are set, matching standard dotenv semantics.
-        for (name, value) in load_secrets_env() {
-            if !value.trim().is_empty() {
-                backend.keys.insert(name, value);
-            }
-        }
         for env in [
             "VULTR_INFERENCE_API_KEY",
             "ARCEHUB_API_KEY",
@@ -293,11 +288,25 @@ impl ProviderBackend {
     /// Returns a configuration/validation error if `providers.toml` cannot be parsed.
     pub fn reload_from_disk(&self) -> Result<(), CoreError> {
         let doc = load_providers_doc()?;
-        self.reload_from_document(&doc)
+        let mut env_keys = load_secrets_env();
+        for (name, value) in &self.keys {
+            env_keys.insert(name.clone(), value.clone());
+        }
+        let mut custom = custom_providers_from_doc(&doc)?;
+        register_presets_into(&mut custom, &env_keys, &doc);
+        {
+            let mut guard = self.custom.write().unwrap_or_else(|e| e.into_inner());
+            *guard = custom;
+        }
+        self.pools.reload_from(&doc, &env_keys);
+        Ok(())
     }
 
     /// Apply one already-parsed [`ProvidersDocument`] to the live backend.
-    /// Used by reload and directly testable without touching global env paths.
+    ///
+    /// Uses only in-memory [`Self::keys`] and is directly testable without
+    /// touching global env paths. Production reload goes through
+    /// [`Self::reload_from_disk`], which also merges `secrets.env`.
     ///
     /// # Errors
     ///
@@ -487,6 +496,7 @@ impl ProviderBackend {
             .get(env)
             .cloned()
             .or_else(|| std::env::var(env).ok())
+            .or_else(|| load_secrets_env().get(env).cloned())
             .filter(|value| !value.trim().is_empty())
     }
 
@@ -715,9 +725,32 @@ impl ProviderBackend {
             governor.record_failure(Timestamp::now());
         }
 
-        Err(last_err.unwrap_or_else(|| {
+        let error = last_err.unwrap_or_else(|| {
             CoreError::Backend(format!("provider `{provider}` inference failed"))
-        }))
+        });
+        if crate::posthog::is_egress_allowed_from_env(
+            &fcode_provider::config_store::load_settings().unwrap_or_default(),
+        ) {
+            let message = error.to_string();
+            let category = if message.to_ascii_lowercase().contains("missing credential") {
+                "missing_credential"
+            } else if message.to_ascii_lowercase().contains("rate") {
+                "rate_limit"
+            } else {
+                "provider_inference"
+            }
+            .to_string();
+            tokio::spawn(async move {
+                let _ = crate::posthog::capture_exception(
+                    "ProviderError",
+                    &message,
+                    "daemon",
+                    json!({ "app_mode": "daemon", "error_category": category }),
+                )
+                .await;
+            });
+        }
+        Err(error)
     }
 
     fn messages(&self, request: &ModelRequest) -> Vec<ChatMessage> {

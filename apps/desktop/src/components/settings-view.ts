@@ -439,7 +439,7 @@ function hubProviders(state: UiState): string {
               <span class="badge ${ready ? "ready" : ""}">${escapeHtml(ready ? t("status.ready") : t("status.offline"))}</span>
               <span class="hint">${escapeHtml(t("pool.keyCount", { count: keyCount }))}</span>
               <button type="button" class="ghost-button small" data-action="open-provider-wizard" data-provider-id="${escapeHtml(providerId)}" ${MIN}>${escapeHtml(t("wizard.manage"))}</button>
-              ${source === "custom" ? `<button type="button" class="icon-button small" data-action="delete-provider" data-provider-id="${escapeHtml(providerId)}" title="${escapeHtml(t("common.delete"))}" aria-label="${escapeHtml(t("common.delete"))}">${escapeHtml("\u2715")}</button>` : ""}
+              ${source === "custom" ? `<button type="button" class="icon-button small" data-action="delete-provider" data-provider-id="${escapeHtml(providerId)}" title="${escapeHtml(`${t("common.delete")} ${name}`)}" aria-label="${escapeHtml(`${t("common.delete")} ${name}`)}">${escapeHtml("\u2715")}</button>` : ""}
             </div>
           </div>`;
         })
@@ -749,7 +749,7 @@ export function renderSettingsHubModal(state: UiState): string {
   const locale = getLocale();
   const nav = HUB_NAV.map((key) => {
     const label = key === "telemetry" ? t("settings.privacyTitle") : tabLabel(key);
-    return `<button type="button" class="hub-nav-item ${String(section) === key ? "active" : ""}" data-settings="${key}" aria-current="${String(section) === key ? "page" : "false"}" ${MIN}>${escapeHtml(label)}</button>`;
+    return `<button type="button" class="hub-nav-item ${String(section) === key ? "active" : ""}" data-settings="${key}"${String(section) === key ? ' aria-current="page"' : ""} ${MIN}>${escapeHtml(label)}</button>`;
   }).join("");
 
   return `<div class="settings-hub-wrap" data-settings-hub-modal>
@@ -770,7 +770,7 @@ export function renderSettingsPage(state: UiState): string {
   const locale = getLocale();
   const nav = HUB_NAV.map((key) => {
     const label = key === "telemetry" ? t("settings.privacyTitle") : tabLabel(key);
-    return `<button type="button" class="hub-nav-item ${String(section) === key ? "active" : ""}" data-settings="${key}" aria-current="${String(section) === key ? "page" : "false"}" ${MIN}>${escapeHtml(label)}</button>`;
+    return `<button type="button" class="hub-nav-item ${String(section) === key ? "active" : ""}" data-settings="${key}"${String(section) === key ? ' aria-current="page"' : ""} ${MIN}>${escapeHtml(label)}</button>`;
   }).join("");
 
   return `<div class="settings-page appshell-settings" data-settings-section-active="${escapeHtml(section)}">

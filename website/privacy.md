@@ -1,0 +1,52 @@
+# Privacy Policy
+
+Last updated: 2026-12-20
+
+`fcode` is a local-first native coding-agent harness maintained by `ftooling`. This page explains what diagnostics can leave your machine, why they exist, and the controls you have.
+
+## Summary
+
+- Telemetry is **opt-in** and disabled by default.
+- There is **no session replay**, no prompt collection, no source-code collection, and no personal profile or email identification.
+- Optional anonymous diagnostics are processed in the **EU Cloud** at `eu.i.posthog.com` with **IP anonymization** (`$ip: null`) and a random hashed installation id.
+- `DO_NOT_TRACK=1` and `FCODE_TELEMETRY=0` disable all diagnostics globally, even if a settings toggle is enabled.
+- Local usage accounting, history, sessions, and configuration stay on your machine unless you explicitly export or share them.
+
+## What is collected (opt-in only)
+
+The diagnostics toggle sends a small set of strictly anonymous events with non-PII properties only:
+
+| Event | When | Safe properties |
+|---|---|---|
+| `app_started` | fcode starts | `surface`, `os`, `arch`, `version`, `app_mode` |
+| `session_created` | an agent session is created | `surface`, `os`, `arch`, `version`, `app_mode` |
+| `provider_connected` | a provider is saved or imported | `surface`, `os`, `arch`, `version`, `app_mode` |
+| `command_executed` | an approved tool command runs | `surface`, `os`, `arch`, `version`, `app_mode` |
+| `update_checked` | an update check runs | `surface`, `os`, `arch`, `version`, `app_mode` |
+| `$exception` | crash reports are enabled and an error occurs | `error_category`, `surface`, `os`, `arch`, `version`, `app_mode` |
+
+Unknown event names and non-allowlisted properties are dropped before any network request is built. Error messages and crash fields are additionally scrubbed for keys, tokens, email addresses, and user paths.
+
+## What is never collected
+
+- Prompts, chat messages, attachments, or generated output
+- Source code, diffs, file names, or workspace paths
+- API keys, tokens, secrets, environment variables, or credentials
+- Email addresses, names, usernames, or other personal data
+- Session replay, screen recording, keystrokes, or clipboard contents
+- Device fingerprints or hardware serial numbers
+
+## Your controls
+
+- **Settings -> Privacy & Telemetry**: separate opt-in toggles for anonymous usage diagnostics and anonymous crash reports. Both are off by default.
+- **Advanced local OTLP export**: optional export of local usage spans to your own OpenTelemetry collector. This is independent from PostHog diagnostics and stays off until configured.
+- **Environment overrides**: set `DO_NOT_TRACK=1` or `FCODE_TELEMETRY=0` to block diagnostics egress globally.
+- **Local bug reports**: `fcode bug-report` and Desktop "Report a Bug" generate a PII-scrubbed draft that you can review before opening a GitHub issue.
+
+## Storage and retention
+
+Local journals, telemetry ledgers, and configuration live in your local fcode data and config directories. You can inspect or export local usage data in Settings -> Privacy & Telemetry and remove local data at any time. Opt-in PostHog events are retained only as aggregate anonymous product-health metrics in the ftooling EU Cloud project.
+
+## Contact
+
+Questions about privacy can be sent to hello@ftooling.dev or opened as a documentation issue on GitHub. Security vulnerabilities should be reported privately according to `SECURITY.md`.

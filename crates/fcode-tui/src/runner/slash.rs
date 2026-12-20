@@ -469,7 +469,10 @@ pub(super) fn dispatch_slash(
                 text.push_str(&format!("## {:?}\n\n{}\n\n", message.role, message.text));
             }
             state.set_status(match std::fs::write(&path, text) {
-                Ok(()) => format!("exported · {}", path.display()),
+                Ok(()) => format!(
+                    "exported · {}",
+                    fcode_protocol::normalize_display_path(&path.display().to_string())
+                ),
                 Err(error) => format!("export failed: {error}"),
             });
         }
@@ -586,7 +589,10 @@ findings, file references, risks, and recommended next steps. Do not modify file
                 // file the daemon `ConfigRoots::production()` exposes, plus
                 // its verbatim JSON content.
                 let path = data_dir().join("mcp.json");
-                let mut text = format!("mcp.json raw config · {}\n", path.display());
+                let mut text = format!(
+                    "mcp.json raw config · {}\n",
+                    fcode_protocol::normalize_display_path(&path.display().to_string())
+                );
                 match std::fs::read_to_string(&path) {
                     Ok(content) => {
                         text.push_str(
@@ -603,7 +609,10 @@ materializes it on first `GET /api/v1/config/raw?kind=mcp`)"
                     )),
                 }
                 state.push_system(text);
-                state.set_status(format!("mcp raw config · {}", path.display()));
+                state.set_status(format!(
+                    "mcp raw config · {}",
+                    fcode_protocol::normalize_display_path(&path.display().to_string())
+                ));
             }
             other => state.set_status(format!("usage: /mcp [config] (unknown `{other}`)")),
         },
@@ -1293,7 +1302,10 @@ pub(super) fn export_selected_artifact(state: &mut AppState) {
         artifact.detail.as_str()
     };
     state.set_status(match std::fs::write(&path, body) {
-        Ok(()) => format!("artifact exported · {}", path.display()),
+        Ok(()) => format!(
+            "artifact exported · {}",
+            fcode_protocol::normalize_display_path(&path.display().to_string())
+        ),
         Err(error) => format!("artifact export failed: {error}"),
     });
 }

@@ -6,7 +6,7 @@ and SSE to the daemon: it never owns a second history.
 
 ## `fcode --help`
 
-Verbatim output of `fcode --help` on v1.0.2:
+Verbatim output of `fcode --help` on v1.0.3:
 
 ```text
 fcode: native coding-agent harness
@@ -47,7 +47,7 @@ SWARM OPTIONS:
     --json
 
 The default route comes from `FCODE_MODEL`, falling back to the first ready
-provider. `fcode --version` prints the package version (`fcode 1.0.2`).
+provider. `fcode --version` prints the package version (`fcode 1.0.3`).
 ```
 
 ## Headless runs
