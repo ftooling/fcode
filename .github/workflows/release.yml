@@ -283,9 +283,11 @@ jobs:
             echo "Updated existing changelog PR #${existing}"
             exit 0
           fi
-          gh pr create --base main --head "${branch}" \
+          if ! gh pr create --base main --head "${branch}" \
             --title "docs(release): record ${GITHUB_REF_NAME} changelog and release feed" \
-            --body "Automated release follow-up for ${GITHUB_REF_NAME}. Updates CHANGELOG.md and website/public/releases.json with the formatted release notes. Safe to merge after release checks pass."
+            --body "Automated release follow-up for ${GITHUB_REF_NAME}. Updates CHANGELOG.md and website/public/releases.json with the formatted release notes. Safe to merge after release checks pass."; then
+            echo "::notice::Branch ${branch} was pushed; open the PR manually because organization policy disables Actions PR creation."
+          fi
       - name: Notify org profile refresh
         continue-on-error: true
         env:

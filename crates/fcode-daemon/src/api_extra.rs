@@ -202,16 +202,19 @@ async fn extensions_list(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let roots = ConfigRoots::resolve(roots);
     let env_id = resolved_environment_id(&state, query.environment_id);
-    let raw_cwd = query.cwd.map_or_else(
-        || std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-        std::path::PathBuf::from,
-    );
+    let raw_cwd = query.cwd.unwrap_or_else(|| {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .to_string_lossy()
+            .to_string()
+    });
     let roots_for_paths = roots.clone();
+    let env_id_for_scope = env_id.clone();
     let (skills, plugins, workspaces, skill_roots, cwd_text) =
         tokio::task::spawn_blocking(move || {
-            let cwd = dunce::canonicalize(&raw_cwd)
-                .map_err(|error| api_error(StatusCode::BAD_REQUEST, "cwd", error.to_string()))?;
-            let cwd_text = cwd.to_string_lossy().to_string();
+            let cwd_text = crate::dispatcher::workspace_scope(&env_id_for_scope, &raw_cwd)
+                .map_err(|error| api_error(StatusCode::BAD_REQUEST, "cwd", error))?;
+            let cwd = std::path::PathBuf::from(&cwd_text);
             Ok::<_, (StatusCode, Json<Value>)>((
                 crate::extensions::discover_skills_from(&cwd, &roots.plugins_file),
                 crate::extensions::discover_plugins(&cwd),

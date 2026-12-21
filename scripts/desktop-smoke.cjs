@@ -8,7 +8,8 @@ const { chromium } = require("playwright-core");
 const out = process.argv[2] || "C:/fcode-runtime/screenshots/desktop-v11.png";
 
 (async () => {
-  const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
+  const cdpUrl = process.env.FCODE_E2E_CDP_URL || `http://127.0.0.1:${process.env.FCODE_E2E_CDP_PORT || 9222}`;
+  const browser = await chromium.connectOverCDP(cdpUrl);
   const context = browser.contexts()[0];
   const page = context.pages()[0];
   const errors = [];

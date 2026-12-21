@@ -2,6 +2,14 @@
   "schema_version": 1,
   "releases": [
     {
+      "tag": "v1.0.3",
+      "version": "1.0.3",
+      "name": "fcode v1.0.3",
+      "published_at": "2026-12-20T00:00:00Z",
+      "url": "https://github.com/ftooling/fcode/releases/tag/v1.0.3",
+      "notes": "### New Features\n\n* feat(v1.0.3): root-cause provider, desktop UX, privacy, and release polish by @furkankoykiran in https://github.com/ftooling/fcode/pull/21\n\n### Bug Fixes\n\n* fix(release): normalize checksum artifact names and record v1.0.2 changelog and feed by @furkankoykiran in https://github.com/ftooling/fcode/pull/19\n\n### New Contributors\n\n* @EarlVadim made their first contribution in https://github.com/ftooling/fcode/pull/20\n\n### Other Changes\n\n* Fix provider and session management in the desktop app by @EarlVadim in https://github.com/ftooling/fcode/pull/20\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.3"
+    },
+    {
       "tag": "v1.0.2",
       "version": "1.0.2",
       "name": "fcode v1.0.2",
