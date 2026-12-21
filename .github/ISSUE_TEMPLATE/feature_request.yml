@@ -50,5 +50,5 @@ body:
     attributes:
       label: Before submitting
       options:
-        - label: I searched existing issues and discussions for this request.
+        - label: I searched existing open and closed issues and discussions for this request.
           required: true
