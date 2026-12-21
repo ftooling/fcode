@@ -202,15 +202,12 @@ async fn extensions_list(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let roots = ConfigRoots::resolve(roots);
     let env_id = resolved_environment_id(&state, query.environment_id);
-    let raw_cwd = query.cwd.map_or_else(
-        || {
-            std::env::current_dir()
-                .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                .to_string_lossy()
-                .to_string()
-        },
-        |value| value,
-    );
+    let raw_cwd = query.cwd.unwrap_or_else(|| {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .to_string_lossy()
+            .to_string()
+    });
     let roots_for_paths = roots.clone();
     let env_id_for_scope = env_id.clone();
     let (skills, plugins, workspaces, skill_roots, cwd_text) =
