@@ -293,13 +293,22 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
   }
 
   // 6b. Project hover reveals + and starts a new session in that project.
+  // A background session poll may refresh the project tree between hover and
+  // measurement, so retry the hover until the action box is measurable.
   const projectForHover = page.locator("#project-tree [data-project-node]").first();
-  await projectForHover.hover();
   const newSessionAction = projectForHover.locator("[data-project-new-session]");
-  await newSessionAction.waitFor({ state: "visible", timeout: 5000 });
-  const actionBox = await newSessionAction.boundingBox();
-  if (!actionBox || actionBox.width < 24 || actionBox.height < 24) {
-    throw new Error(`project + action is too small: ${JSON.stringify(actionBox)}`);
+  let actionBox = null;
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    await projectForHover.hover();
+    await page.waitForTimeout(120);
+    const candidate = await newSessionAction.boundingBox().catch(() => null);
+    if (candidate && candidate.width >= 24 && candidate.height >= 24) {
+      actionBox = candidate;
+      break;
+    }
+  }
+  if (!actionBox) {
+    throw new Error("project + action is too small after hover retries");
   }
   await newSessionAction.click();
   await waitUntil(async () => (await page.locator("#session-id").innerText()).includes("draft") || (await page.locator("#session-title").innerText()).toLowerCase().includes("new session") || (await page.locator("#session-title").innerText()).toLowerCase().includes("yeni oturum"), "new session from project + let", 8000);
