@@ -99,13 +99,33 @@ body.reduce-motion .onboarding-card { animation: none; }
 .onboarding-header { padding: 14px 20px 4px; }
 .onboarding-brand {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 7px;
   color: var(--text-faint);
   font-family: var(--mono);
   font-size: 10px;
   letter-spacing: 0.12em;
   text-transform: uppercase;
+}
+.onboarding-brand-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+}
+.onboarding-brand-mark .brand-mark-stack {
+  display: inline-grid;
+  grid-template-areas: "mark";
+  width: 24px;
+  height: 24px;
+}
+.onboarding-brand-mark .brand-mark {
+  grid-area: mark;
+  width: 24px;
+  height: 24px;
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
 }
 .onboarding-brand span { color: var(--teal); letter-spacing: 0.04em; text-transform: none; }
 .onboarding-header h2 { margin: 8px 0 4px; font-size: 17px; line-height: 1.3; letter-spacing: -0.01em; }

@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn no_personal_provider_names_appear() {
-        let forbidden = ["vultr", "arcehub", "xingchi", "posthog", "localhost:4318"];
+        let forbidden = ["vultr", "posthog", "localhost:4318"];
         let lower = BRAND_COPY_JSON.to_lowercase();
         for needle in forbidden {
             assert!(

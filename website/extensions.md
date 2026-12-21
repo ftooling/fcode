@@ -1,6 +1,6 @@
 # Extensions: MCP, Plugins, Skills
 
-Status: v1.0.3. fcode's extension surfaces are small and declarative: skills are
+Status: v1.0.4. fcode's extension surfaces are small and declarative: skills are
 markdown, plugins are a TOML manifest plus a command list, connectors are
 one-click templates into the MCP registry. Every remote install is pinned to a
 full 40-character commit SHA, so a mutable upstream cannot change what runs on
@@ -70,7 +70,7 @@ A plugin is a directory containing an `fcode-plugin.toml` manifest:
 
 ```toml
 name = "journal-summary"
-version = "1.0.3"
+version = "1.0.4"
 description = "Draft a journal summary from the journal"
 capabilities = ["process", "files"]
 
@@ -249,13 +249,13 @@ stdio backed by the same policy engine as the daemon:
 
 ### Native presets
 
-`fcode mcp presets` lists five credential-free, workspace-scoped servers:
-`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`, and
-`fcode-diagnostics`. They run over stdio and the in-process `DuplexStream` and
+`fcode mcp presets` lists six credential-free, workspace-scoped servers:
+`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`,
+`fcode-diagnostics`, and `fcode-docs`. They run over stdio and the in-process `DuplexStream` and
 are covered by the SHA-256 schema lock. Install one with
 `fcode mcp install fcode-git`.
 
-::: warning What v1.0.3 ships
+::: warning What v1.0.4 ships
 The MCP **server** (stdio), remote MCP clients over validated HTTPS endpoints,
 native presets, the schema lock, the SSRF guard, the Cordis-inspired plugin DI
 runtime (`inject`/`provide`, `[[middlewares]]`, `[[commands]]`), the simplified

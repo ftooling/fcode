@@ -25,8 +25,8 @@ export async function refreshCatalog(): Promise<void> {
       apiGet<Json>("/api/v1/models"),
       apiGet<{ sessions: SessionRow[] }>("/api/v1/sessions"),
     ]);
-    // Публичный список не помечает источник: builtin/custom нужны UI, чтобы
-    // показывать кнопку удаления только удаляемым провайдерам.
+    // The public list does not mark the source; builtin/custom are needed by
+    // the UI so the delete button is shown only for removable providers.
     state.providers = [
       ...(providers.builtin ?? []).map((item: Json) => ({ source: "builtin", ...item })),
       ...(providers.custom ?? []).map((item: Json) => ({ source: "custom", ...item })),
@@ -109,6 +109,9 @@ export async function syncSettingsFromDaemon(): Promise<void> {
     if (typeof res.update_check_enabled === "boolean") {
       state.updateCheckEnabled = res.update_check_enabled;
     }
+    if (typeof res.max_agent_steps === "number" && Number.isFinite(res.max_agent_steps)) {
+      state.maxAgentSteps = Math.max(4, Math.min(512, Math.round(res.max_agent_steps)));
+    }
     if (typeof res.onboarding_completed === "boolean") {
       state.onboardingCompleted = res.onboarding_completed;
       localStorage.setItem("fcode-onboarding-done", res.onboarding_completed ? "1" : "0");
@@ -145,6 +148,9 @@ export async function patchSettings(patch: Json): Promise<boolean> {
   if (typeof patch.onboarding_completed === "boolean") {
     state.onboardingCompleted = patch.onboarding_completed;
     localStorage.setItem("fcode-onboarding-done", patch.onboarding_completed ? "1" : "0");
+  }
+  if (typeof patch.max_agent_steps === "number" && Number.isFinite(patch.max_agent_steps)) {
+    state.maxAgentSteps = Math.max(4, Math.min(512, Math.round(patch.max_agent_steps)));
   }
   try {
     await apiPatch(`/api/v1/settings?cwd=${encodeURIComponent(state.cwd)}`, patch);

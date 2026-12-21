@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
-// Проверки интерфейса управления провайдерами: кнопку удаления видят только
-// записи с source = custom, а публичный список обязан помечать источник.
+// Provider-management UI checks: the delete button is visible only for
+// source = custom entries, and the public list must mark the source.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";

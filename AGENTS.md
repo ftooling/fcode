@@ -49,6 +49,13 @@ These rules apply to every human or AI contributor in this repository.
 6. New behavior needs a test and runnable evidence.
 7. Update documentation to match shipped behavior; never advertise unbuilt
    features.
+8. Source comments, identifiers, logs, error messages, workflow comments, and
+   commit messages MUST be written in English. Only localization tables
+   (`apps/desktop/src/i18n/`, `crates/fcode-tui/src/i18n/`) and explicit
+   localized docs (`locales/`, `docs/localized/`) may contain non-Latin
+   scripts. Unicode box-drawing characters, symbols, and UI icons are allowed.
+   Run `scripts/check-source-language.sh` (and `scripts/test-source-language.sh`
+   when changing the guard).
 
 ---
 

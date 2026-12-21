@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
-// v1.0.3 root-cause UX regression suite: settings navigation and spacing,
+// v1.0.4 root-cause UX regression suite: settings navigation and spacing,
 // privacy/about panels, markdown release notes, zero-flicker hover, settings
 // environment picker, VS Code-style remote explorer, branch switcher,
 // reasoning popover, and verbatim path elimination.
@@ -121,7 +121,7 @@ test("About panel shows system info, copies Markdown, links externally, and open
   await openSettings(page);
   await selectSettings(page, "about");
   const pane = page.locator("[data-shell-view='settings'] .settings-hub-pane");
-  await expect(pane).toContainText("v1.0.3");
+  await expect(pane).toContainText("v1.0.4");
   await expect(pane).toContainText("a1b2c3d");
   await expect(pane).toContainText("x86_64-unknown-linux-gnu");
   await expect(pane).toContainText("linux / x86_64");
@@ -290,9 +290,9 @@ test("single-repo branch switcher lists branches, switches, and creates a branch
   await expect(menu.locator(".picker-title")).toContainText("Switch branch");
   await expect(menu.locator("[data-picker-item^='branch:']")).toHaveCount(3);
   await expect(menu.locator("[data-picker-item='branch:main']")).toHaveClass(/is-current/);
-  await menu.locator("[data-picker-item='branch:feat/v1.0.3']").click();
-  await expect(page.locator("#deck-branch-name")).toContainText("feat/v1.0.3");
-  await expect(page.locator("#toast")).toContainText("Switched to feat/v1.0.3");
+  await menu.locator("[data-picker-item='branch:feat/v1.0.4']").click();
+  await expect(page.locator("#deck-branch-name")).toContainText("feat/v1.0.4");
+  await expect(page.locator("#toast")).toContainText("Switched to feat/v1.0.4");
 
   await page.click("#deck-branch");
   await expect(menu).toBeVisible();

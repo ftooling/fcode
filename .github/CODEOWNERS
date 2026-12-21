@@ -1,2 +1,9 @@
 # Global repository code owner
 * @ftooling/maintainers
+
+# Release and policy boundary files require maintainer review.
+/.github/ @ftooling/maintainers
+/scripts/check-*.sh @ftooling/maintainers
+/scripts/check-*.mjs @ftooling/maintainers
+/crates/fcode-provider/src/policy.rs @ftooling/maintainers
+/apps/desktop/src-tauri/src/lib.rs @ftooling/maintainers

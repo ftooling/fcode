@@ -69,7 +69,8 @@
 }
 .settings-hub-nav button:hover { background: var(--elevated-2); color: var(--text); }
 .settings-hub-nav button.active { background: var(--teal-soft); color: var(--teal); font-weight: 600; }
-.settings-hub-pane { min-width: 0; max-height: 68vh; overflow: auto; padding-right: 4px; }
+.settings-hub-pane { min-width: 0; }
+.settings-hub-wrap .settings-hub-pane { max-height: 68vh; overflow: auto; padding-right: 4px; }
 .settings-card { padding: 11px 12px; border: 1px solid var(--hairline); border-radius: var(--radius); background: var(--elevated-2); margin-bottom: 10px; }
 .settings-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .locale-switcher { display: flex; gap: 6px; margin-top: 6px; }
@@ -104,7 +105,7 @@
 .telemetry-card span { display: block; font-size: 9.5px; color: var(--text-faint); text-transform: uppercase; letter-spacing: 0.06em; }
 .telemetry-card b { display: block; font-family: var(--mono); font-size: 16px; margin-top: 3px; }
 
-.models-page { display: flex; flex-direction: column; gap: 10px; max-width: 1120px; width: 100%; margin: 0 auto; }
+.models-page { display: flex; flex-direction: column; gap: 10px; max-width: none; width: 100%; margin: 0; }
 .models-page-head h2 { margin: 0 0 2px; }
 .models-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--hairline); border-radius: var(--radius); background: var(--elevated-2); }
 .models-search-field { flex: 1 1 280px; min-width: 180px; display: flex; }
@@ -156,7 +157,7 @@
 .raw-config-editor { width: 100%; min-height: 340px; margin-top: 8px; padding: 9px 10px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--canvas); color: var(--text); font-family: var(--mono); font-size: 11px; line-height: 1.5; resize: vertical; }
 .raw-config-error { color: var(--danger); min-height: 1.3em; margin-top: 4px; }
 
-.plugins-page, .plugins-manager { max-width: 1120px; width: 100%; margin: 0 auto; }
+.plugins-page, .plugins-manager { max-width: none; width: 100%; margin: 0; }
 .plugins-page-top h2 { margin: 0 0 2px; }
 .extensions-tabs { display: inline-flex; gap: 3px; padding: 3px; margin: 10px 0 12px; border: 1px solid var(--hairline); border-radius: 9px; background: var(--elevated-2); }
 .extensions-pane { min-width: 0; }
@@ -165,7 +166,7 @@
 .plugins-page-header .row-actions { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
 .plugin-stats { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 10px; }
 .plugin-stat { padding: 4px 8px; border: 1px solid var(--hairline); border-radius: 99px; background: var(--elevated-2); color: var(--text-secondary); font-family: var(--mono); font-size: 10px; }
-.memory-page { max-width: 960px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+.memory-page { max-width: none; width: 100%; margin: 0; display: flex; flex-direction: column; gap: 10px; }
 .memory-page-header h2 { margin: 0 0 2px; }
 .memory-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid var(--hairline); border-radius: var(--radius); background: var(--elevated-2); }
 .memory-toolbar input { flex: 1 1 240px; min-height: 34px; padding: 6px 10px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--canvas); color: var(--text); font-size: 12px; }
@@ -204,7 +205,7 @@
 .main-views { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .shell-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .shell-view[hidden] { display: none; }
-.shell-view:not([data-shell-view="chat"]) { overflow: auto; padding: 24px clamp(18px, 4vw, 56px) 40px; }
+.shell-view:not([data-shell-view="chat"]) { overflow: auto; padding: 24px clamp(18px, 4vw, 48px) 96px; scrollbar-gutter: stable; overscroll-behavior: contain; }
 .in-chat-swarm-card {
   margin: 0 0 10px;
   border: 1px solid var(--hairline);

@@ -6,7 +6,7 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
 import { daemonHealth, fetchWorkspaceInfo } from "./api/client";
-import { startWordmark } from "./components/brand";
+import { refreshWordmark, startWordmark } from "./components/brand";
 import { mountBrandLockup } from "./components/brand-lockup";
 import { registerPaletteActions } from "./components/command-palette";
 import {
@@ -106,6 +106,7 @@ async function boot(): Promise<void> {
     else if (view === "models") el.innerHTML = renderModelsPage(state as never);
     else if (view === "settings") el.innerHTML = renderSettingsPage(state as never);
     else if (view === "memory") el.innerHTML = renderMemoryPage(state as never);
+    refreshWordmark();
   };
 
   const viewTab = (view: ShellView): string => {
@@ -251,7 +252,7 @@ async function boot(): Promise<void> {
     state.cwd = String(info.cwd ?? "");
     state.branch = String(info.branch ?? "main");
     state.daemon = String(info.daemon ?? "");
-    state.version = String(info.version ?? "1.0.3");
+    state.version = String(info.version ?? "1.0.4");
     $("#workspace-name").textContent = workspaceName(state.cwd) || t("sidebar.chooseFolder");
     $("#workspace-path").textContent = state.cwd ? displayWorkspacePath(state.cwd) : "";
     $("#branch").textContent = state.branch;

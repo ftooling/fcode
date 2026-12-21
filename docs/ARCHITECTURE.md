@@ -1,6 +1,6 @@
 # fcode Architecture
 
-Status: v1.0.3. Covers capability routing, key pools, plugin runtime, automation
+Status: v1.0.4. Covers capability routing, key pools, plugin runtime, automation
 routines, telemetry, and full EN/TR i18n.
 Scope: the native Rust engine, provider runtime, swarm, clients, and security
 boundaries that exist in this repository.
@@ -94,7 +94,7 @@ user event
   -> next step
 ```
 
-`MAX_AGENT_STEPS = 16` is the circuit breaker. Intermediate assistant text and
+The agent step budget (default 64, range 4..512) is the circuit breaker. Intermediate assistant text and
 reasoning are kept in the tool context. A failed tool is fed back to the model
 as a correctable result, not silently retried.
 
@@ -139,8 +139,14 @@ so upstream tool-call ids and reasoning survive a daemon restart.
   `components/{brand,working,approval,swarm,diff,settings,project-tree}`, and
   `styles/{tokens,base,layout,components,animations}`. `main.ts` is the event
   orchestrator; the inspector is a closed-by-default drawer.
-- UI copy ships complete EN and TR translations (100% key coverage in both
-  locales); no user-facing string falls back to a hard-coded English literal.
+- UI copy ships EN and TR translation tables with full key parity; primary
+  navigation, settings, chat, and error cards are localized. A small number of
+  low-level diagnostics and technical details remain English by design.
+
+- The foreground turn loop uses a configurable step budget (default 64, range
+  4..512 via settings, `FCODE_MAX_AGENT_STEPS`, daemon/CLI flags) and pauses
+  with a tool-less wrap-up summary plus `TurnPaused` instead of failing at the
+  limit. `fcode run --output-format stream-json` emits NDJSON events.
 
 ## 3.3 Plugin runtime
 
@@ -385,6 +391,6 @@ closed instead of guessing.
 - A hosted control plane.
 - Python/LiteLLM runtime paths.
 - Silent fallback between providers.
-- Token-level streaming or external MCP invocation in the v1.0.3 engine.
+- Token-level streaming or external MCP invocation in the v1.0.4 engine.
 
 The next milestones are in [`ROADMAP.md`](ROADMAP.md).

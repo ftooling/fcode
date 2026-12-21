@@ -87,10 +87,12 @@ impl PromptExecutor for EngineAcpExecutor {
             let outcome = engine.run_ticket(ticket, text).await;
             watcher.abort();
             match outcome {
-                Ok(outcome) if outcome.stop == TurnStop::Completed => Ok(PromptReply {
-                    text: outcome.assistant_text.unwrap_or_default(),
-                    stop: Stop::EndTurn,
-                }),
+                Ok(outcome) if matches!(outcome.stop, TurnStop::Completed | TurnStop::Paused) => {
+                    Ok(PromptReply {
+                        text: outcome.assistant_text.unwrap_or_default(),
+                        stop: Stop::EndTurn,
+                    })
+                }
                 Ok(_) => Ok(PromptReply {
                     text: String::new(),
                     stop: Stop::Cancelled,

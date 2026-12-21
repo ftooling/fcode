@@ -26,6 +26,8 @@ pub enum ErrorCode {
     RateLimited,
     /// A transient upstream failure; the operation may be retried.
     Unavailable,
+    /// The model backend failed in a way that needs user action or inspection.
+    Backend,
     /// An unexpected internal failure.
     Internal,
 }

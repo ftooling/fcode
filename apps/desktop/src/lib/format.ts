@@ -40,7 +40,12 @@ const LEGACY_SESSION_PREFIX = /^desktop\s*·\s*/i;
 
 /** Reduce a stored session title to a clean human title (empty when untitled). */
 export function cleanSessionTitle(title: string | null | undefined): string {
-  const cleaned = String(title ?? "").trim().replace(LEGACY_SESSION_PREFIX, "").trim();
+  const cleaned = String(title ?? "")
+    .replace(/[`*_~]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(LEGACY_SESSION_PREFIX, "")
+    .trim();
   if (!cleaned || RAW_UUID_SESSION_TITLE.test(cleaned)) return "";
   if (UNTITLED_SESSION_TITLES.has(cleaned.toLowerCase())) return "";
   return cleaned;

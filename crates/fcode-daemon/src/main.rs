@@ -19,6 +19,7 @@ OPTIONS:
     --db <PATH>       SQLite journal (default: ./fcode.sqlite3)
     --socket <PATH>   UDS/Named Pipe path
     --http <ADDR>     HTTP bind address (default: 127.0.0.1:0)
+    --max-steps <N>   Default agent step budget per turn (4..512)
     --version         Print the version and exit
     -h, --help        Print this help and exit
 ";
@@ -27,6 +28,7 @@ struct Options {
     db: PathBuf,
     socket: PathBuf,
     http: String,
+    max_steps: Option<usize>,
 }
 
 fn parse_args() -> Result<Option<Options>, String> {
@@ -34,13 +36,26 @@ fn parse_args() -> Result<Option<Options>, String> {
     let mut db = PathBuf::from("fcode.sqlite3");
     let mut socket = ipc::default_socket_path();
     let mut http_addr = "127.0.0.1:0".to_string();
+    let mut max_steps = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => db = PathBuf::from(args.next().ok_or("--db requires a path")?),
             "--socket" => socket = PathBuf::from(args.next().ok_or("--socket requires a path")?),
             "--http" => http_addr = args.next().ok_or("--http requires an address")?,
+            "--max-steps" => {
+                max_steps = Some(
+                    args.next()
+                        .ok_or("--max-steps requires a number")?
+                        .parse::<usize>()
+                        .map_err(|_| "--max-steps must be a number")?,
+                );
+            }
             "--version" => {
-                println!("fcode-daemon {}", fcode_protocol::PROTOCOL_VERSION);
+                println!(
+                    "fcode-daemon {} (commit {})",
+                    fcode_protocol::PROTOCOL_VERSION,
+                    fcode_protocol::BUILD_COMMIT
+                );
                 return Ok(None);
             }
             "-h" | "--help" => {
@@ -54,6 +69,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         db,
         socket,
         http: http_addr,
+        max_steps,
     }))
 }
 
@@ -97,6 +113,13 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
         Some(dispatcher),
         Some(approval_gate),
     )?;
+    if let Some(max_steps) = options.max_steps {
+        engine.set_max_agent_steps(max_steps);
+    } else if std::env::var(fcode_core::MAX_AGENT_STEPS_ENV).is_err()
+        && let Ok(settings) = fcode_provider::config_store::load_settings()
+    {
+        engine.set_max_agent_steps(settings.max_agent_steps as usize);
+    }
     let scheduler = fcode_daemon::schedule::spawn_loop(
         engine.clone(),
         Some(std::sync::Arc::clone(&permissions)),

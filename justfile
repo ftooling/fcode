@@ -43,6 +43,17 @@ brand-check:
 hygiene-check:
     scripts/check-repo-hygiene.sh
 
+language-check:
+    bash scripts/test-source-language.sh
+    bash scripts/check-source-language.sh
+
+bindings-check:
+    node --test scripts/check-bindings-drift.test.mjs
+    node scripts/check-bindings-drift.mjs
+
+release-fidelity-check:
+    bash scripts/check-release-fidelity.sh
+
 ci-hardening:
     zizmor .github/workflows
     actionlint .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/docs.yml .github/workflows/benchmarks.yml .github/workflows/visuals.yml
@@ -50,12 +61,13 @@ ci-hardening:
 website-check:
     pnpm --dir website install --frozen-lockfile
     pnpm --dir website build
+    node scripts/check-site-sitemap.mjs
 
 website-e2e:
     pnpm --dir website build
     pnpm --dir website test:e2e
 
-ci: fmt-check lint test deny win-check desktop-check desktop-e2e docs-check brand-check hygiene-check website-check website-e2e ci-hardening
+ci: fmt-check lint test deny win-check desktop-check desktop-e2e docs-check brand-check hygiene-check language-check bindings-check release-fidelity-check website-check website-e2e ci-hardening
     @echo "ALL LOCAL CI GATES PASSED"
 
 win-binaries:
@@ -78,7 +90,7 @@ stage-win: win-binaries desktop-win
     cp target/x86_64-pc-windows-msvc/release/fcode.exe /mnt/c/fcode-runtime/bin/
     cp target/x86_64-pc-windows-msvc/release/fcode-mcp.exe /mnt/c/fcode-runtime/bin/
     cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/fcode-desktop.exe /mnt/c/fcode-runtime/bin/
-    cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/fcode_1.0.3_x64-setup.exe /mnt/c/fcode-runtime/bin/
+    cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/fcode_1.0.4_x64-setup.exe /mnt/c/fcode-runtime/bin/
 
 visual-verify:
     #!/usr/bin/env bash

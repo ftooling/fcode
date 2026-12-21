@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: light)" srcset="assets/brand/fcode-mark-on-light.svg" />
-    <img src="assets/brand/fcode-mark-on-dark.svg" width="68" alt="fcode" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/fcode-mark-light.svg" />
+    <img src="assets/brand/fcode-mark.svg" width="68" alt="fcode" />
   </picture>
 </p>
 
@@ -10,7 +10,7 @@
 <p align="center"><strong>Native Rust coding-agent harness: CLI, Ratatui TUI, Tauri v2 Desktop, MCP, ACP, and multi-agent /swarm on one event-sourced engine.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/ftooling/fcode/releases/tag/v1.0.3"><img alt="Release v1.0.3" src="https://img.shields.io/badge/release-v1.0.3-58c4dc.svg" /></a>
+  <a href="https://github.com/ftooling/fcode/releases/tag/v1.0.4"><img alt="Release v1.0.4" src="https://img.shields.io/badge/release-v1.0.4-58c4dc.svg" /></a>
   <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7dd3a8.svg" /></a>
   <a href="https://www.rust-lang.org/"><img alt="Rust 1.90+" src="https://img.shields.io/badge/Rust-1.90+-d97757.svg" /></a>
   <a href="docs/STANDARDS.md"><img alt="MCP 2026-07-28" src="https://img.shields.io/badge/MCP-2026--07--28-b48ead.svg" /></a>
@@ -32,7 +32,7 @@ Most coding agents wrap a Node.js or Python loop around shell calls and keep sep
 - **Zero-config launch, 330 providers:** Pick up existing env keys or local servers automatically (`Ollama`, `LM Studio`, `llama.cpp`, `vLLM`), or connect via the searchable `/connect` catalog across OpenAI, Anthropic, Google Gemini, OpenRouter, Bedrock, Vertex, Azure, and custom compatible gateways.
 - **Built-in `/swarm` coordination:** An orchestrator, planner, cross-family critic, and git worktree workers run as real engine sessions with logical file locks and critic veto.
 - **Desktop and TUI parity:** 6 zero-credential internal MCP presets (`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`, `fcode-diagnostics`, `fcode-docs`), remote Streamable HTTP / SSE MCP servers, one-click raw config editing, integrated `portable-pty` terminal, 9 themes, and EN/TR UI locales. As of
-  v1.0.3 shell commands route over real WSL and SSH sessions, clipboard
+  v1.0.4 shell commands route over real WSL and SSH sessions, clipboard
   images paste straight into multimodal models, providers can be imported from
   OpenCode configs or deleted safely, and custom/loopback providers report real
   readiness with inline or pooled credentials.
@@ -63,7 +63,11 @@ scoop bucket add fcode https://github.com/ftooling/scoop-bucket.git && scoop ins
 cargo install --git https://github.com/ftooling/fcode.git fcode-cli
 ```
 
-Windows Desktop installer (`fcode_1.0.3_x64-setup.exe`, bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp` with `SHA256SUMS.txt`) is published under [Releases](https://github.com/ftooling/fcode/releases/tag/v1.0.3).
+Windows Desktop installer (`fcode_1.0.4_x64-setup.exe`, bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp` with `SHA256SUMS.txt`) is published under [Releases](https://github.com/ftooling/fcode/releases/tag/v1.0.4).
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+Signing is pending SignPath Foundation approval; until then releases are unsigned and verified with `SHA256SUMS.txt` (see [SECURITY.md](SECURITY.md)).
 
 ```bash
 fcode                # interactive TUI in the current workspace
@@ -79,7 +83,7 @@ fcode run "..."      # single-shot headless run
 
 ## Benchmarks (`v1.0.2` evidence)
 
-Benchmark evidence was recorded on v1.0.2; v1.0.3 carries these results forward
+Benchmark evidence was recorded on v1.0.2; v1.0.4 carries these results forward
 without claiming a new benchmark run. Measured on GitHub-hosted standard CI runners (`ubuntu-latest` and
 `windows-latest`) against all installable CLI competitors in the same job
 ([run 50552398228](https://github.com/ftooling/fcode/actions/runs/50552398228),
@@ -94,9 +98,11 @@ without claiming a new benchmark run. Measured on GitHub-hosted standard CI runn
 | `gemini` | 1291.13 ms | 2642.90 ms | 211.4 MiB | 1244.44 ms | 0.0 MB / 0.0 MB |
 | `aider` | 613.87 ms | 1308.44 ms | 75.8 MiB | 615.78 ms | 0.0 MB / 0.1 MB |
 
-Internal engine metrics (`benchmarks/results.json` & `benchmarks/harness-bench-v1.0.2.json`): daemon idle **13.6 MiB** (10 sessions **14.3 MiB**), `LINE#HASH` **57,201 edits/s**, in-process MCP dispatch **0.33 ms** median, CoALA hybrid memory **2.18 ms** median (1,000 events), Hermes Harness-Bench **7/7 (100.0%)** in `4.63 ms`. Cells marked `N/A (not installed)` or `N/A (install failed)` mean the official CLI package was not measured on that runner. Full methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Internal engine metrics (`benchmarks/results.json` & `benchmarks/harness-bench-v1.0.2.json`): daemon idle **13.6 MiB** (10 sessions **14.3 MiB**), `LINE#HASH` **57,201 edits/s**, in-process MCP dispatch **0.33 ms** median, CoALA hybrid memory **2.18 ms** median (1,000 events), Hermes Harness-Bench **7/7 (100.0%)** in `4.63 ms`. `0.0 MB` means no standalone binary (the CLI is installed through npm or a virtual environment). Full methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## How fcode compares
+
+Competitor data observed on 2026-12-21; verify before relying on it.
 
 | Tool | Runtime | Surfaces | Providers | Edits & Multi-agent | Protocols |
 |---|---|---|---|---|---|
@@ -112,7 +118,7 @@ Internal engine metrics (`benchmarks/results.json` & `benchmarks/harness-bench-v
 ## Documentation & security
 
 - Site & Guides: [ftooling.dev/fcode](https://ftooling.dev/fcode/) · [Architecture](docs/ARCHITECTURE.md) · [Standards](docs/STANDARDS.md) · [Providers](docs/PROVIDERS.md) · [Swarm](docs/SWARM.md) · [MCP & ACP](docs/MCP_AND_ACP.md)
-- Contributing & ADR policy: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Contributing & ADR policy: [CONTRIBUTING.md](CONTRIBUTING.md) · [Licensing](LICENSING.md)
 - Security disclosures: read [SECURITY.md](SECURITY.md) and report privately via GitHub Private Vulnerability Reporting or `security@ftooling.dev`.
 
 ## License

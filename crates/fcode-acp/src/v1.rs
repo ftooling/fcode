@@ -222,10 +222,10 @@ fn prompt_text(prompt: &[ContentBlock]) -> Result<String> {
     for block in prompt {
         match block {
             ContentBlock::Text(text) => parts.push(text.text.clone()),
-            ContentBlock::ResourceLink(_) => {}
             other => {
-                return Err(Error::invalid_params()
-                    .data(format!("unsupported prompt content block: {other:?}")));
+                return Err(Error::invalid_params().data(format!(
+                    "unsupported prompt content block: {other:?}; this agent accepts text blocks only"
+                )));
             }
         }
     }

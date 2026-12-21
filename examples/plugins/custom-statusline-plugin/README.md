@@ -12,7 +12,7 @@ a session ends.
 | Field | Value |
 | --- | --- |
 | `name` | `custom-statusline-plugin` |
-| `version` | `1.0.3` |
+| `version` | `1.0.4` |
 | `capabilities` | `ui.settings`, `automation.trigger` |
 | `inject` | `ui_schemas`, `triggers` |
 | `provide` | `custom-statusline` |

@@ -31,6 +31,9 @@ pub fn searchable_text(event: &SessionEvent) -> String {
         SessionEventKind::ApprovalRequested { summary, .. } => summary.clone(),
         SessionEventKind::ApprovalResolved { decision, .. } => format!("{decision:?}"),
         SessionEventKind::TurnCancelled { reason, .. } => reason.clone(),
+        SessionEventKind::TurnPaused { step_limit, .. } => {
+            format!("paused at step limit {step_limit}")
+        }
         SessionEventKind::Error { error } => error.message.clone(),
         SessionEventKind::SessionEnded { reason } => format!("{reason:?}"),
     };

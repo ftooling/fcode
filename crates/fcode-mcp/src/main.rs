@@ -59,7 +59,11 @@ fn parse_args() -> Result<Option<Options>, String> {
                 return Ok(None);
             }
             "--version" => {
-                println!("fcode-mcp {}", fcode_protocol::PROTOCOL_VERSION);
+                println!(
+                    "fcode-mcp {} (commit {})",
+                    fcode_protocol::PROTOCOL_VERSION,
+                    fcode_protocol::BUILD_COMMIT
+                );
                 return Ok(None);
             }
             "-h" | "--help" => {

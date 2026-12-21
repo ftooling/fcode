@@ -1,6 +1,6 @@
 # Swarm Orchestration
 
-Status: v1.0.3. A single agent loop handles one thread of work well. Larger tasks
+Status: v1.0.4. A single agent loop handles one thread of work well. Larger tasks
 need decomposition, an independent critic, and parallel exploration, and fcode
 ships those as the built-in `/swarm`: first-class engine sessions, not prompt
 tricks.
@@ -140,14 +140,14 @@ prevention plus reporting, not as a distributed transaction.
 - Without worktrees the effective worker concurrency is forced to 1.
 - A Tokio semaphore gates worker execution; provider governors remain the outer
   rate limit, so swarm concurrency never bypasses them.
-- `max_tasks` caps plan size; `MAX_AGENT_STEPS = 16` caps each worker's internal
-  tool loop.
+- `max_tasks` caps plan size; the agent step budget (default 64, range 4..512)
+  caps each worker's internal tool loop.
 
 | Situation | Suggested `max_parallel` |
 |---|---|
-| Free-tier providers on one machine | 1–2 |
+| Free-tier providers on one machine | 1-2 |
 | Independent read-only research | 2 |
-| Multiple write workers in one repository | 1–2 (worktrees isolate them) |
+| Multiple write workers in one repository | 1-2 (worktrees isolate them) |
 | `--no-worktrees` shared workspace | 1 (parallel writes are forced serial) |
 
 ## Starting a run
@@ -190,6 +190,6 @@ conflicts (`!! conflict on <path>`) and per-agent results.
   see.
 - The critic fallback is a different route, not necessarily a different model
   family.
-- The conflict bus is in-process and per-run; one daemon per journal in v1.0.3.
+- The conflict bus is in-process and per-run; one daemon per journal in v1.0.4.
 
 See [Providers & Models](./providers.md) for the routes involved.

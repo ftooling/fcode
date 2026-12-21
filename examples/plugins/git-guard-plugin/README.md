@@ -12,7 +12,7 @@ read-only `git status` command for operators.
 | Field | Value |
 | --- | --- |
 | `name` | `git-guard-plugin` |
-| `version` | `1.0.3` |
+| `version` | `1.0.4` |
 | `capabilities` | `middleware.tool`, `commands.register`, `process` |
 | `inject` | `tools`, `middlewares`, `events` |
 | `provide` | `git-guard` |

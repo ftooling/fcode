@@ -17,34 +17,27 @@ use crate::error::ProviderError;
 pub enum ProviderId {
     /// Serverless inference endpoint.
     Vultr,
-    /// OpenAI-compatible gateway.
-    ArceHub,
-    /// Responses API gateway.
-    Xingchi,
     /// A user-declared provider from `providers.toml`.
     Custom(String),
 }
 
 impl ProviderId {
     /// Built-in providers in routing order.
-    pub const BUILTINS: [Self; 3] = [Self::Vultr, Self::ArceHub, Self::Xingchi];
+    pub const BUILTINS: [Self; 1] = [Self::Vultr];
 
     /// Stable lowercase identifier used in config and IPC payloads.
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
             Self::Vultr => "vultr",
-            Self::ArceHub => "arcehub",
-            Self::Xingchi => "xingchi",
             Self::Custom(name) => name,
         }
     }
 
-    /// Whether the provider is one of the three built-ins covered by the strict
-    /// allowlist.
+    /// Whether the provider is a built-in covered by the strict allowlist.
     #[must_use]
     pub fn is_builtin(&self) -> bool {
-        matches!(self, Self::Vultr | Self::ArceHub | Self::Xingchi)
+        matches!(self, Self::Vultr)
     }
 }
 
@@ -60,8 +53,6 @@ impl FromStr for ProviderId {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         Ok(match value {
             "vultr" => Self::Vultr,
-            "arcehub" => Self::ArceHub,
-            "xingchi" => Self::Xingchi,
             other => Self::Custom(other.to_string()),
         })
     }
@@ -84,33 +75,6 @@ pub const VULTR_CHAT_MODELS: &[&str] =
 /// `/v1/images/generations`.
 pub const VULTR_IMAGE_MODELS: &[&str] = &["qwen-image-2.1"];
 
-/// Chat allowlist for the OpenAI-compatible gateway, live-verified on
-/// 2026-12-14.
-pub const ARCEHUB_CHAT_MODELS: &[&str] = &[
-    "opencode/big-pickle",
-    "opencode/deepseek-v4.1-flash-free",
-    "opencode/hy4-flash-free",
-    "opencode/iceman-free",
-    "opencode/mimo-v2.6-flash-free",
-    "opencode/muse-ember-1.1-free",
-    "opencode/nemotron-3.5-lightning-free",
-    "opencode/nemotron-3.5-super-vl-free",
-    "opencode/subq-savant-1.4-free",
-];
-
-/// Models of the OpenAI-compatible gateway that must never be requested,
-/// including the three that failed live validation and the one not tested.
-pub const ARCEHUB_DENIED_MODELS: &[&str] = &[
-    "opencode/beam-free",
-    "opencode/flint-40b-free",
-    "opencode/seaglass-alpha-free",
-    "opencode/tidepool-alpha-free",
-];
-
-/// Chat allowlist for the Responses API gateway; only the model listed here
-/// was live-verified.
-pub const XINGCHI_CHAT_MODELS: &[&str] = &["gpt-6.3-astra"];
-
 /// Return the built-in allowlist for a provider and capability.
 #[must_use]
 pub fn builtin_models(
@@ -120,10 +84,6 @@ pub fn builtin_models(
     match (provider, capability) {
         (ProviderId::Vultr, ModelCapability::Chat) => Some(VULTR_CHAT_MODELS),
         (ProviderId::Vultr, ModelCapability::Image) => Some(VULTR_IMAGE_MODELS),
-        (ProviderId::ArceHub, ModelCapability::Chat) => Some(ARCEHUB_CHAT_MODELS),
-        (ProviderId::ArceHub, ModelCapability::Image) => Some(&[]),
-        (ProviderId::Xingchi, ModelCapability::Chat) => Some(XINGCHI_CHAT_MODELS),
-        (ProviderId::Xingchi, ModelCapability::Image) => Some(&[]),
         (ProviderId::Custom(_), _) => None,
     }
 }
@@ -404,6 +364,12 @@ mod tests {
             ModelPolicy::builtin(ProviderId::Custom("mock-provider".to_string())),
             Err(ProviderError::ModelNotAllowed { .. })
         ));
+    }
+
+    #[test]
+    fn builtin_provider_set_stays_explicit() {
+        assert_eq!(ProviderId::BUILTINS.len(), 1);
+        assert_eq!(ProviderId::BUILTINS[0], ProviderId::Vultr);
     }
 
     #[test]

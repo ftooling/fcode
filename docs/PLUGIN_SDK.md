@@ -1,6 +1,6 @@
 # fcode Plugin SDK
 
-Status: v1.0.3. Code: `crates/fcode-plugin`. Reference plugins:
+Status: v1.0.4. Code: `crates/fcode-plugin`. Reference plugins:
 `examples/plugins/`.
 
 fcode ships a Cordis-inspired composable plugin runtime: a service registry with

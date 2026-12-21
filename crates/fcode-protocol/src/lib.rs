@@ -21,7 +21,7 @@ pub mod session;
 pub use error::{ErrorCode, ProtocolError};
 pub use event::{
     ApprovalDecision, ApprovalKind, EndReason, SessionEvent, SessionEventKind, TitleOrigin,
-    TokenUsage, event_fits_in_frame, validate_event_batch,
+    TokenUsage, TurnPauseReason, event_fits_in_frame, validate_event_batch,
 };
 pub use ids::{ApprovalId, EventId, SessionId, ToolCallId, TurnId};
 pub use ipc::{
@@ -34,6 +34,9 @@ pub use session::{SessionSnapshot, SessionStatus, SessionSummary};
 
 /// The protocol version advertised by this workspace.
 pub const PROTOCOL_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Real short git commit SHA baked at build time by `build.rs`.
+pub const BUILD_COMMIT: &str = env!("FCODE_GIT_COMMIT");
 
 /// Product name used in handshakes and schema identifiers.
 pub const PRODUCT_NAME: &str = "fcode";
@@ -469,6 +472,25 @@ mod tests {
         assert!(
             encoded.contains("\"format\":\"date-time\""),
             "date-time format missing"
+        );
+    }
+
+    #[test]
+    fn build_commit_is_never_dev_and_is_a_real_sha_when_available() {
+        assert_ne!(BUILD_COMMIT, "dev");
+        if BUILD_COMMIT == "unknown" {
+            // Source-only builds without git metadata fall back to `unknown`;
+            // scripts/check-release-fidelity.sh rejects that on shipped binaries.
+            return;
+        }
+        assert_eq!(BUILD_COMMIT, BUILD_COMMIT.to_ascii_lowercase());
+        assert!(
+            (7..=40).contains(&BUILD_COMMIT.len()),
+            "unexpected commit format: {BUILD_COMMIT}"
+        );
+        assert!(
+            BUILD_COMMIT.chars().all(|ch| ch.is_ascii_hexdigit()),
+            "commit must be hexadecimal: {BUILD_COMMIT}"
         );
     }
 }

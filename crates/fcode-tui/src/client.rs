@@ -533,6 +533,8 @@ pub enum UiEvent {
     PromptDone {
         /// Whether it completed.
         ok: bool,
+        /// Whether the turn paused cleanly at the step budget.
+        paused: bool,
         /// Session id.
         session: String,
         /// Assistant text or error.
@@ -683,15 +685,18 @@ pub async fn submit_prompt(
 ) {
     match client.prompt(&session, &text).await {
         Ok(outcome) => {
-            let ok = outcome["stop"].as_str() == Some("completed");
+            let stop = outcome["stop"].as_str().unwrap_or("completed");
+            let ok = stop == "completed";
+            let paused = stop == "paused";
             let message = outcome["assistantText"]
                 .as_str()
                 .map(str::to_string)
-                .unwrap_or_else(|| outcome["stop"].as_str().unwrap_or("turn ended").to_string());
+                .unwrap_or_else(|| stop.to_string());
             push_event(
                 &tx,
                 UiEvent::PromptDone {
                     ok,
+                    paused,
                     session,
                     message,
                 },
@@ -703,6 +708,7 @@ pub async fn submit_prompt(
                 &tx,
                 UiEvent::PromptDone {
                     ok: false,
+                    paused: false,
                     session,
                     message: error,
                 },

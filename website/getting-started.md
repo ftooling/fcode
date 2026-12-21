@@ -1,8 +1,8 @@
-# Getting Started (v1.0.3)
+# Getting Started (v1.0.4)
 
 fcode is a native Rust coding-agent harness. One daemon owns the journal and the
 agent loop; the terminal, the desktop app, and editor integrations are clients of
-that daemon. This page covers v1.0.3 and gets you from a clone to a verified
+that daemon. This page covers v1.0.4 and gets you from a clone to a verified
 change.
 
 ## Requirements
@@ -32,11 +32,11 @@ Binary outputs:
 
 | Binary | Purpose |
 |---|---|
-| `target/release/fcode` | unified CLI (v1.0.3) |
-| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.3) |
-| `target/release/fcode-tui` | Ratatui client (v1.0.3) |
-| `target/release/fcode-mcp` | MCP server over stdio (v1.0.3) |
-| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.3) |
+| `target/release/fcode` | unified CLI (v1.0.4) |
+| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.4) |
+| `target/release/fcode-tui` | Ratatui client (v1.0.4) |
+| `target/release/fcode-mcp` | MCP server over stdio (v1.0.4) |
+| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.4) |
 
 To install the CLI and the daemon onto your `PATH` instead:
 
@@ -49,10 +49,15 @@ That installs the `fcode-cli` package's binaries: both `fcode` and `fcode-daemon
 `fcode-mcp` next to it (the release build above does exactly that).
 
 ::: tip Release-channel installs
-Installers for Windows, Linux, and macOS are published on the
+Prebuilt archives for Linux and macOS, and a Windows installer, plus
+`SHA256SUMS.txt`, are published on the
 [GitHub releases page](https://github.com/ftooling/fcode/releases), and the
 PowerShell, curl, Homebrew, and Scoop channels are documented on the
 [home page](./).
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+Signing is pending SignPath Foundation approval; until then releases are unsigned and verified with `SHA256SUMS.txt` (see [SECURITY.md](./security)).
 :::
 
 ## Zero-config launch

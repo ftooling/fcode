@@ -252,12 +252,14 @@ export function renderMessageElement(message: MessageView, messageKey = ""): HTM
     assistant: "fcode",
     system: t("chat.roleSystem"),
     error: t("status.error").toLowerCase(),
+    paused: t("chat.pausedRole"),
   };
   const initials: Record<MessageView["role"], string> = {
     user: "›",
     assistant: "ƒ",
     system: "·",
     error: "!",
+    paused: "⏸",
   };
 
   const head = document.createElement("div");
@@ -279,6 +281,32 @@ export function renderMessageElement(message: MessageView, messageKey = ""): HTM
 
   const body = document.createElement("div");
   body.className = "message-body";
+  if (message.role === "error") {
+    const details = message.details
+      ? `<details class="error-details"><summary>${escapeHtml(t("chat.errorDetails"))}</summary><pre>${escapeHtml(message.details)}</pre></details>`
+      : "";
+    const retry = message.errorCode !== "session_busy"
+      ? `<button type="button" class="ghost-button small" data-action="retry-last-prompt">${escapeHtml(t("common.retry"))}</button>`
+      : "";
+    body.innerHTML = `<div class="error-card" role="alert">
+      <strong class="error-card-title">${escapeHtml(t("chat.errorTitle"))}</strong>
+      <p class="error-card-message">${escapeHtml(message.text || t("error.generic"))}</p>
+      ${details}
+      <div class="error-card-actions">${retry}</div>
+    </div>`;
+    wrapper.appendChild(body);
+    return wrapper;
+  }
+  if (message.role === "paused") {
+    const limit = Number(message.stepLimit ?? 0);
+    body.innerHTML = `<div class="pause-card" role="status">
+      <strong class="pause-card-title">${escapeHtml(t("chat.pausedTitle"))}</strong>
+      <p class="pause-card-message">${escapeHtml(t("chat.pausedBody", { limit }))}</p>
+      <div class="pause-card-actions"><button type="button" class="primary-button small" data-action="continue-turn">${escapeHtml(t("chat.continue"))}</button></div>
+    </div>`;
+    wrapper.appendChild(body);
+    return wrapper;
+  }
   if (message.reasoning) {
     body.insertAdjacentHTML(
       "beforeend",

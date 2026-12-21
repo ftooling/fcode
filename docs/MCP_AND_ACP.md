@@ -1,6 +1,6 @@
 # MCP and ACP
 
-Status: v1.0.3.
+Status: v1.0.4.
 
 ---
 
@@ -37,7 +37,7 @@ same `fcode-tools` policy engine as the daemon.
 
 ### Native presets
 
-Five credential-free, workspace-scoped presets are available over stdio, the
+Six credential-free, workspace-scoped presets are available over stdio, the
 in-process `DuplexStream`, and `fcode mcp --preset <name>`:
 
 | Preset | Tools |
@@ -47,6 +47,7 @@ in-process `DuplexStream`, and `fcode mcp --preset <name>`:
 | `fcode-memory` | memory put/search, policy |
 | `fcode-web` | guarded HTTPS fetch, policy |
 | `fcode-diagnostics` | diagnostics, policy |
+| `fcode-docs` | documentation lookup, policy |
 
 The subset is validated against the full SHA-256 schema lock. `fcode mcp presets`
 lists them and `fcode mcp install fcode-git` writes the mcp.json entry.
@@ -92,7 +93,7 @@ store through `/api/v1/mcp`.
 
 ### Runtime boundary
 
-v1.0.3 ships the MCP **server**, native presets, schema lock, SSRF guard, bridge
+v1.0.4 ships the MCP **server**, native presets, schema lock, SSRF guard, bridge
 contract, and management surface. The daemon's default agent tool loop still uses
 the native `fcode-tools` set. External MCP tool invocation from inside a provider
 turn is not shipped. See `docs/ROADMAP.md`.

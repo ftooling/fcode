@@ -13,7 +13,7 @@ import { formatReleaseNotes } from "./generate-release-notes.mjs";
 const script = resolve(fileURLToPath(import.meta.url), "../generate-release-notes.mjs");
 
 test("release notes strip HTML comments and duplicate What's Changed headers", () => {
-  const auto = `<!-- Release notes generated using configuration in .github/release.yml at v1.0.3 -->
+  const auto = `<!-- Release notes generated using configuration in .github/release.yml at v1.0.4 -->
 
 ## What's Changed
 ### Other Changes
@@ -21,7 +21,7 @@ test("release notes strip HTML comments and duplicate What's Changed headers", (
 * fix(desktop): repair branch switcher by @maintainer in https://github.com/ftooling/fcode/pull/21
 * docs: refresh settings guide by @maintainer in https://github.com/ftooling/fcode/pull/22
 
-**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.3`;
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.4`;
   const { notes, fullChangelog } = formatReleaseNotes(auto);
   assert.ok(!notes.includes("<!--"));
   assert.ok(!notes.includes("## What's Changed"));
@@ -31,7 +31,7 @@ test("release notes strip HTML comments and duplicate What's Changed headers", (
   assert.ok(notes.includes("support imported custom providers"));
   assert.ok(notes.includes("repair branch switcher"));
   assert.ok(notes.includes("refresh settings guide"));
-  assert.equal(fullChangelog, "https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.3");
+  assert.equal(fullChangelog, "https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.4");
 });
 
 test("release notes keep New Contributors heading with contributor bullets", () => {
@@ -42,7 +42,7 @@ test("release notes keep New Contributors heading with contributor bullets", () 
 ## New Contributors
 * @contributor made their first contribution in https://github.com/ftooling/fcode/pull/20
 
-**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.3`;
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.4`;
   const { notes } = formatReleaseNotes(auto);
   assert.ok(notes.includes("### New Contributors"));
   assert.ok(notes.includes("@contributor made their first contribution"));
@@ -52,12 +52,12 @@ test("release notes keep New Contributors heading with contributor bullets", () 
 test("release notes drop What's Changed heading from flat uncategorized lists", () => {
   const auto = `## What's Changed
 - fix: repair flat notes by @contributor in https://github.com/ftooling/fcode/pull/27
-**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.3`;
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.4`;
   const { notes, fullChangelog } = formatReleaseNotes(auto);
   assert.ok(!notes.includes("## What's Changed"));
   assert.ok(notes.includes("### Bug Fixes"));
   assert.ok(notes.includes("@contributor"));
-  assert.equal(fullChangelog, "https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.3");
+  assert.equal(fullChangelog, "https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.4");
 });
 
 test("release notes command renders checksum table and updates changelog and feed once", () => {
@@ -66,7 +66,7 @@ test("release notes command renders checksum table and updates changelog and fee
   mkdirSync(artifacts);
   writeFileSync(
     join(artifacts, "SHA256SUMS.txt"),
-    "a".repeat(64) + "  fcode-v1.0.3-x86_64-unknown-linux-gnu.tar.gz\n",
+    "a".repeat(64) + "  fcode-v1.0.4-x86_64-unknown-linux-gnu.tar.gz\n",
   );
   const notesPath = join(dir, "auto.md");
   writeFileSync(notesPath, "<!-- generated -->\n## What's Changed\n### New Features\n* feat: clean notes\n");
@@ -77,7 +77,7 @@ test("release notes command renders checksum table and updates changelog and fee
   const out = join(dir, "notes.md");
   execFileSync(process.execPath, [
     script,
-    "--tag", "v1.0.3",
+    "--tag", "v1.0.4",
     "--repo", "ftooling/fcode",
     "--notes", notesPath,
     "--artifacts", artifacts,
@@ -89,17 +89,17 @@ test("release notes command renders checksum table and updates changelog and fee
   const body = readFileSync(out, "utf8");
   assert.equal((body.match(/## What's Changed/g) ?? []).length, 1);
   assert.ok(!body.includes("<!--"));
-  assert.ok(body.includes("fcode-v1.0.3-x86_64-unknown-linux-gnu.tar.gz"));
+  assert.ok(body.includes("fcode-v1.0.4-x86_64-unknown-linux-gnu.tar.gz"));
   assert.ok(body.includes("### New Features"));
   const savedChangelog = readFileSync(changelog, "utf8");
-  assert.ok(savedChangelog.includes("## [1.0.3] - 2026-12-20"));
+  assert.ok(savedChangelog.includes("## [1.0.4] - 2026-12-20"));
   assert.ok(!savedChangelog.includes("<!--"));
   const savedFeed = JSON.parse(readFileSync(feed, "utf8"));
-  assert.equal(savedFeed.releases[0].tag, "v1.0.3");
+  assert.equal(savedFeed.releases[0].tag, "v1.0.4");
   assert.ok(!savedFeed.releases[0].notes.includes("<!--"));
 });
 
-test("release notes classify real v1.0.3 bullets and keep contributor attribution", () => {
+test("release notes classify real v1.0.4 bullets and keep contributor attribution", () => {
   const auto = `## What's Changed
 ### Other Changes
 * fix(providers): validate entries, skip corrupt records, and support custom provider deletion by @contributor in https://github.com/ftooling/fcode/pull/20
@@ -108,7 +108,7 @@ test("release notes classify real v1.0.3 bullets and keep contributor attributio
 * docs: publish privacy policy by @maintainer in https://github.com/ftooling/fcode/pull/25
 * chore: refresh workflows by @maintainer in https://github.com/ftooling/fcode/pull/26
 
-**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.3`;
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.2...v1.0.4`;
   const { notes } = formatReleaseNotes(auto);
   assert.ok(notes.includes("### New Features"));
   assert.ok(notes.includes("### Bug Fixes"));

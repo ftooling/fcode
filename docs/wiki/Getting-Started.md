@@ -49,9 +49,13 @@ That installs the `fcode-cli` package's two binaries: `fcode` and
 that.
 
 ::: tip Release-channel installs
-Prebuilt binaries, `SHA256SUMS.txt`, and `fcode_1.0.3_x64-setup.exe` ship on
+Prebuilt binaries, `SHA256SUMS.txt`, and `fcode_1.0.4_x64-setup.exe` ship on
 [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) and verify
 checksums automatically during `install.sh` / `install.ps1` execution.
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+Signing is pending SignPath Foundation approval; until then releases are unsigned and verified with `SHA256SUMS.txt` (see [SECURITY.md](https://github.com/ftooling/fcode/blob/main/SECURITY.md)).
 :::
 
 ## Connecting a provider

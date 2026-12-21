@@ -1,8 +1,15 @@
 # Security Model
 
-This page describes boundaries that exist in the code of v1.0.3: not
+This page describes boundaries that exist in the code of v1.0.4: not
 aspirational controls. The full contract lives in
 [`docs/SECURITY_MODEL.md`](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
+
+## Code signing policy
+
+- **Roles:** maintainers own source, release workflow, and signing approvals; GitHub Actions builds tagged release artifacts; SignPath Foundation reviews and approves code signing.
+- **Pipeline:** `.github/workflows/release.yml` builds release artifacts on tagged commits with pinned actions, least-privilege permissions, and published `SHA256SUMS.txt` checksums.
+- **Status:** code signing activates once SignPath Foundation approval is complete. Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Until then releases are unsigned and verified with SHA-256 checksums.
+- **Privacy:** [https://ftooling.dev/fcode/privacy](https://ftooling.dev/fcode/privacy).
 
 ## Trust boundaries
 

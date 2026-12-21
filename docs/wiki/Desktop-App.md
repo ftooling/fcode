@@ -207,9 +207,10 @@ when something fails.
 ## Appearance
 
 System-aware light/dark with manual override, saved in
-`~/.config/fcode/settings.toml`, plus nine themes in the picker. Every UI
-string, error message, and the mascot animation ships in English and Turkish;
-switch with the Settings language picker or `FCODE_LANG`.
+`~/.config/fcode/settings.toml`, plus nine themes in the picker. Primary UI
+copy, error cards, and the mascot animation ship in English and Turkish; a few
+low-level technical details remain English. Switch with the Settings language
+picker or `FCODE_LANG`.
 
 ## Build
 
@@ -223,7 +224,7 @@ Windows sidecar and installer pipeline:
 
 ```bash
 just desktop-win     # xwin build of fcode/fcode-daemon/fcode-tui/fcode-mcp + NSIS bundle
-just stage-win       # stage binaries and fcode_1.0.3_x64-setup.exe for inspection
+just stage-win       # stage binaries and fcode_1.0.4_x64-setup.exe for inspection
 just visual-verify   # screenshot the running app for PR evidence
 ```
 

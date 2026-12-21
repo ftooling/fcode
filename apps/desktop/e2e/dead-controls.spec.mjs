@@ -144,6 +144,7 @@ const WIRED_DATA_ATTRS = new Set([
   "data-workspace",
   "data-pin",
   "data-image-lightbox-close",
+  "data-wordmark",
   "data-session-info-close",
   "data-context-item",
   "data-command-index",

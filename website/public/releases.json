@@ -2,6 +2,14 @@
   "schema_version": 1,
   "releases": [
     {
+      "tag": "v1.0.4",
+      "version": "1.0.4",
+      "name": "fcode v1.0.4",
+      "published_at": "2026-12-21T00:00:00Z",
+      "url": "https://github.com/ftooling/fcode/releases/tag/v1.0.4",
+      "notes": "### New Features\n\n- Configurable agent step budget (default 64, range 4..512) with a graceful wrap-up summary and resumable pause.\n- Desktop pause card with Continue action and TUI `/continue` command.\n- Typed daemon error semantics without HTTP 500 for controlled stop conditions.\n\n### UX & Parity\n\n- One structured localized error card with collapsed technical details and retry action.\n- Full-width Settings panels, single scroll container, reachable bottom cards, and no chat horizontal clipping.\n- Canonical square brand mark and `fcode` / `f*ckcode` wordmark on About and onboarding.\n- Clearer navigation labels, external-link markers, static license row, and EN/TR copy polish.\n\n### Bug Fixes\n\n- Real short git commit SHA baked into every binary and About metadata.\n- Idempotent tool completion when a session ends mid-tool.\n- Provider idle read timeout and typed provider error handling.\n- Typed Tauri bindings regenerated and the unused custom provider Tauri wrapper removed.\n\n### Security & Hygiene\n\n- Internal personal provider integrations and identifiers removed from the public tree.\n- English-only source language guard, bindings drift guard, release metadata fidelity guard, and sitemap validation.\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.3...v1.0.4"
+    },
+    {
       "tag": "v1.0.3",
       "version": "1.0.3",
       "name": "fcode v1.0.3",

@@ -44,12 +44,6 @@ impl RateLimitPolicy {
                 failure_threshold: DEFAULT_FAILURE_THRESHOLD,
                 open_for_secs: DEFAULT_OPEN_FOR_SECS,
             },
-            ProviderId::ArceHub | ProviderId::Xingchi => Self {
-                requests_per_minute: 20,
-                max_concurrent: 2,
-                failure_threshold: DEFAULT_FAILURE_THRESHOLD,
-                open_for_secs: DEFAULT_OPEN_FOR_SECS,
-            },
             ProviderId::Custom(_) => Self {
                 requests_per_minute: 10,
                 max_concurrent: 2,
@@ -385,7 +379,7 @@ mod tests {
 
     #[test]
     fn failed_half_open_probe_reopens_the_circuit() {
-        let governor = Governor::for_provider(&ProviderId::ArceHub);
+        let governor = Governor::for_provider(&ProviderId::Custom("mock-provider".to_string()));
         for _ in 0..DEFAULT_FAILURE_THRESHOLD {
             governor.record_failure(ts(T0));
         }

@@ -27,13 +27,21 @@ export interface MessageImageView {
   height?: number;
 }
 export interface MessageView {
-  role: "user" | "assistant" | "system" | "error";
+  role: "user" | "assistant" | "system" | "error" | "paused";
   text: string;
   reasoning?: string;
   tools: ToolView[];
   images?: MessageImageView[];
   model?: string;
   usage?: string;
+  /** Stable machine error code from the journal or daemon API. */
+  errorCode?: string;
+  /** Expandable technical error details, hidden by default. */
+  details?: string;
+  /** Structured pause reason for a resumable turn. */
+  pauseReason?: string;
+  /** Step budget reached when a turn paused. */
+  stepLimit?: number;
 }
 export interface DiffLineView {
   marker: string;
@@ -318,6 +326,7 @@ export interface UiState {
   terminalTab: "pty" | "log";
   theme: ThemeId;
   diagnosticsEnabled: boolean;
+  maxAgentSteps: number;
   updateCheckEnabled: boolean;
   onboardingCompleted: boolean;
   updateStatus: UpdateStatus | null;

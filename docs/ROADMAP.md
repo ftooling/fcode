@@ -1,7 +1,28 @@
 # fcode Roadmap
 
-Status: v1.0.3 shipped. The milestones below are future work; none of them exist
+Status: v1.0.4 shipped. The milestones below are future work; none of them exist
 today.
+
+---
+
+## v1.0.4: shipped
+
+- Configurable agent step budget (default 64, range 4..512, settings, env,
+  daemon and CLI flags) with a graceful tool-less wrap-up summary and a
+  resumable `TurnPaused` / `max_steps_reached` pause card plus Continue action
+  in Desktop and `/continue` in TUI.
+- Typed daemon error semantics: backed errors map to 502/429/504/400/409
+  instead of 500, error prefixes are no longer double-wrapped, and Desktop
+  renders one structured localized error card with collapsed technical details.
+- Project-wide Settings/About layout fixes: no nested 68vh modal scroller,
+  full-width panels, reachable bottom cards, and no horizontal chat overflow.
+- Canonical square brand mark and `fcode` / `f*ckcode` wordmark on About and
+  onboarding, with no text-letter logo fallback.
+- Real short git commit SHA baked into every binary plus About metadata, and
+  release metadata fidelity, bindings drift, source-language, and sitemap CI
+  guards.
+- English-only source language policy with a tested guard; Russian comments
+  removed from source, tests, and docs.
 
 ---
 

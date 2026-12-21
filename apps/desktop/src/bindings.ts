@@ -117,6 +117,14 @@ async createWorktree(repository: string, name: string) : Promise<Result<string, 
     else return { status: "error", error: e  as any };
 }
 },
+async createWorktreeAt(repository: string, branch: string, path: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("create_worktree_at", { repository, branch, path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async setWindowTitle(title: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("set_window_title", { title }) };
@@ -154,6 +162,14 @@ async readImagePath(path: string) : Promise<Result<ClipboardImage | null, string
 async openConfigPath(kind: string, cwd: string | null) : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("open_config_path", { kind, cwd }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async openExternalUrl(url: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("open_external_url", { url }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

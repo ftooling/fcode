@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
-// E2E-проверка интерфейса провайдеров: кнопку удаления видят только кастомные
-// записи, подтверждение вызывает DELETE и обновляет список.
+// E2E provider-interface check: the delete button is visible only for custom
+// entries, confirmation calls DELETE, and the list refreshes.
 
 import { test, expect } from "playwright/test";
 import { mockDaemon } from "./mock-daemon.mjs";
@@ -24,7 +24,7 @@ async function openSettingsHub(page) {
 async function openProvidersTab(page) {
   const settingsView = await openSettingsHub(page);
   await settingsView.locator("[data-settings='providers']").click();
-  // Settings hub живёт в shell-вью, а не в модалке.
+  // The settings hub lives in the shell view, not in a modal.
   const hub = settingsView;
   await expect(hub.locator(".provider-list")).toBeVisible();
   return hub;

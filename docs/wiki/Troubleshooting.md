@@ -29,7 +29,7 @@ reported with `! … not found next to fcode` but does not fail the run.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `install.sh` / `install.ps1` checksum mismatch or download error | interrupted download or pinned `FCODE_VERSION` missing | retry against [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) or set `FCODE_VERSION=1.0.3` |
+| `install.sh` / `install.ps1` checksum mismatch or download error | interrupted download or pinned `FCODE_VERSION` missing | retry against [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) or set `FCODE_VERSION=1.0.4` |
 | `fcode update --check` reports checks disabled | package-manager install or `FCODE_NO_UPDATE_CHECK=1` set | update through your package manager, unset the env var, or run `fcode update` |
 | `pnpm --dir website install --frozen-lockfile` fails in CI | `package.json` changed without the lockfile | commit the regenerated `website/pnpm-lock.yaml` |
 

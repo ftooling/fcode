@@ -24,9 +24,9 @@ use fcode_provider::config_store::{
 use fcode_provider::key_pool::SelectedKey;
 use fcode_provider::wire::ImageAttachment;
 use fcode_provider::{
-    ARCEHUB_BASE_URL, ApiKey, ChatMessage, ChatRequest, ChatResponse, ChatRole, DialectDriver,
-    FunctionCall, HttpRequest, HttpResponse, HttpTransport, ModelPolicy, OpenAiChatDriver, PRESETS,
-    ProviderError, ProviderId, ToolCall, ToolDefinition, VULTR_BASE_URL, WireKind, XingchiDriver,
+    ApiKey, ChatMessage, ChatRequest, ChatResponse, ChatRole, DialectDriver, FunctionCall,
+    HttpRequest, HttpResponse, HttpTransport, ModelPolicy, OpenAiChatDriver, PRESETS,
+    ProviderError, ProviderId, ToolCall, ToolDefinition, VULTR_BASE_URL, WireKind,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -84,6 +84,7 @@ impl ReqwestTransport {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(120))
             .timeout(Duration::from_secs(300))
             .user_agent(concat!("fcode/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -263,16 +264,11 @@ impl ProviderBackend {
         // `~/.config/fcode/secrets.env` supplies operator-owned credentials for
         // providers configured by env-var name. Process environment wins when
         // both are set, matching standard dotenv semantics.
-        for env in [
-            "VULTR_INFERENCE_API_KEY",
-            "ARCEHUB_API_KEY",
-            "XINGCHI_API_KEY",
-        ] {
-            if let Ok(value) = std::env::var(env)
-                && !value.trim().is_empty()
-            {
-                backend.keys.insert(env.to_string(), value);
-            }
+        let env = "VULTR_INFERENCE_API_KEY";
+        if let Ok(value) = std::env::var(env)
+            && !value.trim().is_empty()
+        {
+            backend.keys.insert(env.to_string(), value);
         }
         backend.reload_from_disk()?;
         Ok(backend)
@@ -291,11 +287,7 @@ impl ProviderBackend {
         let mut env_keys = load_secrets_env();
         // Process environment wins over secrets.env; explicit in-memory keys
         // (`self.keys`, e.g. constructor overrides) win over both.
-        let mut referenced = vec![
-            "VULTR_INFERENCE_API_KEY".to_string(),
-            "ARCEHUB_API_KEY".to_string(),
-            "XINGCHI_API_KEY".to_string(),
-        ];
+        let mut referenced = vec!["VULTR_INFERENCE_API_KEY".to_string()];
         for provider in doc.providers.values() {
             if let Some(env) = &provider.api_key_env {
                 referenced.push(env.clone());
@@ -487,14 +479,10 @@ impl ProviderBackend {
     #[must_use]
     pub fn ready_providers(&self) -> Vec<String> {
         let mut ready = self.pools.ready_provider_ids();
-        for (id, env) in [
-            ("vultr", "VULTR_INFERENCE_API_KEY"),
-            ("arcehub", "ARCEHUB_API_KEY"),
-            ("xingchi", "XINGCHI_API_KEY"),
-        ] {
-            if self.key_value(env).is_some() && !ready.iter().any(|r| r == id) {
-                ready.push(id.to_string());
-            }
+        if self.key_value("VULTR_INFERENCE_API_KEY").is_some()
+            && !ready.iter().any(|r| r == "vultr")
+        {
+            ready.push("vultr".to_string());
         }
         let guard = self.custom.read().unwrap_or_else(|e| e.into_inner());
         for (name, entry) in &*guard {
@@ -531,8 +519,6 @@ impl ProviderBackend {
         let custom_guard = self.custom.read().unwrap_or_else(|e| e.into_inner());
         let env = match provider {
             ProviderId::Vultr => Some("VULTR_INFERENCE_API_KEY"),
-            ProviderId::ArceHub => Some("ARCEHUB_API_KEY"),
-            ProviderId::Xingchi => Some("XINGCHI_API_KEY"),
             ProviderId::Custom(name) => {
                 let entry = custom_guard.get(name).ok_or_else(|| {
                     CoreError::Backend(format!(
@@ -607,7 +593,6 @@ impl ProviderBackend {
         let policy = self
             .policy(provider)
             .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
-        let streaming = provider != &ProviderId::Xingchi;
         let mut request = ChatRequest {
             model: model.to_string(),
             messages,
@@ -616,19 +601,13 @@ impl ProviderBackend {
             temperature: Some(0.2),
             max_tokens: Some(self.max_tokens),
             reasoning_effort: None,
-            stream: streaming,
+            stream: true,
         };
         if !provider.is_builtin() {
             request.reasoning_effort = variant.map(str::to_string);
         }
-        if provider == &ProviderId::Xingchi {
-            request.stream = false;
-            let driver = XingchiDriver::new(key, self.transport.clone())?;
-            return driver.respond_chat(&request).await;
-        }
         let (base_url, policy, wire) = match provider {
             ProviderId::Vultr => (VULTR_BASE_URL.to_string(), policy, WireKind::OpenAiChat),
-            ProviderId::ArceHub => (ARCEHUB_BASE_URL.to_string(), policy, WireKind::OpenAiChat),
             ProviderId::Custom(name) => {
                 let guard = self.custom.read().unwrap_or_else(|e| e.into_inner());
                 let entry = guard.get(name).ok_or_else(|| {
@@ -637,11 +616,6 @@ impl ProviderBackend {
                     ))
                 })?;
                 (entry.base_url.clone(), entry.policy.clone(), entry.wire)
-            }
-            ProviderId::Xingchi => {
-                return Err(ProviderError::InvalidConfig(
-                    "xingchi requests must use XingchiDriver".to_string(),
-                ));
             }
         };
         if !provider.is_builtin() {
@@ -666,11 +640,7 @@ impl ProviderBackend {
             policy,
             self.transport.clone(),
         )?;
-        if streaming {
-            driver.chat_merged(&request).await
-        } else {
-            driver.chat(&request).await
-        }
+        driver.chat_merged(&request).await
     }
 
     async fn infer(
@@ -1135,7 +1105,20 @@ fn tool_definitions() -> Vec<ToolDefinition> {
 }
 
 fn provider_error(error: ProviderError) -> CoreError {
-    CoreError::Backend(error.to_string())
+    let message = error.to_string();
+    match &error {
+        ProviderError::Http { status: 429, .. } => CoreError::RateLimited(message),
+        ProviderError::Http {
+            status: 408 | 504, ..
+        } => CoreError::TimedOut(message),
+        ProviderError::Transport(detail)
+            if detail.to_ascii_lowercase().contains("timed out")
+                || detail.to_ascii_lowercase().contains("timeout") =>
+        {
+            CoreError::TimedOut(message)
+        }
+        _ => CoreError::Backend(message),
+    }
 }
 
 fn max_tokens_from_env() -> u32 {
@@ -1224,7 +1207,7 @@ fn custom_providers_from_doc(
 ) -> Result<BTreeMap<String, CustomProvider>, CoreError> {
     let mut providers = BTreeMap::new();
     for (name, entry) in &doc.providers {
-        if matches!(name.as_str(), "vultr" | "arcehub" | "xingchi") {
+        if name == "vultr" {
             continue;
         }
         let (base_url, wire, local, policy) = match validate_provider_doc_entry(name, entry) {
@@ -1828,8 +1811,8 @@ mod tests {
         let _ = (_en, _tr);
     }
 
-    /// Одна неисправная запись в `providers.toml` не должна скрывать остальных
-    /// провайдеров: раньше загрузка падала целиком и список оставался пустым.
+    /// One broken entry in `providers.toml` must not hide the remaining
+    /// providers: previously loading failed as a whole and the list stayed empty.
     #[test]
     fn invalid_doc_entry_does_not_hide_valid_providers() {
         use fcode_provider::config_store::StoredKeyEntry;
@@ -1887,7 +1870,7 @@ mod tests {
         );
     }
 
-    /// Сохранение обязано отклонять запись, которую не сможет загрузить reload.
+    /// Saving must reject an entry that a later reload cannot load.
     #[test]
     fn validate_provider_doc_entry_rejects_unloadable_records() {
         let unloadable = StoredProviderConfig {

@@ -16,9 +16,7 @@ use fcode_provider::config_store::{ProvidersDocument, StoredKeyEntry};
 use fcode_provider::key_pool::{
     KeyHealth, KeyPool, KeySource, KeySummary, PoolKeyEntry, RotationStrategy, SelectedKey,
 };
-use fcode_provider::{
-    ARCEHUB_BASE_URL, HttpRequest, HttpTransport, VULTR_BASE_URL, WireKind, XINGCHI_BASE_URL,
-};
+use fcode_provider::{HttpRequest, HttpTransport, VULTR_BASE_URL, WireKind};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
@@ -26,12 +24,8 @@ const DEFAULT_COOLDOWN_SECS: u64 = 15;
 const DEFAULT_KEY_ID: &str = "default";
 const DEFAULT_KEY_NAME: &str = "Default Env Key";
 
-/// `(provider id, env var, canonical base_url)` for built-in relay providers.
-const BUILTINS: [(&str, &str, &str); 3] = [
-    ("vultr", "VULTR_INFERENCE_API_KEY", VULTR_BASE_URL),
-    ("arcehub", "ARCEHUB_API_KEY", ARCEHUB_BASE_URL),
-    ("xingchi", "XINGCHI_API_KEY", XINGCHI_BASE_URL),
-];
+/// `(provider id, env var, canonical base_url)` for the built-in provider.
+const BUILTINS: [(&str, &str, &str); 1] = [("vultr", "VULTR_INFERENCE_API_KEY", VULTR_BASE_URL)];
 
 fn lookup_env(name: &str, env_keys: &BTreeMap<String, String>) -> Option<String> {
     env_keys

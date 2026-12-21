@@ -311,9 +311,10 @@ pub(super) fn provisional_title(prompt: &str, cwd: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let cleaned = collapse_whitespace(
-        joined
+        &joined
             .trim_start_matches(['#', '*', '-', '>', '`', ' '])
-            .trim_matches('`'),
+            .trim_matches('`')
+            .replace('`', ""),
     );
     if cleaned.is_empty() {
         return UNTITLED_TITLE.to_string();
@@ -330,11 +331,16 @@ pub(super) fn provisional_title(prompt: &str, cwd: &str) -> String {
 }
 
 /// Validate a user-supplied rename (slash `/rename` or Desktop modal).
+fn strip_title_markdown(raw: &str) -> String {
+    raw.trim_matches(|c: char| matches!(c, '`' | '*' | '_' | '~' | '#' | '>' | '-'))
+        .replace(['`', '*', '~'], "")
+}
+
 pub(super) fn sanitize_manual_title(raw: &str) -> Result<String, String> {
     if raw.chars().any(char::is_control) {
         return Err("title must not contain control characters".to_string());
     }
-    let title = collapse_whitespace(raw);
+    let title = collapse_whitespace(&strip_title_markdown(raw));
     if title.is_empty() {
         return Err("title must not be empty".to_string());
     }
@@ -355,8 +361,9 @@ pub(super) fn sanitize_generated_title(raw: &str) -> Option<String> {
         .trim();
     let stripped = line
         .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '#' | ' '))
-        .trim_end_matches(['.', ':', ';']);
-    let collapsed = collapse_whitespace(stripped);
+        .trim_end_matches(['.', ':', ';'])
+        .replace('`', "");
+    let collapsed = collapse_whitespace(&stripped);
     if collapsed.chars().count() < 2 || is_placeholder_title(&collapsed) {
         return None;
     }

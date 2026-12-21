@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 //
-// Live Windows WebView2 + real daemon interactive E2E for v1.0.3.
+// Live Windows WebView2 + real daemon interactive E2E for v1.0.4.
 // Verifies: WSL environment switch + remote browser + run_command ls in WSL,
 // composer image paste/lightbox + chat bubble image preview, queue Send now
 // (steer), tool group persistence, scroll anchoring, and no fake model switch.
@@ -12,7 +12,7 @@ const PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 const distro = process.env.FCODE_E2E_WSL_DISTRO || "";
 const wslPath = process.env.FCODE_E2E_WSL_PATH || "";
-const shot = process.env.FCODE_E2E_SHOT || "C:/fcode-runtime/screenshots/desktop-v1.0.3-live.png";
+const shot = process.env.FCODE_E2E_SHOT || "C:/fcode-runtime/screenshots/desktop-v1.0.4-live.png";
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
