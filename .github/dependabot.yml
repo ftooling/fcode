@@ -6,33 +6,64 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    groups:
+      github-actions-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
     cooldown:
       default-days: 7
+    groups:
+      rust-workspace-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: "cargo"
     directory: "/apps/desktop/src-tauri"
     schedule:
       interval: "weekly"
     cooldown:
       default-days: 7
+    groups:
+      tauri-cargo-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      # These crates are shared with path dependencies in the root Cargo
+      # workspace. Updating them from the standalone Tauri workspace mutates
+      # root manifests without the root Cargo.lock, so the root workspace
+      # entry owns their updates and keeps manifests and lockfiles aligned.
+      - dependency-name: "sha2"
+      - dependency-name: "toml"
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
       interval: "weekly"
     cooldown:
       default-days: 7
+    groups:
+      root-npm-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: "npm"
     directory: "/apps/desktop"
     schedule:
       interval: "weekly"
     cooldown:
       default-days: 7
+    groups:
+      desktop-npm-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: "npm"
     directory: "/website"
     schedule:
       interval: "weekly"
     cooldown:
       default-days: 7
+    groups:
+      website-npm-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]

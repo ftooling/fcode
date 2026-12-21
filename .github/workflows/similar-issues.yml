@@ -1,0 +1,163 @@
+name: Similar issue hints
+
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+concurrency:
+  group: similar-issues-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  hint:
+    name: Suggest similar issues
+    if: github.event.issue.pull_request == null
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Post hint only for strong matches
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const issue = context.payload.issue;
+            if (!issue || issue.pull_request) return;
+
+            const author = issue.user || {};
+            if (author.type === "Bot" || /\[bot\]$/i.test(author.login || "")) return;
+
+            const STOPWORDS = new Set([
+              "about", "actual", "add", "added", "additional", "also", "and", "are", "as", "at",
+              "behavior", "been", "being", "bug", "but", "by", "can", "context", "could", "currently",
+              "describe", "expected", "feature", "feat", "fcode", "for", "from", "github", "has",
+              "have", "if", "in", "into", "is", "issue", "issues", "its", "like", "may", "might",
+              "more", "most", "much", "many", "need", "needs", "new", "no", "not", "of", "on",
+              "only", "or", "other", "others", "per", "primary", "problem", "proposed", "provide",
+              "provided", "provides", "request", "run", "running", "runs", "should", "so", "some",
+              "such", "support", "supported", "supports", "surface", "than", "that", "the", "their",
+              "them", "then", "there", "these", "they", "this", "those", "to", "under", "use",
+              "used", "user", "users", "using", "very", "via", "want", "wants", "was", "we", "were",
+              "what", "when", "which", "will", "with", "work", "working", "works", "workflow", "would",
+            ]);
+            const SIMILARITY_THRESHOLD = 0.58;
+            const MIN_UNIQUE_TOKENS = 8;
+            const MIN_SHARED_TOKENS = 4;
+            const MAX_CANDIDATES = 3;
+            const RECENT_DAYS = 180;
+            const MARKER = "<!-- similar-issues-hint -->";
+
+            function terms(text) {
+              return String(text || "")
+                .toLowerCase()
+                .replace(/```[\s\S]*?```/g, " ")
+                .replace(/https?:\/\/\S+/g, " ")
+                .replace(/[^a-z0-9_-]+/g, " ")
+                .split(/\s+/)
+                .map((term) => term.replace(/^[-_]+|[-_]+$/g, ""))
+                .filter((term) => term.length >= 3);
+            }
+
+            function weights(item) {
+              const counts = new Map();
+              const add = (text, weight) => {
+                for (const term of terms(text)) {
+                  if (STOPWORDS.has(term)) continue;
+                  counts.set(term, (counts.get(term) || 0) + weight);
+                }
+              };
+              add(item.title, 3);
+              add(item.body, 1);
+              return counts;
+            }
+
+            function similarity(left, right) {
+              let dot = 0;
+              let normLeft = 0;
+              let normRight = 0;
+              let shared = 0;
+              for (const [term, weight] of left) {
+                normLeft += weight * weight;
+                const other = right.get(term);
+                if (other) {
+                  dot += weight * other;
+                  shared += 1;
+                }
+              }
+              for (const weight of right.values()) normRight += weight * weight;
+              const score = normLeft && normRight ? dot / Math.sqrt(normLeft * normRight) : 0;
+              return { score, shared };
+            }
+
+            const current = weights(issue);
+            if (current.size < MIN_UNIQUE_TOKENS) return;
+
+            const fetchIssues = async (state) => {
+              const response = await github.rest.issues.listForRepo({
+                owner,
+                repo,
+                state,
+                sort: "updated",
+                direction: "desc",
+                per_page: 100,
+              });
+              return response.data;
+            };
+
+            const candidates = [
+              ...(await fetchIssues("open")),
+              ...(await fetchIssues("closed")),
+            ];
+            const cutoff = Date.now() - RECENT_DAYS * 24 * 60 * 60 * 1000;
+            const seen = new Set();
+            const matches = [];
+            for (const candidate of candidates) {
+              if (!candidate || candidate.pull_request || candidate.number === issue.number) continue;
+              if (seen.has(candidate.number)) continue;
+              seen.add(candidate.number);
+              if (candidate.state === "closed") {
+                const updated = Date.parse(candidate.updated_at || candidate.closed_at || "");
+                if (!Number.isFinite(updated) || updated < cutoff) continue;
+              }
+              const candidateWeights = weights(candidate);
+              if (candidateWeights.size < MIN_UNIQUE_TOKENS) continue;
+              const result = similarity(current, candidateWeights);
+              if (result.shared >= MIN_SHARED_TOKENS && result.score > SIMILARITY_THRESHOLD) {
+                matches.push({ number: candidate.number, title: candidate.title, score: result.score });
+              }
+            }
+
+            matches.sort((left, right) => right.score - left.score || left.number - right.number);
+            const top = matches.slice(0, MAX_CANDIDATES);
+            if (top.length === 0) return;
+
+            const comments = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: issue.number,
+              per_page: 100,
+            });
+            if (comments.data.some((comment) => String(comment.body || "").includes(MARKER))) return;
+
+            const lines = [
+              MARKER,
+              "Possible duplicate or related issue(s) found from title and description similarity. This is only a hint; maintainers will decide whether this is a duplicate.",
+              "",
+              ...top.map((item) => {
+                const title = String(item.title || "").replace(/[\r\n]+/g, " ").replace(/[<>]/g, "").slice(0, 200);
+                return `- #${item.number} ${title}`;
+              }),
+              "",
+              "If none of these match, no action is needed. If this is a duplicate, please add new details to the linked issue.",
+            ];
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issue.number,
+              body: lines.join("\n"),
+            });
