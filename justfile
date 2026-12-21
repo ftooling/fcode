@@ -56,7 +56,7 @@ release-fidelity-check:
 
 ci-hardening:
     zizmor .github/workflows
-    actionlint .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/docs.yml .github/workflows/benchmarks.yml .github/workflows/visuals.yml
+    actionlint .github/workflows/*.yml
 
 website-check:
     pnpm --dir website install --frozen-lockfile
