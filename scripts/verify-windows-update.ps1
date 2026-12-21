@@ -2,8 +2,8 @@
 # Copyright (C) 2026 Furkan Köykıran
 #
 # Live Windows upgrade proof for v1.0.4:
-# 1. Install the published v1.0.3 installer and verify fcode 1.0.3 with a real
-#    baked commit SHA (never dev/unknown).
+# 1. Install the published v1.0.3 installer and verify fcode 1.0.3. The
+#    v1.0.3 baseline predates commit baking, so only its version is asserted.
 # 2. Detect live v1.0.4 through the v1.0.3 CLI updater and daemon status API.
 # 3. Download and SHA-256 verify the v1.0.4 installer through the real updater.
 # 4. Launch the verified installer silently and confirm fcode 1.0.4 plus a real
@@ -119,6 +119,12 @@ function Get-InstalledVersionText {
   return $text.Trim()
 }
 
+function Assert-Version([string]$Version, [string]$VersionText) {
+  if ($VersionText -notmatch [regex]::Escape($Version)) {
+    Fail "expected fcode $Version, got: $VersionText"
+  }
+}
+
 function Assert-RealCommit([string]$Version, [string]$VersionText) {
   if ($VersionText -notmatch [regex]::Escape($Version)) {
     Fail "expected fcode $Version, got: $VersionText"
@@ -149,7 +155,7 @@ try {
   if ($install103.ExitCode -ne 0) { Fail "v1.0.3 silent install failed: $($install103.Stderr)" }
   Start-Sleep -Seconds 2
   $version103 = Get-InstalledVersionText
-  Assert-RealCommit "1.0.3" $version103
+  Assert-Version "1.0.3" $version103
   Write-Output "V103_INSTALLED $version103"
 
   Write-Output "== v1.0.3 CLI update check detects live v1.0.4 =="
@@ -184,14 +190,11 @@ try {
   if (-not $ready) { Fail "v1.0.3 daemon did not become healthy" }
   $info103 = Invoke-RestMethod -Uri "http://127.0.0.1:8897/api/v1/system/info" -TimeoutSec 10
   if ($info103.version -ne "1.0.3") { Fail "v1.0.3 daemon info reported version $($info103.version)" }
-  if ($info103.commit -match '^(dev|unknown)$' -or $info103.commit -notmatch '^[0-9a-f]{7,40}$') {
-    Fail "v1.0.3 daemon info reported placeholder commit: $($info103.commit)"
-  }
   $status103 = Invoke-RestMethod -Uri "http://127.0.0.1:8897/api/v1/update/status?refresh=1" -TimeoutSec 30
   if ($status103.update.status -ne "update_available" -or $status103.update.latest_version -ne "v1.0.4") {
     Fail "v1.0.3 daemon update status did not detect live v1.0.4: $($status103 | ConvertTo-Json -Depth 5 -Compress)"
   }
-  Write-Output "V103_DAEMON_UPDATE_DETECTED $($status103.update.status) latest=$($status103.update.latest_version) commit=$($info103.commit)"
+  Write-Output "V103_DAEMON_UPDATE_DETECTED $($status103.update.status) latest=$($status103.update.latest_version) baseline_commit=$($info103.commit)"
   Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
   $daemon = $null
   $env:FCODE_DATA_DIR = $null
