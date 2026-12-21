@@ -105,16 +105,16 @@ export function mockDaemon() {
 
   const updateStatus = () => ({
     update_available: scenario === "update",
-    latest_version: scenario === "update" ? "v1.5.0" : "v1.0.3",
-    current_version: "1.0.3",
+    latest_version: scenario === "update" ? "v1.5.0" : "v1.0.4",
+    current_version: "1.0.4",
     status: scenario === "update" ? "update_available" : "up_to_date",
     notes_summary: scenario === "update"
       ? "v1.5.0 · faster artifact previews, richer multi-repo discovery, and safer approvals."
-      : "fcode v1.0.3 is the current release.",
+      : "fcode v1.0.4 is the current release.",
     notes: scenario === "update"
       ? "## What's Changed\n\n### New Features\n\n- **Faster artifact previews** with sandboxed rendering\n- Rich multi-repo discovery ([#20](https://github.com/ftooling/fcode/pull/20))\n\n### Bug Fixes\n\n- Safer approvals and provider recovery"
       : "## What's Changed\n\n### Bug Fixes\n\n- **Provider recovery** and branch switching polish",
-    release_url: scenario === "update" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : "https://github.com/ftooling/fcode/releases/tag/v1.0.3",
+    release_url: scenario === "update" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : "https://github.com/ftooling/fcode/releases/tag/v1.0.4",
     asset_name: scenario === "update" ? "fcode_1.5.0_x64-setup.exe" : null,
   });
 
@@ -163,12 +163,12 @@ export function mockDaemon() {
   });
 
   const bugReport = (title) => {
-    const safeTitle = String(title || "Bug report: fcode v1.0.3");
+    const safeTitle = String(title || "Bug report: fcode v1.0.4");
     const markdown = [
       `# ${safeTitle}`,
       "",
       "## Environment",
-      "- Version: 1.0.3",
+      "- Version: 1.0.4",
       "- Workspace: /home/<USER>/workspace/fcode",
       "- Runtime: desktop mock",
       "",
@@ -223,7 +223,7 @@ export function mockDaemon() {
   ];
   const approvalEvent = { seq: 6, kind: { type: "approval_requested", data: { approval_id: "019b0000-0000-7000-8000-0000000000aa", turn_id: "t2", kind: "file_edit", summary: "edit_file · apps/desktop/src/main.ts", arguments: { path: "apps/desktop/src/main.ts", edits: [{ op: "replace", line: 12, text: "const next = true;" }] } } } };
   const markdownText = [
-    "## v1.0.3 verification matrix",
+    "## v1.0.4 verification matrix",
     "",
     "| Tool | Status |",
     "| --- | --- |",
@@ -247,7 +247,7 @@ export function mockDaemon() {
   ].join("\n");
   const markdownEvents = [
     { seq: 1, kind: { type: "session_started", data: { cwd, model: "mock-provider/mock-model-fast", title: "Markdown & tool groups" } } },
-    { seq: 2, kind: { type: "user_message", data: { text: "Render the v1.0.3 matrix and inspect twelve files." } } },
+    { seq: 2, kind: { type: "user_message", data: { text: "Render the v1.0.4 matrix and inspect twelve files." } } },
     { seq: 3, kind: { type: "assistant_message", data: { text: markdownText, reasoning: "Tables, fenced artifacts, and read-only calls are folded separately.", model: "mock-provider/mock-model-fast", usage: { input_tokens: 900, output_tokens: 420 } } } },
   ];
   let markdownSeq = 4;
@@ -361,6 +361,50 @@ export function mockDaemon() {
     ],
     events: swarmEvents,
   };
+  const pauseEvents = [
+    { seq: 1, kind: { type: "session_started", data: { cwd, model: "mock-provider/mock-model-fast", title: "Paused long task" } } },
+    { seq: 2, kind: { type: "user_message", data: { text: "Analyze the workspace and summarize findings." } } },
+    { seq: 3, kind: { type: "assistant_message", data: { text: "Progress summary: inspected the workspace and saved the remaining steps.", model: "mock-provider/mock-model-fast", usage: { input_tokens: 640, output_tokens: 180 } } } },
+    { seq: 4, kind: { type: "turn_paused", data: { turn_id: "tp1", reason: "max_steps_reached", step_limit: 64 } } },
+  ];
+  const errorEvents = [
+    { seq: 1, kind: { type: "session_started", data: { cwd, model: "mock-provider/mock-model-fast", title: "Error card fixture" } } },
+    { seq: 2, kind: { type: "user_message", data: { text: "Run the unavailable provider step." } } },
+    { seq: 3, kind: { type: "error", data: { error: { code: "backend", message: "The provider is temporarily unavailable.", retryable: true, details: { provider: "mock" } } } } },
+  ];
+  const longPromptToken = "long-turkish-prompt-fixture-token-".repeat(12);
+  const longPromptEvents = [
+    { seq: 1, kind: { type: "session_started", data: { cwd, model: "mock-provider/mock-model-fast", title: "Long prompt fixture" } } },
+    {
+      seq: 2,
+      kind: {
+        type: "user_message",
+        data: {
+          text: [
+            "Uzun bir istem fixture'ı: satır sonu olmayan uzun bir belirteçle birlikte kısa bir Türkçe açıklama.",
+            longPromptToken,
+          ].join("\n"),
+        },
+      },
+    },
+    {
+      seq: 3,
+      kind: {
+        type: "assistant_message",
+        data: {
+          text: [
+            "Aşağıdaki uzun blok kartın dışına taşmamalı:",
+            "",
+            "```text",
+            longPromptToken,
+            "```",
+          ].join("\n"),
+          model: "mock-provider/mock-model-fast",
+          usage: { input_tokens: 900, output_tokens: 240 },
+        },
+      },
+    },
+  ];
   const sessionEvents = scenario === "approval"
     ? [...chatEvents.slice(0, 3), approvalEvent]
     : scenario === "markdown"
@@ -369,9 +413,15 @@ export function mockDaemon() {
         ? dogfoodingEvents
         : scenario === "longchat"
           ? longChatEvents
-          : scenario === "visuals"
-            ? acmeEvents
-            : scenario === "chat" || scenario === "swarm" ? chatEvents : [];
+          : scenario === "pause"
+            ? pauseEvents
+            : scenario === "error"
+              ? errorEvents
+              : scenario === "longprompt"
+                ? longPromptEvents
+                : scenario === "visuals"
+                  ? acmeEvents
+                  : scenario === "chat" || scenario === "swarm" ? chatEvents : [];
   const runtimeEvents = new Map();
   const baseEventsFor = (sessionId) => {
     if (sessionId === sessions[0].id) return sessionEvents;
@@ -386,7 +436,7 @@ export function mockDaemon() {
   };
   const summary = {
     id: sessions[0].id,
-    title: scenario === "markdown" ? "Markdown & tool groups" : scenario === "dogfooding" ? "Dogfooding tool groups" : scenario === "longchat" ? "Long scroll transcript" : scenario === "visuals" ? "Add rate-limit middleware" : scenario === "chat" || scenario === "approval" || scenario === "swarm" ? "Harden approvals" : "fcode",
+    title: scenario === "markdown" ? "Markdown & tool groups" : scenario === "dogfooding" ? "Dogfooding tool groups" : scenario === "longchat" ? "Long scroll transcript" : scenario === "pause" ? "Paused long task" : scenario === "error" ? "Error card fixture" : scenario === "longprompt" ? "Long prompt fixture" : scenario === "visuals" ? "Add rate-limit middleware" : scenario === "chat" || scenario === "approval" || scenario === "swarm" ? "Harden approvals" : "fcode",
     status: scenario === "approval" ? "awaiting_approval" : "idle",
     model: "mock-provider/mock-model-fast",
     cwd: rawWorkspaceCwd,
@@ -409,7 +459,7 @@ export function mockDaemon() {
     {
       id: "builtin:swarm",
       name: "swarm",
-      version: "1.0.3",
+      version: "1.0.4",
       enabled: true,
       builtin: true,
       description: "Built-in /swarm multi-agent coordinator skill",
@@ -507,7 +557,7 @@ export function mockDaemon() {
   const branchState = new Map();
   const branchSeed = (repo) => {
     const current = String(repo.branch || "main");
-    const names = [current, "main", "feat/v1.0.3", "release/v1.0.2"].filter((name, index, list) => list.indexOf(name) === index);
+    const names = [current, "main", "feat/v1.0.4", "release/v1.0.2"].filter((name, index, list) => list.indexOf(name) === index);
     return {
       cwd: String(repo.path),
       current,
@@ -525,7 +575,7 @@ export function mockDaemon() {
     return branchState.get(key);
   };
   const systemInfo = {
-    version: "1.0.3",
+    version: "1.0.4",
     os: "linux",
     arch: "x86_64",
     target: "x86_64-unknown-linux-gnu",
@@ -579,7 +629,7 @@ export function mockDaemon() {
   };
   const invoke = async (command, args = {}) => {
     if (command === "daemon_health") return "ok";
-    if (command === "workspace_info") return JSON.stringify({ cwd: rawWorkspaceCwd, branch: "main", daemon: "http://127.0.0.1:8899", version: "1.0.3" });
+    if (command === "workspace_info") return JSON.stringify({ cwd: rawWorkspaceCwd, branch: "main", daemon: "http://127.0.0.1:8899", version: "1.0.4" });
     if (command === "set_workspace") return JSON.stringify({ cwd: args.path ?? cwd, branch: "main" });
     if (command === "daemon_get") {
       const path = String(args.path ?? "");
@@ -797,6 +847,14 @@ export function mockDaemon() {
         const promptText = String(body.text ?? "");
         window.__FCODE_PROMPT_POSTS.push({ sessionId: sid, text: promptText });
         if (scenario === "slow") await new Promise((resolve) => setTimeout(resolve, 5000));
+        if (scenario === "prompt-error") {
+          pushRuntimeEvent(sid, { type: "user_message", data: { text: promptText } });
+          pushRuntimeEvent(sid, {
+            type: "error",
+            data: { error: { code: "backend", message: "The provider is temporarily unavailable.", retryable: true, details: { provider: "mock" } } },
+          });
+          throw new Error(JSON.stringify({ code: "backend", message: "The provider is temporarily unavailable.", retryable: true }));
+        }
         pushRuntimeEvent(sid, { type: "user_message", data: { text: promptText } });
         pushRuntimeEvent(sid, {
           type: "assistant_message",

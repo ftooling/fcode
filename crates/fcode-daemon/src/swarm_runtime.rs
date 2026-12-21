@@ -125,7 +125,7 @@ impl SwarmSessionRunner for EngineSwarmRunner {
         drop(forward);
 
         match outcome {
-            Ok(outcome) if outcome.stop == TurnStop::Completed => {
+            Ok(outcome) if matches!(outcome.stop, TurnStop::Completed | TurnStop::Paused) => {
                 let mut events = Vec::new();
                 let mut after = 0;
                 loop {
@@ -177,8 +177,18 @@ impl SwarmSessionRunner for EngineSwarmRunner {
                     tool_count,
                 })
             }
-            Ok(_) => Err(SwarmError::Cancelled),
-            Err(error) => Err(SwarmError::Agent(error.to_string())),
+            Ok(_) => {
+                let _ = self
+                    .engine
+                    .end_session(session_id, fcode_protocol::EndReason::Cancelled);
+                Err(SwarmError::Cancelled)
+            }
+            Err(error) => {
+                let _ = self
+                    .engine
+                    .end_session(session_id, fcode_protocol::EndReason::Failed);
+                Err(SwarmError::Agent(error.to_string()))
+            }
         }
     }
 }

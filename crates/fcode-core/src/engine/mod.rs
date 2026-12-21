@@ -14,15 +14,15 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fcode_memory::{MemoryStore, new_summary};
 use fcode_protocol::{
-    ApprovalDecision, ApprovalId, EndReason, ErrorCode, MAX_PROMPT_BYTES, ProtocolError,
-    SessionEvent, SessionEventKind, SessionId, SessionSnapshot, SessionStatus, SessionSummary,
-    TitleOrigin, ToolCallId, TurnId, event_fits_in_frame,
+    ApprovalDecision, ApprovalId, EndReason, MAX_PROMPT_BYTES, ProtocolError, SessionEvent,
+    SessionEventKind, SessionId, SessionSnapshot, SessionStatus, SessionSummary, TitleOrigin,
+    ToolCallId, TurnId, TurnPauseReason, event_fits_in_frame,
 };
 use fs2::FileExt;
 use futures::FutureExt;
@@ -40,8 +40,30 @@ use crate::tool::{ApprovalGate, ToolClaim, ToolDispatcher, ToolInvocation};
 pub const EVENT_BUS_CAPACITY: usize = 512;
 /// Maximum number of prior messages sent to a backend.
 pub const MAX_HISTORY_MESSAGES: usize = 200;
-/// Maximum inference/tool rounds in one autonomous turn.
-pub const MAX_AGENT_STEPS: usize = 16;
+/// Default maximum inference/tool rounds in one autonomous turn.
+pub const DEFAULT_MAX_AGENT_STEPS: usize = 64;
+/// Backward-compatible alias for the default step budget.
+pub const MAX_AGENT_STEPS: usize = DEFAULT_MAX_AGENT_STEPS;
+/// Smallest accepted per-turn step budget.
+pub const MIN_AGENT_STEPS: usize = 4;
+/// Largest accepted per-turn step budget.
+pub const MAX_AGENT_STEPS_CAP: usize = 512;
+/// Environment variable that overrides the configured step budget.
+pub const MAX_AGENT_STEPS_ENV: &str = "FCODE_MAX_AGENT_STEPS";
+
+/// Clamp a requested step budget into the supported range.
+#[must_use]
+pub fn clamp_agent_steps(value: usize) -> usize {
+    value.clamp(MIN_AGENT_STEPS, MAX_AGENT_STEPS_CAP)
+}
+
+fn initial_max_agent_steps() -> usize {
+    std::env::var(MAX_AGENT_STEPS_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map(clamp_agent_steps)
+        .unwrap_or(DEFAULT_MAX_AGENT_STEPS)
+}
 
 /// One journal update plus the projected summary after the append.
 #[derive(Debug, Clone)]
@@ -66,6 +88,16 @@ pub enum EngineNotification {
     },
     /// Session metadata changed without a new journal event.
     Status(SessionSummary),
+}
+
+struct TurnRequest {
+    session_id: SessionId,
+    turn_id: TurnId,
+    text: String,
+    images: Vec<PromptImage>,
+    gate: Arc<CancelGate>,
+    state: Arc<TurnState>,
+    max_steps: Option<usize>,
 }
 
 /// Request to create a session.
@@ -97,6 +129,8 @@ pub enum TurnStop {
     Completed,
     /// Client cancelled before an answer persisted.
     Cancelled,
+    /// The turn paused cleanly at a configured budget and can be resumed.
+    Paused,
 }
 
 /// Result of one prompt turn.
@@ -106,8 +140,12 @@ pub struct TurnOutcome {
     pub turn_id: TurnId,
     /// How the turn ended.
     pub stop: TurnStop,
-    /// Final assistant text when completed.
+    /// Final assistant text when completed or paused with a wrap-up summary.
     pub assistant_text: Option<String>,
+    /// Structured pause reason when `stop` is [`TurnStop::Paused`].
+    pub pause_reason: Option<TurnPauseReason>,
+    /// Step budget reached when `stop` is [`TurnStop::Paused`].
+    pub step_limit: Option<u32>,
 }
 
 /// Reserved foreground turn returned by [`SessionEngine::begin_prompt`].
@@ -117,6 +155,7 @@ pub struct PromptTicket {
     gate: Arc<CancelGate>,
     state: Arc<TurnState>,
     guard: Option<ActiveGuard>,
+    max_steps: Option<usize>,
 }
 
 impl PromptTicket {
@@ -129,6 +168,10 @@ impl PromptTicket {
     #[must_use]
     pub fn turn_id(&self) -> TurnId {
         self.turn_id
+    }
+    /// Override the engine step budget for this turn only.
+    pub fn set_max_steps(&mut self, value: usize) {
+        self.max_steps = Some(clamp_agent_steps(value));
     }
 }
 
@@ -144,6 +187,7 @@ struct Inner {
     dispatcher: Option<Arc<dyn ToolDispatcher>>,
     approvals: Option<Arc<dyn ApprovalGate>>,
     active: Mutex<HashMap<SessionId, ActiveTurn>>,
+    max_steps: AtomicUsize,
     bus: broadcast::Sender<EngineNotification>,
     /// Serializes terminal session transitions so `SessionEnded` stays last.
     transition: Mutex<()>,
@@ -302,6 +346,7 @@ impl SessionEngine {
                 dispatcher,
                 approvals,
                 active: Mutex::new(HashMap::new()),
+                max_steps: AtomicUsize::new(initial_max_agent_steps()),
                 bus,
                 transition: Mutex::new(()),
                 _lock: lock,
@@ -315,6 +360,19 @@ impl SessionEngine {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<EngineNotification> {
         self.inner.bus.subscribe()
+    }
+
+    /// Current default maximum inference/tool rounds per turn.
+    #[must_use]
+    pub fn max_agent_steps(&self) -> usize {
+        self.inner.max_steps.load(Ordering::SeqCst)
+    }
+
+    /// Update the default maximum inference/tool rounds per turn.
+    pub fn set_max_agent_steps(&self, value: usize) {
+        self.inner
+            .max_steps
+            .store(clamp_agent_steps(value), Ordering::SeqCst);
     }
 
     /// Create a session and optionally submit its first prompt.
@@ -484,8 +542,29 @@ impl SessionEngine {
         text: String,
         images: Vec<PromptImage>,
     ) -> Result<TurnOutcome, CoreError> {
+        self.submit_prompt_with_images_and_limit(session_id, turn_id, text, images, None)
+            .await
+    }
+
+    /// Submit a prompt with optional per-turn step budget override.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::begin_prompt`] and [`Self::run_ticket`], plus
+    /// [`validate_images`] for attachment rejection.
+    pub async fn submit_prompt_with_images_and_limit(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        text: String,
+        images: Vec<PromptImage>,
+        max_steps: Option<usize>,
+    ) -> Result<TurnOutcome, CoreError> {
         validate_images(&images)?;
-        let ticket = self.begin_prompt_with_images(session_id, turn_id, &text, &images)?;
+        let mut ticket = self.begin_prompt_with_images(session_id, turn_id, &text, &images)?;
+        if let Some(value) = max_steps {
+            ticket.set_max_steps(value);
+        }
         self.run_ticket_with_images(ticket, text, images).await
     }
 
@@ -649,6 +728,7 @@ impl SessionEngine {
             gate,
             state,
             guard: Some(guard),
+            max_steps: None,
         })
     }
 
@@ -684,10 +764,19 @@ impl SessionEngine {
         let gate = Arc::clone(&ticket.gate);
         let state = Arc::clone(&ticket.state);
         let guard = ticket.guard.take();
+        let max_steps = ticket.max_steps;
         let task = tokio::spawn(async move {
             let _guard = guard;
             engine
-                .run_turn(session_id, turn_id, text, images, gate, state)
+                .run_turn(TurnRequest {
+                    session_id,
+                    turn_id,
+                    text,
+                    images,
+                    gate,
+                    state,
+                    max_steps,
+                })
                 .await
         });
         task.await

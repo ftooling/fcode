@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
-// Проверки элементов управления сессиями: разметка дерева, обработчики и
-// словарные ключи должны быть согласованы между собой.
+// Session-control checks: tree markup, handlers, and dictionary keys must stay
+// consistent with each other.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";

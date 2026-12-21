@@ -3,17 +3,77 @@
 
 use super::*;
 
+/// Structured failure with a process exit code for `fcode run`.
+pub(super) struct RunFailure {
+    pub(super) message: String,
+    pub(super) code: u8,
+}
+
+impl RunFailure {
+    fn new(message: impl Into<String>, code: u8) -> Self {
+        Self {
+            message: message.into(),
+            code,
+        }
+    }
+}
+
+impl From<String> for RunFailure {
+    fn from(message: String) -> Self {
+        Self::new(message, 1)
+    }
+}
+
+impl From<&str> for RunFailure {
+    fn from(message: &str) -> Self {
+        Self::new(message, 1)
+    }
+}
+
+fn run_error(error: String) -> RunFailure {
+    let lower = error.to_ascii_lowercase();
+    let code = if lower.contains("model backend")
+        || lower.contains("backend")
+        || lower.contains("provider")
+        || lower.contains("rate")
+        || lower.contains("timed out")
+    {
+        4
+    } else {
+        1
+    };
+    RunFailure::new(error, code)
+}
+
+fn exit_code_for_stop(stop: &str) -> u8 {
+    match stop {
+        "completed" => 0,
+        "cancelled" => 130,
+        "paused" => 3,
+        _ => 4,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunOutput {
+    Text,
+    Json,
+    StreamJson,
+}
+
 struct RunOptions {
     prompt: String,
     cwd: PathBuf,
     model: String,
-    json: bool,
+    output: RunOutput,
+    max_steps: Option<u32>,
 }
 
 fn parse_run(mut args: Vec<String>) -> Result<RunOptions, String> {
     let mut cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let mut model = std::env::var("FCODE_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
-    let mut json = false;
+    let mut output = RunOutput::Text;
+    let mut max_steps = None;
     let mut prompt = Vec::new();
     let mut iter = args.drain(..);
     while let Some(arg) = iter.next() {
@@ -22,7 +82,28 @@ fn parse_run(mut args: Vec<String>) -> Result<RunOptions, String> {
                 cwd = PathBuf::from(iter.next().ok_or("--cwd requires a path")?);
             }
             "--model" => model = iter.next().ok_or("--model requires a route")?,
-            "--json" => json = true,
+            "--max-steps" => {
+                max_steps = Some(
+                    iter.next()
+                        .ok_or("--max-steps requires a number")?
+                        .parse::<u32>()
+                        .map_err(|_| "--max-steps must be a number")?,
+                );
+            }
+            "--json" => output = RunOutput::Json,
+            "--output-format" => {
+                let value = iter.next().ok_or("--output-format requires a value")?;
+                output = match value.as_str() {
+                    "text" => RunOutput::Text,
+                    "json" => RunOutput::Json,
+                    "stream-json" | "ndjson" | "jsonl" => RunOutput::StreamJson,
+                    other => {
+                        return Err(format!(
+                            "unknown output format `{other}` (expected text, json, or stream-json)"
+                        ));
+                    }
+                };
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown run option `{other}`"));
             }
@@ -37,14 +118,17 @@ fn parse_run(mut args: Vec<String>) -> Result<RunOptions, String> {
         prompt: prompt.join(" "),
         cwd,
         model,
-        json,
+        output,
+        max_steps,
     })
 }
 
-pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), String> {
+pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
     let options = parse_run(args)?;
-    let api = ensure_daemon().await?;
-    let model = resolve_model(&api, &options.model).await?;
+    let api = ensure_daemon().await.map_err(run_error)?;
+    let model = resolve_model(&api, &options.model)
+        .await
+        .map_err(run_error)?;
     let created = api
         .post(
             "/api/v1/sessions",
@@ -55,99 +139,178 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), String> {
                 "prompt": null,
             }),
         )
-        .await?;
+        .await
+        .map_err(run_error)?;
     let session = created["session"]["id"]
         .as_str()
-        .ok_or("daemon did not return a session id")?
+        .ok_or_else(|| RunFailure::new("daemon did not return a session id", 2))?
         .to_string();
-    if !options.json {
-        println!("fcode · {} · {}", options.cwd.display(), model);
-        println!("session {session}");
+    match options.output {
+        RunOutput::Text => {
+            println!("fcode · {} · {}", options.cwd.display(), model);
+            println!("session {session}");
+        }
+        RunOutput::Json => {}
+        RunOutput::StreamJson => {
+            println!(
+                "{}",
+                json!({
+                    "type": "session",
+                    "sessionId": session,
+                    "model": model,
+                    "cwd": options.cwd.display().to_string(),
+                })
+            );
+        }
     }
     let mut after = 0u64;
     let prompt_path = format!("/api/v1/sessions/{session}/prompt");
-    let mut submit = Box::pin(api.post(&prompt_path, json!({"text": options.prompt})));
+    let mut prompt_body = json!({"text": options.prompt});
+    if let Some(max_steps) = options.max_steps {
+        prompt_body["max_steps"] = json!(max_steps);
+    }
+    let mut submit = Box::pin(api.post(&prompt_path, prompt_body));
     let outcome = loop {
         tokio::select! {
-            result = &mut submit => break result?,
+            result = &mut submit => break result.map_err(run_error)?,
             _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                print_events(&api, &session, &mut after, options.json).await?;
+                print_events(&api, &session, &mut after, options.output).await.map_err(run_error)?;
             }
         }
     };
-    print_events(&api, &session, &mut after, options.json).await?;
-    let snapshot = api.get(&format!("/api/v1/sessions/{session}")).await?;
+    print_events(&api, &session, &mut after, options.output)
+        .await
+        .map_err(run_error)?;
+    let snapshot = api
+        .get(&format!("/api/v1/sessions/{session}"))
+        .await
+        .map_err(run_error)?;
     let (reasoning, usage) = last_assistant(&snapshot);
-    if options.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "sessionId": session,
-                "outcome": outcome,
-                "reasoning": reasoning,
-                "usage": usage,
-            }))
-            .unwrap_or_default()
-        );
-    } else {
-        if let Some(reasoning) = reasoning.as_deref()
-            && !reasoning.trim().is_empty()
-        {
-            println!("\x1b[2mthinking: {}\x1b[0m", truncate(reasoning, 1200));
+    let stop = outcome["stop"].as_str().unwrap_or("completed").to_string();
+    match options.output {
+        RunOutput::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "sessionId": session,
+                    "outcome": outcome,
+                    "reasoning": reasoning,
+                    "usage": usage,
+                }))
+                .unwrap_or_default()
+            );
         }
-        if let Some(text) = outcome["assistantText"].as_str() {
-            println!("\n{text}");
+        RunOutput::StreamJson => {
+            println!(
+                "{}",
+                json!({
+                    "type": "outcome",
+                    "sessionId": session,
+                    "outcome": outcome,
+                    "reasoning": reasoning,
+                    "usage": usage,
+                })
+            );
         }
-        if let Some(stop) = outcome["stop"].as_str()
-            && stop != "completed"
-        {
-            return Err(format!("turn ended: {stop}"));
+        RunOutput::Text => {
+            if let Some(reasoning) = reasoning.as_deref()
+                && !reasoning.trim().is_empty()
+            {
+                println!("\x1b[2mthinking: {}\x1b[0m", truncate(reasoning, 1200));
+            }
+            if let Some(text) = outcome["assistantText"].as_str() {
+                println!("\n{text}");
+            }
         }
+    }
+    if stop != "completed" {
+        let code = exit_code_for_stop(&stop);
+        return Err(RunFailure::new(format!("turn ended: {stop}"), code));
     }
     Ok(())
 }
 
-async fn print_events(api: &Api, session: &str, after: &mut u64, json: bool) -> Result<(), String> {
-    let events = api
-        .get(&format!(
-            "/api/v1/sessions/{session}/events?after_seq={after}&limit=200"
-        ))
-        .await?;
-    let Some(events) = events["events"].as_array() else {
-        return Ok(());
-    };
-    for event in events {
-        let seq = event["seq"].as_u64().unwrap_or(*after);
-        *after = (*after).max(seq);
-        if json {
-            continue;
+async fn print_events(
+    api: &Api,
+    session: &str,
+    after: &mut u64,
+    output: RunOutput,
+) -> Result<(), String> {
+    print_events_to(api, session, after, output, &mut std::io::stdout()).await
+}
+
+async fn print_events_to<W: std::io::Write>(
+    api: &Api,
+    session: &str,
+    after: &mut u64,
+    output: RunOutput,
+    out: &mut W,
+) -> Result<(), String> {
+    const PAGE_SIZE: usize = 200;
+    loop {
+        let response = api
+            .get(&format!(
+                "/api/v1/sessions/{session}/events?after_seq={after}&limit={PAGE_SIZE}"
+            ))
+            .await?;
+        let Some(events) = response["events"].as_array() else {
+            break;
+        };
+        if events.is_empty() {
+            break;
         }
-        let kind = &event["kind"];
-        let data = &kind["data"];
-        match kind["type"].as_str() {
-            Some("tool_call_requested") => {
-                println!(
-                    "  ⚙ {} {}",
-                    data["tool"].as_str().unwrap_or("tool"),
-                    tool_target(data)
-                );
+        let previous = *after;
+        for event in events {
+            let seq = event["seq"].as_u64().unwrap_or(*after);
+            *after = (*after).max(seq);
+            if output == RunOutput::StreamJson {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({ "type": "event", "seq": seq, "event": event })
+                )
+                .map_err(|error| error.to_string())?;
+                continue;
             }
-            Some("tool_call_completed") => {
-                let ok = data["ok"].as_bool().unwrap_or(false);
-                println!(
-                    "  {} {} ({} ms)",
-                    if ok { "✓" } else { "✗" },
-                    truncate(data["output"].as_str().unwrap_or(""), 160),
-                    data["duration_ms"].as_u64().unwrap_or(0)
-                );
+            if output == RunOutput::Json {
+                continue;
             }
-            Some("error") => {
-                eprintln!(
-                    "  ! {}",
-                    data["error"]["message"].as_str().unwrap_or("agent error")
-                );
+            let kind = &event["kind"];
+            let data = &kind["data"];
+            match kind["type"].as_str() {
+                Some("tool_call_requested") => {
+                    writeln!(
+                        out,
+                        "  ⚙ {} {}",
+                        data["tool"].as_str().unwrap_or("tool"),
+                        tool_target(data)
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
+                Some("tool_call_completed") => {
+                    let ok = data["ok"].as_bool().unwrap_or(false);
+                    writeln!(
+                        out,
+                        "  {} {} ({} ms)",
+                        if ok { "✓" } else { "✗" },
+                        truncate(data["output"].as_str().unwrap_or(""), 160),
+                        data["duration_ms"].as_u64().unwrap_or(0)
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
+                Some("error") => {
+                    eprintln!(
+                        "  ! {}",
+                        data["error"]["message"].as_str().unwrap_or("agent error")
+                    );
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        // A full page means more events may be waiting; a short page or a
+        // non-advancing cursor ends the drain so NDJSON can never stall.
+        if events.len() < PAGE_SIZE || *after <= previous {
+            break;
         }
     }
     Ok(())
@@ -476,4 +639,118 @@ pub(super) async fn cmd_memory(mut args: Vec<String>) -> Result<(), String> {
         other => return Err(format!("unknown memory command `{other}`")),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_run_accepts_stream_json_and_max_steps() {
+        let options = parse_run(vec![
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--max-steps".to_string(),
+            "32".to_string(),
+            "fix the failing test".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(options.output, RunOutput::StreamJson);
+        assert_eq!(options.max_steps, Some(32));
+        assert_eq!(options.prompt, "fix the failing test");
+    }
+
+    #[test]
+    fn parse_run_rejects_unknown_output_format() {
+        let error = parse_run(vec![
+            "--output-format".to_string(),
+            "yaml".to_string(),
+            "fix".to_string(),
+        ])
+        .err()
+        .expect("error");
+        assert!(error.contains("unknown output format"), "{error}");
+    }
+
+    #[test]
+    fn stop_reasons_map_to_stable_exit_codes() {
+        assert_eq!(exit_code_for_stop("completed"), 0);
+        assert_eq!(exit_code_for_stop("cancelled"), 130);
+        assert_eq!(exit_code_for_stop("paused"), 3);
+        assert_eq!(exit_code_for_stop("failed"), 4);
+    }
+
+    #[test]
+    fn provider_errors_map_to_backend_exit_code() {
+        let failure =
+            run_error("daemon HTTP 502: model backend failed: provider unavailable".into());
+        assert_eq!(failure.code, 4);
+        assert!(failure.message.contains("model backend failed"));
+        assert_eq!(run_error("cwd does not exist".into()).code, 1);
+    }
+
+    #[tokio::test]
+    async fn stream_json_drains_every_event_page_in_order() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use std::collections::HashMap;
+
+        let app = axum::Router::new().route(
+            "/api/v1/sessions/{session}/events",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                let after = params
+                    .get("after_seq")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let event = |seq: u64| {
+                    json!({ "seq": seq, "kind": { "type": "assistant_message", "data": {} } })
+                };
+                let events: Vec<Value> = match after {
+                    0 => (1..=200).map(event).collect(),
+                    200 => (201..=203).map(event).collect(),
+                    _ => Vec::new(),
+                };
+                axum::Json(json!({ "events": events }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Build a client pointed at the local mock daemon.
+        let api = Api {
+            base: format!("http://{address}"),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("client"),
+        };
+        let mut after = 0;
+        let mut buffer = Vec::new();
+        print_events_to(
+            &api,
+            "session",
+            &mut after,
+            RunOutput::StreamJson,
+            &mut buffer,
+        )
+        .await
+        .expect("drain");
+        let lines = String::from_utf8(buffer).expect("utf8");
+        let seqs: Vec<u64> = lines
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).expect("json line")["seq"]
+                    .as_u64()
+                    .expect("seq")
+            })
+            .collect();
+        assert_eq!(seqs, (1..=203).collect::<Vec<_>>());
+        assert_eq!(after, 203);
+        server.abort();
+    }
 }

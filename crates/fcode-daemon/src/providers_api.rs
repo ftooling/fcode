@@ -113,8 +113,6 @@ fn reload_pools(state: &DaemonState) {
 fn blank_config(id: &str) -> StoredProviderConfig {
     let base_url = match id {
         "vultr" => "https://api.vultrinference.com/v1".to_string(),
-        "arcehub" => "https://api.arcehub.com/v1".to_string(),
-        "xingchi" => "https://api.xingchi.ai/v1".to_string(),
         _ => String::new(),
     };
     let mut cfg = StoredProviderConfig {
@@ -356,6 +354,8 @@ struct SettingsPatch {
     #[serde(default)]
     swarm_role_overrides: Option<BTreeMap<String, String>>,
     #[serde(default)]
+    max_agent_steps: Option<u32>,
+    #[serde(default)]
     workspace_override: Option<OverrideInput>,
 }
 
@@ -380,6 +380,7 @@ fn settings_json(s: &GlobalSettings) -> Value {
         "crash_reports_enabled": s.crash_reports_enabled,
         "update_check_enabled": s.update_check_enabled,
         "onboarding_completed": s.onboarding_completed,
+        "max_agent_steps": s.max_agent_steps,
     })
 }
 
@@ -436,15 +437,14 @@ async fn manage_list(
     let ready = ready_set(&state);
     let mut providers: Vec<Value> = Vec::new();
 
-    for id in ["vultr", "arcehub", "xingchi"] {
-        providers.push(provider_entry(
-            &state,
-            id,
-            doc.providers.get(id),
-            &ready,
-            "builtin",
-        ));
-    }
+    let id = "vultr";
+    providers.push(provider_entry(
+        &state,
+        id,
+        doc.providers.get(id),
+        &ready,
+        "builtin",
+    ));
     for preset in PRESETS.iter() {
         let id = preset.id;
         if providers
@@ -635,9 +635,7 @@ async fn delete_provider(
     State(state): State<Arc<DaemonState>>,
     config_root: Option<Extension<ConfigRoot>>,
 ) -> ApiResult {
-    if matches!(id.as_str(), "vultr" | "arcehub" | "xingchi")
-        || fcode_provider::PRESETS.iter().any(|preset| preset.id == id)
-    {
+    if id == "vultr" || fcode_provider::PRESETS.iter().any(|preset| preset.id == id) {
         return Err(err(
             StatusCode::BAD_REQUEST,
             "built-in provider cannot be deleted",
@@ -1177,6 +1175,7 @@ async fn settings_get(
 }
 
 async fn settings_patch(
+    State(state): State<Arc<DaemonState>>,
     config_root: Option<Extension<ConfigRoot>>,
     Json(input): Json<SettingsPatch>,
 ) -> ApiResult {
@@ -1218,6 +1217,12 @@ async fn settings_patch(
     }
     if let Some(v) = input.onboarding_completed {
         settings.onboarding_completed = v;
+    }
+    if let Some(v) = input.max_agent_steps {
+        settings.max_agent_steps = v.clamp(4, 512);
+        state
+            .engine
+            .set_max_agent_steps(settings.max_agent_steps as usize);
     }
     save_settings_to(&s_path, &settings).map_err(|e| {
         err(
@@ -1607,8 +1612,8 @@ mod tests {
         assert_eq!(value_loopback["ok"], json!(true));
     }
 
-    /// Сохранение через `/manage` обязано отклонять запись, которую
-    /// последующий reload не сможет загрузить, и не писать её в файл.
+    /// Saving through `/manage` must reject an entry that a subsequent reload
+    /// cannot load, and must not write it to the file.
     #[tokio::test]
     async fn manage_rejects_entries_that_reload_cannot_load() {
         let dir = tempfile::tempdir().expect("config tempdir");

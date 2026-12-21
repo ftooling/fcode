@@ -167,6 +167,16 @@ pub(super) fn dispatch_slash(
                 });
             }
         }
+        "/continue" => {
+            submit_text(
+                state,
+                runtime,
+                client,
+                tx,
+                active_session,
+                "Continue from where you paused. Re-check the current state and continue the task without repeating completed work.".to_string(),
+            );
+        }
         "/review" => {
             submit_text(
                 state,

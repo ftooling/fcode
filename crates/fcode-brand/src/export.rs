@@ -25,7 +25,7 @@ const PADDING_RATIO: f64 = 0.12;
 const BACKGROUND_RADIUS_RATIO: f64 = 0.18;
 
 /// Version stamped into the exported sprite sheet JSON.
-const SPRITE_SHEET_VERSION: &str = "1.0.1";
+const SPRITE_SHEET_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Formats a coordinate with at most three decimals and no trailing zeros.
 fn fmt3(value: f64) -> String {
@@ -412,7 +412,7 @@ mod tests {
         let raw = export_sprite_sheet_json();
         let value: Value = serde_json::from_str(&raw).expect("sprite sheet must parse");
 
-        assert_eq!(value["version"], "1.0.1");
+        assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(value["specSha256"], spec_sha256());
         assert_eq!(value["width"], GRID_W);
         assert_eq!(value["height"], GRID_H);

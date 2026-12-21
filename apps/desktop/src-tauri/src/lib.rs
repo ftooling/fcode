@@ -41,8 +41,7 @@ struct ClipboardImage {
 
 /// Encode bytes as standard base64 without pulling an extra runtime crate.
 fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut output = String::with_capacity((input.len() + 2) / 3 * 4);
     for chunk in input.chunks(3) {
         let first = chunk[0];
@@ -461,6 +460,7 @@ fn workspace_info(state: State<'_, DesktopState>) -> Result<String, String> {
         "branch": detect_branch(&workspace),
         "daemon": DAEMON_URL,
         "version": env!("CARGO_PKG_VERSION"),
+        "commit": fcode_protocol::BUILD_COMMIT,
         "platform": std::env::consts::OS,
     })
     .to_string())
@@ -478,7 +478,8 @@ fn set_workspace(state: State<'_, DesktopState>, path: String) -> Result<String,
     Ok(json!({
         "cwd": path.display().to_string(),
         "branch": detect_branch(&path)
-    }).to_string())
+    })
+    .to_string())
 }
 
 fn git_command() -> std::process::Command {
@@ -589,8 +590,8 @@ fn create_worktree_at(repository: String, branch: String, path: String) -> Resul
     let parent = target
         .parent()
         .ok_or_else(|| "worktree target has no parent folder".to_string())?;
-    let parent = dunce::canonicalize(parent)
-        .map_err(|error| format!("worktree parent folder: {error}"))?;
+    let parent =
+        dunce::canonicalize(parent).map_err(|error| format!("worktree parent folder: {error}"))?;
     if !parent.is_dir() {
         return Err("worktree parent must be a directory".to_string());
     }
@@ -732,7 +733,10 @@ fn pick_monitor<'a>(
 /// Clamp a saved rectangle into one available monitor so the window can never
 /// spawn off-screen when monitors changed between sessions. Sizes stay at or
 /// above the config minimums and inside the chosen monitor where possible.
-fn clamp_bounds(saved: &WindowBoundsState, monitors: &[(i32, i32, u32, u32)]) -> (i32, i32, u32, u32) {
+fn clamp_bounds(
+    saved: &WindowBoundsState,
+    monitors: &[(i32, i32, u32, u32)],
+) -> (i32, i32, u32, u32) {
     let width = saved.width.max(MIN_WINDOW_WIDTH);
     let height = saved.height.max(MIN_WINDOW_HEIGHT);
     let Some(&(mx, my, mw, mh)) = pick_monitor(saved, width, height, monitors) else {
@@ -803,7 +807,9 @@ fn watch_window_bounds(window: &tauri::WebviewWindow) {
             let mut last = last_save
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if last.is_some_and(|saved_at| now.duration_since(saved_at) < WINDOW_STATE_SAVE_INTERVAL) {
+            if last
+                .is_some_and(|saved_at| now.duration_since(saved_at) < WINDOW_STATE_SAVE_INTERVAL)
+            {
                 return;
             }
             *last = Some(now);
@@ -1379,8 +1385,8 @@ fn ensure_config_file(
     let path = directory.join(file_name);
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) => {
-            let canonical =
-                dunce::canonicalize(&path).map_err(|error| format!("invalid config path: {error}"))?;
+            let canonical = dunce::canonicalize(&path)
+                .map_err(|error| format!("invalid config path: {error}"))?;
             if !canonical.starts_with(&directory) {
                 return Err(format!(
                     "refusing to open path outside {}",
@@ -1442,9 +1448,7 @@ fn resolve_config_target(
             ensure_config_file(&daemon_data_dir(), "mcp.json", "{\n  \"servers\": []\n}\n")
         }
         "mcp_folder" => ensure_config_dir(&daemon_data_dir(), &[]),
-        "plugins_file" => {
-            ensure_config_file(&config, "plugins.json", "{\n  \"plugins\": {}\n}\n")
-        }
+        "plugins_file" => ensure_config_file(&config, "plugins.json", "{\n  \"plugins\": {}\n}\n"),
         "providers_file" => ensure_config_file(&config, "providers.toml", "[providers]\n"),
         "skills_global" => ensure_config_dir(&config, &["skills"]),
         "plugins_global" => ensure_config_dir(&config, &["plugins"]),
@@ -1675,10 +1679,7 @@ fn spawn_project_terminal(path: &Path) -> Result<(), String> {
 
 #[tauri::command]
 #[specta::specta]
-fn open_project_folder(
-    state: State<'_, DesktopState>,
-    path: String,
-) -> Result<String, String> {
+fn open_project_folder(state: State<'_, DesktopState>, path: String) -> Result<String, String> {
     let workspace = state
         .workspace
         .lock()
@@ -1691,10 +1692,7 @@ fn open_project_folder(
 
 #[tauri::command]
 #[specta::specta]
-fn open_project_terminal(
-    state: State<'_, DesktopState>,
-    path: String,
-) -> Result<String, String> {
+fn open_project_terminal(state: State<'_, DesktopState>, path: String) -> Result<String, String> {
     let workspace = state
         .workspace
         .lock()
@@ -1728,10 +1726,9 @@ fn install_staged_update(path: String) -> Result<String, String> {
                 .join("updates"),
         );
     }
-    let inside_staging = staging_roots.iter().any(|staging| {
-        dunce::canonicalize(staging)
-            .is_ok_and(|root| candidate.starts_with(&root))
-    });
+    let inside_staging = staging_roots
+        .iter()
+        .any(|staging| dunce::canonicalize(staging).is_ok_and(|root| candidate.starts_with(&root)));
     if !inside_staging {
         return Err("staged update must be a file inside the update staging folder".to_string());
     }
@@ -1952,7 +1949,10 @@ mod tests {
             y: 120,
             maximized: false,
         };
-        assert_eq!(clamp_bounds(&saved, &[(0, 0, 1920, 1080)]), (480, 120, 1440, 900));
+        assert_eq!(
+            clamp_bounds(&saved, &[(0, 0, 1920, 1080)]),
+            (480, 120, 1440, 900)
+        );
     }
 
     #[test]
@@ -1964,7 +1964,10 @@ mod tests {
             y: -9000,
             maximized: false,
         };
-        assert_eq!(clamp_bounds(&saved, &[(0, 0, 2560, 1440)]), (0, 0, 960, 640));
+        assert_eq!(
+            clamp_bounds(&saved, &[(0, 0, 2560, 1440)]),
+            (0, 0, 960, 640)
+        );
     }
 
     #[test]
@@ -1976,7 +1979,10 @@ mod tests {
             y: 120,
             maximized: true,
         };
-        assert_eq!(clamp_bounds(&saved, &[(0, 0, 1920, 1080)]), (100, 120, 1440, 900));
+        assert_eq!(
+            clamp_bounds(&saved, &[(0, 0, 1920, 1080)]),
+            (100, 120, 1440, 900)
+        );
     }
 
     #[test]
@@ -2028,7 +2034,8 @@ mod tests {
             maximized: true,
         };
         let text = serde_json::to_string(&saved).expect("serialize window bounds");
-        let parsed: WindowBoundsState = serde_json::from_str(&text).expect("deserialize window bounds");
+        let parsed: WindowBoundsState =
+            serde_json::from_str(&text).expect("deserialize window bounds");
         assert_eq!(parsed, saved);
     }
 
@@ -2047,8 +2054,7 @@ mod tests {
         assert_eq!(pack_clipboard_rgba(2, 1, &tight), Some(tight));
         // Two rows of 2 RGBA pixels (8 bytes) padded to a 12-byte stride.
         let padded = vec![
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9,
-            10, 11, 12, 13, 14, 15, 16, 17, 9, 9, 9, 9,
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 10, 11, 12, 13, 14, 15, 16, 17, 9, 9, 9, 9,
         ];
         assert_eq!(
             pack_clipboard_rgba(2, 2, &padded),

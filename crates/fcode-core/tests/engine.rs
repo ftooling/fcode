@@ -1056,7 +1056,11 @@ async fn end_session_resolves_in_flight_tool_claims_exactly_once() {
         .await
         .expect("task ends")
         .expect("join");
-    assert!(matches!(late, Err(CoreError::SessionClosed(_))));
+    assert_eq!(
+        late.expect("late completion is idempotent"),
+        "late result",
+        "terminal-session tools return their result without failing or writing a second completion"
+    );
     let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
     let completions = snapshot
         .events
@@ -1066,6 +1070,13 @@ async fn end_session_resolves_in_flight_tool_claims_exactly_once() {
     assert_eq!(
         completions, 1,
         "late dispatcher must not append a second completion"
+    );
+    assert_eq!(
+        engine
+            .pending_tool_calls(started.summary.id)
+            .expect("pending")
+            .len(),
+        0
     );
 }
 
@@ -1243,6 +1254,126 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
         fcode_core::ModelRole::Tool
     );
     assert_eq!(requests[1].tool_context[1].text, "tool output");
+}
+
+struct LimitLoopBackend {
+    step_calls: Mutex<usize>,
+    complete_requests: Mutex<Vec<ModelRequest>>,
+}
+
+#[async_trait]
+impl ModelBackend for LimitLoopBackend {
+    async fn complete(&self, request: ModelRequest) -> Result<ModelReply, CoreError> {
+        self.complete_requests
+            .lock()
+            .expect("complete requests")
+            .push(request);
+        Ok(ModelReply {
+            text: "wrapped up at the step limit".to_string(),
+            reasoning: None,
+            usage: None,
+        })
+    }
+
+    async fn step(&self, _request: ModelRequest) -> Result<fcode_core::ModelStep, CoreError> {
+        let mut calls = self.step_calls.lock().expect("step calls");
+        *calls += 1;
+        Ok(fcode_core::ModelStep {
+            text: format!("working step {calls}"),
+            reasoning: None,
+            usage: None,
+            calls: vec![fcode_core::ModelToolCall {
+                provider_call_id: format!("call_{calls}"),
+                tool: "read_file".to_string(),
+                arguments: serde_json::json!({"path": "README.md"}),
+            }],
+        })
+    }
+}
+
+#[tokio::test]
+async fn step_budget_pauses_cleanly_with_wrap_up_and_resumes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(LimitLoopBackend {
+        step_calls: Mutex::new(0),
+        complete_requests: Mutex::new(Vec::new()),
+    });
+    let dispatcher = Arc::new(EchoDispatcher {
+        calls: Mutex::new(Vec::new()),
+    });
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("limit.sqlite3"),
+        backend.clone(),
+        Some(dispatcher.clone()),
+    )
+    .expect("engine");
+    engine.set_max_agent_steps(4);
+    assert_eq!(engine.max_agent_steps(), 4);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+
+    let outcome = engine
+        .submit_prompt(started.summary.id, "keep reading".into())
+        .await
+        .expect("paused outcome must not be an HTTP 500 backend error");
+    assert_eq!(outcome.stop, TurnStop::Paused);
+    assert_eq!(
+        outcome.pause_reason,
+        Some(fcode_protocol::TurnPauseReason::MaxStepsReached)
+    );
+    assert_eq!(outcome.step_limit, Some(4));
+    assert_eq!(
+        outcome.assistant_text.as_deref(),
+        Some("wrapped up at the step limit")
+    );
+    assert_eq!(*backend.step_calls.lock().expect("step calls"), 4);
+    assert_eq!(dispatcher.calls.lock().expect("calls").len(), 3);
+    {
+        let complete = backend.complete_requests.lock().expect("complete requests");
+        assert_eq!(complete.len(), 1);
+        assert_eq!(
+            complete[0]
+                .tool_context
+                .last()
+                .expect("wrap-up instruction")
+                .role,
+            ModelRole::User
+        );
+        assert_eq!(complete[0].tool_context.len(), 7);
+    }
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+    assert!(matches!(
+        snapshot.events.last().expect("last event").kind,
+        SessionEventKind::TurnPaused {
+            step_limit: 4,
+            reason: fcode_protocol::TurnPauseReason::MaxStepsReached,
+            ..
+        }
+    ));
+    assert!(
+        snapshot
+            .events
+            .iter()
+            .all(|event| !matches!(event.kind, SessionEventKind::Error { .. })),
+        "a clean pause must never journal an Error event"
+    );
+    assert!(snapshot.events.iter().any(|event| matches!(
+        &event.kind,
+        SessionEventKind::AssistantMessage { text, .. } if text == "wrapped up at the step limit"
+    )));
+
+    // A fresh turn after the pause resumes from the persisted context and
+    // gets a fresh step budget.
+    let resumed = engine
+        .submit_prompt(started.summary.id, "continue".into())
+        .await
+        .expect("resumed turn");
+    assert_eq!(resumed.stop, TurnStop::Paused);
+    assert_eq!(*backend.step_calls.lock().expect("step calls"), 8);
 }
 
 #[tokio::test]

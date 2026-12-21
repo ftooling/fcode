@@ -3,10 +3,99 @@
 
 //! Typed daemon & Tauri transport client with automatic loopback HTTP fallback.
 
-import { invoke } from "@tauri-apps/api/core";
 import { commands } from "../bindings";
 import type { Json } from "../lib/format";
 import type { Result } from "../state/types";
+
+/** Structured daemon/bridge failure with a user-safe message and raw details. */
+export class DaemonApiError extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly details: string;
+  readonly retryable: boolean;
+
+  constructor(
+    message: string,
+    options: { code?: string; status?: number; details?: string; retryable?: boolean } = {},
+  ) {
+    super(message);
+    this.name = "DaemonApiError";
+    this.code = options.code ?? "";
+    this.status = options.status ?? 0;
+    this.details = options.details ?? "";
+    this.retryable = Boolean(options.retryable);
+  }
+}
+
+function parseErrorEnvelope(text: string): { message: string; code: string; retryable: boolean } | null {
+  let candidate = text.trim();
+  const prefixed = /^daemon HTTP \d+:\s*(\{[\s\S]*\})$/.exec(candidate);
+  if (prefixed) candidate = prefixed[1]!;
+  if (!candidate.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(candidate) as Json;
+    if (!parsed || typeof parsed !== "object") return null;
+    return {
+      message: String(parsed.message ?? parsed.error ?? "").trim(),
+      code: String(parsed.code ?? "").trim(),
+      retryable: Boolean(parsed.retryable),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Parse a daemon JSON error body or Tauri bridge error into a clean failure. */
+export function asDaemonError(error: unknown, status = 0, raw = ""): DaemonApiError {
+  if (error instanceof DaemonApiError) return error;
+  let message = "";
+  let code = "";
+  let retryable = false;
+  let details = raw;
+  if (typeof error === "string") {
+    const text = error.trim();
+    details = details || text;
+    const envelope = parseErrorEnvelope(text);
+    if (envelope) {
+      message = envelope.message;
+      code = envelope.code;
+      retryable = envelope.retryable;
+    } else {
+      message = text;
+    }
+  } else if (error && typeof error === "object") {
+    const value = error as Json;
+    const text = typeof value.message === "string" ? value.message : "";
+    const envelope = text ? parseErrorEnvelope(text) : null;
+    if (envelope) {
+      message = envelope.message || text;
+      code = envelope.code;
+      retryable = envelope.retryable;
+      details = details || text;
+    } else {
+      message = String(value.message ?? value.error ?? "").trim();
+      code = String(value.code ?? "").trim();
+      retryable = Boolean(value.retryable);
+      if (!details) {
+        details = error instanceof Error
+          ? (error.stack || error.message || String(error))
+          : JSON.stringify(value);
+      }
+    }
+  }
+  if (!message) message = status ? `Request failed with HTTP ${status}` : "Request failed";
+  return new DaemonApiError(message, { code, status, details, retryable });
+}
+
+/** User-facing summary plus expandable technical details for any thrown error. */
+export function describeError(error: unknown): { message: string; details: string; code: string } {
+  const daemon = asDaemonError(error, 0, "");
+  return {
+    message: daemon.message,
+    details: daemon.details || daemon.message,
+    code: daemon.code,
+  };
+}
 
 declare global {
   interface Window {
@@ -31,7 +120,7 @@ export function daemonBaseUrl(): string {
 
 export function unwrap<T>(result: Result<T>): T {
   if (result.status === "error") {
-    throw new Error(typeof result.error === "string" ? result.error : JSON.stringify(result.error));
+    throw asDaemonError(result.error);
   }
   return result.data;
 }
@@ -46,7 +135,11 @@ async function httpJson<T = Json>(method: string, path: string, body?: unknown):
   });
   const text = await response.text();
   if (!response.ok) {
-    throw new Error(text || `${method} ${normalized} -> HTTP ${response.status}`);
+    throw asDaemonError(
+      text || `${method} ${normalized} failed with HTTP ${response.status}`,
+      response.status,
+      text,
+    );
   }
   if (!text.trim()) return {} as T;
   return JSON.parse(text) as T;
@@ -128,18 +221,13 @@ export async function installStagedUpdate(path: string): Promise<string> {
 /** Clone a repository through the validated Tauri bridge (desktop only). */
 export async function cloneRepoDesktop(url: string, parent: string, name: string): Promise<string> {
   if (!isTauri()) throw new Error("desktop bridge unavailable");
-  try {
-    return await invoke<string>("clone_repo", { url, parent, name });
-  } catch (error) {
-    if (error instanceof Error) throw error;
-    return unwrap(await commands.cloneRepo(url, parent, name));
-  }
+  return unwrap(await commands.cloneRepo(url, parent, name));
 }
 
 /** Create a git worktree through the validated Tauri bridge (desktop only). */
 export async function createWorktreeDesktop(repository: string, branch: string, path: string): Promise<string> {
   if (!isTauri()) throw new Error("desktop bridge unavailable");
-  return invoke<string>("create_worktree_at", { repository, branch, path });
+  return unwrap(await commands.createWorktreeAt(repository, branch, path));
 }
 
 /** Open validated external http(s) / mailto links with the host browser. */
@@ -157,7 +245,7 @@ export async function openExternalUrl(url: string): Promise<boolean> {
   }
   if (isTauri()) {
     try {
-      await invoke<string>("open_external_url", { url: raw });
+      unwrap(await commands.openExternalUrl(raw));
       return true;
     } catch {
       return false;
@@ -184,7 +272,7 @@ export async function fetchWorkspaceInfo(): Promise<Json> {
     cwd,
     branch,
     daemon: daemonBaseUrl(),
-    version: "1.0.3",
+    version: "1.0.4",
   };
 }
 
@@ -213,42 +301,6 @@ export async function fetchDaemonLogTail(lines = 200): Promise<string> {
   }
   const telemetry = await httpJson<Json>("GET", "/api/v1/telemetry/summary");
   return JSON.stringify(telemetry, null, 2);
-}
-
-export async function addCustomProviderTauri(params: {
-  id: string;
-  baseUrl: string;
-  apiKeyEnv: string;
-  models: string;
-  apiKey: string;
-  wire: string;
-}): Promise<string> {
-  if (isTauri()) {
-    return unwrap(
-      await commands.addCustomProvider(
-        params.id,
-        params.baseUrl,
-        params.apiKeyEnv,
-        params.models,
-        params.apiKey,
-        params.wire,
-      ),
-    );
-  }
-  await apiPost("/api/v1/providers/manage", {
-    id: params.id,
-    base_url: params.baseUrl,
-    api_key_env: params.apiKeyEnv || null,
-    wire: params.wire || "openai_chat",
-    chat_models: params.models
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
-    keys: params.apiKey
-      ? [{ id: "key-1", name: "primary", api_key: params.apiKey, enabled: true, priority: 1, weight: 1 }]
-      : [],
-  });
-  return `Saved provider ${params.id}`;
 }
 
 export function openSseStream(

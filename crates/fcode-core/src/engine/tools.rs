@@ -287,7 +287,10 @@ impl SessionEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut projected = store.session(session_id)?;
             if projected.status.is_terminal() {
-                return Err(CoreError::SessionClosed(session_id));
+                // `end_session` or crash recovery already reconciled every
+                // pending claim with a synthetic completion. Return the tool's
+                // own result without failing or appending after SessionEnded.
+                return result.map(|_| output);
             }
             let event = append_locked(
                 &store,

@@ -1,11 +1,11 @@
 ﻿# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
 #
-# Live Windows end-to-end verification for the v1.0.3 installer.
+# Live Windows end-to-end verification for the v1.0.4 installer.
 # Bounded timeouts, full stdout/stderr redirection, and process-tree cleanup.
 
 $ErrorActionPreference = "Stop"
-$installer = "C:\fcode-runtime\bin\fcode_1.0.3_x64-setup.exe"
+$installer = "C:\fcode-runtime\bin\fcode_1.0.4_x64-setup.exe"
 $runtime = "C:\fcode-runtime"
 $visual = Join-Path $runtime "visual"
 $shot = Join-Path $runtime "screenshots"
@@ -52,7 +52,7 @@ function Stop-AllFcodeProcesses {
       Stop-ProcessTree $pidValue
     }
     $trackedPids.Clear()
-    Get-Process fcode,fcode-daemon,fcode-tui,fcode-desktop,fcode_1.0.3_x64-setup -ErrorAction SilentlyContinue |
+    Get-Process fcode,fcode-daemon,fcode-tui,fcode-desktop,fcode_1.0.4_x64-setup -ErrorAction SilentlyContinue |
       Stop-Process -Force -ErrorAction SilentlyContinue
   } finally {
     $ErrorActionPreference = $prevPref
@@ -164,8 +164,11 @@ try {
       Fail "fcode --version exited $($verRes.ExitCode): $($verRes.Stderr)"
     }
     $versionText = "$($verRes.Stdout)`n$($verRes.Stderr)"
-    if ($versionText -notmatch "1\.0\.3") {
-      Fail "fcode --version did not report 1.0.3: $versionText"
+    if ($versionText -notmatch "1\.0\.4") {
+      Fail "fcode --version did not report 1.0.4: $versionText"
+    }
+    if ($versionText -match "commit\s+(dev|unknown)\b" -or $versionText -notmatch "commit\s+[0-9a-f]{7,40}") {
+      Fail "fcode --version lacks a baked commit SHA: $versionText"
     }
     Write-Output $verRes.Stdout.Trim()
 
@@ -309,7 +312,7 @@ default_model = "win-stub/win-model"
   if ($LASTEXITCODE -ne 0) { Fail "WSL fixture README.md missing after setup" }
   $env:FCODE_E2E_WSL_DISTRO = $wslDistro
   $env:FCODE_E2E_WSL_PATH = $wslFixture
-  $env:FCODE_E2E_SHOT = "C:/fcode-runtime/screenshots/desktop-v1.0.3-live.png"
+  $env:FCODE_E2E_SHOT = "C:/fcode-runtime/screenshots/desktop-v1.0.4-live.png"
   Write-Output "WSL fixture: $wslDistro :: $wslFixture"
 
   Write-Output "== desktop launch =="
@@ -347,7 +350,7 @@ default_model = "win-stub/win-model"
 
   $smokeRes = Invoke-BoundedProcess `
     -FilePath $nodeCmd `
-    -ArgumentList @("desktop-smoke.cjs", "C:/fcode-runtime/screenshots/desktop-v1.0.3.png") `
+    -ArgumentList @("desktop-smoke.cjs", "C:/fcode-runtime/screenshots/desktop-v1.0.4.png") `
     -TimeoutSec 60 `
     -OutFile (Join-Path $logs "verify-smoke.out.log") `
     -ErrFile (Join-Path $logs "verify-smoke.err.log") `

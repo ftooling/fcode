@@ -113,6 +113,7 @@ jobs:
         run: |
           pnpm --dir website install --frozen-lockfile
           pnpm --dir website build
+          node scripts/check-site-sitemap.mjs
 
       - name: Install Playwright Chromium
         run: pnpm --dir website exec playwright install --with-deps chromium
@@ -144,6 +145,19 @@ jobs:
 
       - name: Repository & leak hygiene
         run: bash scripts/check-repo-hygiene.sh
+
+      - name: Source language guard self-tests and scan
+        run: |
+          bash scripts/test-source-language.sh
+          bash scripts/check-source-language.sh
+
+      - name: Bindings drift guard
+        run: |
+          node --test scripts/check-bindings-drift.test.mjs
+          node scripts/check-bindings-drift.mjs
+
+      - name: Release metadata fidelity
+        run: bash scripts/check-release-fidelity.sh
 
       - name: Verify release notes generator
         run: node --test scripts/generate-release-notes.test.mjs

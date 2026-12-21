@@ -60,7 +60,11 @@ fn parse_args() -> Result<Option<Options>, String> {
                 };
             }
             "--version" => {
-                println!("fcode-acp {}", fcode_protocol::PROTOCOL_VERSION);
+                println!(
+                    "fcode-acp {} (commit {})",
+                    fcode_protocol::PROTOCOL_VERSION,
+                    fcode_protocol::BUILD_COMMIT
+                );
                 return Ok(None);
             }
             "-h" | "--help" => {

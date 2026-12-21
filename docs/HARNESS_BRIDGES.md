@@ -7,7 +7,7 @@ boundary.
 
 ## Bridge status
 
-Status: v1.0.3. The bridge contract ships with this release. The companion
+Status: v1.0.4. The bridge contract ships with this release. The companion
 repositories are planned and are **not** bundled:
 
 | Bridge | Harness | Status |

@@ -122,7 +122,7 @@ capability is a property of that route (see
 
 ## Presentation never hides the journal
 
-The v1.0.3 UI layer is a rendering concern on both clients:
+The v1.0.4 UI layer is a rendering concern on both clients:
 
 - Grouped tool summaries collapse consecutive same-category calls at render
   time. Each call keeps its own event in the journal, and expanding a group

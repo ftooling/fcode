@@ -30,9 +30,9 @@ body.light .mascot-light-only, body.light .mascot-for-light { display: block; }
 .welcome-card b, .welcome-card strong { display: block; color: var(--text); font-weight: 600; font-size: 12px; margin-bottom: 3px; }
 .welcome-card span { display: block; font-size: 11px; line-height: 1.45; }
 
-.message { padding: 8px 0 13px; }
+.message { padding: 8px 0 13px; min-width: 0; }
 .message + .message { border-top: 1px solid color-mix(in srgb, var(--hairline) 70%, transparent); }
-.message-head { display: flex; align-items: center; gap: 7px; margin-bottom: 4px; }
+.message-head { display: flex; align-items: center; gap: 7px; margin-bottom: 4px; min-width: 0; flex-wrap: wrap; }
 .avatar {
   width: 20px; height: 20px; border-radius: 5px;
   display: grid; place-items: center; font-size: 9px; font-weight: 700;
@@ -40,32 +40,34 @@ body.light .mascot-light-only, body.light .mascot-for-light { display: block; }
 .message.user .avatar { background: var(--teal-soft); color: var(--teal); }
 .message.assistant .avatar { background: var(--green-soft); color: var(--green); }
 .message.error .avatar { background: var(--danger-soft); color: var(--danger); }
+.message.paused .avatar { background: var(--teal-soft); color: var(--teal); }
 .message.system .avatar { background: var(--elevated-2); color: var(--text-secondary); }
 .role { font-weight: 600; font-size: 11px; color: var(--text-secondary); }
 .message.user .role { color: var(--teal); }
 .message.assistant .role { color: var(--green); }
 .message.error .role { color: var(--danger); }
 .message-model { color: var(--text-faint); font-family: var(--mono); font-size: 9.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.message-body { padding-left: 27px; color: var(--text); font-size: 12.5px; }
-.message-body p { margin: 0 0 6px; }
+.message-body { padding-left: 27px; color: var(--text); font-size: 12.5px; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+.message-body p { margin: 0 0 6px; overflow-wrap: anywhere; }
 .message-body ul, .message-body ol { margin: 3px 0 7px; padding-left: 18px; }
-.message-body li { margin: 1px 0; }
-.message-body h1, .message-body h2, .message-body h3, .message-body h4 { margin: 9px 0 4px; font-size: 13px; }
-.message-body code { font-family: var(--mono); font-size: 11px; background: var(--elevated-2); border: 1px solid var(--hairline); padding: 0 3px; border-radius: 4px; }
-.message-body pre { margin: 6px 0; padding: 9px 11px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--elevated-2); overflow: auto; font-family: var(--mono); font-size: 10.5px; line-height: 1.5; }
+.message-body li { margin: 1px 0; overflow-wrap: anywhere; }
+.message-body h1, .message-body h2, .message-body h3, .message-body h4 { margin: 9px 0 4px; font-size: 13px; overflow-wrap: anywhere; }
+.message-body code { font-family: var(--mono); font-size: 11px; background: var(--elevated-2); border: 1px solid var(--hairline); padding: 0 3px; border-radius: 4px; overflow-wrap: anywhere; }
+.message-body pre { margin: 6px 0; padding: 9px 11px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--elevated-2); overflow-x: auto; max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font-family: var(--mono); font-size: 10.5px; line-height: 1.5; }
 .message-body pre code { background: none; border: 0; padding: 0; }
-.reasoning { margin: 3px 0 7px; border-left: 2px solid var(--hairline-strong); padding-left: 8px; }
+.reasoning { margin: 3px 0 7px; border-left: 2px solid var(--hairline-strong); padding-left: 8px; min-width: 0; }
 .reasoning summary { color: var(--text-secondary); font-size: 10.5px; cursor: pointer; list-style: none; }
 .reasoning summary::before { content: "▸ "; color: var(--text-faint); }
 .reasoning[open] summary::before { content: "▾ "; }
-.reasoning .reasoning-body { color: var(--text-secondary); font-size: 11px; white-space: pre-wrap; margin-top: 4px; font-family: var(--mono); }
+.reasoning .reasoning-body { color: var(--text-secondary); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; margin-top: 4px; font-family: var(--mono); }
 .tool-card { margin: 4px 0; border: 1px solid var(--hairline); border-radius: 8px; background: var(--elevated-2); overflow: hidden; }
-.tool-card summary { display: flex; align-items: center; gap: 7px; min-height: 30px; padding: 5px 9px; cursor: pointer; list-style: none; font-family: var(--mono); font-size: 10.5px; }
+.tool-card { min-width: 0; max-width: 100%; }
+.tool-card summary { display: flex; align-items: center; gap: 7px; min-height: 30px; padding: 5px 9px; cursor: pointer; list-style: none; font-family: var(--mono); font-size: 10.5px; min-width: 0; }
 .tool-card summary::-webkit-details-marker { display: none; }
-.tool-icon { color: var(--violet); }
-.tool-name { font-weight: 600; }
-.tool-target { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tool-status { margin-left: auto; }
+.tool-icon { color: var(--violet); flex: none; }
+.tool-name { font-weight: 600; flex: none; }
+.tool-target { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; min-width: 0; }
+.tool-status { margin-left: auto; flex: none; }
 .tool-status.ok { color: var(--green); }
 .tool-status.fail { color: var(--danger); }
 .tool-status.run { color: var(--amber); }
@@ -87,7 +89,7 @@ body.light .mascot-light-only, body.light .mascot-for-light { display: block; }
 .task-item .task-checkbox { margin-right: 6px; accent-color: var(--teal); vertical-align: -1px; }
 
 /* ---------- fenced code blocks ---------- */
-.code-block { margin: 6px 0 9px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--elevated-2); overflow: hidden; }
+.code-block { margin: 6px 0 9px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--elevated-2); overflow: hidden; min-width: 0; max-width: 100%; }
 .code-head { display: flex; align-items: center; gap: 7px; min-height: 28px; padding: 4px 9px; border-bottom: 1px solid var(--hairline); }
 .code-lang { font-family: var(--mono); font-size: 10px; letter-spacing: 0.03em; color: var(--text-faint); text-transform: lowercase; }
 .code-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
@@ -98,8 +100,49 @@ body.light .mascot-light-only, body.light .mascot-for-light { display: block; }
 }
 .code-copy:hover, .code-preview-btn:hover { border-color: var(--hairline-strong); color: var(--text); }
 .code-preview-btn { color: var(--teal); }
-.message-body .code-block pre { margin: 0; padding: 9px 11px; border: 0; border-radius: 0; background: transparent; }
+.message-body .code-block pre { margin: 0; padding: 9px 11px; border: 0; border-radius: 0; background: transparent; max-width: 100%; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-body .code-block pre code { background: none; border: 0; padding: 0; font-size: 10.5px; }
+
+/* ---------- structured error and resumable pause cards ---------- */
+.error-card,
+.pause-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.error-card {
+  border: 1px solid color-mix(in srgb, var(--danger) 38%, var(--hairline));
+  background: color-mix(in srgb, var(--danger) 10%, var(--elevated-2));
+}
+.error-card-title { color: var(--danger); font-size: 12px; }
+.error-card-message { margin: 0; color: var(--text); font-size: 12px; overflow-wrap: anywhere; }
+.error-details summary { cursor: pointer; color: var(--text-secondary); font-size: 10.5px; }
+.error-details pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  background: var(--canvas);
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.error-card-actions,
+.pause-card-actions { display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.pause-card {
+  border: 1px solid color-mix(in srgb, var(--teal) 40%, var(--hairline));
+  background: var(--teal-soft);
+}
+.pause-card-title { color: var(--teal); font-size: 12px; }
+.pause-card-message { margin: 0; color: var(--text-secondary); font-size: 11.5px; overflow-wrap: anywhere; }
 .tok-kw { color: var(--violet, #c792ea); }
 .tok-str { color: var(--green, #7ee0a3); }
 .tok-num { color: var(--amber, #f5b454); }

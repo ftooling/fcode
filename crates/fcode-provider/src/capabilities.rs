@@ -137,26 +137,6 @@ impl fmt::Display for ModelCapabilityProfile {
 pub const VULTR_1214: &str = "vultr/deepseek-v4.1-flash-1214:free";
 /// Canonical route identifier for Qwen 3.8 Flash Next.
 pub const VULTR_QWEN: &str = "vultr/qwen3.8-flash-next:free";
-/// Canonical route identifier for SubQ Savant 1.4.
-pub const ARCEHUB_SAVANT: &str = "arcehub/opencode/subq-savant-1.4-free";
-/// Canonical route identifier for Iceman.
-pub const ARCEHUB_ICEMAN: &str = "arcehub/opencode/iceman-free";
-/// Canonical route identifier for Big Pickle.
-pub const ARCEHUB_BIG_PICKLE: &str = "arcehub/opencode/big-pickle";
-/// Canonical route identifier for HY4 Flash.
-pub const ARCEHUB_HY4: &str = "arcehub/opencode/hy4-flash-free";
-/// Canonical route identifier for Muse Ember 1.1.
-pub const ARCEHUB_MUSE: &str = "arcehub/opencode/muse-ember-1.1-free";
-/// Canonical route identifier for MiMo v2.6 Flash.
-pub const ARCEHUB_MIMO: &str = "arcehub/opencode/mimo-v2.6-flash-free";
-/// Canonical route identifier for Nemotron 3.5 Super VL.
-pub const ARCEHUB_NEMOTRON_VL: &str = "arcehub/opencode/nemotron-3.5-super-vl-free";
-/// Canonical route identifier for Nemotron 3.5 Lightning.
-pub const ARCEHUB_NEMOTRON_LIGHTNING: &str = "arcehub/opencode/nemotron-3.5-lightning-free";
-/// Canonical route identifier for DeepSeek v4.1 Flash.
-pub const ARCEHUB_DEEPSEEK: &str = "arcehub/opencode/deepseek-v4.1-flash-free";
-/// Canonical route identifier for GPT-6.3 Astra.
-pub const XINGCHI_ASTRA: &str = "xingchi/gpt-6.3-astra";
 
 /// Built-in capability registry: one profile per allowlisted built-in chat
 /// model route.
@@ -171,7 +151,16 @@ pub const BUILTIN_CAPABILITIES: &[ModelCapabilityProfile] = &[
         supports_tools: true,
         supports_vision: false,
         strengths: &["long-context", "parallel-coding", "tool-calling"],
-        recommended_roles: &[SwarmRole::ParallelCoder],
+        recommended_roles: &[
+            SwarmRole::Orchestrator,
+            SwarmRole::ParallelCoder,
+            SwarmRole::StrictReviewer,
+            SwarmRole::ConcurrencyAuditor,
+            SwarmRole::SecurityRedTeam,
+            SwarmRole::UiUx,
+            SwarmRole::DocsI18n,
+            SwarmRole::FastScout,
+        ],
     },
     ModelCapabilityProfile {
         route: VULTR_QWEN,
@@ -181,129 +170,18 @@ pub const BUILTIN_CAPABILITIES: &[ModelCapabilityProfile] = &[
         rpm_limit: 30,
         max_concurrent: 4,
         supports_tools: true,
-        supports_vision: false,
-        strengths: &["fast-prefill", "low-latency", "file-scanning"],
-        recommended_roles: &[SwarmRole::FastScout],
-    },
-    ModelCapabilityProfile {
-        route: ARCEHUB_SAVANT,
-        provider: "arcehub",
-        model: "opencode/subq-savant-1.4-free",
-        context_window: 200_000,
-        rpm_limit: 20,
-        max_concurrent: 2,
-        supports_tools: true,
-        supports_vision: false,
-        strengths: &["architecture", "protocol-review", "final-audit"],
-        recommended_roles: &[SwarmRole::Orchestrator, SwarmRole::StrictReviewer],
-    },
-    ModelCapabilityProfile {
-        route: ARCEHUB_ICEMAN,
-        provider: "arcehub",
-        model: "opencode/iceman-free",
-        context_window: 200_000,
-        rpm_limit: 20,
-        max_concurrent: 2,
-        supports_tools: true,
-        supports_vision: false,
-        strengths: &["concurrency", "panic-paths", "deadlock-detection"],
-        recommended_roles: &[SwarmRole::ConcurrencyAuditor, SwarmRole::StrictReviewer],
-    },
-    ModelCapabilityProfile {
-        route: ARCEHUB_BIG_PICKLE,
-        provider: "arcehub",
-        model: "opencode/big-pickle",
-        context_window: 200_000,
-        rpm_limit: 20,
-        max_concurrent: 2,
-        supports_tools: true,
-        supports_vision: false,
-        strengths: &["adversarial-testing", "fuzzing", "edge-cases"],
-        recommended_roles: &[SwarmRole::SecurityRedTeam],
-    },
-    ModelCapabilityProfile {
-        route: ARCEHUB_HY4,
-        provider: "arcehub",
-        model: "opencode/hy4-flash-free",
-        context_window: 128_000,
-        rpm_limit: 20,
-        max_concurrent: 2,
-        supports_tools: true,
-        supports_vision: false,
-        strengths: &["cross-platform", "portability", "ssrf"],
-        recommended_roles: &[SwarmRole::SecurityRedTeam],
-    },
-    ModelCapabilityProfile {
-        route: ARCEHUB_MUSE,
-        provider: "arcehub",
-        model: "opencode/muse-ember-1.1-free",
-        context_window: 128_000,
-        rpm_limit: 20,
-        max_concurrent: 2,
-        supports_tools: true,
-        supports_vision: false,
-        strengths: &["css", "accessibility", "tui-layout"],
-        recommended_roles: &[SwarmRole::UiUx],
-    },
-    ModelCapabilityProfile {
-        route: ARCEHUB_MIMO,
-        provider: "arcehub",
-        model: "opencode/mimo-v2.6-flash-free",
-        context_window: 256_000,
-        rpm_limit: 20,
-        max_concurrent: 2,
-        supports_tools: true,
-        supports_vision: false,
-        strengths: &["documentation", "link-audit", "i18n"],
-        recommended_roles: &[SwarmRole::DocsI18n],
-    },
-    ModelCapabilityProfile {
-        route: ARCEHUB_NEMOTRON_VL,
-        provider: "arcehub",
-        model: "opencode/nemotron-3.5-super-vl-free",
-        context_window: 128_000,
-        rpm_limit: 20,
-        max_concurrent: 2,
-        supports_tools: true,
         supports_vision: true,
-        strengths: &["visual-qa", "screenshot-diff", "contrast-audit"],
-        recommended_roles: &[SwarmRole::UiUx],
-    },
-    ModelCapabilityProfile {
-        route: ARCEHUB_NEMOTRON_LIGHTNING,
-        provider: "arcehub",
-        model: "opencode/nemotron-3.5-lightning-free",
-        context_window: 128_000,
-        rpm_limit: 20,
-        max_concurrent: 2,
-        supports_tools: true,
-        supports_vision: false,
-        strengths: &["fast-triage", "navigation", "snippet-search"],
-        recommended_roles: &[SwarmRole::FastScout],
-    },
-    ModelCapabilityProfile {
-        route: ARCEHUB_DEEPSEEK,
-        provider: "arcehub",
-        model: "opencode/deepseek-v4.1-flash-free",
-        context_window: 128_000,
-        rpm_limit: 20,
-        max_concurrent: 2,
-        supports_tools: true,
-        supports_vision: false,
-        strengths: &["parallel-coding", "refactors", "test-writing"],
-        recommended_roles: &[SwarmRole::ParallelCoder],
-    },
-    ModelCapabilityProfile {
-        route: XINGCHI_ASTRA,
-        provider: "xingchi",
-        model: "gpt-6.3-astra",
-        context_window: 200_000,
-        rpm_limit: 20,
-        max_concurrent: 2,
-        supports_tools: true,
-        supports_vision: false,
-        strengths: &["cross-family-review", "strict-critique"],
-        recommended_roles: &[SwarmRole::StrictReviewer],
+        strengths: &["fast-prefill", "low-latency", "file-scanning"],
+        recommended_roles: &[
+            SwarmRole::Orchestrator,
+            SwarmRole::ParallelCoder,
+            SwarmRole::StrictReviewer,
+            SwarmRole::ConcurrencyAuditor,
+            SwarmRole::SecurityRedTeam,
+            SwarmRole::UiUx,
+            SwarmRole::DocsI18n,
+            SwarmRole::FastScout,
+        ],
     },
 ];
 

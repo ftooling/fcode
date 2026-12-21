@@ -64,7 +64,9 @@ USAGE:
 RUN OPTIONS:
     --cwd <PATH>       Workspace (default: current directory)
     --model <ROUTE>    Provider/model (default: FCODE_MODEL or first ready model)
-    --json             Machine-readable output
+    --max-steps <N>    Agent step budget per turn (4..512, default 64)
+    --json             Machine-readable final object
+    --output-format <fmt>  text, json, or stream-json (NDJSON events)
 
 SWARM OPTIONS:
     --cwd <PATH>         Workspace (default: current directory)
@@ -81,7 +83,7 @@ pub fn main_entry() -> std::process::ExitCode {
     };
     let args = args.collect::<Vec<_>>();
     match command.as_str() {
-        "run" => exit(run_async(session::cmd_run(args))),
+        "run" => run_async_run(session::cmd_run(args)),
         "swarm" => exit(run_async(session::cmd_swarm(args))),
         "daemon" | "serve" => exit(exec_sibling("fcode-daemon", &args)),
         "acp" => exit(ops::run_acp(args)),
@@ -104,7 +106,11 @@ pub fn main_entry() -> std::process::ExitCode {
         "tui" => exit(run_tui(args)),
         "doctor" => exit(run_async(ops::cmd_doctor(args))),
         "--version" | "-V" => {
-            println!("fcode {}", fcode_protocol::PROTOCOL_VERSION);
+            println!(
+                "fcode {} (commit {})",
+                fcode_protocol::PROTOCOL_VERSION,
+                fcode_protocol::BUILD_COMMIT
+            );
             std::process::ExitCode::SUCCESS
         }
         "-h" | "--help" => {
@@ -139,6 +145,26 @@ where
 {
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     runtime.block_on(future)
+}
+
+fn run_async_run<F>(future: F) -> std::process::ExitCode
+where
+    F: std::future::Future<Output = Result<(), session::RunFailure>>,
+{
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("fcode: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(future) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(failure) => {
+            eprintln!("fcode: {}", failure.message);
+            std::process::ExitCode::from(failure.code)
+        }
+    }
 }
 
 pub(super) fn data_dir() -> PathBuf {

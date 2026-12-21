@@ -40,7 +40,11 @@ function bindReveal(target: HTMLElement): void {
 
 function paintStatic(): void {
   const welcome = document.querySelector<HTMLElement>("#welcome-wordmark");
-  const nodes = new Set<HTMLElement>([...targets, ...(welcome ? [welcome] : [])]);
+  const dynamic =
+    typeof document.querySelectorAll === "function"
+      ? [...document.querySelectorAll<HTMLElement>("[data-wordmark]")]
+      : [];
+  const nodes = new Set<HTMLElement>([...targets, ...(welcome ? [welcome] : []), ...dynamic]);
   for (const target of nodes) {
     if (!target) continue;
     ensureMarkup(target);

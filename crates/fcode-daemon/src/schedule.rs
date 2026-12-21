@@ -489,7 +489,9 @@ pub fn run_due(
                         .submit_prompt(started.summary.id, job.prompt.clone())
                         .await
                     {
-                        Ok(outcome) if outcome.stop == TurnStop::Completed => {
+                        Ok(outcome)
+                            if matches!(outcome.stop, TurnStop::Completed | TurnStop::Paused) =>
+                        {
                             record_job_outcome(&path, &job.id, Some(&sid), "ok");
                             tracing::info!(
                                 job = %job.id,
@@ -602,7 +604,7 @@ pub async fn run_now(
         .submit_prompt(started.summary.id, job.prompt.clone())
         .await
     {
-        Ok(outcome) if outcome.stop == TurnStop::Completed => {
+        Ok(outcome) if matches!(outcome.stop, TurnStop::Completed | TurnStop::Paused) => {
             record_job_outcome(path, id, Some(&session_id), "ok");
             Ok(session_id)
         }

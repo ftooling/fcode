@@ -19,7 +19,7 @@ use fcode_core::EngineNotification;
 use fcode_mcp::ssrf::SsrfGuard;
 use fcode_memory::{MemoryId, MemoryLayer};
 use fcode_provider::config_store::{get_workspace_override, load_settings};
-use fcode_provider::{ARCEHUB_BASE_URL, ProviderCatalog, VULTR_BASE_URL, XINGCHI_BASE_URL};
+use fcode_provider::{ProviderCatalog, VULTR_BASE_URL};
 use fcode_swarm::{SwarmConfig, SwarmEvent, SwarmId, SwarmRoutingPolicy, resolve_swarm_config};
 use futures::stream::Stream;
 use serde::Deserialize;
@@ -970,7 +970,7 @@ async fn system_info() -> Json<Value> {
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "target": build_target_triple(),
-        "commit": option_env!("FCODE_GIT_COMMIT").unwrap_or("dev"),
+        "commit": fcode_protocol::BUILD_COMMIT,
         "runtime": format!(
             "Rust ({})",
             if cfg!(debug_assertions) { "debug" } else { "release" }
@@ -1032,21 +1032,17 @@ async fn providers(State(state): State<Arc<DaemonState>>) -> Json<Value> {
         .as_ref()
         .map(|provider| provider.ready_providers())
         .unwrap_or_default();
-    let builtins = [
-        ("vultr", VULTR_BASE_URL),
-        ("arcehub", ARCEHUB_BASE_URL),
-        ("xingchi", XINGCHI_BASE_URL),
-    ]
-    .into_iter()
-    .map(|(id, base_url)| {
-        json!({
-            "id": id,
-            "base_url": base_url,
-            "builtin": true,
-            "ready": ready.iter().any(|name| name == id),
+    let builtins = [("vultr", VULTR_BASE_URL)]
+        .into_iter()
+        .map(|(id, base_url)| {
+            json!({
+                "id": id,
+                "base_url": base_url,
+                "builtin": true,
+                "ready": ready.iter().any(|name| name == id),
+            })
         })
-    })
-    .collect::<Vec<_>>();
+        .collect::<Vec<_>>();
     let custom = state
         .provider
         .as_ref()

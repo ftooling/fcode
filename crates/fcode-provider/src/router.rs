@@ -123,7 +123,11 @@ pub fn route(role: ModelRole) -> Route {
             Some("ultra"),
         ),
         ModelRole::Scout => Route::new(ProviderId::Vultr, "qwen3.8-flash-next:free", Some("low")),
-        ModelRole::Reviewer => Route::new(ProviderId::Xingchi, "gpt-6.3-astra", Some("high")),
+        ModelRole::Reviewer => Route::new(
+            ProviderId::Vultr,
+            "deepseek-v4.1-flash-1214:free",
+            Some("high"),
+        ),
         ModelRole::ReviewerFallback => {
             Route::new(ProviderId::Vultr, "qwen3.8-flash-next:free", Some("high"))
         }

@@ -48,6 +48,7 @@ export FCODE_TEST_API_KEY=...
 - **Rust formatting:** `rustfmt.toml` defines formatting across the workspace; run `cargo fmt --all -- --check` or `just ci`.
 - **Editor defaults:** `.editorconfig` sets UTF-8, LF line endings, and final newlines for Rust, TypeScript, CSS, TOML, Markdown, and shell scripts.
 - **Docstrings:** public crates, modules, types, and functions carry concise `///` comments describing behavior, edge cases, and security boundaries.
+- **English-only source:** all source comments, identifiers, log messages, error messages, workflow comments, and commit messages MUST be written in English. Only localization tables (`apps/desktop/src/i18n/`, `crates/fcode-tui/src/i18n/`) and explicit localized docs (`locales/`, `docs/localized/`) may contain other scripts. Unicode box-drawing characters, symbols, and UI icons are allowed. `scripts/check-source-language.sh` enforces this in pre-commit and CI; run `bash scripts/test-source-language.sh` after changing the guard.
 - **Docs match code:** update `README.md`, `docs/`, and any affected ADR when shipped behavior changes. Never document unbuilt features.
 
 ---

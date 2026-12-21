@@ -1,6 +1,6 @@
 # Open Standards
 
-Status: v1.0.3. fcode speaks protocols it does not own. This page records what
+Status: v1.0.4. fcode speaks protocols it does not own. This page records what
 is actually pinned in the tree: crate versions come from `Cargo.lock`, protocol
 versions from the negotiation code: so you can check the claim against the
 source.
@@ -20,7 +20,7 @@ The v1.0.2 run is recorded in `benchmarks/results.json` and
 
 ## Protocol surfaces
 
-| Protocol | Version in v1.0.3 | Entry point |
+| Protocol | Version in v1.0.4 | Entry point |
 |---|---|---|
 | **MCP** (Model Context Protocol) | negotiated by `rmcp` 3.14.0; supports `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28` | `fcode mcp serve`, `fcode mcp <COMMAND>` |
 | **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.9.0; `--protocol 1` and `--protocol 2` | `fcode acp --protocol 1\|2` |
@@ -53,7 +53,7 @@ What the server exposes:
 - The stdio transport writes protocol frames only: no log noise on stdout.
 
 ::: warning Server and validated client
-v1.0.3 ships the MCP **server**, remote MCP client support over HTTPS endpoints
+v1.0.4 ships the MCP **server**, remote MCP client support over HTTPS endpoints
 that pass same-origin and private-address validation, the schema lock, the SSRF
 guard, and the management commands (`mcp add`, `toggle`, `inspect`, `remove`,
 `add-connector`).
@@ -151,7 +151,7 @@ edition 2024).
 - **No Python and no LiteLLM** anywhere in the runtime dependency tree.
 - **No Electron**; the desktop is Tauri v2 with the system webview.
 - **No token-level streaming to clients.** The protocol carries assistant
-  deltas, but the engine does not emit them in v1.0.3: clients receive
+  deltas, but the engine does not emit them in v1.0.4: clients receive
   complete steps. We do not advertise partial-delta rendering.
 - **No default OTLP export**: telemetry is local SQLite unless opt-in OTLP
   export is explicitly configured (see above).

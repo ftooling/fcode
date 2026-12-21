@@ -21,7 +21,7 @@ import { t } from "../i18n";
 import { cleanSessionTitle, displayWorkspacePath, escapeHtml, type Json } from "../lib/format";
 import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
 import { bindGlobalKeymap } from "../shortcuts/keymap";
-import { activeRepoCwd, applyUpdate, fetchEnvironments, fetchGitBranches, fetchSystemInfo, fetchUpdateStatus, fetchWorkspaceRepos, loadExtensions, loadMemory, loadProvidersManage, loadTelemetrySummary, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, renameSession, resolveApproval, revertEdit, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchGitBranch, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
+import { activeRepoCwd, applyUpdate, continueTurn, fetchEnvironments, fetchGitBranches, fetchSystemInfo, fetchUpdateStatus, fetchWorkspaceRepos, loadExtensions, loadMemory, loadProvidersManage, loadTelemetrySummary, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, renameSession, resolveApproval, retryLastPrompt, revertEdit, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchGitBranch, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
 import { copySystemInfo, systemInfoMarkdown } from "../state/actions-settings";
 import { openExternalUrl } from "../api/client";
 import { collapsedProjects, state, togglePinnedWorkspace } from "../state/store";
@@ -424,10 +424,10 @@ function bindSidebarTabs(showShellView: (view: ShellView) => void): void {
     state.sideTab = tab;
     if (tab === "sessions") showShellView("chat");
     else if (tab === "schedules") showShellView("automations");
-    else if (tab === "mcp") { state.settingsSection = "mcp"; showShellView("mcp"); }
-    else if (tab === "plugins") { state.settingsSection = "plugins"; showShellView("plugins"); }
-    else if (tab === "models") { state.settingsSection = "models"; showShellView("models"); }
-    else if (tab === "memory") { state.inspector = "memory"; showShellView("memory"); }
+    else if (tab === "mcp") showShellView("mcp");
+    else if (tab === "plugins") showShellView("plugins");
+    else if (tab === "models") showShellView("models");
+    else if (tab === "memory") showShellView("memory");
     else if (tab === "settings") { state.settingsSection = "general"; showShellView("settings"); }
     renderSidePanel();
   });
@@ -601,6 +601,8 @@ function bindChatChrome(showShellView: (view: ShellView) => void): void {
     const example = target.closest<HTMLElement>("[data-example]")?.dataset.example;
     if (example) { void handleStarterPrompt(example, state, { onSend: sendPrompt, onOpenProviderWizard: () => { void loadProvidersManage().then(() => openWizardDialog()); }, onNotify: toast }); return; }
     const action = target.closest<HTMLElement>("[data-action]")?.dataset.action;
+    if (action === "continue-turn") { void continueTurn(); return; }
+    if (action === "retry-last-prompt") { void retryLastPrompt(); return; }
     if (action === "custom-provider") void loadProvidersManage().then(() => openWizardDialog());
     else if (action === "open-automations-studio") showShellView("automations");
     else if (action === "open-settings-hub") showShellView("settings");
@@ -1090,6 +1092,15 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
         localStorage.setItem("fcode-formal", state.formal ? "1" : "0");
         applyTheme();
         await patchSettings({ formal_mascot: state.formal });
+        rerenderActive();
+        return;
+      }
+      if (target.matches("[data-setting='max_agent_steps']")) {
+        const parsed = Number.parseInt((target as HTMLInputElement).value, 10);
+        const value = Number.isFinite(parsed) ? Math.max(4, Math.min(512, parsed)) : 64;
+        state.maxAgentSteps = value;
+        const saved = await patchSettings({ max_agent_steps: value });
+        if (saved) toast(t("toast.settingsSaved"));
         rerenderActive();
         return;
       }

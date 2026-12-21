@@ -9,11 +9,8 @@ use crate::policy::{ModelCapability, ModelPolicy, ProviderId};
 use crate::transport::{HttpRequest, HttpTransport, parse_retry_after};
 use crate::wire::{ChatRequest, ChatResponse};
 
-/// Default OpenAI-compatible base URL for the primary built-in provider.
+/// Default OpenAI-compatible base URL for the built-in provider.
 pub const VULTR_BASE_URL: &str = "https://api.vultrinference.com/v1";
-
-/// Default OpenAI-compatible base URL for the secondary built-in provider.
-pub const ARCEHUB_BASE_URL: &str = "https://ai.arcehub.com/v1";
 
 /// Chat driver shared by OpenAI-compatible providers.
 #[derive(Debug)]
@@ -40,11 +37,6 @@ impl<T: HttpTransport> OpenAiChatDriver<T> {
         api_key: ApiKey,
         transport: T,
     ) -> Result<Self, ProviderError> {
-        if provider == ProviderId::Xingchi {
-            return Err(ProviderError::InvalidConfig(
-                "Xingchi uses POST /v1/responses and the dedicated adapter".to_string(),
-            ));
-        }
         let policy = ModelPolicy::builtin(provider.clone())?;
         Self::with_policy(provider, base_url, api_key, policy, transport)
     }
@@ -63,11 +55,6 @@ impl<T: HttpTransport> OpenAiChatDriver<T> {
         policy: ModelPolicy,
         transport: T,
     ) -> Result<Self, ProviderError> {
-        if provider == ProviderId::Xingchi {
-            return Err(ProviderError::InvalidConfig(
-                "Xingchi uses POST /v1/responses and the dedicated adapter".to_string(),
-            ));
-        }
         let base_url = normalize_base_url(&provider, &base_url.into())?;
         if policy.provider() != &provider {
             return Err(ProviderError::InvalidConfig(format!(
@@ -210,19 +197,6 @@ pub fn vultr<T: HttpTransport>(
     transport: T,
 ) -> Result<OpenAiChatDriver<T>, ProviderError> {
     OpenAiChatDriver::new(ProviderId::Vultr, VULTR_BASE_URL, api_key, transport)
-}
-
-/// Build a chat driver for the OpenAI-compatible gateway provider with the
-/// strict built-in allowlist and the SSE-merging path.
-///
-/// # Errors
-///
-/// See [`OpenAiChatDriver::new`].
-pub fn arcehub<T: HttpTransport>(
-    api_key: ApiKey,
-    transport: T,
-) -> Result<OpenAiChatDriver<T>, ProviderError> {
-    OpenAiChatDriver::new(ProviderId::ArceHub, ARCEHUB_BASE_URL, api_key, transport)
 }
 
 pub(crate) fn normalize_base_url(
@@ -502,22 +476,6 @@ mod tests {
         );
         assert_eq!(parse_retry_after("not-a-date", now), None);
         assert_eq!(parse_retry_after("0", now), Some(0));
-    }
-
-    #[test]
-    fn responses_driver_rejects_chat_driver_construction() {
-        let transport = Arc::new(MockTransport::default());
-        let provider = ProviderId::Xingchi;
-        let key = ApiKey::new(&provider, "key").expect("key");
-        let error = OpenAiChatDriver::new(
-            provider,
-            "https://mock-responses.local/v1",
-            key,
-            Arc::clone(&transport),
-        )
-        .expect_err("responses driver must not use chat transport");
-        assert!(matches!(error, ProviderError::InvalidConfig(_)));
-        assert!(transport.seen().is_empty());
     }
 
     #[test]

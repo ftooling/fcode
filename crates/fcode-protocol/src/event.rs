@@ -62,6 +62,14 @@ pub struct TokenUsage {
     pub reasoning_tokens: Option<u64>,
 }
 
+/// Why a foreground turn paused cleanly without failing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnPauseReason {
+    /// The configured agent step budget was reached after a wrap-up turn.
+    MaxStepsReached,
+}
+
 /// Where a `SessionRenamed` title came from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -236,6 +244,16 @@ pub enum SessionEventKind {
         turn_id: TurnId,
         /// Why the turn was cancelled.
         reason: String,
+    },
+    /// The turn reached a configured budget and paused cleanly so the user can
+    /// continue from the saved conversation context.
+    TurnPaused {
+        /// Turn that paused.
+        turn_id: TurnId,
+        /// Structured pause reason.
+        reason: TurnPauseReason,
+        /// Step budget that was reached.
+        step_limit: u32,
     },
     /// A recoverable or fatal error was surfaced to the client.
     Error {

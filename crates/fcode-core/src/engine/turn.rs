@@ -5,16 +5,20 @@
 
 use super::*;
 
+/// Tool-less instruction appended for the graceful wrap-up turn.
+const WRAP_UP_INSTRUCTION: &str = "The tool step budget for this turn is exhausted. Do not call any tools. Write a concise progress summary of what you found and did, the current state, and the next concrete steps so the user can continue in a new turn.";
+
 impl SessionEngine {
-    pub(super) async fn run_turn(
-        &self,
-        session_id: SessionId,
-        turn_id: TurnId,
-        text: String,
-        images: Vec<PromptImage>,
-        gate: Arc<CancelGate>,
-        state: Arc<TurnState>,
-    ) -> Result<TurnOutcome, CoreError> {
+    pub(super) async fn run_turn(&self, request: TurnRequest) -> Result<TurnOutcome, CoreError> {
+        let TurnRequest {
+            session_id,
+            turn_id,
+            text,
+            images,
+            gate,
+            state,
+            max_steps,
+        } = request;
         let (summary, history) = {
             let store = self
                 .inner
@@ -136,16 +140,20 @@ impl SessionEngine {
             tool_context: Vec::new(),
         };
         let span = telemetry::model_span(&request_base, capture);
+        let step_limit = max_steps.map_or_else(|| self.max_agent_steps(), clamp_agent_steps);
         let mut tool_context = Vec::new();
         let mut final_step = None;
+        let mut paused_limit = None;
 
-        for _round in 0..MAX_AGENT_STEPS {
+        for round in 0..step_limit {
             if gate.is_cancelled() {
                 self.finalize_cancelled(session_id, turn_id)?;
                 return Ok(TurnOutcome {
                     turn_id,
                     stop: TurnStop::Cancelled,
                     assistant_text: None,
+                    pause_reason: None,
+                    step_limit: None,
                 });
             }
             let request = ModelRequest {
@@ -203,12 +211,20 @@ impl SessionEngine {
                         turn_id,
                         stop: TurnStop::Cancelled,
                         assistant_text: None,
+                        pause_reason: None,
+                        step_limit: None,
                     });
                 }
             };
             telemetry::record_step(&span, &step, capture, &summary.model);
             if step.is_final() {
                 final_step = Some(step);
+                break;
+            }
+            // The final round is reserved for a tool-less wrap-up summary so a
+            // long task pauses cleanly with resumable state instead of failing.
+            if round + 1 >= step_limit {
+                paused_limit = Some(step_limit);
                 break;
             }
             let Some(dispatcher) = dispatcher.clone() else {
@@ -229,6 +245,8 @@ impl SessionEngine {
                         turn_id,
                         stop: TurnStop::Cancelled,
                         assistant_text: None,
+                        pause_reason: None,
+                        step_limit: None,
                     });
                 }
                 let result = self
@@ -255,6 +273,76 @@ impl SessionEngine {
             }
         }
 
+        if let Some(limit) = paused_limit {
+            if gate.is_cancelled() {
+                self.finalize_cancelled(session_id, turn_id)?;
+                return Ok(TurnOutcome {
+                    turn_id,
+                    stop: TurnStop::Cancelled,
+                    assistant_text: None,
+                    pause_reason: None,
+                    step_limit: None,
+                });
+            }
+            let mut wrap_context = tool_context;
+            wrap_context.push(ModelTurn::user(WRAP_UP_INSTRUCTION));
+            let wrap_request = ModelRequest {
+                history: history.clone(),
+                tool_context: wrap_context,
+                prompt: request_base.prompt.clone(),
+                images: request_base.images.clone(),
+                ..request_base.clone()
+            };
+            let backend = Arc::clone(&backend);
+            let span_for_task = span.clone();
+            let mut wrap_task = tokio::spawn(
+                async move {
+                    AssertUnwindSafe(backend.complete(wrap_request))
+                        .catch_unwind()
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(CoreError::Backend(
+                                "model backend panicked while writing the wrap-up summary".into(),
+                            ))
+                        })
+                }
+                .instrument(span_for_task),
+            );
+            let mut wrap_result = None;
+            tokio::select! {
+                biased;
+                result = &mut wrap_task => wrap_result = Some(result),
+                () = gate.cancelled() => {}
+            }
+            return match wrap_result {
+                None => {
+                    wrap_task.abort();
+                    self.finalize_cancelled(session_id, turn_id)?;
+                    Ok(TurnOutcome {
+                        turn_id,
+                        stop: TurnStop::Cancelled,
+                        assistant_text: None,
+                        pause_reason: None,
+                        step_limit: None,
+                    })
+                }
+                Some(Ok(Ok(reply))) => {
+                    self.finish_paused(session_id, turn_id, &state, &turn_model, limit, Ok(reply))
+                }
+                Some(Ok(Err(error))) => {
+                    self.finish_paused(session_id, turn_id, &state, &turn_model, limit, Err(error))
+                }
+                Some(Err(error)) => self.finish_paused(
+                    session_id,
+                    turn_id,
+                    &state,
+                    &turn_model,
+                    limit,
+                    Err(CoreError::Backend(format!("wrap-up task failed: {error}"))),
+                ),
+            };
+        }
+
         match final_step {
             Some(step) => self.finish_backend(session_id, turn_id, &state, &turn_model, Ok(step)),
             None => self.finish_backend(
@@ -262,11 +350,123 @@ impl SessionEngine {
                 turn_id,
                 &state,
                 &turn_model,
-                Err(CoreError::Backend(format!(
-                    "agent loop exceeded {MAX_AGENT_STEPS} steps without a final answer"
-                ))),
+                Err(CoreError::Backend(
+                    "agent loop ended without a final answer".into(),
+                )),
             ),
         }
+    }
+
+    /// Persist a tool-less wrap-up summary and a resumable pause event.
+    fn finish_paused(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        state: &TurnState,
+        model: &str,
+        step_limit: usize,
+        reply: Result<crate::backend::ModelReply, CoreError>,
+    ) -> Result<TurnOutcome, CoreError> {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut projected = store.session(session_id)?;
+        if projected.status.is_terminal() {
+            return Ok(TurnOutcome {
+                turn_id,
+                stop: TurnStop::Cancelled,
+                assistant_text: None,
+                pause_reason: None,
+                step_limit: None,
+            });
+        }
+        if !state.try_finalize() {
+            projected.status = SessionStatus::Idle;
+            let event = next_event(
+                &mut projected,
+                SessionEventKind::TurnCancelled {
+                    turn_id,
+                    reason: "client cancelled".to_string(),
+                },
+            )?;
+            store.append_event_and_summary(&event, &projected)?;
+            self.publish_event(JournalUpdate {
+                event,
+                summary: projected,
+            })?;
+            return Ok(TurnOutcome {
+                turn_id,
+                stop: TurnStop::Cancelled,
+                assistant_text: None,
+                pause_reason: None,
+                step_limit: None,
+            });
+        }
+        projected.status = SessionStatus::Idle;
+        let (summary_text, reasoning, usage) = match reply {
+            Ok(reply) => (reply.text, reply.reasoning, reply.usage),
+            Err(error) => (
+                format!(
+                    "The step budget was reached before a wrap-up summary could be written ({}). Continue to resume from the saved context.",
+                    truncate(&error.to_string(), 240)
+                ),
+                None,
+                None,
+            ),
+        };
+        let summary_text = truncate(&summary_text, 16_000);
+        let mut events = Vec::new();
+        let assistant_kind = SessionEventKind::AssistantMessage {
+            turn_id,
+            text: summary_text.clone(),
+            reasoning,
+            model: model.to_string(),
+            usage,
+        };
+        match next_event(&mut projected, assistant_kind) {
+            Ok(event) => events.push(event),
+            Err(error @ CoreError::EventTooLarge(_)) => {
+                let fallback = SessionEventKind::AssistantMessage {
+                    turn_id,
+                    text: "Step budget reached. Continue to resume from the saved context."
+                        .to_string(),
+                    reasoning: None,
+                    model: model.to_string(),
+                    usage: None,
+                };
+                match next_event(&mut projected, fallback) {
+                    Ok(event) => events.push(event),
+                    Err(_) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        let limit = u32::try_from(step_limit).unwrap_or(u32::MAX);
+        let paused = next_event(
+            &mut projected,
+            SessionEventKind::TurnPaused {
+                turn_id,
+                reason: TurnPauseReason::MaxStepsReached,
+                step_limit: limit,
+            },
+        )?;
+        events.push(paused);
+        store.append_events_and_summary(&events, &projected)?;
+        self.publish_batch(events, projected)?;
+        Ok(TurnOutcome {
+            turn_id,
+            stop: TurnStop::Paused,
+            assistant_text: Some(summary_text),
+            pause_reason: Some(TurnPauseReason::MaxStepsReached),
+            step_limit: Some(limit),
+        })
     }
 
     /// Persist the backend outcome while holding the journal transition lock.
@@ -298,6 +498,8 @@ impl SessionEngine {
                 turn_id,
                 stop: TurnStop::Cancelled,
                 assistant_text: None,
+                pause_reason: None,
+                step_limit: None,
             });
         }
         if !state.try_finalize() {
@@ -318,6 +520,8 @@ impl SessionEngine {
                 turn_id,
                 stop: TurnStop::Cancelled,
                 assistant_text: None,
+                pause_reason: None,
+                step_limit: None,
             });
         }
         projected.status = SessionStatus::Idle;
@@ -340,7 +544,7 @@ impl SessionEngine {
                     Ok(event) => event,
                     Err(error @ CoreError::EventTooLarge(_)) => {
                         let protocol = ProtocolError::new(
-                            ErrorCode::Internal,
+                            fcode_protocol::ErrorCode::Internal,
                             "model output exceeded frame limit",
                         );
                         let event = next_event(
@@ -365,11 +569,12 @@ impl SessionEngine {
                     turn_id,
                     stop: TurnStop::Completed,
                     assistant_text: Some(text),
+                    pause_reason: None,
+                    step_limit: None,
                 })
             }
             Err(error) => {
-                let protocol =
-                    ProtocolError::new(ErrorCode::Internal, truncate(&error.to_string(), 4000));
+                let protocol = error.protocol_error();
                 let event =
                     next_event(&mut projected, SessionEventKind::Error { error: protocol })?;
                 store.append_event_and_summary(&event, &projected)?;
@@ -377,7 +582,7 @@ impl SessionEngine {
                     event,
                     summary: projected,
                 })?;
-                Err(CoreError::Backend(error.to_string()))
+                Err(error)
             }
         }
     }

@@ -147,6 +147,10 @@ pub const COMMANDS: &[Command] = &[
         help: "Open the inline diff review",
     },
     Command {
+        name: "/continue",
+        help: "Resume a turn that paused at the step limit",
+    },
+    Command {
         name: "/review",
         help: "Run a reviewer pass over the current diff",
     },

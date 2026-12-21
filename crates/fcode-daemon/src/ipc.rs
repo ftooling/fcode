@@ -17,15 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::state::DaemonState;
 
 fn core_error(error: fcode_core::CoreError) -> ProtocolError {
-    let code = match error {
-        fcode_core::CoreError::SessionNotFound(_) => ErrorCode::NotFound,
-        fcode_core::CoreError::SessionBusy(_)
-        | fcode_core::CoreError::SessionClosed(_)
-        | fcode_core::CoreError::DuplicateTurn(_) => ErrorCode::Conflict,
-        fcode_core::CoreError::InvalidRequest(_) => ErrorCode::InvalidRequest,
-        _ => ErrorCode::Internal,
-    };
-    ProtocolError::new(code, error.to_string())
+    error.protocol_error()
 }
 
 fn protocol_error(id: u64, code: ErrorCode, message: impl Into<String>) -> IpcFrame {

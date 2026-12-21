@@ -4,10 +4,10 @@
 the journal and the agent loop; a Ratatui terminal, a Tauri v2 desktop app, and
 a headless CLI are clients of that daemon.
 
-Version: **v1.0.3** · License: **AGPL-3.0-or-later** · Documentation:
+Version: **v1.0.4** · License: **AGPL-3.0-or-later** · Documentation:
 **https://ftooling.dev/fcode/** · Repository: **public**
 
-## What is in v1.0.3
+## What is in v1.0.4
 
 - `/connect` searches an embedded catalog of 330 providers (a models.dev
   snapshot) and connects one with `fcode providers add <id>`. Twenty-four
@@ -31,21 +31,21 @@ Version: **v1.0.3** · License: **AGPL-3.0-or-later** · Documentation:
   the telemetry SQLite roundtrip, brand-spec determinism, and dispatch
   throughput.
 
-### New in v1.0.3
+### New in v1.0.4
 
-- Custom providers survive corrupt or empty records, can be deleted from the
-  desktop, and report real readiness from inline keys, key pools, or
-  `~/.config/fcode/secrets.env`; `/models` discovery uses wire-correct auth.
-- OpenCode imports now parse nested `settings.baseURL`/`apiKey`, object models,
-  and `env` arrays, then reload the provider backend immediately.
-- Desktop Settings, Automations, Privacy & Telemetry, About, release notes,
-  hover actions, portal menus, remote explorer, branch picker, and
-  clone/worktree flows received root-cause fixes with Playwright guards.
-- Shared display-path normalization covers Windows verbatim/UNC, WSL, and SSH
-  paths across every client, and `fcode doctor --redact` produces shareable
-  diagnostics without personal paths or secrets.
-- Git branch list/switch APIs route through local, WSL, and SSH environments.
-- Anonymous diagnostics are opt-in, allowlisted, property-filtered, scrubbed,
+- Configurable agent step budget (default 64, range 4..512) with a graceful
+  tool-less wrap-up summary and a resumable `max_steps_reached` pause card plus
+  Continue action in Desktop and `/continue` in the TUI.
+- Typed daemon error semantics (no HTTP 500 for controlled stop conditions),
+  single structured error card with collapsed technical details, and
+  double-wrapped error prefixes removed.
+- Settings/About layout fixes: full-width panels, reachable bottom cards, no
+  nested 68vh modal scroller, and no horizontal chat clipping.
+- Canonical square brand mark and `fcode` / `f*ckcode` wordmark on About and
+  onboarding; real short git commit SHA baked into every binary and About.
+- English-only source language policy with a tested guard, bindings drift
+  guard, release metadata fidelity guard, and sitemap validation.
+- Anonymous diagnostics remain opt-in, allowlisted, property-filtered, scrubbed,
   and disabled by `DO_NOT_TRACK=1` or `FCODE_TELEMETRY=0`; see the
   [Privacy Policy](https://ftooling.dev/fcode/privacy).
 

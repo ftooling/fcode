@@ -56,6 +56,12 @@ export function renderWordmarkMarkup(words: Pick<WordmarkCopy, "formal" | "playf
   return `<span class="wordmark-stack"><span class="wordmark-face wordmark-formal" aria-hidden="true">${words.formal}</span><span class="wordmark-face wordmark-playful" aria-hidden="true">${words.playful}</span></span>`;
 }
 
+/** Canonical square product mark for dark and light surfaces. */
+export function renderBrandMarkMarkup(size = 44, product = "fcode"): string {
+  const brand = TOOL_BRANDS[product] ?? TOOL_BRANDS.fcode;
+  return `<span class="brand-mark-stack" data-brand-logo="1"><img src="${brand.mark}" alt="" class="brand-mark brand-dark-only" data-brand="product-mark" width="${size}" height="${size}" decoding="async" /><img src="${brand.markLight}" alt="" class="brand-mark brand-light-only" data-brand="product-mark-light" width="${size}" height="${size}" decoding="async" /></span>`;
+}
+
 /** Render the sidebar lockup for a registered product. */
 export function renderBrandLockup(product = "fcode"): string {
   const brand = TOOL_BRANDS[product] ?? TOOL_BRANDS.fcode;

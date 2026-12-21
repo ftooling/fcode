@@ -26,7 +26,6 @@ pub mod router;
 pub mod sse;
 pub mod transport;
 pub mod wire;
-pub mod xingchi;
 
 pub use auth::ApiKey;
 pub use capabilities::{ModelCapabilityProfile, SwarmRole, all_profiles, profile_for};
@@ -37,7 +36,7 @@ pub use config_store::{
     WorkspacesDocument,
 };
 pub use dialects::{ANTHROPIC_VERSION, DialectDriver};
-pub use driver::{ARCEHUB_BASE_URL, OpenAiChatDriver, VULTR_BASE_URL, arcehub, vultr};
+pub use driver::{OpenAiChatDriver, VULTR_BASE_URL, vultr};
 pub use error::ProviderError;
 pub use full_catalog::{
     FullCatalog, FullCatalogModel, FullCatalogProvider, catalog_provider, full_catalog,
@@ -50,10 +49,7 @@ pub use governor::{
 pub use key_pool::{
     KeyHealth, KeyPool, KeySource, KeySummary, PoolKeyEntry, RotationStrategy, SelectedKey,
 };
-pub use policy::{
-    ARCEHUB_CHAT_MODELS, ARCEHUB_DENIED_MODELS, ModelCapability, ModelPolicy, ProviderId,
-    VULTR_CHAT_MODELS, VULTR_IMAGE_MODELS, XINGCHI_CHAT_MODELS,
-};
+pub use policy::{ModelCapability, ModelPolicy, ProviderId, VULTR_CHAT_MODELS, VULTR_IMAGE_MODELS};
 pub use presets::{PRESETS, ProviderPreset, WireKind, preset};
 pub use router::{ModelRole, Route, fallback, route};
 pub use sse::{SSE_CONTENT_TYPE, SSE_DONE, SseEvent, is_event_stream, merge_sse_chat, parse_sse};
@@ -61,10 +57,6 @@ pub use transport::{HttpRequest, HttpResponse, HttpTransport};
 pub use wire::{
     ChatChoice, ChatMessage, ChatRequest, ChatResponse, ChatRole, FunctionCall, FunctionDefinition,
     MAX_REQUEST_BYTES, ToolCall, ToolDefinition, Usage,
-};
-pub use xingchi::{
-    ResponsesContent, ResponsesInput, ResponsesRequest, ResponsesRole, ResponsesTool,
-    XINGCHI_BASE_URL, XINGCHI_CLIENT_PROFILE, XingchiDriver, XingchiFunctionCall, XingchiResponse,
 };
 
 /// Allowlist revision mirrored from `docs/PROVIDER_MATRIX.md`.

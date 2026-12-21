@@ -21,7 +21,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use fcode_tui::client;
-use fcode_tui::{AppState, DaemonClient, Mode, UiEvent};
+use fcode_tui::{AppState, DaemonClient, Mode, Role, UiEvent};
 use ratatui::Terminal;
 use ratatui::TerminalOptions;
 use ratatui::Viewport;
@@ -84,7 +84,11 @@ fn parse_options() -> Result<Option<Options>, String> {
             "--cwd" => cwd = PathBuf::from(args.next().ok_or("--cwd requires a path")?),
             "--inline" => inline = true,
             "--version" => {
-                println!("fcode-tui {}", fcode_protocol::PROTOCOL_VERSION);
+                println!(
+                    "fcode-tui {} (commit {})",
+                    fcode_protocol::PROTOCOL_VERSION,
+                    fcode_protocol::BUILD_COMMIT
+                );
                 return Ok(None);
             }
             "-h" | "--help" => {
@@ -398,6 +402,7 @@ pub(super) fn apply_ui_event(
         }
         UiEvent::PromptDone {
             ok,
+            paused,
             session,
             message,
         } => {
@@ -407,8 +412,16 @@ pub(super) fn apply_ui_event(
                 state.session_status = "idle".to_string();
                 if ok {
                     state.set_status("turn completed");
+                } else if paused {
+                    state.set_status("paused at step limit · /continue to resume");
                 } else {
-                    state.push_error(message);
+                    let already_shown = state
+                        .messages
+                        .last()
+                        .is_some_and(|last| last.role == Role::Error && last.text == message);
+                    if !already_shown {
+                        state.push_error(message);
+                    }
                     state.set_status("turn failed");
                 }
             }

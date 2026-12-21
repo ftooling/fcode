@@ -6,7 +6,7 @@ speaks HTTP and SSE to the daemon: it never owns a second history.
 
 ## `fcode --help`
 
-Verbatim output on v1.0.3:
+Verbatim output on v1.0.4:
 
 ```text
 fcode: native coding-agent harness
@@ -34,7 +34,7 @@ USAGE:
     fcode workspaces <COMMAND>   Recent, pinned, and remembered workspaces
     fcode tree                   List fcode git worktrees
     fcode bench [--json]         Run reproducible local micro-benchmarks
-    fcode doctor                 Diagnose credentials, daemon, and data dir
+    fcode doctor [--redact]      Diagnose credentials, daemon, and data dir
     fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
     fcode update [--check|--yes] Check and verify GitHub Releases updates
     --version, -h, --help
@@ -42,7 +42,9 @@ USAGE:
 RUN OPTIONS:
     --cwd <PATH>       Workspace (default: current directory)
     --model <ROUTE>    Provider/model (default: FCODE_MODEL or first ready model)
-    --json             Machine-readable output
+    --max-steps <N>    Agent step budget per turn (4..512, default 64)
+    --json             Machine-readable final object
+    --output-format <fmt>  text, json, or stream-json (NDJSON events)
 
 SWARM OPTIONS:
     --cwd <PATH>         Workspace (default: current directory)
@@ -54,7 +56,8 @@ SWARM OPTIONS:
 There is no built-in default route. `fcode run` resolves `--model`, then
 `FCODE_MODEL`, then the first ready route; with nothing ready it stops and
 points at `fcode providers add <id>` instead of picking a provider on your
-behalf. `fcode --version` prints the package version (`fcode 1.0.3`).
+behalf. `fcode --version` prints the package version and baked short git commit
+SHA (`fcode 1.0.4 (commit <sha>)`).
 
 ## Headless runs
 
@@ -64,11 +67,22 @@ fcode run --cwd ~/repo --model openai/gpt-5 "Fix the failing test"
 
 # machine-readable outcome: sessionId, outcome, reasoning, usage
 fcode run --json "Summarize the architecture in three bullets."
+
+# NDJSON stream: one event per line plus a final outcome object
+fcode run --output-format stream-json "Summarize the architecture in three bullets."
+
+# step budget override: the turn pauses cleanly with a summary at the limit
+fcode run --max-steps 32 "Audit the workspace and report findings"
 ```
 
 `fcode run` creates a session, submits one prompt, streams journal events as
 they arrive, and prints the final assistant reasoning and token usage. A failure
 exits non-zero with the daemon's sanitized error.
+
+`fcode run` exit codes are stable for orchestrators: `0` completed,
+`3` paused at the step budget, `4` provider/backend failure, `130` cancelled,
+`2` malformed daemon response (missing session id), and `1` for other local
+errors.
 
 ## Swarm from the CLI
 
@@ -157,6 +171,7 @@ lists.
 |---|---|
 | `/help` | searchable key and command help |
 | `/new` | new draft; the session is created on the first message |
+| `/continue` | resume a turn paused at the step budget |
 | `/sessions`, `/tree`, `/branch` | session tree, branches, child-session copy |
 | `/compact`, `/clear` | compact or clear the local transcript |
 | `/model <route>` | switch provider/model (no argument opens the picker) |

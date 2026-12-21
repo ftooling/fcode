@@ -4,7 +4,7 @@
 //! Session lifecycle, event journal, prompting, slash dispatch, approvals,
 //! undo and swarm actions.
 
-import { apiDelete, apiGet, apiPost, isTauri, openSseStream } from "../api/client";
+import { apiDelete, apiGet, apiPost, describeError, isTauri, openSseStream } from "../api/client";
 import type { ApprovalDecision } from "../components/approval";
 import { parseDiff } from "../components/chat";
 import { t } from "../i18n";
@@ -22,6 +22,20 @@ let createInFlight: Promise<void> | null = null;
 /** Images captured for the in-flight prompt; attached to the matching user event. */
 let pendingUserImages: MessageImageView[] = [];
 let pendingUserPromptText = "";
+/** Prompt sent by the Continue action; resets the per-turn step budget. */
+export const CONTINUE_PROMPT =
+  "Continue from where you paused. Re-check the current state and continue the task without repeating completed work.";
+
+function markPendingToolsSettled(output: string): void {
+  for (const message of state.messages) {
+    for (const tool of message.tools) {
+      if (tool.ok === undefined) {
+        tool.ok = false;
+        tool.output = output;
+      }
+    }
+  }
+}
 
 export function applyEvents(incoming: Json[]): void {
   for (const event of incoming) {
@@ -131,13 +145,39 @@ export function applyEvents(incoming: Json[]): void {
       case "session_branched":
         pushSystemNote(`branched from ${formatId(data.parent)}`);
         break;
-      case "error":
+      case "turn_cancelled":
+        markPendingToolsSettled("cancelled");
+        state.sessionStatus = "idle";
         state.messages.push({
-          role: "error",
-          text: String(data.error?.message ?? "agent error"),
+          role: "system",
+          text: t("chat.turnCancelled"),
           tools: [],
         });
         break;
+      case "turn_paused":
+        markPendingToolsSettled("paused at step limit");
+        state.sessionStatus = "idle";
+        state.messages.push({
+          role: "paused",
+          text: "",
+          tools: [],
+          pauseReason: String(data.reason ?? "max_steps_reached"),
+          stepLimit: Number(data.step_limit ?? 0),
+        });
+        break;
+      case "error": {
+        markPendingToolsSettled("failed before completion");
+        const error = data.error ?? {};
+        const details = JSON.stringify(error, null, 2);
+        state.messages.push({
+          role: "error",
+          text: String(error.message ?? "agent error"),
+          tools: [],
+          errorCode: String(error.code ?? ""),
+          details,
+        });
+        break;
+      }
       case "approval_requested":
         state.approval = {
           approval_id: String(data.approval_id ?? ""),
@@ -204,6 +244,9 @@ export async function loadSessionSummary(): Promise<void> {
     state.sessionStatus = summary.status ?? state.sessionStatus;
     if (summary.model) setBaseModel(String(summary.model));
     state.cwd = summary.cwd ?? state.cwd;
+    if (state.sessionStatus === "idle" && !state.pending) {
+      markPendingToolsSettled("interrupted");
+    }
   }
   const titleEl = el("#session-title");
   if (titleEl) titleEl.textContent = state.title;
@@ -475,6 +518,8 @@ async function submitPromptText(trimmed: string): Promise<void> {
   pendingUserPromptText = promptText;
   state.attachments = [];
   state.pending = true;
+  const beforeSeq = state.lastSeq;
+  let fallbackError: { message: string; details: string; code: string } | null = null;
   hooks.renderChat();
   try {
     const body: Record<string, unknown> = {
@@ -482,29 +527,55 @@ async function submitPromptText(trimmed: string): Promise<void> {
     };
     if (images.length > 0) body.images = images;
     const outcome = await apiPost<Json>(`/api/v1/sessions/${session}/prompt`, body);
-    if (outcome.stop && outcome.stop !== "completed") {
-      hooks.toast(`turn ended: ${outcome.stop}`);
+    if (outcome.stop && outcome.stop !== "completed" && outcome.stop !== "paused") {
+      hooks.toast(t("chat.turnEnded", { stop: String(outcome.stop) }));
     }
   } catch (error) {
     pendingUserImages = [];
     pendingUserPromptText = "";
-    hooks.toast(`turn failed: ${String(error)}`);
-    if (state.session === session) {
-      state.messages.push({ role: "error", text: String(error), tools: [] });
-    }
+    fallbackError = describeError(error);
   } finally {
     state.pending = false;
     try {
       await loadEvents();
       await loadSessionSummary();
     } catch (error) {
-      hooks.toast(`refresh failed: ${String(error)}`);
+      hooks.toast(`refresh failed: ${describeError(error).message}`);
+    }
+    if (state.session === session && fallbackError) {
+      const journalLoggedError = state.events.some(
+        (event) => Number(event.seq ?? 0) > beforeSeq && event.kind?.type === "error",
+      );
+      if (!journalLoggedError) {
+        state.messages.push({
+          role: "error",
+          text: fallbackError.message,
+          tools: [],
+          errorCode: fallbackError.code,
+          details: fallbackError.details,
+        });
+      }
     }
     hooks.renderChat();
     hooks.renderInspector();
     const next = dequeuePrompt();
     if (next) void sendPrompt(next.text);
   }
+}
+
+/** Resume a paused turn (or continue the current task) with a fresh budget. */
+export async function continueTurn(): Promise<void> {
+  await sendPrompt(t("chat.continuePrompt"));
+}
+
+/** Resend the most recent user prompt after a failure. */
+export async function retryLastPrompt(): Promise<void> {
+  const lastUser = [...state.messages].reverse().find((message) => message.role === "user");
+  if (!lastUser || !lastUser.text.trim()) {
+    hooks.toast(t("chat.noRetryPrompt"));
+    return;
+  }
+  await sendPrompt(lastUser.text);
 }
 
 const sendingQueuedIds = new Set<string>();

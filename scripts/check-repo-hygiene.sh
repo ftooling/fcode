@@ -113,6 +113,12 @@ if git grep -n "$em_dash" -- \
   fail=1
 fi
 
+echo "Checking source, script, and documentation language policy..."
+if ! bash "$root/scripts/check-source-language.sh"; then
+  echo "HYGIENE_FAIL: non-English source text found outside localization files" >&2
+  fail=1
+fi
+
 echo "Checking for AI-slop phrasing in public docs and UI copy..."
 if git grep -niE '(delve into|\bseamless(ly)?\b|\bleverage the\b|\bgame[- ]changer\b|\bunleash\b|\bempower(ing|ed|s)?\b|in today.?s fast-paced|\bit.?s important to note\b|\btapestry\b|\btestament to\b|navigate the landscape|cutting-edge|\brevolutionize\b|\belevate your\b|\bembark on\b|\bin conclusion\b)' -- \
   README.md CONTRIBUTING.md SECURITY.md AGENTS.md docs/ website/ shared/ \

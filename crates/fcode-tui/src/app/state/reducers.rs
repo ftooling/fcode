@@ -250,7 +250,61 @@ impl AppState {
                         usage: None,
                     });
                 }
+                Some("turn_cancelled") => {
+                    for message in &mut self.messages {
+                        for tool in &mut message.tools {
+                            if tool.ok.is_none() {
+                                tool.ok = Some(false);
+                                tool.output = "cancelled".to_string();
+                            }
+                        }
+                    }
+                    self.messages.push(Message {
+                        role: Role::System,
+                        text: "turn cancelled".to_string(),
+                        reasoning: None,
+                        reasoning_open: false,
+                        tools: Vec::new(),
+                        model: None,
+                        usage: None,
+                    });
+                    self.follow = true;
+                }
+                Some("turn_paused") => {
+                    let limit = data["step_limit"].as_u64().unwrap_or(0);
+                    for message in &mut self.messages {
+                        for tool in &mut message.tools {
+                            if tool.ok.is_none() {
+                                tool.ok = Some(false);
+                                tool.output = "paused at step limit".to_string();
+                            }
+                        }
+                    }
+                    self.messages.push(Message {
+                        role: Role::System,
+                        text: format!(
+                            "paused at step limit {limit} · type /continue to resume from the saved context"
+                        ),
+                        reasoning: None,
+                        reasoning_open: false,
+                        tools: Vec::new(),
+                        model: None,
+                        usage: None,
+                    });
+                    self.session_status = "idle".to_string();
+                    self.pending = false;
+                    self.local_pending = false;
+                    self.follow = true;
+                }
                 Some("error") => {
+                    for message in &mut self.messages {
+                        for tool in &mut message.tools {
+                            if tool.ok.is_none() {
+                                tool.ok = Some(false);
+                                tool.output = "failed before completion".to_string();
+                            }
+                        }
+                    }
                     self.messages.push(Message {
                         role: Role::Error,
                         text: data["error"]["message"]
@@ -696,12 +750,28 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
             continue;
         }
         let mut current = String::new();
+        let mut current_len = 0usize;
         for word in raw.split_inclusive(' ') {
-            if current.chars().count() + word.chars().count() > width && !current.is_empty() {
+            let word_len = word.chars().count();
+            if word_len > width {
+                for ch in word.chars() {
+                    if current_len >= width {
+                        lines.push(current.trim_end().to_string());
+                        current.clear();
+                        current_len = 0;
+                    }
+                    current.push(ch);
+                    current_len += 1;
+                }
+                continue;
+            }
+            if current_len + word_len > width && !current.is_empty() {
                 lines.push(current.trim_end().to_string());
-                current = String::new();
+                current.clear();
+                current_len = 0;
             }
             current.push_str(word);
+            current_len += word_len;
         }
         if !current.is_empty() {
             lines.push(current.trim_end().to_string());
@@ -716,6 +786,19 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrap_hard_breaks_an_unbroken_token() {
+        let long = "x".repeat(30);
+        let lines = wrap(&format!("prefix {long} suffix"), 10);
+        assert!(lines.len() >= 4, "lines: {lines:?}");
+        for line in &lines {
+            assert!(
+                line.chars().count() <= 10 || line.trim().is_empty(),
+                "line exceeded width: {line:?}"
+            );
+        }
+    }
 
     #[test]
     fn external_session_rename_updates_active_session_tree_row() {

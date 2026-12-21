@@ -6,11 +6,10 @@
 use std::collections::BTreeSet;
 
 use crate::auth::ApiKey;
-use crate::driver::{ARCEHUB_BASE_URL, VULTR_BASE_URL};
+use crate::driver::VULTR_BASE_URL;
 use crate::error::ProviderError;
 use crate::policy::{ModelCapability, ModelPolicy, ProviderId};
 use crate::transport::{HttpRequest, HttpTransport};
-use crate::xingchi::XINGCHI_BASE_URL;
 
 /// Health of one catalog model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,11 +59,7 @@ impl ProviderCatalog {
     /// invariant violation).
     pub fn builtin() -> Result<Self, ProviderError> {
         let mut entries = Vec::new();
-        for (provider, base_url) in [
-            (ProviderId::Vultr, VULTR_BASE_URL),
-            (ProviderId::ArceHub, ARCEHUB_BASE_URL),
-            (ProviderId::Xingchi, XINGCHI_BASE_URL),
-        ] {
+        for (provider, base_url) in [(ProviderId::Vultr, VULTR_BASE_URL)] {
             let policy = ModelPolicy::builtin(provider.clone())?;
             let mut models = Vec::new();
             for model in policy.allowed_models(ModelCapability::Chat) {
@@ -320,7 +315,7 @@ mod tests {
 
     #[test]
     fn probe_errors_are_sanitized_and_do_not_change_the_allowlist() {
-        let provider = ProviderId::Xingchi;
+        let provider = ProviderId::Vultr;
         let mock = transport(HttpResponse::new(
             403,
             [],
@@ -330,7 +325,7 @@ mod tests {
         let probe = HealthProbe::new(Some(key), mock);
         let policy = ModelPolicy::builtin(provider.clone()).expect("policy");
         let error =
-            block_on(probe.probe(&provider, XINGCHI_BASE_URL, &policy)).expect_err("probe error");
+            block_on(probe.probe(&provider, VULTR_BASE_URL, &policy)).expect_err("probe error");
         assert!(matches!(error, ProviderError::Http { status: 403, .. }));
         assert!(!format!("{error}").contains("probe-key"));
         let allowed = policy

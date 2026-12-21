@@ -6,7 +6,7 @@ and SSE to the daemon: it never owns a second history.
 
 ## `fcode --help`
 
-Verbatim output of `fcode --help` on v1.0.3:
+Verbatim output of `fcode --help` on v1.0.4:
 
 ```text
 fcode: native coding-agent harness
@@ -21,34 +21,41 @@ USAGE:
     fcode acp [--protocol 1|2]   Start the ACP server with the real engine
     fcode mcp <COMMAND>          Manage MCP servers, native presets and bridges
     fcode models                 Show the strict model allowlist
-    fcode providers              Show provider and credential readiness
+    fcode providers [COMMAND]    list, add, keys, test, reload providers
     fcode sessions               List sessions
     fcode memory <COMMAND>       remember, search, list, inspect, prune
-    fcode schedule <COMMAND>     add, list, remove, enable, disable
+    fcode automations <COMMAND>  list, plan, add, run, toggle, remove
+    fcode schedule <COMMAND>     Alias for automations (add, list, remove, enable, disable)
     fcode skills <COMMAND>       Discover or install pinned skills
-    fcode plugins <COMMAND>      Inspect, install, enable, or disable plugins
+    fcode plugins <COMMAND>      list, create, inspect, install, enable, disable, reload, run
+    fcode usage [--json|--otlp]  Show local telemetry & usage summary or export OTLP
+    fcode statusline [OPTIONS]   Render compact Clawd-grade companion statusline
     fcode connectors <COMMAND>   Show one-click connector templates
     fcode workspaces <COMMAND>   Recent, pinned, and remembered workspaces
     fcode tree                   List fcode git worktrees
     fcode bench [--json]         Run reproducible local micro-benchmarks
-    fcode doctor                 Diagnose credentials, daemon, and data dir
-    fcode upgrade                Show the installed version and upgrade channel
+    fcode doctor [--redact]      Diagnose credentials, daemon, and data dir
+    fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
+    fcode update [--check|--yes] Check and verify GitHub Releases updates
     --version, -h, --help
 
 RUN OPTIONS:
     --cwd <PATH>       Workspace (default: current directory)
-    --model <ROUTE>    Provider/model (default: FCODE_MODEL or the first ready route)
-    --json             Machine-readable output
+    --model <ROUTE>    Provider/model (default: FCODE_MODEL or first ready model)
+    --max-steps <N>    Agent step budget per turn (4..512, default 64)
+    --json             Machine-readable final object
+    --output-format <fmt>  text, json, or stream-json (NDJSON events)
 
 SWARM OPTIONS:
     --cwd <PATH>         Workspace (default: current directory)
     --plan-model <ROUTE>  --critic-model <ROUTE>  --worker-model <ROUTE>
     --parallel <1-4>      --no-worktrees
     --json
+```
 
 The default route comes from `FCODE_MODEL`, falling back to the first ready
-provider. `fcode --version` prints the package version (`fcode 1.0.3`).
-```
+provider. `fcode --version` prints the version and baked short git commit SHA
+(`fcode 1.0.4 (commit abc1234)`).
 
 ## Headless runs
 
@@ -58,7 +65,18 @@ fcode run --cwd ~/repo "Fix the failing test"
 
 # machine-readable outcome: sessionId, outcome, reasoning, usage
 fcode run --json "Summarize the architecture in three bullets."
+
+# NDJSON stream: one event per line plus a final outcome object
+fcode run --output-format stream-json "Summarize the architecture in three bullets."
+
+# step budget override: the turn pauses cleanly with a summary at the limit
+fcode run --max-steps 32 "Audit the workspace and report findings"
 ```
+
+`fcode run` exit codes are stable for orchestrators: `0` completed,
+`3` paused at the step budget, `4` provider/backend failure, `130` cancelled,
+`2` malformed daemon response (missing session id), and `1` for other local
+errors.
 
 `fcode run` creates a session, submits one prompt, streams journal events as they
 arrive, and prints the final assistant reasoning and token usage. A failure exits
@@ -141,6 +159,7 @@ lists.
 |---|---|
 | `/help` | searchable key and command help |
 | `/new` | new draft; the session is created on the first message |
+| `/continue` | resume a turn paused at the step budget |
 | `/sessions`, `/tree` | session tree and branches |
 | `/compact`, `/clear` | compact or clear the local transcript |
 | `/model <route>` | switch provider/model (no argument opens the picker) |
@@ -206,8 +225,8 @@ See [Open Standards](./standards.md) for the transport choices.
 ## Language switch
 
 The TUI and desktop run in English or Turkish. `/language` toggles the choice,
-and it persists across sessions; slash commands, status line messages, and
-permission prompts all follow.
+and it persists across sessions; the desktop shell and the main TUI surfaces
+follow, while a small number of low-level daemon diagnostics remain English.
 
 ## Automations
 

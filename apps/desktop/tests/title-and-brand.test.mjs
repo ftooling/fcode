@@ -221,6 +221,34 @@ test("renderBrandLockup has no tool emblem, generic mark, pending bar or f*ccode
   }
 });
 
+test("canonical brand mark helper renders square dark/light images without text fallback", () => {
+  const { renderBrandMarkMarkup } = brandLockupModule;
+  const markup = renderBrandMarkMarkup(52);
+  assert.match(markup, /data-brand="product-mark"/);
+  assert.match(markup, /data-brand="product-mark-light"/);
+  assert.match(markup, /width="52"/);
+  assert.match(markup, /height="52"/);
+  assert.match(markup, /fcode-mark\.svg/);
+  assert.match(markup, /fcode-mark-light\.svg/);
+  assert.doesNotMatch(markup, />f</, "must never fall back to a bare letter logo");
+});
+
+test("Settings About uses the canonical logo and wordmark, not a text badge", () => {
+  const source = readSrc("src/components/settings-view.ts");
+  assert.doesNotMatch(source, /class="about-badge"[^>]*>\s*f\s*</);
+  assert.match(source, /renderBrandMarkMarkup\(52\)/);
+  assert.match(source, /renderWordmarkMarkup\(\)/);
+  assert.match(source, /data-wordmark="about"/);
+  assert.match(source, /data-license-badge="1"/);
+  assert.match(source, /external-icon/);
+});
+
+test("cleanSessionTitle strips stray markdown markers from legacy and new titles", () => {
+  assert.equal(formatModule.cleanSessionTitle("`Fix store panic`"), "Fix store panic");
+  assert.equal(formatModule.cleanSessionTitle("**Task** _one_ ~x~"), "Task one x");
+  assert.equal(formatModule.cleanSessionTitle("desktop · `Fix auth`"), "Fix auth");
+});
+
 test("shared brand copy defines the wordmark contract without the double-c typo", () => {
   const shared = JSON.parse(readSrc("../../shared/brand-copy.json"));
   assert.deepEqual(shared.wordmark, {

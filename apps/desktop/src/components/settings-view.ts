@@ -5,6 +5,7 @@ import { getLocale, t } from "../i18n";
 import { escapeHtml } from "../lib/format";
 import { THEME_OPTIONS } from "../lib/themes";
 import type { McpServer, SettingsSection, UiState } from "../state/types";
+import { renderBrandMarkMarkup, renderWordmarkMarkup, WORDMARK } from "./brand-lockup";
 import { renderPluginsSection, renderSkillsSection } from "./plugins-view";
 import { renderAutomationsPage } from "./automations";
 import { renderTelemetryDashboardMarkup } from "./telemetry-dashboard";
@@ -61,6 +62,18 @@ const ROLE_KEYS = ["planner", "coder", "reviewer", "fast"] as const;
 function tabLabel(key: string): string {
   if (key === "updates") return t("updater.title");
   return t(`settings.tab.${key}`);
+}
+
+/** Distinct labels for Settings sections that also exist as top-level views. */
+function hubNavLabel(key: string): string {
+  const distinct: Record<string, string> = {
+    models: t("settings.hubNav.models"),
+    mcp: t("settings.hubNav.mcp"),
+    plugins: t("settings.hubNav.plugins"),
+    automations: t("settings.hubNav.automations"),
+    telemetry: t("settings.privacyTitle"),
+  };
+  return distinct[key] ?? tabLabel(key);
 }
 
 function asArray(value: unknown): any[] {
@@ -357,7 +370,8 @@ export function renderSettingsPanel(state: UiState): string {
   </div>`;
 }
 
-function hubGeneral(locale: "en" | "tr"): string {
+function hubGeneral(locale: "en" | "tr", state: UiState): string {
+  const maxSteps = Number.isFinite(state.maxAgentSteps) ? state.maxAgentSteps : 64;
   return `<div class="hub-section" data-settings-section="general">
     <h2>${escapeHtml(tabLabel("general"))}</h2>
     <div class="hub-block settings-card">
@@ -367,6 +381,11 @@ function hubGeneral(locale: "en" | "tr"): string {
         <button type="button" data-set-locale="tr" class="ghost-button ${locale === "tr" ? "active" : ""}" ${MIN}>${escapeHtml(t("settings.language.tr"))}</button>
       </div>
       <p class="hint">${escapeHtml(t("settings.generalHint"))}</p>
+    </div>
+    <div class="hub-block settings-card">
+      <h3><label for="settings-max-steps">${escapeHtml(t("settings.maxSteps"))}</label></h3>
+      <input id="settings-max-steps" type="number" min="4" max="512" step="1" data-setting="max_agent_steps" value="${escapeHtml(String(maxSteps))}" ${MIN}>
+      <p class="hint">${escapeHtml(t("settings.maxStepsHint"))}</p>
     </div>
   </div>`;
 }
@@ -546,7 +565,7 @@ export function renderModelsPage(state: UiState): string {
   return `<div class="settings-page models-page">
     <div class="models-page-head">
       <div>
-        <h2>${escapeHtml(tabLabel("models"))}</h2>
+        <h2>${escapeHtml(t("settings.modelsPageTitle"))}</h2>
         <p class="hint">${escapeHtml(t("models.pageSubtitle"))}</p>
       </div>
     </div>
@@ -667,11 +686,16 @@ function hubAbout(state: UiState): string {
   const docs = "https://ftooling.dev/fcode/getting-started";
   const repo = "https://github.com/ftooling/fcode";
   const privacy = "https://ftooling.dev/fcode/privacy";
-  const license = "https://github.com/ftooling/fcode/blob/main/LICENSE";
+  const external = `<span class="external-icon" aria-hidden="true">↗</span>`;
   return `<div class="hub-section" data-settings-section="about">
     <div class="about-hero settings-card">
-      <div class="about-badge" aria-hidden="true">f</div>
-      <div>
+      <div class="about-brand-mark" data-brand-slot="about">${renderBrandMarkMarkup(52)}</div>
+      <div class="about-hero-copy">
+        <div class="about-wordmark-row">
+          <span class="about-wordmark wordmark" data-wordmark="about" data-formal="${escapeHtml(WORDMARK.formal)}" data-playful="${escapeHtml(WORDMARK.playful)}" role="button" tabindex="0" aria-pressed="false" aria-label="${escapeHtml(WORDMARK.formal)}">${renderWordmarkMarkup()}</span>
+          <span class="about-alias">${escapeHtml(WORDMARK.playful)}</span>
+          <span class="badge ready about-version-badge">${escapeHtml(version)}</span>
+        </div>
         <h2>${escapeHtml(t("settings.aboutFcode", { version }))}</h2>
         <p class="hint">${escapeHtml(t("settings.aboutBody"))}</p>
         <p class="hint">${escapeHtml(t("settings.aboutTagline"))}</p>
@@ -680,22 +704,26 @@ function hubAbout(state: UiState): string {
     </div>
     <dl class="about-facts settings-card">
       <div><dt>${escapeHtml(t("settings.aboutVersion"))}</dt><dd><code>${escapeHtml(version)}</code></dd></div>
-      <div><dt>${escapeHtml(t("settings.aboutCommit"))}</dt><dd><code>${escapeHtml(String(info.commit ?? "dev"))}</code></dd></div>
+      <div><dt>${escapeHtml(t("settings.aboutCommit"))}</dt><dd><code>${escapeHtml(String(info.commit ?? "unknown"))}</code></dd></div>
       <div><dt>${escapeHtml(t("settings.aboutTarget"))}</dt><dd><code>${escapeHtml(String(info.target ?? "unknown"))}</code></dd></div>
       <div><dt>${escapeHtml(t("settings.aboutOsArch"))}</dt><dd><code>${escapeHtml(`${String(info.os ?? "unknown")} / ${String(info.arch ?? "unknown")}`)}</code></dd></div>
       <div><dt>${escapeHtml(t("settings.aboutRuntime"))}</dt><dd><code>${escapeHtml(`${String(info.runtime ?? "unknown")}${info.tauri ? ` / ${info.tauri}` : ""}`)}</code></dd></div>
       <div><dt>${escapeHtml(t("settings.aboutDaemon"))}</dt><dd><code>${escapeHtml(String(info.daemon ?? "fcode-daemon"))}</code></dd></div>
+      <div class="about-fact-static"><dt>${escapeHtml(t("settings.aboutLicenseLabel"))}</dt><dd><span class="badge license-badge" data-license-badge="1">${escapeHtml(t("settings.aboutLicenseValue"))}</span></dd></div>
     </dl>
-    <div class="about-link-grid settings-card">
-      <a href="${website}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutWebsite"))}</a>
-      <a href="${repo}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutRepository"))}</a>
-      <a href="${docs}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutDocumentation"))}</a>
-      <button type="button" class="link-button" data-action="about-release-notes" ${MIN}>${escapeHtml(t("settings.aboutReleaseNotes"))}</button>
-      <button type="button" class="link-button" data-action="about-report-bug" ${MIN}>${escapeHtml(t("settings.aboutReportBug"))}</button>
-      <a href="${privacy}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutPrivacy"))}</a>
-      <a href="${license}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutLicense"))}</a>
-      <button type="button" class="link-button" data-action="about-check-updates" ${MIN}>${escapeHtml(t("settings.aboutCheckUpdates"))}</button>
-    </div>
+    <section class="about-links settings-card" aria-label="${escapeHtml(t("settings.aboutLinksTitle"))}">
+      <h3>${escapeHtml(t("settings.aboutLinksTitle"))}</h3>
+      <div class="about-link-grid">
+        <a href="${website}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutWebsite"))}${external}</a>
+        <a href="${repo}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutRepository"))}${external}</a>
+        <a href="${docs}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutDocumentation"))}${external}</a>
+        <a href="${privacy}" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutPrivacy"))}${external}</a>
+        <a href="https://github.com/ftooling/fcode/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" data-external-link="1">${escapeHtml(t("settings.aboutLicenseLink"))}${external}</a>
+        <button type="button" class="link-button" data-action="about-release-notes" ${MIN}>${escapeHtml(t("settings.aboutReleaseNotes"))}</button>
+        <button type="button" class="link-button" data-action="about-report-bug" ${MIN}>${escapeHtml(t("settings.aboutReportBug"))}</button>
+        <button type="button" class="link-button" data-action="about-check-updates" ${MIN}>${escapeHtml(t("settings.aboutCheckUpdates"))}</button>
+      </div>
+    </section>
   </div>`;
 }
 
@@ -739,7 +767,7 @@ function renderHubSection(section: SettingsSection, state: UiState, locale: "en"
       return hubAbout(state);
     case "general":
     default:
-      return hubGeneral(locale);
+      return hubGeneral(locale, state);
   }
 }
 
@@ -748,7 +776,7 @@ export function renderSettingsHubModal(state: UiState): string {
   const section = String(s.settingsSection ?? "general") as SettingsSection;
   const locale = getLocale();
   const nav = HUB_NAV.map((key) => {
-    const label = key === "telemetry" ? t("settings.privacyTitle") : tabLabel(key);
+    const label = hubNavLabel(key);
     return `<button type="button" class="hub-nav-item ${String(section) === key ? "active" : ""}" data-settings="${key}"${String(section) === key ? ' aria-current="page"' : ""} ${MIN}>${escapeHtml(label)}</button>`;
   }).join("");
 
@@ -769,7 +797,7 @@ export function renderSettingsPage(state: UiState): string {
   const section = String(s.settingsSection ?? "general") as SettingsSection;
   const locale = getLocale();
   const nav = HUB_NAV.map((key) => {
-    const label = key === "telemetry" ? t("settings.privacyTitle") : tabLabel(key);
+    const label = hubNavLabel(key);
     return `<button type="button" class="hub-nav-item ${String(section) === key ? "active" : ""}" data-settings="${key}"${String(section) === key ? ' aria-current="page"' : ""} ${MIN}>${escapeHtml(label)}</button>`;
   }).join("");
 

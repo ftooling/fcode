@@ -8,6 +8,7 @@
 //! mounting of the returned overlay element.
 
 import { apiGet, apiPatch, apiPost } from "../api/client";
+import { renderBrandMarkMarkup } from "./brand-lockup";
 import { t, type Locale } from "../i18n";
 import { escapeHtml, type Json } from "../lib/format";
 import { persistLocale, state } from "../state/store";
@@ -97,7 +98,7 @@ export function renderOnboardingModal(opts: OnboardingOptions): HTMLElement {
 
   const header = (): string =>
     `<header class="onboarding-header">
-      <div class="onboarding-brand">fcode <span>v${escapeHtml(state.version || "1.0.3")}</span></div>
+      <div class="onboarding-brand"><span class="onboarding-brand-mark" data-brand-slot="onboarding">${renderBrandMarkMarkup(24)}</span> fcode <span>v${escapeHtml(state.version || "1.0.4")}</span></div>
       <h2>${escapeHtml(step === 1 ? t("onboarding.title") : step === 2 ? t("onboarding.heading.connect") : step === 3 ? t("onboarding.heading.privacy") : t("onboarding.heading.tools"))}</h2>
       <p>${escapeHtml(
         step === 1

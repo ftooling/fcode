@@ -75,6 +75,10 @@ pub struct PromptBody {
     /// size are validated; invalid attachments return `400 Bad Request`.
     #[serde(default)]
     pub images: Vec<PromptImageBody>,
+    /// Optional per-turn override for the agent step budget.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub max_steps: Option<u32>,
 }
 
 /// Cancel request body.
@@ -165,10 +169,18 @@ type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
 
 fn api_error(error: &CoreError) -> (StatusCode, Json<ApiError>) {
     let status = match error {
-        CoreError::SessionNotFound(_) => StatusCode::NOT_FOUND,
-        CoreError::SessionBusy(_) | CoreError::SessionClosed(_) => StatusCode::CONFLICT,
+        CoreError::Store(fcode_memory::MemoryError::SessionNotFound(_))
+        | CoreError::SessionNotFound(_) => StatusCode::NOT_FOUND,
+        CoreError::Store(fcode_memory::MemoryError::EventConflict(_))
+        | CoreError::SessionBusy(_)
+        | CoreError::SessionClosed(_)
+        | CoreError::DuplicateTurn(_) => StatusCode::CONFLICT,
         CoreError::InvalidRequest(_) | CoreError::Workspace(_) => StatusCode::BAD_REQUEST,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
+        CoreError::EventTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        CoreError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
+        CoreError::TimedOut(_) => StatusCode::GATEWAY_TIMEOUT,
+        CoreError::Backend(_) => StatusCode::BAD_GATEWAY,
+        CoreError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (
         status,
@@ -472,7 +484,13 @@ async fn submit_prompt(
     // 400 Bad Request through `api_error`.
     let outcome = state
         .engine
-        .submit_prompt_with_images(id, TurnId::new(), body.text, images)
+        .submit_prompt_with_images_and_limit(
+            id,
+            TurnId::new(),
+            body.text,
+            images,
+            body.max_steps.map(|value| value as usize),
+        )
         .await
         .map_err(|e| api_error(&e))?;
     Ok(Json(json!({
@@ -480,7 +498,10 @@ async fn submit_prompt(
         "stop": match outcome.stop {
             fcode_core::TurnStop::Completed => "completed",
             fcode_core::TurnStop::Cancelled => "cancelled",
+            fcode_core::TurnStop::Paused => "paused",
         },
+        "pauseReason": outcome.pause_reason,
+        "stepLimit": outcome.step_limit,
         "assistantText": outcome.assistant_text,
     })))
 }
@@ -871,8 +892,8 @@ mod tests {
             .unwrap_or_else(|error| panic!("invalid JSON ({status}): {error}"))
     }
 
-    /// Полный цикл через HTTP: PATCH меняет заголовок сессии, DELETE удаляет
-    /// её вместе с событиями и проекциями поиска.
+    /// Full HTTP round trip: PATCH renames the session title, DELETE removes
+    /// the session together with its events and search projections.
     #[tokio::test]
     async fn session_rename_and_delete_round_trip() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -919,5 +940,30 @@ mod tests {
         assert_eq!(deleted["deleted"], json!(true));
         let listed = call_json(app, "GET", "/api/v1/sessions", None).await;
         assert!(listed["sessions"].as_array().expect("sessions").is_empty());
+    }
+
+    #[test]
+    fn api_error_maps_controlled_stop_conditions_to_clean_statuses() {
+        let (status, Json(error)) = api_error(&CoreError::RateLimited("slow down".into()));
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error.code, "RateLimited");
+
+        let (status, _) = api_error(&CoreError::TimedOut("deadline".into()));
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+
+        let (status, _) = api_error(&CoreError::Backend("provider unavailable".into()));
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+        let (status, _) = api_error(&CoreError::InvalidRequest("bad".into()));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = api_error(&CoreError::Store(
+            fcode_memory::MemoryError::SessionNotFound("missing".into()),
+        ));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = api_error(&CoreError::Store(fcode_memory::MemoryError::EventConflict(
+            "seq".into(),
+        )));
+        assert_eq!(status, StatusCode::CONFLICT);
     }
 }

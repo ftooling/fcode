@@ -847,6 +847,14 @@ export function bindModalInteractions(ctx: {
           ctx.toast(t("toast.settingsSaved"));
         }
         openSettingsHubDialog();
+      } else if (target.matches("[data-setting='max_agent_steps']")) {
+        const parsed = Number.parseInt((target as HTMLInputElement).value, 10);
+        const value = Number.isFinite(parsed) ? Math.max(4, Math.min(512, parsed)) : 64;
+        state.maxAgentSteps = value;
+        const saved = await patchSettings({ max_agent_steps: value });
+        if (saved) ctx.toast(t("toast.settingsSaved"));
+        ctx.renderAll();
+        if (state.settingsHubOpen) openSettingsHubDialog();
       } else if (target.matches("[data-setting='swarm_auto_routing']")) {
         const checked = (target as HTMLInputElement).checked;
         state.orchestratorMode = checked ? "auto" : "manual";

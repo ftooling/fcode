@@ -31,6 +31,15 @@ let toastTimer = 0;
 let inspectorReturnFocus: HTMLElement | null = null;
 let drawerSignature = "";
 const extractedText = new WeakMap<object, string>();
+const renderedHtml = new WeakMap<Element, string>();
+
+/** Replace innerHTML only when the markup changed so polling never resets hover or focus. */
+function setHtmlIfChanged(element: Element | null, html: string): void {
+  if (!element) return;
+  if (renderedHtml.get(element) === html) return;
+  renderedHtml.set(element, html);
+  element.innerHTML = html;
+}
 
 export function $<T extends HTMLElement = HTMLElement>(selector: string): T {
   const element = document.querySelector<T>(selector);
@@ -104,7 +113,7 @@ export function applyLocaleToChrome(): void {
   if (brandTag) brandTag.textContent = t("brand.tagline");
   const labels: Array<[string, string]> = [
     ["#side-tabs [data-tab='sessions']", t("nav.sessions")], ["#side-tabs [data-tab='schedules']", t("nav.automations")],
-    ["#side-tabs [data-tab='mcp']", t("settings.tab.mcp")], ["#side-tabs [data-tab='plugins']", t("nav.pluginsSkills")],
+    ["#side-tabs [data-tab='mcp']", t("settings.tab.mcp")], ["#side-tabs [data-tab='plugins']", t("nav.extensions")],
     ["#side-tabs [data-tab='models']", t("settings.tab.models")], ["#side-tabs [data-tab='memory']", t("nav.memory")],
     ["#side-tabs [data-tab='settings']", t("nav.settings")], ["#side-tabs [data-action='search']", t("nav.search")],
     [".tree-header span", t("sidebar.projects")], ["#tree-open", t("sidebar.openFolder")],
@@ -546,13 +555,13 @@ export function renderChat(): void {
   const attHtml = renderAttachmentsMarkup(state);
   const attEl = $("#attachments");
   attEl.hidden = !attHtml;
-  attEl.innerHTML = attHtml;
+  setHtmlIfChanged(attEl, attHtml);
   const queueHtml = renderQueueMarkup(state);
   const queueEl = $("#queue-slot");
   queueEl.hidden = !queueHtml;
-  queueEl.innerHTML = queueHtml;
-  $("#approval-slot").innerHTML = approvalMarkup(state.approval, state.approvalInspect);
-  $("#project-tree").innerHTML = projectTreeMarkup(state, collapsedProjects);
+  setHtmlIfChanged(queueEl, queueHtml);
+  setHtmlIfChanged(q("#approval-slot"), approvalMarkup(state.approval, state.approvalInspect));
+  setHtmlIfChanged(q("#project-tree"), projectTreeMarkup(state, collapsedProjects));
   const activity = activityForState();
   state.activity = activity;
   document.body.classList.toggle("light", resolvedTheme() === "light");

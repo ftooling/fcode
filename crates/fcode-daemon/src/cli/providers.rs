@@ -167,7 +167,7 @@ pub(super) fn cmd_provider_add(args: Vec<String>) -> Result<(), String> {
         || !id.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
         })
-        || matches!(id.as_str(), "vultr" | "arcehub" | "xingchi")
+        || id == "vultr"
     {
         return Err(
             "provider id must be lowercase [a-z0-9_-] and must not shadow a built-in".to_string(),

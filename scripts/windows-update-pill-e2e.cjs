@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 //
-// Live WebView2 CDP verification for the upgraded v1.0.3 Windows app:
+// Live WebView2 CDP verification for the upgraded v1.0.4 Windows app:
 // project hover actions stay inside the row/sidebar, first-click Model and
 // Environment popovers stay inside the viewport, @ mentions scroll, and the
 // top-right update pill detects, downloads, and SHA-256 verifies mock v1.0.4.
@@ -10,7 +10,7 @@ const { chromium } = require("playwright-core");
 
 const expectVersion = process.env.FCODE_E2E_UPDATE_EXPECT || "";
 const cdpUrl = process.env.FCODE_E2E_CDP_URL || "http://127.0.0.1:9222";
-const shot = process.env.FCODE_E2E_SHOT || "C:/fcode-runtime/screenshots/desktop-v1.0.3-update.png";
+const shot = process.env.FCODE_E2E_SHOT || "C:/fcode-runtime/screenshots/desktop-v1.0.4-update.png";
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);

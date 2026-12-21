@@ -152,14 +152,14 @@ Coder and tester sessions may write, inside their own worktree.
 - Without worktrees the effective worker concurrency is forced to 1.
 - A Tokio semaphore gates worker execution; provider governors remain the outer
   rate limit, so swarm concurrency never bypasses them.
-- `max_tasks` caps plan size; `MAX_AGENT_STEPS = 16` caps each worker's internal
-  tool loop.
+- `max_tasks` caps plan size; the agent step budget (default 64, range 4..512)
+  caps each worker's internal tool loop.
 
 | Situation | Suggested `max_parallel` |
 |---|---|
-| Rate-limited providers on one machine | 1–2 |
+| Rate-limited providers on one machine | 1-2 |
 | Independent read-only research | 2 |
-| Multiple write workers in one repository | 1–2 (worktrees isolate them) |
+| Multiple write workers in one repository | 1-2 (worktrees isolate them) |
 | `--no-worktrees` shared workspace | 1 (parallel writes are forced serial) |
 
 ## Starting a run

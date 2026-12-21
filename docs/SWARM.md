@@ -1,6 +1,6 @@
 # fcode Swarm
 
-Status: v1.0.3. Implementation: `crates/fcode-swarm`, `crates/fcode-daemon/src/swarm_runtime.rs`, `crates/fcode-daemon/src/api_extra.rs`.
+Status: v1.0.4. Implementation: `crates/fcode-swarm`, `crates/fcode-daemon/src/swarm_runtime.rs`, `crates/fcode-daemon/src/api_extra.rs`.
 
 ---
 
@@ -181,9 +181,9 @@ Recommended settings:
 
 | Situation | `max_parallel` |
 |---|---|
-| Free-tier providers / one machine | 1–2 |
+| Free-tier providers / one machine | 1-2 |
 | Independent read-only research | 2 |
-| Multiple write workers in one repo | 1–2 (worktrees still isolate) |
+| Multiple write workers in one repo | 1-2 (worktrees still isolate) |
 | `--no-worktrees` shared workspace | 1 (parallel writes are forced serial) |
 
 ---

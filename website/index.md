@@ -32,7 +32,7 @@ features:
 
 ## Install
 
-Installers and checksums for v1.0.3 are published on the
+Installers and checksums for v1.0.4 are published on the
 [GitHub releases page](https://github.com/ftooling/fcode/releases). The install
 scripts fetch a release and verify `SHA256SUMS.txt` before touching your `PATH`.
 
@@ -42,7 +42,7 @@ scripts fetch a release and verify `SHA256SUMS.txt` before touching your `PATH`.
 # scripts/install.ps1: release channel
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 
-# options: -Version 1.0.3  -InstallDir <path>  -NoPath
+# options: -Version 1.0.4  -InstallDir <path>  -NoPath
 # default install dir: %LOCALAPPDATA%\fcode\bin
 ```
 
@@ -50,13 +50,13 @@ irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | 
 # scripts/install.sh: release channel
 curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
 
-# options: FCODE_VERSION=1.0.3  FCODE_PREFIX=~/.local  FCODE_NO_PATH=1
+# options: FCODE_VERSION=1.0.4  FCODE_PREFIX=~/.local  FCODE_NO_PATH=1
 # installs fcode, fcode-daemon, fcode-tui, fcode-mcp and verifies SHA256SUMS.txt
 ```
 
 ```text [Desktop · NSIS]
 # Windows installer produced by `just desktop-win`
-fcode_1.0.3_x64-setup.exe
+fcode_1.0.4_x64-setup.exe
 
 # Bundles the desktop app plus fcode, fcode-daemon, fcode-tui, and fcode-mcp.
 # Requires the WebView2 runtime.

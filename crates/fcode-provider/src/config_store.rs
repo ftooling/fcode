@@ -154,6 +154,10 @@ fn default_theme() -> String {
     "dark".to_string()
 }
 
+fn default_max_agent_steps() -> u32 {
+    64
+}
+
 /// One API key entry for a stored provider, with rotation metadata.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct StoredKeyEntry {
@@ -301,6 +305,10 @@ pub struct GlobalSettings {
     /// Global swarm role label → model identifier.
     #[serde(default)]
     pub swarm_role_overrides: BTreeMap<String, String>,
+    /// Maximum inference/tool rounds per foreground turn before a graceful
+    /// wrap-up pause. Clamped to 4..=512 by the engine.
+    #[serde(default = "default_max_agent_steps")]
+    pub max_agent_steps: u32,
 }
 
 impl Default for GlobalSettings {
@@ -318,6 +326,7 @@ impl Default for GlobalSettings {
             swarm_auto_routing: default_true(),
             default_model: None,
             swarm_role_overrides: BTreeMap::new(),
+            max_agent_steps: default_max_agent_steps(),
         }
     }
 }
