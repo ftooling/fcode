@@ -342,7 +342,7 @@ default_model = "win-stub/win-model"
   }
   if (-not $cdp) {
     $desktopErrText = Get-Content $deskErr -Raw -ErrorAction SilentlyContinue
-    Fail "WebView2 CDP did not start within 25s on $cdpBase: $desktopErrText"
+    Fail "WebView2 CDP did not start within 25s on ${cdpBase}: $desktopErrText"
   }
 
   $smokeRes = Invoke-BoundedProcess `

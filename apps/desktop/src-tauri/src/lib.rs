@@ -457,7 +457,7 @@ fn workspace_info(state: State<'_, DesktopState>) -> Result<String, String> {
         .map_err(|error| error.to_string())?
         .clone();
     Ok(json!({
-        "cwd": fcode_protocol::normalize_display_path(&workspace.display().to_string()),
+        "cwd": workspace.display().to_string(),
         "branch": detect_branch(&workspace),
         "daemon": DAEMON_URL,
         "version": env!("CARGO_PKG_VERSION"),
@@ -476,7 +476,7 @@ fn set_workspace(state: State<'_, DesktopState>, path: String) -> Result<String,
     *state.workspace.lock().map_err(|error| error.to_string())? = path.clone();
     remember_workspace(&path);
     Ok(json!({
-        "cwd": fcode_protocol::normalize_display_path(&path.display().to_string()),
+        "cwd": path.display().to_string(),
         "branch": detect_branch(&path)
     }).to_string())
 }
@@ -613,9 +613,7 @@ fn create_worktree_at(repository: String, branch: String, path: String) -> Resul
             stderr.chars().take(400).collect::<String>()
         ));
     }
-    Ok(fcode_protocol::normalize_display_path(
-        &destination.display().to_string(),
-    ))
+    Ok(destination.display().to_string())
 }
 
 #[tauri::command]

@@ -181,14 +181,13 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
     if (tab === "plugins") {
       await page.locator("[data-plugins-tab='skills']").click();
       await page.locator("[data-plugins-section='skills']").waitFor({ state: "visible", timeout: 5000 });
-      const skillsText = await page.locator("[data-plugins-section='skills']").innerText();
-      if (!skillsText.includes("swarm")) throw new Error("skills tab missing built-in swarm");
+      await waitUntil(async () => (await page.locator("[data-plugins-section='skills']").innerText()).includes("swarm"), "skills tab built-in swarm", 10_000);
     }
     if (tab === "mcp") {
-      const mcpText = await page.locator(selector).innerText();
-      for (const preset of ["fcode-filesystem", "fcode-git", "fcode-memory"]) {
-        if (!mcpText.includes(preset)) throw new Error(`MCP page missing preset ${preset}`);
-      }
+      await waitUntil(async () => {
+        const mcpText = await page.locator(selector).innerText();
+        return ["fcode-filesystem", "fcode-git", "fcode-memory"].every((preset) => mcpText.includes(preset));
+      }, "MCP page presets", 10_000);
     }
   }
   await page.locator("#side-tabs [data-tab='sessions']").click();
