@@ -53,9 +53,17 @@ What the server exposes:
 - The stdio transport writes protocol frames only: no log noise on stdout.
 
 ::: warning Server and validated client
-v1.0.5 ships the MCP **server**, remote MCP client support over HTTPS endpoints
-that pass same-origin and private-address validation, the schema lock, the SSRF
-guard, and the management commands (`mcp add`, `toggle`, `inspect`, `remove`,
+v1.0.5 ships the MCP **server** over stdio and a real external MCP **client**
+with stdio, Streamable HTTP, and SSE transports. Sessions connect static
+`mcp.json` servers plus host-injected per-session `mcp_servers`; tools are
+namespaced `mcp__<server>__<tool>`. Stdio servers require `trust_mcp=true` or
+`trusted=true` in `approval-required` runtime mode. Remote endpoints must use
+HTTPS (explicit loopback HTTP/HTTPS servers are allowed) with same-origin
+validation, DNS pinning, and rejection of private and IMDS addresses. Static
+`mcp.json` connection failures are logged and skipped; host-injected ephemeral
+connect failures fail session creation cleanly, and sessions tear down all
+clients on end or delete. The crate also keeps the schema lock, the SSRF guard,
+and the management commands (`mcp add`, `toggle`, `inspect`, `remove`,
 `add-connector`).
 :::
 

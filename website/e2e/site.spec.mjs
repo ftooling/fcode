@@ -44,9 +44,9 @@ async function brokenImages(page) {
 }
 
 
-test("brand wordmark rests on fcode, reveals f*ckcode with zero layout shift and no typo", async ({ page }) => {
+test("brand wordmark rests on fcode, reveals f*ckcode with zero layout shift and navigates to /fcode/", async ({ page }) => {
   const tracker = trackPage(page);
-  await page.goto(BASE, { waitUntil: "networkidle" });
+  await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
   const wordmark = page.locator(".brand-wordmark");
   await expect(wordmark).toBeVisible();
   await expect(wordmark).toHaveAttribute("aria-label", "fcode");
@@ -55,19 +55,109 @@ test("brand wordmark rests on fcode, reveals f*ckcode with zero layout shift and
   expect(await page.content()).not.toContain("f*ccode");
   expect(await page.locator("body").innerText()).not.toContain("f*ccode");
 
+  // The navbar title anchor owns navigation to /fcode/.
+  const titleLink = page.locator(".VPNavBarTitle .title");
+  await expect(titleLink).toHaveAttribute("href", /\/fcode\/$/);
+
   const beforeBox = await wordmark.boundingBox();
   const beforeScroll = await page.evaluate(() => document.documentElement.scrollWidth);
   await wordmark.hover();
   await expect(wordmark.locator(".wordmark-playful")).toHaveCSS("opacity", "1");
   const hoverBox = await wordmark.boundingBox();
   expect(Math.abs((hoverBox?.width ?? 0) - (beforeBox?.width ?? 0))).toBeLessThanOrEqual(0.5);
-  await wordmark.click();
-  await expect(wordmark).toHaveClass(/is-revealed/);
-  await expect(wordmark.locator(".wordmark-playful")).toHaveCSS("opacity", "1");
-  const afterBox = await wordmark.boundingBox();
-  expect(Math.abs((afterBox?.width ?? 0) - (beforeBox?.width ?? 0))).toBeLessThanOrEqual(0.5);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(beforeScroll);
   await expectNoOverflow(page, "wordmark reveal");
+
+  await page.mouse.move(0, 0);
+  await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
+  for (let i = 0; i < 12; i += 1) {
+    await page.keyboard.press("Tab");
+    if (await page.evaluate(() => document.activeElement?.classList.contains("title"))) break;
+  }
+  expect(await page.evaluate(() => document.activeElement?.classList.contains("title"))).toBe(true);
+  await expect(wordmark.locator(".wordmark-playful")).toHaveCSS("opacity", "1");
+  const focusBox = await wordmark.boundingBox();
+  expect(Math.abs((focusBox?.width ?? 0) - (beforeBox?.width ?? 0))).toBeLessThanOrEqual(0.5);
+
+  await titleLink.click();
+  await expect(page).toHaveURL(/^http:\/\/127\.0\.0\.1:4174\/fcode\/$/);
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+});
+
+test("navbar links back to ftooling.dev and docs render canonical brand tokens and v1.0.5", async ({ page, request }) => {
+  const tracker = trackPage(page);
+  await page.goto(BASE, { waitUntil: "networkidle" });
+  const backlink = page.locator(".VPNavBar a[href='https://ftooling.dev'], .VPNavBar a[href='https://ftooling.dev/']");
+  await expect(backlink).toBeVisible();
+  await expect(backlink).toContainText("ftooling.dev");
+  await expect(page.locator(".VPNavBarMenuLink", { hasText: "v1.0.5" })).toBeVisible();
+  await expect(page.locator("html")).toHaveClass(/dark/);
+
+  const brandTokens = await page.evaluate(async () => {
+    const css = [...document.styleSheets]
+      .flatMap((sheet) => {
+        try {
+          return [...sheet.cssRules].map((rule) => rule.cssText);
+        } catch {
+          return [];
+        }
+      })
+      .join("\n")
+      .toLowerCase();
+    const backlink = document.querySelector(".VPNavBar a[href^='https://ftooling.dev']");
+    const logo = document.querySelector(".VPNavBarTitle .logo");
+    await document.fonts.ready;
+    const archivo = await document.fonts.load('16px "Archivo"', "fcode");
+    const plex = await document.fonts.load('14px "IBM Plex Mono"', "fcode");
+    return {
+      css,
+      bodyFont: getComputedStyle(document.body).fontFamily,
+      bg: getComputedStyle(document.body).backgroundColor,
+      color: getComputedStyle(document.body).color,
+      backlinkInk: backlink ? getComputedStyle(backlink).color : "",
+      logoSrc: logo ? logo.getAttribute("src") || "" : "",
+      archivoLoaded: archivo.length,
+      plexLoaded: plex.length,
+    };
+  });
+  expect(brandTokens.css).not.toContain("#58c4dc");
+  expect(brandTokens.css).not.toContain("#0f7f96");
+  expect(brandTokens.css).not.toContain("fonts.googleapis.com");
+  expect(brandTokens.css).not.toContain("cascadia");
+  expect(brandTokens.css).toContain("archivo");
+  expect(brandTokens.css).toContain("ibm plex mono");
+  expect(brandTokens.bodyFont).toContain("Archivo");
+  expect(brandTokens.bg).toBe("rgb(9, 13, 18)");
+  expect(brandTokens.color).toBe("rgb(244, 245, 247)");
+  expect(brandTokens.backlinkInk).toBe("rgb(255, 107, 112)");
+  expect(brandTokens.logoSrc).toContain("/fcode/fcode-mark-on-dark.svg");
+  expect(brandTokens.archivoLoaded).toBeGreaterThan(0);
+  expect(brandTokens.plexLoaded).toBeGreaterThan(0);
+
+  const mascot = await request.get(`${BASE}fcode-mascot.svg`);
+  expect(mascot.status()).toBeLessThan(400);
+  expect((await mascot.text()).toLowerCase()).not.toContain("#58c4dc");
+
+  await page.locator(".VPSwitchAppearance").click();
+  await expect(page.locator("html")).not.toHaveClass(/dark/);
+  const lightTokens = await page.evaluate(() => {
+    const backlink = document.querySelector(".VPNavBar a[href^='https://ftooling.dev']");
+    return {
+      bg: getComputedStyle(document.body).backgroundColor,
+      color: getComputedStyle(document.body).color,
+      backlinkInk: backlink ? getComputedStyle(backlink).color : "",
+    };
+  });
+  expect(lightTokens.bg).toBe("rgb(244, 245, 247)");
+  expect(lightTokens.color).toBe("rgb(18, 21, 28)");
+  expect(lightTokens.backlinkInk).toBe("rgb(196, 43, 51)");
+
+  for (const path of ["", "getting-started", "standards"]) {
+    await page.goto(path ? `${BASE}${path}` : BASE, { waitUntil: "networkidle" });
+    await expect(page.locator("body")).toContainText("v1.0.5");
+  }
+  await expect(page.locator("h1").first()).toContainText("Open Standards");
   expect(tracker.errors, "console errors").toEqual([]);
   expect(tracker.badResponses, "HTTP failures").toEqual([]);
 });

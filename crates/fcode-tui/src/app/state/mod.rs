@@ -99,6 +99,8 @@ pub struct AppState {
     pub memory: Vec<String>,
     /// MCP rows.
     pub mcp: Vec<String>,
+    /// Live connected MCP servers and tools for the active session.
+    pub session_mcp: Option<Value>,
     /// Active UI locale (`en` default, `tr` supported).
     pub locale: Locale,
     /// Cached lines for `/automations` overlay.
@@ -198,6 +200,7 @@ impl Default for AppState {
             animation: AnimationState::default(),
             memory: Vec::new(),
             mcp: Vec::new(),
+            session_mcp: None,
             locale: initial_locale,
             automations_rows: Vec::new(),
             providers_rows: Vec::new(),

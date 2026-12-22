@@ -1,0 +1,163 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 Furkan Köykıran */
+
+/* ftooling design tokens.
+   Surfaces: Obsidian Dark (default) and Bone Light.
+   Accents: Signal Red (#E5484D), Proof Cobalt (#3B82F6), Signal Amber (#F59E0B).
+   Source of truth for https://ftooling.dev, fcode, and the ftooling verticals. */
+
+:root,
+.dark,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Obsidian Dark surfaces */
+  --ft-bg: #090d12;
+  --ft-bg-alt: #0e141b;
+  --ft-bg-soft: #131b24;
+  --ft-plate: #0b0e14;
+  --ft-border: #1e2935;
+  --ft-border-strong: #2c3a4a;
+  --ft-code-bg: #070a0e;
+  --ft-code-border: #1a2430;
+
+  /* Bone text ramp */
+  --ft-text-1: #f4f5f7;
+  --ft-text-2: #a3b0be;
+  --ft-text-3: #7c8a99;
+  --ft-mark-fg: #f4f5f7;
+
+  /* Product accents */
+  --ft-accent: #e5484d;
+  --ft-accent-ink: #ff6b70;
+  --ft-accent-soft: rgba(229, 72, 77, 0.14);
+  --ft-accent-contrast: #0b0e14;
+  --ft-cobalt: #3b82f6;
+  --ft-cobalt-ink: #6ba3ff;
+  --ft-cobalt-soft: rgba(59, 130, 246, 0.16);
+  --ft-amber: #f59e0b;
+  --ft-amber-ink: #fbb43b;
+  --ft-amber-soft: rgba(245, 158, 11, 0.16);
+
+  --ft-focus: #ff6b70;
+  --ft-grid-line: rgba(244, 245, 247, 0.06);
+  --ft-selection: rgba(229, 72, 77, 0.3);
+
+  /* Legacy aliases kept for existing consumers */
+  --ft-brand: var(--ft-accent-ink);
+  --ft-signal: var(--ft-accent);
+
+  /* Typography */
+  --ft-font-display: "Archivo", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --ft-font-body: "Archivo", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --ft-font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --ft-weight-regular: 400;
+  --ft-weight-medium: 500;
+  --ft-weight-semibold: 600;
+  --ft-weight-bold: 700;
+  --ft-weight-extrabold: 800;
+  --ft-text-display: clamp(2.75rem, 6.4vw, 5.5rem);
+  --ft-text-h2: clamp(1.75rem, 3.3vw, 2.9rem);
+  --ft-text-h3: clamp(1.15rem, 1.6vw, 1.4rem);
+  --ft-text-lead: clamp(1.0625rem, 1.35vw, 1.25rem);
+  --ft-text-body: 1.0625rem;
+  --ft-text-sm: 0.9375rem;
+  --ft-text-xs: 0.75rem;
+  --ft-leading-display: 0.98;
+  --ft-leading-head: 1.12;
+  --ft-leading-body: 1.65;
+  --ft-tracking-display: -0.04em;
+  --ft-tracking-head: -0.025em;
+  --ft-tracking-mono: 0.06em;
+
+  /* Grid, spacing, geometry */
+  --ft-space-1: 0.25rem;
+  --ft-space-2: 0.5rem;
+  --ft-space-3: 0.75rem;
+  --ft-space-4: 1rem;
+  --ft-space-5: 1.5rem;
+  --ft-space-6: 2rem;
+  --ft-space-7: 3rem;
+  --ft-space-8: 4rem;
+  --ft-space-9: 6rem;
+  --ft-space-10: 8rem;
+  --ft-container: 1200px;
+  --ft-gutter: clamp(1rem, 3vw, 2rem);
+  --ft-header-h: 64px;
+
+  --ft-radius-xs: 2px;
+  --ft-radius-sm: 4px;
+  --ft-radius-md: 8px;
+  --ft-radius-pill: 999px;
+  --ft-hairline: 1px;
+
+  --ft-duration: 160ms;
+  --ft-ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+.light,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Bone Light surfaces */
+  --ft-bg: #f4f5f7;
+  --ft-bg-alt: #ffffff;
+  --ft-bg-soft: #eceef1;
+  --ft-plate: #f4f5f7;
+  --ft-border: #d5dbe2;
+  --ft-border-strong: #b6c0cb;
+  --ft-code-bg: #ffffff;
+  --ft-code-border: #d5dbe2;
+
+  /* Obsidian text ramp */
+  --ft-text-1: #12151c;
+  --ft-text-2: #3f4a56;
+  --ft-text-3: #56616d;
+  --ft-mark-fg: #12151c;
+
+  /* Product accents tuned for light surfaces */
+  --ft-accent: #e5484d;
+  --ft-accent-ink: #c42b33;
+  --ft-accent-soft: rgba(196, 43, 51, 0.12);
+  --ft-accent-contrast: #ffffff;
+  --ft-cobalt: #3b82f6;
+  --ft-cobalt-ink: #1d5fd0;
+  --ft-cobalt-soft: rgba(29, 95, 208, 0.12);
+  --ft-amber: #f59e0b;
+  --ft-amber-ink: #b45309;
+  --ft-amber-soft: rgba(180, 83, 9, 0.12);
+
+  --ft-focus: #c42b33;
+  --ft-grid-line: rgba(18, 21, 28, 0.08);
+  --ft-selection: rgba(196, 43, 51, 0.18);
+
+  --ft-brand: var(--ft-accent-ink);
+  --ft-signal: var(--ft-accent);
+}
+
+/* Product accent scopes: apply data-product or a class to any subtree. */
+[data-product="ftooling"],
+[data-product="fcode"],
+.ft-product-ftooling,
+.ft-product-fcode {
+  --ft-product: var(--ft-accent);
+  --ft-product-ink: var(--ft-accent-ink);
+  --ft-product-soft: var(--ft-accent-soft);
+  --ft-product-contrast: var(--ft-accent-contrast);
+}
+
+[data-product="fmath"],
+.ft-product-fmath {
+  --ft-product: var(--ft-cobalt);
+  --ft-product-ink: var(--ft-cobalt-ink);
+  --ft-product-soft: var(--ft-cobalt-soft);
+  --ft-product-contrast: #0b0e14;
+}
+
+[data-product="fsecurity"],
+.ft-product-fsecurity {
+  --ft-product: var(--ft-amber);
+  --ft-product-ink: var(--ft-amber-ink);
+  --ft-product-soft: var(--ft-amber-soft);
+  --ft-product-contrast: #0b0e14;
+}

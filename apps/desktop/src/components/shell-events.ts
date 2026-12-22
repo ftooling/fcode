@@ -21,7 +21,7 @@ import { t } from "../i18n";
 import { cleanSessionTitle, displayWorkspacePath, escapeHtml, type Json } from "../lib/format";
 import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
 import { bindGlobalKeymap } from "../shortcuts/keymap";
-import { activeRepoCwd, applyUpdate, continueTurn, fetchEnvironments, fetchGitBranches, fetchSystemInfo, fetchUpdateStatus, fetchWorkspaceRepos, loadExtensions, loadMemory, loadProvidersManage, loadTelemetrySummary, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, renameSession, resolveApproval, retryLastPrompt, revertEdit, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchGitBranch, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
+import { activeRepoCwd, applyUpdate, continueTurn, fetchEnvironments, fetchGitBranches, fetchSystemInfo, fetchUpdateStatus, fetchWorkspaceRepos, loadExtensions, loadMemory, loadProvidersManage, loadTelemetrySummary, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, refreshSessionMcp, renameSession, resolveApproval, retryLastPrompt, revertEdit, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchGitBranch, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
 import { copySystemInfo, systemInfoMarkdown } from "../state/actions-settings";
 import { openExternalUrl } from "../api/client";
 import { collapsedProjects, state, togglePinnedWorkspace } from "../state/store";
@@ -631,6 +631,7 @@ function bindInspectorChrome(): void {
     if (!panel) return;
     state.inspector = panel;
     if (panel === "memory") void loadMemory();
+    if (panel === "snapshot") void refreshSessionMcp();
     renderInspectorView(startSwarm); setInspector(true);
   });
   $("#inspector-tabs").addEventListener("keydown", (event) => {

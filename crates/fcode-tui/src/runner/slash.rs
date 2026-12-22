@@ -294,69 +294,68 @@ pub(super) fn dispatch_slash(
                 let _ = tx.send(UiEvent::ProvidersManage(rows));
             });
         }
-        "/connect" => {
-            let mut parts = rest.split_whitespace();
-            let first = parts.next().unwrap_or("");
-            let second = parts.next();
-            if first.is_empty() {
-                let local = runtime
-                    .block_on(client.providers_local_probe())
-                    .unwrap_or_else(|_| json!({"servers": []}));
-                let catalog = runtime
-                    .block_on(client.providers_catalog(""))
-                    .unwrap_or_else(|_| json!({"providers": []}));
-                let has_catalog = catalog["providers"]
-                    .as_array()
-                    .is_some_and(|providers| !providers.is_empty());
-                let text = if has_catalog {
-                    connect_report_daemon(&local, &catalog)
+        "/connect" => match parse_connect_args(rest) {
+            Err(error) => state.set_status(format!(
+                "connect: {error} · usage: /connect <id> --key <api-key> [--base-url <url>] [--wire <wire>] [--models a,b]"
+            )),
+            Ok(args) => {
+                if let Some(id) = args.id.clone() {
+                    let body = connect_request_body(&args)?;
+                    match runtime.block_on(client.connect_provider(body)) {
+                        Ok(res) => {
+                            let ok = res["test"]["ok"].as_bool().unwrap_or(false);
+                            state.push_system(format!(
+                                "connect `{id}` · test {} · {}",
+                                if ok { "passed" } else { "failed" },
+                                if ok {
+                                    format!(
+                                        "{} model(s)",
+                                        res["test"]["models_count"].as_u64().unwrap_or(0)
+                                    )
+                                } else {
+                                    res["test"]["error"]
+                                        .as_str()
+                                        .unwrap_or("unknown error")
+                                        .to_string()
+                                }
+                            ));
+                            state.set_status(format!(
+                                "provider `{id}` {}",
+                                if ok {
+                                    "connected"
+                                } else {
+                                    "saved (test failed)"
+                                }
+                            ));
+                        }
+                        Err(error) => {
+                            state.push_system(format!("connect failed: {error}"));
+                            state.set_status("connect failed");
+                        }
+                    }
                 } else {
-                    connect_report("")
-                };
-                state.push_system(text.text);
-                state.set_status(format!(
-                    "connect · {} of {} provider(s) · `/connect <id> <key>` connects one",
-                    text.shown, text.total
-                ));
-            } else {
-                let mut body = json!({"id": first, "test": true});
-                if let Some(key) = second {
-                    body["api_key"] = json!(key);
-                }
-                match runtime.block_on(client.connect_provider(body)) {
-                    Ok(res) => {
-                        let ok = res["test"]["ok"].as_bool().unwrap_or(false);
-                        state.push_system(format!(
-                            "connect `{first}` · test {} · {}",
-                            if ok { "passed" } else { "failed" },
-                            if ok {
-                                format!(
-                                    "{} model(s)",
-                                    res["test"]["models_count"].as_u64().unwrap_or(0)
-                                )
-                            } else {
-                                res["test"]["error"]
-                                    .as_str()
-                                    .unwrap_or("unknown error")
-                                    .to_string()
-                            }
-                        ));
-                        state.set_status(format!(
-                            "provider `{first}` {}",
-                            if ok {
-                                "connected"
-                            } else {
-                                "saved (test failed)"
-                            }
-                        ));
-                    }
-                    Err(error) => {
-                        state.push_system(format!("connect failed: {error}"));
-                        state.set_status("connect failed");
-                    }
+                    let local = runtime
+                        .block_on(client.providers_local_probe())
+                        .unwrap_or_else(|_| json!({"servers": []}));
+                    let catalog = runtime
+                        .block_on(client.providers_catalog(""))
+                        .unwrap_or_else(|_| json!({"providers": []}));
+                    let has_catalog = catalog["providers"]
+                        .as_array()
+                        .is_some_and(|providers| !providers.is_empty());
+                    let text = if has_catalog {
+                        connect_report_daemon(&local, &catalog)
+                    } else {
+                        connect_report("")
+                    };
+                    state.push_system(text.text);
+                    state.set_status(format!(
+                        "connect · {} of {} provider(s) · `/connect <id> --key <api-key>` connects one",
+                        text.shown, text.total
+                    ));
                 }
             }
-        }
+        },
         "/usage" => {
             let client = client.clone();
             let tx = tx.clone();
@@ -692,6 +691,11 @@ findings, file references, risks, and recommended next steps. Do not modify file
         }
         "/mcp" => match rest {
             "" => {
+                if let Some(session) = state.session.clone()
+                    && let Ok(view) = runtime.block_on(client.session_mcp(&session))
+                {
+                    state.session_mcp = Some(view);
+                }
                 state.mcp = mcp_rows();
                 state.open_mode(Mode::Mcp);
             }
@@ -834,11 +838,7 @@ materializes it on first `GET /api/v1/config/raw?kind=mcp`)"
                 match runtime.block_on(client.delete_session(&session)) {
                     Ok(_) => {
                         state.sessions.retain(|row| row.id != session);
-                        state.session = None;
-                        state.title = "new session".to_string();
-                        state.messages.clear();
-                        state.diff.clear();
-                        state.session_status = "idle".to_string();
+                        state.start_draft();
                         if let Ok(mut active) = active_session.lock() {
                             *active = None;
                         }
@@ -1556,6 +1556,106 @@ fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ConnectArgs {
+    id: Option<String>,
+    api_key: Option<String>,
+    key_env: Option<String>,
+    base_url: Option<String>,
+    wire: Option<String>,
+    models: Vec<String>,
+}
+
+/// Parse `/connect [id] --key <key> [--key-env <ENV>] [--base-url <url>]
+/// [--wire <wire>] [--models a,b]`.
+fn parse_connect_args(rest: &str) -> Result<ConnectArgs, String> {
+    let mut args = ConnectArgs::default();
+    let mut tokens = rest.split_whitespace();
+    while let Some(token) = tokens.next() {
+        match token {
+            "--key" | "--api-key" => {
+                args.api_key = Some(tokens.next().ok_or("--key requires a value")?.to_string());
+            }
+            "--key-env" | "--api-key-env" => {
+                args.key_env = Some(
+                    tokens
+                        .next()
+                        .ok_or("--key-env requires a value")?
+                        .to_string(),
+                );
+            }
+            "--base-url" => {
+                args.base_url = Some(
+                    tokens
+                        .next()
+                        .ok_or("--base-url requires a value")?
+                        .to_string(),
+                );
+            }
+            "--wire" => {
+                args.wire = Some(tokens.next().ok_or("--wire requires a value")?.to_string());
+            }
+            "--models" => {
+                let raw = tokens
+                    .next()
+                    .ok_or("--models requires a comma-separated list")?;
+                args.models = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if args.models.is_empty() {
+                    return Err("--models requires at least one model".to_string());
+                }
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option `{other}`"));
+            }
+            other => {
+                if args.id.is_none() {
+                    args.id = Some(other.to_string());
+                } else {
+                    return Err(format!(
+                        "unexpected positional argument `{other}`; pass credentials with --key <value>"
+                    ));
+                }
+            }
+        }
+    }
+    if args.id.is_none()
+        && (args.api_key.is_some()
+            || args.key_env.is_some()
+            || args.base_url.is_some()
+            || args.wire.is_some()
+            || !args.models.is_empty())
+    {
+        return Err("provider id is required before options".to_string());
+    }
+    Ok(args)
+}
+
+fn connect_request_body(args: &ConnectArgs) -> Result<Value, String> {
+    let id = args.id.as_deref().ok_or("missing provider id")?;
+    let mut body = json!({"id": id, "test": true});
+    if let Some(key) = &args.api_key {
+        body["api_key"] = json!(key);
+    }
+    if let Some(env) = &args.key_env {
+        body["api_key_env"] = json!(env);
+    }
+    if let Some(base_url) = &args.base_url {
+        body["base_url"] = json!(base_url);
+    }
+    if let Some(wire) = &args.wire {
+        body["wire"] = json!(wire);
+    }
+    if !args.models.is_empty() {
+        body["chat_models"] = json!(args.models);
+    }
+    Ok(body)
+}
+
 /// One `/connect` catalog report: popular providers pinned on top for an
 /// empty query, the top 15 matches otherwise, each with the exact
 /// `fcode providers connect <id>` and API-key env-var instructions.
@@ -1594,7 +1694,7 @@ fn connect_report(query: &str) -> ConnectReport {
         text.push('\n');
     }
     text.push_str(
-        "connect: `/connect <id> <api-key>` (or `fcode providers connect <id>`) · local servers and Vertex ADC need no key",
+        "connect: `/connect <id> --key <api-key>` or `/connect <id> --base-url <url> --wire <wire> --models a,b` (or `fcode providers connect <id>`) · local servers and Vertex ADC need no key",
     );
     ConnectReport { total, shown, text }
 }
@@ -1643,7 +1743,7 @@ fn connect_report_daemon(local: &Value, catalog: &Value) -> ConnectReport {
         ));
     }
     text.push_str(
-        "connect: `/connect <id> <api-key>` (paste key; local servers and Vertex ADC need no key)",
+        "connect: `/connect <id> --key <api-key>` or `/connect <id> --base-url <url> --wire <wire> --models a,b` (local servers and Vertex ADC need no key)",
     );
     ConnectReport { total, shown, text }
 }
@@ -1730,10 +1830,50 @@ mod tests {
         assert!(report.text.contains("● ollama"));
         assert!(report.text.contains("! amazon-bedrock"));
         assert!(report.text.contains("Bedrock wire dialect"));
-        assert!(report.text.contains("/connect <id> <api-key>"));
+        assert!(report.text.contains("/connect <id> --key <api-key>"));
         let local_pos = report.text.find("● ollama").expect("local");
         let openai_pos = report.text.find("✓ openai").expect("openai");
         assert!(local_pos < openai_pos);
+    }
+
+    #[test]
+    fn connect_args_support_manual_flags_matching_cli() {
+        let args = parse_connect_args(
+            "openai --key sk-live --base-url https://api.example.invalid/v1 --wire openai_responses --models gpt-a,gpt-b",
+        )
+        .expect("args");
+        assert_eq!(args.id.as_deref(), Some("openai"));
+        assert_eq!(args.api_key.as_deref(), Some("sk-live"));
+        assert_eq!(
+            args.base_url.as_deref(),
+            Some("https://api.example.invalid/v1")
+        );
+        assert_eq!(args.wire.as_deref(), Some("openai_responses"));
+        assert_eq!(args.models, vec!["gpt-a".to_string(), "gpt-b".to_string()]);
+        let body = connect_request_body(&args).expect("body");
+        assert_eq!(body["id"], json!("openai"));
+        assert_eq!(body["test"], json!(true));
+        assert_eq!(body["api_key"], json!("sk-live"));
+        assert_eq!(body["base_url"], json!("https://api.example.invalid/v1"));
+        assert_eq!(body["wire"], json!("openai_responses"));
+        assert_eq!(body["chat_models"], json!(["gpt-a", "gpt-b"]));
+    }
+
+    #[test]
+    fn connect_args_reject_incomplete_manual_flags() {
+        assert!(parse_connect_args("--base-url").is_err());
+        assert!(parse_connect_args("openai --models ,").is_err());
+        assert!(parse_connect_args("openai --bogus").is_err());
+        assert!(parse_connect_args("openai --models gpt-4o draft").is_err());
+        assert!(parse_connect_args("openai sk-positional").is_err());
+        assert!(parse_connect_args("--key-env OPENAI_API_KEY").is_err());
+        assert!(parse_connect_args("--base-url https://api.example.invalid/v1").is_err());
+        let keyenv = parse_connect_args("openai --key-env OPENAI_API_KEY").expect("args");
+        assert_eq!(keyenv.key_env.as_deref(), Some("OPENAI_API_KEY"));
+        let local = parse_connect_args("ollama --wire ollama").expect("args");
+        assert_eq!(local.id.as_deref(), Some("ollama"));
+        assert!(parse_connect_args("").expect("catalog").id.is_none());
+        assert!(connect_request_body(&ConnectArgs::default()).is_err());
     }
 
     #[test]

@@ -297,13 +297,41 @@ jobs:
             --body "Automated release follow-up for ${GITHUB_REF_NAME}. Updates CHANGELOG.md and website/public/releases.json with the formatted release notes. Safe to merge after release checks pass."; then
             echo "::notice::Branch ${branch} was pushed; open the PR manually because organization policy disables Actions PR creation."
           fi
-      - name: Notify org profile refresh
+      - name: Notify org profile and docs site refresh
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          FCODE_CROSS_REPO_TOKEN: ${{ secrets.FCODE_CROSS_REPO_TOKEN }}
         run: |
-          if gh api --method POST repos/ftooling/.github/dispatches -f event_type=fcode-release >/dev/null 2>&1; then
-            echo "org profile refresh dispatched"
+          set -euo pipefail
+          if [ -z "${FCODE_CROSS_REPO_TOKEN:-}" ]; then
+            echo "::notice::cross-repo dispatch skipped: configure FCODE_CROSS_REPO_TOKEN to refresh ftooling/.github and ftooling/ftooling.github.io"
+            exit 0
+          fi
+          for repo in ftooling/.github ftooling/ftooling.github.io; do
+            if GH_TOKEN="$FCODE_CROSS_REPO_TOKEN" gh api --method POST "repos/${repo}/dispatches" -f event_type=fcode-release >/dev/null 2>&1; then
+              echo "${repo} refresh dispatched"
+            else
+              echo "::notice::${repo} dispatch failed; check FCODE_CROSS_REPO_TOKEN repository scope"
+            fi
+          done
+
+  dispatch-benchmarks:
+    name: Dispatch benchmarks
+    needs: [publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch Benchmarks workflow for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh workflow run benchmarks.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"; then
+            echo "benchmarks workflow dispatched for $GITHUB_REF_NAME"
           else
-            echo "::notice::cross-repo dispatch skipped (token lacks organization scope)"
+            echo "::warning::benchmarks dispatch failed; run gh workflow run benchmarks.yml --ref ${GITHUB_REF_NAME} manually"
           fi

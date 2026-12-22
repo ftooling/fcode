@@ -1,140 +1,229 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later
    Copyright (C) 2026 Furkan Köykıran
 
-   fcode brand theme for VitePress.
-   Palette source: DESIGN.md: Void Black #08080A, Bone White #F0F0F2,
-   Signal Crimson #FF3B30 and the application accent #58C4DC. */
+   fcode documentation theme for VitePress.
+   Palette and typography source of truth: ftooling/brand tokens/tokens.css
+   (Obsidian Dark #090D12, Bone Light #F4F5F7, Signal Red #E5484D,
+   dark ink #FF6B70, light ink #C42B33, Archivo and IBM Plex Mono). */
+
+@import "./tokens.css";
+
+/* ftooling tokens default to Obsidian Dark on :root while VitePress renders
+   light mode without an extra class. Bind the default light state to Bone
+   Light so both themes resolve through the canonical token names. */
+html:not(.dark) {
+  color-scheme: light;
+
+  --ft-bg: #f4f5f7;
+  --ft-bg-alt: #ffffff;
+  --ft-bg-soft: #eceef1;
+  --ft-plate: #f4f5f7;
+  --ft-border: #d5dbe2;
+  --ft-border-strong: #b6c0cb;
+  --ft-code-bg: #ffffff;
+  --ft-code-border: #d5dbe2;
+
+  --ft-text-1: #12151c;
+  --ft-text-2: #3f4a56;
+  --ft-text-3: #56616d;
+  --ft-mark-fg: #12151c;
+
+  --ft-accent: #e5484d;
+  --ft-accent-ink: #c42b33;
+  --ft-accent-soft: rgba(196, 43, 51, 0.12);
+  --ft-accent-contrast: #ffffff;
+  --ft-cobalt: #3b82f6;
+  --ft-cobalt-ink: #1d5fd0;
+  --ft-cobalt-soft: rgba(29, 95, 208, 0.12);
+  --ft-amber: #f59e0b;
+  --ft-amber-ink: #b45309;
+  --ft-amber-soft: rgba(180, 83, 9, 0.12);
+
+  --ft-focus: #c42b33;
+  --ft-grid-line: rgba(18, 21, 28, 0.08);
+  --ft-selection: rgba(196, 43, 51, 0.18);
+}
+
+/* Self-hosted Archivo and IBM Plex Mono, matching the ftooling portal. */
+@font-face {
+  font-family: Archivo;
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("/fcode/fonts/archivo-latin-ext-wght-normal.woff2") format("woff2");
+  unicode-range: U+100-2BA, U+2BD-2C5, U+2C7-2CC, U+2CE-2D7, U+2DD-2FF, U+304, U+308, U+329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: Archivo;
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("/fcode/fonts/archivo-latin-wght-normal.woff2") format("woff2");
+  unicode-range: U+00-FF, U+131, U+152-153, U+2BB-2BC, U+2C6, U+2DA, U+2DC, U+304, U+308, U+329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400;
+  src: url("/fcode/fonts/ibm-plex-mono-latin-ext-400-normal.woff2") format("woff2");
+  unicode-range: U+100-2BA, U+2BD-2C5, U+2C7-2CC, U+2CE-2D7, U+2DD-2FF, U+304, U+308, U+329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400;
+  src: url("/fcode/fonts/ibm-plex-mono-latin-400-normal.woff2") format("woff2");
+  unicode-range: U+00-FF, U+131, U+152-153, U+2BB-2BC, U+2C6, U+2DA, U+2DC, U+304, U+308, U+329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 500;
+  src: url("/fcode/fonts/ibm-plex-mono-latin-ext-500-normal.woff2") format("woff2");
+  unicode-range: U+100-2BA, U+2BD-2C5, U+2C7-2CC, U+2CE-2D7, U+2DD-2FF, U+304, U+308, U+329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 500;
+  src: url("/fcode/fonts/ibm-plex-mono-latin-500-normal.woff2") format("woff2");
+  unicode-range: U+00-FF, U+131, U+152-153, U+2BB-2BC, U+2C6, U+2DA, U+2DC, U+304, U+308, U+329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 600;
+  src: url("/fcode/fonts/ibm-plex-mono-latin-ext-600-normal.woff2") format("woff2");
+  unicode-range: U+100-2BA, U+2BD-2C5, U+2C7-2CC, U+2CE-2D7, U+2DD-2FF, U+304, U+308, U+329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 600;
+  src: url("/fcode/fonts/ibm-plex-mono-latin-600-normal.woff2") format("woff2");
+  unicode-range: U+00-FF, U+131, U+152-153, U+2BB-2BC, U+2C6, U+2DA, U+2DC, U+304, U+308, U+329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
 
 :root {
-  /* light scheme */
-  --vp-c-brand-1: #0f7f96;
-  --vp-c-brand-2: #0c6a7e;
-  --vp-c-brand-3: #0a5768;
-  --vp-c-brand-soft: rgba(15, 127, 150, 0.14);
-
-  --vp-button-brand-bg: #0f7f96;
-  --vp-button-brand-border: #0f7f96;
-  --vp-button-brand-text: #ffffff;
-  --vp-button-brand-hover-bg: #0c6a7e;
-  --vp-button-brand-hover-border: #0c6a7e;
-  --vp-button-brand-hover-text: #ffffff;
-  --vp-button-brand-active-bg: #0a5768;
-  --vp-button-brand-active-border: #0a5768;
-  --vp-button-brand-active-text: #ffffff;
-
-  --vp-c-bg: #f4f7fa;
-  --vp-c-bg-alt: #ffffff;
-  --vp-c-bg-soft: #f7fafc;
-  --vp-c-bg-elv: #ffffff;
-  --vp-c-border: #d8e2ea;
-  --vp-c-divider: #d8e2ea;
-  --vp-c-gutter: #e7eef4;
-
-  --vp-c-text-1: #18232e;
-  --vp-c-text-2: #3d5165;
-  --vp-c-text-3: #526678;
-
-  --vp-c-success-1: #167a52;
-  --vp-c-success-2: #167a52;
-  --vp-c-success-3: #167a52;
-  --vp-c-success-soft: rgba(22, 122, 82, 0.14);
-  --vp-c-danger-1: #c02f3a;
-  --vp-c-danger-2: #c02f3a;
-  --vp-c-danger-3: #c02f3a;
-  --vp-c-danger-soft: rgba(192, 47, 58, 0.14);
-  --vp-c-warning-1: #96650a;
-  --vp-c-warning-2: #96650a;
-  --vp-c-warning-3: #96650a;
-  --vp-c-warning-soft: rgba(150, 101, 10, 0.14);
-  --vp-c-tip-1: #0f7f96;
-  --vp-c-tip-2: #0f7f96;
-  --vp-c-tip-3: #0f7f96;
-  --vp-c-tip-soft: rgba(15, 127, 150, 0.14);
-  --vp-c-important-1: #72557a;
-  --vp-c-important-2: #72557a;
-  --vp-c-important-3: #72557a;
-  --vp-c-important-soft: rgba(114, 85, 122, 0.14);
-  --vp-c-purple-1: #72557a;
+  /* Stateful derivations that are not simple token aliases. */
+  --fcode-button-bg: #c42b33;
+  --fcode-button-hover-bg: #a6242b;
+  --fcode-button-active-bg: #8f1f25;
+  --fcode-button-active-text: #ffffff;
+  --fcode-bg-elv: #ffffff;
 }
 
 .dark {
-  /* dark scheme */
-  --vp-c-brand-1: #58c4dc;
-  --vp-c-brand-2: #7ad2e6;
-  --vp-c-brand-3: #3fa9c2;
-  --vp-c-brand-soft: rgba(88, 196, 220, 0.16);
-
-  --vp-button-brand-bg: #58c4dc;
-  --vp-button-brand-border: #58c4dc;
-  --vp-button-brand-text: #08222a;
-  --vp-button-brand-hover-bg: #7ad2e6;
-  --vp-button-brand-hover-border: #7ad2e6;
-  --vp-button-brand-hover-text: #08222a;
-  --vp-button-brand-active-bg: #3fa9c2;
-  --vp-button-brand-active-border: #3fa9c2;
-  --vp-button-brand-active-text: #08222a;
-
-  --vp-c-bg: #090d12;
-  --vp-c-bg-alt: #0f151d;
-  --vp-c-bg-soft: #131c26;
-  --vp-c-bg-elv: #131c26;
-  --vp-c-border: #1e2b38;
-  --vp-c-divider: #1e2b38;
-  --vp-c-gutter: #131c26;
-
-  --vp-c-text-1: #d7e0ea;
-  --vp-c-text-2: #9fb1c2;
-  --vp-c-text-3: #8194a8;
-
-  --vp-c-success-1: #7dd3a8;
-  --vp-c-success-2: #7dd3a8;
-  --vp-c-success-3: #7dd3a8;
-  --vp-c-success-soft: rgba(125, 211, 168, 0.16);
-  --vp-c-danger-1: #ff6b6b;
-  --vp-c-danger-2: #ff6b6b;
-  --vp-c-danger-3: #ff6b6b;
-  --vp-c-danger-soft: rgba(255, 107, 107, 0.16);
-  --vp-c-warning-1: #f5c451;
-  --vp-c-warning-2: #f5c451;
-  --vp-c-warning-3: #f5c451;
-  --vp-c-warning-soft: rgba(245, 196, 81, 0.16);
-  --vp-c-tip-1: #58c4dc;
-  --vp-c-tip-2: #58c4dc;
-  --vp-c-tip-3: #58c4dc;
-  --vp-c-tip-soft: rgba(88, 196, 220, 0.16);
-  --vp-c-important-1: #b48ead;
-  --vp-c-important-2: #b48ead;
-  --vp-c-important-3: #b48ead;
-  --vp-c-important-soft: rgba(180, 142, 173, 0.16);
-  --vp-c-purple-1: #b48ead;
+  --fcode-button-bg: #e5484d;
+  --fcode-button-hover-bg: #ff6b70;
+  --fcode-button-active-bg: #c42b33;
+  --fcode-button-active-text: #f4f5f7;
+  --fcode-bg-elv: #131b24;
 }
 
-/* The modular lockup is bone-white linework on transparency.
-   A Void Black tile keeps it legible in both schemes. */
-.VPNavBarTitle .logo {
-  width: auto;
-  height: 30px;
-  max-width: 96px;
-  background: #08080a;
-  border: 1px solid var(--vp-c-border);
-  border-radius: 8px;
-  padding: 4px;
+:root {
+  /* Brand and primary action */
+  --vp-c-brand-1: var(--ft-accent-ink);
+  --vp-c-brand-2: var(--ft-accent);
+  --vp-c-brand-3: var(--fcode-button-active-bg);
+  --vp-c-brand-soft: var(--ft-accent-soft);
+
+  --vp-button-brand-bg: var(--fcode-button-bg);
+  --vp-button-brand-border: var(--fcode-button-bg);
+  --vp-button-brand-text: var(--ft-accent-contrast);
+  --vp-button-brand-hover-bg: var(--fcode-button-hover-bg);
+  --vp-button-brand-hover-border: var(--fcode-button-hover-bg);
+  --vp-button-brand-hover-text: var(--ft-accent-contrast);
+  --vp-button-brand-active-bg: var(--fcode-button-active-bg);
+  --vp-button-brand-active-border: var(--fcode-button-active-bg);
+  --vp-button-brand-active-text: var(--fcode-button-active-text);
+
+  /* Surfaces and hairlines */
+  --vp-c-bg: var(--ft-bg);
+  --vp-c-bg-alt: var(--ft-bg-alt);
+  --vp-c-bg-soft: var(--ft-bg-soft);
+  --vp-c-bg-elv: var(--fcode-bg-elv);
+  --vp-c-border: var(--ft-border);
+  --vp-c-divider: var(--ft-border);
+  --vp-c-gutter: var(--ft-bg);
+  --vp-code-block-bg: var(--ft-code-bg);
+
+  /* Ink ramp */
+  --vp-c-text-1: var(--ft-text-1);
+  --vp-c-text-2: var(--ft-text-2);
+  --vp-c-text-3: var(--ft-text-3);
+
+  /* Neutral containers */
+  --vp-c-default-1: var(--ft-text-2);
+  --vp-c-default-2: var(--ft-text-2);
+  --vp-c-default-3: var(--ft-text-3);
+  --vp-c-default-soft: var(--ft-bg-soft);
+
+  /* Semantic container tokens mapped to brand accents */
+  --vp-c-tip-1: var(--ft-accent-ink);
+  --vp-c-tip-2: var(--ft-accent);
+  --vp-c-tip-3: var(--ft-accent);
+  --vp-c-tip-soft: var(--ft-accent-soft);
+  --vp-c-danger-1: var(--ft-accent-ink);
+  --vp-c-danger-2: var(--ft-accent);
+  --vp-c-danger-3: var(--ft-accent);
+  --vp-c-danger-soft: var(--ft-accent-soft);
+  --vp-c-warning-1: var(--ft-amber-ink);
+  --vp-c-warning-2: var(--ft-amber);
+  --vp-c-warning-3: var(--ft-amber);
+  --vp-c-warning-soft: var(--ft-amber-soft);
+  --vp-c-important-1: var(--ft-amber-ink);
+  --vp-c-important-2: var(--ft-amber);
+  --vp-c-important-3: var(--ft-amber);
+  --vp-c-important-soft: var(--ft-amber-soft);
+  --vp-c-success-1: var(--ft-cobalt-ink);
+  --vp-c-success-2: var(--ft-cobalt);
+  --vp-c-success-3: var(--ft-cobalt);
+  --vp-c-success-soft: var(--ft-cobalt-soft);
+  --vp-c-purple-1: var(--ft-accent-ink);
+
+  /* Typography */
+  --vp-font-family-base: var(--ft-font-body);
+  --vp-font-family-mono: var(--ft-font-mono);
+  --vp-font-family-heading: var(--ft-font-display);
 }
 
 img.image-src,
 .VPImage.image-src {
-  background: #08080a;
-  border: 1px solid var(--vp-c-border);
-  border-radius: 20px;
+  background: var(--ft-plate);
+  border: 1px solid var(--ft-border);
+  border-radius: 8px;
   padding: 18px;
 }
 
+.VPNavBarTitle .logo {
+  width: 30px;
+  height: 30px;
+  max-width: none;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+}
+
 .VPHomeHero .name {
-  letter-spacing: -0.02em;
+  letter-spacing: var(--ft-tracking-display);
+  font-weight: 800;
+}
+
+.VPHomeHero .text {
+  letter-spacing: var(--ft-tracking-head);
+  font-weight: 700;
 }
 
 .VPHomeHero .tagline {
-  line-height: 1.6;
+  line-height: var(--ft-leading-body);
   max-width: 46rem;
 }
 
@@ -147,9 +236,15 @@ img.image-src,
   color: var(--vp-c-brand-1);
 }
 
+/* Prominent return path to the ftooling portal in the navbar. */
+.VPNavBarMenuLink[href^="https://ftooling.dev"] {
+  color: var(--vp-c-brand-1);
+  font-weight: 600;
+}
+
 .vp-doc h2 {
   border-top: none;
-  letter-spacing: -0.01em;
+  letter-spacing: var(--ft-tracking-head);
 }
 
 /* Let VitePress keep tables horizontally scrollable on narrow screens. */
@@ -169,6 +264,16 @@ img.image-src,
 /* Keep long command lines scrollable instead of overflowing. */
 .vp-doc div[class*='language-'] {
   overflow-x: auto;
+  border: 1px solid var(--ft-code-border);
+  border-radius: 8px;
+}
+
+.vp-doc [class*='language-'] {
+  border-radius: 4px;
+}
+
+.vp-doc div[class*='language-'] {
+  border-radius: 8px;
 }
 
 kbd {
@@ -177,19 +282,12 @@ kbd {
   padding: 2px 6px;
   border: 1px solid var(--vp-c-border);
   border-bottom-width: 2px;
-  border-radius: 4px;
+  border-radius: 2px;
   background: var(--vp-c-bg-soft);
   color: var(--vp-c-text-1);
   font-family: var(--vp-font-family-mono);
   font-size: 0.85em;
   text-align: center;
-}
-
-
-/* One consistent typography system shared with the Desktop and TUI. */
-:root {
-  --vp-font-family-base: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --vp-font-family-mono: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 body,
@@ -207,12 +305,12 @@ samp {
   font-family: var(--vp-font-family-mono);
 }
 
-/* Crisp stacked wordmark: resting fcode, hover/click reveals f*ckcode with zero layout shift. */
+/* Crisp stacked wordmark: resting fcode, hover/focus reveals f*ckcode with
+   zero layout shift. The enclosing navbar title anchor owns navigation. */
 .brand-wordmark {
   display: inline-flex;
   align-items: center;
   min-height: 28px;
-  cursor: pointer;
   user-select: none;
   color: var(--vp-c-text-1);
   font-weight: 700;
@@ -220,11 +318,7 @@ samp {
   letter-spacing: -0.02em;
   line-height: 1.2;
   padding: 0 0.15rem;
-  border-radius: 6px;
-}
-.brand-wordmark:focus-visible {
-  outline: 2px solid var(--vp-c-brand-1);
-  outline-offset: 2px;
+  border-radius: 4px;
 }
 .wordmark-stack {
   display: inline-grid;
@@ -235,21 +329,26 @@ samp {
   grid-area: 1 / 1;
   display: inline-block;
   white-space: nowrap;
-  transition: opacity 160ms ease;
+  transition: opacity 160ms var(--ft-ease);
 }
 .wordmark-playful {
   opacity: 0;
   color: var(--vp-c-text-1);
 }
 .brand-wordmark:hover .wordmark-formal,
-.brand-wordmark:focus-visible .wordmark-formal,
-.brand-wordmark.is-revealed .wordmark-formal {
+.VPNavBarTitle .title:hover .brand-wordmark .wordmark-formal,
+.VPNavBarTitle .title:focus-visible .brand-wordmark .wordmark-formal {
   opacity: 0;
 }
 .brand-wordmark:hover .wordmark-playful,
-.brand-wordmark:focus-visible .wordmark-playful,
-.brand-wordmark.is-revealed .wordmark-playful {
+.VPNavBarTitle .title:hover .brand-wordmark .wordmark-playful,
+.VPNavBarTitle .title:focus-visible .brand-wordmark .wordmark-playful {
   opacity: 1;
+}
+.VPNavBarTitle .title:focus-visible {
+  outline: 2px solid var(--ft-focus);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 @media (prefers-reduced-motion: reduce) {
   .wordmark-face {
@@ -257,16 +356,21 @@ samp {
   }
 }
 
-/* Form controls and buttons: balanced padding, comfortable margins, focus rings. */
+/* Form controls and buttons: brand radii, crisp hairlines, focus rings. */
 .vp-doc input:not([type="checkbox"]):not([type="radio"]),
 .vp-doc select,
 .vp-doc textarea,
 .VPNavBarSearchButton,
 .VPLocalSearchBox input {
   font-family: var(--vp-font-family-base);
-  border-radius: 8px;
+  border-radius: 4px;
 }
 .VPButton {
-  border-radius: 8px;
+  border-radius: 4px;
   font-weight: 600;
+}
+.VPButton:focus-visible,
+.VPLink:focus-visible {
+  outline: 2px solid var(--ft-focus);
+  outline-offset: 2px;
 }

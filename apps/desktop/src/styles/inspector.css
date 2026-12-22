@@ -73,6 +73,24 @@
 .snapshot-list { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 3px 7px; margin: 0; font-size: 10.5px; }
 .snapshot-list dt { color: var(--text-faint); }
 .snapshot-list dd { margin: 0; overflow-wrap: anywhere; }
+.advanced-session-options { border: 1px solid var(--hairline); border-radius: 8px; padding: 7px 8px; background: var(--elevated-2); }
+.advanced-session-options > summary { min-height: 28px; display: flex; align-items: center; cursor: pointer; color: var(--text-secondary); font-size: 10.5px; font-weight: 600; }
+.advanced-session-options[open] > summary { color: var(--text); margin-bottom: 4px; }
+.advanced-session-options .hint { margin: 0 0 4px; font-size: 10px; line-height: 1.45; }
+.session-options-form { gap: 6px; }
+.session-options-form textarea,
+.session-options-form input[type="number"],
+.session-options-form input[type="text"],
+.session-options-form select { font-size: 10.5px; }
+.session-options-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+.session-options-grid > div { min-width: 0; }
+.session-option-check { display: flex; align-items: center; gap: 6px; min-height: 28px; font-size: 10.5px; color: var(--text-secondary); }
+.session-option-check input[type="checkbox"] { width: auto; min-height: 0; margin: 0; }
+.session-mcp-server { border: 1px solid var(--hairline); border-radius: 7px; padding: 6px 7px; margin-bottom: 5px; background: var(--elevated-2); }
+.session-mcp-server-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 10.5px; }
+.session-mcp-server-head .hint { font-size: 9.5px; }
+.session-mcp-tools { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.session-mcp-tools code { padding: 1px 4px; border: 1px solid var(--hairline); border-radius: 4px; font-family: var(--mono); font-size: 9px; color: var(--text-secondary); overflow-wrap: anywhere; }
 .raw-details summary { color: var(--text-faint); font-size: 10px; cursor: pointer; margin-top: 6px; }
 .snapshot-json { font-family: var(--mono); font-size: 9.5px; color: var(--text-secondary); white-space: pre-wrap; word-break: break-word; margin: 0; }
 .event-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 24px; border-bottom: 1px solid var(--hairline); }

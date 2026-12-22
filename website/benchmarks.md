@@ -109,15 +109,33 @@ in daemon RSS or tool latency.
 
 | Tool | Runtime | Surfaces | Provider catalog | Edit safety | Multi-agent / worktrees | Memory / MCP / ACP |
 |---|---|---|---|---|---|---|
-| **fcode** | Native Rust | CLI, TUI, Tauri v2 Desktop | 330+ (`/connect`), local probes, explicit allowlist | `LINE#HASH` anchors + checkpoints | Built-in `/swarm` + file locks | CoALA SQLite + MCP + ACP v1/v2 |
-| **Claude Code** | Node.js | CLI, IDE extensions | Anthropic, Bedrock, Vertex, Foundry | String replace + checkpoints | Subagents / Agent Teams | CLAUDE.md + MCP |
-| **OpenAI Codex** | Node / Rust + Desktop | CLI, Desktop, IDE | OpenAI + compatible | Patch apply + git diff | Cloud & local threads | AGENTS.md + MCP |
-| **OpenCode** | Bun / Go | TUI, Desktop, CLI | `models.dev` (`/connect`) | Read/edit + diff | Subagents | LSP + MCP |
-| **Cline** | TypeScript | VS Code sidebar | Major clouds + local | Search/replace diffs | Subtasks | Workspace rules + MCP |
-| **Continue** | TypeScript | IDE extension + CLI | `config.yaml` providers | Autocomplete + apply | IDE agent mode | Context providers + MCP |
-| **Zed Agent** | Native Rust | Built into Zed | Zed / BYOK / local | Editor buffer review | Editor threads | Zed context + ACP / MCP |
-| **Gemini CLI** | Node.js | Terminal CLI | Google Gemini | Tool-driven edits / shell | Session workflows | MCP |
-| **Aider** | Python CLI | Terminal CLI | LiteLLM | Search/replace + auto-commits | Single-agent repo map | Repo map (Python runtime) |
+| **fcode** | Native Rust | CLI, TUI, Tauri v2 Desktop | 330+ (`/connect`), local probes, Vertex AI ADC, explicit allowlist | `LINE#HASH` anchors + checkpoints | Built-in `/swarm` + file locks | CoALA SQLite + MCP client/server + ACP v1/v2 |
+| **Claude Code** | Native binary (npm installer; no Node runtime) | CLI, IDE extensions, Desktop app | Anthropic, Bedrock, Vertex AI (ADC), Foundry | String replace + rewind checkpoints | Subagents / Agent Teams | `CLAUDE.md` + MCP + Agent SDK (ACP via adapter) |
+| **OpenAI Codex** | Rust (native binary; npm wrapper) | CLI, Desktop app, IDE extension | OpenAI, Vertex AI (ADC), Bedrock, custom responses providers, local Ollama/LM Studio | Patch apply + git diff + sandbox | Subagents + cloud/local threads | `AGENTS.md` + MCP (ACP via adapter) |
+| **OpenCode** | TypeScript (Bun) + Rust desktop | TUI, Desktop, CLI, IDE/ACP | `models.dev` (`/connect`), local Ollama/LM Studio/vLLM, Vertex AI ADC | Read/edit + diff | Build/plan agents + subagents | `AGENTS.md` + LSP + MCP + ACP v1 |
+| **Cline** | TypeScript (Node/Bun) | VS Code, JetBrains, CLI, Tauri desktop | Major clouds incl. Vertex AI + local Ollama/LM Studio | Diffs + checkpoints | Subtasks + multi-agent teams | `.clinerules` + skills + MCP + ACP |
+| **Goose** | Rust core + Electron (TypeScript) desktop | CLI, Desktop, ACP server | 85+ providers incl. Vertex AI, local Ollama/in-process local | Approval modes + tool permissions | Subagents + recipes | `.goosehints` + MCP-native + ACP |
+| **Continue** | TypeScript (repo read-only, final 2.0.0) | VS Code, JetBrains, CLI | `config.yaml` providers | Autocomplete + apply | IDE agent mode + CLI | Context providers + MCP |
+| **Zed Agent** | Native Rust | Built into Zed | Zed / BYOK / local | Editor buffer review | Editor threads + ACP clients | Zed context + MCP + ACP |
+| **Gemini CLI** | Node.js / TypeScript | Terminal CLI, ACP | Google Gemini + Vertex AI (ADC/key) | Tool-driven edits / shell | Session workflows | MCP + ACP |
+| **Aider** | Python CLI | Terminal CLI | LiteLLM | Search/replace + auto-commits | Architect/editor + repo map | Repo map only (no MCP/ACP) |
+
+Notes on this table, checked against upstream documentation and public
+repositories on 2026-12-22:
+
+- Measured CLI versions are the 2026-12-19 v1.0.2 evidence above (`opencode`
+  v2.6.4, Claude Code 2.1.353, Codex CLI 0.179.0, Gemini CLI 0.74.1, Aider
+  0.86.2). Current releases move often; the paired same-runner numbers stay the
+  benchmark claim. A `0.0 MB` binary cell is a thin launcher or npm shim; the
+  runtime lives in the installed package tree shown in the footprint table.
+- Continue's public repository is read-only after its final 2.0.0 release.
+- Claude Code and Codex expose ACP through the external `claude-acp` and
+  `codex-acp` adapters; OpenCode, Cline, Goose, Gemini CLI, and fcode speak ACP
+  natively. Only fcode advertises both stable ACP v1 and preview v2.
+- Claude Code's installed binary no longer invokes Node.js; Node.js is only
+  needed for the legacy npm install path.
+- OpenCode V2 uses a TypeScript server and Bun tooling with a Rust desktop
+  client; its Rust CLI/TUI (`opencode-native`) is not shipped yet.
 
 ## Method and caveats
 
