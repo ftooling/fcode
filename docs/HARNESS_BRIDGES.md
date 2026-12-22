@@ -30,6 +30,7 @@ These are credential-free, workspace-scoped MCP servers inside fcode:
 | `fcode-memory` | put/search `.fcode/memory.jsonl` | workspace-local |
 | `fcode-web` | guarded HTTPS fetch | public addresses only, no redirects |
 | `fcode-diagnostics` | workspace/toolchain probes | read-only, no build |
+| `fcode-docs` | embedded docs lookup | bundled docs only |
 
 Run one directly:
 

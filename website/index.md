@@ -163,12 +163,19 @@ comparison: [Benchmarks](./benchmarks.md).
 fcode speaks protocols it does not own, and says so:
 
 - **MCP** `2026-07-28` server over stdio with SHA-256-locked tool schemas, plus
-  remote MCP servers over HTTPS.
+  a v1.0.5 external MCP client supporting stdio, Streamable HTTP, and SSE.
 - **ACP** v1 and v2 with a real engine executor behind `fcode acp`.
 - **OpenAI-compatible** chat completions, the **Responses API**, **Anthropic
-  Messages**, and **Gemini generateContent** wire formats for custom providers.
+  Messages**, **Gemini generateContent**, and **Vertex AI** `generateContent`
+  (pure-Rust ADC/OAuth2) wire formats for custom providers.
 - **OpenTelemetry** `gen_ai.chat` spans and an append-only **SQLite** journal
   (WAL, FTS5, sqlite-vec).
+
+v1.0.5 also adds a shared two-step provider setup across CLI, TUI, and
+Desktop: pick a detected local server or any of the 330 catalog providers,
+then connect with an API key, one-click local connect, or Vertex AI ADC. The
+external MCP client scopes servers per session with a trust policy and tears
+them down when the session ends.
 
 The full list, with the exact versions fcode pins, is on the
 [Open Standards](./standards.md) page.

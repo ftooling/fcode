@@ -105,19 +105,26 @@ Raw evidence: `benchmarks/harness-bench-v1.0.2.json`.
 ## Architecture and feature comparison
 
 Each tool below solved part of the workflow well. This table compares runtime
-architecture and shipped capabilities:
+architecture and shipped capabilities, checked against upstream documentation on
+2026-12-22:
 
 | Tool | Runtime | Surfaces | Provider routing | Edit model | Multi-agent / worktrees | Memory / MCP / ACP |
 |---|---|---|---|---|---|---|
-| **fcode** | Single native Rust workspace | CLI + Ratatui TUI + Tauri v2 Desktop | 330+ catalog (`/connect`), local probes, explicit allowlist | `LINE#HASH` atomic anchors + checkpoints | Built-in `/swarm` orchestrator, planner, critic, worktrees | CoALA SQLite/FTS5/vec + MCP + ACP v1/v2 |
-| **Claude Code** | Node.js / npm runtime | CLI / TUI + IDE extensions | Anthropic + Bedrock/Vertex/Foundry | String-replace + checkpoints | Subagents / Agent Teams | CLAUDE.md + MCP |
-| **OpenAI Codex** | Node / Rust CLI + desktop app | CLI + Codex Desktop + IDE | OpenAI + compatible providers | Patch apply + git diff | Cloud & local task threads | AGENTS.md + MCP |
-| **OpenCode** | Bun / Go binary | TUI + Desktop + CLI | `models.dev` catalog (`/connect`) | File read/edit + diff | Subagents | LSP + MCP |
-| **Cline** | TypeScript VS Code extension | IDE sidebar | OpenAI/Anthropic/local/OpenRouter | Search/replace diffs in editor | Subtask delegation | Workspace rules + MCP |
-| **Continue** | TypeScript IDE extension + CLI | IDE chat/edit + CLI | Declarative `config.yaml` providers | Autocomplete + apply blocks | Agent mode in IDE | Context providers + MCP |
+| **fcode** | Single native Rust workspace | CLI + Ratatui TUI + Tauri v2 Desktop | 330+ catalog (`/connect`), local probes, Vertex AI ADC, explicit allowlist | `LINE#HASH` atomic anchors + checkpoints | Built-in `/swarm` orchestrator, planner, critic, worktrees | CoALA SQLite/FTS5/vec + MCP client/server + ACP v1/v2 |
+| **Claude Code** | Native binary (npm installer; no Node runtime) | CLI + IDE extensions + Desktop app | Anthropic + Bedrock / Vertex AI (ADC) / Foundry | String replace + rewind checkpoints | Subagents / Agent Teams | CLAUDE.md + MCP + Agent SDK (ACP via adapter) |
+| **OpenAI Codex** | Rust native binary (npm wrapper) | CLI + Desktop app + IDE extension | OpenAI + Vertex AI (ADC) + Bedrock + custom Responses providers + local Ollama/LM Studio | Patch apply + git diff + sandbox | Subagents + cloud and local threads | AGENTS.md + MCP (ACP via adapter) |
+| **OpenCode** | TypeScript (Bun) + Rust desktop | TUI + Desktop + CLI + IDE/ACP | `models.dev` catalog (`/connect`), local Ollama/LM Studio/vLLM, Vertex AI ADC | File read/edit + diff | Build/plan agents + subagents | AGENTS.md + LSP + MCP + ACP v1 |
+| **Cline** | TypeScript (Node/Bun) | VS Code + JetBrains + CLI + Tauri desktop | Major clouds incl. Vertex AI + local Ollama/LM Studio | Diffs + checkpoints | Subtasks + multi-agent teams | `.clinerules` + skills + MCP + ACP |
+| **Goose** | Rust core + Electron (TypeScript) desktop | CLI + Desktop + ACP server | 85+ providers incl. Vertex AI + local Ollama and in-process local | Approval modes + tool permissions | Subagents + recipes | `.goosehints` + MCP-native + ACP |
+| **Continue** | TypeScript (repository read-only, final 2.0.0) | VS Code + JetBrains + CLI | Declarative `config.yaml` providers | Autocomplete + apply blocks | Agent mode in IDE + CLI | Context providers + MCP |
 | **Zed Agent** | Native Rust editor | Built into Zed IDE | Zed/BYOK/local providers | Editor buffer edits + review | Agent threads in editor | Zed context + ACP / MCP |
-| **Gemini CLI** | Node.js CLI | Terminal CLI | Google Gemini | Tool-driven edits / shell | Session workflows | MCP |
-| **Aider** | Python CLI | CLI terminal | LiteLLM 100+ providers | Search/replace + unified diffs + auto-commits | Single-agent repo map | Repo map; Python deps |
+| **Gemini CLI** | Node.js / TypeScript | Terminal CLI + ACP | Google Gemini + Vertex AI (ADC/key) | Tool-driven edits / shell | Session workflows | MCP + ACP |
+| **Aider** | Python CLI | CLI terminal | LiteLLM 100+ providers | Search/replace + unified diffs + auto-commits | Architect/editor + repo map | Repo map only (no MCP/ACP) |
+
+Notes: Continue's public repository is read-only after its final 2.0.0 release.
+Claude Code and Codex expose ACP through external `claude-acp` and `codex-acp`
+adapters; OpenCode, Cline, Goose, Gemini CLI, and fcode speak ACP natively. Only
+fcode advertises both stable ACP v1 and preview v2.
 
 Where `fcode` focuses its engineering: zero Python or Node runtime, sub-2 ms CLI
 startup, shared event-sourced SQLite journal across TUI and Desktop, hash-anchored

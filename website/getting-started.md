@@ -116,7 +116,8 @@ Edit** section in Desktop, and through `fcode providers connect <id>
 --base-url <URL> --wire <wire> --models a,b --key-env ENV` on the CLI. The
 provider is saved to `~/.config/fcode/providers.toml` through the daemon; keys
 can live inline or in `~/.config/fcode/secrets.env` (mode `600`). The same
-catalog is searchable from the TUI and desktop with `/connect`.
+catalog is searchable from the TUI with `/connect` and from the Desktop provider
+wizard (`/providers` or **Connect Provider**).
 
 ## First run
 
@@ -161,7 +162,7 @@ Environment overrides:
 | `FCODE_DAEMON_URL` | daemon base URL used by TUI and CLI clients |
 | `FCODE_MODEL` | default `provider/model` route |
 | `FCODE_PROVIDERS_FILE` | alternative path to `providers.toml` |
-| `FCODE_MAX_TOKENS` | per-request output cap (default `8192`) |
+| `FCODE_MAX_TOKENS` | optional output-token cap; when unset, uses the model catalog output limit clamped to `512..=65536` (catalog-independent fallback `8192`) |
 | `FCODE_DISABLE_PRESETS` | set to `1` to skip preset provider registration |
 | `FCODE_SHELL_ALLOWLIST` | comma-separated extra allowlisted shell programs |
 | `FCODE_DENY_SHELL` | any value other than `0`/`false`/`no`/`off`/`allow` disables shell |

@@ -5,7 +5,7 @@ distinguishes shipped behavior from boundaries that intentionally fail closed.
 
 | Standard | Version / profile | Status | Where |
 |---|---|---|---|
-| Model Context Protocol | `2026-07-28` | Shipped over stdio, Streamable HTTP / SSE (with SSRF guard), and in-process `DuplexStream`; SHA-256 schema lock and deferred tool search | `crates/fcode-mcp`, `rmcp 3.14` |
+| Model Context Protocol | `2026-07-28` | Server over stdio and in-process `DuplexStream`; external client over stdio, Streamable HTTP, and HTTP+SSE with SSRF guard and DNS pinning; SHA-256 schema lock and deferred tool search | `crates/fcode-mcp`, `rmcp 3.14` |
 | Agent Client Protocol | ACP v1 and v2 | Shipped over stdio with cancellation and session lifecycle | `crates/fcode-acp` |
 | OpenTelemetry GenAI | `gen_ai.*` semantic conventions | Local SQLite `TelemetryStore` with `/usage`; OTLP export is opt-in and off by default; secrets and all configured provider keys are redacted | `crates/fcode-core/src/telemetry.rs` |
 | Cordis plugin DI | Capability-manifest plugin container | Shipped; plugins receive only declared, granted capabilities behind the tool/network/path gates | `crates/fcode-plugin` |

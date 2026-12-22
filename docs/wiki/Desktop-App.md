@@ -139,30 +139,37 @@ upstream model receives.
 
 ## Slash commands
 
-The desktop menu mirrors the TUI registry, replacing `/theme` and `/quit` with
-`/reason` and `/connectors` (closing the window exits). Selected commands:
+The composer menu suggests the most common Desktop commands and adds plugin
+slash commands registered through `/api/v1/commands`. Dispatched commands:
 
 | Command | Action |
 |---|---|
-| `/model <route>`, `/models` | switch route or open the model picker |
-| `/rename <title>` | rename the active session (also click the topbar title) |
-| `/tree`, `/branch`, `/cd`, `/undo` | sessions, branching, workspace, checkpoint revert |
-| `/permissions` | cycle **Ask → Plan → Auto-Edit → Swarm-Auto** |
-| `/reason` | cycle reasoning effort: low, medium, high, max, ultra |
-| `/skills`, `/plugins`, `/connectors` | open the matching Settings section |
-| `/swarm`, `/goal`, `/fix`, `/research` | the same workflows as the TUI |
-| `/memory`, `/mcp`, `/schedule` | memory, MCP registry, scheduled jobs |
-| `/clear`, `/help` | local transcript, keyboard and command help |
+| `/help`, `/clear` | show help, clear the local transcript |
+| `/model [route]` | switch route or open the model picker |
+| `/providers` | open the two-step provider wizard |
+| `/automations`, `/setup` | open Automations or General settings |
+| `/plugins` | open Plugins settings |
+| `/ask`, `/plan`, `/auto` | set permission mode |
+| `/rename [title]`, `/session` | rename the active session, open Session Info |
+| `/undo` | revert the newest checkpointed edit |
+| `/swarm [goal]` | open the swarm modal or start a swarm run |
+| `/memory [text]` | show memory or remember text |
+| `/copy [id\|resume\|details\|transcript]` | copy session metadata or transcript |
+| `/repos`, `/remote [id]`, `/env [id]`, `/import`, `/artifacts` | refresh repos, switch environment, open importer or artifacts |
+| `/language [en\|tr]`, `/usage`, `/telemetry`, `/theme [id]`, `/update`, `/bug-report [notes]` | locale, telemetry, theme, update check, bug report |
+
+Unknown slash lines are sent to the agent as ordinary prompt text.
 
 ## Settings
 
 The Settings hub covers language, themes, providers, models, MCP, plugins,
 skills, connectors, automations, privacy, updates, and shortcuts.
 
-- **Provider wizard**: first-run or on-demand: pick a catalog provider from
-  `/connect`'s 330 entries, a preset, a detected local server, or a custom
-  endpoint. The wizard validates the key and route, then writes
-  `~/.config/fcode/providers.toml` through a validated Tauri command.
+- **Provider wizard**: first-run or on-demand via `/providers` or **Connect
+  Provider**: pick a catalog provider from the 330 entries, a preset, a detected
+  local server, or a custom endpoint. The wizard validates the key and route,
+  then writes `~/.config/fcode/providers.toml` through a validated Tauri
+  command.
 - **Custom provider form**: name, base URL, API-key environment variable,
   wire protocol (`openai_chat`, `openai_responses`, `anthropic_messages`,
   `gemini_native`, `vertex`), chat models, and image models. The command checks the name,
