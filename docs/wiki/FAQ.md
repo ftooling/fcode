@@ -134,13 +134,13 @@ disk.
 
 Four CoALA layers (`working`, `episodic`, `semantic`, `procedural`) over an
 append-only oplog, backed by FTS5 and sqlite-vec with reciprocal rank fusion.
-Hybrid queries measured at a 2.18 ms median over 1,000 events on the Ubuntu CI
+Hybrid queries measured at a 2.75 ms median over 1,000 events on the Ubuntu CI
 runner. See
 [Benchmarks and Standards](Benchmarks-and-Standards).
 
 ## How fast is it?
 
-On the dual-OS CI runners, `fcode --help` measured a 1.01 ms median on Ubuntu (31.29 ms on Windows), 200 atomic anchored edits took 3.50 ms (57,201 edits/s), and one MCP tool dispatch took 0.33 ms median. Binary footprint is **23.5 MB** vs **270.5 MB** for `opencode v2.6.4`; all installable CLI competitors were measured in the same CI job (see the tables). All with methodology attached; see [Benchmarks and Standards](Benchmarks-and-Standards).
+On the dual-OS CI runners, `fcode --help` measured a 1.28 ms median on Ubuntu (15.57 ms on Windows), 200 atomic anchored edits took 4.51 ms (44,373 edits/s), and one MCP tool dispatch took 0.38 ms median. Binary footprint is **26.0 MB** vs **270.5 MB** for `opencode v2.6.4`; all installable CLI competitors were measured in the same CI job (see the tables). All with methodology attached; see [Benchmarks and Standards](Benchmarks-and-Standards).
 
 ## Does it phone home?
 

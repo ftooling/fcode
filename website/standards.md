@@ -10,12 +10,12 @@ source.
 | Standard | Status | Where |
 |---|---|---|
 | Cordis plugin DI | Capability-manifest plugin container; only declared, granted capabilities are injected and undeclared access fails closed | `crates/fcode-plugin` |
-| Hermes Harness-Bench | `7/7 (100.0%)` in the verified v1.0.2 run | `crates/fcode-bench`, `benchmarks/harness-bench-v1.0.2.json` |
+| Hermes Harness-Bench | `7/7 (100.0%)` in the verified v1.0.5 run | `crates/fcode-bench`, `benchmarks/harness-bench-v1.0.5.json` |
 | OpenTelemetry GenAI | Local SQLite `TelemetryStore` with `/usage`; OTLP export opt-in and off by default; secrets redacted | `crates/fcode-core/src/telemetry.rs` |
 | `jiff` | 1.x for all date/time work; `chrono` banned by `deny.toml` | `Cargo.lock`, `deny.toml` |
 
-The v1.0.2 run is recorded in `benchmarks/results.json` and
-`benchmarks/harness-bench-v1.0.2.json`; numbers and methodology live on the
+The v1.0.5 run is recorded in `benchmarks/results.json` and
+`benchmarks/harness-bench-v1.0.5.json`; numbers and methodology live on the
 [Benchmarks](./benchmarks.md) page.
 
 ## Protocol surfaces

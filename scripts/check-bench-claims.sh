@@ -7,7 +7,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 json="$root/benchmarks/results.json"
-harness_json="$root/benchmarks/harness-bench-v1.0.2.json"
+harness_json="$root/benchmarks/harness-bench-v1.0.5.json"
 tables=(
   "$root/README.md"
   "$root/docs/BENCHMARKS.md"
@@ -204,6 +204,8 @@ for stale in \
   "2.68 ms" "2.61 ms" "150.56 ms" "27,879 edits/s" "0.92 ms" "4.48 ms" \
   "2.78 ms" "2.22 ms" "152.83 ms" "28,718 edits/s" "0.73 ms" \
   "2.26 ms" "151.90 ms" "27,891 edits/s" "146.47 ms" "27,343 edits/s" \
+  "1.10 ms" "1.01 ms" "1.03 ms" "31.27 ms" "31.29 ms" "23.5 MB" "17.2 MB" \
+  "13.6 MiB" "14.3 MiB" "57,201 edits/s" "33,720 edits/s" "0.33 ms" "2.18 ms" "4.63 ms" \
   "results-v1.4.0.json" "results-v1.3.0.json" "results-v1.0.0.json" \
   "harness-bench-v1.4.0.json" "harness-bench-v1.0.0.json" \
   "Ryzen" "3550H" "Radeon Vega" "EPYC" "AMD EPYC"; do
@@ -217,7 +219,7 @@ fi
 if grep -rnE 'benchmarks/(results|harness-bench)-v1\.[0-9]+\.[0-9]+\.json' \
   "$root/README.md" "$root/CONTRIBUTING.md" "$root/docs" "$root/website" \
   --include='*.md' --include='*.txt' \
-  | grep -vF 'harness-bench-v1.0.2.json' >&2; then
+  | grep -vF 'harness-bench-v1.0.5.json' >&2; then
   echo "BENCH_DRIFT: stale benchmark JSON reference found in markdown" >&2
   fail=1
 fi

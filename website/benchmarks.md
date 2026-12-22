@@ -7,9 +7,9 @@ competitor were measured together; unavailable tools are marked
 `N/A (not installed)` or `N/A (install failed)` and never guessed.
 
 ::: info Measurement vintage
-v1.0.5 carries the recorded v1.0.2 evidence forward without claiming a new run.
-Figures below were recorded on v1.0.2 (`benchmarks/results.json`) in CI
-[run 50552398228](https://github.com/ftooling/fcode/actions/runs/50552398228)
+v1.0.5 is backed by a fresh CI benchmark run. Figures below were recorded on
+v1.0.5 (`benchmarks/results.json`) in CI
+[run 51123349979](https://github.com/ftooling/fcode/actions/runs/51123349979)
 on the runners below. No number on this page is projected.
 :::
 
@@ -21,7 +21,7 @@ on the runners below. No number on this page is projected.
 | Platform | Linux x86_64 | Windows x64 |
 | Rust | `rustc 1.100.1 (20ddd0171 2026-11-25)` | `rustc 1.100.1 (20ddd0171 2026-11-25)` |
 | Timer | `hyperfine 2.0.0` | .NET `Stopwatch` |
-| Generated at | 2026-12-19T23:18:56Z | 2026-12-19T23:18:56Z |
+| Generated at | 2026-12-22T17:35:56Z | 2026-12-22T17:39:07Z |
 
 Reproduce:
 
@@ -31,7 +31,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-compare-window
 ```
 
 Raw evidence, including every sample: `benchmarks/results.json` and
-`benchmarks/harness-bench-v1.0.2.json`.
+`benchmarks/harness-bench-v1.0.5.json`.
 
 ## Multi-competitor startup and footprint
 
@@ -42,12 +42,12 @@ runs with no warmup.
 
 | Tool | Ubuntu `--version` warm | Windows `--version` warm | Ubuntu peak RSS | Cold `--version` (Ubuntu) | Binary (Ubuntu / Windows) |
 |---|---:|---:|---:|---:|---:|
-| `fcode` | 1.10 ms | 31.27 ms | 4.1 MiB | 1.03 ms | 23.5 MB / 17.2 MB |
-| `opencode` | 81.50 ms | 196.18 ms | 88.9 MiB | 79.88 ms | 270.5 MB / 272.6 MB |
-| `claude` | 10.39 ms | 62.34 ms | 40.2 MiB | 9.45 ms | 324.4 MB / 326.5 MB |
-| `codex` | 36.83 ms | 115.63 ms | 48.9 MiB | 34.74 ms | 0.0 MB / 0.0 MB |
-| `gemini` | 1291.13 ms | 2642.90 ms | 211.4 MiB | 1244.44 ms | 0.0 MB / 0.0 MB |
-| `aider` | 613.87 ms | 1308.44 ms | 75.8 MiB | 615.78 ms | 0.0 MB / 0.1 MB |
+| `fcode` | 1.29 ms | 15.69 ms | 4.2 MiB | 1.33 ms | 26.0 MB / 19.5 MB |
+| `opencode` | 107.24 ms | 111.40 ms | 89.1 MiB | 99.60 ms | 270.5 MB / 272.6 MB |
+| `claude` | 11.70 ms | 31.37 ms | 40.7 MiB | 11.71 ms | 326.4 MB / 328.4 MB |
+| `codex` | 41.83 ms | 82.84 ms | 49.7 MiB | 41.83 ms | 0.0 MB / 0.0 MB |
+| `gemini` | 1647.17 ms | 1524.46 ms | 213.7 MiB | 1676.78 ms | 0.0 MB / 0.0 MB |
+| `aider` | 799.46 ms | 901.90 ms | 75.9 MiB | 829.89 ms | 0.0 MB / 0.1 MB |
 
 ## Full warm and cold startup tables
 
@@ -55,31 +55,31 @@ runs with no warmup.
 
 | Tool | Ubuntu `--version` | Ubuntu `--help` | Windows `--version` | Windows `--help` |
 |---|---:|---:|---:|---:|
-| `fcode` | 1.10 ms | 1.01 ms | 31.27 ms | 31.29 ms |
-| `opencode` | 81.50 ms | 85.04 ms | 196.18 ms | 191.30 ms |
-| `claude` | 10.39 ms | 35.80 ms | 62.34 ms | 122.94 ms |
-| `codex` | 36.83 ms | 37.15 ms | 115.63 ms | 110.80 ms |
-| `gemini` | 1291.13 ms | 1242.84 ms | 2642.90 ms | 2661.53 ms |
-| `aider` | 613.87 ms | 627.22 ms | 1308.44 ms | 1381.21 ms |
+| `fcode` | 1.29 ms | 1.28 ms | 15.69 ms | 15.57 ms |
+| `opencode` | 107.24 ms | 106.43 ms | 111.40 ms | 112.55 ms |
+| `claude` | 11.70 ms | 40.23 ms | 31.37 ms | 73.09 ms |
+| `codex` | 41.83 ms | 41.94 ms | 82.84 ms | 82.87 ms |
+| `gemini` | 1647.17 ms | 1646.71 ms | 1524.46 ms | 1509.87 ms |
+| `aider` | 799.46 ms | 812.02 ms | 901.90 ms | 952.06 ms |
 
 ### Cold startup median
 
 | Tool | Ubuntu `--version` | Ubuntu `--help` | Windows `--version` | Windows `--help` |
 |---|---:|---:|---:|---:|
-| `fcode` | 1.03 ms | 1.06 ms | 31.32 ms | 31.29 ms |
-| `opencode` | 79.88 ms | 77.75 ms | 186.37 ms | 190.93 ms |
-| `claude` | 9.45 ms | 34.82 ms | 53.67 ms | 105.96 ms |
-| `codex` | 34.74 ms | 36.78 ms | 124.26 ms | 109.47 ms |
-| `gemini` | 1244.44 ms | 1251.39 ms | 2632.72 ms | 2645.44 ms |
-| `aider` | 615.78 ms | 626.74 ms | 1309.13 ms | 1329.73 ms |
+| `fcode` | 1.33 ms | 1.29 ms | 15.46 ms | 15.65 ms |
+| `opencode` | 99.60 ms | 104.91 ms | 109.61 ms | 112.26 ms |
+| `claude` | 11.71 ms | 42.93 ms | 30.66 ms | 68.38 ms |
+| `codex` | 41.83 ms | 41.59 ms | 79.48 ms | 89.60 ms |
+| `gemini` | 1676.78 ms | 1663.46 ms | 1537.37 ms | 1500.08 ms |
+| `aider` | 829.89 ms | 812.51 ms | 851.24 ms | 935.96 ms |
 
 ### Installed footprint (binary / package)
 
 | Tool | Version (Ubuntu) | Ubuntu binary | Ubuntu package | Version (Windows) | Windows binary | Windows package |
 |---|---|---:|---:|---|---:|---:|
-| `fcode` | 1.0.2 | 23.5 MB | 23.5 MB | 1.0.2 | 17.2 MB | 17.2 MB |
+| `fcode` | 1.0.5 | 26.0 MB | 26.0 MB | 1.0.5 | 19.5 MB | 19.5 MB |
 | `opencode` | opencode v2.6.4 | 270.5 MB | 270.5 MB | opencode v2.6.4 | 272.6 MB | 272.6 MB |
-| `claude` | 2.1.353 (Claude Code) | 324.4 MB | 324.6 MB | 2.1.353 (Claude Code) | 326.5 MB | 653.2 MB |
+| `claude` | 2.1.355 (Claude Code) | 326.4 MB | 326.6 MB | 2.1.355 (Claude Code) | 328.4 MB | 657.1 MB |
 | `codex` | codex-cli 0.179.0 | 0.0 MB | 432.9 MB | codex-cli 0.179.0 | 0.0 MB | 508.9 MB |
 | `gemini` | 0.74.1 | 0.0 MB | 126.1 MB | 0.74.1 | 0.0 MB | 135.4 MB |
 | `aider` | aider 0.86.2 | 0.0 MB | 649.2 MB | aider 0.86.2 | 0.1 MB | 607.8 MB |
@@ -91,15 +91,15 @@ the same latency.
 
 | Metric | Ubuntu runner | Windows runner |
 |---|---:|---:|
-| Daemon RSS, idle | 13.6 MiB | N/A |
-| Daemon RSS, 10 sessions | 14.3 MiB | N/A |
-| Hash read, 20k lines | 1.43 ms | 1.74 ms |
-| 200 atomic LINE#HASH edits | 3.50 ms | 5.93 ms |
-| Hash edit throughput | 57,201 edits/s | 33,720 edits/s |
-| Repository search median | 24.44 ms | 2.06 ms |
-| In-process MCP dispatch median | 0.33 ms | N/A |
-| SQLite WAL + sqlite-vec + FTS5 RRF (`k=60`) median | 2.18 ms | N/A |
-| Hermes Harness-Bench | 7/7 (100.0%) in 4.63 ms | N/A |
+| Daemon RSS, idle | 14.7 MiB | N/A |
+| Daemon RSS, 10 sessions | 15.2 MiB | N/A |
+| Hash read, 20k lines | 2.14 ms | 1.54 ms |
+| 200 atomic LINE#HASH edits | 4.51 ms | 6.08 ms |
+| Hash edit throughput | 44,373 edits/s | 32,881 edits/s |
+| Repository search median | 34.45 ms | 1.34 ms |
+| In-process MCP dispatch median | 0.38 ms | N/A |
+| SQLite WAL + sqlite-vec + FTS5 RRF (`k=60`) median | 2.75 ms | N/A |
+| Hermes Harness-Bench | 7/7 (100.0%) in 5.32 ms | N/A |
 
 The hybrid query used 1,000 indexed events and 100 samples with sqlite-vec
 v0.1.9. The MCP figure used 500 in-process calls. No model inference is included
@@ -123,8 +123,8 @@ in daemon RSS or tool latency.
 Notes on this table, checked against upstream documentation and public
 repositories on 2026-12-22:
 
-- Measured CLI versions are the 2026-12-19 v1.0.2 evidence above (`opencode`
-  v2.6.4, Claude Code 2.1.353, Codex CLI 0.179.0, Gemini CLI 0.74.1, Aider
+- Measured CLI versions are the 2026-12-22 v1.0.5 evidence above (`opencode`
+  v2.6.4, Claude Code 2.1.355, Codex CLI 0.179.0, Gemini CLI 0.74.1, Aider
   0.86.2). Current releases move often; the paired same-runner numbers stay the
   benchmark claim. A `0.0 MB` binary cell is a thin launcher or npm shim; the
   runtime lives in the installed package tree shown in the footprint table.
