@@ -98,7 +98,7 @@ jobs:
         run: bash scripts/bench-compare.sh benchmarks/results-ubuntu.json
 
       - name: Upload Ubuntu benchmark artifacts
-        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fcode-benchmarks-ubuntu
           path: |
@@ -173,7 +173,7 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-compare-windows.ps1 -BinDir target\release -OutPath benchmarks\results-windows.json
 
       - name: Upload Windows benchmark artifacts
-        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fcode-benchmarks-windows
           path: benchmarks/results-windows.json
@@ -216,7 +216,7 @@ jobs:
           cat dist/BENCHMARKS.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload neutral benchmark evidence
-        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fcode-benchmarks-neutral
           path: |
