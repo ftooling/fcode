@@ -394,7 +394,7 @@ pub struct McpClient {
 }
 
 enum ClientTransport {
-    Stdio(Mutex<StdioTransport>),
+    Stdio(Box<Mutex<StdioTransport>>),
     Http(Mutex<StreamableHttpTransport>),
     Sse(Mutex<SseTransport>),
 }
@@ -440,7 +440,7 @@ impl McpClient {
         };
         let transport = match config.transport_kind()? {
             McpTransportKind::Stdio => {
-                ClientTransport::Stdio(Mutex::new(StdioTransport::spawn(&config)?))
+                ClientTransport::Stdio(Box::new(Mutex::new(StdioTransport::spawn(&config)?)))
             }
             McpTransportKind::StreamableHttp => {
                 let raw = config.url.as_deref().unwrap_or_default();
