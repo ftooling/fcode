@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-latest, macos-15-intel]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -55,6 +55,19 @@ jobs:
       - name: Tests
         run: cargo test --workspace --all-targets
 
+      - name: Desktop frontend check (macOS)
+        if: matrix.os == 'macos-15-intel'
+        shell: bash
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.15.0 --activate
+          node --version
+          pnpm --version
+          pnpm --dir apps/desktop install --frozen-lockfile
+          pnpm --dir apps/desktop typecheck
+          pnpm --dir apps/desktop test
+          pnpm --dir apps/desktop build
+
       - name: Install cargo-deny
         if: matrix.os == 'ubuntu-24.04'
         run: |
@@ -78,7 +91,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        # The macOS desktop frontend check is folded into the single macOS
+        # Rust job so CI only requests one macOS runner per run.
+        os: [ubuntu-24.04, windows-latest]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
