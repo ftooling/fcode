@@ -601,13 +601,17 @@ async fn approval_required_rejects_untrusted_static_stdio_mcp_before_spawn() {
     if let Some(parent) = static_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    #[cfg(windows)]
+    let command = "C:\\Windows\\System32\\cmd.exe";
+    #[cfg(not(windows))]
+    let command = "/bin/true";
     std::fs::write(
         &static_path,
         json!({
             "servers": [{
                 "name": "untrusted",
                 "transport": "stdio",
-                "command": "/bin/true"
+                "command": command
             }]
         })
         .to_string(),

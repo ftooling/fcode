@@ -291,13 +291,21 @@ async fn v2_meta_options_and_structured_updates_stream() {
                 "systemPrompt capability missing: {init_value}"
             );
 
+            #[cfg(windows)]
+            let stdio_command = "C:\\Windows\\System32\\cmd.exe";
+            #[cfg(not(windows))]
+            let stdio_command = "/bin/sh";
+            #[cfg(windows)]
+            let stdio_args = json!(["/C", "exit", "0"]);
+            #[cfg(not(windows))]
+            let stdio_args = json!(["-c", "true"]);
             let new_request: V2New = serde_json::from_value(json!({
                 "cwd": dir.path(),
                 "mcpServers": [{
                     "type": "stdio",
                     "name": "local-stdio",
-                    "command": "/bin/sh",
-                    "args": ["-c", "true"]
+                    "command": stdio_command,
+                    "args": stdio_args
                 }],
                 "systemPrompt": {
                     "mode": "append",
@@ -354,9 +362,13 @@ async fn v2_meta_options_and_structured_updates_stream() {
     assert_eq!(contexts[0].options.session.max_steps, Some(30));
     assert_eq!(contexts[0].options.session.max_tokens, Some(8192));
     assert_eq!(contexts[0].options.session.mcp_servers.len(), 1);
+    #[cfg(windows)]
+    let expected_command = "C:\\Windows\\System32\\cmd.exe";
+    #[cfg(not(windows))]
+    let expected_command = "/bin/sh";
     assert_eq!(
         contexts[0].options.session.mcp_servers[0].command,
-        "/bin/sh"
+        expected_command
     );
     assert_eq!(
         contexts[0].options.prompt.model.as_deref(),
