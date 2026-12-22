@@ -794,9 +794,10 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fcode-acp"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "agent-client-protocol",
+ "fcode-mcp",
  "fcode-protocol",
  "serde_json",
  "tempfile",
@@ -807,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-bench"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "fcode-brand",
  "fcode-memory",
@@ -820,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-brand"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "serde_json",
  "sha2 0.10.9",
@@ -828,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-cli"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -869,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-core"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "dunce",
@@ -888,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-mcp"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "fcode-protocol",
  "fcode-tools",
@@ -908,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-memory"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "fcode-protocol",
  "jiff 1.1.1",
@@ -923,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-plugin"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -934,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-protocol"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "jiff 1.1.1",
  "schemars 1.2.3",
@@ -945,22 +946,25 @@ dependencies = [
 
 [[package]]
 name = "fcode-provider"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "futures",
  "jiff 1.1.1",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
+ "tokio",
  "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
 name = "fcode-swarm"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "fcode-provider",
@@ -975,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-tools"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "fcode-protocol",
  "gix",
@@ -992,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-tui"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "crossterm",
  "dunce",
@@ -3022,12 +3026,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
  "webpki-roots",
 ]
@@ -4125,6 +4131,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

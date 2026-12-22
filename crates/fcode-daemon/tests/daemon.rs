@@ -258,7 +258,7 @@ async fn http_health_openapi_and_session_lifecycle() {
         .await
         .expect("events");
     let events = body_json(events).await;
-    assert_eq!(events["events"].as_array().expect("events").len(), 3);
+    assert_eq!(events["events"].as_array().expect("events").len(), 4);
 
     let snapshot = app
         .clone()
@@ -921,6 +921,7 @@ fn approval_harness() -> ApprovalHarness {
                         provider_call_id: "call_approval".to_string(),
                         tool: "edit_file".to_string(),
                         arguments: json!({"path": "src/lib.rs"}),
+                        thought_signature: None,
                     }],
                 },
                 fcode_core::ModelStep {
@@ -1171,6 +1172,7 @@ async fn approved_write_file_reaches_the_real_dispatcher_in_ask_mode() {
                         provider_call_id: "call_write".to_string(),
                         tool: "write_file".to_string(),
                         arguments: json!({"path": "approved.txt", "content": "approved by engine\n"}),
+                        thought_signature: None,
                     }],
                 },
                 fcode_core::ModelStep {

@@ -8,7 +8,7 @@
 //! Every provider enforces its configured model policy before any HTTP request
 //! is built.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -26,12 +26,14 @@ use fcode_provider::wire::ImageAttachment;
 use fcode_provider::{
     ApiKey, ChatMessage, ChatRequest, ChatResponse, ChatRole, DialectDriver, FunctionCall,
     HttpRequest, HttpResponse, HttpTransport, ModelPolicy, OpenAiChatDriver, PRESETS,
-    ProviderError, ProviderId, ToolCall, ToolDefinition, VULTR_BASE_URL, WireKind,
+    ProviderError, ProviderId, ToolCall, ToolDefinition, VULTR_BASE_URL, VertexAuth, WireKind,
+    model_output_limit,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
 
+use crate::mcp_session::McpSessionRegistry;
 use crate::provider_pool::ProviderPoolRegistry;
 
 /// System prompt shared by every provider step.
@@ -68,10 +70,28 @@ impl HttpTransport for SharedTransport {
     }
 }
 
-/// Production HTTPS transport with redirects disabled.
+fn provider_http_client(
+    pinned: Option<(&str, &[SocketAddr])>,
+) -> Result<reqwest::Client, ProviderError> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(300))
+        .user_agent(concat!("fcode/", env!("CARGO_PKG_VERSION")));
+    if let Some((host, addresses)) = pinned {
+        builder = builder.resolve_to_addrs(host, addresses);
+    }
+    builder
+        .build()
+        .map_err(|error| ProviderError::Transport(error.to_string()))
+}
+
+/// Production HTTPS transport with redirects disabled and pinned DNS.
 #[derive(Debug, Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
+    pinned: Arc<RwLock<HashMap<String, reqwest::Client>>>,
 }
 
 impl ReqwestTransport {
@@ -81,24 +101,93 @@ impl ReqwestTransport {
     ///
     /// Returns a transport error when the HTTP client cannot be built.
     pub fn new() -> Result<Self, ProviderError> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(120))
-            .timeout(Duration::from_secs(300))
-            .user_agent(concat!("fcode/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|error| ProviderError::Transport(error.to_string()))?;
-        Ok(Self { client })
+        Ok(Self {
+            client: provider_http_client(None)?,
+            pinned: Arc::new(RwLock::new(HashMap::new())),
+        })
+    }
+
+    async fn client_for_url(&self, raw_url: &str) -> Result<reqwest::Client, ProviderError> {
+        let url = url::Url::parse(raw_url)
+            .map_err(|error| ProviderError::Transport(format!("invalid provider URL: {error}")))?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| ProviderError::Transport("provider URL has no host".to_string()))?
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+        if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+            return Ok(self.client.clone());
+        }
+        if matches!(
+            host.as_str(),
+            "metadata"
+                | "metadata.google.internal"
+                | "metadata.azure.internal"
+                | "instance-data"
+                | "instance-data.ec2.internal"
+        ) || host.ends_with(".internal")
+            || host.ends_with(".local")
+        {
+            return Err(ProviderError::Transport(format!(
+                "provider host `{host}` is not publicly routable"
+            )));
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if fcode_mcp::ssrf::is_blocked_ip(ip) {
+                return Err(ProviderError::Transport(format!(
+                    "provider address `{ip}` is not publicly routable"
+                )));
+            }
+            return Ok(self.client.clone());
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        let cache_key = format!("{host}:{port}");
+        if let Some(client) = self
+            .pinned
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
+            return Ok(client);
+        }
+        let lookup = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| ProviderError::Transport("provider DNS resolution timed out".to_string()))?
+        .map_err(|error| ProviderError::Transport(format!("DNS resolution failed: {error}")))?;
+        let addresses: Vec<SocketAddr> = lookup.collect();
+        if addresses.is_empty() {
+            return Err(ProviderError::Transport(
+                "provider DNS returned no addresses".to_string(),
+            ));
+        }
+        for address in &addresses {
+            if fcode_mcp::ssrf::is_blocked_ip(address.ip()) {
+                return Err(ProviderError::Transport(format!(
+                    "provider address `{}` is not publicly routable",
+                    address.ip()
+                )));
+            }
+        }
+        let client = provider_http_client(Some((host.as_str(), &addresses)))?;
+        let mut guard = self
+            .pinned
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        Ok(guard.entry(cache_key).or_insert(client).clone())
     }
 }
 
 #[async_trait]
 impl HttpTransport for ReqwestTransport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, ProviderError> {
+        let client = self.client_for_url(&request.url).await?;
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|error| ProviderError::Transport(format!("invalid method: {error}")))?;
-        let mut builder = self.client.request(method, &request.url);
+        let mut builder = client.request(method, &request.url);
         for (name, value) in &request.headers {
             builder = builder.header(name, value);
         }
@@ -167,7 +256,9 @@ pub struct ProviderBackend {
     custom: Arc<RwLock<BTreeMap<String, CustomProvider>>>,
     pools: ProviderPoolRegistry,
     governors: Arc<RwLock<BTreeMap<String, Arc<fcode_provider::Governor>>>>,
-    max_tokens: u32,
+    max_tokens: Option<u32>,
+    vertex_auth: Arc<VertexAuth>,
+    mcp: Option<Arc<McpSessionRegistry>>,
 }
 
 impl Clone for ProviderBackend {
@@ -179,6 +270,8 @@ impl Clone for ProviderBackend {
             pools: self.pools.clone(),
             governors: Arc::clone(&self.governors),
             max_tokens: self.max_tokens,
+            vertex_auth: Arc::clone(&self.vertex_auth),
+            mcp: self.mcp.clone(),
         }
     }
 }
@@ -195,6 +288,7 @@ impl std::fmt::Debug for ProviderBackend {
             .field("keys", &format_args!("{} keys", self.keys.len()))
             .field("custom", &custom_keys)
             .field("max_tokens", &self.max_tokens)
+            .field("vertex_adc", &self.vertex_auth.has_local_credential())
             .finish_non_exhaustive()
     }
 }
@@ -213,7 +307,33 @@ impl ProviderBackend {
             ),
             governors: Arc::new(RwLock::new(BTreeMap::new())),
             max_tokens: max_tokens_from_env(),
+            vertex_auth: Arc::new(VertexAuth::from_env()),
+            mcp: None,
         }
+    }
+
+    /// Attach the shared per-session external MCP registry.
+    #[must_use]
+    pub fn with_mcp(mut self, mcp: Arc<McpSessionRegistry>) -> Self {
+        self.mcp = Some(mcp);
+        self
+    }
+
+    fn vertex_ready(&self) -> bool {
+        self.vertex_auth.has_local_credential() && self.vertex_auth.has_project()
+    }
+
+    /// Replace the Vertex ADC auth source (tests and explicit embeddings).
+    #[must_use]
+    pub fn with_vertex_auth(mut self, auth: Arc<VertexAuth>) -> Self {
+        self.vertex_auth = auth;
+        self
+    }
+
+    /// Shared Vertex ADC token source.
+    #[must_use]
+    pub fn vertex_auth(&self) -> Arc<VertexAuth> {
+        Arc::clone(&self.vertex_auth)
     }
 
     fn governor_for(&self, provider: &ProviderId) -> Arc<fcode_provider::Governor> {
@@ -309,7 +429,7 @@ impl ProviderBackend {
             env_keys.insert(name.clone(), value.clone());
         }
         let mut custom = custom_providers_from_doc(&doc)?;
-        register_presets_into(&mut custom, &env_keys, &doc);
+        register_presets_into(&mut custom, &env_keys, &doc, self.vertex_ready());
         {
             let mut guard = self.custom.write().unwrap_or_else(|e| e.into_inner());
             *guard = custom;
@@ -329,7 +449,7 @@ impl ProviderBackend {
     /// Returns only structural errors; individual invalid entries are skipped.
     pub fn reload_from_document(&self, doc: &ProvidersDocument) -> Result<(), CoreError> {
         let mut custom = custom_providers_from_doc(doc)?;
-        register_presets_into(&mut custom, &self.keys, doc);
+        register_presets_into(&mut custom, &self.keys, doc, self.vertex_ready());
         {
             let mut guard = self.custom.write().unwrap_or_else(|e| e.into_inner());
             *guard = custom;
@@ -398,7 +518,7 @@ impl ProviderBackend {
         }
         let base_url = base_url.into();
         let local = is_loopback_base(&base_url);
-        if api_key_env.is_none() && !local {
+        if api_key_env.is_none() && !local && wire != WireKind::Vertex {
             return Err(CoreError::Backend(format!(
                 "provider `{name}` needs api_key_env unless it is a loopback server"
             )));
@@ -494,7 +614,10 @@ impl ProviderBackend {
                 .pools
                 .pool(name)
                 .is_some_and(|pool| pool.has_selectable_key(Timestamp::now()));
-            if (entry.local || env_ready || pool_ready) && !ready.iter().any(|r| r == name) {
+            let adc_ready = entry.wire == WireKind::Vertex && self.vertex_ready();
+            if (entry.local || env_ready || pool_ready || adc_ready)
+                && !ready.iter().any(|r| r == name)
+            {
                 ready.push(name.clone());
             }
         }
@@ -581,6 +704,7 @@ impl ProviderBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn infer_with_key(
         &self,
         provider: &ProviderId,
@@ -588,7 +712,8 @@ impl ProviderBackend {
         variant: Option<&str>,
         messages: Vec<ChatMessage>,
         tools: Vec<ToolDefinition>,
-        key: ApiKey,
+        key: Option<ApiKey>,
+        max_tokens: u32,
     ) -> Result<ChatResponse, ProviderError> {
         let policy = self
             .policy(provider)
@@ -599,7 +724,7 @@ impl ProviderBackend {
             tools,
             tool_choice: Some("auto".to_string()),
             temperature: Some(0.2),
-            max_tokens: Some(self.max_tokens),
+            max_tokens: Some(max_tokens),
             reasoning_effort: None,
             stream: true,
         };
@@ -618,10 +743,36 @@ impl ProviderBackend {
                 (entry.base_url.clone(), entry.policy.clone(), entry.wire)
             }
         };
+        if wire == WireKind::Vertex {
+            request.stream = false;
+            let project = self
+                .vertex_auth
+                .project()
+                .map(str::to_string)
+                .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
+                .or_else(|| std::env::var("VERTEX_PROJECT").ok())
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    ProviderError::InvalidConfig(
+                        "Vertex project missing: set GOOGLE_CLOUD_PROJECT or configure ADC project_id".to_string(),
+                    )
+                })?;
+            let location = self.vertex_auth.location().to_string();
+            let driver = DialectDriver::vertex_with_auth(
+                provider.clone(),
+                project,
+                location,
+                (*self.vertex_auth).clone(),
+                policy,
+                self.transport.clone(),
+            )?;
+            return driver.chat(&request).await;
+        }
         if !provider.is_builtin() {
             guard_provider_endpoint(&base_url).map_err(ProviderError::InvalidResponse)?;
         }
-        if wire != WireKind::OpenAiChat {
+        let key = key.ok_or_else(|| ProviderError::MissingCredential(provider.clone()))?;
+        if !matches!(wire, WireKind::OpenAiChat | WireKind::Ollama) {
             request.stream = false;
             let driver = DialectDriver::new(
                 provider.clone(),
@@ -643,6 +794,24 @@ impl ProviderBackend {
         driver.chat_merged(&request).await
     }
 
+    fn provider_wire(&self, provider: &ProviderId) -> Result<WireKind, CoreError> {
+        match provider {
+            ProviderId::Vultr => Ok(WireKind::OpenAiChat),
+            ProviderId::Custom(name) => self
+                .custom
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(name)
+                .map(|entry| entry.wire)
+                .ok_or_else(|| {
+                    CoreError::Backend(format!(
+                        "custom provider `{name}` is not declared in providers.toml"
+                    ))
+                }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn infer(
         &self,
         provider: &ProviderId,
@@ -650,8 +819,14 @@ impl ProviderBackend {
         variant: Option<&str>,
         messages: Vec<ChatMessage>,
         tools: Vec<ToolDefinition>,
+        max_tokens: u32,
     ) -> Result<ChatResponse, CoreError> {
-        let pool = self.pools.pool(provider.as_str());
+        let is_vertex = self.provider_wire(provider)? == WireKind::Vertex;
+        let pool = if is_vertex {
+            None
+        } else {
+            self.pools.pool(provider.as_str())
+        };
         let max_attempts = pool.as_ref().map_or(1, |p| p.len().clamp(1, 3));
         let mut last_err: Option<CoreError> = None;
         let mut last_rate_limit: Option<Option<u64>> = None;
@@ -662,7 +837,12 @@ impl ProviderBackend {
             let permit = governor
                 .acquire(Timestamp::now())
                 .map_err(|err| CoreError::Backend(err.to_string()))?;
-            let (selected, key) = self.select_pool_key(provider)?;
+            let (selected, key) = if is_vertex {
+                (None, None)
+            } else {
+                let (selected, key) = self.select_pool_key(provider)?;
+                (selected, Some(key))
+            };
             let outcome = self
                 .infer_with_key(
                     provider,
@@ -671,6 +851,7 @@ impl ProviderBackend {
                     messages.clone(),
                     tools.clone(),
                     key,
+                    max_tokens,
                 )
                 .await;
             drop(permit);
@@ -749,10 +930,19 @@ impl ProviderBackend {
 
     fn messages(&self, request: &ModelRequest) -> Vec<ChatMessage> {
         let mut messages = Vec::new();
-        let system = format!(
+        let mut system = format!(
             "{AGENT_SYSTEM_PROMPT}\n\nWorkspace: {}",
             request.cwd.display()
         );
+        if let Some(append) = request
+            .system_prompt_append
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            system.push_str("\n\n");
+            system.push_str(append);
+        }
         messages.push(ChatMessage::text(ChatRole::System, system));
         for turn in &request.history {
             if let Some(message) = map_turn(turn) {
@@ -770,6 +960,21 @@ impl ProviderBackend {
         messages
     }
 
+    fn resolve_max_tokens(&self, provider: &ProviderId, model: &str, request: Option<u32>) -> u32 {
+        if let Some(value) = request.filter(|value| *value > 0) {
+            return value.clamp(1, 131_072);
+        }
+        if let Some(value) = self.max_tokens {
+            return value.clamp(1, 131_072);
+        }
+        if let Some(limit) = model_output_limit(provider.as_str(), model) {
+            return u32::try_from(limit)
+                .unwrap_or(DEFAULT_MAX_TOKENS)
+                .clamp(512, 65_536);
+        }
+        DEFAULT_MAX_TOKENS
+    }
+
     async fn step_internal(
         &self,
         request: ModelRequest,
@@ -779,14 +984,31 @@ impl ProviderBackend {
         self.policy(&provider)?
             .authorize(&model, fcode_provider::ModelCapability::Chat)
             .map_err(provider_error)?;
-        let tools = if with_tools {
+        let mut tools = if with_tools {
             tool_definitions()
         } else {
             Vec::new()
         };
+        if with_tools && let Some(mcp) = &self.mcp {
+            for descriptor in mcp.tool_definitions(request.session_id) {
+                tools.push(ToolDefinition::function(
+                    descriptor.name,
+                    descriptor.description,
+                    descriptor.parameters,
+                ));
+            }
+        }
         let messages = self.messages(&request);
+        let resolved_max_tokens = self.resolve_max_tokens(&provider, &model, request.max_tokens);
         let response = self
-            .infer(&provider, &model, variant.as_deref(), messages, tools)
+            .infer(
+                &provider,
+                &model,
+                variant.as_deref(),
+                messages,
+                tools,
+                resolved_max_tokens,
+            )
             .await?;
         let message = response.assistant_message().map_err(provider_error)?;
         let calls = message
@@ -797,12 +1019,15 @@ impl ProviderBackend {
                 tool: call.function.name.clone(),
                 arguments: serde_json::from_str(&call.function.arguments)
                     .unwrap_or_else(|_| Value::String(call.function.arguments.clone())),
+                thought_signature: call.thought_signature.clone(),
             })
             .collect::<Vec<_>>();
         let usage = response.usage.map(|usage| fcode_protocol::TokenUsage {
             input_tokens: usage.prompt_tokens,
             output_tokens: usage.completion_tokens,
-            reasoning_tokens: None,
+            reasoning_tokens: (usage.reasoning_tokens > 0).then_some(usage.reasoning_tokens),
+            cached_input_tokens: (usage.cached_prompt_tokens > 0)
+                .then_some(usage.cached_prompt_tokens),
         });
         Ok(ModelStep {
             text: message.content.unwrap_or_default(),
@@ -851,8 +1076,16 @@ impl ModelBackend for ProviderBackend {
                 ),
             ),
         ];
+        let max_tokens = self.resolve_max_tokens(&provider, &model, None);
         let response = self
-            .infer(&provider, &model, variant.as_deref(), messages, Vec::new())
+            .infer(
+                &provider,
+                &model,
+                variant.as_deref(),
+                messages,
+                Vec::new(),
+                max_tokens,
+            )
             .await?;
         let message = response.assistant_message().map_err(provider_error)?;
         Ok(message.content.unwrap_or_default())
@@ -865,19 +1098,27 @@ fn map_turn(turn: &ModelTurn) -> Option<ChatMessage> {
         fcode_core::ModelRole::Assistant => {
             let mut message = ChatMessage::text(ChatRole::Assistant, turn.text.clone());
             message.reasoning_content = turn.reasoning.clone();
+            message.thought_signature = turn.thought_signature.clone();
             message.tool_calls = turn
                 .tool_calls
                 .iter()
-                .map(|call| ToolCall {
-                    id: call.provider_call_id.clone(),
-                    kind: "function".to_string(),
-                    function: FunctionCall {
-                        name: call.tool.clone(),
-                        arguments: match &call.arguments {
-                            Value::String(raw) => raw.clone(),
-                            value => serde_json::to_string(value).unwrap_or_else(|_| "{}".into()),
+                .map(|call| {
+                    let mut tool_call = ToolCall {
+                        id: call.provider_call_id.clone(),
+                        kind: "function".to_string(),
+                        function: FunctionCall {
+                            name: call.tool.clone(),
+                            arguments: match &call.arguments {
+                                Value::String(raw) => raw.clone(),
+                                value => {
+                                    serde_json::to_string(value).unwrap_or_else(|_| "{}".into())
+                                }
+                            },
                         },
-                    },
+                        thought_signature: call.thought_signature.clone(),
+                    };
+                    let _ = &mut tool_call;
+                    tool_call
                 })
                 .collect();
             if turn.text.is_empty() && !turn.tool_calls.is_empty() {
@@ -885,10 +1126,18 @@ fn map_turn(turn: &ModelTurn) -> Option<ChatMessage> {
             }
             Some(message)
         }
-        fcode_core::ModelRole::Tool => Some(ChatMessage::tool_result(
-            turn.provider_call_id.clone().unwrap_or_default(),
-            turn.text.clone(),
-        )),
+        fcode_core::ModelRole::Tool => {
+            let mut message = ChatMessage::tool_result(
+                turn.provider_call_id.clone().unwrap_or_default(),
+                turn.text.clone(),
+            );
+            if let Some(name) = turn.tool_name.as_deref()
+                && !name.is_empty()
+            {
+                message = message.with_name(name);
+            }
+            Some(message)
+        }
     }
 }
 
@@ -1121,12 +1370,11 @@ fn provider_error(error: ProviderError) -> CoreError {
     }
 }
 
-fn max_tokens_from_env() -> u32 {
+fn max_tokens_from_env() -> Option<u32> {
     std::env::var(MAX_TOKENS_ENV)
         .ok()
         .and_then(|value| value.parse().ok())
         .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_MAX_TOKENS)
 }
 
 fn load_providers_doc() -> Result<ProvidersDocument, CoreError> {
@@ -1164,18 +1412,27 @@ pub(crate) fn validate_provider_doc_entry_shape(
         Some(value) => WireKind::parse(value).ok_or_else(|| {
             CoreError::InvalidRequest(format!(
                 "provider `{name}` has unknown wire `{value}`; use openai_chat, \
-                 openai_responses, anthropic_messages, or gemini_native"
+                 openai_responses, anthropic_messages, gemini_native, vertex, or ollama"
             ))
         })?,
     };
-    validate_provider_base_url(&entry.base_url).map_err(CoreError::InvalidRequest)?;
-    let local = is_loopback_base(&entry.base_url);
-    if entry.api_key_env.is_none() && entry.keys.is_empty() && !local {
+    if matches!(wire, WireKind::Bedrock | WireKind::Azure) {
+        return Err(CoreError::InvalidRequest(format!(
+            "provider `{name}` uses unsupported wire `{}`; use an OpenAI-compatible gateway instead",
+            wire.as_str()
+        )));
+    }
+    let is_vertex = wire == WireKind::Vertex;
+    if !is_vertex || !entry.base_url.trim().is_empty() {
+        validate_provider_base_url(&entry.base_url).map_err(CoreError::InvalidRequest)?;
+    }
+    let local = !is_vertex && is_loopback_base(&entry.base_url);
+    if !is_vertex && entry.api_key_env.is_none() && entry.keys.is_empty() && !local {
         return Err(CoreError::InvalidRequest(format!(
             "provider `{name}` needs api_key_env or a key entry unless it is a loopback server"
         )));
     }
-    if !local && !entry.base_url.starts_with("https://") {
+    if !local && !is_vertex && !entry.base_url.starts_with("https://") {
         return Err(CoreError::InvalidRequest(format!(
             "provider `{name}` must use https:// unless it is loopback"
         )));
@@ -1196,7 +1453,7 @@ pub(crate) fn validate_provider_doc_entry(
     entry: &StoredProviderConfig,
 ) -> Result<(String, WireKind, bool, fcode_provider::ModelPolicy), CoreError> {
     let valid = validate_provider_doc_entry_shape(name, entry)?;
-    if !valid.2 {
+    if valid.1 != WireKind::Vertex && !valid.2 {
         guard_provider_endpoint(&valid.0).map_err(CoreError::InvalidRequest)?;
     }
     Ok(valid)
@@ -1240,6 +1497,7 @@ fn register_presets_into(
     custom: &mut BTreeMap<String, CustomProvider>,
     env_keys: &BTreeMap<String, String>,
     doc: &ProvidersDocument,
+    vertex_ready: bool,
 ) {
     if std::env::var("FCODE_DISABLE_PRESETS").is_ok_and(|value| value == "1") {
         return;
@@ -1259,7 +1517,8 @@ fn register_presets_into(
                 || std::env::var(preset.api_key_env)
                     .ok()
                     .is_some_and(|v| !v.trim().is_empty()));
-        if !has_pool_keys && !has_env_key && !preset.local {
+        let has_adc = preset.wire == WireKind::Vertex && vertex_ready;
+        if !has_pool_keys && !has_env_key && !preset.local && !has_adc {
             continue;
         }
         let env = (!preset.api_key_env.is_empty()).then(|| preset.api_key_env.to_string());
@@ -1443,6 +1702,8 @@ mod tests {
             images: Vec::new(),
             history: Vec::new(),
             tool_context: Vec::new(),
+            system_prompt_append: None,
+            max_tokens: None,
         }
     }
 
@@ -1654,6 +1915,48 @@ mod tests {
             "unexpected: {error}"
         );
         assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn model_aware_max_tokens_and_system_prompt_append_reach_the_wire() {
+        let transport = MockTransport::new(vec![
+            chat_response(json!({"role":"assistant","content":"ok"})),
+            chat_response(json!({"role":"assistant","content":"ok"})),
+            chat_response(json!({"role":"assistant","content":"ok"})),
+        ]);
+        let backend = ProviderBackend::new(Arc::new(transport.clone()))
+            .with_custom_provider(
+                "mock-provider",
+                "http://127.0.0.1:9/v1",
+                "FCODE_TEST_API_KEY",
+                vec!["gemini-4-neon".to_string()],
+                Vec::new(),
+            )
+            .expect("custom provider")
+            .with_key("FCODE_TEST_API_KEY", "test-key");
+        let mut default_request = request("mock-provider/gemini-4-neon", "hi");
+        default_request.system_prompt_append = Some("workspace orchestration rule".to_string());
+        backend.step(default_request).await.expect("step");
+        let mut override_request = request("mock-provider/gemini-4-neon", "hi");
+        override_request.max_tokens = Some(1024);
+        backend.step(override_request).await.expect("step 2");
+        backend
+            .step(request("mock-provider/gemini-4-neon", "hi"))
+            .await
+            .expect("step 3");
+        let requests = transport.requests.lock().expect("requests");
+        let first: Value = serde_json::from_slice(&requests[0].body).expect("body");
+        assert_eq!(first["max_tokens"], json!(65_536));
+        assert!(
+            first["messages"][0]["content"]
+                .as_str()
+                .expect("system")
+                .contains("workspace orchestration rule")
+        );
+        let second: Value = serde_json::from_slice(&requests[1].body).expect("body");
+        assert_eq!(second["max_tokens"], json!(1024));
+        let third: Value = serde_json::from_slice(&requests[2].body).expect("body");
+        assert_eq!(third["max_tokens"], json!(65_536));
     }
 
     #[test]

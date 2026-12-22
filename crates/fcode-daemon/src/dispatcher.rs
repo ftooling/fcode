@@ -27,6 +27,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::checkpoints::CheckpointStore;
 use crate::environments::{self, DEFAULT_ENVIRONMENT_ID, EnvironmentRegistry};
+use crate::mcp_session::McpSessionRegistry;
 use crate::permission::PermissionRegistry;
 use crate::read_only::ReadOnlyRegistry;
 
@@ -44,6 +45,7 @@ pub struct WorkspaceDispatcher {
     permission: Option<Arc<PermissionRegistry>>,
     plugins: Option<Arc<RwLock<CordisRuntime>>>,
     environments: Option<Arc<EnvironmentRegistry>>,
+    mcp: Option<Arc<McpSessionRegistry>>,
 }
 
 impl Default for WorkspaceDispatcher {
@@ -71,6 +73,7 @@ impl WorkspaceDispatcher {
             permission: None,
             plugins: None,
             environments: None,
+            mcp: None,
         }
     }
 
@@ -86,6 +89,13 @@ impl WorkspaceDispatcher {
     #[must_use]
     pub fn with_plugins(mut self, plugins: Arc<RwLock<CordisRuntime>>) -> Self {
         self.plugins = Some(plugins);
+        self
+    }
+
+    /// Attach the per-session external MCP client registry.
+    #[must_use]
+    pub fn with_mcp(mut self, mcp: Arc<McpSessionRegistry>) -> Self {
+        self.mcp = Some(mcp);
         self
     }
 
@@ -1061,10 +1071,49 @@ impl ToolDispatcher for WorkspaceDispatcher {
                 )
                 .await
             }
+            other if other.starts_with("mcp__") => {
+                if let Some(mcp) = &self.mcp {
+                    mcp.call_tool(invocation.session_id, other, invocation.arguments.clone())
+                        .await
+                        .map(bounded)
+                        .map_err(CoreError::Backend)
+                } else {
+                    Err(CoreError::InvalidRequest(format!("unknown tool `{other}`")))
+                }
+            }
             other => Err(CoreError::InvalidRequest(format!("unknown tool `{other}`"))),
         };
-        match (result, plugin_note) {
-            (Ok(output), Some(note)) => Ok(format!("{note}\n{output}")),
+        let mut result = result;
+        let mut post_note: Option<String> = None;
+        if let Some(plugins) = &self.plugins {
+            let output_for_middleware = match &result {
+                Ok(output) => output.clone(),
+                Err(error) => error.to_string(),
+            };
+            let decision = {
+                let guard = plugins.read().unwrap_or_else(|e| e.into_inner());
+                guard.evaluate_post_tool(
+                    &invocation.tool,
+                    &invocation.arguments.to_string(),
+                    &output_for_middleware,
+                )
+            };
+            match decision {
+                MiddlewareDecision::Allow => {}
+                MiddlewareDecision::Deny { plugin, reason } => {
+                    result = Err(CoreError::InvalidRequest(format!(
+                        "tool `{}` blocked by plugin `{plugin}` after execution: {reason}",
+                        invocation.tool
+                    )));
+                }
+                MiddlewareDecision::Annotate { plugin, note } => {
+                    post_note = Some(format!("[plugin:{plugin}] {note}"));
+                }
+            }
+        }
+        let notes: Vec<String> = [plugin_note, post_note].into_iter().flatten().collect();
+        match (result, notes.is_empty()) {
+            (Ok(output), false) => Ok(format!("{}\n{output}", notes.join("\n"))),
             (other, _) => other,
         }
     }
@@ -1681,6 +1730,56 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: Option<R>) ->
 mod tests {
     use super::*;
     use fcode_protocol::{SessionId, TurnId};
+
+    #[tokio::test]
+    async fn pre_and_post_tool_plugin_middlewares_both_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("file.txt"), "hello world\n").expect("write");
+        let manifest = fcode_plugin::parse_manifest(
+            r#"
+name = "hook-guard"
+version = "0.1.0"
+description = "Pre and post tool hook"
+capabilities = ["middleware.tool"]
+
+[[middlewares]]
+hook = "pre_tool"
+tool_pattern = "read_file"
+action = "annotate"
+message = "pre checked"
+
+[[middlewares]]
+hook = "post_tool"
+tool_pattern = "read_file"
+action = "annotate"
+message = "post reviewed"
+"#,
+        )
+        .expect("manifest");
+        let mut runtime = CordisRuntime::new();
+        runtime.register(manifest, dir.path().to_path_buf(), "test", true);
+        runtime.start_all().expect("start");
+        let plugins = Arc::new(RwLock::new(runtime));
+        let dispatcher = WorkspaceDispatcher::new().with_plugins(plugins);
+        let invocation = ToolInvocation {
+            session_id: SessionId::new(),
+            cwd: dir.path().to_path_buf(),
+            turn_id: TurnId::new(),
+            call_id: fcode_protocol::ToolCallId::new(),
+            tool: "read_file".to_string(),
+            arguments: serde_json::json!({"path": "file.txt"}),
+        };
+        let output = dispatcher.dispatch(invocation).await.expect("read");
+        assert!(
+            output.contains("[plugin:hook-guard] pre checked"),
+            "{output}"
+        );
+        assert!(
+            output.contains("[plugin:hook-guard] post reviewed"),
+            "{output}"
+        );
+        assert!(output.contains("hello world"), "{output}");
+    }
 
     #[tokio::test]
     async fn read_only_sessions_cannot_write_or_shell() {

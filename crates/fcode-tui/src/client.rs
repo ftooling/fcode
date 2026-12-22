@@ -87,6 +87,59 @@ impl DaemonClient {
         self.get("/api/v1/providers").await
     }
 
+    /// Search the full provider catalog through the daemon.
+    pub async fn providers_catalog(&self, query: &str) -> Result<Value, String> {
+        if query.trim().is_empty() {
+            self.get("/api/v1/providers/catalog").await
+        } else {
+            self.get(&format!(
+                "/api/v1/providers/catalog?q={}",
+                urlencode(query.trim())
+            ))
+            .await
+        }
+    }
+
+    /// Probe loopback local model servers.
+    pub async fn providers_local_probe(&self) -> Result<Value, String> {
+        self.post("/api/v1/providers/local/probe", json!({})).await
+    }
+
+    /// Two-step connect using the shared daemon API.
+    pub async fn connect_provider(&self, body: Value) -> Result<Value, String> {
+        self.post("/api/v1/providers/connect", body).await
+    }
+
+    /// Run a registered plugin slash command through the daemon.
+    pub async fn run_plugin_command(
+        &self,
+        command: &str,
+        args: &[String],
+        cwd: &str,
+    ) -> Result<Value, String> {
+        self.post(
+            "/api/v1/commands/run",
+            json!({"command": command, "args": args, "cwd": cwd}),
+        )
+        .await
+    }
+
+    /// List registered plugin slash commands.
+    pub async fn plugin_commands(&self) -> Result<Value, String> {
+        self.get("/api/v1/commands").await
+    }
+
+    /// Live test a configured provider.
+    pub async fn test_provider(&self, provider: &str) -> Result<Value, String> {
+        self.post(&format!("/api/v1/providers/{provider}/test"), json!({}))
+            .await
+    }
+
+    /// Delete/disconnect a stored provider.
+    pub async fn delete_provider(&self, provider: &str) -> Result<Value, String> {
+        self.delete(&format!("/api/v1/providers/{provider}")).await
+    }
+
     /// Model catalog.
     pub async fn models(&self) -> Result<Value, String> {
         self.get("/api/v1/models").await
@@ -138,6 +191,7 @@ impl DaemonClient {
             "title": title,
             "prompt": null,
             "permission": permission,
+            "surface": "tui",
         });
         if let Some(environment) = environment.map(str::trim).filter(|id| !id.is_empty())
             && let Some(map) = body.as_object_mut()
@@ -964,4 +1018,34 @@ fn urlencode(value: &str) -> String {
             _ => format!("%{byte:02X}"),
         })
         .collect()
+}
+
+/// Append an OpenCode-style `#variant` reasoning suffix to a bare route.
+#[must_use]
+pub fn model_with_effort(model: &str, effort: &str) -> String {
+    let base = model.split('#').next().unwrap_or(model).trim();
+    let effort = effort.trim();
+    if base.is_empty() || effort.is_empty() {
+        model.to_string()
+    } else {
+        format!("{base}#{effort}")
+    }
+}
+
+#[cfg(test)]
+mod v105_tests {
+    use super::*;
+
+    #[test]
+    fn model_with_effort_appends_variant_and_replaces_existing() {
+        assert_eq!(
+            model_with_effort("openai/gpt-5.5", "high"),
+            "openai/gpt-5.5#high"
+        );
+        assert_eq!(
+            model_with_effort("openai/gpt-5.5#low", "max"),
+            "openai/gpt-5.5#max"
+        );
+        assert_eq!(model_with_effort("openai/gpt-5.5", ""), "openai/gpt-5.5");
+    }
 }

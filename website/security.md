@@ -1,6 +1,6 @@
 # Security Model
 
-This page describes boundaries that exist in the code of v1.0.4: not
+This page describes boundaries that exist in the code of v1.0.5: not
 aspirational controls. The full contract lives in
 [`docs/SECURITY_MODEL.md`](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
 

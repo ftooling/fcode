@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Furkan Köykıran
 import { t } from "../i18n";
 import { escapeHtml, modelWithEffort, workspaceName } from "../lib/format";
-import { stripEffort } from "../state/store";
+import { state, stripEffort } from "../state/store";
 import type { OrchestratorMode, UiState } from "../state/types";
 
 export interface SlashCommand {
@@ -60,7 +60,7 @@ export function slashCommands(cwd: string): SlashCommand[] {
     workspace,
   });
 
-  return [
+  const builtin = [
     make(
       "/help",
       workspace
@@ -81,6 +81,25 @@ export function slashCommands(cwd: string): SlashCommand[] {
     make("/undo", t("composer.slash.undo")),
     make("/clear", t("composer.slash.clear")),
   ];
+  const seen = new Set(builtin.map((entry) => entry.command));
+  const runtime = (state as any).pluginsRuntime?.commands;
+  if (Array.isArray(runtime)) {
+    for (const raw of runtime) {
+      const name = String(raw?.name ?? "").trim();
+      const command = name.startsWith("/") ? name : `/${name}`;
+      if (!name || seen.has(command)) continue;
+      seen.add(command);
+      const plugin = String(raw?.plugin ?? "plugin");
+      builtin.push(
+        make(
+          command,
+          `${String(raw?.description ?? "").trim() || t("plugins.tabPlugins")} · ${plugin}`,
+          " [args]",
+        ),
+      );
+    }
+  }
+  return builtin;
 }
 
 function formatSize(value: unknown): string {

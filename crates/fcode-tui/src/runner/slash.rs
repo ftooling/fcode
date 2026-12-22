@@ -3,6 +3,8 @@
 
 //! Interactive slash-command handlers.
 
+use serde_json::json;
+
 use super::keys::enter_workspace;
 use super::*;
 
@@ -55,6 +57,15 @@ pub(super) fn dispatch_slash(
                 efforts[(current + 1) % efforts.len()].to_string()
             };
             state.reasoning_effort = next.clone();
+            if let Some(session) = state.session.clone() {
+                let route = client::model_with_effort(&state.model, &state.reasoning_effort);
+                runtime.spawn(client::switch_model(
+                    client.clone(),
+                    session,
+                    route,
+                    tx.clone(),
+                ));
+            }
             state.set_status(format!("reasoning effort · {next}"));
         }
         "/compact" => {
@@ -73,10 +84,11 @@ pub(super) fn dispatch_slash(
             if rest.is_empty() {
                 state.open_mode(Mode::ModelPicker);
             } else if let Some(session) = state.session.clone() {
+                let route = client::model_with_effort(rest, &state.reasoning_effort);
                 runtime.spawn(client::switch_model(
                     client.clone(),
                     session,
-                    rest.to_string(),
+                    route,
                     tx.clone(),
                 ));
             }
@@ -222,6 +234,40 @@ pub(super) fn dispatch_slash(
                 let _ = tx.send(UiEvent::Plugins(rows));
             });
         }
+        "/disconnect" => {
+            let id = rest.split_whitespace().next().unwrap_or("");
+            if id.is_empty() {
+                state.set_status("usage: /disconnect <provider-id>");
+            } else {
+                match runtime.block_on(client.delete_provider(id)) {
+                    Ok(_) => {
+                        state.set_status(format!("disconnected provider `{id}`"));
+                        if let Ok(value) = runtime.block_on(client.providers_manage()) {
+                            let _ = tx.send(UiEvent::ProvidersManage(
+                                value["providers"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|p| {
+                                        let id = p["id"].as_str().unwrap_or("");
+                                        let ready = if p["ready"].as_bool().unwrap_or(false) {
+                                            "●"
+                                        } else {
+                                            "○"
+                                        };
+                                        let wire = p["wire"].as_str().unwrap_or("openai_chat");
+                                        let keys =
+                                            p["keys"].as_array().map(|a| a.len()).unwrap_or(0);
+                                        format!("{ready} {id:<14} {wire:<18} keys:{keys}")
+                                    })
+                                    .collect(),
+                            ));
+                        }
+                    }
+                    Err(error) => state.set_status(format!("disconnect failed: {error}")),
+                }
+            }
+        }
         "/providers" => {
             let client = client.clone();
             let tx = tx.clone();
@@ -249,12 +295,67 @@ pub(super) fn dispatch_slash(
             });
         }
         "/connect" => {
-            let report = connect_report(rest);
-            state.push_system(report.text);
-            state.set_status(format!(
-                "connect · showing {} of {} provider(s) · `fcode providers add <id>` connects one",
-                report.shown, report.total
-            ));
+            let mut parts = rest.split_whitespace();
+            let first = parts.next().unwrap_or("");
+            let second = parts.next();
+            if first.is_empty() {
+                let local = runtime
+                    .block_on(client.providers_local_probe())
+                    .unwrap_or_else(|_| json!({"servers": []}));
+                let catalog = runtime
+                    .block_on(client.providers_catalog(""))
+                    .unwrap_or_else(|_| json!({"providers": []}));
+                let has_catalog = catalog["providers"]
+                    .as_array()
+                    .is_some_and(|providers| !providers.is_empty());
+                let text = if has_catalog {
+                    connect_report_daemon(&local, &catalog)
+                } else {
+                    connect_report("")
+                };
+                state.push_system(text.text);
+                state.set_status(format!(
+                    "connect · {} of {} provider(s) · `/connect <id> <key>` connects one",
+                    text.shown, text.total
+                ));
+            } else {
+                let mut body = json!({"id": first, "test": true});
+                if let Some(key) = second {
+                    body["api_key"] = json!(key);
+                }
+                match runtime.block_on(client.connect_provider(body)) {
+                    Ok(res) => {
+                        let ok = res["test"]["ok"].as_bool().unwrap_or(false);
+                        state.push_system(format!(
+                            "connect `{first}` · test {} · {}",
+                            if ok { "passed" } else { "failed" },
+                            if ok {
+                                format!(
+                                    "{} model(s)",
+                                    res["test"]["models_count"].as_u64().unwrap_or(0)
+                                )
+                            } else {
+                                res["test"]["error"]
+                                    .as_str()
+                                    .unwrap_or("unknown error")
+                                    .to_string()
+                            }
+                        ));
+                        state.set_status(format!(
+                            "provider `{first}` {}",
+                            if ok {
+                                "connected"
+                            } else {
+                                "saved (test failed)"
+                            }
+                        ));
+                    }
+                    Err(error) => {
+                        state.push_system(format!("connect failed: {error}"));
+                        state.set_status("connect failed");
+                    }
+                }
+            }
         }
         "/usage" => {
             let client = client.clone();
@@ -816,7 +917,32 @@ materializes it on first `GET /api/v1/config/raw?kind=mcp`)"
             state.diff.clear();
             state.set_status("local transcript cleared");
         }
-        other => state.set_status(format!("unknown command `{other}`")),
+        other => {
+            let args = rest
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            match runtime.block_on(client.run_plugin_command(other, &args, &state.workspace)) {
+                Ok(res) => {
+                    let output = res["output"].as_str().unwrap_or("").trim().to_string();
+                    if output.is_empty() {
+                        state.set_status(format!(
+                            "plugin command {} ok",
+                            res["command"].as_str().unwrap_or(other)
+                        ));
+                    } else {
+                        state.push_system(format!(
+                            "{} · {}\n{}",
+                            res["command"].as_str().unwrap_or(other),
+                            res["plugin"].as_str().unwrap_or("plugin"),
+                            output
+                        ));
+                        state.set_status(format!("plugin command {} ok", other));
+                    }
+                }
+                Err(_) => state.set_status(format!("unknown command `{other}`")),
+            }
+        }
     }
     let _ = active_session;
     Ok(None)
@@ -1432,7 +1558,7 @@ fn on_off(value: bool) -> &'static str {
 
 /// One `/connect` catalog report: popular providers pinned on top for an
 /// empty query, the top 15 matches otherwise, each with the exact
-/// `fcode providers add <id>` and API-key env-var instructions.
+/// `fcode providers connect <id>` and API-key env-var instructions.
 struct ConnectReport {
     total: usize,
     shown: usize,
@@ -1468,8 +1594,56 @@ fn connect_report(query: &str) -> ConnectReport {
         text.push('\n');
     }
     text.push_str(
-        "connect: `fcode providers add <id>` · then export that provider's `env` API-key \
-variable above (local servers need no key)",
+        "connect: `/connect <id> <api-key>` (or `fcode providers connect <id>`) · local servers and Vertex ADC need no key",
+    );
+    ConnectReport { total, shown, text }
+}
+
+/// Build the `/connect` report from daemon catalog + local probe payloads.
+fn connect_report_daemon(local: &Value, catalog: &Value) -> ConnectReport {
+    let local_servers = local["servers"].as_array().cloned().unwrap_or_default();
+    let providers = catalog["providers"].as_array().cloned().unwrap_or_default();
+    let total = providers.len();
+    let mut text = String::new();
+    if !local_servers.is_empty() {
+        text.push_str("local servers detected (no key required):\n");
+        for server in &local_servers {
+            text.push_str(&format!(
+                "  ● {} · {} · `/connect {}`\n",
+                server["id"].as_str().unwrap_or(""),
+                server["base_url"].as_str().unwrap_or(""),
+                server["id"].as_str().unwrap_or("")
+            ));
+        }
+    }
+    text.push_str(&format!(
+        "provider catalog · {total} providers · local and popular first · `/connect <query>` search\n"
+    ));
+    let shown = providers.len().min(15);
+    for provider in providers.iter().take(shown) {
+        let supported = provider["supported"].as_bool().unwrap_or(false);
+        let models = provider["models"].as_array().map_or(0, Vec::len);
+        text.push_str(&format!(
+            "  {} {} [{}] · wire {} · {} model(s){}\n",
+            if supported { "✓" } else { "!" },
+            provider["id"].as_str().unwrap_or(""),
+            provider["tier"].as_str().unwrap_or(""),
+            provider["wire"].as_str().unwrap_or(""),
+            models,
+            if supported {
+                String::new()
+            } else {
+                format!(
+                    " · {}",
+                    provider["unsupported_reason"]
+                        .as_str()
+                        .unwrap_or("unsupported")
+                )
+            }
+        ));
+    }
+    text.push_str(
+        "connect: `/connect <id> <api-key>` (paste key; local servers and Vertex ADC need no key)",
     );
     ConnectReport { total, shown, text }
 }
@@ -1493,8 +1667,16 @@ fn connect_row(provider: &fcode_provider::FullCatalogProvider) -> String {
         provider.base_url.as_str()
     };
     format!(
-        "{} · {} [{}] · auth {auth} · wire {} · env {env} · {base} → `fcode providers add {}`",
-        provider.id, provider.name, provider.tier, provider.wire, provider.id
+        "{} · {} [{}] · auth {auth} · wire {} · env {env} · {base} → `/connect {}`{}",
+        provider.id,
+        provider.name,
+        provider.tier,
+        provider.wire,
+        provider.id,
+        provider
+            .unsupported_reason()
+            .map(|reason| format!(" · unsupported: {reason}"))
+            .unwrap_or_default()
     )
 }
 
@@ -1531,6 +1713,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn daemon_connect_report_puts_local_first_and_marks_unsupported() {
+        let local = json!({"servers": [{
+            "id": "ollama",
+            "name": "Ollama",
+            "base_url": "http://127.0.0.1:11434/v1"
+        }]});
+        let catalog = json!({"providers": [
+            {"id": "ollama", "tier": "local", "wire": "ollama", "supported": true, "models": []},
+            {"id": "openai", "tier": "popular", "wire": "openai_responses", "supported": true, "models": ["gpt-5.5"]},
+            {"id": "amazon-bedrock", "tier": "popular", "wire": "bedrock", "supported": false, "unsupported_reason": "Bedrock wire dialect is not implemented in native Rust", "models": []}
+        ]});
+        let report = connect_report_daemon(&local, &catalog);
+        assert_eq!(report.total, 3);
+        assert!(report.text.contains("local servers detected"));
+        assert!(report.text.contains("● ollama"));
+        assert!(report.text.contains("! amazon-bedrock"));
+        assert!(report.text.contains("Bedrock wire dialect"));
+        assert!(report.text.contains("/connect <id> <api-key>"));
+        let local_pos = report.text.find("● ollama").expect("local");
+        let openai_pos = report.text.find("✓ openai").expect("openai");
+        assert!(local_pos < openai_pos);
+    }
+
+    #[test]
     fn connect_report_pins_popular_tier_first_when_query_is_empty() {
         let report = connect_report("");
         assert!(
@@ -1548,7 +1754,7 @@ mod tests {
             .min()
             .expect("non-popular providers follow");
         assert!(popular < other, "the popular tier must be pinned on top");
-        assert!(report.text.contains("fcode providers add"));
+        assert!(report.text.contains("/connect"));
     }
 
     #[test]
@@ -1556,7 +1762,7 @@ mod tests {
         let report = connect_report("ollama");
         assert!(report.total >= 1, "ollama must be findable in the catalog");
         assert!(report.text.contains("ollama"));
-        assert!(report.text.contains("`fcode providers add ollama`"));
+        assert!(report.text.contains("`/connect ollama`"));
         let missing = connect_report("definitely-not-a-provider-xyz");
         assert_eq!(missing.total, 0);
         assert!(missing.text.contains("no provider matched"));

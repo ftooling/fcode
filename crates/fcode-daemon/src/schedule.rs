@@ -476,6 +476,7 @@ pub fn run_due(
                     model: job.model.clone(),
                     title: Some(format!("scheduled {}", job.id)),
                     prompt: None,
+                    options: fcode_core::SessionOptions::default(),
                 })
                 .await
             {
@@ -580,6 +581,7 @@ pub async fn run_now(
             model: job.model.clone(),
             title: Some(title),
             prompt: None,
+            options: fcode_core::SessionOptions::default(),
         })
         .await
         .map_err(|error| ScheduleError::Io(error.to_string()))?;

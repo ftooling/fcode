@@ -84,7 +84,11 @@
 .provider-list .provider-row .meta { color: var(--text-faint); font-family: var(--mono); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .wizard-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.wizard-key-row { display: grid; grid-template-columns: 1fr auto auto auto; gap: 6px; align-items: center; padding: 7px 9px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--elevated-2); margin-bottom: 6px; }
+.wizard-keys-scroll { overflow-x: auto; max-width: 100%; }
+.wizard-key-table { width: 100%; border-collapse: collapse; }
+.wizard-key-table th { text-align: left; font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-faint); padding: 4px 5px; }
+.wizard-key-row td { padding: 4px 5px; vertical-align: middle; }
+.wizard-key-row input { min-width: 56px; }
 .wizard-key-meta { font-family: var(--mono); font-size: 10px; color: var(--text-secondary); overflow-wrap: anywhere; }
 
 .automation-studio-bar { display: flex; gap: 8px; align-items: stretch; margin-bottom: 12px; }

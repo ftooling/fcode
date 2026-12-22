@@ -12,8 +12,8 @@ a custom `providers.toml` entry with its own model list:
 
 | Family | Providers |
 |---|---|
-| Cloud | Anthropic, OpenAI, Google Gemini, OpenRouter, DeepSeek, Groq, xAI, Mistral, Together, Fireworks, Cerebras, Perplexity, GitHub Models, GitHub Copilot, Cohere, Hugging Face |
-| Gateways | Azure OpenAI, Bedrock-compatible, Vertex-compatible (you supply the endpoint) |
+| Cloud | Anthropic, OpenAI, Google Gemini, Google Vertex AI (ADC), OpenRouter, DeepSeek, Groq, xAI, Mistral, Together, Fireworks, Cerebras, Perplexity, GitHub Models, GitHub Copilot, Cohere, Hugging Face |
+| Gateways | Azure OpenAI and Bedrock-compatible templates (catalog entries marked unsupported; use a compatible gateway), Vertex-compatible gateway (you supply the endpoint) |
 | Local | Ollama, LM Studio, llama.cpp, vLLM |
 
 Model lists for those families come from the embedded models.dev catalog
@@ -23,8 +23,10 @@ deprecated models are excluded.
 Routes are `provider/model`, for example `openai/gpt-5`,
 `anthropic/claude-sonnet-4`, or `ollama/llama3.2:3b` for a local server.
 
-All four wire dialects are supported: `openai_chat`, `openai_responses`,
-`anthropic_messages`, and `gemini_native`.
+All five wire dialects are supported: `openai_chat`, `openai_responses`,
+`anthropic_messages`, `gemini_native`, and `vertex` (Google Cloud ADC).
+Bedrock and Azure wire variants remain catalog-only and are marked
+`supported: false` with an `unsupported_reason` in the provider API.
 
 Rules:
 

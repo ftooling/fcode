@@ -445,7 +445,6 @@ function hubProviders(state: UiState): string {
           const keyCount = Array.isArray(provider?.keys) ? provider.keys.length : 0;
           const wire = escapeHtml(String(provider?.wire ?? "openai_chat"));
           const providerId = String(provider?.id ?? "");
-          const source = String(provider?.source ?? "custom");
           const sourceKind = providerSource(provider);
           return `<div class="provider-row" data-provider-id="${escapeHtml(providerId)}" data-provider-source="${sourceKind}">
             <div class="provider-row-main">
@@ -458,7 +457,7 @@ function hubProviders(state: UiState): string {
               <span class="badge ${ready ? "ready" : ""}">${escapeHtml(ready ? t("status.ready") : t("status.offline"))}</span>
               <span class="hint">${escapeHtml(t("pool.keyCount", { count: keyCount }))}</span>
               <button type="button" class="ghost-button small" data-action="open-provider-wizard" data-provider-id="${escapeHtml(providerId)}" ${MIN}>${escapeHtml(t("wizard.manage"))}</button>
-              ${source === "custom" ? `<button type="button" class="icon-button small" data-action="delete-provider" data-provider-id="${escapeHtml(providerId)}" title="${escapeHtml(`${t("common.delete")} ${name}`)}" aria-label="${escapeHtml(`${t("common.delete")} ${name}`)}">${escapeHtml("\u2715")}</button>` : ""}
+              ${(sourceKind === "custom" || Boolean(provider.base_url) || keyCount > 0) && providerId !== "vultr" ? `<button type="button" class="icon-button small" data-action="delete-provider" data-provider-id="${escapeHtml(providerId)}" title="${escapeHtml(`${t("common.delete")} ${name}`)}" aria-label="${escapeHtml(`${t("common.delete")} ${name}`)}">${escapeHtml("\u2715")}</button>` : ""}
             </div>
           </div>`;
         })
@@ -816,6 +815,27 @@ export function renderSettingsPage(state: UiState): string {
 }
 
 export function renderMcpPage(state: UiState): string {
+  const runtime = (state as any).mcpRuntime;
+  const sessions = (Array.isArray(runtime?.sessions) ? runtime.sessions : []).filter(
+    (session: any) => Array.isArray(session?.tools) && session.tools.length > 0,
+  );
+  const connectedCount = sessions.reduce((sum: number, session: any) => sum + (session.tools?.length ?? 0), 0);
+  const connectedMarkup = connectedCount === 0
+    ? `<section class="mcp-connected-section mcp-connected-empty" data-mcp-connected-empty>
+        <div class="settings-row"><h3>${escapeHtml(t("mcp.connectedTools"))}</h3><span class="badge">0</span></div>
+        <p class="hint">${escapeHtml(t("mcp.noConnectedTools"))}</p>
+      </section>`
+    : `<section class="mcp-connected-section" data-mcp-connected>
+        <div class="settings-row"><h3>${escapeHtml(t("mcp.connectedTools"))}</h3><span class="badge">${connectedCount}</span></div>
+        <div class="mcp-connected-list">${sessions.map((session: any) =>
+          `<div class="mcp-connected-session" data-mcp-session="${escapeHtml(String(session.session_id ?? ""))}">
+            <span class="mcp-connected-session-id">${escapeHtml(String(session.session_id ?? ""))}</span>
+            ${(Array.isArray(session.tools) ? session.tools : []).map((tool: any) =>
+              `<div class="mcp-connected-tool"><strong>${escapeHtml(String(tool.name ?? ""))}</strong><span class="hint">${escapeHtml(String(tool.server ?? ""))} · ${escapeHtml(String(tool.tool ?? ""))}${tool.description ? ` · ${escapeHtml(String(tool.description))}` : ""}</span></div>`,
+            ).join("")}
+          </div>`,
+        ).join("")}</div>
+      </section>`;
   return `<div class="settings-page mcp-page">
     <div class="settings-row">
       <div>
@@ -823,6 +843,7 @@ export function renderMcpPage(state: UiState): string {
         <p class="hint">${escapeHtml(t("mcp.pageSubtitle"))}</p>
       </div>
     </div>
+    ${connectedMarkup}
     ${renderMcpSection(state)}
   </div>`;
 }

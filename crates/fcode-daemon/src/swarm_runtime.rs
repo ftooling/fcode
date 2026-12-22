@@ -65,6 +65,7 @@ impl SwarmSessionRunner for EngineSwarmRunner {
                 model: request.model.clone(),
                 title: Some(title),
                 prompt: None,
+                options: fcode_core::SessionOptions::default(),
             })
             .await
             .map_err(|error| SwarmError::Agent(error.to_string()))?;

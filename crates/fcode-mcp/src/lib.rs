@@ -16,6 +16,7 @@
 //! embedded inside the daemon.
 
 pub mod bridge;
+pub mod client;
 pub mod error;
 pub mod presets;
 pub mod registry;
@@ -28,6 +29,10 @@ use std::sync::{Arc, Mutex};
 pub use bridge::{
     BRIDGE_PROTOCOL, BridgeCapability, BridgeManifest, BridgeStatus, BridgeTransport,
     load_manifest, planned_bridges,
+};
+pub use client::{
+    DEFAULT_CALL_TIMEOUT, DEFAULT_CONNECT_TIMEOUT, ExternalMcpTool, MCP_PROTOCOL_VERSION,
+    McpClient, McpClientError, McpServerConfig, McpTransportKind, probe_server, validate_mcp_url,
 };
 pub use error::McpServerError;
 pub use presets::Preset;

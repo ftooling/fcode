@@ -60,6 +60,85 @@ pub struct FullCatalogProvider {
     pub models: Vec<FullCatalogModel>,
 }
 
+impl FullCatalogProvider {
+    /// Parsed wire dialect, when the catalog label is known.
+    #[must_use]
+    pub fn wire_kind(&self) -> Option<crate::WireKind> {
+        crate::WireKind::parse(&self.wire)
+    }
+
+    /// Why this provider cannot be connected by the native drivers, or `None`
+    /// when it routes through a working dialect.
+    #[must_use]
+    pub fn unsupported_reason(&self) -> Option<&'static str> {
+        let Some(wire) = self.wire_kind() else {
+            return Some("Unknown wire protocol label");
+        };
+        match wire {
+            crate::WireKind::Bedrock => {
+                return Some(
+                    "Bedrock wire dialect is not implemented in native Rust; use a Bedrock-compatible OpenAI gateway",
+                );
+            }
+            crate::WireKind::Azure => {
+                return Some(
+                    "Azure deployment wire dialect is not implemented; use an Azure OpenAI-compatible gateway",
+                );
+            }
+            crate::WireKind::OpenAiChat
+            | crate::WireKind::OpenAiResponses
+            | crate::WireKind::AnthropicMessages
+            | crate::WireKind::GeminiNative
+            | crate::WireKind::Ollama
+            | crate::WireKind::Vertex => {}
+        }
+        if self.id == "google-vertex-anthropic" {
+            return Some(
+                "Vertex Anthropic rawPredict requires provider-specific OAuth; use Gemini-native Vertex models or a gateway",
+            );
+        }
+        if self.id != "google-vertex" && self.base_url.trim().is_empty() {
+            return Some(
+                "Provider endpoint URL is not declared; configure it in Advanced settings",
+            );
+        }
+        None
+    }
+
+    /// Whether the catalog entry can be connected by a native dialect today.
+    #[must_use]
+    pub fn is_supported(&self) -> bool {
+        self.unsupported_reason().is_none()
+    }
+
+    /// Whether one model id can be routed by this provider's native dialect.
+    #[must_use]
+    pub fn supports_model(&self, model_id: &str) -> bool {
+        if self.id == "google-vertex" {
+            let lower = model_id.to_ascii_lowercase();
+            return lower.starts_with("gemini")
+                && !lower.contains("image")
+                && !lower.contains("tts")
+                && !lower.contains("embedding")
+                && !lower.contains("lyria");
+        }
+        if matches!(self.wire_kind(), Some(crate::WireKind::Vertex)) {
+            let lower = model_id.to_ascii_lowercase();
+            return lower.starts_with("gemini");
+        }
+        true
+    }
+
+    /// Catalog models filtered to those the native dialect can route.
+    #[must_use]
+    pub fn supported_models(&self) -> Vec<&FullCatalogModel> {
+        self.models
+            .iter()
+            .filter(|model| self.supports_model(&model.id))
+            .collect()
+    }
+}
+
 /// The embedded `models.dev` provider catalog.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullCatalog {
@@ -111,6 +190,25 @@ pub fn search_catalog(query: &str) -> Vec<&'static FullCatalogProvider> {
 #[must_use]
 pub fn catalog_provider(id: &str) -> Option<&'static FullCatalogProvider> {
     full_catalog().providers.iter().find(|p| p.id == id)
+}
+
+/// Declared output-token limit for a model route, used to derive a sensible
+/// per-model `max_tokens` default. Provider-specific matches win.
+#[must_use]
+pub fn model_output_limit(provider: &str, model: &str) -> Option<u64> {
+    let catalog = full_catalog();
+    if let Some(entry) = catalog.providers.iter().find(|p| p.id == provider)
+        && let Some(found) = entry.models.iter().find(|m| m.id == model)
+    {
+        return Some(found.output);
+    }
+    catalog.providers.iter().find_map(|entry| {
+        entry
+            .models
+            .iter()
+            .find(|m| m.id == model)
+            .map(|m| m.output)
+    })
 }
 
 #[cfg(test)]

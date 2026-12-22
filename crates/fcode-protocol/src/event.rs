@@ -60,6 +60,9 @@ pub struct TokenUsage {
     /// Reasoning tokens when the provider reports them separately.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
+    /// Prompt tokens served from the provider cache when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
 }
 
 /// Why a foreground turn paused cleanly without failing.
@@ -199,10 +202,28 @@ pub enum SessionEventKind {
         /// DeepSeek-compatible upstreams require it on later turns.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning: Option<String>,
+        /// Gemini thought signature attached to the provider tool call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
         /// Registered tool name.
         tool: String,
         /// Validated JSON arguments.
         arguments: serde_json::Value,
+    },
+    /// One model inference step completed with structured token usage.
+    StepCompleted {
+        /// Turn that produced the step.
+        turn_id: TurnId,
+        /// One-based inference step index within the turn.
+        step: u32,
+        /// Provider/model pair that produced this step.
+        model: String,
+        /// Token accounting for this step.
+        usage: TokenUsage,
+        /// Number of tool calls requested by this step.
+        tool_calls: u32,
+        /// Wall-clock duration of the provider step in milliseconds.
+        duration_ms: u64,
     },
     /// A tool call finished successfully or with a captured error.
     ToolCallCompleted {

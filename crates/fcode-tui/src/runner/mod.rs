@@ -187,10 +187,12 @@ fn run() -> Result<(), String> {
                 Some(route) => state.model = route,
                 None => {
                     state.push_system(
-                        "no provider is ready · run `fcode providers add <id>` or `/connect` \
+                        "no provider is ready · run `fcode providers connect <id>` or `/connect` \
 to connect one, or start with `--model <provider/model>`",
                     );
-                    state.set_status("no model configured · /connect · fcode providers add <id>");
+                    state.set_status(
+                        "no model configured · /connect · fcode providers connect <id>",
+                    );
                 }
             },
             Err(error) => state.set_status(format!("model lookup failed: {error}")),
@@ -513,7 +515,7 @@ pub(super) fn ensure_live_session(
         }
         if state.model.trim().is_empty() {
             return Err(
-                "no model configured · run `fcode providers add <id>` or /connect, or set FCODE_MODEL"
+                "no model configured · run `fcode providers connect <id>` or /connect, or set FCODE_MODEL"
                     .to_string(),
             );
         }
@@ -523,9 +525,10 @@ pub(super) fn ensure_live_session(
     } else {
         state.active_environment.trim()
     };
+    let route = client::model_with_effort(&state.model, &state.reasoning_effort);
     let created = runtime.block_on(client.ensure_session_with_environment(
         &state.workspace,
-        &state.model,
+        &route,
         "",
         &state.permission_mode,
         state.session.as_deref(),

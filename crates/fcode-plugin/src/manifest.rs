@@ -167,6 +167,18 @@ fn validate(manifest: &PluginManifest) -> Result<(), PluginError> {
     }
 
     for cmd in &manifest.commands {
+        let name = cmd.name.trim().trim_start_matches('/');
+        if name.is_empty()
+            || name.len() > 48
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(PluginError::Manifest(format!(
+                "invalid command name {:?}",
+                cmd.name
+            )));
+        }
         if unsafe_executable(&cmd.executable) {
             return Err(PluginError::Manifest(format!(
                 "unsafe executable for command {:?}",

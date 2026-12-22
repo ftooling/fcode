@@ -10,8 +10,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use fcode_protocol::TokenUsage;
+use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::Notify;
+
+use crate::options::PromptContextOptions;
 
 /// Why the executor could not answer a prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -77,8 +81,59 @@ impl CancelToken {
     }
 }
 
+/// Structured executor event forwarded as an ACP session update.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExecutorEvent {
+    /// The model requested one tool call.
+    ToolCallStarted {
+        /// Turn identifier.
+        turn_id: String,
+        /// Local fcode call id.
+        call_id: String,
+        /// Upstream provider call id when available.
+        provider_call_id: Option<String>,
+        /// Tool name.
+        tool: String,
+        /// Validated arguments.
+        arguments: Value,
+    },
+    /// One tool call finished.
+    ToolCallCompleted {
+        /// Turn identifier.
+        turn_id: String,
+        /// Local fcode call id.
+        call_id: String,
+        /// Tool name.
+        tool: String,
+        /// Whether the call succeeded.
+        ok: bool,
+        /// Tool output or error text.
+        output: String,
+        /// Wall-clock duration in milliseconds.
+        duration_ms: u64,
+    },
+    /// One model inference step finished with token accounting.
+    StepCompleted {
+        /// Turn identifier.
+        turn_id: String,
+        /// One-based step index.
+        step: u32,
+        /// Model that produced the step.
+        model: String,
+        /// Token usage for this step.
+        usage: TokenUsage,
+        /// Tool calls requested by this step.
+        tool_calls: u32,
+        /// Wall-clock duration in milliseconds.
+        duration_ms: u64,
+    },
+}
+
+/// Sink receiving structured executor events.
+pub type EventSink = Arc<dyn Fn(ExecutorEvent) + Send + Sync>;
+
 /// One prompt handed to the executor.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PromptContext {
     /// ACP session identifier.
     pub session_id: String,
@@ -88,6 +143,23 @@ pub struct PromptContext {
     pub text: String,
     /// Cooperative per-turn cancellation. Executors must poll or race this.
     pub cancel: Arc<CancelToken>,
+    /// Session and per-prompt extension options.
+    pub options: PromptContextOptions,
+    /// Optional structured event sink used to emit tool/usage updates.
+    pub events: Option<EventSink>,
+}
+
+impl std::fmt::Debug for PromptContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PromptContext")
+            .field("session_id", &self.session_id)
+            .field("cwd", &self.cwd)
+            .field("text_len", &self.text.len())
+            .field("options", &self.options)
+            .field("events", &self.events.is_some())
+            .finish()
+    }
 }
 
 /// One completed answer.
@@ -112,6 +184,10 @@ pub trait PromptExecutor: Send + Sync + 'static {
     ///
     /// Returns [`ExecutorError`] when no answer can be produced.
     fn execute(&self, context: &PromptContext) -> Result<PromptReply, ExecutorError>;
+
+    /// Release per-session resources (external MCP clients, registries) when
+    /// the host closes a session.
+    fn close_session(&self, _session_id: &str) {}
 }
 
 /// Deterministic protocol-fixture executor used by tests and the standalone

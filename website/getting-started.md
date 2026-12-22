@@ -1,8 +1,8 @@
-# Getting Started (v1.0.4)
+# Getting Started (v1.0.5)
 
 fcode is a native Rust coding-agent harness. One daemon owns the journal and the
 agent loop; the terminal, the desktop app, and editor integrations are clients of
-that daemon. This page covers v1.0.4 and gets you from a clone to a verified
+that daemon. This page covers v1.0.5 and gets you from a clone to a verified
 change.
 
 ## Requirements
@@ -32,11 +32,11 @@ Binary outputs:
 
 | Binary | Purpose |
 |---|---|
-| `target/release/fcode` | unified CLI (v1.0.4) |
-| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.4) |
-| `target/release/fcode-tui` | Ratatui client (v1.0.4) |
-| `target/release/fcode-mcp` | MCP server over stdio (v1.0.4) |
-| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.4) |
+| `target/release/fcode` | unified CLI (v1.0.5) |
+| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.5) |
+| `target/release/fcode-tui` | Ratatui client (v1.0.5) |
+| `target/release/fcode-mcp` | MCP server over stdio (v1.0.5) |
+| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.5) |
 
 To install the CLI and the daemon onto your `PATH` instead:
 
@@ -66,7 +66,7 @@ First launch needs no configuration file. fcode registers a preset when its
 credential variable already exists in your environment, and probes the loopback
 ports for local OpenAI-compatible servers (`ollama`, `lmstudio`, `llamacpp`,
 `vllm`). If nothing is ready yet, add a provider from the `/connect` catalog of
-330 providers, or run `fcode providers wizard`.
+330 providers with `fcode providers search <query>` and `fcode providers connect <id>`.
 
 The daemon never invents a route. With no ready provider, a request fails with a
 visible error instead of a silent fallback.
@@ -94,18 +94,28 @@ providers name their own variable in `providers.toml`.
 The daemon starts even when a key is missing. Requests for that provider then fail
 closed with a visible `missing credential` error. There is no silent fallback.
 
-## Guided provider wizard
+## Two-step provider setup
 
-Run `fcode providers wizard` to step through adding your first provider:
+CLI, TUI, and Desktop share the same two-step flow: pick a provider on step 1
+(detected local servers on top, popular and searchable 330-provider catalog
+below), then paste an API key or use one-click connect for local servers and
+Vertex AI ADC on step 2, and press **Connect & Test**.
 
-1. Search the catalog of 330 providers, pick a preset, or add a custom provider
-2. Enter the credential environment variable name
-3. Configure the wire protocol and model list
-4. Choose a KeyPool strategy (round_robin, priority_failover, least_used)
-5. Verify the provider is ready with `fcode providers`
+From the CLI:
 
-The wizard writes to `~/.config/fcode/providers.toml` and, if you opt in, adds
-entries to `~/.config/fcode/workspaces.toml` for KeyPool integration. The same
+```bash
+fcode providers local                    # detected loopback servers
+fcode providers search <query>           # search the 330-provider catalog
+fcode providers connect <id> --key <KEY>
+fcode providers connect google-vertex    # uses ADC, no API key
+fcode providers                          # credential readiness for registered providers
+```
+
+Full manual controls stay available in the collapsible **Advanced / Manual
+Edit** section in Desktop, and through `fcode providers connect <id>
+--base-url <URL> --wire <wire> --models a,b --key-env ENV` on the CLI. The
+provider is saved to `~/.config/fcode/providers.toml` through the daemon; keys
+can live inline or in `~/.config/fcode/secrets.env` (mode `600`). The same
 catalog is searchable from the TUI and desktop with `/connect`.
 
 ## First run

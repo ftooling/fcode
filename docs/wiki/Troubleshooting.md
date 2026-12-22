@@ -29,7 +29,7 @@ reported with `! … not found next to fcode` but does not fail the run.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `install.sh` / `install.ps1` checksum mismatch or download error | interrupted download or pinned `FCODE_VERSION` missing | retry against [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) or set `FCODE_VERSION=1.0.4` |
+| `install.sh` / `install.ps1` checksum mismatch or download error | interrupted download or pinned `FCODE_VERSION` missing | retry against [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) or set `FCODE_VERSION=1.0.5` |
 | `fcode update --check` reports checks disabled | package-manager install or `FCODE_NO_UPDATE_CHECK=1` set | update through your package manager, unset the env var, or run `fcode update` |
 | `pnpm --dir website install --frozen-lockfile` fails in CI | `package.json` changed without the lockfile | commit the regenerated `website/pnpm-lock.yaml` |
 
@@ -42,7 +42,7 @@ reported with `! … not found next to fcode` but does not fail the run.
 | `ModelNotAllowed` | the route is not on the allowlist | `fcode models` to list valid routes; a custom provider needs its own `chat_models` entry |
 | `fcode doctor` shows `! credentials: none` | no key found at all | set at least one of `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`; local Ollama, LM Studio, llama.cpp, and vLLM need none |
 | a preset you expected is missing | its credential variable is absent, or `FCODE_DISABLE_PRESETS=1` | export the variable or unset the flag; an explicit `providers.toml` entry with the same name always wins |
-| no ready route when starting a run | nothing registered yet | `/connect` to search the catalog, then `fcode providers add <id>` |
+| no ready route when starting a run | nothing registered yet | `/connect` to search and connect, or `fcode providers connect <id>` |
 
 ::: tip Readiness is not a live request
 `fcode providers` and `fcode models` show whether a credential **exists**. They

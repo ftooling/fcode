@@ -28,6 +28,7 @@ pub fn searchable_text(event: &SessionEvent) -> String {
             tool, arguments, ..
         } => format!("{tool} {arguments}"),
         SessionEventKind::ToolCallCompleted { output, .. } => output.clone(),
+        SessionEventKind::StepCompleted { model, .. } => format!("step {model}"),
         SessionEventKind::ApprovalRequested { summary, .. } => summary.clone(),
         SessionEventKind::ApprovalResolved { decision, .. } => format!("{decision:?}"),
         SessionEventKind::TurnCancelled { reason, .. } => reason.clone(),
@@ -95,8 +96,17 @@ mod tests {
                 call_id: fcode_protocol::ToolCallId::new(),
                 provider_call_id: None,
                 reasoning: None,
+                thought_signature: None,
                 tool: "search".to_string(),
                 arguments: serde_json::json!({"q": "leak"}),
+            }),
+            event(SessionEventKind::StepCompleted {
+                turn_id: TurnId::new(),
+                step: 1,
+                model: "mock-provider/model".to_string(),
+                usage: fcode_protocol::TokenUsage::default(),
+                tool_calls: 1,
+                duration_ms: 5,
             }),
             event(SessionEventKind::ToolCallCompleted {
                 turn_id: TurnId::new(),

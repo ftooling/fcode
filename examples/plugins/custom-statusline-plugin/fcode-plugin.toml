@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Furkan Köykıran
 
 name = "custom-statusline-plugin"
-version = "1.0.4"
+version = "1.0.5"
 description = "Declarative statusline companion settings and nightly trigger"
 
 capabilities = ["ui.settings", "automation.trigger"]

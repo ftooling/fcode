@@ -1,6 +1,6 @@
 # Providers & Models
 
-Status: v1.0.4. Model routing in fcode stays explicit, and two rules hold
+Status: v1.0.5. Model routing in fcode stays explicit, and two rules hold
 everywhere:
 
 1. **Explicit model lists**: every provider carries its own list of model ids.
@@ -17,12 +17,12 @@ covers everything else.
 
 `/connect` opens a searchable catalog of 330 known providers: hosted APIs,
 gateways, and local inference servers: from the TUI or the desktop. Each entry
-supplies the base URL, one of the four wire protocols (`openai_chat`,
-`openai_responses`, `anthropic_messages`, `gemini_native`), and the name of the
+supplies the base URL, one of the five wire protocols (`openai_chat`,
+`openai_responses`, `anthropic_messages`, `gemini_native`, `vertex`), and the name of the
 credential environment variable. Selecting an entry writes a `providers.toml`
 record with an editable model list; nothing is registered until a credential
-exists (or the server is loopback). `fcode providers wizard` walks the same
-catalog from the CLI.
+exists (or the server is loopback). The CLI walks the same catalog with
+`fcode providers search <query>` and `fcode providers connect <id>`.
 
 ## Common routes
 
@@ -93,6 +93,7 @@ registration entirely.
 | `openai` | `OPENAI_API_KEY` | `openai_responses` |
 | `anthropic` | `ANTHROPIC_API_KEY` | `anthropic_messages` |
 | `gemini` | `GEMINI_API_KEY` | `gemini_native` |
+| `google-vertex` | Google Cloud ADC (no API key) | `vertex` |
 | `openrouter` | `OPENROUTER_API_KEY` | `openai_chat` |
 | `deepseek` | `DEEPSEEK_API_KEY` | `openai_chat` |
 | `xai` | `XAI_API_KEY` | `openai_chat` |
@@ -103,6 +104,9 @@ registration entirely.
 | `cerebras` | `CEREBRAS_API_KEY` | `openai_chat` |
 | `perplexity` | `PERPLEXITY_API_KEY` | `openai_chat` |
 | `github-models` | `GITHUB_TOKEN` | `openai_chat` |
+| `github-copilot` | `GITHUB_TOKEN` | `openai_chat` |
+| `cohere` | `COHERE_API_KEY` | `openai_chat` |
+| `huggingface` | `HF_TOKEN` | `openai_chat` |
 | `azure-openai` | `AZURE_OPENAI_API_KEY` | `openai_chat` |
 | `bedrock-gateway` | `BEDROCK_GATEWAY_API_KEY` | `openai_chat` |
 | `vertex-gateway` | `VERTEX_GATEWAY_API_KEY` | `openai_chat` |
@@ -110,10 +114,12 @@ registration entirely.
 | `lmstudio` | none (loopback) | `openai_chat` |
 | `llamacpp` | none (loopback) | `openai_chat` |
 | `vllm` | none (loopback) | `openai_chat` |
+| `custom` | you supply the endpoint | `openai_chat` |
 
-That is 16 credentialed presets plus 4 zero-key loopback servers: 20 in total.
-The `/connect` catalog carries the rest of the 330 entries as templates over the
-same four wire protocols.
+That is 19 credential presets (including three gateway templates), one ADC
+preset (`google-vertex`), one `custom` template, and 4 zero-key loopback
+servers: 25 in total. The `/connect` catalog carries the rest of the 330 entries
+as templates over the same five wire protocols.
 
 Notes:
 
@@ -161,7 +167,7 @@ Rules enforced at load time:
   TOML. It may be omitted only for a loopback server.
 - `chat_models` must be non-empty.
 - A custom provider cannot take a built-in preset name.
-- `wire` defaults to `openai_chat`; an unknown value fails the load.
+- `wire` defaults to `openai_chat`; supported values are `openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_native`, `vertex` (ADC), and `ollama` (loopback alias for `openai_chat`). Unsupported catalog wires (Bedrock, Azure, Vertex Anthropic rawPredict) are visibly marked unavailable.
 - The route is `provider/model`, for example `ollama/llama3.2:3b`.
 - The desktop Settings panel writes this file through a validated Tauri command.
   Restart the daemon to load changes.
@@ -181,7 +187,7 @@ route parse -> model list check -> governor -> HTTP -> JSON/SSE decode -> ModelS
 - A `#variant` suffix in the route label (for example `#high` from the desktop
   reasoning pill) is stripped before the wire request; it is a client hint, not
   part of the model id.
-- `FCODE_MAX_TOKENS` sets the per-request output cap (default `8192`).
+- Default `max_tokens` is derived from the selected model catalog output limit and clamped to 512..=65536 unless overridden per request or via `FCODE_MAX_TOKENS`.
 - **KeyPool**: the governor selects the next available key based on the configured
   strategy before building the HTTP request.
 
@@ -219,3 +225,21 @@ The test suite uses scripted transports and real SQLite journals; it does not
 require network access. `cargo nextest run -p fcode-provider` covers the model
 lists, SSE merge, reasoning preservation, tool-call assembly, and sanitized
 errors.
+
+
+## Two-step setup and Vertex AI (v1.0.5)
+
+Pick a provider on step 1 (detected local servers on top, popular and searchable
+catalog below), then paste an API key or use one-click connect for local servers
+and Vertex AI ADC on step 2, and press **Connect & Test**. Advanced controls
+(Base URL, wire, multi-key pool, headers, models) are in the collapsible
+**Advanced / Manual Edit** section. CLI, TUI, and Desktop all call the same
+daemon endpoints, so capabilities are identical.
+
+Google Vertex AI uses Application Default Credentials instead of a static key:
+`GOOGLE_APPLICATION_CREDENTIALS` service-account JWT, gcloud
+`application_default_credentials.json` authorized_user refresh token, or
+`gcloud auth application-default print-access-token`. Tokens are cached in
+memory and refreshed before expiry. Endpoints support `global` and regional
+locations; Gemini bodies round-trip `functionResponse` and `thoughtSignature`
+and report cached and reasoning token usage.

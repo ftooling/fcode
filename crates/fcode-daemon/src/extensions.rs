@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+use sha2::{Digest, Sha256};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -238,6 +240,9 @@ pub fn discover_skills_from(workspace: &Path, plugins_json: &Path) -> Vec<Skill>
             continue;
         };
         for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
             let file = entry.path().join("SKILL.md");
             if !file.is_file() {
                 continue;
@@ -434,6 +439,34 @@ fn repository_name(url: &str) -> Result<String, String> {
     Ok(last)
 }
 
+fn reject_symlinks(root: &Path) -> Result<(), String> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|error| format!("cannot inspect staged repository: {error}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("pinned repository contains a symlink; refusing to install".to_string());
+        }
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(&path)
+                .map_err(|error| format!("cannot read staged repository: {error}"))?
+            {
+                let entry = entry.map_err(|error| error.to_string())?;
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn staging_destination(root: &Path, name: &str) -> PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    root.join(format!(".{name}.staging-{}-{nonce}", std::process::id()))
+}
+
 fn clone_pinned(url: &str, pin: &str, destination: &Path) -> Result<(), String> {
     validate_pinned_source(url, pin)?;
     if destination.exists() {
@@ -488,20 +521,158 @@ fn clone_pinned(url: &str, pin: &str, destination: &Path) -> Result<(), String> 
 ///
 /// Returns a validation or Git error.
 pub fn install_skill(url: &str, pin: &str, workspace: Option<&Path>) -> Result<PathBuf, String> {
+    install_skill_verified(url, pin, workspace, None, None)
+}
+
+/// Compute lowercase SHA-256 hex of one file.
+///
+/// # Errors
+///
+/// Returns an I/O error when the file cannot be read.
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn normalized_sha256(raw: &str) -> Result<String, String> {
+    let value = raw.trim().to_ascii_lowercase();
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("sha256 pin must be 64 hexadecimal characters".to_string());
+    }
+    Ok(value)
+}
+
+fn front_matter_value(text: &str, key: &str) -> Option<String> {
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    for line in lines {
+        let line = line.trim();
+        if line == "---" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim() == key
+        {
+            return Some(value.trim().trim_matches(['"', '\'']).to_string());
+        }
+    }
+    None
+}
+
+fn verify_skill_pin(
+    destination: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    let skill_file = destination.join("SKILL.md");
+    if let Some(expected) = expected_sha256 {
+        let expected = normalized_sha256(expected)?;
+        let actual = sha256_file_hex(&skill_file)?;
+        if actual != expected {
+            return Err(format!(
+                "SKILL.md sha256 mismatch: expected {expected}, got {actual}"
+            ));
+        }
+    }
+    if let Some(expected) = expected_version {
+        let text = std::fs::read_to_string(&skill_file).map_err(|e| e.to_string())?;
+        let actual = front_matter_value(&text, "version").unwrap_or_default();
+        if actual != expected {
+            return Err(format!(
+                "SKILL.md version mismatch: expected {expected}, got {}",
+                if actual.is_empty() {
+                    "none"
+                } else {
+                    actual.as_str()
+                }
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_plugin_pin(
+    destination: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    let manifest_path = destination.join("fcode-plugin.toml");
+    if let Some(expected) = expected_sha256 {
+        let expected = normalized_sha256(expected)?;
+        let actual = sha256_file_hex(&manifest_path)?;
+        if actual != expected {
+            return Err(format!(
+                "fcode-plugin.toml sha256 mismatch: expected {expected}, got {actual}"
+            ));
+        }
+    }
+    if let Some(expected) = expected_version {
+        let manifest = parse_plugin_manifest(
+            &std::fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?,
+        )?;
+        if manifest.version != expected {
+            return Err(format!(
+                "plugin version mismatch: expected {expected}, got {}",
+                if manifest.version.is_empty() {
+                    "none"
+                } else {
+                    manifest.version.as_str()
+                }
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Install a skill with optional version and SHA-256 pin verification.
+///
+/// # Errors
+///
+/// Returns a validation or Git error.
+pub fn install_skill_verified(
+    url: &str,
+    pin: &str,
+    workspace: Option<&Path>,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
     let name = repository_name(url)?;
     let root = workspace.map_or_else(
         || config_dir().join("skills"),
         |path| path.join(".fcode").join("skills"),
     );
     std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    let destination = root.join(name);
+    let destination = root.join(&name);
     if !destination.starts_with(&root) {
         return Err("skill destination escapes the skills root".to_string());
     }
-    clone_pinned(url, pin, &destination)?;
-    if !destination.join("SKILL.md").is_file() {
-        let _ = std::fs::remove_dir_all(&destination);
+    if destination.exists() {
+        return Err(format!("{} already exists", destination.display()));
+    }
+    let staging = staging_destination(&root, &name);
+    if let Err(error) = clone_pinned(url, pin, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if let Err(error) = reject_symlinks(&staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    let skill_file = staging.join("SKILL.md");
+    if !skill_file.is_file() {
+        let _ = std::fs::remove_dir_all(&staging);
         return Err("the repository does not contain SKILL.md at its root".to_string());
+    }
+    if let Err(error) = verify_skill_pin(&staging, expected_version, expected_sha256) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&staging, &destination) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("install finalization failed: {error}"));
     }
     Ok(destination)
 }
@@ -522,7 +693,7 @@ pub struct PluginCommand {
 }
 
 /// Declarative plugin manifest (`fcode-plugin.toml`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginManifest {
     /// Stable plugin id.
     pub name: String,
@@ -538,10 +709,16 @@ pub struct PluginManifest {
     /// Declared commands.
     #[serde(default)]
     pub commands: Vec<PluginCommand>,
+    /// Declared model-callable tools (validated by `fcode-plugin`).
+    #[serde(default)]
+    pub tools: Vec<Value>,
+    /// Declared MCP bridges (validated by `fcode-plugin`).
+    #[serde(default)]
+    pub mcp_bridges: Vec<Value>,
 }
 
 /// One installed plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plugin {
     /// Manifest.
     pub manifest: PluginManifest,
@@ -574,18 +751,29 @@ pub fn parse_plugin_manifest(text: &str) -> Result<PluginManifest, String> {
         return Err("plugin name must be lowercase [a-z0-9_-], 1..=48 bytes".to_string());
     }
     for capability in &manifest.capabilities {
-        if !matches!(capability.as_str(), "process" | "files" | "network") {
+        if !matches!(
+            capability.as_str(),
+            "process"
+                | "files"
+                | "network"
+                | "tools.register"
+                | "commands.register"
+                | "middleware.tool"
+                | "ui.settings"
+                | "automation.trigger"
+                | "mcp.bridge"
+        ) {
             return Err(format!("unknown plugin capability `{capability}`"));
         }
     }
     for command in &manifest.commands {
-        if command.name.is_empty()
-            || !command
-                .name
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        let name = command.name.trim().trim_start_matches('/');
+        if name.is_empty()
+            || !name.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+            })
         {
-            return Err("plugin command names must be lowercase [a-z0-9-]".to_string());
+            return Err("plugin command names must be lowercase [a-z0-9_-]".to_string());
         }
         if command.executable.contains("..")
             || command.executable.contains('/')
@@ -611,6 +799,9 @@ pub fn discover_plugins(workspace: &Path) -> Vec<Plugin> {
             continue;
         };
         for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
             let manifest_path = entry.path().join("fcode-plugin.toml");
             let Ok(text) = std::fs::read_to_string(&manifest_path) else {
                 continue;
@@ -688,24 +879,63 @@ pub fn set_plugin_enabled(workspace: &Path, name: &str, enabled: bool) -> Result
 ///
 /// Returns a validation or Git error.
 pub fn install_plugin(url: &str, pin: &str, workspace: Option<&Path>) -> Result<PathBuf, String> {
+    install_plugin_verified(url, pin, workspace, None, None)
+}
+
+/// Install a plugin with optional version and SHA-256 pin verification.
+///
+/// # Errors
+///
+/// Returns a validation or Git error.
+pub fn install_plugin_verified(
+    url: &str,
+    pin: &str,
+    workspace: Option<&Path>,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
     let name = repository_name(url)?;
     let root = workspace.map_or_else(
         || config_dir().join("plugins"),
         |path| path.join(".fcode").join("plugins"),
     );
     std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    let destination = root.join(name);
+    let destination = root.join(&name);
     if !destination.starts_with(&root) {
         return Err("plugin destination escapes the plugins root".to_string());
     }
-    clone_pinned(url, pin, &destination)?;
-    let manifest_path = destination.join("fcode-plugin.toml");
+    if destination.exists() {
+        return Err(format!("{} already exists", destination.display()));
+    }
+    let staging = staging_destination(&root, &name);
+    if let Err(error) = clone_pinned(url, pin, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if let Err(error) = reject_symlinks(&staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    let manifest_path = staging.join("fcode-plugin.toml");
     let parsed = std::fs::read_to_string(&manifest_path)
         .map_err(|error| format!("fcode-plugin.toml: {error}"))
-        .and_then(|text| parse_plugin_manifest(&text));
+        .and_then(|text| {
+            let manifest = parse_plugin_manifest(&text)?;
+            // Full Cordis manifest validation catches tools/middleware/MCP issues.
+            fcode_plugin::parse_manifest(&text).map_err(|error| error.to_string())?;
+            Ok(manifest)
+        });
     if let Err(error) = parsed {
-        let _ = std::fs::remove_dir_all(&destination);
+        let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
+    }
+    if let Err(error) = verify_plugin_pin(&staging, expected_version, expected_sha256) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&staging, &destination) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("install finalization failed: {error}"));
     }
     Ok(destination)
 }
@@ -981,6 +1211,16 @@ pub fn run_micro_bench(workspace: &Path) -> Result<Vec<MicroBench>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn staged_install_rejects_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stage = dir.path().join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", stage.join("link")).unwrap();
+        assert!(super::reject_symlinks(&stage).is_err());
+    }
+
     use super::*;
 
     #[test]
@@ -1056,6 +1296,39 @@ args = ["fmt"]
             skill_description("# Release checklist"),
             "Release checklist"
         );
+    }
+
+    #[test]
+    fn install_pin_verification_checks_version_and_sha256() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugin_dir = dir.path().join("bundle");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+        let manifest = "name = \"bundle\"\nversion = \"1.2.3\"\ndescription = \"Bundle\"\ncapabilities = [\"commands.register\", \"tools.register\", \"mcp.bridge\"]\n\n[[commands]]\nname = \"math\"\ndescription = \"Math\"\nexecutable = \"echo\"\n\n[[tools]]\nname = \"math_tool\"\ndescription = \"Math tool\"\nparameters = {}\nexecutable = \"echo\"\n\n[[mcp_bridges]]\nname = \"math-mcp\"\ncommand = \"npx\"\n";
+        std::fs::write(plugin_dir.join("fcode-plugin.toml"), manifest).expect("write");
+        let digest = sha256_file_hex(&plugin_dir.join("fcode-plugin.toml")).expect("hash");
+        assert_eq!(digest.len(), 64);
+        verify_plugin_pin(&plugin_dir, Some("1.2.3"), Some(&digest)).expect("matching pins");
+        assert!(
+            verify_plugin_pin(&plugin_dir, Some("9.9.9"), None)
+                .expect_err("version mismatch")
+                .contains("version mismatch")
+        );
+        assert!(
+            verify_plugin_pin(&plugin_dir, None, Some(&"0".repeat(64)))
+                .expect_err("sha mismatch")
+                .contains("sha256 mismatch")
+        );
+        let skill_dir = dir.path().join("skill");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: bundle-skill\ndescription: Demo\nversion: 2.0.0\n---\n# Demo\n",
+        )
+        .expect("write");
+        let skill_hash = sha256_file_hex(&skill_dir.join("SKILL.md")).expect("hash");
+        verify_skill_pin(&skill_dir, Some("2.0.0"), Some(&skill_hash)).expect("skill pins");
+        assert!(verify_skill_pin(&skill_dir, Some("3.0.0"), None).is_err());
+        assert!(verify_skill_pin(&skill_dir, None, Some(&"f".repeat(64))).is_err());
     }
 
     #[test]

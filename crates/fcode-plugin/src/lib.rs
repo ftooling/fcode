@@ -18,4 +18,5 @@ pub use manifest::{
 };
 pub use runtime::{
     CordisRuntime, MiddlewareDecision, PluginLifecycleState, PluginRecordView, RuntimeSnapshot,
+    run_declared_command,
 };

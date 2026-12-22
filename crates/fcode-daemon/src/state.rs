@@ -15,10 +15,12 @@ use fcode_swarm::SwarmHub;
 use crate::approval::ApprovalBroker;
 use crate::checkpoints::CheckpointStore;
 use crate::environments::EnvironmentRegistry;
+use crate::mcp_session::McpSessionRegistry;
 use crate::permission::PermissionRegistry;
 use crate::provider_backend::ProviderBackend;
 use crate::provider_pool::ProviderPoolRegistry;
 use crate::read_only::ReadOnlyRegistry;
+use crate::session_policy::SessionPolicyRegistry;
 
 /// Daemon state shared by HTTP and IPC handlers.
 #[derive(Clone)]
@@ -45,6 +47,12 @@ pub struct DaemonState {
     pub approvals: Arc<ApprovalBroker>,
     /// Active and per-session execution environment selection.
     pub environments: Arc<EnvironmentRegistry>,
+    /// Per-session external MCP client registry.
+    pub mcp: Arc<McpSessionRegistry>,
+    /// Static `mcp.json` file loaded for new sessions.
+    pub mcp_config_file: std::path::PathBuf,
+    /// Per-session runtime mode, telemetry surface, and MCP trust policy.
+    pub policies: Arc<SessionPolicyRegistry>,
     /// Explicitly authorized `(environment_id, workspace_scope)` pairs for
     /// workspace file/mention APIs. Populated by the desktop client when a
     /// workspace opens and by session creation; raw cwd query values are never
@@ -73,6 +81,9 @@ impl DaemonState {
             permissions: Arc::new(PermissionRegistry::new()),
             approvals: ApprovalBroker::new(),
             environments: Arc::new(EnvironmentRegistry::new()),
+            mcp: McpSessionRegistry::new(),
+            mcp_config_file: crate::schedule::data_dir().join("mcp.json"),
+            policies: Arc::new(SessionPolicyRegistry::new()),
             authorized_workspaces: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
@@ -161,6 +172,27 @@ impl DaemonState {
     #[must_use]
     pub fn with_environments(mut self, environments: Arc<EnvironmentRegistry>) -> Self {
         self.environments = environments;
+        self
+    }
+
+    /// Attach the shared external MCP session registry.
+    #[must_use]
+    pub fn with_mcp(mut self, mcp: Arc<McpSessionRegistry>) -> Self {
+        self.mcp = mcp;
+        self
+    }
+
+    /// Override the static `mcp.json` file used for new sessions.
+    #[must_use]
+    pub fn with_mcp_config_file(mut self, path: std::path::PathBuf) -> Self {
+        self.mcp_config_file = path;
+        self
+    }
+
+    /// Attach the shared session policy registry.
+    #[must_use]
+    pub fn with_policies(mut self, policies: Arc<SessionPolicyRegistry>) -> Self {
+        self.policies = policies;
         self
     }
 }

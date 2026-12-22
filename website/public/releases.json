@@ -2,6 +2,14 @@
   "schema_version": 1,
   "releases": [
     {
+      "tag": "v1.0.5",
+      "version": "1.0.5",
+      "name": "fcode v1.0.5",
+      "published_at": "2026-12-22T00:00:00Z",
+      "url": "https://github.com/ftooling/fcode/releases/tag/v1.0.5",
+      "notes": "### New Features\n\n- Native Google Vertex AI dialect with pure-Rust ADC/OAuth2 Bearer auth (service-account JWT, authorized_user refresh token, gcloud fallback, cached tokens) and global/regional endpoints.\n- Gemini upgrade: native `functionResponse` parts, `thoughtSignature` round-trip, and `cachedContentTokenCount` / reasoning token usage.\n- Two-step provider setup across CLI, TUI, and Desktop with local server detection, searchable 330-provider catalog, Connect & Test, honest supported/unsupported metadata, and collapsible Advanced / Manual Edit.\n- Per-session `max_steps`, model-aware default `max_tokens`, `runtime_mode` headless policies, per-session `system_prompt_append`, and model `#variant` selection.\n- Structured tool-call and per-step token usage events over ACP and daemon SSE.\n- Per-session external MCP client over stdio, Streamable HTTP, and SSE with ephemeral `mcp_servers`, static `mcp.json`, trust policy, namespaced tools, timeouts, and teardown.\n- Opt-in anonymous PostHog `turn_completed` aggregate metrics with zero PII and custom providers masked as `custom`.\n- Plugin `post_tool` hook, bundle slash commands/tools/MCP declarations across CLI/TUI/Desktop, and version/SHA-256 install pinning.\n\n### Security and Hygiene\n\n- Unsupported wire dialects are visibly marked unavailable in the catalog and UI.\n- External MCP HTTP URLs reuse SSRF protections while explicit loopback servers are allowed.\n- No `fmath` or `fsecurity` code is bundled; only the generic extension substrate ships.\n- Provider origin changes require explicit credentials and never carry stored keys or env references; provider/MCP HTTP clients pin SSRF-validated DNS answers.\n- MCP untrusted stdio spawn gate, process-group teardown, frame/output bounds, and plugin install/command hardening.\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.4...v1.0.5"
+    },
+    {
       "tag": "v1.0.4",
       "version": "1.0.4",
       "name": "fcode v1.0.4",

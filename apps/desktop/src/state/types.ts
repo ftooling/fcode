@@ -314,6 +314,7 @@ export interface UiState {
   swarmRoleOverrides: Record<string, string>;
   schedules: ScheduleJob[];
   mcp: McpServer[];
+  mcpRuntime: Json | null;
   memory: Json[];
   /** Memory-page filter query. */
   memoryFilter: string;
@@ -359,6 +360,16 @@ export interface UiState {
   modelCatalogReadyOnly: boolean;
   /** Provider wizard catalog search text. */
   providerCatalogFilter: string;
+  /** Detected loopback local model servers from the daemon probe. */
+  providerLocalServers: Json[];
+  /** Provider wizard step (1 = pick provider, 2 = key + connect/test). */
+  providerWizardStep: number;
+  /** Provider selected in step 2. */
+  providerWizardSelected: string;
+  /** Last connect/test result rendered in the wizard. */
+  providerConnectTest: Json | null;
+  /** Whether the Advanced / Manual Edit section is expanded. */
+  providerWizardAdvanced: boolean;
   /** Monotonic counter used to drop stale async view renders (anti-race guard). */
   viewSequence: number;
 }

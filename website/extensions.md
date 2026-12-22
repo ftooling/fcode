@@ -1,6 +1,6 @@
 # Extensions: MCP, Plugins, Skills
 
-Status: v1.0.4. fcode's extension surfaces are small and declarative: skills are
+Status: v1.0.5. fcode's extension surfaces are small and declarative: skills are
 markdown, plugins are a TOML manifest plus a command list, connectors are
 one-click templates into the MCP registry. Every remote install is pinned to a
 full 40-character commit SHA, so a mutable upstream cannot change what runs on
@@ -70,7 +70,7 @@ A plugin is a directory containing an `fcode-plugin.toml` manifest:
 
 ```toml
 name = "journal-summary"
-version = "1.0.4"
+version = "1.0.5"
 description = "Draft a journal summary from the journal"
 capabilities = ["process", "files"]
 
@@ -255,12 +255,15 @@ stdio backed by the same policy engine as the daemon:
 are covered by the SHA-256 schema lock. Install one with
 `fcode mcp install fcode-git`.
 
-::: warning What v1.0.4 ships
-The MCP **server** (stdio), remote MCP clients over validated HTTPS endpoints,
-native presets, the schema lock, the SSRF guard, the Cordis-inspired plugin DI
-runtime (`inject`/`provide`, `[[middlewares]]`, `[[commands]]`), the simplified
-two-tab MCP flow, one-click raw config editing, and separate Plugins/Skills
-management in Desktop and TUI.
+::: warning What v1.0.5 ships
+The MCP **server** (stdio) and **external MCP client** (stdio, Streamable HTTP,
+and SSE with per-session `mcp_servers`, static `mcp.json`, headless trust policy,
+`mcp__<server>__<tool>` namespacing, per-server timeouts, and teardown), native
+presets, the schema lock, the SSRF guard, the Cordis-inspired plugin DI runtime
+with working `pre_tool` and `post_tool` middleware hooks, bundle slash command
+registration across CLI/TUI/Desktop (`/api/v1/commands`), version/SHA-256
+install pin verification, and separate Plugins/Skills management in Desktop and
+TUI. No `fmath` or `fsecurity` code is bundled.
 :::
 
 ## Workspaces

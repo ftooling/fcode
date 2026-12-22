@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::{
     Json, Router,
@@ -25,19 +25,109 @@ const MAX_SCRUB_CHARS: usize = 400;
 
 /// The complete, strictly anonymous event taxonomy. Unknown event names are
 /// dropped without any network call.
-pub const ALLOWED_EVENTS: [&str; 6] = [
+pub const ALLOWED_EVENTS: [&str; 7] = [
     "app_started",
     "session_created",
     "provider_connected",
     "command_executed",
     "update_checked",
+    "turn_completed",
     "$exception",
 ];
 
 /// Non-PII property allowlist. Any additional property is dropped before a
 /// payload is built, even if it was scrubbed.
-const ALLOWED_PROPERTY_KEYS: [&str; 3] = ["app_mode", "error_category", "version"];
-const APP_MODES: [&str; 5] = ["cli", "tui", "desktop", "daemon", "mcp"];
+const ALLOWED_PROPERTY_KEYS: [&str; 11] = [
+    "app_mode",
+    "error_category",
+    "version",
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+    "step_count",
+    "stop_reason",
+    "duration_ms",
+    "permission_mode",
+    "provider",
+];
+const APP_MODES: [&str; 6] = ["cli", "tui", "desktop", "daemon", "mcp", "acp"];
+const SURFACES: [&str; 7] = ["cli", "tui", "desktop", "acp", "daemon", "mcp", "unknown"];
+const STOP_REASONS: [&str; 4] = ["completed", "max_steps_reached", "cancelled", "error"];
+const PERMISSION_MODES: [&str; 8] = [
+    "ask",
+    "plan",
+    "auto-edit",
+    "swarm-auto",
+    "approval-required",
+    "auto-accept-edits",
+    "auto",
+    "full-access",
+];
+
+fn normalized_choice(raw: &str, allowed: &[&'static str], fallback: &'static str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    allowed
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == lower)
+        .unwrap_or(fallback)
+}
+
+fn normalized_surface(raw: &str) -> &'static str {
+    normalized_choice(raw, &SURFACES, "unknown")
+}
+
+/// Mask arbitrary provider names to `custom`; only catalog/built-in provider
+/// ids are retained.
+fn public_provider_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "custom".to_string();
+    }
+    if (trimmed == "vultr"
+        || fcode_provider::PRESETS
+            .iter()
+            .any(|preset| preset.id == trimmed)
+        || fcode_provider::catalog_provider(trimmed).is_some())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return trimmed.to_string();
+    }
+    "custom".to_string()
+}
+
+fn sanitize_allowed_property(name: &str, value: &Value) -> Option<Value> {
+    match name {
+        "input_tokens" | "cached_input_tokens" | "output_tokens" | "step_count" | "duration_ms" => {
+            value.as_u64().map(Value::from)
+        }
+        "stop_reason" => {
+            let text = value.as_str()?;
+            Some(json!(normalized_choice(text, &STOP_REASONS, "error")))
+        }
+        "permission_mode" => {
+            let text = value.as_str()?.trim().to_ascii_lowercase();
+            PERMISSION_MODES
+                .iter()
+                .copied()
+                .find(|candidate| *candidate == text)
+                .map(|mode| json!(mode))
+        }
+        "provider" => {
+            let text = value.as_str()?;
+            Some(json!(public_provider_label(text)))
+        }
+        "error_category" => Some(Value::String(scrub_text(value.as_str()?))),
+        "version" => Some(Value::String(scrub_text(value.as_str()?))),
+        "app_mode" => {
+            let text = value.as_str()?;
+            Some(json!(normalize_app_mode(Some(text))))
+        }
+        _ => None,
+    }
+}
 
 fn normalize_app_mode(raw: Option<&str>) -> &'static str {
     let Some(value) = raw.map(str::trim) else {
@@ -652,6 +742,19 @@ pub fn scrub_properties(value: Value) -> Value {
     }
 }
 
+fn posthog_http_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .map_err(|err| format!("failed to build PostHog HTTP client: {err}"))?;
+    let _ = CLIENT.set(client.clone());
+    Ok(client)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn capture_event_with(
     host: &str,
@@ -675,6 +778,10 @@ pub async fn capture_event_with(
         return Ok(false);
     }
 
+    let raw_input_map = match &properties {
+        Value::Object(map) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
     let scrubbed = scrub_properties(properties);
     let input_map = match &scrubbed {
         Value::Object(map) => map.clone(),
@@ -690,19 +797,21 @@ pub async fn capture_event_with(
         "version".to_string(),
         json!(fcode_protocol::PROTOCOL_VERSION),
     );
-    props.insert("surface".to_string(), json!(scrub_text(surface)));
+    props.insert("surface".to_string(), json!(normalized_surface(surface)));
     props.insert(
         "app_mode".to_string(),
         json!(normalize_app_mode(
-            input_map.get("app_mode").and_then(Value::as_str)
+            raw_input_map.get("app_mode").and_then(Value::as_str)
         )),
     );
     for name in ALLOWED_PROPERTY_KEYS {
         if name == "app_mode" {
             continue;
         }
-        if let Some(value) = input_map.get(name) {
-            props.insert(name.to_string(), value.clone());
+        if let Some(value) = raw_input_map.get(name)
+            && let Some(clean) = sanitize_allowed_property(name, value)
+        {
+            props.insert(name.to_string(), clean);
         }
     }
 
@@ -738,10 +847,7 @@ pub async fn capture_event_with(
         "properties": Value::Object(props),
     });
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .map_err(|err| format!("failed to build PostHog HTTP client: {err}"))?;
+    let client = posthog_http_client()?;
 
     let url = format!("{host}/capture/");
     let response = client
@@ -842,6 +948,81 @@ pub async fn capture_exception(
         properties,
     )
     .await
+}
+
+/// Emit the opt-in anonymous turn summary event with aggregate numeric usage
+/// and enum-only stop/mode labels. Never includes prompts, code, paths, or
+/// custom provider names.
+pub async fn capture_turn_summary(
+    policy: &crate::session_policy::SessionPolicy,
+    permission: crate::permission::PermissionMode,
+    provider: Option<&str>,
+    stop_reason: &str,
+    step_count: u32,
+    usage: Option<fcode_protocol::TokenUsage>,
+    duration_ms: u64,
+) {
+    let usage = usage.unwrap_or_default();
+    let surface = normalized_surface(&policy.surface);
+    let properties = json!({
+        "app_mode": if surface == "acp" { "acp" } else { "daemon" },
+        "surface": surface,
+        "provider": public_provider_label(provider.unwrap_or("custom")),
+        "stop_reason": stop_reason,
+        "step_count": step_count,
+        "duration_ms": duration_ms,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "cached_input_tokens": usage.cached_input_tokens.unwrap_or(0),
+        "permission_mode": policy.permission_mode_label(permission),
+    });
+    let settings = load_settings().unwrap_or_default();
+    if !is_egress_allowed_from_env(&settings) {
+        return;
+    }
+    let host = posthog_host_from_env();
+    let key = posthog_key_from_env().unwrap_or_default();
+    if let Err(error) = capture_event_with(
+        &host,
+        &key,
+        &settings,
+        None,
+        None,
+        "turn_completed",
+        surface,
+        properties,
+    )
+    .await
+    {
+        tracing::debug!(%error, "turn_completed capture skipped");
+    }
+}
+
+/// Build the `turn_completed` property map without sending (tests).
+#[must_use]
+pub fn turn_summary_properties(
+    policy: &crate::session_policy::SessionPolicy,
+    permission: crate::permission::PermissionMode,
+    provider: Option<&str>,
+    stop_reason: &str,
+    step_count: u32,
+    usage: Option<fcode_protocol::TokenUsage>,
+    duration_ms: u64,
+) -> Value {
+    let usage = usage.unwrap_or_default();
+    let surface = normalized_surface(&policy.surface);
+    json!({
+        "app_mode": if surface == "acp" { "acp" } else { "daemon" },
+        "surface": surface,
+        "provider": public_provider_label(provider.unwrap_or("custom")),
+        "stop_reason": stop_reason,
+        "step_count": step_count,
+        "duration_ms": duration_ms,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "cached_input_tokens": usage.cached_input_tokens.unwrap_or(0),
+        "permission_mode": policy.permission_mode_label(permission),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1068,6 +1249,7 @@ mod tests {
         assert!(is_allowed_event("provider_connected"));
         assert!(is_allowed_event("command_executed"));
         assert!(is_allowed_event("update_checked"));
+        assert!(is_allowed_event("turn_completed"));
         assert!(is_allowed_event("$exception"));
         assert!(!is_allowed_event("fcode_app_event"));
         assert!(!is_allowed_event("prompt_sent"));
@@ -1428,6 +1610,36 @@ mod tests {
         .await
         .expect("live capture_exception_with");
         assert!(exc);
+        let turn = capture_event_with(
+            &host,
+            &key,
+            &enabled,
+            Some("0"),
+            Some("1"),
+            "turn_completed",
+            "cli",
+            turn_summary_properties(
+                &crate::session_policy::SessionPolicy {
+                    runtime_mode: Some(crate::session_policy::RuntimeMode::Auto),
+                    surface: "cli".to_string(),
+                    trust_mcp: false,
+                },
+                crate::permission::PermissionMode::SwarmAuto,
+                Some("google-vertex"),
+                "completed",
+                1,
+                Some(fcode_protocol::TokenUsage {
+                    input_tokens: 12,
+                    output_tokens: 4,
+                    reasoning_tokens: Some(2),
+                    cached_input_tokens: Some(3),
+                }),
+                250,
+            ),
+        )
+        .await
+        .expect("live turn_completed capture");
+        assert!(turn);
     }
 
     #[test]
@@ -1467,5 +1679,148 @@ mod tests {
         assert_eq!(scrubbed["privateKey"], "<REDACTED>");
         assert_eq!(scrubbed["refreshToken"], "<REDACTED>");
         assert_eq!(scrubbed["okField"], "visible");
+    }
+
+    #[test]
+    fn turn_summary_properties_carry_aggregates_and_mask_custom_providers() {
+        let policy = crate::session_policy::SessionPolicy {
+            runtime_mode: Some(crate::session_policy::RuntimeMode::AutoAcceptEdits),
+            surface: "desktop".to_string(),
+            trust_mcp: false,
+        };
+        let usage = fcode_protocol::TokenUsage {
+            input_tokens: 120,
+            output_tokens: 45,
+            reasoning_tokens: Some(12),
+            cached_input_tokens: Some(30),
+        };
+        let props = turn_summary_properties(
+            &policy,
+            crate::permission::PermissionMode::AutoEdit,
+            Some("my-private-provider"),
+            "max_steps_reached",
+            7,
+            Some(usage),
+            1234,
+        );
+        assert_eq!(props["provider"], json!("custom"));
+        assert_eq!(props["surface"], json!("desktop"));
+        assert_eq!(props["stop_reason"], json!("max_steps_reached"));
+        assert_eq!(props["permission_mode"], json!("auto-accept-edits"));
+        assert_eq!(props["step_count"], json!(7));
+        assert_eq!(props["duration_ms"], json!(1234));
+        assert_eq!(props["input_tokens"], json!(120));
+        assert_eq!(props["cached_input_tokens"], json!(30));
+        assert_eq!(props["output_tokens"], json!(45));
+        let known = turn_summary_properties(
+            &policy,
+            crate::permission::PermissionMode::AutoEdit,
+            Some("openai"),
+            "completed",
+            1,
+            None,
+            5,
+        );
+        assert_eq!(known["provider"], json!("openai"));
+    }
+
+    #[tokio::test]
+    async fn turn_completed_capture_keeps_only_allowlisted_aggregate_fields() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host = format!("http://127.0.0.1:{port}");
+        let enabled = settings_with(true, false);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            tokio::io::AsyncWriteExt::write_all(&mut socket, response)
+                .await
+                .unwrap();
+            request
+        });
+        let policy = crate::session_policy::SessionPolicy {
+            runtime_mode: Some(crate::session_policy::RuntimeMode::Auto),
+            surface: "acp".to_string(),
+            trust_mcp: true,
+        };
+        let usage = fcode_protocol::TokenUsage {
+            input_tokens: 77,
+            output_tokens: 11,
+            reasoning_tokens: Some(5),
+            cached_input_tokens: Some(9),
+        };
+        let sent = capture_event_with(
+            &host,
+            "test_key",
+            &enabled,
+            None,
+            None,
+            "turn_completed",
+            "acp",
+            turn_summary_properties(
+                &policy,
+                crate::permission::PermissionMode::SwarmAuto,
+                Some("private-provider-name"),
+                "completed",
+                3,
+                Some(usage),
+                500,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(sent);
+        let request = server.await.unwrap();
+        assert!(request.contains("\"event\":\"turn_completed\""));
+        assert!(request.contains("\"input_tokens\":77"));
+        assert!(request.contains("\"cached_input_tokens\":9"));
+        assert!(request.contains("\"output_tokens\":11"));
+        assert!(request.contains("\"step_count\":3"));
+        assert!(request.contains("\"stop_reason\":\"completed\""));
+        assert!(request.contains("\"duration_ms\":500"));
+        assert!(request.contains("\"permission_mode\":\"auto\""));
+        assert!(request.contains("\"surface\":\"acp\""));
+        assert!(request.contains("\"provider\":\"custom\""));
+        assert!(!request.contains("private-provider-name"));
+
+        // Non-allowlisted or wrong-typed values are dropped or normalized.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host2 = format!("http://127.0.0.1:{port}");
+        let server2 = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            tokio::io::AsyncWriteExt::write_all(&mut socket, response)
+                .await
+                .unwrap();
+            request
+        });
+        let sent = capture_event_with(
+            &host2,
+            "test_key",
+            &enabled,
+            None,
+            None,
+            "turn_completed",
+            "cli",
+            json!({
+                "stop_reason": "prompt text leak",
+                "permission_mode": "secret-mode",
+                "input_tokens": "not-a-number",
+                "freeform": "must be dropped"
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(sent);
+        let request = server2.await.unwrap();
+        assert!(request.contains("\"stop_reason\":\"error\""));
+        assert!(!request.contains("permission_mode"));
+        assert!(!request.contains("prompt text leak"));
+        assert!(!request.contains("secret-mode"));
+        assert!(!request.contains("not-a-number"));
+        assert!(!request.contains("must be dropped"));
     }
 }

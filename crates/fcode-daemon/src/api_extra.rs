@@ -50,6 +50,7 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/schedules/{id}", delete(schedule_remove))
         .route("/api/v1/schedules/{id}/toggle", post(schedule_toggle))
         .route("/api/v1/mcp", get(mcp_list).post(mcp_add))
+        .route("/api/v1/mcp/runtime", get(mcp_runtime))
         .route("/api/v1/mcp/{name}", delete(mcp_remove))
         .route("/api/v1/mcp/{name}/toggle", post(mcp_toggle))
         .route("/api/v1/extensions", get(extensions_list))
@@ -669,6 +670,10 @@ async fn mcp_list(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let roots = ConfigRoots::resolve(roots);
     Ok(Json(json!({"servers": public_mcp_servers(&roots)?})))
+}
+
+async fn mcp_runtime(State(state): State<Arc<DaemonState>>) -> Json<Value> {
+    Json(state.mcp.overview())
 }
 
 #[derive(Debug, Deserialize)]

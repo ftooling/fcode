@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
 #
-# Live Windows upgrade proof for v1.0.4:
-# 1. Install the published v1.0.3 installer and verify fcode 1.0.3. The
-#    v1.0.3 baseline predates commit baking, so only its version is asserted.
-# 2. Detect live v1.0.4 through the v1.0.3 CLI updater and daemon status API.
-# 3. Download and SHA-256 verify the v1.0.4 installer through the real updater.
-# 4. Launch the verified installer silently and confirm fcode 1.0.4 plus a real
+# Live Windows upgrade proof for v1.0.5:
+# 1. Install the published v1.0.4 installer and verify fcode 1.0.4 plus a real
+#    baked commit SHA.
+# 2. Detect live v1.0.5 through the v1.0.4 CLI updater and daemon status API.
+# 3. Download and SHA-256 verify the v1.0.5 installer through the real updater.
+# 4. Launch the verified installer silently and confirm fcode 1.0.5 plus a real
 #    baked commit SHA from both the CLI and daemon system info.
-# 5. Verify the installed fcode 1.0.4 binary and daemon metadata end-to-end.
+# 5. Verify the installed fcode 1.0.5 binary and daemon metadata end-to-end.
 
 $ErrorActionPreference = "Stop"
 $runtime = "C:\fcode-runtime"
@@ -35,7 +35,7 @@ function Stop-AllFcodeProcesses {
   $prev = $ErrorActionPreference
   $ErrorActionPreference = "SilentlyContinue"
   try {
-    Get-Process fcode,fcode-daemon,fcode-tui,fcode-desktop,fcode_1.0.3_x64-setup,fcode_1.0.4_x64-setup,msedgewebview2 -ErrorAction SilentlyContinue |
+    Get-Process fcode,fcode-daemon,fcode-tui,fcode-desktop,fcode_1.0.4_x64-setup,fcode_1.0.5_x64-setup,msedgewebview2 -ErrorAction SilentlyContinue |
       Stop-Process -Force -ErrorAction SilentlyContinue
   } finally {
     $ErrorActionPreference = $prev
@@ -147,38 +147,38 @@ try {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
   }
 
-  Write-Output "== download and install published v1.0.3 =="
-  $baselineInstaller = Join-Path $downloads "fcode_1.0.3_x64-setup.exe"
-  Download-Url "https://github.com/ftooling/fcode/releases/download/v1.0.3/fcode_1.0.3_x64-setup.exe" $baselineInstaller
-  Verify-ReleaseAsset "1.0.3" "fcode_1.0.3_x64-setup.exe" $baselineInstaller
-  $install103 = Invoke-Bounded -FilePath $baselineInstaller -ArgumentList @("/S") -TimeoutSec 90 -Name "update-install-103"
-  if ($install103.ExitCode -ne 0) { Fail "v1.0.3 silent install failed: $($install103.Stderr)" }
+  Write-Output "== download and install published v1.0.4 =="
+  $baselineInstaller = Join-Path $downloads "fcode_1.0.4_x64-setup.exe"
+  Download-Url "https://github.com/ftooling/fcode/releases/download/v1.0.4/fcode_1.0.4_x64-setup.exe" $baselineInstaller
+  Verify-ReleaseAsset "1.0.4" "fcode_1.0.4_x64-setup.exe" $baselineInstaller
+  $install104 = Invoke-Bounded -FilePath $baselineInstaller -ArgumentList @("/S") -TimeoutSec 90 -Name "update-install-104"
+  if ($install104.ExitCode -ne 0) { Fail "v1.0.4 silent install failed: $($install104.Stderr)" }
   Start-Sleep -Seconds 2
-  $version103 = Get-InstalledVersionText
-  Assert-Version "1.0.3" $version103
-  Write-Output "V103_INSTALLED $version103"
+  $version104 = Get-InstalledVersionText
+  Assert-RealCommit "1.0.4" $version104
+  Write-Output "V104_INSTALLED $version104"
 
-  Write-Output "== v1.0.3 CLI update check detects live v1.0.4 =="
+  Write-Output "== v1.0.4 CLI update check detects live v1.0.5 =="
   $fcodeExe = Join-Path $env:LOCALAPPDATA "fcode\fcode.exe"
-  $check103 = Invoke-Bounded -FilePath $fcodeExe -ArgumentList @("update", "--check", "--json") -TimeoutSec 45 -Name "update-check-103"
-  if ($check103.ExitCode -ne 0) { Fail "v1.0.3 fcode update --check failed: $($check103.Stderr)" }
-  $checkJson = $check103.Stdout | ConvertFrom-Json
-  if ($checkJson.status -ne "update_available" -or $checkJson.latest_version -ne "v1.0.4") {
-    Fail "v1.0.3 update check did not detect live v1.0.4: $($check103.Stdout)"
+  $check104 = Invoke-Bounded -FilePath $fcodeExe -ArgumentList @("update", "--check", "--json") -TimeoutSec 45 -Name "update-check-104"
+  if ($check104.ExitCode -ne 0) { Fail "v1.0.4 fcode update --check failed: $($check104.Stderr)" }
+  $checkJson = $check104.Stdout | ConvertFrom-Json
+  if ($checkJson.status -ne "update_available" -or $checkJson.latest_version -ne "v1.0.5") {
+    Fail "v1.0.4 update check did not detect live v1.0.5: $($check104.Stdout)"
   }
-  if ($checkJson.asset_name -ne "fcode_1.0.4_x64-setup.exe") {
-    Fail "v1.0.3 update check selected unexpected asset: $($checkJson.asset_name)"
+  if ($checkJson.asset_name -ne "fcode_1.0.5_x64-setup.exe") {
+    Fail "v1.0.4 update check selected unexpected asset: $($checkJson.asset_name)"
   }
-  Write-Output "V103_UPDATE_DETECTED $($checkJson.current_version) -> $($checkJson.latest_version) asset=$($checkJson.asset_name)"
+  Write-Output "V104_UPDATE_DETECTED $($checkJson.current_version) -> $($checkJson.latest_version) asset=$($checkJson.asset_name)"
 
-  Write-Output "== v1.0.3 daemon update status detects live v1.0.4 =="
+  Write-Output "== v1.0.4 daemon update status detects live v1.0.5 =="
   $daemonData = Join-Path $temp "daemon-data"
   $daemonConfig = Join-Path $temp "daemon-config"
   New-Item -ItemType Directory -Force -Path $daemonData, $daemonConfig | Out-Null
   $env:FCODE_DATA_DIR = $daemonData
   $env:FCODE_CONFIG_DIR = $daemonConfig
-  $daemonOut = Join-Path $logs "update-daemon-103.out.log"
-  $daemonErr = Join-Path $logs "update-daemon-103.err.log"
+  $daemonOut = Join-Path $logs "update-daemon-104.out.log"
+  $daemonErr = Join-Path $logs "update-daemon-104.err.log"
   Remove-Item -Path $daemonOut, $daemonErr -Force -ErrorAction SilentlyContinue
   $daemon = Start-Process -FilePath (Join-Path $env:LOCALAPPDATA "fcode\fcode-daemon.exe") `
     -ArgumentList @("--db", (Join-Path $daemonData "update.sqlite3"), "--http", "127.0.0.1:8897") `
@@ -187,60 +187,60 @@ try {
   for ($i = 0; $i -lt 60 -and -not $ready; $i += 1) {
     try { Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:8897/healthz" -TimeoutSec 1 | Out-Null; $ready = $true } catch { Start-Sleep -Milliseconds 250 }
   }
-  if (-not $ready) { Fail "v1.0.3 daemon did not become healthy" }
-  $info103 = Invoke-RestMethod -Uri "http://127.0.0.1:8897/api/v1/system/info" -TimeoutSec 10
-  if ($info103.version -ne "1.0.3") { Fail "v1.0.3 daemon info reported version $($info103.version)" }
-  $status103 = Invoke-RestMethod -Uri "http://127.0.0.1:8897/api/v1/update/status?refresh=1" -TimeoutSec 30
-  if ($status103.update.status -ne "update_available" -or $status103.update.latest_version -ne "v1.0.4") {
-    Fail "v1.0.3 daemon update status did not detect live v1.0.4: $($status103 | ConvertTo-Json -Depth 5 -Compress)"
+  if (-not $ready) { Fail "v1.0.4 daemon did not become healthy" }
+  $info104 = Invoke-RestMethod -Uri "http://127.0.0.1:8897/api/v1/system/info" -TimeoutSec 10
+  if ($info104.version -ne "1.0.4") { Fail "v1.0.4 daemon info reported version $($info104.version)" }
+  $status104 = Invoke-RestMethod -Uri "http://127.0.0.1:8897/api/v1/update/status?refresh=1" -TimeoutSec 30
+  if ($status104.update.status -ne "update_available" -or $status104.update.latest_version -ne "v1.0.5") {
+    Fail "v1.0.4 daemon update status did not detect live v1.0.5: $($status104 | ConvertTo-Json -Depth 5 -Compress)"
   }
-  Write-Output "V103_DAEMON_UPDATE_DETECTED $($status103.update.status) latest=$($status103.update.latest_version) baseline_commit=$($info103.commit)"
+  Write-Output "V104_DAEMON_UPDATE_DETECTED $($status104.update.status) latest=$($status104.update.latest_version) baseline_commit=$($info104.commit)"
   Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
   $daemon = $null
   $env:FCODE_DATA_DIR = $null
   $env:FCODE_CONFIG_DIR = $null
 
-  Write-Output "== v1.0.3 updater downloads and SHA-256 verifies live v1.0.4 installer =="
-  $apply103 = Invoke-Bounded -FilePath $fcodeExe -ArgumentList @("update", "--yes") -TimeoutSec 90 -Name "update-apply-103"
-  if ($apply103.ExitCode -ne 0) { Fail "v1.0.3 fcode update --yes failed: $($apply103.Stderr)`n$($apply103.Stdout)" }
-  $staged = Join-Path $env:USERPROFILE ".local\share\fcode\updates\fcode_1.0.4_x64-setup.exe"
-  if (-not (Test-Path $staged)) { Fail "v1.0.3 updater did not stage the verified installer at $staged" }
-  Verify-ReleaseAsset "1.0.4" "fcode_1.0.4_x64-setup.exe" $staged
-  Write-Output "V103_UPDATER_STAGED $staged"
+  Write-Output "== v1.0.4 updater downloads and SHA-256 verifies live v1.0.5 installer =="
+  $apply104 = Invoke-Bounded -FilePath $fcodeExe -ArgumentList @("update", "--yes") -TimeoutSec 90 -Name "update-apply-104"
+  if ($apply104.ExitCode -ne 0) { Fail "v1.0.4 fcode update --yes failed: $($apply104.Stderr)`n$($apply104.Stdout)" }
+  $staged = Join-Path $env:USERPROFILE ".local\share\fcode\updates\fcode_1.0.5_x64-setup.exe"
+  if (-not (Test-Path $staged)) { Fail "v1.0.4 updater did not stage the verified installer at $staged" }
+  Verify-ReleaseAsset "1.0.5" "fcode_1.0.5_x64-setup.exe" $staged
+  Write-Output "V104_UPDATER_STAGED $staged"
 
-  Write-Output "== install the verified v1.0.4 installer =="
-  $install104 = Invoke-Bounded -FilePath $staged -ArgumentList @("/S") -TimeoutSec 90 -Name "update-install-104"
-  if ($install104.ExitCode -ne 0) { Fail "v1.0.4 silent install failed: $($install104.Stderr)" }
+  Write-Output "== install the verified v1.0.5 installer =="
+  $install105 = Invoke-Bounded -FilePath $staged -ArgumentList @("/S") -TimeoutSec 90 -Name "update-install-105"
+  if ($install105.ExitCode -ne 0) { Fail "v1.0.5 silent install failed: $($install105.Stderr)" }
   Start-Sleep -Seconds 2
-  $version104 = Get-InstalledVersionText
-  Assert-RealCommit "1.0.4" $version104
-  Write-Output "V104_UPGRADED $version104"
+  $version105 = Get-InstalledVersionText
+  Assert-RealCommit "1.0.5" $version105
+  Write-Output "V105_UPGRADED $version105"
 
-  Write-Output "== upgraded v1.0.4 daemon reports real version and commit =="
-  $daemonData2 = Join-Path $temp "daemon-data-104"
-  $daemonConfig2 = Join-Path $temp "daemon-config-104"
+  Write-Output "== upgraded v1.0.5 daemon reports real version and commit =="
+  $daemonData2 = Join-Path $temp "daemon-data-105"
+  $daemonConfig2 = Join-Path $temp "daemon-config-105"
   New-Item -ItemType Directory -Force -Path $daemonData2, $daemonConfig2 | Out-Null
   $env:FCODE_DATA_DIR = $daemonData2
   $env:FCODE_CONFIG_DIR = $daemonConfig2
   $daemon = Start-Process -FilePath (Join-Path $env:LOCALAPPDATA "fcode\fcode-daemon.exe") `
     -ArgumentList @("--db", (Join-Path $daemonData2 "update.sqlite3"), "--http", "127.0.0.1:8898") `
-    -RedirectStandardOutput (Join-Path $logs "update-daemon-104.out.log") `
-    -RedirectStandardError (Join-Path $logs "update-daemon-104.err.log") -PassThru -WindowStyle Hidden
+    -RedirectStandardOutput (Join-Path $logs "update-daemon-105.out.log") `
+    -RedirectStandardError (Join-Path $logs "update-daemon-105.err.log") -PassThru -WindowStyle Hidden
   $ready = $false
   for ($i = 0; $i -lt 60 -and -not $ready; $i += 1) {
     try { Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:8898/healthz" -TimeoutSec 1 | Out-Null; $ready = $true } catch { Start-Sleep -Milliseconds 250 }
   }
-  if (-not $ready) { Fail "v1.0.4 daemon did not become healthy" }
-  $info104 = Invoke-RestMethod -Uri "http://127.0.0.1:8898/api/v1/system/info" -TimeoutSec 10
-  if ($info104.version -ne "1.0.4") { Fail "v1.0.4 daemon info reported version $($info104.version)" }
-  if ($info104.commit -match '^(dev|unknown)$' -or $info104.commit -notmatch '^[0-9a-f]{7,40}$') {
-    Fail "v1.0.4 daemon info reported placeholder commit: $($info104.commit)"
+  if (-not $ready) { Fail "v1.0.5 daemon did not become healthy" }
+  $info105 = Invoke-RestMethod -Uri "http://127.0.0.1:8898/api/v1/system/info" -TimeoutSec 10
+  if ($info105.version -ne "1.0.5") { Fail "v1.0.5 daemon info reported version $($info105.version)" }
+  if ($info105.commit -match '^(dev|unknown)$' -or $info105.commit -notmatch '^[0-9a-f]{7,40}$') {
+    Fail "v1.0.5 daemon info reported placeholder commit: $($info105.commit)"
   }
-  Write-Output "V104_DAEMON_INFO version=$($info104.version) commit=$($info104.commit) target=$($info104.target)"
+  Write-Output "V105_DAEMON_INFO version=$($info105.version) commit=$($info105.commit) target=$($info105.target)"
   Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
   $daemon = $null
 
-  Write-Output "UPDATE_E2E_OK v1.0.3 -> v1.0.4"
+  Write-Output "UPDATE_E2E_OK v1.0.4 -> v1.0.5"
 } finally {
   $env:FCODE_HOME = $origFcodeHome
   $env:FCODE_DATA_DIR = $origFcodeData

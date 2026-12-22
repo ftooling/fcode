@@ -7,7 +7,7 @@ boundary.
 
 ## Status
 
-The bridge contract is operational in v1.0.4. `fcode mcp bridges` prints the
+The bridge contract is operational in v1.0.5. `fcode mcp bridges` prints the
 current status:
 
 | Bridge | Harness | Status |

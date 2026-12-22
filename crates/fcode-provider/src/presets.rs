@@ -134,6 +134,13 @@ const OLLAMA_MODELS: &[&str] = &["qwen2.5-coder:7b", "llama3.3:70b", "deepseek-r
 const LMSTUDIO_MODELS: &[&str] = &["local-model"];
 const LLAMACPP_MODELS: &[&str] = &["local-model"];
 const VLLM_MODELS: &[&str] = &["local-model"];
+const GOOGLE_VERTEX_MODELS: &[&str] = &[
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-3.5-flash",
+    "gemini-3.1-pro-preview-customtools",
+];
 
 /// All presets, cloud first, then zero-key local servers.
 pub const PRESETS: &[ProviderPreset] = &[
@@ -166,6 +173,16 @@ pub const PRESETS: &[ProviderPreset] = &[
         local: false,
         models: GEMINI_MODELS,
         description: "Native Gemini generateContent API",
+    },
+    ProviderPreset {
+        id: "google-vertex",
+        name: "Google Vertex AI",
+        base_url: "https://aiplatform.googleapis.com",
+        api_key_env: "",
+        wire: WireKind::Vertex,
+        local: false,
+        models: GOOGLE_VERTEX_MODELS,
+        description: "Native Vertex AI Gemini with Google Cloud ADC (no API key)",
     },
     ProviderPreset {
         id: "openrouter",
@@ -429,6 +446,7 @@ mod tests {
             "openai",
             "anthropic",
             "gemini",
+            "google-vertex",
             "openrouter",
             "deepseek",
             "xai",

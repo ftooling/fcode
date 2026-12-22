@@ -60,6 +60,15 @@ export async function loadProvidersManage(): Promise<void> {
   if (state.settingsHubOpen) hooks.openSettingsHub();
 }
 
+export async function loadProviderLocalProbe(): Promise<void> {
+  try {
+    const res = await apiPost<{ servers?: Json[] }>("/api/v1/providers/local/probe", {});
+    state.providerLocalServers = Array.isArray(res.servers) ? res.servers : [];
+  } catch {
+    // Offline or mock daemon: keep previously detected local servers.
+  }
+}
+
 export async function loadProviderCatalog(query = ""): Promise<void> {
   try {
     const res = await apiGet<{ providers?: Json[] }>(

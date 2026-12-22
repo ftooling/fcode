@@ -325,6 +325,7 @@ export async function createSession(): Promise<void> {
     model: modelWithEffort(state.model, state.reasoning),
     permission: state.permissionMode,
     environment_id: state.activeEnvironmentId,
+    surface: "desktop",
   });
   const sessionId = String(
     created.session?.id ?? created.session?.summary?.id ?? created.summary?.id ?? created.id ?? "",
@@ -812,6 +813,36 @@ export async function handleSlash(line: string): Promise<void> {
   }
   if (await handleWorkspaceSlash(command, arg)) return;
   if (await handleSettingsSlash(command, arg)) return;
+  // Plugin/bundle slash commands registered in the daemon runtime.
+  const pluginCommands = new Set(
+    (Array.isArray((state as any).pluginsRuntime?.commands) ? (state as any).pluginsRuntime.commands : [])
+      .map((raw: any) => {
+        const name = String(raw?.name ?? "").trim();
+        return name ? (name.startsWith("/") ? name : `/${name}`).toLowerCase() : "";
+      })
+      .filter(Boolean),
+  );
+  const builtinSlash = new Set([
+    "/rename", "/undo", "/clear", "/help", "/model", "/swarm", "/ask", "/plan", "/auto",
+    "/providers", "/automations", "/memory",
+  ]);
+  if (command && !builtinSlash.has(command.toLowerCase()) && pluginCommands.has(command.toLowerCase())) {
+    try {
+      const res = await apiPost<Json>("/api/v1/commands/run", {
+        command,
+        args: arg ? arg.split(/\s+/) : [],
+        cwd: state.cwd,
+      });
+      const output = String(res.output ?? "").trim();
+      pushSystemNote(`${String(res.command ?? command)} · ${String(res.plugin ?? "plugin")}${output ? `\n${output}` : ""}`);
+      hooks.toast(`${String(res.command ?? command)} ok`);
+      hooks.renderChat();
+      return;
+    } catch (error) {
+      hooks.toast(String(error));
+      return;
+    }
+  }
   // Unknown slash lines are delivered to the agent as ordinary prompt text.
   if (!state.session) await ensureSession();
   if (!state.session) return;

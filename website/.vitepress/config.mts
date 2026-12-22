@@ -21,7 +21,7 @@ const structuredData = {
       description,
       url: `${site}/`,
       downloadUrl: `${site}/getting-started`,
-      softwareVersion: '1.0.4',
+      softwareVersion: '1.0.5',
       license: 'https://www.gnu.org/licenses/agpl-3.0.html',
       offers: {
         '@type': 'Offer',
@@ -102,7 +102,7 @@ export default defineConfig({
           { text: 'Open Standards', link: '/standards' },
         ],
       },
-      { text: 'v1.0.4', link: 'https://github.com/ftooling/fcode/releases' },
+      { text: 'v1.0.5', link: 'https://github.com/ftooling/fcode/releases' },
     ],
     sidebar: {
       '/': [

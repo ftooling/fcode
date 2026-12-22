@@ -16,6 +16,7 @@ pub mod extensions;
 pub mod http;
 pub mod importer;
 pub mod ipc;
+pub mod mcp_session;
 pub mod net_tools;
 pub mod permission;
 pub mod plugins_api;
@@ -25,6 +26,7 @@ pub mod provider_pool;
 pub mod providers_api;
 pub mod read_only;
 pub mod schedule;
+pub mod session_policy;
 pub mod state;
 pub mod swarm_runtime;
 pub mod telemetry_api;
@@ -32,6 +34,7 @@ pub mod updater;
 
 pub use acp_executor::EngineAcpExecutor;
 pub use dispatcher::WorkspaceDispatcher;
+pub use mcp_session::McpSessionRegistry;
 pub use provider_backend::{ProviderBackend, ReqwestTransport};
 pub use state::DaemonState;
 

@@ -1,6 +1,6 @@
 # fcode Security Model
 
-Status: v1.0.4. Only boundaries implemented in the code are listed here.
+Status: v1.0.5. Only boundaries implemented in the code are listed here.
 
 ---
 
@@ -171,7 +171,21 @@ requests, so a restart cannot silently execute a privileged call.
 - The desktop `add_custom_provider` command and the daemon provider loader reject
   credentials in URLs, private/link-local/metadata literals (other than explicit
   loopback providers), metadata-like hostnames, and DNS answers that resolve to a
-  blocked address. Provider config is written with mode `0600` on Unix.
+  blocked address. Provider config is written with mode `0600` on Unix. Provider
+  connect probes guard the endpoint before testing; connect, manage, and
+  discover require explicit credentials for a caller-supplied `base_url` change
+  and never carry stored keys or `api_key_env` across origins. The provider
+  transport pins SSRF-validated DNS answers per endpoint. Vertex connect and
+  test require a project id as well as an access token.
+- External MCP HTTP clients pin the SSRF-validated DNS addresses, require legacy
+  SSE message endpoints to stay on the same origin, cap frames/bodies/tools, and
+  fail pending calls promptly when an SSE stream closes. Stdio servers run in
+  their own Unix process group with drop-time group teardown. Untrusted stdio MCP
+  servers (static `mcp.json` or ephemeral) are rejected before spawn in
+  `approval-required` runtime mode.
+- Plugin/skill installs reject symlinks in staged repositories, verify pins before
+  atomic rename, ignore hidden staging directories during discovery, and execute
+  plugin commands with a 30s timeout, process-group kill, and 1 MiB output cap.
 - MCP OAuth resource metadata is HTTPS, same-origin, and private/IMDS addresses
   are blocked by `fcode-mcp/src/ssrf.rs`.
 - The daemon HTTP API parses `Host` exactly (`127.0.0.1`, `localhost`, `[::1]`
@@ -265,3 +279,27 @@ anything is scheduled:
 
 See [`SECURITY.md`](../SECURITY.md). Do not open a public issue for a
 vulnerability. Use GitHub Private Vulnerability Reporting.
+
+
+---
+
+## v1.0.5 additions
+
+- **Vertex AI ADC:** OAuth2 tokens are cached in memory only, refreshed before
+  expiry, never logged, and excluded from error bodies. Service-account PEM
+  material stays in the local ADC file referenced by
+  `GOOGLE_APPLICATION_CREDENTIALS` or the gcloud config directory.
+- **Headless runtime modes:** `auto-accept-edits`, `auto`, and `full-access`
+  never wait for interactive approval cards. ACP `approval-required` fails
+  closed immediately on privileged tools. Daemon `approval-required` keeps the
+  interactive HTTP approval broker.
+- **External MCP client:** remote HTTP/SSE URLs must be HTTPS and pass
+  `SsrfGuard` plus DNS resolution checks; explicit loopback `127.0.0.1`,
+  `localhost`, and `::1` servers are allowed by host/user configuration.
+  Metadata hosts and private non-loopback addresses are rejected. stdio servers
+  run with a cleared environment plus PATH/HOME/platform basics and configured
+  env vars. Per-server timeouts and output bounds apply; clients are torn down
+  when the session ends, is deleted, or closes.
+- **Plugin install pinning:** plugin/skill/bridge installs verify the pinned Git
+  commit SHA and optional `--version` / `--sha256` pins, deleting the staged
+  copy on mismatch. No `fmath` or `fsecurity` code is bundled.

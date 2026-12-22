@@ -4,7 +4,9 @@
 //! HTTP API for discovering, inspecting and managing Cordis plugins.
 
 use std::path::{Path as FsPath, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
@@ -13,6 +15,8 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+use tokio::io::AsyncReadExt;
 
 use crate::config_raw::ConfigRoots;
 use crate::state::DaemonState;
@@ -116,6 +120,9 @@ pub fn discover_and_load_runtime(workspace: Option<&FsPath>) -> fcode_plugin::Co
             }
         };
         for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
             let dir = entry.path();
             let manifest_path = dir.join("fcode-plugin.toml");
             if !manifest_path.is_file() {
@@ -159,8 +166,14 @@ fn overview(runtime: &fcode_plugin::CordisRuntime, plugins_json: &FsPath) -> Val
     json!({
         "snapshot": runtime.snapshot(),
         "builtin_plugins": [crate::extensions::builtin_swarm_plugin(plugins_json)],
-        "commands": runtime.registered_commands().into_iter()
-            .map(|(name, definition)| json!({ "name": name, "definition": definition }))
+        "commands": runtime.registered_commands_detailed().into_iter()
+            .map(|(plugin, definition)| json!({
+                "name": format!("/{}", definition.name.trim_start_matches('/')),
+                "plugin": plugin,
+                "description": definition.description,
+                "args": definition.args,
+                "definition": definition,
+            }))
             .collect::<Vec<_>>(),
         "tools": runtime.registered_tools().into_iter()
             .map(|(name, definition)| json!({ "name": name, "definition": definition }))
@@ -310,6 +323,131 @@ async fn reload_plugin(
     Ok(Json(json!({ "ok": true, "snapshot": runtime.snapshot() })))
 }
 
+const MAX_PLUGIN_COMMAND_OUTPUT: usize = 1024 * 1024;
+
+async fn read_plugin_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> Result<Vec<u8>, String> {
+    let mut output = Vec::new();
+    let mut exceeded = false;
+    let mut buffer = [0u8; 4096];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .await
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        if output.len().saturating_add(read) > cap {
+            exceeded = true;
+            continue;
+        }
+        output.extend_from_slice(&buffer[..read]);
+    }
+    if exceeded {
+        return Err(format!("plugin command output exceeded {cap} bytes"));
+    }
+    Ok(output)
+}
+
+#[cfg(unix)]
+fn kill_plugin_process_group(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .arg("-KILL")
+        .arg(format!("-{pid}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+async fn run_plugin_command(
+    definition: fcode_plugin::PluginCommand,
+    workspace: PathBuf,
+    args: Vec<String>,
+) -> Result<String, ApiError> {
+    let executable = &definition.executable;
+    if executable.is_empty()
+        || executable.contains('/')
+        || executable.contains('\\')
+        || executable == "."
+        || executable == ".."
+    {
+        return Err(ApiError::bad_request(format!(
+            "invalid bare executable name '{executable}'"
+        )));
+    }
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .current_dir(&workspace)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        command.env("HOME", home);
+    }
+    command.args(&definition.args).args(&args);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .spawn()
+        .map_err(|error| ApiError::internal(format!("plugin command failed to start: {error}")))?;
+    let pid = child.id();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ApiError::internal("plugin command stdout unavailable"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| ApiError::internal("plugin command stderr unavailable"))?;
+    let stdout_task = tokio::spawn(read_plugin_stream(stdout, MAX_PLUGIN_COMMAND_OUTPUT));
+    let stderr_task = tokio::spawn(read_plugin_stream(stderr, MAX_PLUGIN_COMMAND_OUTPUT));
+    let wait = async {
+        let status = child
+            .wait()
+            .await
+            .map_err(|error| format!("plugin command wait failed: {error}"))?;
+        let stdout = stdout_task
+            .await
+            .map_err(|error| format!("plugin stdout task failed: {error}"))?
+            .map_err(|error| format!("plugin stdout: {error}"))?;
+        let stderr = stderr_task
+            .await
+            .map_err(|error| format!("plugin stderr task failed: {error}"))?
+            .map_err(|error| format!("plugin stderr: {error}"))?;
+        Ok::<_, String>((status, stdout, stderr))
+    };
+    match tokio::time::timeout(Duration::from_secs(30), wait).await {
+        Ok(Ok((status, stdout, stderr))) => {
+            if status.success() {
+                Ok(String::from_utf8_lossy(&stdout).into_owned())
+            } else {
+                Err(ApiError::internal(format!(
+                    "command '{}' failed: {}",
+                    definition.name,
+                    String::from_utf8_lossy(&stderr)
+                )))
+            }
+        }
+        Ok(Err(error)) => Err(ApiError::internal(error)),
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                kill_plugin_process_group(pid);
+            }
+            Err(ApiError::internal("plugin command timed out after 30s"))
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ExecuteBody {
     #[serde(default)]
@@ -334,21 +472,24 @@ async fn execute_command(
     if !workspace.is_dir() {
         return Err(ApiError::bad_request("workspace cwd is not a directory"));
     }
-    let runtime = lock_plugins_read(&state);
-    let command = if body.command.trim().is_empty() {
+    let definition = {
+        let runtime = lock_plugins_read(&state);
+        let command = if body.command.trim().is_empty() {
+            runtime
+                .snapshot()
+                .plugins
+                .into_iter()
+                .find(|p| p.name == name)
+                .and_then(|p| p.commands.into_iter().next())
+                .unwrap_or_else(|| name.clone())
+        } else {
+            body.command
+        };
         runtime
-            .snapshot()
-            .plugins
-            .into_iter()
-            .find(|p| p.name == name)
-            .and_then(|p| p.commands.into_iter().next())
-            .unwrap_or_else(|| name.clone())
-    } else {
-        body.command
+            .declared_command(&name, &command)
+            .map_err(|err| ApiError::internal(err.to_string()))?
     };
-    let output = runtime
-        .execute_command(&name, &command, &workspace, &body.args)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let output = run_plugin_command(definition, workspace, body.args).await?;
     Ok(Json(json!({ "ok": true, "output": output })))
 }
 
@@ -383,6 +524,68 @@ async fn delete_plugin(
     Ok(Json(json!({ "ok": true, "unloaded": name })))
 }
 
+async fn list_commands(State(state): State<Arc<DaemonState>>) -> Json<Value> {
+    let runtime = lock_plugins_read(&state);
+    let commands: Vec<Value> = runtime
+        .registered_commands_detailed()
+        .into_iter()
+        .map(|(plugin, definition)| {
+            json!({
+                "name": format!("/{}", definition.name.trim_start_matches('/')),
+                "plugin": plugin,
+                "description": definition.description,
+                "args": definition.args,
+            })
+        })
+        .collect();
+    Json(json!({ "commands": commands }))
+}
+
+#[derive(Debug, Deserialize)]
+struct RunCommandBody {
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+async fn run_command(
+    State(state): State<Arc<DaemonState>>,
+    Json(body): Json<RunCommandBody>,
+) -> ApiResult {
+    let raw_cwd = body
+        .cwd
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let workspace = dunce::canonicalize(&raw_cwd)
+        .map_err(|err| ApiError::bad_request(format!("invalid workspace cwd: {err}")))?;
+    if !workspace.is_dir() {
+        return Err(ApiError::bad_request("workspace cwd is not a directory"));
+    }
+    let (plugin, label, definition) = {
+        let runtime = lock_plugins_read(&state);
+        let (plugin, found) = runtime
+            .find_command(&body.command)
+            .ok_or_else(|| ApiError::not_found(format!("unknown command `{}`", body.command)))?;
+        let definition = runtime
+            .declared_command(&plugin, &found.name)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        (
+            plugin,
+            format!("/{}", found.name.trim_start_matches('/')),
+            definition,
+        )
+    };
+    let output = run_plugin_command(definition, workspace, body.args).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "command": label,
+        "plugin": plugin,
+        "output": output,
+    })))
+}
+
 /// Build the plugin management router.
 pub fn router() -> Router<Arc<DaemonState>> {
     router_with_root(plugins_root())
@@ -392,6 +595,8 @@ pub fn router() -> Router<Arc<DaemonState>> {
 fn router_with_root(root: PathBuf) -> Router<Arc<DaemonState>> {
     Router::new()
         .route("/api/v1/plugins", get(list_plugins))
+        .route("/api/v1/commands", get(list_commands))
+        .route("/api/v1/commands/run", post(run_command))
         .route("/api/v1/plugins/create", post(create_plugin))
         .route("/api/v1/plugins/{name}/enable", post(enable_plugin))
         .route("/api/v1/plugins/{name}/disable", post(disable_plugin))
@@ -481,6 +686,118 @@ mod tests {
             assert!(body.get(key).is_some(), "missing key: {key}");
         }
         assert!(body["snapshot"]["plugins"].as_array().is_some());
+    }
+
+    #[tokio::test]
+    async fn bundle_manifest_registers_slash_commands_tools_and_mcp_declarations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = r#"
+name = "bundle-math"
+version = "0.1.0"
+description = "Generic extension bundle"
+capabilities = ["commands.register", "tools.register", "mcp.bridge", "process"]
+
+[[commands]]
+name = "/math"
+description = "Evaluate math"
+executable = "echo"
+args = ["math"]
+
+[[commands]]
+name = "prove"
+description = "Prove theorem"
+executable = "echo"
+args = ["prove"]
+
+[[commands]]
+name = "hack"
+description = "Security workflow"
+executable = "echo"
+args = ["hack"]
+
+[[commands]]
+name = "bounty"
+description = "Bounty workflow"
+executable = "echo"
+args = ["bounty"]
+
+[[tools]]
+name = "math_solve"
+description = "Solve expression"
+parameters = { type = "object", properties = {} }
+executable = "echo"
+
+[[mcp_bridges]]
+name = "bundle-mcp"
+command = "echo"
+"#;
+        let parsed = fcode_plugin::parse_manifest(manifest).expect("manifest");
+        let mut runtime = fcode_plugin::CordisRuntime::new();
+        runtime.register(parsed, tmp.path().to_path_buf(), "user", true);
+        runtime.start_all().expect("start");
+        let state = Arc::new(
+            DaemonState::new(test_state(tmp.path()).engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(tmp.path().to_path_buf()).with_state(Arc::clone(&state));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/commands")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<&str> = body["commands"]
+            .as_array()
+            .expect("commands")
+            .iter()
+            .filter_map(|command| command["name"].as_str())
+            .collect();
+        for wanted in ["/math", "/prove", "/hack", "/bounty"] {
+            assert!(names.contains(&wanted), "missing {wanted}: {names:?}");
+        }
+        let plugins = router_with_root(tmp.path().to_path_buf()).with_state(Arc::clone(&state));
+        let response = plugins
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/plugins")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (_, overview) = json_response(response).await;
+        assert_eq!(overview["tools"][0]["name"], json!("math_solve"));
+        assert_eq!(overview["mcp_bridges"][0]["name"], json!("bundle-mcp"));
+
+        let cwd = tmp.path().to_path_buf();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/commands/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"command": "/math", "args": ["2+2"], "cwd": cwd}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, output) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "output: {output}");
+        assert_eq!(output["ok"], json!(true));
+        assert!(
+            output["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("2+2")
+        );
     }
 
     #[tokio::test]

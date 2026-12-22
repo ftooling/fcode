@@ -11,6 +11,7 @@ use agent_client_protocol::v1::schema;
 use uuid::Uuid;
 
 use crate::executor::CancelToken;
+use crate::options::SessionConfig;
 
 #[derive(Debug)]
 struct ActiveTurn {
@@ -20,6 +21,7 @@ struct ActiveTurn {
 #[derive(Debug)]
 struct Session {
     cwd: PathBuf,
+    config: SessionConfig,
     active: Option<ActiveTurn>,
 }
 
@@ -32,6 +34,8 @@ pub enum PromptStart {
         cwd: PathBuf,
         /// Per-turn cancellation token.
         cancel: Arc<CancelToken>,
+        /// Session extension configuration.
+        config: SessionConfig,
     },
     /// A foreground turn is already running.
     Busy,
@@ -47,17 +51,36 @@ pub struct SessionRegistry {
 
 impl SessionRegistry {
     /// Register a canonical workspace and return a fresh v1 protocol id.
+    #[allow(dead_code)]
     pub fn create(&self, cwd: PathBuf) -> schema::SessionId {
-        schema::SessionId::new(self.create_id(cwd))
+        self.create_with_config(cwd, SessionConfig::default())
+    }
+
+    /// Register a canonical workspace with session extension options.
+    pub fn create_with_config(&self, cwd: PathBuf, config: SessionConfig) -> schema::SessionId {
+        schema::SessionId::new(self.create_id_with_config(cwd, config))
     }
 
     /// Register a canonical workspace and return the raw identifier.
+    #[allow(dead_code)]
     pub fn create_id(&self, cwd: PathBuf) -> String {
+        self.create_id_with_config(cwd, SessionConfig::default())
+    }
+
+    /// Register a canonical workspace with options and return the raw id.
+    pub fn create_id_with_config(&self, cwd: PathBuf, config: SessionConfig) -> String {
         let id = Uuid::new_v4().to_string();
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.clone(), Session { cwd, active: None });
+            .insert(
+                id.clone(),
+                Session {
+                    cwd,
+                    config,
+                    active: None,
+                },
+            );
         id
     }
 
@@ -80,6 +103,7 @@ impl SessionRegistry {
         PromptStart::Ready {
             cwd: session.cwd.clone(),
             cancel,
+            config: session.config.clone(),
         }
     }
 

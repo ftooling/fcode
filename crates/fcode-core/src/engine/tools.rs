@@ -18,15 +18,17 @@ impl SessionEngine {
         tool: String,
         arguments: Value,
     ) -> Result<ToolCallId, CoreError> {
-        self.claim_tool_call_with(session_id, turn_id, None, None, tool, arguments)
+        self.claim_tool_call_with(session_id, turn_id, None, None, None, tool, arguments)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn claim_tool_call_with(
         &self,
         session_id: SessionId,
         turn_id: TurnId,
         provider_call_id: Option<String>,
         reasoning: Option<String>,
+        thought_signature: Option<String>,
         tool: String,
         arguments: Value,
     ) -> Result<ToolCallId, CoreError> {
@@ -59,6 +61,7 @@ impl SessionEngine {
                     call_id,
                     provider_call_id,
                     reasoning,
+                    thought_signature,
                     tool,
                     arguments,
                 },
@@ -119,7 +122,7 @@ impl SessionEngine {
         dispatcher: Arc<dyn ToolDispatcher>,
     ) -> Result<String, CoreError> {
         self.execute_claimed_tool(
-            session_id, turn_id, None, None, tool, arguments, dispatcher, None,
+            session_id, turn_id, None, None, None, tool, arguments, dispatcher, None,
         )
         .await
     }
@@ -138,6 +141,7 @@ impl SessionEngine {
         turn_id: TurnId,
         provider_call_id: String,
         reasoning: Option<String>,
+        thought_signature: Option<String>,
         tool: String,
         arguments: Value,
         dispatcher: Arc<dyn ToolDispatcher>,
@@ -148,6 +152,7 @@ impl SessionEngine {
             turn_id,
             Some(provider_call_id),
             reasoning,
+            thought_signature,
             tool,
             arguments,
             dispatcher,
@@ -163,6 +168,7 @@ impl SessionEngine {
         turn_id: TurnId,
         provider_call_id: Option<String>,
         reasoning: Option<String>,
+        thought_signature: Option<String>,
         tool: String,
         arguments: Value,
         dispatcher: Arc<dyn ToolDispatcher>,
@@ -173,6 +179,7 @@ impl SessionEngine {
             turn_id,
             provider_call_id,
             reasoning,
+            thought_signature,
             tool.clone(),
             arguments.clone(),
         )?;

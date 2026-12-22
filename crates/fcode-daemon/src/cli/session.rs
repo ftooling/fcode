@@ -67,6 +67,7 @@ struct RunOptions {
     model: String,
     output: RunOutput,
     max_steps: Option<u32>,
+    runtime_mode: String,
 }
 
 fn parse_run(mut args: Vec<String>) -> Result<RunOptions, String> {
@@ -74,6 +75,7 @@ fn parse_run(mut args: Vec<String>) -> Result<RunOptions, String> {
     let mut model = std::env::var("FCODE_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
     let mut output = RunOutput::Text;
     let mut max_steps = None;
+    let mut runtime_mode = "auto-accept-edits".to_string();
     let mut prompt = Vec::new();
     let mut iter = args.drain(..);
     while let Some(arg) = iter.next() {
@@ -89,6 +91,19 @@ fn parse_run(mut args: Vec<String>) -> Result<RunOptions, String> {
                         .parse::<u32>()
                         .map_err(|_| "--max-steps must be a number")?,
                 );
+            }
+            "--runtime-mode" => {
+                let value = iter.next().ok_or("--runtime-mode requires a mode")?;
+                let mode = value
+                    .parse::<crate::session_policy::RuntimeMode>()
+                    .map_err(|error| error.to_string())?;
+                if mode == crate::session_policy::RuntimeMode::ApprovalRequired {
+                    return Err(
+                        "--runtime-mode approval-required requires an interactive approval surface; use auto-accept-edits, auto, or full-access"
+                            .to_string(),
+                    );
+                }
+                runtime_mode = mode.as_str().to_string();
             }
             "--json" => output = RunOutput::Json,
             "--output-format" => {
@@ -120,6 +135,7 @@ fn parse_run(mut args: Vec<String>) -> Result<RunOptions, String> {
         model,
         output,
         max_steps,
+        runtime_mode,
     })
 }
 
@@ -137,6 +153,8 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
                 "model": model,
                 "title": truncate(&options.prompt, 60),
                 "prompt": null,
+                "runtime_mode": options.runtime_mode,
+                "surface": "cli",
             }),
         )
         .await
@@ -657,7 +675,31 @@ mod tests {
         .expect("parse");
         assert_eq!(options.output, RunOutput::StreamJson);
         assert_eq!(options.max_steps, Some(32));
+        assert_eq!(options.runtime_mode, "auto-accept-edits");
         assert_eq!(options.prompt, "fix the failing test");
+    }
+
+    #[test]
+    fn parse_run_rejects_headless_approval_required() {
+        let error = parse_run(vec![
+            "--runtime-mode".to_string(),
+            "approval-required".to_string(),
+            "do work".to_string(),
+        ])
+        .err()
+        .expect("error");
+        assert!(error.contains("interactive approval surface"), "{error}");
+    }
+
+    #[test]
+    fn parse_run_accepts_explicit_runtime_mode() {
+        let options = parse_run(vec![
+            "--runtime-mode".to_string(),
+            "full-access".to_string(),
+            "ship it".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(options.runtime_mode, "full-access");
     }
 
     #[test]

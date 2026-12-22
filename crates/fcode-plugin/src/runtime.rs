@@ -511,6 +511,55 @@ impl CordisRuntime {
         }
     }
 
+    /// Evaluates all active `post_tool` middlewares for a completed tool call.
+    ///
+    /// The first matching `deny` wins; otherwise the first matching `annotate`
+    /// is returned; otherwise the output is allowed unchanged.
+    pub fn evaluate_post_tool(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+        output: &str,
+    ) -> MiddlewareDecision {
+        let mut annotation: Option<(String, String)> = None;
+        for record in &self.plugins {
+            if record.lifecycle != PluginLifecycleState::Ready {
+                continue;
+            }
+            let plugin = record.manifest.name.clone();
+            for middleware in &record.manifest.middlewares {
+                if middleware.hook != "post_tool" {
+                    continue;
+                }
+                if !tool_pattern_matches(&middleware.tool_pattern, tool_name) {
+                    continue;
+                }
+                if let Some(needle) = &middleware.arg_contains
+                    && !args_json.contains(needle.as_str())
+                    && !output.contains(needle.as_str())
+                {
+                    continue;
+                }
+                match middleware.action.as_str() {
+                    "deny" => {
+                        return MiddlewareDecision::Deny {
+                            plugin,
+                            reason: middleware.message.clone(),
+                        };
+                    }
+                    "annotate" if annotation.is_none() => {
+                        annotation = Some((plugin.clone(), middleware.message.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match annotation {
+            Some((plugin, note)) => MiddlewareDecision::Annotate { plugin, note },
+            None => MiddlewareDecision::Allow,
+        }
+    }
+
     /// Returns all currently active tools keyed by their tool name.
     pub fn registered_tools(&self) -> Vec<(String, PluginToolDef)> {
         let mut result = Vec::new();
@@ -537,6 +586,39 @@ impl CordisRuntime {
             }
         }
         result
+    }
+
+    /// Returns all active commands paired with their owning plugin name.
+    pub fn registered_commands_detailed(&self) -> Vec<(String, PluginCommand)> {
+        let mut result = Vec::new();
+        for record in &self.plugins {
+            if record.lifecycle != PluginLifecycleState::Ready {
+                continue;
+            }
+            for command in &record.manifest.commands {
+                result.push((record.manifest.name.clone(), command.clone()));
+            }
+        }
+        result
+    }
+
+    /// Resolve one slash command by name with or without a leading slash.
+    ///
+    /// Returns the owning plugin name and the declared command.
+    #[must_use]
+    pub fn find_command(&self, command: &str) -> Option<(String, PluginCommand)> {
+        let needle = command.trim().trim_start_matches('/').to_ascii_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        self.registered_commands_detailed()
+            .into_iter()
+            .find(|(_, def)| {
+                def.name
+                    .trim()
+                    .trim_start_matches('/')
+                    .eq_ignore_ascii_case(&needle)
+            })
     }
 
     /// Returns all currently active UI schemas keyed by tool name.
@@ -683,13 +765,11 @@ impl CordisRuntime {
     /// The executable must be a bare name (no path separators). The child
     /// process runs in `workspace` with a cleared environment plus a safe
     /// `PATH` and `HOME`, the manifest arguments and the supplied extra args.
-    pub fn execute_command(
+    pub fn declared_command(
         &self,
         plugin_name: &str,
         command_name: &str,
-        workspace: &Path,
-        extra_args: &[String],
-    ) -> Result<String, PluginError> {
+    ) -> Result<PluginCommand, PluginError> {
         let record = self
             .plugins
             .iter()
@@ -714,51 +794,80 @@ impl CordisRuntime {
             });
         }
 
-        let command = record
+        record
             .manifest
             .commands
             .iter()
             .find(|c| c.name == command_name)
+            .cloned()
             .ok_or_else(|| {
                 PluginError::NotFound(format!(
                     "command '{}' not declared by plugin '{}'",
                     command_name, plugin_name
                 ))
-            })?;
+            })
+    }
 
-        let executable = &command.executable;
-        if executable.is_empty()
-            || executable.contains('/')
-            || executable.contains('\\')
-            || executable == "."
-            || executable == ".."
-        {
-            return Err(PluginError::Execution(format!(
-                "invalid bare executable name '{}'",
-                executable
-            )));
-        }
+    /// Executes a declared command of a `Ready`, `process`-capable plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns a not-found, readiness, capability, execution, or I/O error.
+    pub fn execute_command(
+        &self,
+        plugin_name: &str,
+        command_name: &str,
+        workspace: &Path,
+        extra_args: &[String],
+    ) -> Result<String, PluginError> {
+        let command = self.declared_command(plugin_name, command_name)?;
+        run_declared_command(&command, workspace, extra_args)
+    }
+}
 
-        let mut child = std::process::Command::new(executable);
-        child.current_dir(workspace).env_clear();
-        if let Some(path) = std::env::var_os("PATH") {
-            child.env("PATH", path);
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            child.env("HOME", home);
-        }
-        child.args(&command.args).args(extra_args);
+/// Execute one already-validated plugin command declaration.
+///
+/// # Errors
+///
+/// Returns an execution or I/O error when the command cannot be started or
+/// exits unsuccessfully.
+pub fn run_declared_command(
+    command: &PluginCommand,
+    workspace: &Path,
+    extra_args: &[String],
+) -> Result<String, PluginError> {
+    let executable = &command.executable;
+    if executable.is_empty()
+        || executable.contains('/')
+        || executable.contains('\\')
+        || executable == "."
+        || executable == ".."
+    {
+        return Err(PluginError::Execution(format!(
+            "invalid bare executable name '{}'",
+            executable
+        )));
+    }
 
-        let output = child.output().map_err(PluginError::Io)?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(PluginError::Execution(format!(
-                "command '{}' failed: {}",
-                command_name,
-                String::from_utf8_lossy(&output.stderr)
-            )))
-        }
+    let mut child = std::process::Command::new(executable);
+    child.current_dir(workspace).env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        child.env("PATH", path);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        child.env("HOME", home);
+    }
+    child.args(&command.args).args(extra_args);
+
+    let output = child.output().map_err(PluginError::Io)?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(PluginError::Execution(format!(
+            "command '{}' failed: {}",
+            command.name,
+            String::from_utf8_lossy(&output.stderr)
+        )))
     }
 }
 
@@ -1050,6 +1159,46 @@ mod tests {
 
         assert_eq!(
             runtime.evaluate_pre_tool("other", "{}"),
+            MiddlewareDecision::Allow
+        );
+    }
+
+    #[test]
+    fn evaluate_post_tool_annotates_and_denies() {
+        let mut runtime = CordisRuntime::new();
+        runtime.register(
+            manifest(
+                "post-guard",
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![
+                    middleware("post_tool", "read*", "annotate", "output reviewed", None),
+                    middleware("post_tool", "danger*", "deny", "post blocked", None),
+                ],
+            ),
+            PathBuf::from("/plugins/post-guard"),
+            "test",
+            true,
+        );
+        runtime.start_all().expect("start");
+        assert_eq!(
+            runtime.evaluate_post_tool("read_file", "{}", "content"),
+            MiddlewareDecision::Annotate {
+                plugin: "post-guard".to_string(),
+                note: "output reviewed".to_string(),
+            }
+        );
+        assert_eq!(
+            runtime.evaluate_post_tool("danger_rm", "{}", "boom"),
+            MiddlewareDecision::Deny {
+                plugin: "post-guard".to_string(),
+                reason: "post blocked".to_string(),
+            }
+        );
+        assert_eq!(
+            runtime.evaluate_post_tool("search", "{}", "ok"),
             MiddlewareDecision::Allow
         );
     }

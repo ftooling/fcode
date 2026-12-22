@@ -4,32 +4,51 @@
 the journal and the agent loop; a Ratatui terminal, a Tauri v2 desktop app, and
 a headless CLI are clients of that daemon.
 
-Version: **v1.0.4** · License: **AGPL-3.0-or-later** · Documentation:
+Version: **v1.0.5** · License: **AGPL-3.0-or-later** · Documentation:
 **https://ftooling.dev/fcode/** · Repository: **public**
 
-## What is in v1.0.4
+## What is in v1.0.5
 
-- `/connect` searches an embedded catalog of 330 providers (a models.dev
-  snapshot) and connects one with `fcode providers add <id>`. Twenty-four
-  presets cover OpenAI, Anthropic, Gemini, OpenRouter, and friends; custom
-  providers live in `providers.toml`; a multi-key `KeyPool` rotates credentials.
+- `/connect` searches an embedded catalog of 330 providers and uses a two-step
+  setup (pick provider, paste key or one-click local/Vertex ADC, Connect and
+  Test) with a collapsible Advanced / Manual Edit section. Twenty-five presets
+  cover OpenAI, Anthropic, Gemini, Google Vertex AI, OpenRouter, and friends;
+  custom providers live in `providers.toml`; a multi-key `KeyPool` rotates
+  credentials. Unsupported catalog wires are visibly marked unavailable.
 - Local model servers need no key and no setup: the zero-credential loopback
   presets for Ollama, LM Studio, llama.cpp, and vLLM register automatically and
   discover their models from the server.
-- MCP servers over stdio and remote MCP servers over `streamable_http` or `sse`
-  with bearer auth, scrubbed secret display, and the SSRF guard on every URL.
+- MCP server over stdio plus a per-session external MCP client over stdio,
+  Streamable HTTP, and SSE with ephemeral `mcp_servers`, static `mcp.json`,
+  namespaced tools, headless trust policy, per-server timeouts, teardown, and
+  the SSRF guard on remote URLs.
 - One-click raw config editing for `mcp.json`, `plugins.json`, and
   `providers.toml` from the desktop, through a schema-validated endpoint.
 - A built-in `/swarm` skill: orchestrator, planner, critic, and workers as real
   engine sessions in isolated git worktrees.
 - Desktop AppShell with left navigation that stays visible across every view,
   and a first-run privacy that is one toggle.
-- EN/TR for every string, nine desktop themes, and DECSET 2026 synchronized
+- EN/TR UI locales, nine desktop themes, and DECSET 2026 synchronized
   output in both TUI viewports.
 - Harness-Bench 7/7 (100.0%): three anchored-edit tasks (exact replace,
   stale-hash rejection, atomic multi-line edit), swarm lock-conflict safety,
   the telemetry SQLite roundtrip, brand-spec determinism, and dispatch
   throughput.
+
+### New in v1.0.5
+
+- Native Google Vertex AI dialect with pure-Rust ADC/OAuth2 Bearer auth,
+  global/regional endpoints, Gemini `functionResponse`, `thoughtSignature`
+  round-trip, and cached token usage.
+- Two-step provider setup across CLI/TUI/Desktop, honest 330-provider catalog
+  metadata, local server detection, model-aware `max_tokens`, and `#variant`
+  selection.
+- Headless ACP/daemon session hooks (`runtime_mode`, `system_prompt_append`,
+  per-session `max_steps`, model override) and structured tool/usage events.
+- Per-session external MCP tools and plugin `post_tool` hooks, bundle slash
+  command parity, and version/SHA-256 install pinning.
+- Enriched opt-in anonymous `turn_completed` metrics with zero PII and custom
+  providers masked as `custom`.
 
 ### New in v1.0.4
 
