@@ -399,6 +399,7 @@ async fn run_plugin_command(
     let mut child = command
         .spawn()
         .map_err(|error| ApiError::internal(format!("plugin command failed to start: {error}")))?;
+    #[cfg(unix)]
     let pid = child.id();
     let stdout = child
         .stdout
