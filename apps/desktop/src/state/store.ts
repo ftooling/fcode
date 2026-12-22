@@ -117,7 +117,7 @@ export const state: UiState = {
   cwd: "",
   branch: "",
   daemon: "",
-  version: "1.0.4",
+  version: "1.0.5",
   daemonOnline: false,
   locale: loadStoredLocale(),
   session: null,
@@ -182,6 +182,7 @@ export const state: UiState = {
   swarmRoleOverrides: {},
   schedules: [],
   mcp: [],
+  mcpRuntime: null,
   memory: [],
   memoryFilter: "",
   workspaceFiles: [],
@@ -206,6 +207,11 @@ export const state: UiState = {
   modelCatalogFilter: "",
   modelCatalogReadyOnly: false,
   providerCatalogFilter: "",
+  providerLocalServers: [],
+  providerWizardStep: 1,
+  providerWizardSelected: "",
+  providerConnectTest: null,
+  providerWizardAdvanced: false,
   viewSequence: 0,
 };
 

@@ -22,7 +22,7 @@ use fcode_memory::{MemoryStore, new_summary};
 use fcode_protocol::{
     ApprovalDecision, ApprovalId, EndReason, MAX_PROMPT_BYTES, ProtocolError, SessionEvent,
     SessionEventKind, SessionId, SessionSnapshot, SessionStatus, SessionSummary, TitleOrigin,
-    ToolCallId, TurnId, TurnPauseReason, event_fits_in_frame,
+    TokenUsage, ToolCallId, TurnId, TurnPauseReason, event_fits_in_frame,
 };
 use fs2::FileExt;
 use futures::FutureExt;
@@ -98,6 +98,30 @@ struct TurnRequest {
     gate: Arc<CancelGate>,
     state: Arc<TurnState>,
     max_steps: Option<usize>,
+    max_tokens: Option<u32>,
+    model_override: Option<String>,
+}
+
+/// Per-session runtime options applied to every prompt in the session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionOptions {
+    /// Optional per-session step budget override (clamped to 4..=512).
+    pub max_steps: Option<usize>,
+    /// Optional per-session output token cap override.
+    pub max_tokens: Option<u32>,
+    /// Optional instructions appended to the system prompt for this session.
+    pub system_prompt_append: Option<String>,
+}
+
+/// Per-prompt overrides layered on top of [`SessionOptions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptOptions {
+    /// Per-turn step budget override.
+    pub max_steps: Option<usize>,
+    /// Per-turn output token cap override.
+    pub max_tokens: Option<u32>,
+    /// Per-turn provider/model route switch.
+    pub model: Option<String>,
 }
 
 /// Request to create a session.
@@ -111,6 +135,8 @@ pub struct StartSessionRequest {
     pub title: Option<String>,
     /// Optional first prompt.
     pub prompt: Option<String>,
+    /// Optional per-session runtime options.
+    pub options: SessionOptions,
 }
 
 /// Result of creating a session.
@@ -146,6 +172,10 @@ pub struct TurnOutcome {
     pub pause_reason: Option<TurnPauseReason>,
     /// Step budget reached when `stop` is [`TurnStop::Paused`].
     pub step_limit: Option<u32>,
+    /// Number of model inference steps executed in this turn.
+    pub step_count: u32,
+    /// Aggregated token usage across every reported step.
+    pub usage: Option<TokenUsage>,
 }
 
 /// Reserved foreground turn returned by [`SessionEngine::begin_prompt`].
@@ -156,6 +186,8 @@ pub struct PromptTicket {
     state: Arc<TurnState>,
     guard: Option<ActiveGuard>,
     max_steps: Option<usize>,
+    max_tokens: Option<u32>,
+    model: Option<String>,
 }
 
 impl PromptTicket {
@@ -173,6 +205,14 @@ impl PromptTicket {
     pub fn set_max_steps(&mut self, value: usize) {
         self.max_steps = Some(clamp_agent_steps(value));
     }
+    /// Override the output token cap for this turn only.
+    pub fn set_max_tokens(&mut self, value: u32) {
+        self.max_tokens = Some(value);
+    }
+    /// Select a provider/model route for this turn.
+    pub fn set_model(&mut self, model: impl Into<String>) {
+        self.model = Some(model.into());
+    }
 }
 
 /// Event-sourced session engine.
@@ -187,6 +227,7 @@ struct Inner {
     dispatcher: Option<Arc<dyn ToolDispatcher>>,
     approvals: Option<Arc<dyn ApprovalGate>>,
     active: Mutex<HashMap<SessionId, ActiveTurn>>,
+    session_options: Mutex<HashMap<SessionId, SessionOptions>>,
     max_steps: AtomicUsize,
     bus: broadcast::Sender<EngineNotification>,
     /// Serializes terminal session transitions so `SessionEnded` stays last.
@@ -346,6 +387,7 @@ impl SessionEngine {
                 dispatcher,
                 approvals,
                 active: Mutex::new(HashMap::new()),
+                session_options: Mutex::new(HashMap::new()),
                 max_steps: AtomicUsize::new(initial_max_agent_steps()),
                 bus,
                 transition: Mutex::new(()),
@@ -373,6 +415,58 @@ impl SessionEngine {
         self.inner
             .max_steps
             .store(clamp_agent_steps(value), Ordering::SeqCst);
+    }
+
+    /// Configure per-session runtime options (step budget, token cap, system
+    /// prompt append). Missing sessions are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the session does not exist.
+    pub fn configure_session(
+        &self,
+        session_id: SessionId,
+        mut options: SessionOptions,
+    ) -> Result<(), CoreError> {
+        if options.max_steps.is_some() {
+            options.max_steps = options.max_steps.map(clamp_agent_steps);
+        }
+        options.system_prompt_append = options
+            .system_prompt_append
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        options.max_tokens = options.max_tokens.filter(|value| *value > 0);
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.session(session_id)?;
+        }
+        self.inner
+            .session_options
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id, options);
+        Ok(())
+    }
+
+    /// Read the configured per-session runtime options.
+    #[must_use]
+    pub fn session_options(&self, session_id: SessionId) -> SessionOptions {
+        self.inner
+            .session_options
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Create a session and optionally submit its first prompt.
@@ -472,9 +566,22 @@ impl SessionEngine {
             store.insert_session_and_event(&summary, &event)?;
             self.publish_event(JournalUpdate { event, summary })?;
         }
+        if request.options != SessionOptions::default() {
+            let options = request.options.clone();
+            let _ = self.configure_session(session_id, options);
+        }
 
         let turn_id = if let Some(prompt) = request.prompt {
-            Some(self.submit_prompt(session_id, prompt).await?.turn_id)
+            let options = PromptOptions {
+                max_steps: request.options.max_steps,
+                max_tokens: request.options.max_tokens,
+                model: None,
+            };
+            Some(
+                self.submit_prompt_with_options(session_id, TurnId::new(), prompt, options)
+                    .await?
+                    .turn_id,
+            )
         } else {
             None
         };
@@ -560,10 +667,67 @@ impl SessionEngine {
         images: Vec<PromptImage>,
         max_steps: Option<usize>,
     ) -> Result<TurnOutcome, CoreError> {
+        self.submit_prompt_with_images_options(
+            session_id,
+            turn_id,
+            text,
+            images,
+            PromptOptions {
+                max_steps,
+                max_tokens: None,
+                model: None,
+            },
+        )
+        .await
+    }
+
+    /// Submit a prompt with image attachments and per-turn options (step
+    /// budget, output-token cap, model route).
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::begin_prompt`] and [`Self::run_ticket`], plus
+    /// [`validate_images`] for attachment rejection.
+    pub async fn submit_prompt_with_options(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        text: String,
+        options: PromptOptions,
+    ) -> Result<TurnOutcome, CoreError> {
+        self.submit_prompt_with_images_options(session_id, turn_id, text, Vec::new(), options)
+            .await
+    }
+
+    /// Submit a prompt with image attachments and per-turn options.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::begin_prompt`] and [`Self::run_ticket`], plus
+    /// [`validate_images`] for attachment rejection.
+    pub async fn submit_prompt_with_images_options(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        text: String,
+        images: Vec<PromptImage>,
+        options: PromptOptions,
+    ) -> Result<TurnOutcome, CoreError> {
         validate_images(&images)?;
         let mut ticket = self.begin_prompt_with_images(session_id, turn_id, &text, &images)?;
-        if let Some(value) = max_steps {
+        if let Some(value) = options.max_steps {
             ticket.set_max_steps(value);
+        }
+        if let Some(value) = options.max_tokens {
+            ticket.set_max_tokens(value);
+        }
+        if let Some(model) = options.model {
+            if model.trim().is_empty() || model.len() > 512 {
+                return Err(CoreError::InvalidRequest(
+                    "model route must be 1..=512 bytes".to_string(),
+                ));
+            }
+            ticket.set_model(model);
         }
         self.run_ticket_with_images(ticket, text, images).await
     }
@@ -729,6 +893,8 @@ impl SessionEngine {
             state,
             guard: Some(guard),
             max_steps: None,
+            max_tokens: None,
+            model: None,
         })
     }
 
@@ -765,6 +931,8 @@ impl SessionEngine {
         let state = Arc::clone(&ticket.state);
         let guard = ticket.guard.take();
         let max_steps = ticket.max_steps;
+        let max_tokens = ticket.max_tokens;
+        let model_override = ticket.model;
         let task = tokio::spawn(async move {
             let _guard = guard;
             engine
@@ -776,6 +944,8 @@ impl SessionEngine {
                     gate,
                     state,
                     max_steps,
+                    max_tokens,
+                    model_override,
                 })
                 .await
         });
@@ -894,6 +1064,11 @@ impl SessionEngine {
                 Some((events, projected))
             }
         };
+        self.inner
+            .session_options
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session_id);
         if let Some((events, summary)) = batch {
             self.publish_batch(events, summary)?;
         }
@@ -929,6 +1104,12 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         store.delete_session(session_id)?;
+        drop(store);
+        self.inner
+            .session_options
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session_id);
         Ok(())
     }
 

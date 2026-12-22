@@ -165,7 +165,7 @@ skills, connectors, automations, privacy, updates, and shortcuts.
   `~/.config/fcode/providers.toml` through a validated Tauri command.
 - **Custom provider form**: name, base URL, API-key environment variable,
   wire protocol (`openai_chat`, `openai_responses`, `anthropic_messages`,
-  `gemini_native`), chat models, and image models. The command checks the name,
+  `gemini_native`, `vertex`), chat models, and image models. The command checks the name,
   URL, env var, and model list before touching the file. Restart the daemon to
   load changes.
 - **Models**: full-width toolbar, provider-grouped rows with a single name,
@@ -224,7 +224,7 @@ Windows sidecar and installer pipeline:
 
 ```bash
 just desktop-win     # xwin build of fcode/fcode-daemon/fcode-tui/fcode-mcp + NSIS bundle
-just stage-win       # stage binaries and fcode_1.0.4_x64-setup.exe for inspection
+just stage-win       # stage binaries and fcode_1.0.5_x64-setup.exe for inspection
 just visual-verify   # screenshot the running app for PR evidence
 ```
 

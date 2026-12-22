@@ -200,6 +200,7 @@ mod tests {
                 call_id: ToolCallId::new(),
                 provider_call_id: Some("call_abc".to_string()),
                 reasoning: Some("need the file".to_string()),
+                thought_signature: Some("sig".to_string()),
                 tool: "read_file".to_string(),
                 arguments: serde_json::json!({"path": "README.md"}),
             },

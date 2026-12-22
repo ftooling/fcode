@@ -1,6 +1,6 @@
 # MCP and ACP
 
-Status: v1.0.4.
+Status: v1.0.5.
 
 ---
 
@@ -91,12 +91,41 @@ Global servers are available to every workspace; project-scoped servers are
 intended only for the declared project path. The desktop MCP panel edits the same
 store through `/api/v1/mcp`.
 
-### Runtime boundary
+### External MCP client (per-session tools)
 
-v1.0.4 ships the MCP **server**, native presets, schema lock, SSRF guard, bridge
-contract, and management surface. The daemon's default agent tool loop still uses
-the native `fcode-tools` set. External MCP tool invocation from inside a provider
-turn is not shipped. See `docs/ROADMAP.md`.
+v1.0.5 adds a real external MCP client in `crates/fcode-mcp/src/client.rs` and
+the daemon session registry (`crates/fcode-daemon/src/mcp_session.rs`):
+
+- Transports: stdio (newline-delimited JSON-RPC), Streamable HTTP, and HTTP+SSE.
+- Config sources: static `~/.local/share/fcode/mcp.json` plus ephemeral
+  per-session `mcp_servers` passed to `fcode acp` (`session/new`) or daemon
+  `POST /api/v1/sessions`.
+- Security: explicit loopback HTTP/SSE servers are allowed; remote URLs must be
+  HTTPS and pass SSRF validation (`SsrfGuard` + DNS address guard); metadata and
+  private non-loopback addresses are blocked.
+- Tool surface: discovered tools are namespaced `mcp__<server>__<tool>`
+  (sanitized, collision-free, max 64 chars) and advertised alongside native
+  `fcode-tools` in the provider schema.
+- Execution: `WorkspaceDispatcher` routes `mcp__*` calls to the session registry
+  with per-server timeouts and output bounds; plugin pre/post middleware still
+  runs around them.
+- Headless trust: host-injected MCP servers are trusted for non-interactive
+  `runtime_mode` values (`auto-accept-edits`, `auto`, `full-access`) or when the
+  config sets `trusted: true`; ACP `approval-required` fails closed without
+  waiting for approval cards; HTTP replies `mcp_trust_required` and ACP fails
+  session creation with the same message before spawning untrusted stdio MCP
+  servers (static `mcp.json` entries count as untrusted unless `trusted: true`).
+  Per-prompt trust changes refresh ephemeral server trust without overriding
+  explicit `trusted` flags.
+- Transport hardening: validated DNS addresses are pinned on MCP HTTP clients,
+  legacy SSE message endpoints must share the original origin, frames/bodies are
+  capped at 16 MiB with a 512-tool limit, timeouts are validated in
+  250..=120000 ms, pending SSE calls fail when the stream closes, and stdio
+  children run in their own Unix process group with drop-time group teardown.
+  MCP results pass through the 32 KiB dispatcher output bound.
+- Teardown: ending, deleting, or closing a session disconnects all its MCP
+  clients and clears connected tools. Static server failures are logged and
+  skipped; ephemeral failures fail session creation cleanly.
 
 ---
 
@@ -114,10 +143,41 @@ fcode acp --protocol 2
 `EngineAcpExecutor` maps each ACP session to a real fcode session:
 
 - canonical workspace from `NewSessionRequest`;
-- per-session id map;
+- per-session id map and session options;
 - one foreground turn at a time;
 - cooperative `CancelToken` watcher calls `SessionEngine::cancel_turn`;
-- real provider + tool loop, journaled in `fcode-acp.sqlite3`.
+- real provider + tool loop, journaled in `fcode-acp.sqlite3`;
+- session close disconnects per-session MCP clients and clears permissions.
+
+### Headless orchestrator hooks (v1.0.5)
+
+`NewSessionRequest` accepts native `mcpServers` (stdio, HTTP, SSE) and
+`systemPrompt` (`append` mode), plus `_meta` extension fields:
+
+| Field | Meaning |
+|---|---|
+| `runtime_mode` / `approval_policy` | `approval-required`, `auto-accept-edits`, `auto`, `full-access` |
+| `system_prompt_append` | per-session text appended to `AGENT_SYSTEM_PROMPT` |
+| `max_steps` | per-session step budget (1..=512 accepted; engine clamps to 4..=512) |
+| `max_tokens` | per-session output-token cap |
+| `model` + `variant` | route plus optional `#variant` reasoning effort |
+| `trust_mcp` | auto-approve host-injected MCP tools |
+| `mcp_servers` | custom transport configs (SSE headers, bearer token, timeouts, trusted) |
+
+`PromptRequest` accepts `_meta` overrides for `model` + `variant`, `max_steps`,
+`max_tokens`, `runtime_mode`, and `system_prompt_append`.
+
+Structured notifications over ACP:
+
+- `ToolCall` / `ToolCallUpdate`: name, raw input, status, `rawOutput`
+  (`ok`, `output`, `duration_ms`) and `_meta`;
+- `UsageUpdate`: per-step input/output/reasoning/cached token counts in `_meta`
+  with step index and model;
+- daemon SSE emits the same `tool_call_requested`, `tool_call_completed`, and
+  `step_completed` journal events.
+
+ACP sessions default to non-interactive `auto`; explicit `approval-required`
+uses a fail-closed headless approval gate (deny immediately, never stall).
 
 There is no echo executor on the product path. Test fixtures remain in the
 protocol test suite only.

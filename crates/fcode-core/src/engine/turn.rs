@@ -18,7 +18,10 @@ impl SessionEngine {
             gate,
             state,
             max_steps,
+            max_tokens,
+            model_override,
         } = request;
+        let session_options = self.session_options(session_id);
         let (summary, history) = {
             let store = self
                 .inner
@@ -54,15 +57,15 @@ impl SessionEngine {
         } else {
             None
         };
-        let model_route = summary.model.clone();
         let mut provisional_applied = false;
+        let turn_model;
         {
             let _transition = self
                 .inner
                 .transition
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (update, rename_update) = {
+            let (mut updates, rename_update, resolved_model) = {
                 let store = self
                     .inner
                     .store
@@ -73,6 +76,26 @@ impl SessionEngine {
                     return Err(CoreError::SessionClosed(session_id));
                 }
                 projected.status = SessionStatus::Active;
+                let mut updates = Vec::new();
+                if let Some(requested) = model_override.as_deref()
+                    && !requested.trim().is_empty()
+                    && requested != projected.model
+                {
+                    let from = projected.model.clone();
+                    projected.model = requested.to_string();
+                    let event = append_locked(
+                        &store,
+                        &mut projected,
+                        SessionEventKind::ModelChanged {
+                            from,
+                            to: requested.to_string(),
+                        },
+                    )?;
+                    updates.push(JournalUpdate {
+                        event,
+                        summary: projected.clone(),
+                    });
+                }
                 let event = append_locked(
                     &store,
                     &mut projected,
@@ -81,10 +104,10 @@ impl SessionEngine {
                         text: text.clone(),
                     },
                 )?;
-                let update = JournalUpdate {
+                updates.push(JournalUpdate {
                     event,
                     summary: projected.clone(),
-                };
+                });
                 let rename_update = if let Some(title) = provisional.clone()
                     && store.latest_title_origin(session_id)? != Some(TitleOrigin::Manual)
                 {
@@ -99,14 +122,17 @@ impl SessionEngine {
                     )?;
                     Some(JournalUpdate {
                         event,
-                        summary: projected,
+                        summary: projected.clone(),
                     })
                 } else {
                     None
                 };
-                (update, rename_update)
+                (updates, rename_update, projected.model.clone())
             };
-            self.publish_event(update)?;
+            turn_model = resolved_model;
+            for update in updates.drain(..) {
+                self.publish_event(update)?;
+            }
             if let Some(rename_update) = rename_update {
                 provisional_applied = true;
                 if let Err(error) = self.publish_event(rename_update) {
@@ -115,13 +141,12 @@ impl SessionEngine {
             }
         }
         if provisional_applied && let Some(title) = provisional {
-            self.spawn_title_refinement(session_id, model_route, text.clone(), title);
+            self.spawn_title_refinement(session_id, turn_model.clone(), text.clone(), title);
         }
 
         let backend = Arc::clone(&self.inner.backend);
         let dispatcher = self.inner.dispatcher.clone();
         let capture = telemetry::prompt_capture_enabled();
-        let turn_model = summary.model.clone();
         // An image-only turn keeps the journaled user event text clean and
         // gives the model the standing instruction instead.
         let model_prompt = if text.trim().is_empty() && !images.is_empty() {
@@ -138,23 +163,23 @@ impl SessionEngine {
             images,
             history: history.clone(),
             tool_context: Vec::new(),
+            system_prompt_append: session_options.system_prompt_append.clone(),
+            max_tokens: max_tokens.or(session_options.max_tokens),
         };
         let span = telemetry::model_span(&request_base, capture);
-        let step_limit = max_steps.map_or_else(|| self.max_agent_steps(), clamp_agent_steps);
+        let step_limit = max_steps
+            .or(session_options.max_steps)
+            .map_or_else(|| self.max_agent_steps(), clamp_agent_steps);
         let mut tool_context = Vec::new();
         let mut final_step = None;
         let mut paused_limit = None;
+        let mut step_count: u32 = 0;
+        let mut usage_total: Option<TokenUsage> = None;
 
         for round in 0..step_limit {
             if gate.is_cancelled() {
                 self.finalize_cancelled(session_id, turn_id)?;
-                return Ok(TurnOutcome {
-                    turn_id,
-                    stop: TurnStop::Cancelled,
-                    assistant_text: None,
-                    pause_reason: None,
-                    step_limit: None,
-                });
+                return Ok(cancelled_outcome(turn_id, step_count, usage_total));
             }
             let request = ModelRequest {
                 history: history.clone(),
@@ -163,6 +188,7 @@ impl SessionEngine {
             };
             let backend = Arc::clone(&backend);
             let span_for_task = span.clone();
+            let step_started = Instant::now();
             // Own the backend step in a task so cancellation can abort it
             // instead of leaving a stuck provider call wedged in the turn.
             let mut backend_task = tokio::spawn(
@@ -191,6 +217,8 @@ impl SessionEngine {
                         &state,
                         &turn_model,
                         Err(error),
+                        step_count,
+                        usage_total,
                     );
                 }
                 Some(Err(error)) => {
@@ -202,21 +230,32 @@ impl SessionEngine {
                         Err(CoreError::Backend(format!(
                             "model backend task failed: {error}"
                         ))),
+                        step_count,
+                        usage_total,
                     );
                 }
                 None => {
                     backend_task.abort();
                     self.finalize_cancelled(session_id, turn_id)?;
-                    return Ok(TurnOutcome {
-                        turn_id,
-                        stop: TurnStop::Cancelled,
-                        assistant_text: None,
-                        pause_reason: None,
-                        step_limit: None,
-                    });
+                    return Ok(cancelled_outcome(turn_id, step_count, usage_total));
                 }
             };
-            telemetry::record_step(&span, &step, capture, &summary.model);
+            telemetry::record_step(&span, &step, capture, &turn_model);
+            let step_duration_ms =
+                u64::try_from(step_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            step_count = step_count.saturating_add(1);
+            accumulate_usage(&mut usage_total, step.usage);
+            if let Err(error) = self.record_step_completed(
+                session_id,
+                turn_id,
+                step_count,
+                &turn_model,
+                step.usage.unwrap_or_default(),
+                u32::try_from(step.calls.len()).unwrap_or(u32::MAX),
+                step_duration_ms,
+            ) {
+                tracing::warn!(%error, "step telemetry event could not be journaled");
+            }
             if step.is_final() {
                 final_step = Some(step);
                 break;
@@ -231,7 +270,15 @@ impl SessionEngine {
                 let error = CoreError::Backend(
                     "backend requested tools but the engine has no dispatcher".into(),
                 );
-                return self.finish_backend(session_id, turn_id, &state, &turn_model, Err(error));
+                return self.finish_backend(
+                    session_id,
+                    turn_id,
+                    &state,
+                    &turn_model,
+                    Err(error),
+                    step_count,
+                    usage_total,
+                );
             };
             tool_context.push(ModelTurn::assistant_calls(
                 step.text.clone(),
@@ -241,13 +288,7 @@ impl SessionEngine {
             for call in &step.calls {
                 if gate.is_cancelled() {
                     self.finalize_cancelled(session_id, turn_id)?;
-                    return Ok(TurnOutcome {
-                        turn_id,
-                        stop: TurnStop::Cancelled,
-                        assistant_text: None,
-                        pause_reason: None,
-                        step_limit: None,
-                    });
+                    return Ok(cancelled_outcome(turn_id, step_count, usage_total));
                 }
                 let result = self
                     .execute_provider_tool(
@@ -255,6 +296,7 @@ impl SessionEngine {
                         turn_id,
                         call.provider_call_id.clone(),
                         step.reasoning.clone(),
+                        call.thought_signature.clone(),
                         call.tool.clone(),
                         call.arguments.clone(),
                         Arc::clone(&dispatcher),
@@ -276,13 +318,7 @@ impl SessionEngine {
         if let Some(limit) = paused_limit {
             if gate.is_cancelled() {
                 self.finalize_cancelled(session_id, turn_id)?;
-                return Ok(TurnOutcome {
-                    turn_id,
-                    stop: TurnStop::Cancelled,
-                    assistant_text: None,
-                    pause_reason: None,
-                    step_limit: None,
-                });
+                return Ok(cancelled_outcome(turn_id, step_count, usage_total));
             }
             let mut wrap_context = tool_context;
             wrap_context.push(ModelTurn::user(WRAP_UP_INSTRUCTION));
@@ -318,20 +354,43 @@ impl SessionEngine {
                 None => {
                     wrap_task.abort();
                     self.finalize_cancelled(session_id, turn_id)?;
-                    Ok(TurnOutcome {
-                        turn_id,
-                        stop: TurnStop::Cancelled,
-                        assistant_text: None,
-                        pause_reason: None,
-                        step_limit: None,
-                    })
+                    Ok(cancelled_outcome(turn_id, step_count, usage_total))
                 }
                 Some(Ok(Ok(reply))) => {
-                    self.finish_paused(session_id, turn_id, &state, &turn_model, limit, Ok(reply))
+                    step_count = step_count.saturating_add(1);
+                    accumulate_usage(&mut usage_total, reply.usage);
+                    if let Err(error) = self.record_step_completed(
+                        session_id,
+                        turn_id,
+                        step_count,
+                        &turn_model,
+                        reply.usage.unwrap_or_default(),
+                        0,
+                        0,
+                    ) {
+                        tracing::warn!(%error, "wrap-up step telemetry event could not be journaled");
+                    }
+                    self.finish_paused(
+                        session_id,
+                        turn_id,
+                        &state,
+                        &turn_model,
+                        limit,
+                        Ok(reply),
+                        step_count,
+                        usage_total,
+                    )
                 }
-                Some(Ok(Err(error))) => {
-                    self.finish_paused(session_id, turn_id, &state, &turn_model, limit, Err(error))
-                }
+                Some(Ok(Err(error))) => self.finish_paused(
+                    session_id,
+                    turn_id,
+                    &state,
+                    &turn_model,
+                    limit,
+                    Err(error),
+                    step_count,
+                    usage_total,
+                ),
                 Some(Err(error)) => self.finish_paused(
                     session_id,
                     turn_id,
@@ -339,12 +398,22 @@ impl SessionEngine {
                     &turn_model,
                     limit,
                     Err(CoreError::Backend(format!("wrap-up task failed: {error}"))),
+                    step_count,
+                    usage_total,
                 ),
             };
         }
 
         match final_step {
-            Some(step) => self.finish_backend(session_id, turn_id, &state, &turn_model, Ok(step)),
+            Some(step) => self.finish_backend(
+                session_id,
+                turn_id,
+                &state,
+                &turn_model,
+                Ok(step),
+                step_count,
+                usage_total,
+            ),
             None => self.finish_backend(
                 session_id,
                 turn_id,
@@ -353,11 +422,60 @@ impl SessionEngine {
                 Err(CoreError::Backend(
                     "agent loop ended without a final answer".into(),
                 )),
+                step_count,
+                usage_total,
             ),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_step_completed(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        step: u32,
+        model: &str,
+        usage: TokenUsage,
+        tool_calls: u32,
+        duration_ms: u64,
+    ) -> Result<(), CoreError> {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let update = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut projected = store.session(session_id)?;
+            if projected.status.is_terminal() {
+                return Ok(());
+            }
+            let event = append_locked(
+                &store,
+                &mut projected,
+                SessionEventKind::StepCompleted {
+                    turn_id,
+                    step,
+                    model: model.to_string(),
+                    usage,
+                    tool_calls,
+                    duration_ms,
+                },
+            )?;
+            JournalUpdate {
+                event,
+                summary: projected,
+            }
+        };
+        self.publish_event(update)
+    }
+
     /// Persist a tool-less wrap-up summary and a resumable pause event.
+    #[allow(clippy::too_many_arguments)]
     fn finish_paused(
         &self,
         session_id: SessionId,
@@ -366,6 +484,8 @@ impl SessionEngine {
         model: &str,
         step_limit: usize,
         reply: Result<crate::backend::ModelReply, CoreError>,
+        step_count: u32,
+        usage_total: Option<TokenUsage>,
     ) -> Result<TurnOutcome, CoreError> {
         let _transition = self
             .inner
@@ -379,13 +499,7 @@ impl SessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut projected = store.session(session_id)?;
         if projected.status.is_terminal() {
-            return Ok(TurnOutcome {
-                turn_id,
-                stop: TurnStop::Cancelled,
-                assistant_text: None,
-                pause_reason: None,
-                step_limit: None,
-            });
+            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
         }
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
@@ -401,13 +515,7 @@ impl SessionEngine {
                 event,
                 summary: projected,
             })?;
-            return Ok(TurnOutcome {
-                turn_id,
-                stop: TurnStop::Cancelled,
-                assistant_text: None,
-                pause_reason: None,
-                step_limit: None,
-            });
+            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
         }
         projected.status = SessionStatus::Idle;
         let (summary_text, reasoning, usage) = match reply {
@@ -466,6 +574,8 @@ impl SessionEngine {
             assistant_text: Some(summary_text),
             pause_reason: Some(TurnPauseReason::MaxStepsReached),
             step_limit: Some(limit),
+            step_count,
+            usage: usage_total,
         })
     }
 
@@ -474,6 +584,7 @@ impl SessionEngine {
     /// The finalization phase is claimed under the same lock used by
     /// `end_session`, so termination and completion cannot both claim the last
     /// word.
+    #[allow(clippy::too_many_arguments)]
     fn finish_backend(
         &self,
         session_id: SessionId,
@@ -481,6 +592,8 @@ impl SessionEngine {
         state: &TurnState,
         model: &str,
         reply: Result<crate::backend::ModelStep, CoreError>,
+        step_count: u32,
+        usage_total: Option<TokenUsage>,
     ) -> Result<TurnOutcome, CoreError> {
         let _transition = self
             .inner
@@ -494,13 +607,7 @@ impl SessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut projected = store.session(session_id)?;
         if projected.status.is_terminal() {
-            return Ok(TurnOutcome {
-                turn_id,
-                stop: TurnStop::Cancelled,
-                assistant_text: None,
-                pause_reason: None,
-                step_limit: None,
-            });
+            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
         }
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
@@ -516,13 +623,7 @@ impl SessionEngine {
                 event,
                 summary: projected,
             })?;
-            return Ok(TurnOutcome {
-                turn_id,
-                stop: TurnStop::Cancelled,
-                assistant_text: None,
-                pause_reason: None,
-                step_limit: None,
-            });
+            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
         }
         projected.status = SessionStatus::Idle;
         match reply {
@@ -571,6 +672,8 @@ impl SessionEngine {
                     assistant_text: Some(text),
                     pause_reason: None,
                     step_limit: None,
+                    step_count,
+                    usage: usage_total,
                 })
             }
             Err(error) => {
@@ -657,5 +760,34 @@ impl SessionEngine {
         });
         let _ = self.inner.bus.send(EngineNotification::Status(summary));
         Ok(())
+    }
+}
+
+fn accumulate_usage(total: &mut Option<TokenUsage>, usage: Option<TokenUsage>) {
+    let Some(usage) = usage else {
+        return;
+    };
+    let entry = total.get_or_insert_with(TokenUsage::default);
+    entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
+    entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
+    entry.reasoning_tokens = match (entry.reasoning_tokens, usage.reasoning_tokens) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
+    };
+    entry.cached_input_tokens = match (entry.cached_input_tokens, usage.cached_input_tokens) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
+    };
+}
+
+fn cancelled_outcome(turn_id: TurnId, step_count: u32, usage: Option<TokenUsage>) -> TurnOutcome {
+    TurnOutcome {
+        turn_id,
+        stop: TurnStop::Cancelled,
+        assistant_text: None,
+        pause_reason: None,
+        step_limit: None,
+        step_count,
+        usage,
     }
 }

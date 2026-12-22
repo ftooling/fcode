@@ -83,6 +83,10 @@ pub struct ChatMessage {
     /// present, `content` serializes as an OpenAI content-part array.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
+    /// Gemini thought signature attached to a model text part. Preserved
+    /// across turns so strict Gemini 3/4 reasoning models accept replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 impl ChatMessage {
@@ -97,6 +101,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             images: Vec::new(),
+            thought_signature: None,
         }
     }
 
@@ -111,7 +116,22 @@ impl ChatMessage {
             tool_call_id: Some(call_id.into()),
             name: None,
             images: Vec::new(),
+            thought_signature: None,
         }
+    }
+
+    /// Attach the upstream tool/function name to a tool result.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Attach a Gemini thought signature to this message.
+    #[must_use]
+    pub fn with_thought_signature(mut self, signature: impl Into<String>) -> Self {
+        self.thought_signature = Some(signature.into());
+        self
     }
 
     /// Attach reasoning text without changing the role.
@@ -179,6 +199,9 @@ impl Serialize for ChatMessage {
         if has_images {
             field_count += 1;
         }
+        if self.thought_signature.is_some() {
+            field_count += 1;
+        }
         let mut state = serializer.serialize_struct("ChatMessage", field_count)?;
         state.serialize_field("role", &self.role)?;
         if has_images {
@@ -201,6 +224,9 @@ impl Serialize for ChatMessage {
         if has_images {
             state.serialize_field("images", &self.images)?;
         }
+        if let Some(signature) = &self.thought_signature {
+            state.serialize_field("thought_signature", signature)?;
+        }
         state.end()
     }
 }
@@ -215,6 +241,9 @@ pub struct ToolCall {
     pub kind: String,
     /// Called function.
     pub function: FunctionCall,
+    /// Gemini thought signature returned alongside this function-call part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 /// Function name and JSON-encoded arguments.
@@ -245,7 +274,15 @@ impl ToolCall {
                 name: name.into(),
                 arguments: arguments.into(),
             },
+            thought_signature: None,
         }
+    }
+
+    /// Attach a Gemini thought signature to this tool call.
+    #[must_use]
+    pub fn with_thought_signature(mut self, signature: impl Into<String>) -> Self {
+        self.thought_signature = Some(signature.into());
+        self
     }
 
     /// Parse the arguments string as JSON.
@@ -409,6 +446,13 @@ pub struct Usage {
     /// Total tokens.
     #[serde(default)]
     pub total_tokens: u64,
+    /// Prompt tokens served from provider cache (Gemini
+    /// `cachedContentTokenCount`, Anthropic `cache_read_input_tokens`).
+    #[serde(default)]
+    pub cached_prompt_tokens: u64,
+    /// Reasoning/thinking tokens when reported separately.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
 }
 
 /// One completion choice.

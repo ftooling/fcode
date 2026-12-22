@@ -1,7 +1,34 @@
 # fcode Roadmap
 
-Status: v1.0.4 shipped. The milestones below are future work; none of them exist
+Status: v1.0.5 shipped. The milestones below are future work; none of them exist
 today.
+
+---
+
+## v1.0.5: shipped
+
+- Native Google Vertex AI dialect with pure-Rust ADC/OAuth2 Bearer auth
+  (service-account JWT, authorized_user refresh token, gcloud fallback, cached
+  tokens), global/regional endpoints, native Gemini `functionResponse`,
+  `thoughtSignature` round-trip, and cached token usage.
+- Honest 330-provider catalog with supported/unsupported wire metadata, 25
+  presets including `google-vertex`, and local Ollama/LM Studio/llama.cpp/vLLM
+  detection.
+- Two-step provider setup (pick provider, paste key or 1-click local/ADC,
+  Connect & Test) with Collapsible Advanced / Manual Edit parity across CLI,
+  TUI, and Desktop via shared daemon APIs.
+- Per-session `max_steps`, model-aware default `max_tokens`, per-session/prompt
+  `model#variant`, `runtime_mode`, `system_prompt_append`, and structured
+  tool/usage events across ACP and daemon SSE.
+- Per-session external MCP client over stdio, Streamable HTTP, and SSE with
+  ephemeral `mcp_servers`, static `mcp.json`, headless trust policy,
+  `mcp__<server>__<tool>` namespacing, per-server timeouts, and teardown.
+- Enriched opt-in anonymous PostHog `turn_completed` metrics (aggregate tokens,
+  steps, stop reason, duration, permission mode, surface, masked provider) with
+  zero PII.
+- Plugin `post_tool` hook wiring, generic bundle manifests registering slash
+  commands/tools/MCP declarations across CLI/TUI/Desktop, and version/SHA-256
+  install pin verification. No `fmath` or `fsecurity` code is bundled.
 
 ---
 
@@ -117,11 +144,9 @@ Still-future engine items:
    - TUI/desktop append provisional text;
    - durable final message replaces the provisional stream.
 
-2. **External MCP tool invocation**
-   - stdio client to `mcp.json` servers;
-   - schema lock verification before advertising tools;
-   - per-server permissions and timeouts;
-   - explicit tool approval for network-capable servers.
+2. **External MCP tool invocation** (shipped in v1.0.5 for stdio,
+   Streamable HTTP, and SSE; schema lock verification applies to fcode's own
+   MCP server, while user external servers are discovered at connect time).
 
 3. **Swarm synthesis and review**
    - orchestrator reads worker results and produces a synthesis;

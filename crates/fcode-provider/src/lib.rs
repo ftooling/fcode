@@ -25,6 +25,7 @@ pub mod presets;
 pub mod router;
 pub mod sse;
 pub mod transport;
+pub mod vertex;
 pub mod wire;
 
 pub use auth::ApiKey;
@@ -40,7 +41,7 @@ pub use driver::{OpenAiChatDriver, VULTR_BASE_URL, vultr};
 pub use error::ProviderError;
 pub use full_catalog::{
     FullCatalog, FullCatalogModel, FullCatalogProvider, catalog_provider, full_catalog,
-    search_catalog,
+    model_output_limit, search_catalog,
 };
 pub use governor::{
     BreakerStatus, DEFAULT_FAILURE_THRESHOLD, DEFAULT_OPEN_FOR_SECS, Governor, GovernorError,
@@ -54,6 +55,7 @@ pub use presets::{PRESETS, ProviderPreset, WireKind, preset};
 pub use router::{ModelRole, Route, fallback, route};
 pub use sse::{SSE_CONTENT_TYPE, SSE_DONE, SseEvent, is_event_stream, merge_sse_chat, parse_sse};
 pub use transport::{HttpRequest, HttpResponse, HttpTransport};
+pub use vertex::{AdcCredential, VertexAuth, vertex_url};
 pub use wire::{
     ChatChoice, ChatMessage, ChatRequest, ChatResponse, ChatRole, FunctionCall, FunctionDefinition,
     MAX_REQUEST_BYTES, ToolCall, ToolDefinition, Usage,

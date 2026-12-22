@@ -7,7 +7,7 @@ competitor were measured together; unavailable tools are marked
 `N/A (not installed)` or `N/A (install failed)` and never guessed.
 
 ::: info Measurement vintage
-v1.0.4 carries the recorded v1.0.2 evidence forward without claiming a new run.
+v1.0.5 carries the recorded v1.0.2 evidence forward without claiming a new run.
 Figures below were recorded on v1.0.2 (`benchmarks/results.json`) in CI
 [run 50552398228](https://github.com/ftooling/fcode/actions/runs/50552398228)
 on the runners below. No number on this page is projected.

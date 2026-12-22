@@ -6,7 +6,7 @@ speaks HTTP and SSE to the daemon: it never owns a second history.
 
 ## `fcode --help`
 
-Verbatim output on v1.0.4:
+Verbatim output on v1.0.5:
 
 ```text
 fcode: native coding-agent harness
@@ -21,13 +21,14 @@ USAGE:
     fcode acp [--protocol 1|2]   Start the ACP server with the real engine
     fcode mcp <COMMAND>          Manage MCP servers, native presets and bridges
     fcode models                 Show the strict model allowlist
-    fcode providers [COMMAND]    list, add, keys, test, reload providers
+    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, reload
     fcode sessions               List sessions
     fcode memory <COMMAND>       remember, search, list, inspect, prune
     fcode automations <COMMAND>  list, plan, add, run, toggle, remove
     fcode schedule <COMMAND>     Alias for automations (add, list, remove, enable, disable)
     fcode skills <COMMAND>       Discover or install pinned skills
     fcode plugins <COMMAND>      list, create, inspect, install, enable, disable, reload, run
+    fcode commands <COMMAND>     list and run plugin slash commands
     fcode usage [--json|--otlp]  Show local telemetry & usage summary or export OTLP
     fcode statusline [OPTIONS]   Render compact Clawd-grade companion statusline
     fcode connectors <COMMAND>   Show one-click connector templates
@@ -43,6 +44,7 @@ RUN OPTIONS:
     --cwd <PATH>       Workspace (default: current directory)
     --model <ROUTE>    Provider/model (default: FCODE_MODEL or first ready model)
     --max-steps <N>    Agent step budget per turn (4..512, default 64)
+    --runtime-mode <mode>  approval-required, auto-accept-edits, auto, or full-access
     --json             Machine-readable final object
     --output-format <fmt>  text, json, or stream-json (NDJSON events)
 
@@ -55,9 +57,9 @@ SWARM OPTIONS:
 
 There is no built-in default route. `fcode run` resolves `--model`, then
 `FCODE_MODEL`, then the first ready route; with nothing ready it stops and
-points at `fcode providers add <id>` instead of picking a provider on your
+points at `fcode providers connect <id>` instead of picking a provider on your
 behalf. `fcode --version` prints the package version and baked short git commit
-SHA (`fcode 1.0.4 (commit <sha>)`).
+SHA (`fcode 1.0.5 (commit <sha>)`).
 
 ## Headless runs
 
@@ -73,6 +75,12 @@ fcode run --output-format stream-json "Summarize the architecture in three bulle
 
 # step budget override: the turn pauses cleanly with a summary at the limit
 fcode run --max-steps 32 "Audit the workspace and report findings"
+
+# headless runtime mode (default auto-accept-edits; auto/full-access allow shell)
+fcode run --runtime-mode auto "Fix the failing test and run it"
+
+# approval-required needs an interactive approval surface and is rejected by
+# fcode run; use it with ACP or the daemon HTTP API instead.
 ```
 
 `fcode run` creates a session, submits one prompt, streams journal events as
@@ -181,7 +189,7 @@ lists.
 | `/fix [failure]` | diagnose and fix the latest failure |
 | `/provider` | provider readiness and strict allowlist |
 | `/providers` | multi-key pool health and key state |
-| `/connect [query]` | search the 330 provider catalog; `fcode providers add <id>` connects one |
+| `/connect [query]` | search the 330 provider catalog and connect in place (`/disconnect` removes one); `fcode providers connect <id>` from the CLI |
 | `/effort` | cycle low, medium, high, max, ultra |
 | `/cd [path]` | workspace picker or direct path |
 | `/repos`, `/remote` | discover git repositories; show remote and branch status |

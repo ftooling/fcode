@@ -409,8 +409,12 @@ export async function refreshSchedules(): Promise<void> {
 
 export async function refreshMcp(): Promise<void> {
   try {
-    const servers = await apiGet<{ servers: UiMcp[] }>("/api/v1/mcp");
+    const [servers, runtime] = await Promise.all([
+      apiGet<{ servers: UiMcp[] }>("/api/v1/mcp"),
+      apiGet<Json>("/api/v1/mcp/runtime").catch(() => null),
+    ]);
     state.mcp = servers.servers ?? [];
+    state.mcpRuntime = runtime ?? null;
     if (state.sideTab === "mcp" || state.sideTab === "settings") hooks.renderSidePanel();
   } catch {
     // Retry on next visit.
@@ -427,12 +431,17 @@ export async function loadExtensions(): Promise<void> {
     }
   }
   try {
-    const [ext, runtime] = await Promise.all([
+    const [ext, runtime, commands] = await Promise.all([
       apiGet<Json>(`/api/v1/extensions?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(envId)}`),
       apiGet<Json>("/api/v1/plugins").catch(() => null),
+      apiGet<{ commands?: Json[] }>("/api/v1/commands").catch(() => null),
     ]);
     state.extensions = ext;
-    if (runtime) state.pluginsRuntime = runtime;
+    if (runtime || commands) {
+      const base = runtime && typeof runtime === "object" ? runtime : (state.pluginsRuntime ?? {});
+      const merged = Array.isArray(commands?.commands) ? commands.commands : base.commands;
+      state.pluginsRuntime = { ...base, commands: Array.isArray(merged) ? merged : [] };
+    }
   } catch {
     state.extensions = null;
   }
@@ -509,7 +518,11 @@ export async function handleWorkspaceSlash(command: string, arg: string): Promis
     hooks.openSettingsHub();
     return true;
   }
-  if (command === "/memory" && arg) {
+  if (command === "/memory") {
+    if (!arg) {
+      hooks.toast(t("composer.slash.memory"));
+      return true;
+    }
     await apiPost("/api/v1/memory", { layer: "semantic", content: arg });
     await loadMemory();
     hooks.toast("remembered in workspace memory");

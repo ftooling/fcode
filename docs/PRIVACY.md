@@ -1,6 +1,6 @@
 # fcode Privacy Policy
 
-Last updated: 2026-12-20
+Last updated: 2026-12-22
 
 `fcode` is a local-first native coding-agent harness maintained by `ftooling`. This page explains what diagnostics can leave your machine, why they exist, and the controls you have.
 
@@ -8,7 +8,7 @@ Last updated: 2026-12-20
 
 - Telemetry is **opt-in** and disabled by default.
 - There is **no session replay**, no prompt collection, no source-code collection, and no personal profile or email identification.
-- Optional anonymous diagnostics are processed in the **EU Cloud** at `eu.i.posthog.com` with **IP anonymization** (`$ip: null`) and a random hashed installation id.
+- Optional anonymous diagnostics are processed in the **EU Cloud** at `eu.i.posthog.com` with **IP anonymization** (`$ip: null`), `$geoip_disable: true`, `$process_person_profile: false`, and a stable pseudonymous installation identifier (a one-way SHA-256 of the host name and config path, truncated to 24 hex characters).
 - `DO_NOT_TRACK=1` and `FCODE_TELEMETRY=0` disable all diagnostics globally, even if a settings toggle is enabled.
 - Local usage accounting, history, sessions, and configuration stay on your machine unless you explicitly export or share them.
 
@@ -23,9 +23,10 @@ The diagnostics toggle sends a small set of strictly anonymous events with non-P
 | `provider_connected` | a provider is saved or imported | `surface`, `os`, `arch`, `version`, `app_mode` |
 | `command_executed` | an approved tool command runs | `surface`, `os`, `arch`, `version`, `app_mode` |
 | `update_checked` | an update check runs | `surface`, `os`, `arch`, `version`, `app_mode` |
+| `turn_completed` | one agent turn finishes or fails | aggregate numbers and enum labels only: `input_tokens`, `cached_input_tokens`, `output_tokens`, `step_count`, `stop_reason` (`completed`, `max_steps_reached`, `cancelled`, `error`), `duration_ms`, `permission_mode` (`ask`, `plan`, `auto-edit`, `swarm-auto`, `approval-required`, `auto-accept-edits`, `auto`, `full-access`), `surface` (`cli`, `tui`, `desktop`, `acp`, `daemon`, `mcp`, `unknown` fallback), masked `provider` (catalog ids only; any custom provider is sent as `custom`), `os`, `arch`, `version`, `app_mode` |
 | `$exception` | an anonymous crash report is enabled and an error occurs | `error_category`, `surface`, `os`, `arch`, `version`, `app_mode` |
 
-Unknown event names and non-allowlisted properties are dropped before any network request is built. Error messages and crash fields are additionally scrubbed for keys, tokens, email addresses, and user paths.
+Unknown event names and non-allowlisted properties are dropped before any network request is built. Numeric turn metrics must be non-negative integers, stop/permission/surface values are validated against fixed enums, and custom provider names are masked as `custom`. Error messages and crash fields are additionally scrubbed for keys, tokens, email addresses, and user paths.
 
 ## What is never collected
 

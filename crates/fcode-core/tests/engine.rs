@@ -118,6 +118,7 @@ fn reply(text: &str) -> ModelReply {
             input_tokens: 3,
             output_tokens: 2,
             reasoning_tokens: Some(1),
+            cached_input_tokens: None,
         }),
     }
 }
@@ -128,6 +129,7 @@ fn request(dir: &std::path::Path) -> StartSessionRequest {
         model: "mock-alpha/model-fast".to_string(),
         title: Some("test".to_string()),
         prompt: None,
+        options: fcode_core::SessionOptions::default(),
     }
 }
 
@@ -141,6 +143,7 @@ fn untitled_request(dir: &std::path::Path) -> StartSessionRequest {
         model: "mock-alpha/model-fast".to_string(),
         title: None,
         prompt: None,
+        options: fcode_core::SessionOptions::default(),
     }
 }
 
@@ -341,13 +344,18 @@ async fn session_lifecycle_journals_prompt_and_reply_with_history() {
     assert_eq!(outcome.assistant_text.as_deref(), Some("first answer"));
     let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
     assert_eq!(snapshot.summary.status, SessionStatus::Idle);
-    assert_eq!(snapshot.summary.last_seq, 3);
+    assert_eq!(snapshot.summary.last_seq, 4);
     let kinds: Vec<&str> = snapshot
         .events
         .iter()
         .map(|event| match &event.kind {
             SessionEventKind::SessionStarted { .. } => "started",
             SessionEventKind::UserMessage { .. } => "user",
+            SessionEventKind::StepCompleted { step, model, .. } => {
+                assert_eq!(*step, 1);
+                assert!(!model.is_empty());
+                "step"
+            }
             SessionEventKind::AssistantMessage { text, usage, .. } => {
                 assert_eq!(text, "first answer");
                 assert_eq!(usage.expect("usage").reasoning_tokens, Some(1));
@@ -356,7 +364,7 @@ async fn session_lifecycle_journals_prompt_and_reply_with_history() {
             _ => "other",
         })
         .collect();
-    assert_eq!(kinds, vec!["started", "user", "assistant"]);
+    assert_eq!(kinds, vec!["started", "user", "step", "assistant"]);
 
     let second = engine
         .submit_prompt(started.summary.id, "second prompt".into())
@@ -953,6 +961,7 @@ async fn recovery_reconciles_orphaned_tool_claims_once() {
                 reasoning: None,
                 tool: "edit".into(),
                 arguments: serde_json::json!({"path": "x"}),
+                thought_signature: None,
             },
         );
         store.append_event(&event).expect("claim");
@@ -1170,6 +1179,7 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
                         provider_call_id: "call_1".to_string(),
                         tool: "read_file".to_string(),
                         arguments: serde_json::json!({"path": "README.md"}),
+                        thought_signature: None,
                     }],
                 },
                 ModelStep {
@@ -1179,6 +1189,7 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
                         input_tokens: 5,
                         output_tokens: 2,
                         reasoning_tokens: None,
+                        cached_input_tokens: None,
                     }),
                     calls: Vec::new(),
                 },
@@ -1215,6 +1226,10 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
         .map(|event| match &event.kind {
             SessionEventKind::SessionStarted { .. } => "started",
             SessionEventKind::UserMessage { .. } => "user",
+            SessionEventKind::StepCompleted { step, .. } => {
+                let _ = step;
+                "step"
+            }
             SessionEventKind::ToolCallRequested {
                 provider_call_id, ..
             } => {
@@ -1235,7 +1250,15 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
         .collect();
     assert_eq!(
         kinds,
-        vec!["started", "user", "requested", "completed", "assistant"]
+        vec![
+            "started",
+            "user",
+            "step",
+            "requested",
+            "completed",
+            "step",
+            "assistant"
+        ]
     );
 
     let requests = backend.requests.lock().expect("requests").clone();
@@ -1286,6 +1309,7 @@ impl ModelBackend for LimitLoopBackend {
                 provider_call_id: format!("call_{calls}"),
                 tool: "read_file".to_string(),
                 arguments: serde_json::json!({"path": "README.md"}),
+                thought_signature: None,
             }],
         })
     }
@@ -1481,6 +1505,7 @@ async fn cancelled_turn_closes_its_claimed_tool_exactly_once() {
                 provider_call_id: "call_cancel".to_string(),
                 tool: "read_file".to_string(),
                 arguments: serde_json::json!({"path": "README.md"}),
+                thought_signature: None,
             }],
         })),
     });
@@ -1621,6 +1646,7 @@ fn gate_engine(
                         provider_call_id: "call_gate".to_string(),
                         tool: "edit_file".to_string(),
                         arguments: serde_json::json!({"path": "src/lib.rs"}),
+                        thought_signature: None,
                     }],
                 },
                 fcode_core::ModelStep {
@@ -1820,6 +1846,7 @@ async fn concurrent_submit_prompt_and_end_session_never_deadlocks() {
                 model: "mock-alpha/model-fast".to_string(),
                 title: None,
                 prompt: None,
+                options: fcode_core::SessionOptions::default(),
             })
             .await
             .expect("start");

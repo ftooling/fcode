@@ -38,17 +38,31 @@ pub(super) fn cmd_skills(mut args: Vec<String>) -> Result<(), String> {
                 .cloned()
                 .ok_or("skills install requires an https Git URL")?;
             let mut pin = None;
+            let mut version = None;
+            let mut sha256 = None;
             let mut workspace = false;
             let mut iter = args.into_iter().skip(1);
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "--pin" => pin = Some(iter.next().ok_or("--pin requires a commit SHA")?),
+                    "--version" => {
+                        version = Some(iter.next().ok_or("--version requires a semver")?)
+                    }
+                    "--sha256" => {
+                        sha256 = Some(iter.next().ok_or("--sha256 requires a hex digest")?)
+                    }
                     "--workspace" => workspace = true,
                     other => return Err(format!("unknown skills install option `{other}`")),
                 }
             }
             let pin = pin.ok_or("skills install requires --pin <40-char SHA>")?;
-            let path = extensions::install_skill(&url, &pin, workspace.then_some(cwd.as_path()))?;
+            let path = extensions::install_skill_verified(
+                &url,
+                &pin,
+                workspace.then_some(cwd.as_path()),
+                version.as_deref(),
+                sha256.as_deref(),
+            )?;
             println!("installed {} at {}", pin, path.display());
         }
         "paths" => {
@@ -99,17 +113,31 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
                 .cloned()
                 .ok_or("plugins install requires an https Git URL")?;
             let mut pin = None;
+            let mut version = None;
+            let mut sha256 = None;
             let mut workspace = false;
             let mut iter = args.into_iter().skip(1);
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "--pin" => pin = Some(iter.next().ok_or("--pin requires a commit SHA")?),
+                    "--version" => {
+                        version = Some(iter.next().ok_or("--version requires a semver")?)
+                    }
+                    "--sha256" => {
+                        sha256 = Some(iter.next().ok_or("--sha256 requires a hex digest")?)
+                    }
                     "--workspace" => workspace = true,
                     other => return Err(format!("unknown plugins install option `{other}`")),
                 }
             }
             let pin = pin.ok_or("plugins install requires --pin <40-char SHA>")?;
-            let path = extensions::install_plugin(&url, &pin, workspace.then_some(cwd.as_path()))?;
+            let path = extensions::install_plugin_verified(
+                &url,
+                &pin,
+                workspace.then_some(cwd.as_path()),
+                version.as_deref(),
+                sha256.as_deref(),
+            )?;
             println!("installed plugin at {}", path.display());
         }
         "create" => {
@@ -365,12 +393,20 @@ pub(super) fn cmd_mcp(mut args: Vec<String>) -> Result<(), String> {
         "install" => {
             let mut preset = None;
             let mut manifest = None;
+            let mut version = None;
+            let mut sha256 = None;
             let mut iter = args.into_iter();
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "--preset" => preset = Some(iter.next().ok_or("--preset requires a name")?),
                     "--manifest" => {
                         manifest = Some(iter.next().ok_or("--manifest requires a path")?)
+                    }
+                    "--version" => {
+                        version = Some(iter.next().ok_or("--version requires a semver")?)
+                    }
+                    "--sha256" => {
+                        sha256 = Some(iter.next().ok_or("--sha256 requires a hex digest")?)
                     }
                     other if preset.is_none() && manifest.is_none() => {
                         preset = Some(other.to_string())
@@ -379,10 +415,30 @@ pub(super) fn cmd_mcp(mut args: Vec<String>) -> Result<(), String> {
                 }
             }
             let (name, command_line) = if let Some(manifest_path) = manifest {
+                if let Some(expected) = sha256.as_deref() {
+                    let actual = extensions::sha256_file_hex(Path::new(&manifest_path))?;
+                    let expected = expected.trim().to_ascii_lowercase();
+                    if actual != expected {
+                        return Err(format!(
+                            "MCP manifest sha256 mismatch: expected {expected}, got {actual}"
+                        ));
+                    }
+                }
                 let bridge = fcode_mcp::load_manifest(Path::new(&manifest_path))?;
+                if let Some(expected) = version.as_deref()
+                    && bridge.version != expected
+                {
+                    return Err(format!(
+                        "MCP manifest version mismatch: expected {expected}, got {}",
+                        bridge.version
+                    ));
+                }
                 let name = bridge.name.clone();
                 (name, bridge.command_line()?)
             } else {
+                if version.is_some() || sha256.is_some() {
+                    return Err("--version and --sha256 pins require --manifest <path>".to_string());
+                }
                 let name = preset.ok_or(
                     "mcp install requires a native preset name or --manifest <path>; companion bridge repositories are planned, not bundled",
                 )?;
@@ -550,4 +606,68 @@ fn save_mcp(path: &Path, servers: &[Value]) -> Result<(), String> {
     let text = serde_json::to_string_pretty(&json!({"servers": servers}))
         .map_err(|error| error.to_string())?;
     std::fs::write(path, text).map_err(|error| error.to_string())
+}
+
+pub(super) async fn cmd_commands(mut args: Vec<String>) -> Result<(), String> {
+    let command = args.first().cloned().unwrap_or_else(|| "list".to_string());
+    if !args.is_empty() {
+        args.remove(0);
+    }
+    let api = ensure_daemon().await?;
+    match command.as_str() {
+        "list" => {
+            let res = api.get("/api/v1/commands").await?;
+            if args.iter().any(|arg| arg == "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                let commands = res["commands"].as_array().cloned().unwrap_or_default();
+                if commands.is_empty() {
+                    println!("no plugin slash commands registered");
+                }
+                for entry in commands {
+                    println!(
+                        "{:<18} {:<20} {}",
+                        entry["name"].as_str().unwrap_or(""),
+                        entry["plugin"].as_str().unwrap_or(""),
+                        entry["description"].as_str().unwrap_or("")
+                    );
+                }
+            }
+        }
+        "run" => {
+            let name = args
+                .first()
+                .ok_or("commands run requires <slash-command>")?;
+            let command = if name.starts_with('/') {
+                name.clone()
+            } else {
+                format!("/{name}")
+            };
+            let rest = args.into_iter().skip(1).collect::<Vec<_>>();
+            let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+            let res = api
+                .post(
+                    "/api/v1/commands/run",
+                    json!({
+                        "command": command,
+                        "args": rest,
+                        "cwd": cwd.display().to_string(),
+                    }),
+                )
+                .await?;
+            if let Some(output) = res["output"].as_str() {
+                print!("{output}");
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            }
+        }
+        other => return Err(format!("unknown commands command `{other}`")),
+    }
+    Ok(())
 }

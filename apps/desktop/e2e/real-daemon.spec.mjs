@@ -339,10 +339,20 @@ async function setLanguage(page, lang) {
   await expect(page.locator("html")).toHaveAttribute("lang", lang);
 }
 
+async function openAdvancedProviderWizard(page) {
+  await page.locator("[data-action='custom-provider']").click();
+  await page.locator("[data-wizard-custom]").click();
+  const details = page.locator("[data-wizard-advanced]");
+  if (!(await details.evaluate((node) => node.open))) {
+    await details.locator("summary").click();
+  }
+  await expect(page.locator("[data-wizard-provider-name]")).toBeVisible();
+}
+
 async function ensureEchoProvider(page) {
   const label = (await page.locator("#model-button-label").textContent().catch(() => "")) ?? "";
   if (label.includes("local-echo/")) return;
-  await page.locator("[data-action='custom-provider']").click();
+  await openAdvancedProviderWizard(page);
   await page.locator("[data-wizard-provider-name]").fill("local-echo");
   await page.locator("[data-wizard-base-url]").fill(`http://127.0.0.1:${stubPort}/v1`);
   await page.locator("[data-wizard-new-key-name]").fill("queue-key");
@@ -471,8 +481,14 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-  if (proxyServer) await new Promise((resolve) => proxyServer.close(resolve));
-  if (stubServer) await new Promise((resolve) => stubServer.close(resolve));
+  for (const server of [proxyServer, stubServer]) {
+    if (!server) continue;
+    server.closeAllConnections?.();
+    await Promise.race([
+      new Promise((resolve) => server.close(resolve)),
+      new Promise((resolve) => setTimeout(resolve, 2_000)),
+    ]);
+  }
   if (daemon && !daemon.killed) daemon.kill("SIGTERM");
   if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
 });
@@ -498,7 +514,7 @@ test("lazy launch + provider wizard multi-key + zero workspace .fcode clutter", 
   expect(sessions.length).toBe(0);
 
   // First provider + first key.
-  await page.locator("[data-action='custom-provider']").click();
+  await openAdvancedProviderWizard(page);
   await page
     .locator("[data-wizard-provider-name]")
     .fill("local-echo");
@@ -516,6 +532,7 @@ test("lazy launch + provider wizard multi-key + zero workspace .fcode clutter", 
   // Reopen and add a second key to local-echo.
   await page.locator("[data-action='custom-provider']").click();
   await page.locator("[data-wizard-preset='local-echo']").click();
+  await page.locator("[data-wizard-advanced] summary").click();
   await page.locator("[data-wizard-new-key-name]").fill("k2");
   await page.locator("[data-wizard-new-key-secret]").fill("tk-real-test-0002");
   await page.locator("[data-wizard-add-key]").click();

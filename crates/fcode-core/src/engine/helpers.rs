@@ -153,6 +153,7 @@ pub(super) fn load_history(
         provider_id: Option<String>,
         tool: String,
         reasoning: Option<String>,
+        thought_signature: Option<String>,
         arguments: Value,
         output: Option<String>,
     }
@@ -170,6 +171,7 @@ pub(super) fn load_history(
                     .unwrap_or_else(|| call.local_id.clone()),
                 tool: call.tool.clone(),
                 arguments: call.arguments.clone(),
+                thought_signature: call.thought_signature.clone(),
             })
             .collect::<Vec<_>>();
         let reasoning = pending.iter().find_map(|call| call.reasoning.clone());
@@ -203,6 +205,7 @@ pub(super) fn load_history(
                 call_id,
                 provider_call_id,
                 reasoning,
+                thought_signature,
                 tool,
                 arguments,
                 ..
@@ -212,6 +215,7 @@ pub(super) fn load_history(
                     provider_id: provider_call_id,
                     tool,
                     reasoning,
+                    thought_signature,
                     arguments,
                     output: None,
                 });

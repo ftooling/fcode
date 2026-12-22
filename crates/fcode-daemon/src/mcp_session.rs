@@ -1,0 +1,662 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Per-session external MCP server registry for the agent loop.
+//!
+//! Sessions connect static `~/.local/share/fcode/mcp.json` servers plus any
+//! ephemeral host-injected `mcp_servers` config. Discovered tools are exposed
+//! under collision-free `mcp__<server>__<tool>` names and invoked through the
+//! shared dispatcher. Every session tears down its clients when it ends.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+
+use fcode_mcp::{ExternalMcpTool, McpClient, McpServerConfig};
+use fcode_protocol::SessionId;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+
+/// One tool descriptor exposed to the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpToolDescriptor {
+    /// Collision-free namespaced tool name.
+    pub name: String,
+    /// Description including the source server.
+    pub description: String,
+    /// JSON Schema for arguments.
+    pub parameters: Value,
+}
+
+#[derive(Debug)]
+struct NamespacedTool {
+    namespaced: String,
+    original: String,
+    description: String,
+    parameters: Value,
+}
+
+struct ServerEntry {
+    config: McpServerConfig,
+    trusted: AtomicBool,
+    ephemeral: bool,
+    client: Mutex<McpClient>,
+    tools: Vec<NamespacedTool>,
+}
+
+#[derive(Default)]
+struct ConnectCleanup {
+    entries: Vec<Arc<ServerEntry>>,
+    armed: bool,
+}
+
+impl ConnectCleanup {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.entries.clear();
+    }
+
+    async fn close_all(&mut self) {
+        self.armed = false;
+        for entry in std::mem::take(&mut self.entries) {
+            let mut guard = entry.client.lock().await;
+            guard.close().await;
+        }
+    }
+}
+
+impl Drop for ConnectCleanup {
+    fn drop(&mut self) {
+        if !self.armed || self.entries.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut self.entries);
+        self.armed = false;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                for entry in entries {
+                    let mut guard = entry.client.lock().await;
+                    guard.close().await;
+                }
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionEntry {
+    servers: Vec<Arc<ServerEntry>>,
+}
+
+/// Snapshot of one session's connected MCP servers and tools.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionMcpView {
+    /// Connected server summaries.
+    pub servers: Vec<Value>,
+    /// Total discovered tool count.
+    pub tool_count: usize,
+}
+
+/// Thread-safe registry of per-session external MCP clients.
+#[derive(Default)]
+pub struct McpSessionRegistry {
+    sessions: RwLock<HashMap<SessionId, SessionEntry>>,
+}
+
+impl std::fmt::Debug for McpSessionRegistry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sessions = self.sessions.read().map(|guard| guard.len()).unwrap_or(0);
+        formatter
+            .debug_struct("McpSessionRegistry")
+            .field("sessions", &sessions)
+            .finish()
+    }
+}
+
+impl McpSessionRegistry {
+    /// Create an empty registry.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Connect servers for a session.
+    ///
+    /// When `fail_fast` is true the first failure rolls back newly connected
+    /// servers and returns an error. Otherwise failures are skipped (static
+    /// `mcp.json` entries must not break unrelated sessions).
+    ///
+    /// # Errors
+    ///
+    /// Returns the first connection failure when `fail_fast` is true.
+    pub async fn connect_servers(
+        &self,
+        session_id: SessionId,
+        configs: &[McpServerConfig],
+        default_trusted: bool,
+        fail_fast: bool,
+    ) -> Result<SessionMcpView, String> {
+        let mut newly_connected: Vec<Arc<ServerEntry>> = Vec::new();
+        let mut cleanup = ConnectCleanup::new();
+        for config in configs {
+            if !config.enabled {
+                continue;
+            }
+            let client = match McpClient::connect(config.clone()).await {
+                Ok(client) => client,
+                Err(error) => {
+                    if fail_fast {
+                        cleanup.close_all().await;
+                        return Err(format!(
+                            "MCP server `{}` failed to connect: {error}",
+                            config.name
+                        ));
+                    }
+                    tracing::warn!(
+                        server = config.name.as_str(),
+                        %error,
+                        "skipping unavailable static MCP server"
+                    );
+                    continue;
+                }
+            };
+            let tools = client.tools().to_vec();
+            let trusted = config.trusted.unwrap_or(default_trusted);
+            let tools = namespace_tools(
+                &config.name,
+                &tools,
+                &self.existing_tool_names(session_id, &newly_connected),
+            );
+            let entry = Arc::new(ServerEntry {
+                config: config.clone(),
+                trusted: AtomicBool::new(trusted),
+                ephemeral: fail_fast,
+                client: Mutex::new(client),
+                tools,
+            });
+            cleanup.entries.push(Arc::clone(&entry));
+            newly_connected.push(entry);
+        }
+        if !newly_connected.is_empty() {
+            let mut replaced = Vec::new();
+            {
+                let mut sessions = self
+                    .sessions
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let entry = sessions.entry(session_id).or_default();
+                for new_entry in newly_connected {
+                    if let Some(index) = entry
+                        .servers
+                        .iter()
+                        .position(|existing| existing.config.name == new_entry.config.name)
+                    {
+                        replaced.push(entry.servers.remove(index));
+                    }
+                    entry.servers.push(new_entry);
+                }
+            }
+            cleanup.disarm();
+            for old in replaced {
+                let mut guard = old.client.lock().await;
+                guard.close().await;
+            }
+        } else {
+            cleanup.disarm();
+        }
+        Ok(self.session_view(session_id).unwrap_or(SessionMcpView {
+            servers: Vec::new(),
+            tool_count: 0,
+        }))
+    }
+
+    fn existing_tool_names(
+        &self,
+        session_id: SessionId,
+        pending: &[Arc<ServerEntry>],
+    ) -> HashSet<String> {
+        let mut names = HashSet::new();
+        if let Ok(sessions) = self.sessions.read()
+            && let Some(entry) = sessions.get(&session_id)
+        {
+            for server in &entry.servers {
+                for tool in &server.tools {
+                    names.insert(tool.namespaced.clone());
+                }
+            }
+        }
+        for server in pending {
+            for tool in &server.tools {
+                names.insert(tool.namespaced.clone());
+            }
+        }
+        names
+    }
+
+    /// Disconnect and tear down every external server for a session.
+    pub async fn disconnect_session(&self, session_id: SessionId) {
+        let removed = self
+            .sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&session_id);
+        if let Some(entry) = removed {
+            for server in entry.servers {
+                let mut guard = server.client.lock().await;
+                guard.close().await;
+            }
+        }
+    }
+
+    /// Tool definitions exposed to the provider for one session.
+    #[must_use]
+    pub fn tool_definitions(&self, session_id: SessionId) -> Vec<McpToolDescriptor> {
+        let sessions = self
+            .sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = sessions.get(&session_id) else {
+            return Vec::new();
+        };
+        let mut tools = Vec::new();
+        for server in &entry.servers {
+            for tool in &server.tools {
+                tools.push(McpToolDescriptor {
+                    name: tool.namespaced.clone(),
+                    description: format!("[mcp:{}] {}", server.config.name, tool.description),
+                    parameters: tool.parameters.clone(),
+                });
+            }
+        }
+        tools
+    }
+
+    /// Whether a session marks the server owning `namespaced_tool` as trusted
+    /// for headless auto-approval.
+    #[must_use]
+    pub fn is_tool_trusted(&self, session_id: SessionId, namespaced_tool: &str) -> bool {
+        let sessions = self
+            .sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.get(&session_id).is_some_and(|entry| {
+            entry.servers.iter().any(|server| {
+                server.trusted.load(Ordering::SeqCst)
+                    && server
+                        .tools
+                        .iter()
+                        .any(|tool| tool.namespaced == namespaced_tool)
+            })
+        })
+    }
+
+    /// Update the default trust policy for ephemeral host-injected servers
+    /// (configs with an explicit `trusted` flag keep their declared value).
+    pub fn set_session_trust(&self, session_id: SessionId, default_trusted: bool) {
+        let sessions = self
+            .sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = sessions.get(&session_id) {
+            for server in &entry.servers {
+                if server.ephemeral {
+                    server.trusted.store(
+                        server.config.trusted.unwrap_or(default_trusted),
+                        Ordering::SeqCst,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Invoke one namespaced external MCP tool for a session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tool is unknown or the MCP call fails.
+    pub async fn call_tool(
+        &self,
+        session_id: SessionId,
+        namespaced: &str,
+        arguments: Value,
+    ) -> Result<String, String> {
+        let target = {
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = sessions.get(&session_id) else {
+                return Err("no external MCP servers connected for the session".to_string());
+            };
+            let mut found = None;
+            for server in &entry.servers {
+                if let Some(tool) = server
+                    .tools
+                    .iter()
+                    .find(|tool| tool.namespaced == namespaced)
+                {
+                    found = Some((Arc::clone(server), tool.original.clone()));
+                    break;
+                }
+            }
+            found
+        };
+        let Some((server, original)) = target else {
+            return Err(format!("unknown external MCP tool `{namespaced}`"));
+        };
+        let mut client = server.client.lock().await;
+        client
+            .call_tool(&original, arguments)
+            .await
+            .map_err(|error| {
+                format!(
+                    "MCP server `{}` tool `{original}`: {error}",
+                    server.config.name
+                )
+            })
+    }
+
+    /// Snapshot of one session's connected servers and tools.
+    #[must_use]
+    pub fn session_view(&self, session_id: SessionId) -> Option<SessionMcpView> {
+        let sessions = self
+            .sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = sessions.get(&session_id)?;
+        let mut servers = Vec::new();
+        let mut tool_count = 0usize;
+        for server in &entry.servers {
+            let names: Vec<&str> = server
+                .tools
+                .iter()
+                .map(|tool| tool.original.as_str())
+                .collect();
+            tool_count += server.tools.len();
+            servers.push(json!({
+                "name": server.config.name,
+                "transport": server.config.transport,
+                "trusted": server.trusted.load(Ordering::SeqCst),
+                "tools": names,
+                "namespaced_tools": server.tools.iter().map(|tool| tool.namespaced.clone()).collect::<Vec<_>>(),
+            }));
+        }
+        Some(SessionMcpView {
+            servers,
+            tool_count,
+        })
+    }
+
+    /// Overview of every session with connected external MCP tools.
+    #[must_use]
+    pub fn overview(&self) -> Value {
+        let sessions = self
+            .sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut rows = Vec::new();
+        for (session_id, entry) in sessions.iter() {
+            let tools: Vec<Value> = entry
+                .servers
+                .iter()
+                .flat_map(|server| {
+                    server.tools.iter().map(move |tool| {
+                        json!({
+                            "name": tool.namespaced,
+                            "server": server.config.name,
+                            "tool": tool.original,
+                            "description": tool.description,
+                            "trusted": server.trusted.load(Ordering::SeqCst),
+                        })
+                    })
+                })
+                .collect();
+            rows.push(json!({
+                "session_id": session_id,
+                "servers": entry.servers.iter().map(|server| json!({
+                    "name": server.config.name,
+                    "transport": server.config.transport,
+                    "trusted": server.trusted.load(Ordering::SeqCst),
+                })).collect::<Vec<_>>(),
+                "tools": tools,
+            }));
+        }
+        json!({"sessions": rows})
+    }
+}
+
+fn sanitize_segment(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "tool".to_string()
+    } else {
+        out
+    }
+}
+
+fn short_hash(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    digest[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn namespace_tools(
+    server: &str,
+    tools: &[ExternalMcpTool],
+    used: &HashSet<String>,
+) -> Vec<NamespacedTool> {
+    let mut used = used.clone();
+    let mut result = Vec::new();
+    let server_segment = sanitize_segment(server);
+    for tool in tools {
+        let tool_segment = sanitize_segment(&tool.name);
+        let mut candidate = format!("mcp__{server_segment}__{tool_segment}");
+        if candidate.len() > 64 {
+            let suffix = short_hash(&format!("{server}/{}", tool.name));
+            let prefix_len = 63usize.saturating_sub(suffix.len());
+            candidate = format!("{}_", &candidate[..prefix_len.min(candidate.len())]);
+            candidate.push_str(&suffix);
+        }
+        if used.contains(&candidate) {
+            let suffix = short_hash(&format!("{server}/{}/{}", tool.name, result.len()));
+            let prefix_len = 63usize.saturating_sub(suffix.len());
+            let mut base = candidate[..prefix_len.min(candidate.len())].to_string();
+            base.push('_');
+            base.push_str(&suffix);
+            candidate = base;
+        }
+        used.insert(candidate.clone());
+        result.push(NamespacedTool {
+            namespaced: candidate,
+            original: tool.name.clone(),
+            description: tool.description.clone(),
+            parameters: tool.input_schema.clone(),
+        });
+    }
+    result
+}
+
+/// Load enabled static servers from `mcp.json`.
+#[must_use]
+pub fn load_static_mcp_configs(path: &Path) -> Vec<McpServerConfig> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        tracing::warn!(path = %path.display(), "invalid mcp.json ignored");
+        return Vec::new();
+    };
+    let mut configs = Vec::new();
+    for entry in value["servers"].as_array().into_iter().flatten() {
+        let Some(name) = entry["name"]
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+        else {
+            continue;
+        };
+        if entry["enabled"].as_bool() == Some(false) {
+            continue;
+        }
+        let transport = entry["transport"]
+            .as_str()
+            .unwrap_or_else(|| entry["url"].as_str().map_or("stdio", |_| "streamable_http"))
+            .to_string();
+        let command_raw = entry["command"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let mut args: Vec<String> = entry["args"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let mut command = command_raw.clone();
+        if args.is_empty() && !command_raw.is_empty() && command_raw.contains(char::is_whitespace) {
+            let mut parts = split_command_line(&command_raw);
+            if !parts.is_empty() {
+                command = parts.remove(0);
+                args = parts;
+            }
+        }
+        let url = entry["url"].as_str().map(str::to_string);
+        if url.is_none() && command.is_empty() {
+            continue;
+        }
+        let mut headers: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(map) = entry["headers"].as_object() {
+            for (key, value) in map {
+                if let Some(value) = value.as_str() {
+                    headers.insert(key.clone(), value.to_string());
+                }
+            }
+        }
+        let auth_mode = entry["auth_mode"].as_str().unwrap_or("none");
+        let bearer_token = if auth_mode == "bearer" {
+            entry["bearer_token"].as_str().map(str::to_string)
+        } else {
+            None
+        };
+        let env = entry["env"]
+            .as_object()
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(key, value)| value.as_str().map(|v| (key.clone(), v.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        configs.push(McpServerConfig {
+            name: name.to_string(),
+            transport,
+            command,
+            args,
+            env,
+            url,
+            headers,
+            bearer_token,
+            timeout_ms: entry["timeout_ms"].as_u64(),
+            enabled: true,
+            trusted: entry["trusted"]
+                .as_bool()
+                .or_else(|| entry["auto_approve"].as_bool()),
+        });
+    }
+    configs
+}
+
+/// Minimal shell-free command line splitter for legacy `mcp.json` entries.
+fn split_command_line(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => current.push(c),
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, c) if c.is_whitespace() => {
+                if !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                }
+            }
+            (None, c) => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn namespace_is_clean_and_collision_free() {
+        let used = HashSet::new();
+        let tools = vec![
+            ExternalMcpTool {
+                name: "read/file".to_string(),
+                description: "Read".to_string(),
+                input_schema: json!({"type": "object"}),
+            },
+            ExternalMcpTool {
+                name: "read_file".to_string(),
+                description: "Read alternate".to_string(),
+                input_schema: json!({"type": "object"}),
+            },
+        ];
+        let mapped = namespace_tools("demo server", &tools, &used);
+        assert_eq!(mapped.len(), 2);
+        assert!(
+            mapped[0]
+                .namespaced
+                .starts_with("mcp__demo_server__read_file")
+        );
+        assert_ne!(mapped[0].namespaced, mapped[1].namespaced);
+        assert!(mapped.iter().all(|tool| tool.namespaced.len() <= 64));
+    }
+
+    #[test]
+    fn static_config_skips_disabled_and_parses_legacy_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mcp.json");
+        std::fs::write(
+            &path,
+            json!({"servers": [
+                {"name": "disabled", "command": "x", "enabled": false},
+                {"name": "legacy", "command": "fcode-mcp --preset git", "enabled": true},
+                {"name": "http", "transport": "streamable_http", "url": "http://127.0.0.1:9/mcp", "enabled": true}
+            ]})
+            .to_string(),
+        )
+        .expect("write");
+        let configs = load_static_mcp_configs(&path);
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[0].command, "fcode-mcp");
+        assert_eq!(configs[0].args, vec!["--preset", "git"]);
+        assert_eq!(configs[1].transport, "streamable_http");
+    }
+}

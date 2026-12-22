@@ -1,7 +1,7 @@
 # Desktop App
 
 `fcode-desktop` is a Tauri v2 application with a TypeScript client over the same
-loopback daemon the TUI uses. This page describes v1.0.4. Every panel (transcript,
+loopback daemon the TUI uses. This page describes v1.0.5. Every panel (transcript,
 diff, swarm graph, memory, schedules) is a projection of daemon state, not a
 private copy.
 
@@ -146,7 +146,7 @@ variant is a client hint, stripped before the HTTP call.
   `providers.toml` path.
 - **Custom provider form**: name, base URL, API-key environment variable, wire
   protocol (`openai_chat`, `openai_responses`, `anthropic_messages`,
-  `gemini_native`), chat models, and image models. It is written through a
+  `gemini_native`, `vertex`), chat models, and image models. It is written through a
   validated Tauri command that checks the name, URL, env var, and model list
   before touching `~/.config/fcode/providers.toml`. Restart the daemon to load
   changes.
@@ -197,7 +197,7 @@ Windows sidecar and installer pipeline:
 
 ```bash
 just desktop-win     # xwin build of fcode/fcode-daemon/fcode-tui/fcode-mcp + NSIS bundle
-just stage-win       # stage binaries and fcode_1.0.4_x64-setup.exe for inspection
+just stage-win       # stage binaries and fcode_1.0.5_x64-setup.exe for inspection
 just visual-verify   # screenshot the running app for the PR evidence
 ```
 

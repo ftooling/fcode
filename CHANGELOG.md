@@ -4,6 +4,41 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-12-22
+
+### New Features
+
+- Native Google Vertex AI dialect (`WireKind::Vertex`) with pure-Rust Google Cloud ADC/OAuth2 Bearer auth: service-account JWT exchange, authorized_user refresh token, gcloud print-access-token fallback, in-memory token caching, and global/regional endpoints.
+- Shared Gemini body/response upgrades: native `functionResponse` tool parts, `thoughtSignature` round-trip across multi-turn function calls, `cachedContentTokenCount` and `thoughtsTokenCount` token usage, and `cached_input_tokens` on protocol `TokenUsage`.
+- Two-step provider setup across CLI, TUI, and Desktop via shared daemon APIs: local loopback probe (Ollama, LM Studio, llama.cpp, vLLM) on top, searchable 330-provider catalog, paste-key / one-click connect, Connect & Test, and collapsible Advanced / Manual Edit for every manual control.
+- Honest provider catalog metadata: `supported` and `unsupported_reason` fields, unsupported Bedrock/Azure/Vertex-Anthropic entries visibly marked in API and UI, and Vertex models filtered to Gemini-native models.
+- Model-aware default `max_tokens` derived from catalog output limits (clamped 512..=65536) when not overridden per request or by `FCODE_MAX_TOKENS`.
+- Per-session `max_steps`, `max_tokens`, `system_prompt_append`, `runtime_mode` (`approval-required`, `auto-accept-edits`, `auto`, `full-access`), and per-session/per-prompt `model#variant` selection across ACP and daemon HTTP APIs.
+- Structured `StepCompleted` journal event plus ACP `ToolCall`/`ToolCallUpdate`/`UsageUpdate` notifications and daemon SSE events with tool arguments, duration, ok/error status, and per-step input/output/reasoning/cache-read tokens.
+- Per-session external MCP client over stdio, Streamable HTTP, and HTTP+SSE: ephemeral `mcp_servers`, static `mcp.json`, headless trust policy, `mcp__<server>__<tool>` namespacing, per-server timeouts, and teardown on session end/delete/close.
+- Opt-in anonymous PostHog `turn_completed` summary with aggregate token counts, step count, stop reason, duration, permission mode, surface, and masked provider (`custom` for custom providers); zero prompt/code/path/user data.
+- Plugin `post_tool` middleware wiring in the dispatcher, generic bundle declarations for COMET slash commands (leading-slash names), tools, and MCP bridges, `/api/v1/commands` and `/api/v1/commands/run` parity across CLI/TUI/Desktop, and version/SHA-256 pin verification for plugin, skill, and MCP manifest installs.
+
+### Bug Fixes
+
+- Gemini multi-turn tool calls now use native `functionResponse` parts instead of plain user text and preserve `thoughtSignature` in journal history.
+- Provider catalog no longer advertises unsupported wire dialects or non-Gemini models under the Vertex Gemini preset as connectable.
+- ACP `systemPrompt` append and `_meta.system_prompt_append` now merge cleanly instead of overriding each other.
+
+### Security & Hygiene
+
+- Provider origin changes through connect, manage, and discover require explicit credentials and never carry stored keys or `api_key_env` across endpoints; provider and MCP HTTP transports pin SSRF-validated DNS answers.
+- Untrusted static or ephemeral stdio MCP servers are rejected before spawn in `approval-required` mode; stdio children run in Unix process groups with drop-time teardown; SSE pending calls fail on stream close; MCP frames, bodies, tools, and outputs are bounded.
+- Vertex ADC requires a project id for connect/test, explicit `GOOGLE_APPLICATION_CREDENTIALS` fails closed without ambient fallback, and gcloud fallback is async with a timeout.
+- Plugin/skill installs reject symlinks and ignore hidden staging directories; plugin commands run with a 30s timeout, process-group kill, and bounded output.
+
+### Documentation
+
+- Updated provider, MCP/ACP, plugin SDK, architecture, security model, roadmap, privacy policy, and wiki for v1.0.5, with ADR 0014, ADR 0015, and ADR 0016.
+- Updated `docs/PRIVACY.md` and `website/privacy.md` with the exact anonymous turn summary fields.
+
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.4...v1.0.5
+
 ## [1.0.4] - 2026-12-21
 
 ### New Features

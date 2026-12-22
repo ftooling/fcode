@@ -10,7 +10,7 @@
 <p align="center"><strong>Native Rust coding-agent harness: CLI, Ratatui TUI, Tauri v2 Desktop, MCP, ACP, and multi-agent /swarm on one event-sourced engine.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/ftooling/fcode/releases/tag/v1.0.4"><img alt="Release v1.0.4" src="https://img.shields.io/badge/release-v1.0.4-58c4dc.svg" /></a>
+  <a href="https://github.com/ftooling/fcode/releases/tag/v1.0.5"><img alt="Release v1.0.5" src="https://img.shields.io/badge/release-v1.0.5-58c4dc.svg" /></a>
   <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7dd3a8.svg" /></a>
   <a href="https://www.rust-lang.org/"><img alt="Rust 1.90+" src="https://img.shields.io/badge/Rust-1.90+-d97757.svg" /></a>
   <a href="docs/STANDARDS.md"><img alt="MCP 2026-07-28" src="https://img.shields.io/badge/MCP-2026--07--28-b48ead.svg" /></a>
@@ -29,13 +29,9 @@ Most coding agents wrap a Node.js or Python loop around shell calls and keep sep
 
 - **No Python, Node, or Electron:** `fcode --version` starts in **1.10 ms** warm (**1.03 ms** cold, **4.1 MiB** peak RSS), and the idle daemon sits at **13.6 MiB**.
 - **Edits fail closed on drift:** Every file write uses `LINE#HASH` anchors (`57,201 edits/s`) with automatic checkpoints before mutation.
-- **Zero-config launch, 330 providers:** Pick up existing env keys or local servers automatically (`Ollama`, `LM Studio`, `llama.cpp`, `vLLM`), or connect via the searchable `/connect` catalog across OpenAI, Anthropic, Google Gemini, OpenRouter, Bedrock, Vertex, Azure, and custom compatible gateways.
+- **Zero-config launch, 330 providers:** Pick up existing env keys or local servers automatically (`Ollama`, `LM Studio`, `llama.cpp`, `vLLM`), or connect via the two-step searchable `/connect` catalog across OpenAI, Anthropic, Google Gemini, Google Vertex AI (ADC, no API key), OpenRouter, and custom gateways. Unsupported wire dialects are visibly marked unavailable instead of failing silently.
 - **Built-in `/swarm` coordination:** An orchestrator, planner, cross-family critic, and git worktree workers run as real engine sessions with logical file locks and critic veto.
-- **Desktop and TUI parity:** 6 zero-credential internal MCP presets (`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`, `fcode-diagnostics`, `fcode-docs`), remote Streamable HTTP / SSE MCP servers, one-click raw config editing, integrated `portable-pty` terminal, 9 themes, and EN/TR UI locales. As of
-  v1.0.4 shell commands route over real WSL and SSH sessions, clipboard
-  images paste straight into multimodal models, providers can be imported from
-  OpenCode configs or deleted safely, and custom/loopback providers report real
-  readiness with inline or pooled credentials.
+- **Desktop and TUI parity:** 6 zero-credential internal MCP presets (`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`, `fcode-diagnostics`, `fcode-docs`), plus a v1.0.5 per-session external MCP client over stdio, Streamable HTTP, and SSE with ephemeral `mcp_servers`, static `mcp.json`, namespaced tools, timeouts, and teardown. Headless ACP/daemon hooks add runtime modes, per-session system prompt append, `max_steps`, model `#variant` selection, and structured tool/usage events. Shell commands route over real WSL and SSH sessions; clipboard images paste straight into multimodal models; providers can be imported or deleted through shared daemon APIs; EN/TR UI locales and 9 themes ship throughout.
 
 ## About the name
 
@@ -63,7 +59,7 @@ scoop bucket add fcode https://github.com/ftooling/scoop-bucket.git && scoop ins
 cargo install --git https://github.com/ftooling/fcode.git fcode-cli
 ```
 
-Windows Desktop installer (`fcode_1.0.4_x64-setup.exe`, bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp` with `SHA256SUMS.txt`) is published under [Releases](https://github.com/ftooling/fcode/releases/tag/v1.0.4).
+Windows Desktop installer (`fcode_1.0.5_x64-setup.exe`, bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp` with `SHA256SUMS.txt`) is published under [Releases](https://github.com/ftooling/fcode/releases/tag/v1.0.5).
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
@@ -83,7 +79,7 @@ fcode run "..."      # single-shot headless run
 
 ## Benchmarks (`v1.0.2` evidence)
 
-Benchmark evidence was recorded on v1.0.2; v1.0.4 carries these results forward
+Benchmark evidence was recorded on v1.0.2; v1.0.5 carries these results forward
 without claiming a new benchmark run. Measured on GitHub-hosted standard CI runners (`ubuntu-latest` and
 `windows-latest`) against all installable CLI competitors in the same job
 ([run 50552398228](https://github.com/ftooling/fcode/actions/runs/50552398228),
@@ -106,7 +102,7 @@ Competitor data observed on 2026-12-21; verify before relying on it.
 
 | Tool | Runtime | Surfaces | Providers | Edits & Multi-agent | Protocols |
 |---|---|---|---|---|---|
-| **fcode** | Native Rust | CLI, TUI, Tauri v2 Desktop | 330 (`/connect`), local probes | `LINE#HASH` anchors + `/swarm` worktrees | MCP (`2026-07-28`), ACP v1/v2, OTLP |
+| **fcode** | Native Rust | CLI, TUI, Tauri v2 Desktop | 330 (`/connect`), local probes, Vertex ADC | `LINE#HASH` anchors + `/swarm` worktrees | MCP server + external MCP client, ACP v1/v2, OTLP |
 | **Claude Code** | Node.js | CLI, IDE extensions | Anthropic, Bedrock, Vertex, Foundry | String replace + subagents | MCP |
 | **OpenAI Codex** | Node/Rust + Desktop | CLI, Desktop, IDE | OpenAI + compatible | Patch apply + cloud/local threads | MCP |
 | **OpenCode** | Bun / Go | TUI, Desktop, CLI | `models.dev` (`/connect`) | File read/edit + subagents | LSP, MCP |

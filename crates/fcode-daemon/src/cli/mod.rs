@@ -43,13 +43,14 @@ USAGE:
     fcode acp [--protocol 1|2]   Start the ACP server with the real engine
     fcode mcp <COMMAND>          Manage MCP servers, native presets and bridges
     fcode models                 Show the strict model allowlist
-    fcode providers [COMMAND]    list, add, keys, test, reload providers
+    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, reload
     fcode sessions               List sessions
     fcode memory <COMMAND>       remember, search, list, inspect, prune
     fcode automations <COMMAND>  list, plan, add, run, toggle, remove
     fcode schedule <COMMAND>     Alias for automations (add, list, remove, enable, disable)
     fcode skills <COMMAND>       Discover or install pinned skills
     fcode plugins <COMMAND>      list, create, inspect, install, enable, disable, reload, run
+    fcode commands <COMMAND>     list and run plugin slash commands
     fcode usage [--json|--otlp]  Show local telemetry & usage summary or export OTLP
     fcode statusline [OPTIONS]   Render compact Clawd-grade companion statusline
     fcode connectors <COMMAND>   Show one-click connector templates
@@ -65,6 +66,7 @@ RUN OPTIONS:
     --cwd <PATH>       Workspace (default: current directory)
     --model <ROUTE>    Provider/model (default: FCODE_MODEL or first ready model)
     --max-steps <N>    Agent step budget per turn (4..512, default 64)
+    --runtime-mode <mode>  approval-required, auto-accept-edits, auto, or full-access
     --json             Machine-readable final object
     --output-format <fmt>  text, json, or stream-json (NDJSON events)
 
@@ -95,6 +97,7 @@ pub fn main_entry() -> std::process::ExitCode {
         "automations" | "schedule" => exit(run_async(automations::cmd_automations(args))),
         "skills" => exit(extensions::cmd_skills(args)),
         "plugins" => exit(extensions::cmd_plugins(args)),
+        "commands" => exit(run_async(extensions::cmd_commands(args))),
         "usage" => exit(run_async(usage::cmd_usage(args))),
         "statusline" => exit(statusline::cmd_statusline(args)),
         "connectors" => exit(extensions::cmd_connectors(args)),
@@ -220,12 +223,19 @@ pub(super) struct Api {
 impl Api {
     pub(super) fn new() -> Result<Self, String> {
         let base = std::env::var("FCODE_DAEMON_URL").unwrap_or_else(|_| DEFAULT_DAEMON.to_string());
+        Self::with_base(base)
+    }
+
+    pub(super) fn with_base(base: impl Into<String>) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(600))
             .build()
             .map_err(|error| error.to_string())?;
-        Ok(Self { base, client })
+        Ok(Self {
+            base: base.into(),
+            client,
+        })
     }
 
     pub(super) async fn health(&self) -> bool {
@@ -373,7 +383,7 @@ pub(super) async fn resolve_model(api: &Api, model: &str) -> Result<String, Stri
     }
     let catalog = api.get("/api/v1/models").await?;
     first_ready_route(&catalog).ok_or_else(|| {
-        "no model configured: set FCODE_MODEL, pass --model, or run `fcode providers add <id>`"
+        "no model configured: set FCODE_MODEL, pass --model, or run `fcode providers connect <id>`"
             .to_string()
     })
 }

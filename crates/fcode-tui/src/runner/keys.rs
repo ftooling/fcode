@@ -178,8 +178,9 @@ pub(super) fn handle_key(
                 KeyCode::Enter => {
                     if let Some(model) = models.get(state.selection) {
                         let route = model.route.clone();
+                        state.model = route.clone();
                         if let Some(session) = state.session.clone() {
-                            state.model = route.clone();
+                            let route = client::model_with_effort(&route, &state.reasoning_effort);
                             runtime.spawn(client::switch_model(
                                 client.clone(),
                                 session,
@@ -841,9 +842,10 @@ pub(super) fn enter_workspace(
     } else {
         state.active_environment.trim()
     };
+    let route = client::model_with_effort(&state.model, &state.reasoning_effort);
     let created = runtime.block_on(client.create_session_with_environment(
         &cwd.display().to_string(),
-        &state.model,
+        &route,
         "",
         &state.permission_mode,
         Some(environment),

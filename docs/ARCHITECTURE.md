@@ -1,6 +1,6 @@
 # fcode Architecture
 
-Status: v1.0.4. Covers capability routing, key pools, plugin runtime, automation
+Status: v1.0.5. Covers capability routing, key pools, plugin runtime, automation
 routines, telemetry, and full EN/TR i18n.
 Scope: the native Rust engine, provider runtime, swarm, clients, and security
 boundaries that exist in this repository.
@@ -34,8 +34,8 @@ allowlist. A swarm worker cannot silently accept a conflicting declared write; w
 | `fcode-tools` | LINE#HASH edits, nucleo search, gix worktrees, path policy, Landlock |
 | `fcode-memory` | SQLite WAL journal, FTS5, sqlite-vec, RRF, CoALA, snapshots, `TelemetryStore` |
 | `fcode-swarm` | Swarm events, orchestrator, plan/critic gate, file-lock bus, capability `router` |
-| `fcode-mcp` | MCP server, schema SHA-256 lock, SSRF guard, policy tools |
-| `fcode-acp` | ACP v1/v2 protocol server |
+| `fcode-mcp` | MCP server and external MCP client (stdio, Streamable HTTP, SSE), schema SHA-256 lock, SSRF guard, policy tools |
+| `fcode-acp` | ACP v1/v2 protocol server with headless hooks, session MCP, structured tool/usage notifications |
 | `fcode-daemon` | HTTP/IPC daemon, real provider runtime, dispatcher, scheduler, automation routines, CLI |
 | `fcode-tui` | Ratatui client, reducers, swarm panel, snapshots |
 | `fcode-brand` | Brand tokens, wordmark, mascot assets, installer theme |
@@ -164,10 +164,10 @@ is isolated to its activation and cannot abort the daemon.
 Built-in routes are gated by the static allowlist in
 `crates/fcode-provider/src/policy.rs` (summary: `docs/PROVIDER_MATRIX.md`); a
 built-in request passes `ModelPolicy::authorize` before an HTTP request is
-built. Every other provider reaches fcode through the 24 presets, the embedded
-models.dev catalog (`fcode providers add <id>`), or a custom `providers.toml`
-entry. All four wire dialects are supported: `openai_chat`, `openai_responses`,
-`anthropic_messages`, and `gemini_native`.
+built. Every other provider reaches fcode through the 25 presets, the embedded
+models.dev catalog (`fcode providers connect <id>`), or a custom `providers.toml`
+entry. All five wire dialects are supported: `openai_chat`, `openai_responses`,
+`anthropic_messages`, `gemini_native`, and `vertex`.
 
 ### Request path
 
@@ -320,6 +320,35 @@ elsewhere) launched in the selected workspace.
 
 ---
 
+## 7.1 v1.0.5 provider, headless, and MCP flow
+
+- Provider wire drivers: `openai_chat`, `openai_responses`,
+  `anthropic_messages`, `gemini_native`, and native `vertex`. Vertex uses ADC
+  OAuth2 tokens cached in memory; Gemini body/response share native
+  `functionResponse`, `thoughtSignature`, and cached token usage handling.
+- Provider setup across CLI, TUI, and Desktop routes through shared daemon APIs:
+  `/api/v1/providers/local/probe`, `/api/v1/providers/catalog`, and
+  `POST /api/v1/providers/connect` plus the existing advanced manage/key/test/
+  delete endpoints.
+- `SessionEngine` stores per-session options (`max_steps`, `max_tokens`,
+  `system_prompt_append`) keyed by session id; `PromptOptions` layer per-turn
+  overrides and model switches. Provider default `max_tokens` derives from the
+  model catalog output limit unless overridden per request or by
+  `FCODE_MAX_TOKENS`.
+- Each model step journals `StepCompleted` (`turn_id`, step, model, token usage,
+  tool calls, duration), in addition to `ToolCallRequested` and
+  `ToolCallCompleted`. ACP emits structured tool/usage notifications and daemon
+  SSE replays the same journal events.
+- External MCP sessions connect per-session servers (static `mcp.json` plus
+  ephemeral host-injected configs), expose `mcp__<server>__<tool>` tools in the
+  provider schema, dispatch through `WorkspaceDispatcher`, and tear down on
+  session end/delete/close.
+- Plugin middleware evaluates both `pre_tool` and `post_tool` hooks; plugin
+  commands are exposed through `/api/v1/commands` and `/api/v1/commands/run` to
+  CLI, TUI, and Desktop.
+
+---
+
 ## 8. Memory
 
 - SQLite WAL is the same database as the journal.
@@ -391,6 +420,7 @@ closed instead of guessing.
 - A hosted control plane.
 - Python/LiteLLM runtime paths.
 - Silent fallback between providers.
-- Token-level streaming or external MCP invocation in the v1.0.4 engine.
+- Token-level streaming in the engine (structured step, tool, and usage events
+  are shipped; token-by-token deltas are not).
 
 The next milestones are in [`ROADMAP.md`](ROADMAP.md).

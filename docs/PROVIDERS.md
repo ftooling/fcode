@@ -1,6 +1,6 @@
 # fcode Providers
 
-Status: v1.0.4. Code: `crates/fcode-provider`, `crates/fcode-daemon/src/provider_backend.rs`.
+Status: v1.0.5. Code: `crates/fcode-provider`, `crates/fcode-daemon/src/provider_backend.rs`.
 
 ---
 
@@ -25,20 +25,43 @@ network activity.
 fcode embeds a snapshot of the [models.dev](https://models.dev) catalog: 330
 providers with base URLs, wire labels, key env vars, and per-model context,
 output, tool-call, and reasoning data. The snapshot is discovery data only.
-Connecting a provider still requires a preset, `fcode providers add <id>`, or an
-explicit `providers.toml` entry, and scrubbed relays or deprecated models must
+Connecting a provider still requires a preset, `fcode providers connect <id>`, or
+an explicit `providers.toml` entry, and scrubbed relays or deprecated models must
 never appear in the shipped catalog.
+
+Every catalog entry is audited against the native dialects and carries
+`supported` plus `unsupported_reason` fields in `GET /api/v1/providers/catalog`
+and the CLI/TUI/Desktop catalog views. `openai_chat`, `openai_responses`,
+`anthropic_messages`, `gemini_native`, and `vertex` are supported; Bedrock, Azure,
+and Vertex Anthropic rawPredict entries are visibly marked unavailable instead of
+failing silently. Vertex AI catalog models are filtered to Gemini-native models.
+
+### Two-step provider setup (CLI = TUI = Desktop)
+
+All surfaces share the same daemon APIs:
+
+1. Pick a provider from local detected servers on top (Ollama, LM Studio,
+   llama.cpp, vLLM probed over loopback) plus popular and searchable full catalog.
+2. Paste an API key (or one-click connect for local servers and Vertex ADC),
+   then `Connect & Test`.
+
+Full manual controls (custom Base URL, wire dialect, multi-key pool, headers,
+model IDs, default model, raw config) stay in the collapsible Advanced / Manual
+Edit section. Local resolution state and saved credentials go through
+`POST /api/v1/providers/connect`, `POST /api/v1/providers/local/probe`,
+`GET /api/v1/providers/catalog`, and the existing manage/key/test/delete APIs.
 
 ### Presets
 
-fcode ships 24 presets for user-supplied credentials. They are never selected
+fcode ships 25 presets for user-supplied credentials, including native
+`google-vertex` (ADC, no API key). They are never selected
 implicitly and they never reuse a built-in relay credential. The daemon registers
 a preset when its environment variable is present; zero-key loopback presets are
 always registered.
 
 | Family | Presets |
 |---|---|
-| Cloud | OpenAI, Anthropic, Google Gemini, OpenRouter, DeepSeek, xAI, Groq, Mistral, Together, Fireworks, Cerebras, Perplexity, GitHub Models, GitHub Copilot, Cohere, Hugging Face |
+| Cloud | OpenAI, Anthropic, Google Gemini, Google Vertex AI (ADC), OpenRouter, DeepSeek, xAI, Groq, Mistral, Together, Fireworks, Cerebras, Perplexity, GitHub Models, GitHub Copilot, Cohere, Hugging Face |
 | Gateways | Azure OpenAI, Bedrock-compatible, Vertex-compatible (you supply the endpoint) |
 | Local | Ollama, LM Studio, llama.cpp, vLLM |
 | Template | `custom`: any OpenAI-compatible endpoint you supply |
@@ -57,14 +80,43 @@ echoing the upstream value.
 
 ## 3. Wire dialects
 
-All four wire dialects are implemented:
+All five native wire dialects are implemented in pure Rust:
 
 | Wire | Endpoint | Notes |
 |---|---|---|
-| `openai_chat` | `POST /chat/completions` | SSE merge, reasoning content, tool calls |
+| `openai_chat` | `POST /chat/completions` | SSE merge, reasoning content, tool calls; also used for Ollama OpenAI-compatible `/v1` |
 | `openai_responses` | `POST /responses` | system lifted to `instructions`, reasoning summaries |
 | `anthropic_messages` | `POST /messages` | prompt caching fields, extended-thinking budgets |
-| `gemini_native` | `POST /models/{model}:generateContent` | system instruction, function declarations, thinking budget |
+| `gemini_native` | `POST /models/{model}:generateContent` | system instruction, function declarations, native `functionResponse`, `thoughtSignature` round-trip, thinking budget, cached token usage |
+| `vertex` | `POST /v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent` | global and regional endpoints, Google Cloud ADC/OAuth2 Bearer token with in-memory cache, shared Gemini body/response upgrades |
+
+### Google Vertex AI ADC and live smoke matrix
+
+Vertex auth uses one of:
+
+- `GOOGLE_APPLICATION_CREDENTIALS` service-account JSON key (RS256 JWT exchange),
+- `~/.config/gcloud/application_default_credentials.json` authorized_user refresh token,
+- `gcloud auth application-default print-access-token` fallback.
+
+Project comes from `GOOGLE_CLOUD_PROJECT` / `VERTEX_PROJECT` / ADC `project_id`;
+location comes from `GOOGLE_CLOUD_LOCATION` / `VERTEX_LOCATION` (default `global`).
+
+Live smoke matrix for reviewers with a real Google Cloud project:
+
+```bash
+export GOOGLE_CLOUD_PROJECT="your-project"
+export GOOGLE_CLOUD_LOCATION="global"   # or us-central1 / europe-west4
+# Option A: export GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json
+# Option B: gcloud auth application-default login
+
+fcode providers connect google-vertex      # uses ADC, no API key
+fcode models                               # google-vertex routes should be ready
+fcode run --model google-vertex/gemini-4-neon \
+  "Reply with OK and one tool call to list_dir on the workspace."
+# Repeat with google-vertex/gemini-4-hydrogen and google-vertex/gemini-4-carbon,
+# regional and global locations, and a multi-turn tool call to verify
+# functionResponse and thoughtSignature round-tripping.
+```
 
 Reasoning effort is carried as a `#variant` suffix (`#low` … `#ultra`) and mapped
 to the provider's native budget/effort field. The suffix never reaches the model
@@ -85,7 +137,7 @@ A route is a `provider/model` string, for example `openai/gpt-5`,
 - The engine journals every switch as `ModelChanged`; the swarm emits
   `RouteChanged { from, to, reason }`.
 - With no ready route the CLI stops with an error pointing at
-  `fcode providers add <id>` instead of picking a provider on your behalf.
+  `fcode providers connect <id>` instead of picking a provider on your behalf.
 
 There is no hidden provider fallback.
 
@@ -136,10 +188,13 @@ Rules:
 - `base_url` must be HTTPS, or loopback HTTP (`127.0.0.1` / `localhost`).
 - `api_key_env` names an environment variable; raw keys are never stored in TOML.
 - `api_key_env` is optional only for loopback `http://` servers.
-- `wire` is one of `openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_native`.
+- `wire` is one of `openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_native`, `vertex` (ADC for Vertex), or `ollama` (loopback alias for `openai_chat`).
 - `chat_models` must be non-empty.
 - A custom provider cannot reuse a built-in provider name.
 - An explicit `providers.toml` entry wins over a preset with the same id.
+- Running `fcode providers connect` with a different `base_url` requires an
+  explicit `--key` or `--key-env`; stored keys for the old origin are dropped
+  rather than sent to the new endpoint.
 
 The desktop Settings panel writes this file through a validated Tauri command.
 Restart the daemon to load changes.
@@ -160,7 +215,11 @@ route parse -> allowlist -> governor -> HTTP -> JSON/SSE decode -> ModelStep
 - `reasoning_content` is preserved across turns, including empty-but-present.
 - Tool ids and arguments are preserved so the engine can replay tool messages.
 - A `#variant` suffix in the UI label is stripped before the wire request; it is
-  a client hint, not part of the model id.
+  mapped to the provider reasoning/thinking effort hint and is not part of the
+  model id. Per-session and per-prompt `model#variant` selection is supported.
+- Default `max_tokens` is derived from the selected model catalog output limit
+  and clamped to a safe range unless overridden per request or via
+  `FCODE_MAX_TOKENS`.
 
 ---
 
@@ -184,6 +243,9 @@ opt-in and never CI-faked.
 ```bash
 fcode doctor
 fcode providers
+fcode providers search <query>
+fcode providers local
+fcode providers connect <id> --key <KEY>
 fcode models
 
 # opt-in live turn on a local route (no key needed)

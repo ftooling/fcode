@@ -8,6 +8,8 @@
 //! preserving text, reasoning, tool calls, and token usage. The strict policy is
 //! checked before any HTTP request is built.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 
 use crate::auth::ApiKey;
@@ -16,6 +18,7 @@ use crate::error::ProviderError;
 use crate::policy::{ModelCapability, ModelPolicy, ProviderId};
 use crate::presets::WireKind;
 use crate::transport::{HttpRequest, HttpTransport, parse_retry_after};
+use crate::vertex::{VertexAuth, vertex_url};
 use crate::wire::{
     ChatChoice, ChatMessage, ChatRequest, ChatResponse, ChatRole, MAX_REQUEST_BYTES, ToolCall,
     Usage,
@@ -24,15 +27,23 @@ use crate::wire::{
 /// Anthropic Messages API version header.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+#[derive(Debug)]
+struct VertexTarget {
+    project: String,
+    location: String,
+    auth: VertexAuth,
+}
+
 /// A provider driver for one non-OpenAI-chat dialect.
 #[derive(Debug)]
 pub struct DialectDriver<T: HttpTransport> {
     provider: ProviderId,
     base_url: String,
-    api_key: ApiKey,
+    api_key: Option<ApiKey>,
     policy: ModelPolicy,
     wire: WireKind,
     transport: T,
+    vertex: Option<VertexTarget>,
 }
 
 impl<T: HttpTransport> DialectDriver<T> {
@@ -69,10 +80,75 @@ impl<T: HttpTransport> DialectDriver<T> {
         Ok(Self {
             provider,
             base_url,
-            api_key,
+            api_key: Some(api_key),
             policy,
             wire,
             transport,
+            vertex: None,
+        })
+    }
+
+    /// Build a native Google Vertex AI driver using Application Default
+    /// Credentials (no static API key). The endpoint is derived from
+    /// `project`, `location`, and the requested model.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error for a policy/provider mismatch.
+    pub fn vertex(
+        provider: ProviderId,
+        project: impl Into<String>,
+        location: impl Into<String>,
+        policy: ModelPolicy,
+        transport: T,
+    ) -> Result<Self, ProviderError> {
+        let auth = VertexAuth::from_env();
+        let project = auth
+            .project()
+            .map(str::to_string)
+            .unwrap_or_else(|| project.into());
+        let location = {
+            let requested = location.into();
+            if requested.trim().is_empty() {
+                auth.location().to_string()
+            } else {
+                requested
+            }
+        };
+        Self::vertex_with_auth(provider, project, location, auth, policy, transport)
+    }
+
+    /// Build a Vertex driver with an explicit [`VertexAuth`] source (tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error for a policy/provider mismatch.
+    pub fn vertex_with_auth(
+        provider: ProviderId,
+        project: impl Into<String>,
+        location: impl Into<String>,
+        auth: VertexAuth,
+        policy: ModelPolicy,
+        transport: T,
+    ) -> Result<Self, ProviderError> {
+        if policy.provider() != &provider {
+            return Err(ProviderError::InvalidConfig(format!(
+                "policy for `{}` cannot be used for `{provider}`",
+                policy.provider()
+            )));
+        }
+        Ok(Self {
+            provider,
+            base_url: String::new(),
+            api_key: None,
+            policy,
+            wire: WireKind::Vertex,
+            transport,
+            vertex: Some(VertexTarget {
+                project: project.into(),
+                location: location.into(),
+                auth,
+            }),
         })
     }
 
@@ -93,10 +169,14 @@ impl<T: HttpTransport> DialectDriver<T> {
         let (url, headers, body) = match self.wire {
             WireKind::AnthropicMessages => {
                 let body = anthropic_body(request)?;
+                let key = self
+                    .api_key
+                    .as_ref()
+                    .ok_or_else(|| ProviderError::MissingCredential(self.provider.clone()))?;
                 (
                     format!("{}/messages", self.base_url),
                     vec![
-                        ("x-api-key", self.api_key.expose().to_string()),
+                        ("x-api-key", key.expose().to_string()),
                         ("anthropic-version", ANTHROPIC_VERSION.to_string()),
                     ],
                     body,
@@ -104,25 +184,44 @@ impl<T: HttpTransport> DialectDriver<T> {
             }
             WireKind::GeminiNative => {
                 let body = gemini_body(request)?;
+                let key = self
+                    .api_key
+                    .as_ref()
+                    .ok_or_else(|| ProviderError::MissingCredential(self.provider.clone()))?;
                 (
                     format!("{}/models/{}:generateContent", self.base_url, request.model),
-                    vec![("x-goog-api-key", self.api_key.expose().to_string())],
+                    vec![("x-goog-api-key", key.expose().to_string())],
                     body,
                 )
             }
             WireKind::OpenAiResponses => {
                 let body = responses_body(request)?;
+                let key = self
+                    .api_key
+                    .as_ref()
+                    .ok_or_else(|| ProviderError::MissingCredential(self.provider.clone()))?;
                 (
                     format!("{}/responses", self.base_url),
-                    vec![("authorization", format!("Bearer {}", self.api_key.expose()))],
+                    vec![("authorization", format!("Bearer {}", key.expose()))],
                     body,
                 )
             }
-            WireKind::OpenAiChat
-            | WireKind::Bedrock
-            | WireKind::Vertex
-            | WireKind::Azure
-            | WireKind::Ollama => {
+            WireKind::Vertex => {
+                let body = gemini_body(request)?;
+                let vertex = self.vertex.as_ref().ok_or_else(|| {
+                    ProviderError::InvalidConfig(
+                        "vertex dialect requires a VertexAuth target".to_string(),
+                    )
+                })?;
+                let token = vertex.auth.bearer(&self.transport).await?;
+                let url = vertex_url(&vertex.project, &vertex.location, &request.model)?;
+                (
+                    url,
+                    vec![("authorization", format!("Bearer {token}"))],
+                    body,
+                )
+            }
+            WireKind::OpenAiChat | WireKind::Bedrock | WireKind::Azure | WireKind::Ollama => {
                 return Err(ProviderError::InvalidConfig(format!(
                     "wire dialect `{}` is not handled by DialectDriver",
                     self.wire.as_str()
@@ -167,16 +266,14 @@ impl<T: HttpTransport> DialectDriver<T> {
         })?;
         match self.wire {
             WireKind::AnthropicMessages => anthropic_response(&parsed, &request.model),
-            WireKind::GeminiNative => gemini_response(&parsed, &request.model),
+            WireKind::GeminiNative | WireKind::Vertex => gemini_response(&parsed, &request.model),
             WireKind::OpenAiResponses => responses_response(&parsed, &request.model),
-            WireKind::OpenAiChat
-            | WireKind::Bedrock
-            | WireKind::Vertex
-            | WireKind::Azure
-            | WireKind::Ollama => Err(ProviderError::InvalidConfig(format!(
-                "wire dialect `{}` is not handled by DialectDriver",
-                self.wire.as_str()
-            ))),
+            WireKind::OpenAiChat | WireKind::Bedrock | WireKind::Azure | WireKind::Ollama => {
+                Err(ProviderError::InvalidConfig(format!(
+                    "wire dialect `{}` is not handled by DialectDriver",
+                    self.wire.as_str()
+                )))
+            }
         }
     }
 }
@@ -386,6 +483,11 @@ fn anthropic_response(
             .and_then(Value::as_u64)
             .unwrap_or(0),
         total_tokens: 0,
+        cached_prompt_tokens: usage
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        reasoning_tokens: 0,
     });
     Ok(ChatResponse {
         id: parsed["id"].as_str().map(str::to_string),
@@ -408,18 +510,20 @@ fn anthropic_response(
 }
 
 fn gemini_body(request: &ChatRequest) -> Result<Value, ProviderError> {
-    let mut contents = Vec::new();
-    let mut pending_text: Option<(String, String)> = None;
-    let flush = |pending: &mut Option<(String, String)>, contents: &mut Vec<Value>| {
-        if let Some((role, text)) = pending.take() {
-            contents.push(json!({"role": role, "parts": [{"text": text}]}));
+    let mut contents: Vec<Value> = Vec::new();
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut pending_tool_parts: Vec<Value> = Vec::new();
+    fn flush_tools(pending: &mut Vec<Value>, contents: &mut Vec<Value>) {
+        if !pending.is_empty() {
+            let parts = std::mem::take(pending);
+            contents.push(json!({"role": "user", "parts": parts}));
         }
-    };
+    }
     for message in &request.messages {
         match message.role {
             ChatRole::System => {}
             ChatRole::User => {
-                flush(&mut pending_text, &mut contents);
+                flush_tools(&mut pending_tool_parts, &mut contents);
                 let text = message.content.clone().unwrap_or_default();
                 let mut parts = Vec::new();
                 if !text.is_empty() {
@@ -436,31 +540,61 @@ fn gemini_body(request: &ChatRequest) -> Result<Value, ProviderError> {
                 }
             }
             ChatRole::Assistant => {
-                flush(&mut pending_text, &mut contents);
+                flush_tools(&mut pending_tool_parts, &mut contents);
                 let mut parts = Vec::new();
                 if let Some(text) = &message.content
                     && !text.is_empty()
                 {
-                    parts.push(json!({"text": text}));
+                    let mut part = json!({"text": text});
+                    if let Some(signature) = &message.thought_signature {
+                        part["thoughtSignature"] = json!(signature);
+                    }
+                    parts.push(part);
                 }
                 for call in &message.tool_calls {
-                    parts.push(json!({"functionCall": {
+                    call_names.insert(call.id.clone(), call.function.name.clone());
+                    let mut function_call = json!({
                         "name": call.function.name,
                         "args": parse_arguments(&Value::String(call.function.arguments.clone())),
-                    }}));
+                    });
+                    if !call.id.is_empty() {
+                        function_call["id"] = json!(call.id);
+                    }
+                    let mut part = json!({"functionCall": function_call});
+                    if let Some(signature) = &call.thought_signature {
+                        part["thoughtSignature"] = json!(signature);
+                    }
+                    parts.push(part);
                 }
                 if !parts.is_empty() {
                     contents.push(json!({"role": "model", "parts": parts}));
                 }
             }
             ChatRole::Tool => {
-                flush(&mut pending_text, &mut contents);
                 let text = message.content.clone().unwrap_or_default();
                 let id = message.tool_call_id.clone().unwrap_or_default();
-                contents.push(json!({"role": "user", "parts": [{"text": format!("tool result {id}:\n{text}")}]}));
+                let name = message
+                    .name
+                    .clone()
+                    .or_else(|| call_names.get(&id).cloned())
+                    .unwrap_or_else(|| "tool".to_string());
+                // Gemini functionResponse.response must be a JSON object.
+                let response = match serde_json::from_str::<Value>(&text) {
+                    Ok(Value::Object(map)) => Value::Object(map),
+                    _ => json!({"content": text}),
+                };
+                let mut function_response = json!({
+                    "name": name,
+                    "response": response,
+                });
+                if !id.is_empty() {
+                    function_response["id"] = json!(id);
+                }
+                pending_tool_parts.push(json!({"functionResponse": function_response}));
             }
         }
     }
+    flush_tools(&mut pending_tool_parts, &mut contents);
     if contents.is_empty() {
         return Err(ProviderError::InvalidConfig(
             "Gemini request has no contents".to_string(),
@@ -482,8 +616,10 @@ fn gemini_body(request: &ChatRequest) -> Result<Value, ProviderError> {
     }
     let mut generation = json!({
         "maxOutputTokens": request.max_tokens.unwrap_or(8192),
-        "temperature": request.temperature,
     });
+    if let Some(temperature) = request.temperature {
+        generation["temperature"] = json!(temperature);
+    }
     if let Some(effort) = &request.reasoning_effort {
         generation["thinkingConfig"] = json!({"thinkingBudget": effort_budget(effort)});
     }
@@ -505,21 +641,45 @@ fn gemini_response(parsed: &Value, requested_model: &str) -> Result<ChatResponse
     let mut text = String::new();
     let mut thought = String::new();
     let mut calls = Vec::new();
+    let mut message_signature: Option<String> = None;
     for (index, part) in parts.into_iter().enumerate() {
+        let signature = part
+            .get("thoughtSignature")
+            .or_else(|| part.get("thought_signature"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         if part["thought"].as_bool().unwrap_or(false) {
             thought.push_str(part["text"].as_str().unwrap_or_default());
         } else if let Some(value) = part["text"].as_str() {
             text.push_str(value);
+            if signature.is_some() && message_signature.is_none() {
+                message_signature.clone_from(&signature);
+            }
         }
         if let Some(call) = part.get("functionCall") {
             let name = call["name"].as_str().ok_or_else(|| {
                 ProviderError::InvalidResponse("Gemini functionCall omitted name".to_string())
             })?;
-            calls.push(ToolCall::function(
-                format!("gemini_call_{index}"),
+            let id = call["id"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("gemini_call_{index}"));
+            let call_signature = signature.or_else(|| {
+                call.get("thoughtSignature")
+                    .or_else(|| call.get("thought_signature"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            });
+            let mut tool_call = ToolCall::function(
+                id,
                 name,
                 serde_json::to_string(&call["args"]).unwrap_or_else(|_| "{}".to_string()),
-            ));
+            );
+            tool_call.thought_signature = call_signature;
+            calls.push(tool_call);
         }
     }
     if text.is_empty() && calls.is_empty() {
@@ -533,6 +693,7 @@ fn gemini_response(parsed: &Value, requested_model: &str) -> Result<ChatResponse
     }
     message.reasoning_content = (!thought.is_empty()).then_some(thought);
     message.tool_calls = calls;
+    message.thought_signature = message_signature;
     let usage = parsed["usageMetadata"].as_object().map(|usage| {
         let prompt = usage
             .get("promptTokenCount")
@@ -549,6 +710,14 @@ fn gemini_response(parsed: &Value, requested_model: &str) -> Result<ChatResponse
                 .get("totalTokenCount")
                 .and_then(Value::as_u64)
                 .unwrap_or(prompt + completion),
+            cached_prompt_tokens: usage
+                .get("cachedContentTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            reasoning_tokens: usage
+                .get("thoughtsTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
         }
     });
     Ok(ChatResponse {
@@ -721,6 +890,16 @@ fn responses_response(
             .get("total_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0),
+        cached_prompt_tokens: usage
+            .get("input_tokens_details")
+            .and_then(|details| details.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        reasoning_tokens: usage
+            .get("output_tokens_details")
+            .and_then(|details| details.get("reasoning_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
     });
     Ok(ChatResponse {
         id: parsed["id"].as_str().map(str::to_string),
@@ -752,13 +931,17 @@ mod tests {
     #[derive(Debug, Default)]
     struct MockTransport {
         seen: Mutex<Vec<HttpRequest>>,
-        response: Mutex<Option<HttpResponse>>,
+        responses: Mutex<Vec<HttpResponse>>,
     }
 
     impl MockTransport {
         fn with_response(response: HttpResponse) -> Arc<Self> {
+            Self::with_responses(vec![response])
+        }
+
+        fn with_responses(responses: Vec<HttpResponse>) -> Arc<Self> {
             let transport = Arc::new(Self::default());
-            *transport.response.lock().expect("response lock") = Some(response);
+            *transport.responses.lock().expect("response lock") = responses;
             transport
         }
     }
@@ -767,12 +950,12 @@ mod tests {
     impl HttpTransport for Arc<MockTransport> {
         async fn send(&self, request: HttpRequest) -> Result<HttpResponse, ProviderError> {
             self.seen.lock().expect("seen lock").push(request);
-            Ok(self
-                .response
-                .lock()
-                .expect("response lock")
-                .clone()
-                .expect("mock response"))
+            let mut responses = self.responses.lock().expect("response lock");
+            if responses.len() > 1 {
+                Ok(responses.remove(0))
+            } else {
+                Ok(responses.first().cloned().expect("mock response"))
+            }
         }
     }
 
@@ -949,6 +1132,169 @@ mod tests {
                 transport,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn gemini_round_trips_function_response_thought_signature_and_cached_tokens() {
+        let transport = MockTransport::with_response(HttpResponse::new(
+            200,
+            std::collections::BTreeMap::new(),
+            br#"{"responseId":"r2","modelVersion":"demo-model","candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":2,"totalTokenCount":13,"cachedContentTokenCount":5,"thoughtsTokenCount":3}}"#.to_vec(),
+        ));
+        let driver = driver(WireKind::GeminiNative, transport.clone());
+        let first_response = ChatResponse {
+            id: Some("r1".to_string()),
+            model: "demo-model".to_string(),
+            choices: vec![ChatChoice {
+                index: 0,
+                message: Some(
+                    ChatMessage::text(ChatRole::Assistant, "").with_tool_calls(vec![
+                        ToolCall::function("gemini_call_0", "glob_files", r#"{"pattern":"*.rs"}"#)
+                            .with_thought_signature("sig-1"),
+                    ]),
+                ),
+                finish_reason: Some("STOP".to_string()),
+            }],
+            usage: None,
+            created: None,
+        };
+        let mut message = first_response.assistant_message().expect("assistant");
+        message.content = None;
+        let request = ChatRequest::new("demo-model", "find files").with_messages(vec![
+            ChatMessage::text(ChatRole::User, "find files"),
+            message,
+            ChatMessage::tool_result("gemini_call_0", r#"{"matches":["a.rs"]}"#)
+                .with_name("glob_files"),
+        ]);
+        let response = block_on(driver.chat(&request)).expect("response");
+        let seen = transport.seen.lock().expect("seen");
+        let body: Value = serde_json::from_slice(&seen[0].body).expect("body");
+        let model_part = &body["contents"][1]["parts"][0];
+        assert_eq!(model_part["functionCall"]["name"], json!("glob_files"));
+        assert_eq!(model_part["thoughtSignature"], json!("sig-1"));
+        let tool_part = &body["contents"][2]["parts"][0];
+        assert_eq!(tool_part["functionResponse"]["name"], json!("glob_files"));
+        assert_eq!(
+            tool_part["functionResponse"]["response"]["matches"][0],
+            json!("a.rs")
+        );
+        assert_eq!(tool_part["functionResponse"]["id"], json!("gemini_call_0"));
+        assert_eq!(
+            response
+                .assistant_message()
+                .expect("msg")
+                .content
+                .as_deref(),
+            Some("done")
+        );
+        let usage = response.usage.expect("usage");
+        assert_eq!(usage.cached_prompt_tokens, 5);
+        assert_eq!(usage.reasoning_tokens, 3);
+    }
+
+    #[test]
+    fn gemini_response_preserves_thought_signature_on_function_calls() {
+        let transport = MockTransport::with_response(HttpResponse::new(
+            200,
+            std::collections::BTreeMap::new(),
+            br#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"call_abc","name":"read_file","args":{"path":"a.rs"}},"thoughtSignature":"sig-xyz"}]},"finishReason":"STOP"}]}"#.to_vec(),
+        ));
+        let driver = driver(WireKind::GeminiNative, transport);
+        let request = ChatRequest::new("demo-model", "read");
+        let response = block_on(driver.chat(&request)).expect("response");
+        let message = response.assistant_message().expect("message");
+        assert_eq!(message.tool_calls[0].id, "call_abc");
+        assert_eq!(
+            message.tool_calls[0].thought_signature.as_deref(),
+            Some("sig-xyz")
+        );
+        let body = gemini_body(
+            &ChatRequest::new("demo-model", "x")
+                .with_messages(vec![ChatMessage::text(ChatRole::User, "x"), message]),
+        )
+        .expect("body");
+        assert_eq!(
+            body["contents"][1]["parts"][0]["thoughtSignature"],
+            json!("sig-xyz")
+        );
+    }
+
+    #[test]
+    fn vertex_exchanges_adc_token_caches_it_and_calls_regional_endpoint() {
+        use crate::vertex::{AdcCredential, VertexAuth};
+        let transport = MockTransport::with_responses(vec![
+            HttpResponse::new(
+                200,
+                std::collections::BTreeMap::new(),
+                br#"{"access_token":"ya29.mock","expires_in":3600,"token_type":"Bearer"}"#.to_vec(),
+            ),
+            HttpResponse::new(
+                200,
+                std::collections::BTreeMap::new(),
+                br#"{"responseId":"v1","modelVersion":"gemini-4-neon","candidates":[{"content":{"parts":[{"text":"hello from vertex"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":3,"totalTokenCount":7}}"#.to_vec(),
+            ),
+            HttpResponse::new(
+                200,
+                std::collections::BTreeMap::new(),
+                br#"{"responseId":"v2","modelVersion":"gemini-4-neon","candidates":[{"content":{"parts":[{"text":"second"}]},"finishReason":"STOP"}]}"#.to_vec(),
+            ),
+        ]);
+        let credential = AdcCredential::AuthorizedUser {
+            client_id: "cid".to_string(),
+            client_secret: "csecret".to_string(),
+            refresh_token: "refresh-token".to_string(),
+            token_uri: "https://oauth2.googleapis.com/token".to_string(),
+        };
+        let auth = VertexAuth::with_credential(
+            credential,
+            Some("demo-project".to_string()),
+            "europe-west4",
+        );
+        let provider = ProviderId::Custom("google-vertex".to_string());
+        let policy = ModelPolicy::custom(provider.clone(), ["gemini-4-neon".to_string()], [])
+            .expect("policy");
+        let driver = DialectDriver::vertex_with_auth(
+            provider,
+            "demo-project",
+            "europe-west4",
+            auth,
+            policy,
+            transport.clone(),
+        )
+        .expect("driver");
+        let request = ChatRequest::new("gemini-4-neon", "hi");
+        let response = block_on(driver.chat(&request)).expect("response");
+        assert_eq!(
+            response
+                .assistant_message()
+                .expect("msg")
+                .content
+                .as_deref(),
+            Some("hello from vertex")
+        );
+        let second = block_on(driver.chat(&request)).expect("second");
+        assert_eq!(
+            second.assistant_message().expect("msg").content.as_deref(),
+            Some("second")
+        );
+        let seen = transport.seen.lock().expect("seen");
+        assert_eq!(seen.len(), 3, "token exchange must be cached across calls");
+        assert_eq!(seen[0].url, "https://oauth2.googleapis.com/token");
+        assert_eq!(
+            seen[0].header_value("content-type"),
+            Some("application/x-www-form-urlencoded")
+        );
+        let form = String::from_utf8_lossy(&seen[0].body);
+        assert!(form.contains("grant_type=refresh_token"));
+        assert!(form.contains("refresh_token=refresh-token"));
+        assert_eq!(
+            seen[1].url,
+            "https://europe-west4-aiplatform.googleapis.com/v1/projects/demo-project/locations/europe-west4/publishers/google/models/gemini-4-neon:generateContent"
+        );
+        assert_eq!(
+            seen[1].header_value("authorization"),
+            Some("Bearer ya29.mock")
         );
     }
 }

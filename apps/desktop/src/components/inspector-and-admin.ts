@@ -5,7 +5,7 @@
 
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { apiDelete, apiGet, apiPost, isTauri, openExternalUrl } from "../api/client";
+import { apiDelete, apiGet, apiPatch, apiPost, isTauri, openExternalUrl } from "../api/client";
 import { applyMcpAuthVisibility, openConfigTarget, openRawConfigModal, selectMcpTab } from "./raw-config";
 import { t } from "../i18n";
 import { escapeHtml, formatId, workspaceName, type Json } from "../lib/format";
@@ -18,6 +18,8 @@ import {
   fetchUpdateStatus,
   loadExtensions,
   loadMemory,
+  loadProviderCatalog,
+  loadProviderLocalProbe,
   loadProvidersManage,
   loadTelemetrySummary,
   patchSettings,
@@ -414,10 +416,56 @@ export async function bindDropTarget(onRender: () => void, onNotify: (m: string)
   }
 }
 
-export function openWizardDialog(providerId?: string): void {
-  const html = renderProviderWizardModal(state, providerId);
-  if (document.querySelector(".provider-wizard") && refreshModal(html, true)) return;
-  showModal(html, true);
+function wizardIsVisible(): boolean {
+  return Boolean(
+    document.querySelector(
+      "#modal:not([hidden]) .provider-wizard, #modal-nested:not([hidden]) .provider-wizard",
+    ),
+  );
+}
+
+export function openWizardDialog(providerId?: string, step?: number): void {
+  const isOpen = wizardIsVisible();
+  if (!isOpen) {
+    state.providerWizardStep = 1;
+    state.providerWizardSelected = "";
+    state.providerConnectTest = null;
+    state.providerWizardAdvanced = false;
+    state.providerCatalogFilter = "";
+  }
+  if (providerId !== undefined) {
+    state.providerWizardSelected = providerId;
+    state.providerWizardStep = step ?? 2;
+  } else if (step !== undefined) {
+    state.providerWizardStep = step;
+    if (step === 1) {
+      state.providerWizardSelected = "";
+      state.providerConnectTest = null;
+      state.providerWizardAdvanced = false;
+    }
+  }
+  const html = renderProviderWizardModal(state, state.providerWizardSelected || undefined);
+  if (isOpen && refreshModal(html, true)) {
+    // fallthrough: still probe local servers on step 1
+  } else {
+    showModal(html, true);
+  }
+  if (state.providerWizardStep === 1) {
+    const beforeLocal = JSON.stringify(state.providerLocalServers);
+    const beforeCatalog = Array.isArray((state as any).providerCatalog)
+      ? (state as any).providerCatalog.length
+      : 0;
+    void Promise.all([loadProviderLocalProbe(), loadProviderCatalog()]).then(() => {
+      if (
+        wizardIsVisible() &&
+        state.providerWizardStep === 1 &&
+        (JSON.stringify(state.providerLocalServers) !== beforeLocal ||
+          (Array.isArray((state as any).providerCatalog) ? (state as any).providerCatalog.length : 0) !== beforeCatalog)
+      ) {
+        openWizardDialog(undefined, 1);
+      }
+    });
+  }
 }
 
 export function openSettingsHubDialog(): void {
@@ -446,7 +494,14 @@ export function bindModalInteractions(ctx: {
   const card = document.querySelector<HTMLElement>("#modal-card");
   if (!card) return;
 
-  const bindCard = (host: HTMLElement) => host.addEventListener("click", async (event) => {
+  const bindCard = (host: HTMLElement) => {
+  host.addEventListener("toggle", (event) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.matches?.("[data-wizard-advanced]")) {
+      state.providerWizardAdvanced = (target as HTMLDetailsElement).open;
+    }
+  }, true);
+  host.addEventListener("click", async (event) => {
     try {
       const target = event.target as HTMLElement;
     if (target.closest("[data-close-modal]") || target.closest("[data-wizard-close]")) {
@@ -557,6 +612,7 @@ export function bindModalInteractions(ctx: {
     }
     const wizardPreset = target.closest<HTMLElement>("[data-wizard-preset]")?.dataset.wizardPreset;
     if (wizardPreset) {
+      state.providerWizardAdvanced = false;
       openWizardDialog(wizardPreset);
       return;
     }
@@ -655,7 +711,7 @@ export function bindModalInteractions(ctx: {
       return;
     }
     if (action === "bug-report-copy") {
-      const markdown = card.querySelector<HTMLElement>("pre.bug-report-preview")?.dataset.markdown ?? "";
+      const markdown = host.querySelector<HTMLElement>("pre.bug-report-preview")?.dataset.markdown ?? "";
       if (markdown) {
         try {
           await navigator.clipboard?.writeText(markdown);
@@ -709,16 +765,99 @@ export function bindModalInteractions(ctx: {
       openSettingsHubDialog();
       return;
     }
+    const wizardBack = target.closest<HTMLElement>("[data-wizard-back]");
+    if (wizardBack) {
+      openWizardDialog(undefined, 1);
+      return;
+    }
+    const wizardCustom = target.closest<HTMLElement>("[data-wizard-custom]");
+    if (wizardCustom) {
+      state.providerWizardAdvanced = true;
+      openWizardDialog("custom", 2);
+      return;
+    }
+    const connectBtn = target.closest<HTMLElement>("[data-wizard-connect]");
+    if (connectBtn) {
+      if (connectBtn.getAttribute("aria-busy") === "true") return;
+      const pid = connectBtn.dataset.providerId
+        || connectBtn.closest<HTMLElement>(".provider-wizard")?.dataset.providerId
+        || state.providerWizardSelected;
+      if (!pid) return;
+      connectBtn.setAttribute("aria-busy", "true");
+      if (connectBtn instanceof HTMLButtonElement) connectBtn.disabled = true;
+      const apiKey = (
+        host.querySelector<HTMLInputElement>("[data-wizard-connect-key]")?.value
+        || host.querySelector<HTMLInputElement>("[data-wizard-new-key-secret]")?.value
+        || ""
+      ).trim();
+      const details = host.querySelector<HTMLDetailsElement>("[data-wizard-advanced]");
+      if (details) state.providerWizardAdvanced = details.open;
+      const baseUrl = host.querySelector<HTMLInputElement>("[data-wizard-base-url]")?.value.trim() ?? "";
+      const wire = host.querySelector<HTMLSelectElement>("[data-wizard-wire]")?.value.trim() ?? "";
+      const apiKeyEnv = host.querySelector<HTMLInputElement>("[data-wizard-api-key-env]")?.value.trim() ?? "";
+      const models = (host.querySelector<HTMLInputElement>("[data-wizard-models]")?.value ?? "")
+        .split(",")
+        .map((model) => model.trim())
+        .filter(Boolean);
+      const body: Record<string, unknown> = { id: pid, test: true };
+      if (apiKey) body.api_key = apiKey;
+      if (baseUrl) body.base_url = baseUrl;
+      if (wire) body.wire = wire;
+      if (apiKeyEnv) body.api_key_env = apiKeyEnv;
+      if (models.length > 0) body.chat_models = models;
+      let res: Json;
+      try {
+        res = await apiPost<Json>("/api/v1/providers/connect", body);
+      } catch (error) {
+        state.providerConnectTest = {
+          ok: false,
+          skipped: false,
+          status: null,
+          latency_ms: 0,
+          models_count: 0,
+          error: String(error),
+          requestError: true,
+        };
+        state.providerWizardSelected = pid;
+        state.providerWizardStep = 2;
+        if (wizardIsVisible()) openWizardDialog(pid, 2);
+        ctx.toast(String(error));
+        return;
+      }
+      state.providerConnectTest = (res.test ?? null) as Json | null;
+      state.providerWizardSelected = pid;
+      state.providerWizardStep = 2;
+      await refreshCatalog();
+      await loadProvidersManage();
+      if (wizardIsVisible()) openWizardDialog(pid, 2);
+      ctx.toast(
+        res.test?.ok
+          ? t("wizard.toastConnected", { provider: pid })
+          : t("wizard.toastConnectFailed", { provider: pid }),
+      );
+      return;
+    }
     if (target.closest("[data-wizard-add-key]")) {
-      const pid = target.closest<HTMLElement>("[data-wizard-add-key]")?.dataset.providerId || card.querySelector<HTMLInputElement>("[data-wizard-provider-name]")?.value.trim() || "custom";
-      const name = card.querySelector<HTMLInputElement>("[data-wizard-new-key-name]")?.value.trim() || "key";
-      const secret = card.querySelector<HTMLInputElement>("[data-wizard-new-key-secret]")?.value.trim() || "";
-      const priority = Number(card.querySelector<HTMLInputElement>("[data-wizard-new-key-priority]")?.value ?? 1);
-      const weight = Number(card.querySelector<HTMLInputElement>("[data-wizard-new-key-weight]")?.value ?? 1);
-      if (!secret) { ctx.toast("Enter an API key"); return; }
+      const pid = target.closest<HTMLElement>("[data-wizard-add-key]")?.dataset.providerId || host.querySelector<HTMLInputElement>("[data-wizard-provider-name]")?.value.trim() || "custom";
+      const name = host.querySelector<HTMLInputElement>("[data-wizard-new-key-name]")?.value.trim() || "key";
+      const secret = host.querySelector<HTMLInputElement>("[data-wizard-new-key-secret]")?.value.trim() || "";
+      const priority = Number(host.querySelector<HTMLInputElement>("[data-wizard-new-key-priority]")?.value ?? 1);
+      const weight = Number(host.querySelector<HTMLInputElement>("[data-wizard-new-key-weight]")?.value ?? 1);
+      if (!secret) { ctx.toast(t("wizard.enterKey")); return; }
       await apiPost(`/api/v1/providers/${encodeURIComponent(pid)}/keys`, { name, api_key: secret, priority, weight, enabled: true });
       await loadProvidersManage();
       openWizardDialog(pid);
+      return;
+    }
+    const toggleKeyBtn = target.closest<HTMLElement>("[data-wizard-toggle-key]");
+    if (toggleKeyBtn) {
+      const pid = toggleKeyBtn.dataset.providerId ?? "";
+      const kid = toggleKeyBtn.dataset.keyId ?? "";
+      if (!pid || !kid) return;
+      const enabled = toggleKeyBtn.dataset.keyEnabled === "1";
+      await apiPatch(`/api/v1/providers/${encodeURIComponent(pid)}/keys/${encodeURIComponent(kid)}`, { enabled: !enabled });
+      await loadProvidersManage();
+      if (wizardIsVisible()) openWizardDialog(pid, 2);
       return;
     }
     const testKeyBtn = target.closest<HTMLElement>("[data-wizard-test-key]");
@@ -747,30 +886,40 @@ export function bindModalInteractions(ctx: {
       return;
     }
     if (target.closest("[data-wizard-discover]")) {
-      const pid = card.querySelector<HTMLInputElement>("[data-wizard-provider-name]")?.value.trim() || card.querySelector<HTMLElement>(".provider-wizard")?.dataset.providerId || "";
-      const base_url = card.querySelector<HTMLInputElement>("[data-wizard-base-url]")?.value.trim() || undefined;
-      const api_key = card.querySelector<HTMLInputElement>("[data-wizard-new-key-secret]")?.value.trim() || undefined;
+      const pid = host.querySelector<HTMLInputElement>("[data-wizard-provider-name]")?.value.trim() || host.querySelector<HTMLElement>(".provider-wizard")?.dataset.providerId || "";
+      const base_url = host.querySelector<HTMLInputElement>("[data-wizard-base-url]")?.value.trim() || undefined;
+      const api_key = (
+        host.querySelector<HTMLInputElement>("[data-wizard-new-key-secret]")?.value
+        || host.querySelector<HTMLInputElement>("[data-wizard-connect-key]")?.value
+        || ""
+      ).trim() || undefined;
       const res = await apiPost<Json>(`/api/v1/providers/${encodeURIComponent(pid)}/discover`, { base_url, api_key });
       const discovered = Array.isArray(res.models) ? res.models.map(String) : [];
-      const modelsInput = card.querySelector<HTMLInputElement>("[data-wizard-models]");
+      const modelsInput = host.querySelector<HTMLInputElement>("[data-wizard-models]");
       if (modelsInput && discovered.length > 0) modelsInput.value = discovered.join(", ");
-      ctx.toast(`Discovered ${discovered.length} models`);
+      ctx.toast(t("wizard.discovered", { count: discovered.length }));
       return;
     }
     if (target.closest("[data-wizard-save]")) {
-      const pid = card.querySelector<HTMLInputElement>("[data-wizard-provider-name]")?.value.trim() || "custom";
-      const base_url = card.querySelector<HTMLInputElement>("[data-wizard-base-url]")?.value.trim() || "";
-      const wire = card.querySelector<HTMLSelectElement>("[data-wizard-wire]")?.value || "openai_chat";
-      const api_key_env = card.querySelector<HTMLInputElement>("[data-wizard-api-key-env]")?.value.trim() || null;
-      const chat_models = (card.querySelector<HTMLInputElement>("[data-wizard-models]")?.value ?? "")
+      const pid = host.querySelector<HTMLInputElement>("[data-wizard-provider-name]")?.value.trim() || "custom";
+      const base_url = host.querySelector<HTMLInputElement>("[data-wizard-base-url]")?.value.trim() || "";
+      const wire = host.querySelector<HTMLSelectElement>("[data-wizard-wire]")?.value || "openai_chat";
+      const api_key_env = host.querySelector<HTMLInputElement>("[data-wizard-api-key-env]")?.value.trim() || null;
+      const chat_models = (host.querySelector<HTMLInputElement>("[data-wizard-models]")?.value ?? "")
         .split(",")
         .map((m) => m.trim())
         .filter(Boolean);
-      const rotation = card.querySelector<HTMLSelectElement>("[data-wizard-rotation]")?.value || "round_robin";
-      const cooldown_base_secs = Number(card.querySelector<HTMLInputElement>("[data-wizard-cooldown]")?.value ?? 60);
-      const scopeVal = card.querySelector<HTMLInputElement>("[data-wizard-scope]:checked")?.value;
-      const newSecret = card.querySelector<HTMLInputElement>("[data-wizard-new-key-secret]")?.value.trim();
-      const newKeyName = card.querySelector<HTMLInputElement>("[data-wizard-new-key-name]")?.value.trim() || "primary";
+      const rotation = host.querySelector<HTMLSelectElement>("[data-wizard-rotation]")?.value || "round_robin";
+      const cooldown_base_secs = Number(host.querySelector<HTMLInputElement>("[data-wizard-cooldown]")?.value ?? 60);
+      const scopeVal = host.querySelector<HTMLInputElement>("[data-wizard-scope]:checked")?.value;
+      const newSecret = (
+        host.querySelector<HTMLInputElement>("[data-wizard-new-key-secret]")?.value
+        || host.querySelector<HTMLInputElement>("[data-wizard-connect-key]")?.value
+        || ""
+      ).trim();
+      const newKeyName = host.querySelector<HTMLInputElement>("[data-wizard-new-key-name]")?.value.trim() || "primary";
+      const newPriority = Number(host.querySelector<HTMLInputElement>("[data-wizard-new-key-priority]")?.value ?? 1);
+      const newWeight = Number(host.querySelector<HTMLInputElement>("[data-wizard-new-key-weight]")?.value ?? 1);
       await apiPost("/api/v1/providers/manage", {
         id: pid,
         base_url,
@@ -780,7 +929,7 @@ export function bindModalInteractions(ctx: {
         rotation,
         cooldown_base_secs,
         workspace_cwd: scopeVal === "workspace" ? state.cwd : null,
-        keys: newSecret ? [{ id: "key-1", name: newKeyName, api_key: newSecret, enabled: true, priority: 1, weight: 1 }] : undefined,
+        keys: newSecret ? [{ id: "key-1", name: newKeyName, api_key: newSecret, enabled: true, priority: newPriority, weight: newWeight }] : undefined,
       });
       await refreshCatalog();
       if (chat_models.length > 0) {
@@ -797,6 +946,7 @@ export function bindModalInteractions(ctx: {
       ctx.toast(String(error));
     }
   });
+  };
 
   const bindCardSubmit = (host: HTMLElement) => host.addEventListener("submit", async (event) => {
     const form = event.target as HTMLFormElement;

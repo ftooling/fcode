@@ -85,9 +85,15 @@ function renderModalCard(
   card.innerHTML = html;
   wireModalCloseButtons(card, onClose);
   if (autoFocus) {
-    card.querySelector<HTMLElement>(
-      "input, textarea, select, [data-settings], [data-wizard-preset], button:not([data-close-modal]), button",
-    )?.focus();
+    const candidates = [
+      ...card.querySelectorAll<HTMLElement>(
+        "[data-provider-catalog-search], [data-wizard-connect-key], [data-wizard-connect], input:not([disabled]), textarea, select, [data-wizard-preset], [data-settings], button:not([data-close-modal])",
+      ),
+    ].filter((element) => element.getClientRects().length > 0 && !element.closest("details:not([open])"));
+    const preferred = candidates.find((element) =>
+      element.matches("[data-provider-catalog-search], [data-wizard-connect-key], input, textarea, select, [data-wizard-connect], [data-settings], [data-wizard-preset]"),
+    ) ?? candidates.find((element) => element.matches("button:not([data-close-modal])"));
+    preferred?.focus();
   }
 }
 
@@ -121,7 +127,7 @@ export function showModal(html: string, wide = false): void {
  */
 function stableFocusSelector(node: Element | null): string | null {
   if (!(node instanceof HTMLElement)) return null;
-  for (const attr of ["data-setting", "data-settings", "data-action", "data-tab", "data-set-locale"]) {
+  for (const attr of ["data-setting", "data-settings", "data-action", "data-tab", "data-set-locale", "data-wizard-preset", "data-wizard-back", "data-wizard-connect", "data-wizard-custom"]) {
     const value = node.getAttribute(attr);
     if (value) {
       const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');

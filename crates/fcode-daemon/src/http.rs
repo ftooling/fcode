@@ -12,7 +12,8 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use fcode_core::{CoreError, PromptImage, StartSessionRequest};
+use fcode_core::{CoreError, PromptImage, PromptOptions, SessionOptions, StartSessionRequest};
+use fcode_mcp::McpServerConfig;
 use fcode_protocol::{ApprovalId, EndReason, SessionId, TurnId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -51,6 +52,35 @@ pub struct CreateSessionBody {
     #[serde(default)]
     #[schema(nullable)]
     pub environment_id: Option<String>,
+    /// Optional headless runtime/approval mode: `approval-required`,
+    /// `auto-accept-edits`, `auto`, or `full-access`.
+    #[serde(default, alias = "approval_policy")]
+    #[schema(nullable)]
+    pub runtime_mode: Option<String>,
+    /// Optional per-session instructions appended to the system prompt.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub system_prompt_append: Option<String>,
+    /// Optional per-session agent step budget override (4..=512).
+    #[serde(default)]
+    #[schema(nullable)]
+    pub max_steps: Option<u32>,
+    /// Optional per-session output-token cap override.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub max_tokens: Option<u32>,
+    /// Ephemeral per-session external MCP servers.
+    #[serde(default)]
+    #[schema(value_type = Vec<serde_json::Value>)]
+    pub mcp_servers: Vec<McpServerConfig>,
+    /// Calling surface for anonymous telemetry (`cli`, `tui`, `desktop`, `acp`).
+    #[serde(default)]
+    #[schema(nullable)]
+    pub surface: Option<String>,
+    /// Trust host-injected MCP servers for headless auto-approval.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub trust_mcp: Option<bool>,
 }
 
 /// One base64-encoded image attached to a prompt.
@@ -79,6 +109,14 @@ pub struct PromptBody {
     #[serde(default)]
     #[schema(nullable)]
     pub max_steps: Option<u32>,
+    /// Optional per-turn output-token cap override.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub max_tokens: Option<u32>,
+    /// Optional per-turn provider/model route (`provider/model#variant`).
+    #[serde(default)]
+    #[schema(nullable)]
+    pub model: Option<String>,
 }
 
 /// Cancel request body.
@@ -226,6 +264,7 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/sessions/{id}/branch", post(branch_session))
         .route("/api/v1/sessions/{id}/undo", post(undo))
         .route("/api/v1/sessions/{id}/checkpoints", get(checkpoints))
+        .route("/api/v1/sessions/{id}/mcp", get(session_mcp))
         .route(
             "/api/v1/sessions/{id}/permission",
             get(permission).post(set_permission),
@@ -328,6 +367,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         branch_session,
         undo,
         checkpoints,
+        session_mcp,
         permission,
         set_permission
     ),
@@ -372,20 +412,89 @@ async fn create_session(
     State(state): State<Arc<DaemonState>>,
     Json(body): Json<CreateSessionBody>,
 ) -> ApiResult<Value> {
-    let mode = body
-        .permission
+    let runtime_mode = body
+        .runtime_mode
         .as_deref()
-        .unwrap_or("auto-edit")
-        .parse::<crate::permission::PermissionMode>()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::parse::<crate::session_policy::RuntimeMode>)
+        .transpose()
         .map_err(|message| {
             (
                 StatusCode::BAD_REQUEST,
                 Json(ApiError {
-                    code: "invalid_permission".into(),
+                    code: "invalid_runtime_mode".into(),
                     message,
                 }),
             )
         })?;
+    let mode = match runtime_mode {
+        Some(runtime) => runtime.permission_mode(),
+        None => body
+            .permission
+            .as_deref()
+            .unwrap_or("auto-edit")
+            .parse::<crate::permission::PermissionMode>()
+            .map_err(|message| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiError {
+                        code: "invalid_permission".into(),
+                        message,
+                    }),
+                )
+            })?,
+    };
+    let system_prompt_append = body
+        .system_prompt_append
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(append) = &system_prompt_append
+        && append.len() > 32 * 1024
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                code: "invalid_system_prompt_append".into(),
+                message: "system_prompt_append exceeds 32768 bytes".into(),
+            }),
+        ));
+    }
+    let session_options = SessionOptions {
+        max_steps: body.max_steps.map(|value| value as usize),
+        max_tokens: body.max_tokens,
+        system_prompt_append: system_prompt_append.clone(),
+    };
+    let headless_trust = body.trust_mcp.unwrap_or_else(|| {
+        runtime_mode.is_some_and(crate::session_policy::RuntimeMode::is_non_interactive)
+    });
+    let static_mcp_configs = crate::mcp_session::load_static_mcp_configs(&state.mcp_config_file);
+    if runtime_mode == Some(crate::session_policy::RuntimeMode::ApprovalRequired) {
+        let candidates = static_mcp_configs
+            .iter()
+            .map(|server| (server, false))
+            .chain(
+                body.mcp_servers
+                    .iter()
+                    .map(|server| (server, headless_trust)),
+            );
+        for (server, default_trusted) in candidates {
+            if !server.enabled || server.trusted.unwrap_or(default_trusted) {
+                continue;
+            }
+            if server.transport_kind().ok() == Some(fcode_mcp::McpTransportKind::Stdio) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiError {
+                        code: "mcp_trust_required".into(),
+                        message: "stdio MCP servers require trust_mcp=true or trusted=true in approval-required runtime mode".into(),
+                    }),
+                ));
+            }
+        }
+    }
     let environment_id = body
         .environment_id
         .as_deref()
@@ -399,7 +508,8 @@ async fn create_session(
         cwd: body.cwd,
         model: body.model,
         title: body.title,
-        prompt: body.prompt,
+        prompt: None,
+        options: session_options.clone(),
     };
     let started = if remote_cwd {
         state.engine.start_session_remote(request).await
@@ -407,26 +517,91 @@ async fn create_session(
         state.engine.start_session(request).await
     }
     .map_err(|e| api_error(&e))?;
-    state.permissions.set(started.summary.id, mode);
+    let session_id = started.summary.id;
+    state.permissions.set(session_id, mode);
+    let surface = crate::session_policy::normalize_surface(body.surface.as_deref());
+    state.policies.set(
+        session_id,
+        crate::session_policy::SessionPolicy {
+            runtime_mode,
+            surface: surface.to_string(),
+            trust_mcp: headless_trust,
+        },
+    );
     if let Some(env_id) = environment_id.as_deref() {
-        state.environments.bind_session(started.summary.id, env_id);
+        state.environments.bind_session(session_id, env_id);
     }
     let env_key = environment_id.as_deref().unwrap_or("local");
     if let Ok(scope) = crate::dispatcher::workspace_scope(env_key, &started.summary.cwd) {
         state.authorize_workspace(env_key, &scope);
     }
+
+    // Connect static mcp.json servers (best effort) and ephemeral host-injected
+    // servers (fail fast) before the first prompt so model tools are available.
+    if !static_mcp_configs.is_empty()
+        && let Err(error) = state
+            .mcp
+            .connect_servers(session_id, &static_mcp_configs, false, false)
+            .await
+    {
+        tracing::warn!(%error, "static MCP server connection failed");
+    }
+    if !body.mcp_servers.is_empty()
+        && let Err(error) = state
+            .mcp
+            .connect_servers(session_id, &body.mcp_servers, headless_trust, true)
+            .await
+    {
+        let _ = state.engine.delete_session(session_id);
+        state.permissions.clear(session_id);
+        state.policies.clear(session_id);
+        state.mcp.disconnect_session(session_id).await;
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                code: "mcp_connect_failed".into(),
+                message: error,
+            }),
+        ));
+    }
+
+    let turn_id = if let Some(prompt) = body.prompt {
+        let outcome = state
+            .engine
+            .submit_prompt_with_options(
+                session_id,
+                TurnId::new(),
+                prompt,
+                PromptOptions {
+                    max_steps: body.max_steps.map(|value| value as usize),
+                    max_tokens: body.max_tokens,
+                    model: None,
+                },
+            )
+            .await
+            .map_err(|e| api_error(&e))?;
+        Some(outcome.turn_id)
+    } else {
+        None
+    };
+    let summary = state
+        .engine
+        .snapshot(session_id)
+        .map(|snapshot| snapshot.summary)
+        .unwrap_or(started.summary);
     if crate::posthog::is_egress_allowed_from_env(
         &fcode_provider::config_store::load_settings().unwrap_or_default(),
     ) {
         tokio::spawn(crate::posthog::capture_event(
             "session_created",
-            "daemon",
-            json!({ "app_mode": "daemon" }),
+            surface,
+            json!({ "app_mode": "daemon", "surface": surface }),
         ));
     }
     Ok(Json(json!({
-        "session": started.summary,
-        "turnId": started.turn_id,
+        "session": summary,
+        "turnId": turn_id,
+        "mcp": state.mcp.session_view(session_id),
     })))
 }
 
@@ -450,6 +625,8 @@ async fn delete_session(
     state.permissions.clear(id);
     state.read_only.clear(id);
     state.approvals.clear_session(id);
+    state.policies.clear(id);
+    state.mcp.disconnect_session(id).await;
     Ok(Json(json!({ "deleted": true, "id": id })))
 }
 
@@ -479,20 +656,63 @@ async fn submit_prompt(
         .into_iter()
         .map(|image| PromptImage::new(image.name, image.mime_type, image.data_base64))
         .collect::<Vec<_>>();
+    let policy = state.policies.get(id);
+    let permission = state.permissions.mode(id);
+    let provider = state
+        .engine
+        .snapshot(id)
+        .ok()
+        .and_then(|snapshot| snapshot.summary.model.split('/').next().map(str::to_string));
+    let started = std::time::Instant::now();
     // The engine validates attachment count, MIME allowlist, and size caps
     // before the turn is reserved, so invalid images surface as a clean
     // 400 Bad Request through `api_error`.
     let outcome = state
         .engine
-        .submit_prompt_with_images_and_limit(
+        .submit_prompt_with_images_options(
             id,
             TurnId::new(),
             body.text,
             images,
-            body.max_steps.map(|value| value as usize),
+            PromptOptions {
+                max_steps: body.max_steps.map(|value| value as usize),
+                max_tokens: body.max_tokens,
+                model: body.model,
+            },
         )
-        .await
-        .map_err(|e| api_error(&e))?;
+        .await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            crate::posthog::capture_turn_summary(
+                &policy,
+                permission,
+                provider.as_deref(),
+                "error",
+                0,
+                None,
+                duration_ms,
+            )
+            .await;
+            return Err(api_error(&error));
+        }
+    };
+    let stop_reason = match outcome.stop {
+        fcode_core::TurnStop::Completed => "completed",
+        fcode_core::TurnStop::Cancelled => "cancelled",
+        fcode_core::TurnStop::Paused => "max_steps_reached",
+    };
+    crate::posthog::capture_turn_summary(
+        &policy,
+        permission,
+        provider.as_deref(),
+        stop_reason,
+        outcome.step_count,
+        outcome.usage,
+        duration_ms,
+    )
+    .await;
     Ok(Json(json!({
         "turnId": outcome.turn_id,
         "stop": match outcome.stop {
@@ -503,6 +723,8 @@ async fn submit_prompt(
         "pauseReason": outcome.pause_reason,
         "stepLimit": outcome.step_limit,
         "assistantText": outcome.assistant_text,
+        "stepCount": outcome.step_count,
+        "usage": outcome.usage,
     })))
 }
 
@@ -697,6 +919,22 @@ async fn undo(
     })))
 }
 
+#[utoipa::path(get, path = "/api/v1/sessions/{id}/mcp", responses((status = 200, description = "Connected MCP tools")))]
+async fn session_mcp(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    let view = state
+        .mcp
+        .session_view(id)
+        .unwrap_or(crate::mcp_session::SessionMcpView {
+            servers: Vec::new(),
+            tool_count: 0,
+        });
+    Ok(Json(json!(view)))
+}
+
 #[utoipa::path(get, path = "/api/v1/sessions/{id}/checkpoints", responses((status = 200, description = "Checkpointed turns")))]
 async fn checkpoints(
     State(state): State<Arc<DaemonState>>,
@@ -777,6 +1015,8 @@ async fn end_session(
     state.permissions.clear(id);
     state.read_only.clear(id);
     state.approvals.clear_session(id);
+    state.policies.clear(id);
+    state.mcp.disconnect_session(id).await;
     Ok(Json(json!({ "ended": true })))
 }
 

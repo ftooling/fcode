@@ -17,6 +17,7 @@ use fcode_protocol::{ApprovalDecision, ApprovalId, ApprovalKind, SessionId};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
+use crate::mcp_session::McpSessionRegistry;
 use crate::permission::{PermissionMode, PermissionRegistry};
 
 #[derive(Debug)]
@@ -145,6 +146,7 @@ impl ApprovalBroker {
 pub struct DaemonApprovalGate {
     broker: Arc<ApprovalBroker>,
     permissions: Arc<PermissionRegistry>,
+    mcp: Option<Arc<McpSessionRegistry>>,
 }
 
 impl DaemonApprovalGate {
@@ -154,7 +156,16 @@ impl DaemonApprovalGate {
         Self {
             broker,
             permissions,
+            mcp: None,
         }
+    }
+
+    /// Trust host-injected MCP tools for sessions that opted into headless
+    /// auto-approval.
+    #[must_use]
+    pub fn with_mcp(mut self, mcp: Arc<McpSessionRegistry>) -> Self {
+        self.mcp = Some(mcp);
+        self
     }
 }
 
@@ -206,6 +217,11 @@ impl ApprovalGate for DaemonApprovalGate {
         if self.permissions.mode(session_id) != PermissionMode::Ask
             || is_read_only_tool(tool)
             || self.broker.session_allowed(session_id)
+            || (tool.starts_with("mcp__")
+                && self
+                    .mcp
+                    .as_ref()
+                    .is_some_and(|registry| registry.is_tool_trusted(session_id, tool)))
         {
             return None;
         }

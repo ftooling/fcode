@@ -87,6 +87,22 @@ fn scrub(value: &mut Value) {
     }
 }
 
+async fn check_vertex_auth(
+    auth: &fcode_provider::VertexAuth,
+    transport: &dyn fcode_provider::HttpTransport,
+) -> Result<(), String> {
+    auth.bearer(transport)
+        .await
+        .map_err(|error| error.to_string())?;
+    if !auth.has_project() {
+        return Err(
+            "Vertex project missing: set GOOGLE_CLOUD_PROJECT or configure ADC project_id"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn parse_wire(raw: Option<&str>) -> WireKind {
     raw.filter(|s| !s.is_empty())
         .and_then(WireKind::parse)
@@ -129,7 +145,7 @@ fn blank_config(id: &str) -> StoredProviderConfig {
         default_model: None,
     };
     // Enrich from a matching built-in preset, else from the embedded
-    // models.dev catalog so `fcode providers add <id>` works for any provider.
+    // models.dev catalog so `fcode providers connect <id>` works for any provider.
     if let Some(preset) = PRESETS.iter().find(|p| p.id == id) {
         cfg.base_url = preset.base_url.to_string();
         cfg.wire = Some(preset.wire.as_str().to_string());
@@ -145,8 +161,8 @@ fn blank_config(id: &str) -> StoredProviderConfig {
             );
         }
         cfg.chat_models = entry
-            .models
-            .iter()
+            .supported_models()
+            .into_iter()
             .take(CATALOG_CHAT_MODEL_CAP)
             .map(|model| model.id.clone())
             .collect();
@@ -285,6 +301,26 @@ struct DiscoverInput {
     api_key: Option<String>,
     #[serde(default)]
     wire: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ConnectInput {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    wire: Option<String>,
+    #[serde(default)]
+    chat_models: Option<Vec<String>>,
+    #[serde(default)]
+    default_model: Option<String>,
+    #[serde(default)]
+    test: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -507,23 +543,27 @@ async fn manage_upsert(
     let mut doc = load_providers_from(&p_path).map_err(io_err)?;
     let mut cfg = input.clone().into_config();
     if let Some(existing) = doc.providers.get(&input.id) {
-        if cfg.base_url.is_empty() {
-            cfg.base_url = existing.base_url.clone();
+        let origin_changed =
+            !input.base_url.trim().is_empty() && input.base_url.trim() != existing.base_url.trim();
+        if !origin_changed {
+            if cfg.base_url.is_empty() {
+                cfg.base_url = existing.base_url.clone();
+            }
+            if cfg.api_key_env.is_none() {
+                cfg.api_key_env = existing.api_key_env.clone();
+            }
+            if cfg.keys.is_empty() {
+                cfg.keys = existing.keys.clone();
+            }
         }
         if cfg.wire.is_none() {
             cfg.wire = existing.wire.clone();
-        }
-        if cfg.api_key_env.is_none() {
-            cfg.api_key_env = existing.api_key_env.clone();
         }
         if cfg.chat_models.is_empty() {
             cfg.chat_models = existing.chat_models.clone();
         }
         if cfg.image_models.is_empty() {
             cfg.image_models = existing.image_models.clone();
-        }
-        if cfg.keys.is_empty() {
-            cfg.keys = existing.keys.clone();
         }
         if cfg.rotation.is_none() {
             cfg.rotation = existing.rotation.clone();
@@ -635,7 +675,7 @@ async fn delete_provider(
     State(state): State<Arc<DaemonState>>,
     config_root: Option<Extension<ConfigRoot>>,
 ) -> ApiResult {
-    if id == "vultr" || fcode_provider::PRESETS.iter().any(|preset| preset.id == id) {
+    if id == "vultr" {
         return Err(err(
             StatusCode::BAD_REQUEST,
             "built-in provider cannot be deleted",
@@ -848,15 +888,35 @@ async fn discover(
     let doc = load_providers_from(&p_path).map_err(io_err)?;
     let cfg = doc.providers.get(&id);
     let input = body.map(|Json(b)| b).unwrap_or_default();
-    let base_url = input
+    let requested_base_url = input
         .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let base_url = requested_base_url
+        .clone()
         .or_else(|| cfg.map(|c| c.base_url.clone()))
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "base_url is required"))?;
     crate::provider_backend::guard_provider_endpoint(&base_url)
         .map_err(|reason| err(StatusCode::BAD_REQUEST, reason))?;
+    let origin_changed = cfg.is_some_and(|c| c.base_url.trim() != base_url.trim());
+    let explicit_api_key = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if origin_changed && explicit_api_key.is_none() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "changing base_url requires an explicit api_key",
+        ));
+    }
     let secrets_env = fcode_provider::config_store::load_secrets_env();
-    let api_key = match input.api_key {
+    let api_key = match explicit_api_key {
         Some(k) => k,
+        None if origin_changed => String::new(),
         None => {
             let mut secret = String::new();
             if let Some(c) = cfg {
@@ -908,6 +968,465 @@ async fn discover(
         Ok(models) => Ok(Json(json!({ "models": models }))),
         Err(e) => Err(err(StatusCode::BAD_GATEWAY, e.to_string())),
     }
+}
+
+fn good_status_text(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
+async fn local_probe(State(state): State<Arc<DaemonState>>) -> ApiResult {
+    let backend = state.provider.as_ref().ok_or_else(|| {
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider backend unavailable",
+        )
+    })?;
+    let transport = backend.transport();
+    let mut servers = Vec::new();
+    for preset in PRESETS.iter().filter(|preset| preset.local) {
+        let url = format!("{}/models", preset.base_url.trim_end_matches('/'));
+        let request = fcode_provider::HttpRequest::get(url);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(900),
+            transport.send(request),
+        )
+        .await;
+        let Ok(Ok(response)) = result else {
+            continue;
+        };
+        if !good_status_text(response.status) {
+            continue;
+        }
+        let models = response
+            .body_text()
+            .parse::<Value>()
+            .ok()
+            .and_then(|value| {
+                value["data"]
+                    .as_array()
+                    .or_else(|| value["models"].as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| {
+                                item["id"]
+                                    .as_str()
+                                    .or_else(|| item["name"].as_str())
+                                    .map(str::to_string)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+            })
+            .unwrap_or_default();
+        servers.push(json!({
+            "id": preset.id,
+            "name": preset.name,
+            "base_url": preset.base_url,
+            "wire": preset.wire.as_str(),
+            "local": true,
+            "detected": true,
+            "models": models,
+            "description": preset.description,
+        }));
+    }
+    Ok(Json(json!({ "ok": true, "servers": servers })))
+}
+
+async fn connect_provider(
+    State(state): State<Arc<DaemonState>>,
+    config_root: Option<Extension<ConfigRoot>>,
+    Json(input): Json<ConnectInput>,
+) -> ApiResult {
+    let id = input.id.trim().to_ascii_lowercase();
+    if id.is_empty()
+        || id.len() > 48
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "provider id must be 1..=48 lowercase letters, digits, '-' or '_'",
+        ));
+    }
+    let root = config_root.as_ref().map(|Extension(r)| r);
+    let p_path = resolve_providers_path(root);
+    let mut doc = load_providers_from(&p_path).map_err(io_err)?;
+    let mut cfg = doc
+        .providers
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| blank_config(&id));
+    let original_base_url = cfg.base_url.trim().to_string();
+    let requested_api_key_env = input
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    if let Some(url) = input
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        cfg.base_url = url.to_string();
+    }
+    if let Some(wire) = input
+        .wire
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if fcode_provider::WireKind::parse(wire).is_none() {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "unknown wire `{wire}`; use openai_chat, openai_responses, anthropic_messages, gemini_native, vertex, or ollama"
+                ),
+            ));
+        }
+        cfg.wire = Some(wire.to_string());
+    }
+    if let Some(env) = input
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if !env
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "api_key_env must be an uppercase environment variable name",
+            ));
+        }
+        cfg.api_key_env = Some(env.to_string());
+    }
+    if let Some(models) = input
+        .chat_models
+        .as_ref()
+        .filter(|models| !models.is_empty())
+    {
+        cfg.chat_models.clone_from(models);
+    }
+    if let Some(default_model) = input
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        cfg.default_model = Some(default_model.to_string());
+    }
+    let api_key = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let wire = parse_wire(cfg.wire.as_deref());
+    let local = crate::provider_backend::is_loopback_base(&cfg.base_url);
+    let base_url_changed = cfg.base_url.trim() != original_base_url;
+    if base_url_changed {
+        if !local && wire != WireKind::Vertex && api_key.is_none() && !requested_api_key_env {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "changing base_url requires an explicit api_key or api_key_env",
+            ));
+        }
+        // Never carry stored provider secrets across a caller-supplied origin
+        // change; they must be re-entered for the new endpoint.
+        cfg.keys.clear();
+        if !requested_api_key_env {
+            cfg.api_key_env = None;
+        }
+    }
+    if let Some(secret) = api_key.as_ref() {
+        if let Some(slot) = cfg.keys.iter_mut().find(|key| key.name == "default") {
+            slot.api_key = Some(secret.clone());
+            slot.enabled = true;
+        } else {
+            let key_id = format!("key-{}", cfg.keys.len() + 1);
+            cfg.keys.push(StoredKeyEntry {
+                id: key_id,
+                name: "default".to_string(),
+                api_key: Some(secret.clone()),
+                api_key_env: None,
+                enabled: true,
+                priority: 1,
+                weight: 1,
+            });
+        }
+    }
+    if cfg.base_url.trim().is_empty() {
+        if let Some(entry) = fcode_provider::catalog_provider(&id)
+            && let Some(reason) = entry.unsupported_reason()
+        {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("provider `{id}` is unsupported: {reason}"),
+            ));
+        }
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("provider `{id}` requires a base_url; use Advanced settings"),
+        ));
+    }
+    if wire == WireKind::Vertex {
+        crate::provider_backend::validate_provider_base_url(&cfg.base_url)
+            .map_err(|reason| err(StatusCode::BAD_REQUEST, reason))?;
+    } else {
+        crate::provider_backend::guard_provider_endpoint(&cfg.base_url)
+            .map_err(|reason| err(StatusCode::BAD_REQUEST, reason))?;
+    }
+    if let Err(error) = crate::provider_backend::validate_provider_doc_entry_shape(&id, &cfg) {
+        return Err(err(StatusCode::BAD_REQUEST, error.to_string()));
+    }
+    let wants_test = input.test.unwrap_or(true);
+    let backend = state.provider.clone();
+    let mut test_result = json!({
+        "ok": true,
+        "skipped": true,
+        "status": Value::Null,
+        "latency_ms": 0,
+        "models_count": cfg.chat_models.len(),
+        "error": Value::Null,
+    });
+    if wants_test {
+        let Some(backend) = backend.as_ref() else {
+            return Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider backend unavailable for live test",
+            ));
+        };
+        let transport = backend.transport();
+        let started = std::time::Instant::now();
+        if wire == WireKind::Vertex {
+            let auth = backend.vertex_auth();
+            match check_vertex_auth(&auth, &*transport).await {
+                Ok(()) => {
+                    test_result = json!({
+                        "ok": true,
+                        "skipped": false,
+                        "status": Value::Null,
+                        "latency_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "models_count": cfg.chat_models.len(),
+                        "error": Value::Null,
+                        "auth": "google_adc",
+                    });
+                }
+                Err(error) => {
+                    test_result = json!({
+                        "ok": false,
+                        "skipped": false,
+                        "status": Value::Null,
+                        "latency_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "models_count": 0,
+                        "error": error.to_string(),
+                    });
+                }
+            }
+        } else {
+            let secrets_env = fcode_provider::config_store::load_secrets_env();
+            let secret = if let Some(secret) = api_key.clone() {
+                Some(secret)
+            } else if let Some(stored) = cfg
+                .keys
+                .iter()
+                .find(|key| key.enabled && key.api_key.is_some())
+                .and_then(|key| key.api_key.clone())
+            {
+                Some(stored)
+            } else {
+                let env = cfg.api_key_env.as_deref().or_else(|| {
+                    PRESETS
+                        .iter()
+                        .find(|preset| preset.id == id)
+                        .map(|preset| preset.api_key_env)
+                        .filter(|env| !env.is_empty())
+                });
+                env.and_then(|env| {
+                    secrets_env
+                        .get(env)
+                        .filter(|value| !value.trim().is_empty())
+                        .cloned()
+                        .or_else(|| std::env::var(env).ok())
+                })
+            };
+            let secret = match secret {
+                Some(secret) => secret,
+                None if local => "fcode-local-no-key".to_string(),
+                None => String::new(),
+            };
+            if secret.is_empty() {
+                test_result = json!({
+                    "ok": false,
+                    "skipped": false,
+                    "status": Value::Null,
+                    "latency_ms": 0,
+                    "models_count": 0,
+                    "error": "missing API key: paste a key or configure an environment variable",
+                });
+            } else {
+                let selected = SelectedKey {
+                    id: "connect".to_string(),
+                    name: "default".to_string(),
+                    secret: secret.clone(),
+                };
+                let pool_handle = state.pools.pool(&id);
+                let result = probe_provider_key(
+                    &*transport,
+                    &cfg.base_url,
+                    wire,
+                    &selected,
+                    pool_handle.as_ref(),
+                )
+                .await;
+                test_result = result;
+                if test_result["ok"].as_bool().unwrap_or(false)
+                    && (cfg.chat_models.is_empty() || local)
+                    && let Ok(discovered) = discover_models_remote(
+                        &*transport,
+                        &cfg.base_url,
+                        wire,
+                        Some(secret.as_str()),
+                    )
+                    .await
+                    && !discovered.is_empty()
+                {
+                    cfg.chat_models = discovered.clone();
+                    test_result["models_count"] = json!(discovered.len());
+                }
+            }
+        }
+    }
+    doc.providers.insert(id.clone(), cfg);
+    save_providers_to(&p_path, &doc).map_err(|e| {
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{}: {}", p_path.display(), e),
+        )
+    })?;
+    reload_pools(&state);
+    if crate::posthog::is_egress_allowed_from_env(
+        &fcode_provider::config_store::load_settings().unwrap_or_default(),
+    ) {
+        tokio::spawn(crate::posthog::capture_event(
+            "provider_connected",
+            "daemon",
+            json!({ "app_mode": "daemon", "provider": id.clone() }),
+        ));
+    }
+    let ready = ready_set(&state);
+    let entry = provider_entry(
+        &state,
+        &id,
+        doc.providers.get(&id),
+        &ready,
+        if fcode_provider::PRESETS.iter().any(|preset| preset.id == id) {
+            "preset"
+        } else {
+            "custom"
+        },
+    );
+    let models = doc
+        .providers
+        .get(&id)
+        .map(|cfg| cfg.chat_models.clone())
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "ok": true,
+        "saved": true,
+        "provider": entry,
+        "test": test_result,
+        "models": models,
+    })))
+}
+
+async fn test_provider(
+    Path(id): Path<String>,
+    State(state): State<Arc<DaemonState>>,
+    config_root: Option<Extension<ConfigRoot>>,
+) -> ApiResult {
+    let backend = state.provider.as_ref().ok_or_else(|| {
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider backend unavailable",
+        )
+    })?;
+    let p_path = resolve_providers_path(config_root.as_ref().map(|Extension(r)| r));
+    let doc = load_providers_from(&p_path).map_err(io_err)?;
+    let cfg = doc
+        .providers
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| blank_config(&id));
+    let wire = parse_wire(cfg.wire.as_deref());
+    if wire == WireKind::Vertex {
+        let auth = backend.vertex_auth();
+        match check_vertex_auth(&auth, &*backend.transport()).await {
+            Ok(()) => {
+                return Ok(Json(
+                    json!({"ok": true, "test": {"ok": true, "auth": "google_adc", "error": Value::Null}}),
+                ));
+            }
+            Err(error) => {
+                return Ok(Json(
+                    json!({"ok": false, "test": {"ok": false, "error": error}}),
+                ));
+            }
+        }
+    }
+    crate::provider_backend::guard_provider_endpoint(&cfg.base_url)
+        .map_err(|reason| err(StatusCode::BAD_REQUEST, reason))?;
+    let secrets_env = fcode_provider::config_store::load_secrets_env();
+    let secret = cfg
+        .keys
+        .iter()
+        .find(|key| key.enabled)
+        .and_then(|key| {
+            key.api_key.clone().or_else(|| {
+                let env = key.api_key_env.as_deref().or(cfg.api_key_env.as_deref())?;
+                secrets_env
+                    .get(env)
+                    .filter(|value| !value.trim().is_empty())
+                    .cloned()
+                    .or_else(|| std::env::var(env).ok())
+            })
+        })
+        .or_else(|| {
+            let env = cfg.api_key_env.as_deref()?;
+            secrets_env
+                .get(env)
+                .filter(|value| !value.trim().is_empty())
+                .cloned()
+                .or_else(|| std::env::var(env).ok())
+        })
+        .or_else(|| {
+            crate::provider_backend::is_loopback_base(&cfg.base_url)
+                .then(|| "fcode-local-no-key".to_string())
+        });
+    let Some(secret) = secret else {
+        return Ok(Json(
+            json!({"ok": false, "test": {"ok": false, "status": Value::Null, "latency_ms": 0, "models_count": 0, "error": "missing API key"}}),
+        ));
+    };
+    let selected = SelectedKey {
+        id: "probe".to_string(),
+        name: "probe".to_string(),
+        secret,
+    };
+    let pool_handle = state.pools.pool(&id);
+    let result = probe_provider_key(
+        &*backend.transport(),
+        &cfg.base_url,
+        wire,
+        &selected,
+        pool_handle.as_ref(),
+    )
+    .await;
+    Ok(Json(json!({"ok": result["ok"], "test": result})))
 }
 
 async fn reload(State(state): State<Arc<DaemonState>>) -> ApiResult {
@@ -1139,7 +1658,9 @@ async fn provider_catalog_search(
                 "api_key_env": entry.api_key_env,
                 "doc": entry.doc,
                 "local": entry.local,
-                "models": entry.models,
+                "supported": entry.is_supported(),
+                "unsupported_reason": entry.unsupported_reason(),
+                "models": entry.supported_models(),
                 "configured": doc.providers.contains_key(&entry.id),
                 "ready": ready.contains(&entry.id),
             })
@@ -1253,7 +1774,10 @@ pub fn router() -> Router<Arc<DaemonState>> {
             get(manage_list).post(manage_upsert),
         )
         .route("/api/v1/providers/reload", post(reload))
+        .route("/api/v1/providers/connect", post(connect_provider))
+        .route("/api/v1/providers/local/probe", post(local_probe))
         .route("/api/v1/providers/catalog", get(provider_catalog_search))
+        .route("/api/v1/providers/{id}/test", post(test_provider))
         .route("/api/v1/providers/{id}/discover", post(discover))
         .route("/api/v1/providers/{id}/keys/{key_id}/test", post(test_key))
         .route(
@@ -1640,5 +2164,364 @@ mod tests {
             !dir.path().join("providers.toml").exists(),
             "rejected entry must not be persisted"
         );
+    }
+
+    struct CatalogProbeTransport;
+
+    #[async_trait]
+    impl fcode_provider::HttpTransport for CatalogProbeTransport {
+        async fn send(
+            &self,
+            request: fcode_provider::HttpRequest,
+        ) -> Result<fcode_provider::HttpResponse, fcode_provider::ProviderError> {
+            if request.url.contains("11434") || request.url.contains("127.0.0.1:4321") {
+                return Ok(fcode_provider::HttpResponse::new(
+                    200,
+                    [("content-type".to_string(), "application/json".to_string())],
+                    br#"{"data":[{"id":"mock-a"},{"id":"mock-b"}]}"#.to_vec(),
+                ));
+            }
+            Err(fcode_provider::ProviderError::Transport(
+                "offline".to_string(),
+            ))
+        }
+    }
+
+    fn test_app_with_provider(dir: &FsPath) -> Router {
+        let engine = SessionEngine::open(dir.join("provider-test.sqlite3"), Arc::new(DummyBackend))
+            .expect("open test engine");
+        let backend =
+            crate::provider_backend::ProviderBackend::new(Arc::new(CatalogProbeTransport))
+                .with_vertex_auth(Arc::new(
+                    fcode_provider::VertexAuth::with_access_token_for_project(
+                        "ya29.test",
+                        3600,
+                        "demo-project",
+                    ),
+                ));
+        let state = Arc::new(DaemonState::new(engine).with_provider(backend));
+        router()
+            .layer(Extension(ConfigRoot(dir.to_path_buf())))
+            .with_state(state)
+    }
+
+    #[tokio::test]
+    async fn provider_connect_saves_key_tests_and_discovers_models() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = test_app_with_provider(dir.path());
+        let (status, value) = call(
+            app,
+            "POST",
+            "/api/v1/providers/connect",
+            Some(json!({
+                "id": "mock-local",
+                "base_url": "http://127.0.0.1:4321/v1",
+                "wire": "openai_chat",
+                "api_key": "sk-super-secret",
+                "test": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "value: {value}");
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["provider"]["id"], json!("mock-local"));
+        assert_eq!(value["test"]["ok"], json!(true));
+        assert_eq!(value["test"]["models_count"], json!(2));
+        assert_eq!(value["models"], json!(["mock-a", "mock-b"]));
+        assert!(!value.to_string().contains("sk-super-secret"));
+        let saved = load_providers_from(&dir.path().join("providers.toml")).expect("saved");
+        assert_eq!(
+            saved.providers["mock-local"].keys[0].api_key.as_deref(),
+            Some("sk-super-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_discover_and_manage_never_carry_secrets_across_origin_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut doc = ProvidersDocument::default();
+        doc.providers.insert(
+            "proxy".to_string(),
+            StoredProviderConfig {
+                base_url: "https://old.example.invalid/v1".to_string(),
+                api_key_env: Some("OPENAI_API_KEY".to_string()),
+                wire: None,
+                chat_models: vec!["m".to_string()],
+                image_models: vec![],
+                rotation: None,
+                cooldown_base_secs: None,
+                keys: vec![StoredKeyEntry {
+                    id: "k1".to_string(),
+                    name: "primary".to_string(),
+                    api_key: Some("tk-old-secret".to_string()),
+                    api_key_env: None,
+                    enabled: true,
+                    priority: 0,
+                    weight: 1,
+                }],
+                enabled_models: vec![],
+                disabled_models: vec![],
+                default_model: None,
+            },
+        );
+        save_providers_to(&dir.path().join("providers.toml"), &doc).unwrap();
+        let app = test_app_with_provider(dir.path());
+        let (status, value) = call(
+            app.clone(),
+            "POST",
+            "/api/v1/providers/proxy/discover",
+            Some(json!({
+                "base_url": "http://127.0.0.1:4321/v1",
+                "wire": "openai_chat"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "value: {value}");
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("explicit api_key")
+        );
+        let (status, value) = call(
+            app.clone(),
+            "POST",
+            "/api/v1/providers/manage",
+            Some(json!({
+                "id": "proxy",
+                "base_url": "http://127.0.0.1:4321/v1",
+                "wire": "openai_chat",
+                "chat_models": ["m"]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "value: {value}");
+        let saved = load_providers_from(&dir.path().join("providers.toml")).expect("saved");
+        assert!(saved.providers["proxy"].keys.is_empty());
+        assert!(saved.providers["proxy"].api_key_env.is_none());
+        let (status, value) = call(
+            app,
+            "POST",
+            "/api/v1/providers/connect",
+            Some(json!({
+                "id": "proxy",
+                "base_url": "http://127.0.0.1:4322/v1",
+                "wire": "openai_chat",
+                "test": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "value: {value}");
+        let saved = load_providers_from(&dir.path().join("providers.toml")).expect("saved");
+        assert!(saved.providers["proxy"].keys.is_empty());
+        assert!(saved.providers["proxy"].api_key_env.is_none());
+    }
+
+    #[tokio::test]
+    async fn vertex_test_requires_a_project_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = SessionEngine::open(
+            dir.path().join("vertex-project-test.sqlite3"),
+            Arc::new(DummyBackend),
+        )
+        .expect("open test engine");
+        let backend =
+            crate::provider_backend::ProviderBackend::new(Arc::new(CatalogProbeTransport))
+                .with_vertex_auth(Arc::new(fcode_provider::VertexAuth::with_access_token(
+                    "ya29.test",
+                    3600,
+                )));
+        let state = Arc::new(DaemonState::new(engine).with_provider(backend));
+        let app = router()
+            .layer(Extension(ConfigRoot(dir.path().to_path_buf())))
+            .with_state(state);
+        let (status, value) = call(
+            app,
+            "POST",
+            "/api/v1/providers/google-vertex/test",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "value: {value}");
+        assert_eq!(value["test"]["ok"], json!(false));
+        assert!(
+            value["test"]["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("project missing")
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_connect_rejects_unkeyed_origin_change_and_clears_stored_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut doc = ProvidersDocument::default();
+        doc.providers.insert(
+            "proxy".to_string(),
+            StoredProviderConfig {
+                base_url: "https://old.example.invalid/v1".to_string(),
+                api_key_env: None,
+                wire: None,
+                chat_models: vec!["m".to_string()],
+                image_models: vec![],
+                rotation: None,
+                cooldown_base_secs: None,
+                keys: vec![StoredKeyEntry {
+                    id: "k1".to_string(),
+                    name: "primary".to_string(),
+                    api_key: Some("tk-old-secret".to_string()),
+                    api_key_env: None,
+                    enabled: true,
+                    priority: 0,
+                    weight: 1,
+                }],
+                enabled_models: vec![],
+                disabled_models: vec![],
+                default_model: None,
+            },
+        );
+        save_providers_to(&dir.path().join("providers.toml"), &doc).unwrap();
+        let app = test_app(dir.path());
+        let (status, value) = call(
+            app.clone(),
+            "POST",
+            "/api/v1/providers/connect",
+            Some(json!({
+                "id": "proxy",
+                "base_url": "https://new.example.invalid/v1",
+                "test": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "value: {value}");
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("explicit api_key")
+        );
+        let (status, value) = call(
+            app,
+            "POST",
+            "/api/v1/providers/connect",
+            Some(json!({
+                "id": "proxy",
+                "base_url": "http://127.0.0.1:4321/v1",
+                "wire": "openai_chat",
+                "test": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "value: {value}");
+        let saved = load_providers_from(&dir.path().join("providers.toml")).expect("saved");
+        assert!(saved.providers["proxy"].keys.is_empty());
+        assert!(!value.to_string().contains("tk-old-secret"));
+    }
+
+    #[tokio::test]
+    async fn provider_connect_accepts_vertex_adc_without_api_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = test_app_with_provider(dir.path());
+        let (status, value) = call(
+            app.clone(),
+            "POST",
+            "/api/v1/providers/connect",
+            Some(json!({
+                "id": "google-vertex",
+                "test": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "value: {value}");
+        assert_eq!(value["provider"]["wire"], json!("vertex"));
+        let (status, tested) = call(
+            app,
+            "POST",
+            "/api/v1/providers/google-vertex/test",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "value: {tested}");
+        assert_eq!(tested["test"]["auth"], json!("google_adc"));
+    }
+
+    #[tokio::test]
+    async fn local_probe_reports_detected_loopback_servers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = test_app_with_provider(dir.path());
+        let (status, value) = call(
+            app,
+            "POST",
+            "/api/v1/providers/local/probe",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "value: {value}");
+        let servers = value["servers"].as_array().expect("servers");
+        assert!(servers.iter().any(|server| server["id"] == "ollama"));
+        let ollama = servers
+            .iter()
+            .find(|server| server["id"] == "ollama")
+            .expect("ollama");
+        assert_eq!(ollama["models"], json!(["mock-a", "mock-b"]));
+    }
+
+    #[tokio::test]
+    async fn catalog_search_marks_unsupported_wires_and_vertex_support_honestly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = test_app(dir.path());
+        let (status, vertex) = call(
+            app.clone(),
+            "GET",
+            "/api/v1/providers/catalog?q=google-vertex",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let vertex_entry = vertex["providers"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == "google-vertex"))
+            .expect("google-vertex");
+        assert_eq!(vertex_entry["supported"], json!(true));
+        assert!(
+            vertex_entry["models"]
+                .as_array()
+                .expect("models")
+                .iter()
+                .any(|model| model["id"] == "gemini-4-neon")
+        );
+        assert!(
+            vertex_entry["models"]
+                .as_array()
+                .expect("models")
+                .iter()
+                .all(|model| model["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("gemini")))
+        );
+        let (_, bedrock) = call(
+            app.clone(),
+            "GET",
+            "/api/v1/providers/catalog?q=amazon-bedrock",
+            None,
+        )
+        .await;
+        let entry = bedrock["providers"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == "amazon-bedrock"))
+            .expect("bedrock");
+        assert_eq!(entry["supported"], json!(false));
+        assert!(
+            entry["unsupported_reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Bedrock")
+        );
+        let (_, azure) = call(app, "GET", "/api/v1/providers/catalog?q=azure-openai", None).await;
+        let entry = azure["providers"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == "azure-openai"))
+            .expect("azure");
+        assert_eq!(entry["supported"], json!(false));
     }
 }

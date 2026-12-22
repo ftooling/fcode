@@ -52,6 +52,7 @@ async fn handle_request(
                 model,
                 title,
                 prompt,
+                options: fcode_core::SessionOptions::default(),
             })
             .await
         {

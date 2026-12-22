@@ -1,6 +1,6 @@
 # fcode Plugin SDK
 
-Status: v1.0.4. Code: `crates/fcode-plugin`. Reference plugins:
+Status: v1.0.5. Code: `crates/fcode-plugin`. Reference plugins:
 `examples/plugins/`.
 
 fcode ships a Cordis-inspired composable plugin runtime: a service registry with
@@ -301,3 +301,25 @@ Every source file carries:
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 ```
+
+---
+
+## 9. v1.0.5 bundle substrate, slash commands, and pinning
+
+- `pre_tool` and `post_tool` middlewares both execute in the workspace
+  dispatcher. A `deny` becomes a visible tool error; `annotate` notes are
+  attached to the tool output.
+- Bundles may declare `[[commands]]` with names such as `math`, `/math`,
+  `prove`, `hack`, or `bounty`, plus `[[tools]]` and `[[mcp_bridges]]`.
+- The daemon exposes `GET /api/v1/commands` and `POST /api/v1/commands/run`.
+  Plugin command execution is bounded to 30 seconds and 1 MiB of output, kills
+  the Unix process group on timeout, and installs reject symlinked staged trees
+  and hidden staging directories.
+  `fcode commands list|run`, the TUI unknown-slash fallback, and Desktop slash
+  palette/dispatch all use the same endpoints.
+- `fcode plugins install` and `fcode skills install` accept `--version` and
+  `--sha256` in addition to `--pin`; `fcode mcp install --manifest` verifies
+  `--version` and `--sha256` against the bridge manifest file. Mismatches fail
+  and remove the staged copy.
+- `fmath` and `fsecurity` are not bundled; the substrate is generic and tested
+  with temporary bundle manifests.

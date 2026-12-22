@@ -8,6 +8,7 @@
 //! event-sourced session loop in without changing protocol code.
 
 pub mod executor;
+pub mod options;
 mod sessions;
 pub mod v1;
 pub mod v2;
@@ -15,9 +16,10 @@ pub mod v2;
 use std::sync::Arc;
 
 pub use executor::{
-    CancelToken, EchoExecutor, ExecutorError, PromptContext, PromptExecutor, PromptReply, Stop,
-    UnconfiguredExecutor,
+    CancelToken, EchoExecutor, EventSink, ExecutorError, ExecutorEvent, PromptContext,
+    PromptExecutor, PromptReply, Stop, UnconfiguredExecutor,
 };
+pub use options::{PromptContextOptions, PromptOverrides, SessionConfig};
 
 /// ACP protocol version to serve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

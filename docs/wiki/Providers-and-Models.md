@@ -20,16 +20,17 @@ searches it with popular providers pinned first and prints the exact connect
 instruction:
 
 ```bash
-fcode providers add <id>   # register one catalog provider
+fcode providers connect <id>   # connect one catalog provider
 ```
 
 The catalog is discovery data only. Nothing in it can receive a request until a
-preset, `fcode providers add`, or an explicit `providers.toml` entry registers
+preset, `fcode providers connect <id>`, or an explicit `providers.toml` entry registers
 it with a credential you supplied.
 
 ## Presets
 
-Twenty-four presets cover the common providers with credentials **you** supply.
+Twenty-five presets cover the common providers with credentials **you** supply,
+including native `google-vertex` (ADC, no API key).
 They are never selected implicitly, never borrow another provider's credential,
 and their model lists are editable defaults rather than a security boundary.
 
@@ -43,6 +44,7 @@ preset registration entirely.
 | `openai` | `OPENAI_API_KEY` | `openai_responses` |
 | `anthropic` | `ANTHROPIC_API_KEY` | `anthropic_messages` |
 | `gemini` | `GEMINI_API_KEY` | `gemini_native` |
+| `google-vertex` | Google Cloud ADC (no API key) | `vertex` |
 | `openrouter` | `OPENROUTER_API_KEY` | `openai_chat` |
 | `deepseek` | `DEEPSEEK_API_KEY` | `openai_chat` |
 | `xai` | `XAI_API_KEY` | `openai_chat` |
@@ -115,7 +117,7 @@ File: `~/.config/fcode/{providers,workspaces,settings}.toml` · override with
 base_url = "http://127.0.0.1:11434/v1"
 api_key_env = "OLLAMA_API_KEY"      # optional for loopback servers
 wire = "openai_chat"                # openai_chat | openai_responses |
-                                    # anthropic_messages | gemini_native
+                                    # anthropic_messages | gemini_native | vertex | ollama
 chat_models = ["llama3.2:3b"]
 image_models = []
 
@@ -174,7 +176,7 @@ Selection is always visible:
 
 - `--model` overrides `FCODE_MODEL` for `fcode run`.
 - Otherwise the first ready route wins; with no ready route the CLI stops and
-  points at `fcode providers add <id>`.
+  points at `fcode providers connect <id>`.
 - The config store can hold a default model; the workspace default overrides
   the global one.
 - The engine journals every switch as `ModelChanged`; the swarm emits

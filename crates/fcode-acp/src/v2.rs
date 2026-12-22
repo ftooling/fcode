@@ -3,23 +3,35 @@
 
 //! ACP v2 (preview) agent connection.
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v2::schema::{
     AgentCapabilities, AgentMessage, CancelSessionNotification, CloseSessionRequest,
     CloseSessionResponse, ContentBlock, IdleStateUpdate, Implementation, InitializeRequest,
-    InitializeResponse, MessageId, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, RunningStateUpdate, SessionCapabilities, SessionUpdate, StateUpdate,
-    StopReason, TextContent, UpdateSessionNotification, UserMessage,
+    InitializeResponse, McpCapabilities, McpHttpCapabilities, McpServer, McpStdioCapabilities,
+    MessageId, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+    RunningStateUpdate, SessionCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
+    StateUpdate, StopReason, SystemPrompt, TextContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
+    UpdateSessionNotification, UsageUpdate, UserMessage,
 };
 use agent_client_protocol::v2::{ConnectionTo, Responder};
 use agent_client_protocol::{
     Agent, ConnectTo, Error, Result, on_receive_notification, on_receive_request,
 };
+use fcode_mcp::McpServerConfig;
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::executor::{CancelToken, PromptContext, PromptExecutor, Stop};
+use crate::executor::{
+    CancelToken, ExecutorEvent, PromptContext, PromptExecutor, PromptReply, Stop,
+};
+use crate::options::{
+    PromptContextOptions, SessionConfig, apply_session_meta, parse_prompt_meta,
+    parse_system_prompt_blocks,
+};
 use crate::sessions::{PromptStart, SessionRegistry, busy_error, canonical_workspace};
 
 /// Serve one ACP v2 connection over `transport`.
@@ -43,12 +55,21 @@ where
                         ),
                     ));
                 }
+                let capabilities = AgentCapabilities::new().session(
+                    SessionCapabilities::new()
+                        .mcp(
+                            McpCapabilities::new()
+                                .stdio(McpStdioCapabilities::new())
+                                .http(McpHttpCapabilities::new()),
+                        )
+                        .system_prompt(SessionSystemPromptCapabilities::new()),
+                );
                 responder.respond(
                     InitializeResponse::new(
                         ProtocolVersion::V2,
                         Implementation::new("fcode", fcode_protocol::PROTOCOL_VERSION),
                     )
-                    .capabilities(AgentCapabilities::new().session(SessionCapabilities::new())),
+                    .capabilities(capabilities),
                 )
             },
             on_receive_request!(),
@@ -68,7 +89,22 @@ where
                         Ok(cwd) => cwd,
                         Err(error) => return responder.respond_with_error(error),
                     };
-                    let raw = sessions.create_id(cwd);
+                    let mut config = SessionConfig::default();
+                    match convert_mcp_servers(request.mcp_servers) {
+                        Ok(servers) => config.mcp_servers = servers,
+                        Err(error) => return responder.respond_with_error(error),
+                    }
+                    match system_prompt_append(request.system_prompt.as_ref()) {
+                        Ok(Some(append)) => config.system_prompt_append = Some(append),
+                        Ok(None) => {}
+                        Err(error) => return responder.respond_with_error(error),
+                    }
+                    if let Err(message) = apply_session_meta(&mut config, request.meta.as_ref()) {
+                        return responder.respond_with_error(
+                            Error::invalid_params().data(message),
+                        );
+                    }
+                    let raw = sessions.create_id_with_config(cwd, config);
                     let session_id = agent_client_protocol::v2::schema::SessionId::new(raw);
                     responder.respond(NewSessionResponse::new(session_id.clone()))?;
                     connection.send_notification(UpdateSessionNotification::new(
@@ -87,8 +123,12 @@ where
                             responder: Responder<PromptResponse>,
                             connection: ConnectionTo<agent_client_protocol::Client>| {
                     let session_id = request.session_id.to_string();
-                    let (cwd, cancel) = match sessions.begin_prompt(&session_id) {
-                        PromptStart::Ready { cwd, cancel } => (cwd, cancel),
+                    let (cwd, cancel, config) = match sessions.begin_prompt(&session_id) {
+                        PromptStart::Ready {
+                            cwd,
+                            cancel,
+                            config,
+                        } => (cwd, cancel, config),
                         PromptStart::Busy => return responder.respond_with_error(busy_error()),
                         PromptStart::NotFound => {
                             return responder.respond_with_error(Error::from(
@@ -103,6 +143,15 @@ where
                         Err(error) => {
                             sessions.finish_prompt(&session_id, &cancel);
                             return responder.respond_with_error(error);
+                        }
+                    };
+                    let prompt_options = match parse_prompt_meta(request.meta.as_ref()) {
+                        Ok(options) => options,
+                        Err(message) => {
+                            sessions.finish_prompt(&session_id, &cancel);
+                            return responder.respond_with_error(
+                                Error::invalid_params().data(message),
+                            );
                         }
                     };
                     let user_message_id = MessageId::new(Uuid::new_v4().to_string());
@@ -128,6 +177,11 @@ where
                         cwd,
                         text,
                         cancel: Arc::clone(&cancel),
+                        options: PromptContextOptions {
+                            session: config,
+                            prompt: prompt_options,
+                        },
+                        events: None,
                     };
                     let turn_executor = Arc::clone(&executor);
                     let turn_sessions = Arc::clone(&sessions);
@@ -155,10 +209,13 @@ where
         .on_receive_request(
             {
                 let sessions = Arc::clone(&sessions);
+                let executor = Arc::clone(&executor);
                 async move |request: CloseSessionRequest,
                             responder: Responder<CloseSessionResponse>,
                             _connection: ConnectionTo<agent_client_protocol::Client>| {
-                    sessions.close_str(&request.session_id.to_string());
+                    let raw = request.session_id.to_string();
+                    sessions.close_str(&raw);
+                    executor.close_session(&raw);
                     responder.respond(CloseSessionResponse::new())
                 }
             },
@@ -186,48 +243,79 @@ async fn execute_turn(
     request: PromptRequest,
     responder: Responder<PromptResponse>,
     connection: ConnectionTo<agent_client_protocol::Client>,
-    context: PromptContext,
+    mut context: PromptContext,
     cancel: Arc<CancelToken>,
     user_message_id: MessageId,
 ) -> Result<()> {
     let session_id = request.session_id.to_string();
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ExecutorEvent>();
+    context.events = Some(Arc::new(move |event| {
+        let _ = event_tx.send(event);
+    }));
     let mut task = tokio::task::spawn_blocking(move || executor.execute(&context));
-    let reply = tokio::select! {
-        result = &mut task => match result {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(error)) => {
-                let idle = send_idle(&connection, &request, None);
-                let response = responder
-                    .respond_with_error(Error::internal_error().data(error.to_string()));
-                sessions.finish_prompt(&session_id, &cancel);
-                idle?;
-                return response;
+    enum Exit {
+        Reply(std::result::Result<PromptReply, crate::executor::ExecutorError>),
+        Cancelled,
+        SendError(Error),
+    }
+    let exit = loop {
+        tokio::select! {
+            biased;
+            result = &mut task => {
+                break Exit::Reply(match result {
+                    Ok(reply) => reply,
+                    Err(error) => Err(crate::executor::ExecutorError::Failed(format!(
+                        "executor task failed: {error}"
+                    ))),
+                });
             }
-            Err(error) => {
-                let idle = send_idle(&connection, &request, None);
-                let response = responder.respond_with_error(
-                    Error::internal_error().data(format!("executor task failed: {error}")),
-                );
-                sessions.finish_prompt(&session_id, &cancel);
-                idle?;
-                return response;
+            Some(event) = event_rx.recv() => {
+                if let Err(error) = send_v2_event(&connection, &request.session_id, event) {
+                    cancel.cancel();
+                    break Exit::SendError(error);
+                }
             }
-        },
-        () = cancel.cancelled() => {
+            () = cancel.cancelled() => {
+                break Exit::Cancelled;
+            }
+        }
+    };
+    let reply = match exit {
+        Exit::Cancelled => {
             // The prompt response and terminal idle state are sent before the
             // slot is released, but the slot stays owned until the executor
             // has actually observed cancellation and returned.
-            let result = finish_cancelled(
-                &connection,
-                &request,
-                user_message_id,
-                responder,
-            );
+            let result = finish_cancelled(&connection, &request, user_message_id, responder);
             let _ = task.await;
             sessions.finish_prompt(&session_id, &cancel);
             return result;
         }
+        Exit::SendError(error) => {
+            // A failed client notification must not leave a detached executor
+            // running after the prompt slot is released.
+            let _ = task.await;
+            let _ = send_idle(&connection, &request, None);
+            let response = responder.respond_with_error(error);
+            sessions.finish_prompt(&session_id, &cancel);
+            return response;
+        }
+        Exit::Reply(Ok(reply)) => reply,
+        Exit::Reply(Err(error)) => {
+            let _ = send_idle(&connection, &request, None);
+            let response =
+                responder.respond_with_error(Error::internal_error().data(error.to_string()));
+            sessions.finish_prompt(&session_id, &cancel);
+            return response;
+        }
     };
+    while let Ok(event) = event_rx.try_recv() {
+        if let Err(error) = send_v2_event(&connection, &request.session_id, event) {
+            let _ = send_idle(&connection, &request, None);
+            let response = responder.respond_with_error(error);
+            sessions.finish_prompt(&session_id, &cancel);
+            return response;
+        }
+    }
     let cancelled = cancel.is_cancelled() || reply.stop == Stop::Cancelled;
     if cancelled {
         let result = finish_cancelled(&connection, &request, user_message_id, responder);
@@ -243,10 +331,9 @@ async fn execute_turn(
                     .content(vec![ContentBlock::Text(TextContent::new(reply.text))]),
             ),
         )) {
-            let idle = send_idle(&connection, &request, None);
+            let _ = send_idle(&connection, &request, None);
             let response = responder.respond_with_error(error);
             sessions.finish_prompt(&session_id, &cancel);
-            idle?;
             return response;
         }
     }
@@ -261,6 +348,100 @@ async fn execute_turn(
     let idle = send_idle(&connection, &request, Some(stop_reason));
     sessions.finish_prompt(&session_id, &cancel);
     idle
+}
+
+fn meta_map(value: Value) -> Map<String, Value> {
+    value.as_object().cloned().unwrap_or_default()
+}
+
+fn send_v2_event(
+    connection: &ConnectionTo<agent_client_protocol::Client>,
+    session_id: &agent_client_protocol::v2::schema::SessionId,
+    event: ExecutorEvent,
+) -> Result<()> {
+    let update = match event {
+        ExecutorEvent::ToolCallStarted {
+            turn_id,
+            call_id,
+            provider_call_id,
+            tool,
+            arguments,
+        } => {
+            let meta = json!({
+                "fcode_event": "tool_call_started",
+                "turn_id": turn_id,
+                "provider_call_id": provider_call_id,
+            });
+            SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new(ToolCallId::new(call_id))
+                    .name(tool.clone())
+                    .title(tool)
+                    .status(ToolCallStatus::InProgress)
+                    .raw_input(arguments)
+                    .meta(meta_map(meta)),
+            )
+        }
+        ExecutorEvent::ToolCallCompleted {
+            turn_id,
+            call_id,
+            tool,
+            ok,
+            output,
+            duration_ms,
+        } => {
+            let raw_output = json!({
+                "ok": ok,
+                "output": output,
+                "duration_ms": duration_ms,
+                "tool": tool,
+            });
+            let meta = json!({
+                "fcode_event": "tool_call_completed",
+                "turn_id": turn_id,
+                "tool": tool,
+                "ok": ok,
+                "duration_ms": duration_ms,
+            });
+            SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new(ToolCallId::new(call_id))
+                    .status(if ok {
+                        ToolCallStatus::Completed
+                    } else {
+                        ToolCallStatus::Failed
+                    })
+                    .raw_output(raw_output)
+                    .meta(meta_map(meta)),
+            )
+        }
+        ExecutorEvent::StepCompleted {
+            turn_id,
+            step,
+            model,
+            usage,
+            tool_calls,
+            duration_ms,
+        } => {
+            let meta = json!({
+                "fcode_event": "step_completed",
+                "turn_id": turn_id,
+                "step": step,
+                "model": model,
+                "tool_calls": tool_calls,
+                "duration_ms": duration_ms,
+                "input_tokens": usage.input_tokens,
+                "output_tokens": usage.output_tokens,
+                "reasoning_tokens": usage.reasoning_tokens,
+                "cached_input_tokens": usage.cached_input_tokens,
+            });
+            SessionUpdate::UsageUpdate(
+                UsageUpdate::new()
+                    .used(usage.input_tokens)
+                    .size(0u64)
+                    .meta(meta_map(meta)),
+            )
+        }
+    };
+    connection.send_notification(UpdateSessionNotification::new(session_id.clone(), update))
 }
 
 fn send_idle(
@@ -282,6 +463,124 @@ fn finish_cancelled(
 ) -> Result<()> {
     responder.respond(PromptResponse::new(user_message_id))?;
     send_idle(connection, request, Some(StopReason::Cancelled))
+}
+
+fn convert_mcp_servers(servers: Vec<McpServer>) -> Result<Vec<McpServerConfig>> {
+    let mut converted = Vec::new();
+    for server in servers {
+        let value = serde_json::to_value(&server)
+            .map_err(|error| Error::invalid_params().data(error.to_string()))?;
+        let kind = value["type"].as_str().unwrap_or("stdio");
+        let name = value["name"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return Err(Error::invalid_params().data("MCP server name is required"));
+        }
+        let map = |key: &str| -> BTreeMap<String, String> {
+            value[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    Some((
+                        item.get("name")?.as_str()?.to_string(),
+                        item.get("value")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        };
+        let pick = |key: &str| {
+            value
+                .get("_meta")
+                .and_then(|meta| meta.get(key))
+                .or_else(|| value.get(key))
+        };
+        let timeout_ms = pick("timeout_ms")
+            .or_else(|| pick("timeoutMs"))
+            .and_then(Value::as_u64);
+        let bearer_token = pick("bearer_token")
+            .or_else(|| pick("bearerToken"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let trusted = pick("trusted").and_then(Value::as_bool);
+        let config = match kind {
+            "stdio" => {
+                let command = value["command"].as_str().unwrap_or_default().to_string();
+                if command.is_empty() || !Path::new(&command).is_absolute() {
+                    return Err(Error::invalid_params()
+                        .data("stdio MCP server command must be an absolute path"));
+                }
+                McpServerConfig {
+                    name,
+                    transport: "stdio".to_string(),
+                    command,
+                    args: value["args"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect(),
+                    env: map("env"),
+                    url: None,
+                    headers: BTreeMap::new(),
+                    bearer_token: bearer_token.clone(),
+                    timeout_ms,
+                    enabled: true,
+                    trusted,
+                }
+            }
+            "http" | "sse" => McpServerConfig {
+                name,
+                transport: if kind == "http" {
+                    "streamable_http".to_string()
+                } else {
+                    "sse".to_string()
+                },
+                command: String::new(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                url: value["url"].as_str().map(str::to_string),
+                headers: map("headers"),
+                bearer_token,
+                timeout_ms,
+                enabled: true,
+                trusted,
+            },
+            other => {
+                return Err(Error::invalid_params()
+                    .data(format!("unsupported ACP MCP server transport `{other}`")));
+            }
+        };
+        converted.push(config);
+    }
+    Ok(converted)
+}
+
+fn system_prompt_append(prompt: Option<&SystemPrompt>) -> Result<Option<String>> {
+    let Some(prompt) = prompt else {
+        return Ok(None);
+    };
+    let value = serde_json::to_value(prompt)
+        .map_err(|error| Error::invalid_params().data(error.to_string()))?;
+    let mode = value["mode"].as_str().unwrap_or("append").to_string();
+    let mut blocks = Vec::new();
+    for block in value["content"].as_array().into_iter().flatten() {
+        if block["type"].as_str() == Some("text")
+            && let Some(text) = block["text"].as_str()
+        {
+            blocks.push(text.to_string());
+            continue;
+        }
+        return Err(Error::invalid_params().data("systemPrompt only accepts text content blocks"));
+    }
+    parse_system_prompt_blocks(&mode, blocks)
+        .map(Some)
+        .map_err(|message| Error::invalid_params().data(message))
 }
 
 fn prompt_text(prompt: &[ContentBlock]) -> Result<String> {

@@ -49,7 +49,7 @@ That installs the `fcode-cli` package's two binaries: `fcode` and
 that.
 
 ::: tip Release-channel installs
-Prebuilt binaries, `SHA256SUMS.txt`, and `fcode_1.0.4_x64-setup.exe` ship on
+Prebuilt binaries, `SHA256SUMS.txt`, and `fcode_1.0.5_x64-setup.exe` ship on
 [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) and verify
 checksums automatically during `install.sh` / `install.ps1` execution.
 
@@ -65,12 +65,12 @@ searches the embedded catalog of 330 providers, sorted with popular ones first,
 and tells you how to connect the one you pick:
 
 ```bash
-fcode providers add <id>     # connect one catalog provider
+fcode providers connect <id> --key <KEY>   # connect and test one catalog provider
 fcode providers              # credential readiness for everything registered
 ```
 
-The wizard registers a preset or custom provider in `~/.config/fcode/providers.toml`
-and validates the route before it saves. Credentials can live inline, in the
+The two-step flow connects and tests the provider through the daemon, then saves
+the preset or custom provider in `~/.config/fcode/providers.toml`. Credentials can live inline, in the
 process environment, or in the operator-owned `~/.config/fcode/secrets.env` file
 (mode `600`), which the daemon reads on reload. If you already have a running
 Ollama, LM Studio, llama.cpp, or vLLM server, there is nothing to configure: the

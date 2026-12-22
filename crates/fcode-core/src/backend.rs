@@ -39,6 +39,9 @@ pub struct ModelToolCall {
     /// Validated JSON arguments, or a string when the provider emitted invalid
     /// JSON (the dispatcher then returns a correctable tool error).
     pub arguments: Value,
+    /// Gemini thought signature attached to this tool call, preserved across
+    /// turns.
+    pub thought_signature: Option<String>,
 }
 
 /// One prior journal message included as model context.
@@ -56,6 +59,8 @@ pub struct ModelTurn {
     pub provider_call_id: Option<String>,
     /// Tool name for a result turn.
     pub tool_name: Option<String>,
+    /// Gemini thought signature attached to a model text turn.
+    pub thought_signature: Option<String>,
 }
 
 impl ModelTurn {
@@ -69,6 +74,7 @@ impl ModelTurn {
             tool_calls: Vec::new(),
             provider_call_id: None,
             tool_name: None,
+            thought_signature: None,
         }
     }
 
@@ -82,6 +88,7 @@ impl ModelTurn {
             tool_calls: Vec::new(),
             provider_call_id: None,
             tool_name: None,
+            thought_signature: None,
         }
     }
 
@@ -99,6 +106,7 @@ impl ModelTurn {
             tool_calls,
             provider_call_id: None,
             tool_name: None,
+            thought_signature: None,
         }
     }
 
@@ -116,6 +124,7 @@ impl ModelTurn {
             tool_calls: Vec::new(),
             provider_call_id: Some(provider_call_id.into()),
             tool_name: Some(tool.into()),
+            thought_signature: None,
         }
     }
 }
@@ -236,6 +245,11 @@ pub struct ModelRequest {
     pub history: Vec<ModelTurn>,
     /// Assistant/tool turns produced earlier in this same agent loop.
     pub tool_context: Vec<ModelTurn>,
+    /// Per-session runtime instructions appended to the system prompt.
+    pub system_prompt_append: Option<String>,
+    /// Explicit per-request output-token cap; `None` lets the backend derive
+    /// a model-aware default.
+    pub max_tokens: Option<u32>,
 }
 
 /// One provider inference step.

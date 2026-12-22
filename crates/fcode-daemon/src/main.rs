@@ -74,7 +74,9 @@ fn parse_args() -> Result<Option<Options>, String> {
 }
 
 async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let backend = std::sync::Arc::new(ProviderBackend::from_env()?);
+    let mcp = fcode_daemon::McpSessionRegistry::new();
+    let backend =
+        std::sync::Arc::new(ProviderBackend::from_env()?.with_mcp(std::sync::Arc::clone(&mcp)));
     let provider_catalog = (*backend).clone();
     let pools = std::sync::Arc::new(provider_catalog.pools());
     let plugins = std::sync::Arc::new(std::sync::RwLock::new(
@@ -95,17 +97,21 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
     let permissions = std::sync::Arc::new(fcode_daemon::permission::PermissionRegistry::new());
     let approvals = fcode_daemon::approval::ApprovalBroker::new();
     let environments = std::sync::Arc::new(fcode_daemon::environments::EnvironmentRegistry::new());
-    let approval_gate = std::sync::Arc::new(fcode_daemon::approval::DaemonApprovalGate::new(
-        std::sync::Arc::clone(&approvals),
-        std::sync::Arc::clone(&permissions),
-    ));
+    let approval_gate = std::sync::Arc::new(
+        fcode_daemon::approval::DaemonApprovalGate::new(
+            std::sync::Arc::clone(&approvals),
+            std::sync::Arc::clone(&permissions),
+        )
+        .with_mcp(std::sync::Arc::clone(&mcp)),
+    );
     let dispatcher = std::sync::Arc::new(
         WorkspaceDispatcher::new()
             .with_read_only(read_only.clone())
             .with_checkpoints(std::sync::Arc::clone(&checkpoints))
             .with_permissions(std::sync::Arc::clone(&permissions))
             .with_plugins(std::sync::Arc::clone(&plugins))
-            .with_environments(std::sync::Arc::clone(&environments)),
+            .with_environments(std::sync::Arc::clone(&environments))
+            .with_mcp(std::sync::Arc::clone(&mcp)),
     );
     let engine = SessionEngine::open_with_parts(
         &options.db,
@@ -133,7 +139,8 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
         .with_checkpoints(checkpoints)
         .with_permissions(permissions)
         .with_approvals(approvals)
-        .with_environments(environments);
+        .with_environments(environments)
+        .with_mcp(mcp);
     let shutdown = CancellationToken::new();
     let forced = CancellationToken::new();
 

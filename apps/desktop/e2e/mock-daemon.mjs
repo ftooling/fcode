@@ -105,16 +105,16 @@ export function mockDaemon() {
 
   const updateStatus = () => ({
     update_available: scenario === "update",
-    latest_version: scenario === "update" ? "v1.5.0" : "v1.0.4",
-    current_version: "1.0.4",
+    latest_version: scenario === "update" ? "v1.5.0" : "v1.0.5",
+    current_version: "1.0.5",
     status: scenario === "update" ? "update_available" : "up_to_date",
     notes_summary: scenario === "update"
       ? "v1.5.0 · faster artifact previews, richer multi-repo discovery, and safer approvals."
-      : "fcode v1.0.4 is the current release.",
+      : "fcode v1.0.5 is the current release.",
     notes: scenario === "update"
       ? "## What's Changed\n\n### New Features\n\n- **Faster artifact previews** with sandboxed rendering\n- Rich multi-repo discovery ([#20](https://github.com/ftooling/fcode/pull/20))\n\n### Bug Fixes\n\n- Safer approvals and provider recovery"
       : "## What's Changed\n\n### Bug Fixes\n\n- **Provider recovery** and branch switching polish",
-    release_url: scenario === "update" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : "https://github.com/ftooling/fcode/releases/tag/v1.0.4",
+    release_url: scenario === "update" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : "https://github.com/ftooling/fcode/releases/tag/v1.0.5",
     asset_name: scenario === "update" ? "fcode_1.5.0_x64-setup.exe" : null,
   });
 
@@ -163,12 +163,12 @@ export function mockDaemon() {
   });
 
   const bugReport = (title) => {
-    const safeTitle = String(title || "Bug report: fcode v1.0.4");
+    const safeTitle = String(title || "Bug report: fcode v1.0.5");
     const markdown = [
       `# ${safeTitle}`,
       "",
       "## Environment",
-      "- Version: 1.0.4",
+      "- Version: 1.0.5",
       "- Workspace: /home/<USER>/workspace/fcode",
       "- Runtime: desktop mock",
       "",
@@ -451,7 +451,17 @@ export function mockDaemon() {
     { id: "ollama", name: "Ollama (Local)", wire: "ollama_chat", auth_kind: "local_no_key", env_var: "", default_base_url: "http://127.0.0.1:11434/v1", popular: true, configured: false, models: ["qwen3:8b"], source: "preset" },
     { id: "mock-provider", name: "Mock Provider", wire: "openai_chat", auth_kind: "api_key", env_var: "FCODE_TEST_API_KEY", default_base_url: "http://127.0.0.1:9/v1", popular: true, configured: true, models: ["mock-model-fast", "mock-model-pro"], source: "custom", base_url: "http://127.0.0.1:9/v1", ready: true, keys: [{ id: "key-1", name: "primary" }] },
     { id: "vultr", name: "Vultr", wire: "openai_chat", auth_kind: "api_key", env_var: "VULTR_API_KEY", default_base_url: "https://api.vultrinference.com/v1", popular: false, configured: true, models: [], source: "builtin", base_url: "https://api.vultrinference.com/v1", ready: true, keys: [] },
+    { id: "google-vertex", name: "Google Vertex AI", tier: "popular", wire: "vertex", auth_mode: "adc", base_url: "https://aiplatform.googleapis.com", api_key_env: "", local: false, supported: true, models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", output: 65536, tool_call: true, reasoning: true }, { id: "gemini-4-hydrogen" }], all_models: [] },
+    { id: "amazon-bedrock", name: "Amazon Bedrock", tier: "popular", wire: "bedrock", auth_mode: "cloud_iam", base_url: "", api_key_env: "AWS_ACCESS_KEY_ID", local: false, supported: false, unsupported_reason: "Bedrock wire dialect is not implemented in native Rust; use a Bedrock-compatible OpenAI gateway", models: [] },
   ];
+  providerCatalog.forEach((entry) => {
+    if (entry.supported === undefined) entry.supported = true;
+    if (!entry.base_url) entry.base_url = entry.default_base_url || "";
+    if (!entry.auth_mode) entry.auth_mode = entry.auth_kind || "api_key";
+    if (!Array.isArray(entry.auth_modes)) entry.auth_modes = [entry.auth_mode];
+    if (entry.api_key_env === undefined) entry.api_key_env = entry.env_var || "";
+    if (!entry.tier) entry.tier = entry.popular ? "popular" : entry.id === "vultr" ? "cloud" : "local";
+  });
   const memoryItems = [
     { id: "m1", layer: "semantic", content: "Existing semantic invariant" },
   ];
@@ -459,7 +469,7 @@ export function mockDaemon() {
     {
       id: "builtin:swarm",
       name: "swarm",
-      version: "1.0.4",
+      version: "1.0.5",
       enabled: true,
       builtin: true,
       description: "Built-in /swarm multi-agent coordinator skill",
@@ -575,7 +585,7 @@ export function mockDaemon() {
     return branchState.get(key);
   };
   const systemInfo = {
-    version: "1.0.4",
+    version: "1.0.5",
     os: "linux",
     arch: "x86_64",
     target: "x86_64-unknown-linux-gnu",
@@ -585,6 +595,19 @@ export function mockDaemon() {
   };
   const responses = {
     "/api/v1/system/info": systemInfo,
+    "/api/v1/commands": { commands: [{ name: "/focus", plugin: "focus-mode", description: "Focus the current workspace", args: [] }] },
+    "/api/v1/mcp/runtime": {
+      sessions: scenario === "mcp" || scenario === "visuals"
+        ? [{
+            session_id: sessions[0].id,
+            servers: [{ name: "fcode-filesystem", transport: "stdio", trusted: true }],
+            tools: [
+              { name: "mcp__fcode-filesystem__read", server: "fcode-filesystem", tool: "read", description: "Read a file with LINE#HASH anchors", trusted: true },
+              { name: "mcp__fcode-filesystem__edit", server: "fcode-filesystem", tool: "edit", description: "Apply anchored edits", trusted: true },
+            ],
+          }]
+        : [],
+    },
     "/api/v1/providers": {
       builtin: [{ id: "vultr", ready: true, builtin: true, source: "builtin" }],
       custom: [{ id: "mock-provider", ready: true, builtin: false, source: "custom", base_url: "http://127.0.0.1:9/v1" }],
@@ -620,6 +643,9 @@ export function mockDaemon() {
       plugins: pluginsList,
       skills: skillsList,
       paths: extensionPaths,
+      commands: [{ name: "/focus", plugin: "focus-mode", description: "Focus workspace", args: [] }],
+      tools: [{ name: "claude_skill_swarm", plugin: "swarm" }],
+      mcp_bridges: [],
     },
     "/api/v1/swarms": { runs: scenario === "swarm" || scenario === "visuals" ? [{ id: swarm.id, goal: swarm.goal, status: swarm.status, agents: swarm.agents, event_count: swarm.events.length }] : [] },
     [`/api/v1/swarms/${swarm.id}`]: swarm,
@@ -629,7 +655,7 @@ export function mockDaemon() {
   };
   const invoke = async (command, args = {}) => {
     if (command === "daemon_health") return "ok";
-    if (command === "workspace_info") return JSON.stringify({ cwd: rawWorkspaceCwd, branch: "main", daemon: "http://127.0.0.1:8899", version: "1.0.4" });
+    if (command === "workspace_info") return JSON.stringify({ cwd: rawWorkspaceCwd, branch: "main", daemon: "http://127.0.0.1:8899", version: "1.0.5" });
     if (command === "set_workspace") return JSON.stringify({ cwd: args.path ?? cwd, branch: "main" });
     if (command === "daemon_get") {
       const path = String(args.path ?? "");
@@ -709,6 +735,9 @@ export function mockDaemon() {
           plugins: pluginsList,
           skills: skillsList,
           paths: extensionPaths,
+          commands: [{ name: "/focus", plugin: "focus-mode", description: "Focus workspace", args: [] }],
+          tools: [{ name: "claude_skill_swarm", plugin: "swarm" }],
+          mcp_bridges: [],
         });
       }
       if (bare === "/api/v1/import/scan") return JSON.stringify(importScan);
@@ -751,6 +780,37 @@ export function mockDaemon() {
       })();
       if (bare === "/api/v1/workspaces/authorize") {
         return JSON.stringify({ ok: true });
+      }
+      if (bare === "/api/v1/providers/local/probe") {
+        return JSON.stringify({
+          ok: true,
+          servers: [{
+            id: "ollama",
+            name: "Ollama",
+            base_url: "http://127.0.0.1:11434/v1",
+            wire: "ollama",
+            local: true,
+            detected: true,
+            models: ["qwen3:8b", "llama3.3:70b"],
+            description: "Zero-key local models with automatic discovery",
+          }],
+        });
+      }
+      if (bare === "/api/v1/providers/connect") {
+        window.__lastConnectBody = JSON.parse(JSON.stringify(body));
+        const pid = String(body.id || "mock-provider");
+        const entry = providerCatalog.find((item) => item.id === pid) || { id: pid, name: pid, source: "custom", wire: body.wire || "openai_chat", base_url: body.base_url || "", ready: true, keys: [] };
+        return JSON.stringify({
+          ok: true,
+          saved: true,
+          provider: { ...entry, ready: true, source: entry.source || "custom" },
+          test: { ok: true, skipped: false, status: 200, latency_ms: 18, models_count: 2, error: null },
+          models: ["mock-model-fast", "mock-model-pro"],
+        });
+      }
+      if (bare === "/api/v1/commands/run") {
+        window.__lastCommandBody = JSON.parse(JSON.stringify(body));
+        return JSON.stringify({ ok: true, command: String(body.command || ""), plugin: "focus-mode", output: "command ok" });
       }
       if (bare === "/api/v1/git/branches/switch") {
         const target = branchesFor(body.cwd || cwd);

@@ -6,7 +6,7 @@ and SSE to the daemon: it never owns a second history.
 
 ## `fcode --help`
 
-Verbatim output of `fcode --help` on v1.0.4:
+Verbatim output of `fcode --help` on v1.0.5:
 
 ```text
 fcode: native coding-agent harness
@@ -21,13 +21,14 @@ USAGE:
     fcode acp [--protocol 1|2]   Start the ACP server with the real engine
     fcode mcp <COMMAND>          Manage MCP servers, native presets and bridges
     fcode models                 Show the strict model allowlist
-    fcode providers [COMMAND]    list, add, keys, test, reload providers
+    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, reload
     fcode sessions               List sessions
     fcode memory <COMMAND>       remember, search, list, inspect, prune
     fcode automations <COMMAND>  list, plan, add, run, toggle, remove
     fcode schedule <COMMAND>     Alias for automations (add, list, remove, enable, disable)
     fcode skills <COMMAND>       Discover or install pinned skills
     fcode plugins <COMMAND>      list, create, inspect, install, enable, disable, reload, run
+    fcode commands <COMMAND>     list and run plugin slash commands
     fcode usage [--json|--otlp]  Show local telemetry & usage summary or export OTLP
     fcode statusline [OPTIONS]   Render compact Clawd-grade companion statusline
     fcode connectors <COMMAND>   Show one-click connector templates
@@ -43,6 +44,7 @@ RUN OPTIONS:
     --cwd <PATH>       Workspace (default: current directory)
     --model <ROUTE>    Provider/model (default: FCODE_MODEL or first ready model)
     --max-steps <N>    Agent step budget per turn (4..512, default 64)
+    --runtime-mode <mode>  approval-required, auto-accept-edits, auto, or full-access
     --json             Machine-readable final object
     --output-format <fmt>  text, json, or stream-json (NDJSON events)
 
@@ -55,7 +57,7 @@ SWARM OPTIONS:
 
 The default route comes from `FCODE_MODEL`, falling back to the first ready
 provider. `fcode --version` prints the version and baked short git commit SHA
-(`fcode 1.0.4 (commit abc1234)`).
+(`fcode 1.0.5 (commit abc1234)`).
 
 ## Headless runs
 
@@ -71,6 +73,12 @@ fcode run --output-format stream-json "Summarize the architecture in three bulle
 
 # step budget override: the turn pauses cleanly with a summary at the limit
 fcode run --max-steps 32 "Audit the workspace and report findings"
+
+# headless runtime mode (default auto-accept-edits; auto/full-access allow shell)
+fcode run --runtime-mode auto "Fix the failing test and run it"
+
+# approval-required needs an interactive approval surface and is rejected by
+# fcode run; use it with ACP or the daemon HTTP API instead.
 ```
 
 `fcode run` exit codes are stable for orchestrators: `0` completed,
@@ -167,7 +175,7 @@ lists.
 | `/goal <goal>` | autonomous implementation loop until verification passes |
 | `/fix [failure]` | diagnose and fix the latest failure |
 | `/provider` | provider readiness and strict allowlist |
-| `/connect` | searchable catalog of 330 providers; configure one in place |
+| `/connect` | searchable catalog of 330 providers; connect in place (`/disconnect` removes one) |
 | `/effort` | cycle low, medium, high, max, ultra |
 | `/permissions` | cycle Ask → Plan → Auto-Edit → Swarm-Auto |
 | `/cd [path]` | workspace picker or direct path |
@@ -192,7 +200,8 @@ lists.
 | `/export` | write the transcript as markdown |
 | `/quit` | exit |
 
-Unknown commands land in the status line as ``unknown command `/foo` ``.
+Unknown built-in commands fall back to plugin slash commands reported by
+`/api/v1/commands`; errors land in the status line as ``unknown command `/foo` ``.
 
 ### Overlays
 

@@ -141,7 +141,8 @@ pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
                 "  {} credentials: {}",
                 if ready.is_empty() { "!" } else { "✓" },
                 if ready.is_empty() {
-                    "none (run `fcode providers add <id>` or set an API key env var)".to_string()
+                    "none (run `fcode providers connect <id>` or set an API key env var)"
+                        .to_string()
                 } else {
                     ready.join(", ")
                 }
@@ -192,18 +193,38 @@ pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
         .or_else(|| (!DEFAULT_MODEL.trim().is_empty()).then(|| DEFAULT_MODEL.to_string()))
         .or_else(|| local_first_ready_route(&backend))
         .ok_or_else(|| {
-            "no model configured: set FCODE_MODEL or run `fcode providers add <id>`".to_string()
+            "no model configured: set FCODE_MODEL or run `fcode providers connect <id>`".to_string()
         })?;
-    let dispatcher = WorkspaceDispatcher::new();
-    let engine = SessionEngine::open_with_dispatcher(
+    let mcp = crate::McpSessionRegistry::new();
+    let backend = backend.with_mcp(std::sync::Arc::clone(&mcp));
+    let permissions = std::sync::Arc::new(crate::permission::PermissionRegistry::new());
+    let plugins = std::sync::Arc::new(std::sync::RwLock::new(
+        crate::plugins_api::discover_and_load_runtime(None),
+    ));
+    let dispatcher = WorkspaceDispatcher::new()
+        .with_permissions(std::sync::Arc::clone(&permissions))
+        .with_plugins(plugins)
+        .with_mcp(std::sync::Arc::clone(&mcp));
+    let approval_gate: std::sync::Arc<dyn fcode_core::ApprovalGate> =
+        std::sync::Arc::new(crate::acp_executor::HeadlessApprovalGate::new(
+            std::sync::Arc::clone(&permissions),
+            Some(std::sync::Arc::clone(&mcp)),
+        ));
+    let engine = SessionEngine::open_with_parts(
         data.join("fcode-acp.sqlite3"),
         std::sync::Arc::new(backend),
         Some(std::sync::Arc::new(dispatcher)),
+        Some(approval_gate),
     )
     .map_err(|error| error.to_string())?;
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let executor =
-        runtime.block_on(async { std::sync::Arc::new(EngineAcpExecutor::new(engine, model)) });
+    let executor = runtime.block_on(async {
+        std::sync::Arc::new(
+            EngineAcpExecutor::new(engine, model)
+                .with_mcp(mcp)
+                .with_permissions(permissions),
+        )
+    });
     runtime
         .block_on(fcode_acp::serve_stdio(protocol, executor))
         .map_err(|error| error.to_string())

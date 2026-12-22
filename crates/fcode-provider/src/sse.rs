@@ -185,6 +185,7 @@ impl PartialToolCall {
                 name: self.name,
                 arguments: self.arguments,
             },
+            thought_signature: None,
         }
     }
 }
@@ -303,6 +304,7 @@ impl ChunkMerger {
                         tool_call_id: None,
                         name: None,
                         images: Vec::new(),
+                        thought_signature: None,
                     }),
                     finish_reason: partial.finish_reason,
                 })

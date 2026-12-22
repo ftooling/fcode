@@ -72,6 +72,8 @@ fn request() -> ModelRequest {
         images: Vec::new(),
         history: Vec::new(),
         tool_context: Vec::new(),
+        system_prompt_append: None,
+        max_tokens: None,
     }
 }
 
@@ -83,6 +85,7 @@ fn reply() -> ModelReply {
             input_tokens: 11,
             output_tokens: 7,
             reasoning_tokens: None,
+            cached_input_tokens: None,
         }),
     }
 }
@@ -158,6 +161,7 @@ fn engine_emits_one_gen_ai_span_per_turn() {
                     input_tokens: 5,
                     output_tokens: 3,
                     reasoning_tokens: None,
+                    cached_input_tokens: None,
                 }),
             })
         }
@@ -180,11 +184,13 @@ fn engine_emits_one_gen_ai_span_per_turn() {
                     model: "mock-alpha/model-fast".into(),
                     title: None,
                     prompt: Some("hello".into()),
+                    options: fcode_core::SessionOptions::default(),
                 })
                 .await
                 .expect("turn");
-            // SessionStarted + UserMessage + provisional SessionRenamed + AssistantMessage.
-            assert_eq!(started.summary.last_seq, 4);
+            // SessionStarted + UserMessage + provisional SessionRenamed +
+            // StepCompleted + AssistantMessage.
+            assert_eq!(started.summary.last_seq, 5);
         });
     });
     let spans = capture.spans.lock().expect("spans");

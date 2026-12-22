@@ -210,6 +210,7 @@ async fn build_plan_response(
                 prompt: Some(format!(
                     "Refine this automation draft with the user.\nDescription: {description}\nDraft:\n{draft_json}"
                 )),
+                options: fcode_core::SessionOptions::default(),
             };
             match state.engine.start_session(request).await {
                 Ok(started) => planner_session_id = Some(started.summary.id.to_string()),
