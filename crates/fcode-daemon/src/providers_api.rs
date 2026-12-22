@@ -1864,22 +1864,17 @@ mod tests {
     #[tokio::test]
     async fn settings_round_trip_en_to_tr() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (status, value) = call(test_app(dir.path()), "GET", "/api/v1/settings", None).await;
+        let app = test_app(dir.path());
+        let (status, value) = call(app.clone(), "GET", "/api/v1/settings", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["locale"], json!("en"));
 
         let patch = json!({ "locale": "tr", "theme": "light", "mascot_enabled": false });
-        let (status, value) = call(
-            test_app(dir.path()),
-            "PATCH",
-            "/api/v1/settings",
-            Some(patch),
-        )
-        .await;
+        let (status, value) = call(app.clone(), "PATCH", "/api/v1/settings", Some(patch)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["ok"], json!(true));
 
-        let (status, value) = call(test_app(dir.path()), "GET", "/api/v1/settings", None).await;
+        let (status, value) = call(app, "GET", "/api/v1/settings", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["locale"], json!("tr"));
         assert_eq!(value["theme"], json!("light"));
@@ -2000,7 +1995,8 @@ mod tests {
         let cwd = workspace.path().to_str().unwrap();
         let uri = format!("/api/v1/models/catalog?cwd={cwd}");
 
-        let (status, value) = call(test_app(config.path()), "GET", &uri, None).await;
+        let app = test_app(config.path());
+        let (status, value) = call(app.clone(), "GET", &uri, None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(value["entries"].is_array());
 
@@ -2010,13 +2006,7 @@ mod tests {
             "enabled_models": ["test-model"],
             "swarm_role_overrides": { "worker": "test-model" }
         });
-        let (status, value) = call(
-            test_app(config.path()),
-            "PATCH",
-            "/api/v1/models/catalog",
-            Some(patch),
-        )
-        .await;
+        let (status, value) = call(app, "PATCH", "/api/v1/models/catalog", Some(patch)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["ok"], json!(true));
 
@@ -2033,9 +2023,10 @@ mod tests {
         doc.providers
             .insert("openai".to_string(), blank_config("openai"));
         save_providers_to(&dir.path().join("providers.toml"), &doc).unwrap();
+        let app = test_app(dir.path());
 
         let (status, value) = call(
-            test_app(dir.path()),
+            app.clone(),
             "GET",
             "/api/v1/providers/catalog?q=openai",
             None,
@@ -2058,13 +2049,7 @@ mod tests {
         assert_eq!(openai["ready"], json!(false));
 
         // Model-id substring search finds the owning provider.
-        let (status, value) = call(
-            test_app(dir.path()),
-            "GET",
-            "/api/v1/providers/catalog?q=gpt-5.5",
-            None,
-        )
-        .await;
+        let (status, value) = call(app, "GET", "/api/v1/providers/catalog?q=gpt-5.5", None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
             value["providers"]

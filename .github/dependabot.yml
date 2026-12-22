@@ -7,9 +7,8 @@ updates:
     cooldown:
       default-days: 7
     groups:
-      github-actions-minor-patch:
+      github-actions:
         patterns: ["*"]
-        update-types: ["minor", "patch"]
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
