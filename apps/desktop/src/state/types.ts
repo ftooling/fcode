@@ -315,6 +315,19 @@ export interface UiState {
   schedules: ScheduleJob[];
   mcp: McpServer[];
   mcpRuntime: Json | null;
+  /** Live connected MCP servers and tools for the active session. */
+  sessionMcp: Json | null;
+  /** Optional advanced per-session options for the next createSession call. */
+  sessionRuntimeMode: string;
+  sessionSystemPromptAppend: string;
+  sessionMaxSteps: number | null;
+  sessionMaxTokens: number | null;
+  sessionTrustMcp: boolean;
+  sessionMcpServers: Json[];
+  /** Optional per-turn overrides for submitPromptText. */
+  turnMaxSteps: number | null;
+  turnMaxTokens: number | null;
+  turnModel: string;
   memory: Json[];
   /** Memory-page filter query. */
   memoryFilter: string;

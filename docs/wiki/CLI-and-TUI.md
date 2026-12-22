@@ -189,7 +189,7 @@ lists.
 | `/fix [failure]` | diagnose and fix the latest failure |
 | `/provider` | provider readiness and strict allowlist |
 | `/providers` | multi-key pool health and key state |
-| `/connect [query]` | search the 330 provider catalog and connect in place (`/disconnect` removes one); `fcode providers connect <id>` from the CLI |
+| `/connect [query]` | search the 330 provider catalog and connect in place with `<id> --key <key>` or manual `--base-url` / `--wire` / `--models` flags (`/disconnect` removes one); `fcode providers connect <id>` from the CLI |
 | `/effort` | cycle low, medium, high, max, ultra |
 | `/cd [path]` | workspace picker or direct path |
 | `/repos`, `/remote` | discover git repositories; show remote and branch status |

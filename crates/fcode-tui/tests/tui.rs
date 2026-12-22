@@ -171,6 +171,41 @@ fn wide_snapshot_renders_transcript_swarm_diff_and_approval() {
 }
 
 #[test]
+fn mcp_overlay_shows_live_session_servers_and_tools() {
+    let mut state = rich_state();
+    state.session_mcp = Some(json!({
+        "servers": [{
+            "name": "files",
+            "transport": "stdio",
+            "trusted": true,
+            "tools": ["read", "edit"],
+            "namespaced_tools": ["mcp__files__read", "mcp__files__edit"]
+        }],
+        "tool_count": 2
+    }));
+    state.open_mode(Mode::Mcp);
+    let area = Rect::new(0, 0, 110, 34);
+    let mut buffer = Buffer::empty(area);
+    state.render(area, &mut buffer);
+    let text = screen_text(&buffer);
+    assert!(text.contains("Live session MCP"));
+    assert!(text.contains("files"));
+    assert!(text.contains("stdio"));
+    assert!(text.contains("trusted"));
+    assert!(text.contains("mcp__files__read"));
+    assert!(text.contains("mcp__files__edit"));
+}
+
+#[test]
+fn start_draft_clears_live_session_mcp_state() {
+    let mut state = rich_state();
+    state.session_mcp = Some(json!({"servers": [{"name": "files"}], "tool_count": 1}));
+    state.start_draft();
+    assert!(state.session.is_none());
+    assert!(state.session_mcp.is_none());
+}
+
+#[test]
 fn narrow_snapshot_hides_the_swarm_panel_but_keeps_the_input() {
     let area = Rect::new(0, 0, 74, 26);
     let mut buffer = Buffer::empty(area);

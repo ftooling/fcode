@@ -175,7 +175,7 @@ lists.
 | `/goal <goal>` | autonomous implementation loop until verification passes |
 | `/fix [failure]` | diagnose and fix the latest failure |
 | `/provider` | provider readiness and strict allowlist |
-| `/connect` | searchable catalog of 330 providers; connect in place (`/disconnect` removes one) |
+| `/connect` | searchable catalog of 330 providers; connect in place with `<id> --key <key>` or manual `--base-url`, `--wire`, `--models` flags (`/disconnect` removes one) |
 | `/effort` | cycle low, medium, high, max, ultra |
 | `/permissions` | cycle Ask → Plan → Auto-Edit → Swarm-Auto |
 | `/cd [path]` | workspace picker or direct path |
@@ -188,7 +188,7 @@ lists.
 | `/agents` | open the swarm drawer and inter-agent messages |
 | `/research <topic>` | read-only repository research with a report |
 | `/memory remember\|search\|list\|prune` | CoALA memory and journal search |
-| `/mcp`, `/mcp config` | native presets and configured MCP servers; print raw MCP config |
+| `/mcp`, `/mcp config` | live session MCP servers and tools, native presets, and configured MCP servers; print raw MCP config |
 | `/plugins`, `/skills` | extension hubs (separate plugin list and skill sources) |
 | `/rename <title>` | rename the active session |
 | `/schedule` | scheduled fail-closed jobs |

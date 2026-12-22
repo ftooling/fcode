@@ -99,20 +99,26 @@ session workspace, so attach files that live inside the workspace.
 
 ## Slash commands
 
-The desktop menu mirrors the TUI registry, replacing `/theme` and `/quit` with
-`/reason` and `/connectors` (closing the window exits). Selected commands:
+The composer menu suggests the most common Desktop commands and adds plugin
+slash commands registered through `/api/v1/commands`. Dispatched commands:
 
 | Command | Action |
 |---|---|
-| `/model <route>`, `/models` | switch route or open the model picker |
-| `/rename <title>` | rename the active session |
-| `/tree`, `/branch`, `/cd`, `/undo` | sessions, branching, workspace, checkpoint revert |
-| `/permissions` | cycle **Ask → Plan → Auto-Edit → Swarm-Auto** |
-| `/reason` | cycle reasoning effort: low, medium, high, max, ultra |
-| `/skills`, `/plugins`, `/connectors` | open the matching Settings section |
-| `/swarm`, `/goal`, `/fix`, `/research` | the same workflows as the TUI |
-| `/memory`, `/mcp`, `/schedule` | memory, MCP registry, scheduled jobs |
-| `/clear`, `/help` | local transcript, keyboard and command help |
+| `/help`, `/clear` | show help, clear the local transcript |
+| `/model [route]` | switch route or open the model picker |
+| `/providers` | open the two-step provider wizard |
+| `/automations`, `/setup` | open Automations or General settings |
+| `/plugins` | open Plugins settings |
+| `/ask`, `/plan`, `/auto` | set permission mode |
+| `/rename [title]`, `/session` | rename the active session, open Session Info |
+| `/undo` | revert the newest checkpointed edit |
+| `/swarm [goal]` | open the swarm modal or start a swarm run |
+| `/memory [text]` | show memory or remember text |
+| `/copy [id\|resume\|details\|transcript]` | copy session metadata or transcript |
+| `/repos`, `/remote [id]`, `/env [id]`, `/import`, `/artifacts` | refresh repos, switch environment, open importer or artifacts |
+| `/language [en\|tr]`, `/usage`, `/telemetry`, `/theme [id]`, `/update`, `/bug-report [notes]` | locale, telemetry, theme, update check, bug report |
+
+Unknown slash lines are sent to the agent as ordinary prompt text.
 
 ::: note Permission modes are a real server-side gate
 The desktop keeps the last mode in `localStorage` as a local default (new
@@ -141,9 +147,9 @@ variant is a client hint, stripped before the HTTP call.
 
 ## Settings hub
 
-- **Provider catalog**: the searchable 330 provider list behind `/connect`,
-  the presets, and custom endpoints, writing through the same validated
-  `providers.toml` path.
+- **Provider catalog**: the searchable 330 provider list behind the two-step
+  provider wizard (`/providers` or **Connect Provider**), the presets, and
+  custom endpoints, writing through the same validated `providers.toml` path.
 - **Custom provider form**: name, base URL, API-key environment variable, wire
   protocol (`openai_chat`, `openai_responses`, `anthropic_messages`,
   `gemini_native`, `vertex`), chat models, and image models. It is written through a
@@ -159,6 +165,12 @@ variant is a client hint, stripped before the HTTP call.
   Add servers from two tabs: **Local (stdio)** and **Remote (HTTP/SSE)**, with
   env/headers/scope/project under **Advanced**. The list shows Ready/Offline
   status, transport/auth badges, and toggle/remove actions.
+- **Inspector**: the snapshot panel shows live connected session MCP servers
+  and tools from `GET /api/v1/sessions/{id}/mcp`, plus a collapsible
+  **Advanced session options** form for `runtime_mode`,
+  `system_prompt_append`, `max_steps`, `max_tokens`, `trust_mcp`, ephemeral
+  `mcp_servers`, and per-turn `max_steps` / `max_tokens` / `model` overrides.
+  The default composer stays uncluttered.
 - **Open raw config**: the MCP, plugins, and provider panels link to the exact
   `mcp.json` / `plugins.json` / `providers.toml` behind them, with a validated
   in-app editor, **Open in system editor**, and folder reveal. The raw file is

@@ -322,18 +322,95 @@ impl AppState {
     pub fn render_mcp(&self, area: Rect, buffer: &mut Buffer) {
         let is_tr = matches!(self.locale, crate::i18n::Locale::Tr);
         let presets = fcode_mcp::Preset::all();
-        let height = u16::try_from(presets.len() + self.mcp.len() + 4)
-            .unwrap_or(16)
-            .clamp(10, 22);
+        let live_servers = self
+            .session_mcp
+            .as_ref()
+            .and_then(|view| view["servers"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let live_tools = self
+            .session_mcp
+            .as_ref()
+            .and_then(|view| view["tool_count"].as_u64())
+            .unwrap_or(0);
+        let height = u16::try_from(presets.len() + self.mcp.len() + live_servers.len() * 2 + 11)
+            .unwrap_or(18)
+            .clamp(12, 28);
         let rect = self.overlay(area, height, buffer);
-        let mut lines = vec![Line::from(Span::styled(
+        let mut lines = Vec::new();
+        lines.push(Line::from(Span::styled(
+            if is_tr {
+                format!(" Canlı oturum MCP · {live_tools} araç")
+            } else {
+                format!(" Live session MCP · {live_tools} tools")
+            },
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )));
+        if self.session.is_none() {
+            lines.push(Line::from(Span::styled(
+                if is_tr {
+                    "  etkin oturum yok"
+                } else {
+                    "  no active session"
+                },
+                Style::default().fg(MUTED),
+            )));
+        } else if live_servers.is_empty() {
+            lines.push(Line::from(Span::styled(
+                if is_tr {
+                    "  dış MCP sunucusu bağlı değil"
+                } else {
+                    "  no external MCP servers connected"
+                },
+                Style::default().fg(MUTED),
+            )));
+        } else {
+            for server in &live_servers {
+                let name = server["name"].as_str().unwrap_or("mcp");
+                let transport = server["transport"].as_str().unwrap_or("stdio");
+                let trusted = if server["trusted"].as_bool().unwrap_or(false) {
+                    if is_tr { "güvenilir" } else { "trusted" }
+                } else if is_tr {
+                    "güvensiz"
+                } else {
+                    "untrusted"
+                };
+                let tools = server["namespaced_tools"]
+                    .as_array()
+                    .or_else(|| server["tools"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(Line::from(vec![
+                    Span::styled("  ● ", Style::default().fg(SUCCESS)),
+                    Span::styled(
+                        format!("{name} "),
+                        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{transport} · {trusted}"),
+                        Style::default().fg(MUTED),
+                    ),
+                ]));
+                if !tools.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        format!("      {tools}"),
+                        Style::default().fg(MUTED),
+                    )));
+                }
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
             if is_tr {
                 format!(" {} yerleşik dahili MCP etkin", presets.len())
             } else {
                 format!(" {} bundled internal MCPs active", presets.len())
             },
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ))];
+        )));
         for preset in presets {
             let name = preset.as_str();
             lines.push(Line::from(vec![

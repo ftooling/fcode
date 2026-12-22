@@ -50,6 +50,7 @@ export default defineConfig({
   description,
   base: '/fcode/',
   cleanUrls: true,
+  appearance: 'dark',
   lastUpdated: false,
   ignoreDeadLinks: false,
   sitemap: {
@@ -59,7 +60,27 @@ export default defineConfig({
     ['link', { rel: 'icon', href: '/fcode/favicon.ico' }],
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/fcode/fcode-mark.svg' }],
     ['link', { rel: 'canonical', href: `${site}/` }],
-    ['meta', { name: 'theme-color', content: '#0e0f11' }],
+    [
+      'link',
+      {
+        rel: 'preload',
+        href: '/fcode/fonts/archivo-latin-wght-normal.woff2',
+        as: 'font',
+        type: 'font/woff2',
+        crossorigin: '',
+      },
+    ],
+    [
+      'link',
+      {
+        rel: 'preload',
+        href: '/fcode/fonts/ibm-plex-mono-latin-400-normal.woff2',
+        as: 'font',
+        type: 'font/woff2',
+        crossorigin: '',
+      },
+    ],
+    ['meta', { name: 'theme-color', content: '#090d12' }],
     ['meta', { name: 'application-name', content: 'fcode' }],
     ['meta', { name: 'author', content: 'ftooling' }],
     ['meta', { name: 'robots', content: 'index, follow' }],
@@ -81,11 +102,13 @@ export default defineConfig({
     lineNumbers: true,
   },
   themeConfig: {
-    logo: '/fcode-mark.svg',
-    // The custom theme renders the stacked fcode / f*ckcode wordmark in the top-left lockup.
+    logo: '/fcode-mark-on-dark.svg',
+    // The custom theme renders the stacked fcode / f*ckcode wordmark in the
+    // top-left lockup; the title anchor links to /fcode/.
     siteTitle: false,
     siteTitleString: 'fcode · native coding-agent harness',
     nav: [
+      { text: 'ftooling.dev', link: rootSite },
       { text: 'Guide', link: '/getting-started' },
       { text: 'CLI & TUI', link: '/cli-tui' },
       { text: 'Desktop', link: '/desktop' },

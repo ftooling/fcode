@@ -1,0 +1,8 @@
+Self-hosted web fonts for the fcode documentation site:
+- Archivo variable (latin and latin-ext subsets), SIL Open Font License 1.1:
+  website/public/fonts/OFL-Archivo.txt
+- IBM Plex Mono 400, 500, and 600 (latin and latin-ext subsets), SIL Open Font
+  License 1.1: website/public/fonts/OFL-IBMPlexMono.txt
+
+These files are served locally under /fcode/fonts/; no third-party font CDN is
+used.

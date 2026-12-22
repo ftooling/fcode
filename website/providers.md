@@ -16,7 +16,8 @@ covers everything else.
 ## The `/connect` catalog
 
 `/connect` opens a searchable catalog of 330 known providers: hosted APIs,
-gateways, and local inference servers: from the TUI or the desktop. Each entry
+gateways, and local inference servers from the TUI. The same catalog backs the
+Desktop provider wizard (`/providers` or **Connect Provider**). Each entry
 supplies the base URL, one of the five wire protocols (`openai_chat`,
 `openai_responses`, `anthropic_messages`, `gemini_native`, `vertex`), and the name of the
 credential environment variable. Selecting an entry writes a `providers.toml`
@@ -233,7 +234,9 @@ Pick a provider on step 1 (detected local servers on top, popular and searchable
 catalog below), then paste an API key or use one-click connect for local servers
 and Vertex AI ADC on step 2, and press **Connect & Test**. Advanced controls
 (Base URL, wire, multi-key pool, headers, models) are in the collapsible
-**Advanced / Manual Edit** section. CLI, TUI, and Desktop all call the same
+**Advanced / Manual Edit** section. CLI `fcode providers connect` and TUI
+`/connect` share the same manual flags (`--base-url`, `--wire`, `--models`,
+`--key`, `--key-env`). CLI, TUI, and Desktop all call the same
 daemon endpoints, so capabilities are identical.
 
 Google Vertex AI uses Application Default Credentials instead of a static key:

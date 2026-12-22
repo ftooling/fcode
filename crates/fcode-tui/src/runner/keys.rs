@@ -709,10 +709,10 @@ fn handle_chat_key(
                 return Ok(None);
             }
             state.set_input("");
-            state.remember_prompt(&line);
             if line.starts_with('/') {
                 return dispatch_slash(&line, state, runtime, client, tx, active_session);
             }
+            state.remember_prompt(&line);
             let mention_paths =
                 fcode_tui::app::mentions::parse_mention_paths(&line, &state.mention_files);
             if !mention_paths.is_empty() {
