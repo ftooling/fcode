@@ -6,10 +6,9 @@ same CI job on GitHub-hosted standard runners, inside an isolated temporary
 were built/installed and measured together; unavailable tools are marked
 `N/A (not installed)` or `N/A (install failed)` and never guessed.
 
-This page publishes the recorded v1.0.2 run; v1.0.5 carries the evidence forward
-without claiming a new benchmark run. Raw evidence: `benchmarks/results.json` (schema 1, release 1.0.2) and
-`benchmarks/harness-bench-v1.0.2.json`, from [run 50552398228](https://github.com/ftooling/fcode/actions/runs/50552398228)
-(commit `9990b0f`, 2026-12-19T23:18:56Z).
+This page publishes the recorded v1.0.5 run. Raw evidence: `benchmarks/results.json` (schema 1, release 1.0.5) and
+`benchmarks/harness-bench-v1.0.5.json`, from [run 51123349979](https://github.com/ftooling/fcode/actions/runs/51123349979)
+(commit `f720f8a`, 2026-12-22T17:35:56Z).
 
 ## Runners
 
@@ -19,7 +18,7 @@ without claiming a new benchmark run. Raw evidence: `benchmarks/results.json` (s
 | Platform | Linux x86_64 | Windows x64 |
 | Rust | `rustc 1.100.1 (20ddd0171 2026-11-25)` | `rustc 1.100.1 (20ddd0171 2026-11-25)` |
 | Timer | `hyperfine 2.0.0` | .NET `Stopwatch` |
-| Generated at | 2026-12-19T23:18:56Z | 2026-12-19T23:18:56Z |
+| Generated at | 2026-12-22T17:35:56Z | 2026-12-22T17:39:07Z |
 
 Reproduce:
 
@@ -42,42 +41,42 @@ package could not be measured on that runner in this run.
 
 | Tool | Ubuntu `--version` | Ubuntu `--help` | Windows `--version` | Windows `--help` |
 |---|---:|---:|---:|---:|
-| `fcode` | 1.10 ms | 1.01 ms | 31.27 ms | 31.29 ms |
-| `opencode` | 81.50 ms | 85.04 ms | 196.18 ms | 191.30 ms |
-| `claude` | 10.39 ms | 35.80 ms | 62.34 ms | 122.94 ms |
-| `codex` | 36.83 ms | 37.15 ms | 115.63 ms | 110.80 ms |
-| `gemini` | 1291.13 ms | 1242.84 ms | 2642.90 ms | 2661.53 ms |
-| `aider` | 613.87 ms | 627.22 ms | 1308.44 ms | 1381.21 ms |
+| `fcode` | 1.29 ms | 1.28 ms | 15.69 ms | 15.57 ms |
+| `opencode` | 107.24 ms | 106.43 ms | 111.40 ms | 112.55 ms |
+| `claude` | 11.70 ms | 40.23 ms | 31.37 ms | 73.09 ms |
+| `codex` | 41.83 ms | 41.94 ms | 82.84 ms | 82.87 ms |
+| `gemini` | 1647.17 ms | 1646.71 ms | 1524.46 ms | 1509.87 ms |
+| `aider` | 799.46 ms | 812.02 ms | 901.90 ms | 952.06 ms |
 
 ### Peak RSS for the `--version` probe (Windows sampled working set)
 
 | Tool | Ubuntu `--version` peak RSS | Windows `--version` peak RSS |
 |---|---:|---:|
-| `fcode` | 4.1 MiB | 2.3 MiB |
-| `opencode` | 88.9 MiB | 79.0 MiB |
-| `claude` | 40.2 MiB | 14.4 MiB |
-| `codex` | 48.9 MiB | 35.1 MiB |
-| `gemini` | 211.4 MiB | 128.7 MiB |
-| `aider` | 75.8 MiB | 86.1 MiB |
+| `fcode` | 4.2 MiB | 2.3 MiB |
+| `opencode` | 89.1 MiB | 77.8 MiB |
+| `claude` | 40.7 MiB | 8.1 MiB |
+| `codex` | 49.7 MiB | 35.0 MiB |
+| `gemini` | 213.7 MiB | 128.9 MiB |
+| `aider` | 75.9 MiB | 86.1 MiB |
 
 ### Cold startup (no warmup, 5 runs; `--version` / `--help` median)
 
 | Tool | Ubuntu `--version` | Ubuntu `--help` | Windows `--version` | Windows `--help` |
 |---|---:|---:|---:|---:|
-| `fcode` | 1.03 ms | 1.06 ms | 31.32 ms | 31.29 ms |
-| `opencode` | 79.88 ms | 77.75 ms | 186.37 ms | 190.93 ms |
-| `claude` | 9.45 ms | 34.82 ms | 53.67 ms | 105.96 ms |
-| `codex` | 34.74 ms | 36.78 ms | 124.26 ms | 109.47 ms |
-| `gemini` | 1244.44 ms | 1251.39 ms | 2632.72 ms | 2645.44 ms |
-| `aider` | 615.78 ms | 626.74 ms | 1309.13 ms | 1329.73 ms |
+| `fcode` | 1.33 ms | 1.29 ms | 15.46 ms | 15.65 ms |
+| `opencode` | 99.60 ms | 104.91 ms | 109.61 ms | 112.26 ms |
+| `claude` | 11.71 ms | 42.93 ms | 30.66 ms | 68.38 ms |
+| `codex` | 41.83 ms | 41.59 ms | 79.48 ms | 89.60 ms |
+| `gemini` | 1676.78 ms | 1663.46 ms | 1537.37 ms | 1500.08 ms |
+| `aider` | 829.89 ms | 812.51 ms | 851.24 ms | 935.96 ms |
 
 ### Installed footprint (binary / package)
 
 | Tool | Version (Ubuntu) | Ubuntu binary | Ubuntu package | Version (Windows) | Windows binary | Windows package |
 |---|---|---:|---:|---|---:|---:|
-| `fcode` | 1.0.2 | 23.5 MB | 23.5 MB | 1.0.2 | 17.2 MB | 17.2 MB |
+| `fcode` | 1.0.5 | 26.0 MB | 26.0 MB | 1.0.5 | 19.5 MB | 19.5 MB |
 | `opencode` | opencode v2.6.4 | 270.5 MB | 270.5 MB | opencode v2.6.4 | 272.6 MB | 272.6 MB |
-| `claude` | 2.1.353 (Claude Code) | 324.4 MB | 324.6 MB | 2.1.353 (Claude Code) | 326.5 MB | 653.2 MB |
+| `claude` | 2.1.355 (Claude Code) | 326.4 MB | 326.6 MB | 2.1.355 (Claude Code) | 328.4 MB | 657.1 MB |
 | `codex` | codex-cli 0.179.0 | 0.0 MB | 432.9 MB | codex-cli 0.179.0 | 0.0 MB | 508.9 MB |
 | `gemini` | 0.74.1 | 0.0 MB | 126.1 MB | 0.74.1 | 0.0 MB | 135.4 MB |
 | `aider` | aider 0.86.2 | 0.0 MB | 649.2 MB | aider 0.86.2 | 0.1 MB | 607.8 MB |
@@ -90,17 +89,17 @@ MCP uses 500 in-process `DuplexStream` calls.
 
 | Metric | Ubuntu runner | Windows runner |
 |---|---:|---:|
-| Daemon RSS, idle | 13.6 MiB | N/A |
-| Daemon RSS, 10 sessions | 14.3 MiB | N/A |
-| Hash read, 20k lines | 1.43 ms | 1.74 ms |
-| 200 atomic LINE#HASH edits | 3.50 ms | 5.93 ms |
-| Hash edit throughput | 57,201 edits/s | 33,720 edits/s |
-| Repository search median | 24.44 ms | 2.06 ms |
-| In-process MCP dispatch median | 0.33 ms | N/A |
-| SQLite WAL + sqlite-vec + FTS5 RRF (`k=60`) median | 2.18 ms | N/A |
-| Hermes Harness-Bench | 7/7 (100.0%) in 4.63 ms | N/A |
+| Daemon RSS, idle | 14.7 MiB | N/A |
+| Daemon RSS, 10 sessions | 15.2 MiB | N/A |
+| Hash read, 20k lines | 2.14 ms | 1.54 ms |
+| 200 atomic LINE#HASH edits | 4.51 ms | 6.08 ms |
+| Hash edit throughput | 44,373 edits/s | 32,881 edits/s |
+| Repository search median | 34.45 ms | 1.34 ms |
+| In-process MCP dispatch median | 0.38 ms | N/A |
+| SQLite WAL + sqlite-vec + FTS5 RRF (`k=60`) median | 2.75 ms | N/A |
+| Hermes Harness-Bench | 7/7 (100.0%) in 5.32 ms | N/A |
 
-Raw evidence: `benchmarks/harness-bench-v1.0.2.json`.
+Raw evidence: `benchmarks/harness-bench-v1.0.5.json`.
 
 ## Architecture and feature comparison
 

@@ -7,7 +7,7 @@
 import { readFileSync } from "node:fs";
 
 const resultsPath = process.argv[2] ?? "dist/results.json";
-const harnessPath = process.argv[3] ?? "dist/harness-bench-v1.0.2.json";
+const harnessPath = process.argv[3] ?? "dist/harness-bench-v1.0.5.json";
 const results = JSON.parse(readFileSync(resultsPath, "utf8").replace(/^\uFEFF/, ""));
 const harness = JSON.parse(readFileSync(harnessPath, "utf8").replace(/^\uFEFF/, ""));
 const harnessName = harnessPath.split(/[\\/]/).pop() ?? "harness-bench.json";
@@ -85,7 +85,7 @@ const runnerWindows = windows.environment?.runner ?? "GitHub-hosted windows-late
 const lines = [
   "# fcode neutral multi-competitor benchmark summary",
   "",
-  `- Release: **${results.release ?? windows.release ?? "1.0.2"}**`,
+  `- Release: **${results.release ?? windows.release ?? "1.0.5"}**`,
   `- Commit: \`${results.commit ?? "unknown"}\``,
   `- Generated at: ${results.generated_at ?? "unknown"}`,
   `- Runners: ${runnerUbuntu} and ${runnerWindows}`,
