@@ -745,6 +745,22 @@ export function mockDaemon() {
         const kind = new URLSearchParams(path.split("?")[1] ?? "").get("kind") ?? "mcp";
         return JSON.stringify({ kind, format: kind === "providers" ? "toml" : "json", path: `/mock/.config/fcode/${kind}`, content: rawConfigs[kind] ?? "{}" });
       }
+      const sessionMcpMatch = /^\/api\/v1\/sessions\/([^/]+)\/mcp$/.exec(bare);
+      if (sessionMcpMatch) {
+        if (scenario === "mcp" || scenario === "visuals") {
+          return JSON.stringify({
+            servers: [{
+              name: "fcode-filesystem",
+              transport: "stdio",
+              trusted: true,
+              tools: ["read", "edit"],
+              namespaced_tools: ["mcp__fcode-filesystem__read", "mcp__fcode-filesystem__edit"],
+            }],
+            tool_count: 2,
+          });
+        }
+        return JSON.stringify({ servers: [], tool_count: 0 });
+      }
       const genericSessionMatch = /^\/api\/v1\/sessions\/([^/]+)$/.exec(bare);
       if (genericSessionMatch) {
         const sid = decodeURIComponent(genericSessionMatch[1] ?? "");
@@ -905,7 +921,7 @@ export function mockDaemon() {
         const promptMatch = /^\/api\/v1\/sessions\/([^/]+)\/prompt$/.exec(bare);
         const sid = promptMatch ? decodeURIComponent(promptMatch[1] ?? "") : sessions[0].id;
         const promptText = String(body.text ?? "");
-        window.__FCODE_PROMPT_POSTS.push({ sessionId: sid, text: promptText });
+        window.__FCODE_PROMPT_POSTS.push({ sessionId: sid, text: promptText, body: JSON.parse(JSON.stringify(body)) });
         if (scenario === "slow") await new Promise((resolve) => setTimeout(resolve, 5000));
         if (scenario === "prompt-error") {
           pushRuntimeEvent(sid, { type: "user_message", data: { text: promptText } });

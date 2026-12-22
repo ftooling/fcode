@@ -15,7 +15,7 @@ import { dequeuePrompt, enqueuePrompt, removeQueuedPrompt, setBaseModel, state }
 import { el, hooks, pushSystemNote, syncWindowTitle } from "./actions-context";
 import { handleSettingsSlash, patchSettings, refreshCatalog } from "./actions-settings";
 import { handleWorkspaceSlash } from "./actions-workspace";
-import type { MessageImageView, PermissionMode, ToolView } from "./types";
+import type { MessageImageView, PermissionMode, ToolView, UiState } from "./types";
 
 let closeSse: (() => void) | null = null;
 let createInFlight: Promise<void> | null = null;
@@ -285,6 +285,57 @@ export async function loadSwarm(): Promise<void> {
   }
 }
 
+/** Optional per-session runtime fields sent on POST /api/v1/sessions. */
+export function sessionCreateOptions(source: UiState = state): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  const runtimeMode = source.sessionRuntimeMode.trim();
+  if (runtimeMode) options.runtime_mode = runtimeMode;
+  const promptAppend = source.sessionSystemPromptAppend.trim();
+  if (promptAppend) options.system_prompt_append = promptAppend;
+  if (source.sessionMaxSteps !== null && Number.isFinite(source.sessionMaxSteps) && source.sessionMaxSteps > 0) {
+    options.max_steps = Math.max(4, Math.min(512, Math.round(source.sessionMaxSteps)));
+  }
+  if (source.sessionMaxTokens !== null && Number.isFinite(source.sessionMaxTokens) && source.sessionMaxTokens > 0) {
+    options.max_tokens = Math.max(1, Math.min(131072, Math.round(source.sessionMaxTokens)));
+  }
+  options.trust_mcp = source.sessionTrustMcp;
+  if (Array.isArray(source.sessionMcpServers) && source.sessionMcpServers.length > 0) {
+    options.mcp_servers = source.sessionMcpServers;
+  }
+  return options;
+}
+
+/** Optional per-turn overrides sent on POST /api/v1/sessions/{id}/prompt. */
+export function promptTurnOptions(source: UiState = state): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (source.turnMaxSteps !== null && Number.isFinite(source.turnMaxSteps) && source.turnMaxSteps > 0) {
+    options.max_steps = Math.max(4, Math.min(512, Math.round(source.turnMaxSteps)));
+  }
+  if (source.turnMaxTokens !== null && Number.isFinite(source.turnMaxTokens) && source.turnMaxTokens > 0) {
+    options.max_tokens = Math.max(1, Math.min(131072, Math.round(source.turnMaxTokens)));
+  }
+  const model = source.turnModel.trim();
+  if (model) options.model = modelWithEffort(model, source.reasoning);
+  return options;
+}
+
+/** Read live connected MCP servers and tools for the active session. */
+export async function refreshSessionMcp(sessionId?: string): Promise<void> {
+  const target = (sessionId ?? state.session ?? "").trim();
+  if (!target) {
+    state.sessionMcp = null;
+    if (state.inspector === "snapshot") hooks.renderInspector();
+    return;
+  }
+  try {
+    const view = await apiGet<Json>(`/api/v1/sessions/${encodeURIComponent(target)}/mcp`);
+    if ((state.session ?? "") === target) state.sessionMcp = view;
+  } catch {
+    // Keep the last known live view on transient poll failures.
+  }
+  if (state.inspector === "snapshot") hooks.renderInspector();
+}
+
 export function newDraft(): void {
   // Any draft action from a secondary page must return to the chat view and
   // resync the sidebar highlight before resetting the transcript.
@@ -294,6 +345,7 @@ export function newDraft(): void {
   state.selectionEpoch += 1;
   state.session = null;
   state.sessionSummary = null;
+  state.sessionMcp = null;
   state.sessionStatus = "idle";
   state.title = "new session";
   pendingUserImages = [];
@@ -326,6 +378,7 @@ export async function createSession(): Promise<void> {
     permission: state.permissionMode,
     environment_id: state.activeEnvironmentId,
     surface: "desktop",
+    ...sessionCreateOptions(state),
   });
   const sessionId = String(
     created.session?.id ?? created.session?.summary?.id ?? created.summary?.id ?? created.id ?? "",
@@ -339,6 +392,7 @@ export async function createSession(): Promise<void> {
   state.messages = [];
   state.lastSeq = 0;
   state.approval = null;
+  state.sessionMcp = null;
   if (state.model) {
     try {
       await apiPost(`/api/v1/sessions/${sessionId}/model`, {
@@ -354,6 +408,8 @@ export async function createSession(): Promise<void> {
   await loadEvents(true);
   if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
   await loadSessionSummary();
+  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  await refreshSessionMcp(sessionId);
   if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
   attachSessionStream(sessionId);
 }
@@ -395,12 +451,15 @@ export async function switchSession(id: string): Promise<void> {
   state.diffPath = null;
   state.approval = null;
   state.approvalInspect = false;
+  state.sessionMcp = null;
   pendingUserImages = [];
   pendingUserPromptText = "";
   hooks.renderChat();
   await loadEvents(true);
   if (state.selectionEpoch !== epoch || state.session !== id) return;
   await loadSessionSummary();
+  if (state.selectionEpoch !== epoch || state.session !== id) return;
+  await refreshSessionMcp(id);
   if (state.selectionEpoch !== epoch || state.session !== id) return;
   syncWindowTitle();
   attachSessionStream(id);
@@ -525,6 +584,7 @@ async function submitPromptText(trimmed: string): Promise<void> {
   try {
     const body: Record<string, unknown> = {
       text: promptText,
+      ...promptTurnOptions(state),
     };
     if (images.length > 0) body.images = images;
     const outcome = await apiPost<Json>(`/api/v1/sessions/${session}/prompt`, body);

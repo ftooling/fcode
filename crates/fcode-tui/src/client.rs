@@ -155,6 +155,11 @@ impl DaemonClient {
         self.get(&format!("/api/v1/sessions/{session}")).await
     }
 
+    /// Live connected MCP servers and tools for a session.
+    pub async fn session_mcp(&self, session: &str) -> Result<Value, String> {
+        self.get(&format!("/api/v1/sessions/{session}/mcp")).await
+    }
+
     /// Events after a sequence.
     pub async fn events(&self, session: &str, after: u64, limit: u32) -> Result<Value, String> {
         self.get(&format!(
@@ -576,6 +581,8 @@ pub struct PollSnapshot {
     pub swarm: Option<Value>,
     /// Session permission mode.
     pub permission: Option<String>,
+    /// Live connected MCP servers and tools for the selected session.
+    pub session_mcp: Option<Value>,
 }
 
 /// Messages from background tasks to the UI.
@@ -697,6 +704,9 @@ pub async fn poll_loop(
             }
             if let Ok(view) = client.snapshot(&session).await {
                 snapshot.session = Some(view);
+            }
+            if let Ok(view) = client.session_mcp(&session).await {
+                snapshot.session_mcp = Some(view);
             }
             while let Ok(page) = client.events(&session, last_seq, 200).await {
                 let events = page["events"].as_array().cloned().unwrap_or_default();

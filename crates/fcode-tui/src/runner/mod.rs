@@ -398,6 +398,9 @@ pub(super) fn apply_ui_event(
                     state.pending = true;
                 }
             }
+            if let Some(view) = &snapshot.session_mcp {
+                state.session_mcp = Some(view.clone());
+            }
             if let Some(swarm) = &snapshot.swarm {
                 state.apply_swarm(swarm);
             }
@@ -686,6 +689,62 @@ mod tests {
             first_ready_route(&serde_json::json!({"models": []})),
             None,
             "no ready route resolves to nothing rather than a guessed vendor"
+        );
+    }
+
+    #[test]
+    fn snapshot_carries_live_session_mcp_view() {
+        let mut state = AppState {
+            session: Some("019b0000-0000-7000-8000-000000000001".into()),
+            ..Default::default()
+        };
+        let snapshot = client::PollSnapshot {
+            session_id: Some("019b0000-0000-7000-8000-000000000001".into()),
+            session_mcp: Some(serde_json::json!({
+                "servers": [{
+                    "name": "files",
+                    "transport": "stdio",
+                    "trusted": true,
+                    "tools": ["read"],
+                    "namespaced_tools": ["mcp__files__read"]
+                }],
+                "tool_count": 1
+            })),
+            ..Default::default()
+        };
+        apply_ui_event(
+            &mut state,
+            UiEvent::Snapshot(Box::new(snapshot)),
+            &Arc::new(Mutex::new(Some(
+                "019b0000-0000-7000-8000-000000000001".into(),
+            ))),
+        );
+        assert_eq!(
+            state
+                .session_mcp
+                .as_ref()
+                .and_then(|view| view["tool_count"].as_u64()),
+            Some(1)
+        );
+        let transient = client::PollSnapshot {
+            session_id: Some("019b0000-0000-7000-8000-000000000001".into()),
+            session_mcp: None,
+            ..Default::default()
+        };
+        apply_ui_event(
+            &mut state,
+            UiEvent::Snapshot(Box::new(transient)),
+            &Arc::new(Mutex::new(Some(
+                "019b0000-0000-7000-8000-000000000001".into(),
+            ))),
+        );
+        assert_eq!(
+            state
+                .session_mcp
+                .as_ref()
+                .and_then(|view| view["tool_count"].as_u64()),
+            Some(1),
+            "transient poll failure must not clear the live MCP view"
         );
     }
 

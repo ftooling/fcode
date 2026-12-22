@@ -380,6 +380,7 @@ impl AppState {
         self.session = Some(session);
         self.messages.clear();
         self.diff.clear();
+        self.session_mcp = None;
         self.last_seq = 0;
         self.pending = false;
         self.local_pending = false;
@@ -396,6 +397,7 @@ impl AppState {
         self.session = None;
         self.messages.clear();
         self.diff.clear();
+        self.session_mcp = None;
         self.diff_open = true;
         self.approval = None;
         self.approval_inspect = false;

@@ -80,6 +80,94 @@ test("MCP page shows connected external tools and plugin slash commands run via 
   expect(commandBody.command).toBe("/focus");
 });
 
+test("session inspector wires advanced session and per-turn options without cluttering the composer", async ({ page }) => {
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(String(error)));
+  await page.addInitScript(mockDaemon);
+  await page.goto("/?scenario=welcome", { waitUntil: "networkidle" });
+  await expect(page.locator(".composer-wrap [data-session-options]")).toHaveCount(0);
+
+  await page.click("#inspector-toggle");
+  await page.click("#inspector-tabs [data-panel='snapshot']");
+  const details = page.locator("[data-session-options]");
+  await expect(details).toBeVisible();
+  await expect(details).not.toHaveAttribute("open", "");
+  await details.locator("summary").click();
+  await expect(details).toHaveAttribute("open", "");
+
+  await page.selectOption("#session-runtime-mode", "approval-required");
+  await page.fill("#session-system-prompt-append", "Always cite files.");
+  await page.fill("#session-max-steps", "12");
+  await page.fill("#session-max-tokens", "2048");
+  await page.check("#session-trust-mcp");
+  await page.fill(
+    "#session-mcp-servers",
+    JSON.stringify([{ name: "files", command: "fcode-mcp", args: ["--preset", "fcode-filesystem"] }]),
+  );
+  await page.fill("#turn-max-steps", "5");
+  await page.fill("#turn-max-tokens", "1024");
+  await page.fill("#turn-model", "mock-provider/mock-model-pro");
+  await page.click("#session-options-form button[type='submit']");
+  await expect(page.locator("#toast")).toContainText("Session options saved");
+  await page.click("#inspector-close");
+
+  await page.fill("#prompt", "Use the configured options.");
+  await page.click("#send");
+  await expect.poll(() => page.evaluate(() => window.__FCODE_SESSION_POSTS.length)).toBe(1);
+  const sessionBody = await page.evaluate(() => window.__FCODE_SESSION_POSTS[0]);
+  expect(sessionBody.runtime_mode).toBe("approval-required");
+  expect(sessionBody.system_prompt_append).toBe("Always cite files.");
+  expect(sessionBody.max_steps).toBe(12);
+  expect(sessionBody.max_tokens).toBe(2048);
+  expect(sessionBody.trust_mcp).toBe(true);
+  expect(sessionBody.mcp_servers).toEqual([
+    { name: "files", command: "fcode-mcp", args: ["--preset", "fcode-filesystem"] },
+  ]);
+  const promptBody = await page.evaluate(() => window.__FCODE_PROMPT_POSTS[0].body);
+  expect(promptBody.max_steps).toBe(5);
+  expect(promptBody.max_tokens).toBe(1024);
+  expect(promptBody.model).toBe("mock-provider/mock-model-pro#high");
+  expect(errors).toEqual([]);
+});
+
+test("session options reject invalid MCP entries and send explicit untrusted policy", async ({ page }) => {
+  await page.addInitScript(mockDaemon);
+  await page.goto("/?scenario=welcome", { waitUntil: "networkidle" });
+  await page.click("#inspector-toggle");
+  await page.click("#inspector-tabs [data-panel='snapshot']");
+  await page.locator("[data-session-options] summary").click();
+  await page.selectOption("#session-runtime-mode", "auto");
+  await page.fill("#session-mcp-servers", '["not-an-object"]');
+  await page.click("#session-options-form button[type='submit']");
+  await expect(page.locator("#toast")).toContainText("Each MCP server entry");
+  await page.fill("#session-mcp-servers", JSON.stringify([{ name: "files", transport: "stdio", command: "fcode-mcp" }]));
+  await page.click("#session-options-form button[type='submit']");
+  await expect(page.locator("#toast")).toContainText("Session options saved");
+  await page.click("#inspector-close");
+  await page.fill("#prompt", "Check explicit trust policy.");
+  await page.click("#send");
+  await expect.poll(() => page.evaluate(() => window.__FCODE_SESSION_POSTS.length)).toBe(1);
+  const sessionBody = await page.evaluate(() => window.__FCODE_SESSION_POSTS[0]);
+  expect(sessionBody.runtime_mode).toBe("auto");
+  expect(sessionBody.trust_mcp).toBe(false);
+  expect(sessionBody.mcp_servers).toEqual([{ name: "files", transport: "stdio", command: "fcode-mcp" }]);
+});
+
+test("session inspector renders live session MCP tools from the session endpoint", async ({ page }) => {
+  await page.addInitScript(mockDaemon);
+  await page.goto("/?scenario=mcp&session=019b0000-0000-7000-8000-000000000001", { waitUntil: "networkidle" });
+  await page.click("#inspector-toggle");
+  await page.click("#inspector-tabs [data-panel='snapshot']");
+  const live = page.locator("[data-inspector-session-mcp]");
+  await expect(live).toBeVisible();
+  await expect(live).toContainText("Live session MCP");
+  await expect(live).toContainText("2 tools");
+  await expect(live).toContainText("fcode-filesystem");
+  await expect(live).toContainText("stdio");
+  await expect(live).toContainText("trusted");
+  await expect(live).toContainText("mcp__fcode-filesystem__read");
+});
+
 test("onboarding nested provider wizard reads the nested card for connect and test", async ({ page }) => {
   await open(page, "onboarding");
   const onboarding = page.locator(".onboarding-modal");

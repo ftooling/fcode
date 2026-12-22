@@ -20,7 +20,7 @@ import { openRemoteBrowserModal } from "../ui/remote-browser";
 import { dismissWorkspace, rememberWorkspace, state } from "./store";
 import { el, hooks, syncWindowTitle } from "./actions-context";
 import { refreshCatalog } from "./actions-settings";
-import { newDraft, switchSession } from "./actions-session";
+import { newDraft, refreshSessionMcp, switchSession } from "./actions-session";
 import {
   parseWorkspaceEnvironment,
   remoteWorkspacePath,
@@ -415,6 +415,7 @@ export async function refreshMcp(): Promise<void> {
     ]);
     state.mcp = servers.servers ?? [];
     state.mcpRuntime = runtime ?? null;
+    if (state.session) await refreshSessionMcp(state.session);
     if (state.sideTab === "mcp" || state.sideTab === "settings") hooks.renderSidePanel();
   } catch {
     // Retry on next visit.

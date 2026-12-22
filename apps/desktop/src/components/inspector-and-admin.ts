@@ -133,6 +133,58 @@ export async function handleSharedFormSubmit(
     ctx.onAfterChange();
     return true;
   }
+  if (form.id === "session-options-form") {
+    const rawMcp = String(form.querySelector<HTMLTextAreaElement>("#session-mcp-servers")?.value ?? "").trim();
+    let mcpServers: Json[] = [];
+    if (rawMcp) {
+      try {
+        const parsed = JSON.parse(rawMcp) as unknown;
+        if (!Array.isArray(parsed)) throw new Error("not an array");
+        for (const entry of parsed) {
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("entry");
+          const record = entry as Record<string, unknown>;
+          if (typeof record.name !== "string" || !record.name.trim()) throw new Error("name");
+          const transport = typeof record.transport === "string" ? record.transport : "stdio";
+          if (!["stdio", "streamable_http", "streamable-http", "http", "sse"].includes(transport)) {
+            throw new Error("transport");
+          }
+          if (transport === "stdio") {
+            if (typeof record.command !== "string" || !record.command.trim()) throw new Error("command");
+          } else if (typeof record.url !== "string" || !record.url.trim()) {
+            throw new Error("url");
+          }
+        }
+        mcpServers = parsed as Json[];
+      } catch {
+        ctx.toast(t("session.optionsInvalidMcpEntry"));
+        return true;
+      }
+    }
+    const limit = (selector: string, min: number, max: number): number | null => {
+      const raw = String(form.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector)?.value ?? "").trim();
+      if (!raw) return null;
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed)) return null;
+      return Math.max(min, Math.min(max, Math.round(parsed)));
+    };
+    const promptAppend = String(form.querySelector<HTMLTextAreaElement>("#session-system-prompt-append")?.value ?? "").trim();
+    if (new TextEncoder().encode(promptAppend).length > 32 * 1024) {
+      ctx.toast(t("session.optionsPromptTooLong"));
+      return true;
+    }
+    state.sessionRuntimeMode = String(form.querySelector<HTMLSelectElement>("#session-runtime-mode")?.value ?? "").trim();
+    state.sessionSystemPromptAppend = promptAppend;
+    state.sessionMaxSteps = limit("#session-max-steps", 4, 512);
+    state.sessionMaxTokens = limit("#session-max-tokens", 1, 131072);
+    state.sessionTrustMcp = Boolean(form.querySelector<HTMLInputElement>("#session-trust-mcp")?.checked);
+    state.sessionMcpServers = mcpServers;
+    state.turnMaxSteps = limit("#turn-max-steps", 4, 512);
+    state.turnMaxTokens = limit("#turn-max-tokens", 1, 131072);
+    state.turnModel = String(form.querySelector<HTMLInputElement>("#turn-model")?.value ?? "").trim();
+    ctx.toast(t("session.optionsSaved"));
+    ctx.onAfterChange();
+    return true;
+  }
   if (form.id === "mcp-form") {
     const fd = new FormData(form);
     const transport = String(fd.get("transport") || "stdio");
@@ -300,6 +352,94 @@ export async function handleSharedShellAction(
   return false;
 }
 
+function renderSessionMcpInspector(): string {
+  const view = state.sessionMcp;
+  const servers = Array.isArray((view as any)?.servers) ? ((view as any).servers as Json[]) : [];
+  const toolCount = Number((view as any)?.tool_count ?? 0);
+  if (!state.session) {
+    return `<div class="inspector-section" data-inspector-session-mcp>
+      <h3>${escapeHtml(t("session.liveMcp"))}</h3>
+      <div class="empty">${escapeHtml(t("sessionInfo.noSession"))}</div>
+    </div>`;
+  }
+  const rows = servers.length === 0
+    ? `<div class="empty">${escapeHtml(t("mcp.noConnectedTools"))}</div>`
+    : servers.map((server) => {
+        const name = String((server as any)?.name ?? "");
+        const transport = String((server as any)?.transport ?? "stdio");
+        const trusted = Boolean((server as any)?.trusted);
+        const names = Array.isArray((server as any)?.namespaced_tools)
+          ? ((server as any).namespaced_tools as Json[])
+          : Array.isArray((server as any)?.tools)
+            ? ((server as any).tools as Json[])
+            : [];
+        const tools = names.map((tool) => `<code>${escapeHtml(String(tool ?? ""))}</code>`).join(" ");
+        return `<div class="session-mcp-server" data-session-mcp-server="${escapeHtml(name)}">
+          <div class="session-mcp-server-head">
+            <strong>${escapeHtml(name)}</strong>
+            <span class="hint">${escapeHtml(transport)} · ${escapeHtml(trusted ? t("session.liveMcpTrusted") : t("session.liveMcpUntrusted"))}</span>
+          </div>
+          <div class="session-mcp-tools">${tools}</div>
+        </div>`;
+      }).join("");
+  const count = toolCount > 0 ? ` · ${escapeHtml(t("session.liveMcpTools", { count: toolCount }))}` : "";
+  return `<div class="inspector-section" data-inspector-session-mcp>
+    <h3>${escapeHtml(t("session.liveMcp"))}${count}</h3>
+    ${rows}
+  </div>`;
+}
+
+function renderSessionOptionsInspector(): string {
+  const runtimes = ["", "approval-required", "auto-accept-edits", "auto", "full-access"];
+  const runtimeOptions = runtimes
+    .map((value) => `<option value="${escapeHtml(value)}" ${state.sessionRuntimeMode === value ? "selected" : ""}>${escapeHtml(value || t("session.runtimeModeDefault"))}</option>`)
+    .join("");
+  const mcpJson = state.sessionMcpServers.length > 0 ? JSON.stringify(state.sessionMcpServers, null, 2) : "";
+  return `<div class="inspector-section" data-session-options-section>
+    <h3>${escapeHtml(t("session.optionsTitle"))}</h3>
+    <details class="advanced-session-options" data-session-options>
+      <summary>${escapeHtml(t("session.optionsSummary"))}</summary>
+      <p class="hint">${escapeHtml(t("session.optionsHint"))}</p>
+      <form id="session-options-form" class="side-form session-options-form">
+        <label for="session-runtime-mode">${escapeHtml(t("session.runtimeMode"))}</label>
+        <select id="session-runtime-mode" name="runtime_mode">${runtimeOptions}</select>
+        <label for="session-system-prompt-append">${escapeHtml(t("session.systemPromptAppend"))}</label>
+        <textarea id="session-system-prompt-append" name="system_prompt_append" rows="2" placeholder="${escapeHtml(t("session.systemPromptPlaceholder"))}">${escapeHtml(state.sessionSystemPromptAppend)}</textarea>
+        <div class="session-options-grid">
+          <div>
+            <label for="session-max-steps">${escapeHtml(t("session.maxSteps"))}</label>
+            <input id="session-max-steps" name="max_steps" type="number" min="4" max="512" step="1" placeholder="64" value="${state.sessionMaxSteps === null ? "" : escapeHtml(String(state.sessionMaxSteps))}">
+          </div>
+          <div>
+            <label for="session-max-tokens">${escapeHtml(t("session.maxTokens"))}</label>
+            <input id="session-max-tokens" name="max_tokens" type="number" min="1" max="131072" step="1" placeholder="${escapeHtml(t("session.maxTokensPlaceholder"))}" value="${state.sessionMaxTokens === null ? "" : escapeHtml(String(state.sessionMaxTokens))}">
+          </div>
+        </div>
+        <label class="session-option-check" for="session-trust-mcp">
+          <input id="session-trust-mcp" name="trust_mcp" type="checkbox" ${state.sessionTrustMcp ? "checked" : ""}>
+          <span>${escapeHtml(t("session.trustMcp"))}</span>
+        </label>
+        <label for="session-mcp-servers">${escapeHtml(t("session.mcpServers"))}</label>
+        <textarea id="session-mcp-servers" name="mcp_servers" rows="3" spellcheck="false" placeholder='[{"name":"files","command":"fcode-mcp","args":["--preset","fcode-filesystem"]}]'>${escapeHtml(mcpJson)}</textarea>
+        <div class="section-title"><span>${escapeHtml(t("session.turnOptionsTitle"))}</span></div>
+        <div class="session-options-grid">
+          <div>
+            <label for="turn-max-steps">${escapeHtml(t("session.turnMaxSteps"))}</label>
+            <input id="turn-max-steps" name="turn_max_steps" type="number" min="4" max="512" step="1" placeholder="64" value="${state.turnMaxSteps === null ? "" : escapeHtml(String(state.turnMaxSteps))}">
+          </div>
+          <div>
+            <label for="turn-max-tokens">${escapeHtml(t("session.turnMaxTokens"))}</label>
+            <input id="turn-max-tokens" name="turn_max_tokens" type="number" min="1" max="131072" step="1" placeholder="${escapeHtml(t("session.maxTokensPlaceholder"))}" value="${state.turnMaxTokens === null ? "" : escapeHtml(String(state.turnMaxTokens))}">
+          </div>
+        </div>
+        <label for="turn-model">${escapeHtml(t("session.turnModel"))}</label>
+        <input id="turn-model" name="turn_model" type="text" placeholder="${escapeHtml(t("session.turnModelPlaceholder"))}" value="${escapeHtml(state.turnModel)}">
+        <button type="submit" class="primary-button">${escapeHtml(t("session.optionsSave"))}</button>
+      </form>
+    </details>
+  </div>`;
+}
+
 export function renderInspectorView(startSwarmFn: (goal: string) => Promise<void>): void {
   for (const button of document.querySelectorAll<HTMLButtonElement>("#inspector-tabs button")) {
     const active = button.dataset.panel === state.inspector;
@@ -330,7 +470,9 @@ export function renderInspectorView(startSwarmFn: (goal: string) => Promise<void
   const s = state.sessionSummary;
   body.innerHTML = `<div class="inspector-section"><h3>Session snapshot</h3>
     ${s ? `<dl class="snapshot-list"><dt>Session</dt><dd title="${escapeHtml(String(s.id ?? ""))}">${escapeHtml(workspaceName(state.cwd) || t("nav.sessions"))}</dd><dt>Status</dt><dd>${escapeHtml(String(s.status ?? ""))}</dd><dt>Model</dt><dd><code>${escapeHtml(String(s.model ?? ""))}</code></dd><dt>Events</dt><dd>${escapeHtml(String(s.event_count ?? 0))}</dd></dl>` : `<div class="empty">No active session.</div>`}
-  </div>`;
+  </div>
+  ${renderSessionMcpInspector()}
+  ${renderSessionOptionsInspector()}`;
   void startSwarmFn;
 }
 
