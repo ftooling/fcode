@@ -868,7 +868,7 @@ async fn workspace_lock_queues_bounds_wait_and_cleans_canonical_sidecars() {
     ));
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sigkill_mid_mutation_recovers_journal_and_leaves_no_stale_locks() {
     use std::process::{Command, Stdio};
