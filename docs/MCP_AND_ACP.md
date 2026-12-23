@@ -1,6 +1,6 @@
 # MCP and ACP
 
-Status: v1.0.5.
+Status: v1.0.6.
 
 ---
 

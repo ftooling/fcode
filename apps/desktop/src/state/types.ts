@@ -383,6 +383,18 @@ export interface UiState {
   providerConnectTest: Json | null;
   /** Whether the Advanced / Manual Edit section is expanded. */
   providerWizardAdvanced: boolean;
+  /** Active vertical workbench packs discovered from the daemon. */
+  verticalPacks: Json[];
+  /** Active vertical pack for the current session, when enabled. */
+  activeVertical: Json | null;
+  /** Active vertical mode for the current session. */
+  activeVerticalMode: Json | null;
+  /** Cached declarative panel payloads keyed by panel id. */
+  verticalPanelData: Record<string, { data?: Json; error?: string; loading?: boolean }>;
+  /** Per-session notes for the active session. */
+  sessionNotes: Json[];
+  /** Last per-session notes load error, when present. */
+  sessionNotesError: string;
   /** Monotonic counter used to drop stale async view renders (anti-race guard). */
   viewSequence: number;
 }

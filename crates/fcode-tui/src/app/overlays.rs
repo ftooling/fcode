@@ -627,20 +627,33 @@ impl AppState {
             ))]
         } else {
             rows.iter()
-                .map(|r| Line::from(Span::styled(r.clone(), Style::default().fg(TEXT))))
+                .map(|r| {
+                    let color = if r.contains("error:") || r.contains("failed:") {
+                        DANGER
+                    } else {
+                        TEXT
+                    };
+                    Line::from(Span::styled(r.clone(), Style::default().fg(color)))
+                })
                 .collect()
         };
+        let scroll = u16::try_from(self.scroll).unwrap_or(u16::MAX);
         Paragraph::new(lines)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
                     .title(format!(
                         " {title} · {} ",
-                        if is_tr { "Esc kapat" } else { "Esc close" }
+                        if is_tr {
+                            "Esc kapat · ↑↓ kaydır"
+                        } else {
+                            "Esc close · ↑↓ scroll"
+                        }
                     ))
                     .border_style(Style::default().fg(ACCENT)),
             )
             .wrap(Wrap { trim: true })
+            .scroll((scroll, 0))
             .render(rect, buffer);
     }
 
@@ -702,6 +715,62 @@ impl AppState {
                 "no Cordis plugins loaded · run `fcode plugins create <name>`"
             },
             &self.plugins_rows,
+            area,
+            buffer,
+        );
+    }
+
+    pub fn render_panels_overlay(&self, area: Rect, buffer: &mut Buffer) {
+        let is_tr = matches!(self.locale, crate::i18n::Locale::Tr);
+        let rows = if self.panels_rows.is_empty() {
+            vec![if is_tr {
+                "etkin vertical panel yok · /vertical ile bir paket etkinleştirin".to_string()
+            } else {
+                "no active vertical panels · activate a pack with /vertical <id>".to_string()
+            }]
+        } else {
+            self.panels_rows.clone()
+        };
+        self.render_list_overlay(
+            if is_tr {
+                "Dikey Paneller"
+            } else {
+                "Vertical Panels"
+            },
+            if is_tr {
+                "bildirimsel panel verisi · Esc kapatır"
+            } else {
+                "declarative panel data · Esc closes"
+            },
+            &rows,
+            area,
+            buffer,
+        );
+    }
+
+    pub fn render_notes_overlay(&self, area: Rect, buffer: &mut Buffer) {
+        let is_tr = matches!(self.locale, crate::i18n::Locale::Tr);
+        let rows = if self.notes_rows.is_empty() {
+            vec![if is_tr {
+                "not yok · /note <başlık> ekleyin".to_string()
+            } else {
+                "no notes · add one with /note <title>".to_string()
+            }]
+        } else {
+            self.notes_rows.clone()
+        };
+        self.render_list_overlay(
+            if is_tr {
+                "Oturum Notları"
+            } else {
+                "Session Notes"
+            },
+            if is_tr {
+                "bu oturuma ait notlar · Esc kapatır"
+            } else {
+                "notes for this session · Esc closes"
+            },
+            &rows,
             area,
             buffer,
         );

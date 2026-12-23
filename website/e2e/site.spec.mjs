@@ -85,13 +85,13 @@ test("brand wordmark rests on fcode, reveals f*ckcode with zero layout shift and
   expect(tracker.badResponses, "HTTP failures").toEqual([]);
 });
 
-test("navbar links back to ftooling.dev and docs render canonical brand tokens and v1.0.5", async ({ page, request }) => {
+test("navbar links back to ftooling.dev and docs render canonical brand tokens and v1.0.6", async ({ page, request }) => {
   const tracker = trackPage(page);
   await page.goto(BASE, { waitUntil: "networkidle" });
   const backlink = page.locator(".VPNavBar a[href='https://ftooling.dev'], .VPNavBar a[href='https://ftooling.dev/']");
   await expect(backlink).toBeVisible();
   await expect(backlink).toContainText("ftooling.dev");
-  await expect(page.locator(".VPNavBarMenuLink", { hasText: "v1.0.5" })).toBeVisible();
+  await expect(page.locator(".VPNavBarMenuLink", { hasText: "v1.0.6" })).toBeVisible();
   await expect(page.locator("html")).toHaveClass(/dark/);
 
   const brandTokens = await page.evaluate(async () => {
@@ -155,7 +155,7 @@ test("navbar links back to ftooling.dev and docs render canonical brand tokens a
 
   for (const path of ["", "getting-started", "standards"]) {
     await page.goto(path ? `${BASE}${path}` : BASE, { waitUntil: "networkidle" });
-    await expect(page.locator("body")).toContainText("v1.0.5");
+    await expect(page.locator("body")).toContainText("v1.0.6");
   }
   await expect(page.locator("h1").first()).toContainText("Open Standards");
   expect(tracker.errors, "console errors").toEqual([]);

@@ -1,6 +1,6 @@
 # fcode Security Model
 
-Status: v1.0.5. Only boundaries implemented in the code are listed here.
+Status: v1.0.6. Only boundaries implemented in the code are listed here.
 
 ---
 
@@ -194,8 +194,12 @@ requests, so a restart cannot silently execute a privileged call.
   cannot read responses without a permissive CORS header, which the daemon does
   not send.
 
-Residual risk: the HTTP API is not token-authenticated. Run one daemon per user
-on a single-user machine; do not expose port 8899 to a network.
+Loopback binds are not token-authenticated by default for local clients, while
+cross-site browser requests are rejected through Host/Origin/Sec-Fetch-Site
+checks. Non-loopback binds are refused unless `FCODE_ALLOW_REMOTE_API=1` and a
+non-empty `FCODE_API_TOKEN` are configured; when set, every HTTP client must
+send `Authorization: Bearer <token>`. Run one daemon per user on a single-user
+machine and never expose the loopback port to a network.
 
 ---
 
@@ -303,3 +307,42 @@ vulnerability. Use GitHub Private Vulnerability Reporting.
 - **Plugin install pinning:** plugin/skill/bridge installs verify the pinned Git
   commit SHA and optional `--version` / `--sha256` pins, deleting the staged
   copy on mismatch. No `fmath` or `fsecurity` code is bundled.
+
+## v1.0.6 additions
+
+- Explicit `runtime_mode` is a permission ceiling: `/api/v1/sessions/{id}/permission`
+  and vertical mode `permission_profile` activation reject broader modes with
+  `permission_escalation_denied` / `permission_profile_denied`.
+- Panel MCP tool calls respect the trust policy: untrusted tools are refused in
+  approval-required/ask sessions (`mcp_trust_required`) instead of bypassing the
+  approval gate.
+- Non-loopback `--http` binds are refused unless `FCODE_ALLOW_REMOTE_API=1` and a
+  non-empty `FCODE_API_TOKEN` are configured; when set, every API request must
+  send `Authorization: Bearer <token>`. Loopback binds keep the existing Host and
+  Origin guards.
+- Panel and plugin command working directories reject the fcode config and data
+  directories; panel `cwd` must match the bound session workspace.
+- Plugin directory deletion canonicalizes and verifies strict containment under
+  the plugins root and rejects symlinked roots; plugin prompt file reads use
+  `O_NOFOLLOW` on Unix in addition to symlink-walk validation.
+
+- Vertical manifests are strictly validated. `system_prompt_file` rejects
+  absolute paths, traversal, symlinks, and oversized files; referenced files are
+  re-checked at load and read time. Accent colors are `#RRGGBB` only.
+- Declarative UI panels return data-only JSON validated against the shared
+  schema_version=1 contract with 256 KiB and 15 second bounds. Host renderers
+  escape every value; no plugin HTML, CSS, or JS executes. Panel action commands
+  use the existing plugin command runner.
+- Workspace mutation locks serialize `write_file`, `edit_file`, `delete_file`,
+  and mutating git commands per canonical worktree root with a bounded 30 second
+  wait. Lock sidecars are advisory OS file locks released by the kernel on
+  process death; unlocked sidecars are cleaned on startup.
+- Windows external MCP and plugin children are assigned to a Job Object with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so descendants terminate with the parent,
+  matching Unix process-group teardown.
+- Session notes strip terminal escapes/control characters, enforce 120/10,000
+  character bounds, and are deleted with their owning session. They are local
+  only and included in transcript exports only on explicit user export.
+- Detached turns keep the same engine cancellation gate, journal write-ahead
+  tool claims, and approval policy; dropping an HTTP connection only drops a
+  waiter, not authorization or journaling.

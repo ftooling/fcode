@@ -30,6 +30,7 @@ use crate::environments::{self, DEFAULT_ENVIRONMENT_ID, EnvironmentRegistry};
 use crate::mcp_session::McpSessionRegistry;
 use crate::permission::PermissionRegistry;
 use crate::read_only::ReadOnlyRegistry;
+use crate::workspace_lock::WorkspaceLockRegistry;
 
 /// Maximum bytes returned from one tool invocation.
 pub const MAX_TOOL_OUTPUT: usize = 32 * 1024;
@@ -46,6 +47,7 @@ pub struct WorkspaceDispatcher {
     plugins: Option<Arc<RwLock<CordisRuntime>>>,
     environments: Option<Arc<EnvironmentRegistry>>,
     mcp: Option<Arc<McpSessionRegistry>>,
+    workspace_locks: Option<Arc<WorkspaceLockRegistry>>,
 }
 
 impl Default for WorkspaceDispatcher {
@@ -74,6 +76,7 @@ impl WorkspaceDispatcher {
             plugins: None,
             environments: None,
             mcp: None,
+            workspace_locks: None,
         }
     }
 
@@ -96,6 +99,13 @@ impl WorkspaceDispatcher {
     #[must_use]
     pub fn with_mcp(mut self, mcp: Arc<McpSessionRegistry>) -> Self {
         self.mcp = Some(mcp);
+        self
+    }
+
+    /// Attach the shared canonical workspace mutation lock registry.
+    #[must_use]
+    pub fn with_workspace_locks(mut self, locks: Arc<WorkspaceLockRegistry>) -> Self {
+        self.workspace_locks = Some(locks);
         self
     }
 
@@ -980,6 +990,19 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     .map(|policy| policy.with_shell(self.allow_shell))
                     .unwrap_or_else(|_| Policy::new(".").expect("current directory policy"))
             })
+        };
+        let _workspace_lock = if env_id == DEFAULT_ENVIRONMENT_ID
+            && let Some(locks) = &self.workspace_locks
+            && crate::workspace_lock::is_mutating_tool(&invocation.tool, &invocation.arguments)
+        {
+            Some(
+                locks
+                    .acquire(invocation.session_id, &invocation.cwd)
+                    .await
+                    .map_err(|error| CoreError::InvalidRequest(error.to_string()))?,
+            )
+        } else {
+            None
         };
         let result = match invocation.tool.as_str() {
             "read_file" => {

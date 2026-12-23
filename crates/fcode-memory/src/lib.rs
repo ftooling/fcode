@@ -6,12 +6,17 @@
 
 pub mod coala;
 pub mod error;
+pub mod notes;
 pub mod store;
 pub mod telemetry_store;
 pub mod text;
 
 pub use coala::{MemoryId, MemoryItem, MemoryLayer, MemorySnapshot, OplogEntry};
 pub use error::MemoryError;
+pub use notes::{
+    MAX_NOTE_BODY_CHARS, MAX_NOTE_TITLE_CHARS, SessionNote, clean_note_text,
+    normalize_note_content, render_notes_markdown,
+};
 pub use store::{
     EMBEDDING_DIM, FusedRank, HybridHit, MemoryStore, RRF_K, SCHEMA_VERSION, SearchHit, VectorHit,
     new_summary, rrf_fuse, user_event,

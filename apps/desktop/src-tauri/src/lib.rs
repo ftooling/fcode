@@ -214,7 +214,8 @@ async fn ensure_daemon_running() {
         cmd.arg("--db")
             .arg(data.join("fcode.sqlite3"))
             .arg("--http")
-            .arg("127.0.0.1:8899");
+            .arg("127.0.0.1:8899")
+            .stdin(std::process::Stdio::null());
         #[cfg(unix)]
         cmd.arg("--socket").arg(data.join("ipc").join("fcode.sock"));
         if let Some(ref f) = log {
@@ -222,13 +223,26 @@ async fn ensure_daemon_running() {
                 cmd.stdout(out).stderr(err);
             }
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Own process group so closing the desktop window or terminal
+            // signal does not tear down a shared daemon running active turns.
+            cmd.process_group(0);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
         }
-        if cmd.spawn().is_ok() {
+        if let Ok(child) = cmd.spawn() {
+            // Deliberately hand the child to the OS: dropping the handle never
+            // kills the daemon. Reopen attaches to the healthy daemon via the
+            // health probe above and replays journal events.
+            drop(child);
             for _ in 0..40 {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 if probe

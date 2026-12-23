@@ -902,6 +902,35 @@ mod tests {
     }
 
     #[test]
+    fn docs_cli_and_shortcuts_match_current_cli_help_surface() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = context(dir.path());
+        let cli = docs_handler(&context, serde_json::json!({"topic": "cli"})).expect("cli docs");
+        let content = cli["sections"][0]["content"].as_str().expect("content");
+        for needle in [
+            "fcode run <prompt>",
+            "fcode swarm <goal>",
+            "fcode daemon [OPTIONS]",
+            "fcode acp [--protocol 1|2]",
+            "fcode notes <COMMAND> ...",
+            "fcode bug-report [--json]",
+            "fcode update [--check|--yes]",
+            "--runtime-mode <mode>",
+            "--output-format <fmt>",
+            "--plan-model <ROUTE>",
+            "--no-worktrees",
+        ] {
+            assert!(content.contains(needle), "missing `{needle}` in cli docs");
+        }
+        let shortcuts = docs_handler(&context, serde_json::json!({"topic": "shortcuts"}))
+            .expect("shortcut docs");
+        let shortcuts = shortcuts["sections"][0]["content"]
+            .as_str()
+            .expect("content");
+        assert!(shortcuts.contains("fcode notes <COMMAND> ..."));
+    }
+
+    #[test]
     fn search_finds_content_and_policy_reports_escapes() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("notes.md"), "unique-token-here\n").expect("write");
@@ -1366,28 +1395,59 @@ TUI slash commands:
   /compact, /telemetry, /update, /plugins, /export, /quit
 
 Common CLI commands:
-  fcode tui | fcode web | fcode serve | fcode ask "..." | fcode doctor
+  fcode tui | fcode daemon | fcode run "<prompt>" | fcode doctor
+  fcode notes <COMMAND> ... | fcode sessions
   fcode mcp list|add|remove|toggle|inspect
   fcode automations list|add|remove|toggle|run
-  fcode providers list|add|remove|default|doctor
+  fcode providers list|connect|search|add|remove|keys|test
 
 Desktop:
 - Command palette / settings panels expose Models, MCP, Automations, Plugins, Import, Update, Telemetry."#;
 
 const DOCS_CLI: &str = r#"# CLI
 Primary commands:
-  fcode                     # launch TUI
-  fcode tui                 # launch TUI explicitly
-  fcode ask "<prompt>"      # one-shot prompt
-  fcode swarm --goal "..."  # multi-agent run
-  fcode serve               # run local daemon/server
-  fcode web                 # serve desktop/web UI
-  fcode doctor              # environment/config diagnostics
-  fcode providers ...       # manage providers/models
-  fcode mcp ...             # manage MCP servers/presets
-  fcode automations ...     # manage schedules
-  fcode plugins ...         # manage plugins
-  fcode skills ...          # manage skills
+  fcode                              # start the interactive TUI
+  fcode <directory>                  # start the TUI in a workspace
+  fcode tui                          # explicit TUI entry point
+  fcode run <prompt>                 # run one real agent turn
+  fcode swarm <goal>                 # orchestrate a plan/critic/worker swarm
+  fcode daemon [OPTIONS]             # start the daemon (alias: serve)
+  fcode acp [--protocol 1|2]         # start the ACP server with the real engine
+  fcode mcp <COMMAND>                # manage MCP servers, native presets and bridges
+  fcode models                       # show the strict model allowlist
+  fcode providers [COMMAND]          # list, search, connect, local, keys, test, add, reload
+  fcode sessions                     # list sessions
+  fcode notes <COMMAND> ...          # manage session notes
+  fcode memory <COMMAND>             # remember, search, list, inspect, prune
+  fcode automations <COMMAND>        # list, plan, add, run, toggle, remove
+  fcode schedule <COMMAND>           # alias for automations (add, list, remove, enable, disable)
+  fcode skills <COMMAND>             # discover or install pinned skills
+  fcode plugins <COMMAND>            # list, create, inspect, install, enable, disable, reload, run
+  fcode commands <COMMAND>           # list and run plugin slash commands
+  fcode usage [--json|--otlp]        # show local telemetry and usage summary or export OTLP
+  fcode statusline [OPTIONS]         # render compact Clawd-grade companion statusline
+  fcode connectors <COMMAND>         # show one-click connector templates
+  fcode workspaces <COMMAND>         # recent, pinned, and remembered workspaces
+  fcode tree                         # list fcode git worktrees
+  fcode bench [--json]               # run reproducible local micro-benchmarks
+  fcode doctor [--redact]            # diagnose credentials, daemon, and data dir
+  fcode bug-report [--json]          # generate a PII-scrubbed GitHub issue draft
+  fcode update [--check|--yes]       # check and verify GitHub Releases updates (alias: upgrade)
+  --version, -h, --help
+
+RUN OPTIONS:
+  --cwd <PATH>            Workspace (default: current directory)
+  --model <ROUTE>         Provider/model (default: FCODE_MODEL or first ready model)
+  --max-steps <N>         Agent step budget per turn (4..512, default 64)
+  --runtime-mode <mode>   approval-required, auto-accept-edits, auto, or full-access
+  --json                  Machine-readable final object
+  --output-format <fmt>   text, json, or stream-json (NDJSON events)
+
+SWARM OPTIONS:
+  --cwd <PATH>            Workspace (default: current directory)
+  --plan-model <ROUTE> --critic-model <ROUTE> --worker-model <ROUTE>
+  --parallel <1-4> --no-worktrees
+  --json
 
 Global options (common): --help, --version, --root <path> (for MCP server mode)."#;
 

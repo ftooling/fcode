@@ -117,7 +117,7 @@ export const state: UiState = {
   cwd: "",
   branch: "",
   daemon: "",
-  version: "1.0.5",
+  version: "1.0.6",
   daemonOnline: false,
   locale: loadStoredLocale(),
   session: null,
@@ -222,6 +222,12 @@ export const state: UiState = {
   providerWizardSelected: "",
   providerConnectTest: null,
   providerWizardAdvanced: false,
+  verticalPacks: [],
+  activeVertical: null,
+  activeVerticalMode: null,
+  verticalPanelData: {},
+  sessionNotes: [],
+  sessionNotesError: "",
   viewSequence: 0,
 };
 

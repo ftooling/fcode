@@ -109,6 +109,22 @@ pub struct AppState {
     pub providers_rows: Vec<String>,
     /// Cached lines for `/plugins` overlay.
     pub plugins_rows: Vec<String>,
+    /// Cached active vertical workbench packs.
+    pub vertical_packs: Vec<Value>,
+    /// Active vertical display label.
+    pub active_vertical: Option<String>,
+    /// Active vertical id.
+    pub active_vertical_id: Option<String>,
+    /// Active vertical accent hex token.
+    pub active_vertical_accent: Option<String>,
+    /// Active vertical mode id.
+    pub active_mode: Option<String>,
+    /// Cached lines for `/panels` overlay.
+    pub panels_rows: Vec<String>,
+    /// Cached per-session notes.
+    pub notes: Vec<Value>,
+    /// Cached lines for `/notes` overlay.
+    pub notes_rows: Vec<String>,
     /// Cached lines for `/skills` overlay.
     pub skills_rows: Vec<String>,
     /// Cached lines for `/usage` overlay.
@@ -205,6 +221,14 @@ impl Default for AppState {
             automations_rows: Vec::new(),
             providers_rows: Vec::new(),
             plugins_rows: Vec::new(),
+            vertical_packs: Vec::new(),
+            active_vertical: None,
+            active_vertical_id: None,
+            active_vertical_accent: None,
+            active_mode: None,
+            panels_rows: Vec::new(),
+            notes: Vec::new(),
+            notes_rows: Vec::new(),
             skills_rows: Vec::new(),
             usage_rows: Vec::new(),
             help_query: String::new(),
@@ -385,12 +409,14 @@ impl AppState {
     pub fn open_mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.selection = 0;
+        self.scroll = 0;
     }
 
     /// Close an overlay.
     pub fn close_mode(&mut self) {
         self.mode = Mode::Chat;
         self.selection = 0;
+        self.scroll = 0;
     }
 
     /// Open the workspace picker at the current workspace.

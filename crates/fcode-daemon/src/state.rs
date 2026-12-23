@@ -21,6 +21,9 @@ use crate::provider_backend::ProviderBackend;
 use crate::provider_pool::ProviderPoolRegistry;
 use crate::read_only::ReadOnlyRegistry;
 use crate::session_policy::SessionPolicyRegistry;
+use crate::turns::TurnRuntime;
+use crate::verticals::VerticalRegistry;
+use crate::workspace_lock::WorkspaceLockRegistry;
 
 /// Daemon state shared by HTTP and IPC handlers.
 #[derive(Clone)]
@@ -43,6 +46,12 @@ pub struct DaemonState {
     pub checkpoints: Option<Arc<CheckpointStore>>,
     /// Session-scoped permission modes.
     pub permissions: Arc<PermissionRegistry>,
+    /// Per-session active vertical/mode registry.
+    pub verticals: Arc<VerticalRegistry>,
+    /// Daemon-owned detached turn runtime.
+    pub turns: Arc<TurnRuntime>,
+    /// Workspace-wide canonical repository mutation locks.
+    pub workspace_locks: Arc<WorkspaceLockRegistry>,
     /// Pending interactive approvals.
     pub approvals: Arc<ApprovalBroker>,
     /// Active and per-session execution environment selection.
@@ -79,6 +88,12 @@ impl DaemonState {
             read_only: ReadOnlyRegistry::new(),
             checkpoints: None,
             permissions: Arc::new(PermissionRegistry::new()),
+            verticals: VerticalRegistry::new(),
+            turns: TurnRuntime::new(),
+            workspace_locks: Arc::new(WorkspaceLockRegistry::with_config(
+                crate::schedule::data_dir().join("workspace-locks"),
+                crate::workspace_lock::DEFAULT_WORKSPACE_LOCK_WAIT,
+            )),
             approvals: ApprovalBroker::new(),
             environments: Arc::new(EnvironmentRegistry::new()),
             mcp: McpSessionRegistry::new(),
@@ -158,6 +173,27 @@ impl DaemonState {
     #[must_use]
     pub fn with_permissions(mut self, registry: Arc<PermissionRegistry>) -> Self {
         self.permissions = registry;
+        self
+    }
+
+    /// Attach a shared vertical session registry.
+    #[must_use]
+    pub fn with_verticals(mut self, registry: Arc<VerticalRegistry>) -> Self {
+        self.verticals = registry;
+        self
+    }
+
+    /// Attach a shared detached turn runtime.
+    #[must_use]
+    pub fn with_turns(mut self, turns: Arc<TurnRuntime>) -> Self {
+        self.turns = turns;
+        self
+    }
+
+    /// Attach a shared workspace lock registry.
+    #[must_use]
+    pub fn with_workspace_locks(mut self, locks: Arc<WorkspaceLockRegistry>) -> Self {
+        self.workspace_locks = locks;
         self
     }
 

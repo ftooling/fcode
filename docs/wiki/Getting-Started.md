@@ -49,7 +49,7 @@ That installs the `fcode-cli` package's two binaries: `fcode` and
 that.
 
 ::: tip Release-channel installs
-Prebuilt binaries, `SHA256SUMS.txt`, and `fcode_1.0.5_x64-setup.exe` ship on
+Prebuilt binaries, `SHA256SUMS.txt`, and `fcode_1.0.6_x64-setup.exe` ship on
 [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) and verify
 checksums automatically during `install.sh` / `install.ps1` execution.
 

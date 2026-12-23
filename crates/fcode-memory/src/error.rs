@@ -21,4 +21,7 @@ pub enum MemoryError {
     /// Stored data does not match the protocol schema.
     #[error("invalid stored data: {0}")]
     InvalidData(String),
+    /// Invalid per-session note input.
+    #[error("invalid note: {0}")]
+    InvalidNote(String),
 }

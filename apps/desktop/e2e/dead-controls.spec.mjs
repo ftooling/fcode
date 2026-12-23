@@ -153,6 +153,11 @@ const WIRED_DATA_ATTRS = new Set([
   "data-session-info-close",
   "data-context-item",
   "data-command-index",
+  "data-note-delete",
+  "data-note-export",
+  "data-vertical-command",
+  "data-vertical-refresh",
+  "data-vertical-action",
 ]);
 
 const WIRED_IDS = new Set([

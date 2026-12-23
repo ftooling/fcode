@@ -1,6 +1,6 @@
 # Extensions: MCP, Plugins, Skills
 
-Status: v1.0.5. fcode's extension surfaces are small and declarative: skills are
+Status: v1.0.6. fcode's extension surfaces are small and declarative: skills are
 markdown, plugins are a TOML manifest plus a command list, connectors are
 one-click templates into the MCP registry. Every remote install is pinned to a
 full 40-character commit SHA, so a mutable upstream cannot change what runs on
@@ -292,3 +292,14 @@ There is no echo executor on the product path: each ACP session maps to a real
 fcode session with its own journal (`fcode-acp.sqlite3`), one foreground turn at
 a time, and cooperative cancellation. Details in
 [Open Standards](./standards.md).
+## v1.0.6 vertical packs and safe declarative panels
+
+The v2 manifest adds optional `[vertical]` metadata, slash-command `[[modes]]`,
+and host-rendered `[[ui_panels]]` across `sidebar`, `inspector`, `topbar_badge`,
+and `workbench_tab` slots. Panels return only bounded schema_version=1 JSON
+from a declared plugin command or MCP tool (256 KiB cap, 15 second timeout).
+Accent colors are validated as `#RRGGBB`; every value is escaped and no plugin
+HTML, CSS, or JavaScript is evaluated. Per-session activation via
+`POST /api/v1/sessions/{id}/vertical` injects validated prompt fragments,
+applies the mode permission profile, and attaches declared MCP bridges. See
+`examples/plugins/example-vertical` and ADR 0017.

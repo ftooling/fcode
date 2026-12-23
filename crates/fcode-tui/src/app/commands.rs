@@ -183,6 +183,22 @@ pub const COMMANDS: &[Command] = &[
         help: "Inspect native MCP presets and servers",
     },
     Command {
+        name: "/note",
+        help: "Add a note to the active session: /note <title> [:: body]",
+    },
+    Command {
+        name: "/notes",
+        help: "Show notes for the active session",
+    },
+    Command {
+        name: "/panels",
+        help: "Show declarative panels for the active vertical",
+    },
+    Command {
+        name: "/vertical",
+        help: "Activate, list, or clear a vertical workbench pack",
+    },
+    Command {
         name: "/plugins",
         help: "Inspect Cordis plugins, middleware, tools, and commands",
     },

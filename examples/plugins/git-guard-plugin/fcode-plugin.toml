@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Furkan Köykıran
 
 name = "git-guard-plugin"
-version = "1.0.5"
+version = "1.0.6"
 description = "Pre-tool middleware & command protecting sensitive branches and secret files"
 
 capabilities = ["middleware.tool", "commands.register", "process"]

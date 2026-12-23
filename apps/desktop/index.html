@@ -41,6 +41,8 @@
           <button data-action="search"><span class="nav-icon">⌕</span>Search</button>
         </nav>
 
+        <div id="vertical-sidebar" class="vertical-sidebar" hidden></div>
+
         <div class="tree-header">
           <span>Projects</span>
           <button id="tree-open" class="ghost-button small" title="Open folder">+ Open Folder</button>
@@ -52,7 +54,7 @@
           <button type="button" id="environment-pill-sidebar" class="env-pill" title="Runtime environment" aria-label="Runtime environment" aria-haspopup="true"><span class="env-dot" id="daemon-dot"></span><span id="environment">This Computer</span></button>
           <span class="footer-actions">
             <button id="theme-toggle" class="icon-button small" title="Toggle Dark / Light" aria-label="Toggle theme">◐</button>
-            <span id="version">v1.0.4</span>
+            <span id="version">v1.0.6</span>
           </span>
         </div>
       </aside>
@@ -75,12 +77,15 @@
                 </div>
               </div>
               <div class="topbar-actions">
+                <span id="vertical-badge" class="vertical-badge" hidden></span>
+                <span id="vertical-topbar-panels" class="vertical-topbar-panels" hidden></span>
                 <div class="mode-picker" id="mode-picker"><button id="permission-pill" class="mode-pill" title="Permission mode" aria-haspopup="menu" aria-controls="mode-menu" aria-expanded="false">auto-edit</button><div id="mode-menu" class="popover mode-popover" hidden></div></div>
                 <button id="inspector-toggle" class="icon-button inspector-toggle" title="Toggle inspector" aria-label="Toggle inspector" aria-expanded="false">▥</button>
                 <button type="button" id="update-pill" class="update-pill" hidden aria-live="polite"><span class="update-pill-dot" aria-hidden="true"></span><span id="update-pill-label"></span></button>
               </div>
             </header>
 
+            <section id="vertical-workbench" class="vertical-workbench" hidden></section>
             <section id="chat" class="chat"></section>
             <div id="live-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
             <div id="approval-slot" class="approval-slot"></div>
@@ -149,6 +154,7 @@
             <button data-panel="swarm" aria-controls="inspector-body" class="active" role="tab" aria-selected="true">Mission</button>
             <button data-panel="diff" aria-controls="inspector-body" role="tab" aria-selected="false">Diff</button>
             <button data-panel="memory" aria-controls="inspector-body" role="tab" aria-selected="false">Memory</button>
+            <button data-panel="notes" aria-controls="inspector-body" role="tab" aria-selected="false">Notes</button>
             <button data-panel="snapshot" aria-controls="inspector-body" role="tab" aria-selected="false">Terminal</button>
           </div>
           <button id="inspector-close" class="icon-button" title="Close inspector" aria-label="Close inspector">×</button>

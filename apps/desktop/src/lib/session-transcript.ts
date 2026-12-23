@@ -20,7 +20,7 @@ function eventText(data: Record<string, unknown>, key: string): string {
 }
 
 /** Render a session journal as a clean Markdown document. */
-export function buildTranscriptMarkdown(meta: TranscriptMeta, events: Json[]): string {
+export function buildTranscriptMarkdown(meta: TranscriptMeta, events: Json[], notes: Json[] = []): string {
   const lines: string[] = [`# ${meta.title || "session"}`, ""];
   if (meta.sessionId) lines.push(`- Session: \`${meta.sessionId}\``);
   if (meta.environment) lines.push(`- Environment: ${meta.environment}`);
@@ -28,6 +28,25 @@ export function buildTranscriptMarkdown(meta: TranscriptMeta, events: Json[]): s
   if (meta.model) lines.push(`- Model: \`${meta.model}\``);
   if (meta.sessionId) lines.push(`- Resume: \`fcode --resume ${meta.sessionId}\``);
   lines.push("");
+
+  lines.push("## Session Notes", "");
+  if (notes.length === 0) {
+    lines.push("_No notes for this session._", "");
+  } else {
+    for (const raw of notes) {
+      const note = (raw ?? {}) as Record<string, unknown>;
+      const title = typeof note.title === "string" ? note.title : "";
+      const body = typeof note.body === "string" ? note.body : "";
+      const created = typeof note.created_at === "string" ? note.created_at : "";
+      if (!title) continue;
+      lines.push(`### ${title}`, "");
+      if (created) lines.push(`- Created: ${created}`);
+      if (note.id) lines.push(`- Note id: \`${String(note.id)}\``);
+      lines.push("");
+      if (body.trim()) lines.push(body.trim(), "");
+    }
+    if (lines[lines.length - 1] !== "") lines.push("");
+  }
 
   for (const event of events) {
     const kind = (event as Json)?.kind as Json | undefined;

@@ -73,7 +73,42 @@ fn parse_args() -> Result<Option<Options>, String> {
     }))
 }
 
+fn http_host_is_loopback(addr: &str) -> bool {
+    let host = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else if let Some((host, port)) = addr.rsplit_once(':') {
+        if port.bytes().all(|byte| byte.is_ascii_digit()) {
+            host
+        } else {
+            addr
+        }
+    } else {
+        addr
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn validate_http_bind(addr: &str, allow_remote: bool, token: Option<&str>) -> Result<(), String> {
+    if http_host_is_loopback(addr) {
+        return Ok(());
+    }
+    if !allow_remote {
+        return Err(format!(
+            "refusing non-loopback HTTP bind `{addr}`; set FCODE_ALLOW_REMOTE_API=1 and FCODE_API_TOKEN to opt in"
+        ));
+    }
+    if token.map(str::trim).is_none_or(str::is_empty) {
+        return Err(format!(
+            "non-loopback HTTP bind `{addr}` requires FCODE_API_TOKEN"
+        ));
+    }
+    Ok(())
+}
+
 async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let allow_remote = std::env::var("FCODE_ALLOW_REMOTE_API").is_ok_and(|value| value == "1");
+    let api_token = std::env::var("FCODE_API_TOKEN").ok();
+    validate_http_bind(&options.http, allow_remote, api_token.as_deref())?;
     let mcp = fcode_daemon::McpSessionRegistry::new();
     let backend =
         std::sync::Arc::new(ProviderBackend::from_env()?.with_mcp(std::sync::Arc::clone(&mcp)));
@@ -104,6 +139,8 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
         )
         .with_mcp(std::sync::Arc::clone(&mcp)),
     );
+    let workspace_locks =
+        std::sync::Arc::new(fcode_daemon::workspace_lock::WorkspaceLockRegistry::new());
     let dispatcher = std::sync::Arc::new(
         WorkspaceDispatcher::new()
             .with_read_only(read_only.clone())
@@ -111,7 +148,8 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
             .with_permissions(std::sync::Arc::clone(&permissions))
             .with_plugins(std::sync::Arc::clone(&plugins))
             .with_environments(std::sync::Arc::clone(&environments))
-            .with_mcp(std::sync::Arc::clone(&mcp)),
+            .with_mcp(std::sync::Arc::clone(&mcp))
+            .with_workspace_locks(std::sync::Arc::clone(&workspace_locks)),
     );
     let engine = SessionEngine::open_with_parts(
         &options.db,
@@ -140,7 +178,8 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
         .with_permissions(permissions)
         .with_approvals(approvals)
         .with_environments(environments)
-        .with_mcp(mcp);
+        .with_mcp(mcp)
+        .with_workspace_locks(workspace_locks);
     let shutdown = CancellationToken::new();
     let forced = CancellationToken::new();
 
@@ -291,5 +330,20 @@ async fn main() -> std::process::ExitCode {
             eprintln!("fcode-daemon: {error}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_loopback_bind_requires_explicit_opt_in_and_token() {
+        assert!(validate_http_bind("127.0.0.1:8899", false, None).is_ok());
+        assert!(validate_http_bind("[::1]:8899", false, None).is_ok());
+        assert!(validate_http_bind("0.0.0.0:8899", false, None).is_err());
+        assert!(validate_http_bind("0.0.0.0:8899", true, None).is_err());
+        assert!(validate_http_bind("0.0.0.0:8899", true, Some("  ")).is_err());
+        assert!(validate_http_bind("0.0.0.0:8899", true, Some("secret")).is_ok());
     }
 }

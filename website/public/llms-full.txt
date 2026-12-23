@@ -1,0 +1,467 @@
+# fcode full documentation summary
+
+> Machine-readable summary of https://ftooling.dev/fcode/ for release v1.0.6.
+> License: AGPL-3.0-or-later. Publisher: ftooling (https://ftooling.dev).
+> Source: https://github.com/ftooling/fcode
+> Site: https://ftooling.dev/fcode/
+
+## Overview
+
+fcode is a native Rust coding-agent harness (edition 2024, Rust 1.90+): one
+event-sourced SQLite daemon behind a Ratatui TUI, a Tauri v2 desktop app, a CLI,
+and editor integrations. The daemon is the sole journal writer, so CLI, TUI,
+Desktop, ACP, and MCP clients share identical session state. One daemon runs per
+journal. There is no Python, LiteLLM, or Electron runtime dependency.
+
+The local daemon exposes HTTP + SSE on http://127.0.0.1:8899. The HTTP API is not
+token-authenticated; run one daemon per user on a single-user machine and do not
+expose port 8899 to a network.
+
+First launch needs no configuration file. Provider presets register from existing
+environment credentials, loopback OpenAI-compatible servers (ollama, lmstudio,
+llamacpp, vllm) are probed automatically, and /connect searches a 330-provider
+catalog. Every provider carries an explicit model list. Routes are explicit
+`provider/model`; there is no hidden fallback, and an unlisted model fails with
+ModelNotAllowed before an HTTP request is built.
+
+## Documentation map
+
+- Overview: https://ftooling.dev/fcode/
+- Getting Started: https://ftooling.dev/fcode/getting-started
+- CLI and TUI: https://ftooling.dev/fcode/cli-tui
+- Desktop App: https://ftooling.dev/fcode/desktop
+- Swarm Orchestration: https://ftooling.dev/fcode/swarm
+- Providers and Models: https://ftooling.dev/fcode/providers
+- Extensions: https://ftooling.dev/fcode/extensions
+- Memory: https://ftooling.dev/fcode/memory
+- Security Model: https://ftooling.dev/fcode/security
+- Privacy Policy: https://ftooling.dev/fcode/privacy
+- Benchmarks: https://ftooling.dev/fcode/benchmarks
+- Open Standards: https://ftooling.dev/fcode/standards
+- Contributing: https://ftooling.dev/fcode/contributing
+
+## Install and run
+
+Release installers and checksums for v1.0.6 are on
+https://github.com/ftooling/fcode/releases. Install scripts verify
+SHA256SUMS.txt before updating PATH. Code signing is pending SignPath Foundation
+approval; until then releases are unsigned and verified with checksums.
+
+Install channels:
+
+- Windows PowerShell: `irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex`
+- Linux/macOS: `curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash`
+- Homebrew: `brew tap ftooling/tap && brew install fcode`
+- Scoop: `scoop bucket add fcode https://github.com/ftooling/scoop-bucket.git && scoop install fcode`
+- Cargo from source: `cargo install --path crates/fcode-daemon --locked`
+- Full desktop build: see Getting Started (WebView2 runtime required on Windows; WebKitGTK 4.1 and GTK 3 dev packages on Linux).
+
+Binaries: `fcode` (unified CLI), `fcode-daemon` (journal, HTTP/IPC, swarm runtime),
+`fcode-tui` (Ratatui client), `fcode-mcp` (MCP server), and `fcode-desktop`
+(Tauri v2 app). The `fcode` launcher starts sibling binaries from the same
+directory.
+
+First commands:
+
+```bash
+fcode doctor
+fcode
+fcode run "Read the architecture, run the relevant tests, and report evidence."
+fcode swarm "Add a small health-check endpoint and verify it with the test suite."
+fcode mcp serve
+```
+
+Storage and configuration paths:
+
+- `$XDG_DATA_HOME/fcode` or `~/.local/share/fcode`: journal (`fcode.sqlite3`), schedules, `mcp.json`, `daemon.log`
+- `~/.config/fcode`: `providers.toml`, skills, plugins, `workspaces.json`
+- `%APPDATA%\fcode` on Windows: same config directory
+- Environment overrides: `FCODE_DATA_DIR`, `FCODE_CONFIG_DIR`, `FCODE_DAEMON_URL`, `FCODE_MODEL`, `FCODE_PROVIDERS_FILE`, `FCODE_MAX_TOKENS`, `FCODE_DISABLE_PRESETS`, `FCODE_SHELL_ALLOWLIST`, `FCODE_DENY_SHELL`, `FCODE_OTEL_PROMPT_CAPTURE`
+- Provider keys come from environment variables or `~/.config/fcode/secrets.env` (mode 600); workspace files are never used for credential lookup.
+
+## CLI
+
+Primary commands:
+
+```text
+fcode                        Start the interactive TUI
+fcode <directory>            Start the TUI in a workspace
+fcode tui                    Explicit TUI entry point
+fcode run <prompt>           Run one real agent turn
+fcode swarm <goal>           Orchestrate a plan/critic/worker swarm
+fcode daemon [OPTIONS]       Start the daemon
+fcode acp [--protocol 1|2]   Start the ACP server with the real engine
+fcode mcp <COMMAND>          Manage MCP servers, native presets and bridges
+fcode models                 Show the strict model allowlist
+fcode providers [COMMAND]    list, search, connect, local, keys, test, add, reload
+fcode sessions               List sessions
+fcode memory <COMMAND>       remember, search, list, inspect, prune
+fcode automations <COMMAND>  list, plan, add, run, toggle, remove
+fcode schedule <COMMAND>     Alias for automations (add, list, remove, enable, disable)
+fcode skills <COMMAND>       Discover or install pinned skills
+fcode plugins <COMMAND>      list, create, inspect, install, enable, disable, reload, run
+fcode commands <COMMAND>     list and run plugin slash commands
+fcode usage [--json|--otlp]  Show local telemetry and usage summary or export OTLP
+fcode statusline [OPTIONS]   Render compact Clawd-grade companion statusline
+fcode connectors <COMMAND>   Show one-click connector templates
+fcode workspaces <COMMAND>   Recent, pinned, and remembered workspaces
+fcode tree                   List fcode git worktrees
+fcode bench [--json]         Run reproducible local micro-benchmarks
+fcode doctor [--redact]      Diagnose credentials, daemon, and data dir
+fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
+fcode update [--check|--yes] Check and verify GitHub Releases updates
+--version, -h, --help
+```
+
+Run options: `--cwd <PATH>`, `--model <ROUTE>`, `--max-steps <N>` (4..512,
+default 64), `--runtime-mode <mode>` (approval-required, auto-accept-edits,
+auto, full-access), `--json`, `--output-format <fmt>` (text, json, stream-json).
+Headless `fcode run` defaults to auto-accept-edits and rejects
+approval-required; use ACP or the daemon HTTP API for interactive approvals.
+
+`fcode run` exit codes: 0 completed, 3 paused at step budget, 4 provider/backend
+failure, 130 cancelled, 2 malformed daemon response, 1 other local error.
+
+Swarm options: `--cwd <PATH>`, `--plan-model`, `--critic-model`,
+`--worker-model`, `--parallel <1-4>` (default 2), `--no-worktrees`, `--json`.
+Shared-workspace runs without worktrees are forced serial.
+
+Diagnostics and inventory: `fcode doctor`, `fcode providers`, `fcode models`,
+`fcode sessions`, `fcode tree`, `fcode bench`, `fcode upgrade`.
+
+## TUI and keyboard
+
+The TUI starts with `fcode`, `fcode tui`, or `fcode <directory>`; the launcher
+starts `fcode-daemon` on demand and forwards `--cwd`.
+
+Key bindings: Enter sends or runs selection; Esc closes overlays or denies
+approvals; Tab toggles swarm hierarchy; arrows and PageUp/PageDown scroll
+transcript; End resumes follow mode; Ctrl+P/Ctrl+K/Ctrl+/ open command palette;
+Ctrl+N starts new draft; Ctrl+B toggles swarm panel; Ctrl+L redraws; Ctrl+O
+toggles inline diff review; Ctrl+T opens session tree; Ctrl+A/Ctrl+E jump line
+start/end; Ctrl+W/Ctrl+U delete word/clear line; Ctrl+G switches viewport;
+Ctrl+R cycles reasoning blocks; Shift+Tab cycles permission mode; Ctrl+C/Ctrl+Q
+quit. Inline and fullscreen viewports emit DECSET 2026 synchronized output.
+
+Slash commands include: /help, /new, /continue, /sessions, /tree, /compact,
+/clear, /model, /models, /goal, /fix, /provider, /connect, /disconnect, /effort,
+/permissions, /cd, /worktree, /branch, /diff, /review, /undo, /swarm, /agents,
+/research, /memory, /mcp, /plugins, /skills, /rename, /schedule, /theme,
+/mascot, /cost, /status, /doctor, /export, /quit. Unknown built-in commands fall
+back to plugin slash commands reported by `/api/v1/commands`.
+
+Overlays: command palette, model picker (ready routes only), session tree,
+workspace picker, memory, MCP, skills, and help.
+
+Editor integration: `fcode acp --protocol 1` or `--protocol 2` for Agent Client
+Protocol with a real engine executor. The TUI and desktop run in English or
+Turkish via `/language`.
+
+## Desktop app
+
+`fcode-desktop` is a Tauri v2 application with a TypeScript client over the same
+loopback daemon. Every panel (transcript, diff, swarm graph, memory, schedules)
+is a projection of daemon state. The AppShell is persistent: layout, open tabs,
+sidebar state, inspector selection, and terminal drawer survive workspace
+switches and restarts.
+
+Layout: Sidebar (workspaces, sessions, swarm, schedules, MCP, memory, settings),
+Topbar (session title/id/status, swarm pill, permission pill, new-session),
+Chat (reasoning, tool cards, markdown, usage), Inspector (Mission, Diff, Memory,
+Snapshot), Composer (full model route, effort, slash menu, @ files), and
+Terminal drawer (portable-pty shell plus daemon log tail).
+
+Desktop flows include localized project/session context menus, chat and code
+copy/fork/edit-resend actions, provider setup, MCP local/remote manager with raw
+config editor, settings hub, plugins/skills tabs, themes, and language switch.
+The Tauri webview talks to a fixed loopback daemon URL and restricts commands to
+`/healthz` and `/api/v1/...` paths.
+
+## Swarm orchestration
+
+The built-in `/swarm` runs an orchestrator, planner, critic, and parallel
+workers as first-class journaled sessions. Lifecycle events include RunStarted,
+AgentSpawned, PlanProposed, CriticReviewed, FileTouched, ToolStarted/Finished,
+ConflictDetected, AgentCompleted, RunCompleted, and RunFailed.
+
+Plan contract: JSON array of tasks with role, non-empty task text, and
+write_paths. Max tasks default 8. Roles: architect, coder, scout, reviewer,
+tester, researcher; planner, critic, and orchestrator are reserved. A malformed
+plan fails with InvalidPlan. The critic must return literal approve; a veto or
+failure stops all workers unless an explicit critic_fallback is configured, and
+every fallback emits a visible RouteChanged event.
+
+Workers can run in isolated git worktrees under `<repo-parent>/.fcode-worktrees/`
+on `fcode/<run>-<role>-<index>` branches. Worktrees are retained for review and
+never auto-merged or force-removed. A per-run file-lock bus collides on normalized
+repository-relative logical paths; a conflict fails the challenger and emits
+ConflictDetected, with no automatic rollback. Declared paths are claimed before
+execution; undeclared paths discovered after execution are reported only.
+Shared-workspace runs are forced serial.
+
+Concurrency: max_parallel clamped to 1..4 (default 2); a Tokio semaphore gates
+workers; agent step budget default 64 (range 4..512). Dynamic capability routing
+maps worker capabilities and can emit explicit RouteChanged hops.
+
+Start via CLI `fcode swarm --cwd ... --parallel 2 "goal"`, TUI `/swarm <goal>`,
+HTTP `POST /api/v1/swarms`, or Desktop Swarm button. Watch via
+`GET /api/v1/swarms/{id}`, `/events?after_seq=N`, or `/stream` SSE; replay
+history is bounded to 2048 events per run. No automatic merge or PR creation.
+
+## Providers and models
+
+Rules: every provider carries an explicit model list; routes are
+`provider/model`; unlisted models fail with ModelNotAllowed before any HTTP
+request; route changes are explicit RouteChanged events or visible errors.
+
+The /connect catalog has 330 providers with five wire protocols: openai_chat,
+openai_responses, anthropic_messages, gemini_native, and vertex (ADC), plus the
+ollama loopback alias. CLI `fcode providers search <query>` and
+`fcode providers connect <id>` share the catalog with TUI `/connect` and Desktop.
+
+Presets include 19 credential presets (OpenAI, Anthropic, Gemini, OpenRouter,
+DeepSeek, xAI, Groq, Mistral, Together, Fireworks, Cerebras, Perplexity,
+GitHub Models, GitHub Copilot, Cohere, Hugging Face, Azure OpenAI, Bedrock
+Gateway, Vertex Gateway), google-vertex ADC, custom, and 4 zero-key loopback
+servers (ollama, lmstudio, llamacpp, vllm). Azure OpenAI, Bedrock Gateway, and
+Vertex Gateway ship as templates without base URLs. Setting FCODE_DISABLE_PRESETS=1
+skips preset registration.
+
+Custom providers live in `~/.config/fcode/providers.toml` or
+FCODE_PROVIDERS_FILE. base_url must be HTTPS or loopback HTTP; api_key_env names
+an environment variable (optional for loopback); chat_models must be non-empty;
+custom providers cannot use built-in preset names.
+
+KeyPool supports round_robin, priority_failover, and least_used modes with
+cooldown_seconds. Request path: route parse -> model list check -> governor ->
+HTTP -> JSON/SSE decode -> ModelStep. Redirects are disabled; TLS uses rustls;
+request bodies are capped; HTTP error bodies are withheld; Retry-After is parsed
+for 429/502/503/504; reasoning_content and tool ids/args are preserved; default
+max_tokens derives from model output limit clamped to 512..=65536 unless
+overridden. No tool executes in the provider layer.
+
+Readiness commands: `fcode doctor`, `fcode providers`, `fcode models`; same data
+served by `GET /api/v1/providers` and `GET /api/v1/models`. Readiness means a
+credential is present, not that a live request succeeded.
+
+## Extensions: MCP, plugins, skills, connectors
+
+Skills are directories with SKILL.md. Precedence: built-in (`/swarm`), workspace
+`.fcode/skills/<name>/SKILL.md`, legacy `.agents/skills/<name>/SKILL.md`, global
+`~/.config/fcode/skills/<name>/SKILL.md`. Workspace/global skills cannot shadow
+built-in swarm. Install requires an https Git URL and a 40-character commit SHA
+`--pin`; `.git` metadata is removed and install rolls back if SKILL.md is
+missing. CLI: `fcode skills list`, `list --json`, `paths`, `install`.
+
+Plugins use `fcode-plugin.toml` with name (`[a-z0-9_-]`, 1..48 bytes), semver
+version, description, capabilities (`process`, `files`, `network`), optional
+middlewares, and commands (names `[a-z0-9-]`, bare executable names, args).
+Manifest capped at 256 KiB. Scopes: workspace `.fcode/plugins/<name>/` and user
+`~/.config/fcode/plugins/<name>/`; enabled state in
+`~/.config/fcode/plugins-enabled.json`. CLI: list, inspect, enable, disable,
+install --pin, reload, create. Plugins run in the Cordis-inspired capability DI
+container; undeclared or ungranted capability access fails closed.
+
+Connectors are MCP templates that read credentials from environment variables at
+runtime and write no secrets into mcp.json. CLI: `fcode connectors list`,
+`connectors add <name> --scope global|project [--project PATH]`, and
+`fcode mcp add-connector`. Built-in connectors: github, exa, tavily, firecrawl,
+context7, playwright, sqlite, postgres, sentry, linear.
+
+MCP server: `fcode mcp serve` runs the stdio server; management commands include
+list, add, toggle, inspect, remove, add-connector, install, presets, and bridges.
+Config lives in `~/.local/share/fcode/mcp.json`. Remote MCP servers use
+Streamable HTTP/SSE with HTTPS-only, same-origin validation, DNS pinning, and
+private/IMDS address rejection. Native zero-credential internal presets:
+fcode-filesystem, fcode-git, fcode-memory, fcode-web, fcode-diagnostics,
+fcode-docs. MCP tool schemas are SHA-256 locked in schema-lock.json; deferred
+tools unlock per session.
+
+## Memory and telemetry
+
+Memory uses the append-only session journal plus four CoALA layers: working,
+episodic, semantic, procedural. Items are written through an append-only oplog
+with frozen snapshots. Search substrate: SQLite FTS5, sqlite-vec 0.1.9
+384-dimensional embeddings, and reciprocal rank fusion (RRF, k=60).
+
+CLI: `fcode memory remember [--layer L] "text"`, `search`, `list [layer]`,
+`inspect <id>`, `prune --layer <layer> --yes`. Prune is destructive and requires
+explicit `--yes`; the TUI refuses silent deletion. TUI `/memory` commands and
+Desktop Memory inspector tab expose the same data. HTTP API:
+`GET /api/v1/memory`, `POST /api/v1/memory`, `GET /api/v1/memory/search`,
+`GET /api/v1/memory/oplog`, `DELETE /api/v1/memory/{id}`.
+
+TelemetryStore is local SQLite for token usage and provider/model counters,
+surfaced through `/usage`. OTLP export is opt-in and off by default; prompt and
+output capture is separately opt-in through FCODE_OTEL_PROMPT_CAPTURE. Provider
+keys are redacted from stored records, spans, and logs.
+
+## Security model
+
+Trust boundaries: untrusted (model output, provider responses, repository
+content, MCP tool schemas, fetched web pages, plugin manifests, natural-language
+automation plans); semi-trusted (local user, editor/ACP client, desktop
+webview); trusted (daemon process, journal, built-in allowlist, policy root).
+
+Credentials: keys come from environment variables or operator-owned
+`~/.config/fcode/secrets.env` mode 600; ApiKey has redacted Debug and no
+serialization; provider HTTP error bodies are withheld; child shell processes get
+a sanitized environment; all configured provider keys are redacted across logs,
+errors, journal excerpts, telemetry, and plugin output. DO_NOT_TRACK=1 and
+FCODE_TELEMETRY=0 disable diagnostics egress globally.
+
+Filesystem policy: every tool invocation is bound to the canonical session
+workspace; canonicalization denials fail closed; traversal, broken symlinks, and
+symlink escapes are rejected; writes are atomic and preserve CRLF; output is
+bounded.
+
+Session permission modes: ask (interactive approval for edits/commands), plan
+(read-only), auto-edit (edits/commands allowed), swarm-auto (edits/commands
+allowed). Default is auto-edit. Ask journals ApprovalRequested and resolves via
+Allow once, Allow session, or Deny; daemon restart denies orphaned requests.
+Swarm read-only role checks run before mode checks.
+
+Shell: run_command requires a bare allowlisted program name; absolute paths and
+workspace binaries are rejected; interpreters and network fetchers are denied by
+default; FCODE_SHELL_ALLOWLIST extends explicitly; destructive patterns and a
+180-second timeout apply; on Linux a Landlock sandbox restricts writes to the
+workspace and read-only system roots; Windows and macOS shell fails closed until
+AppContainer/Seatbelt wiring. FCODE_DENY_SHELL fails closed.
+
+Web tools: web_fetch and docs_lookup require HTTPS, reject credentials in URLs,
+block localhost/metadata/internal/private/IMDS addresses, resolve DNS then pin
+the validated address, disable redirects, enforce timeouts, cap bodies at 1 MiB,
+and restrict docs_lookup to crates.io, docs.rs, registry.npmjs.org, pypi.org,
+and api.github.com.
+
+Swarm isolation: read-only roles may call read_file, search, web_fetch, and
+docs_lookup only; workers may use isolated worktrees; declared path claims
+collide across worktrees; conflicts fail the challenger with no rollback;
+shared-workspace runs are serial; critic veto stops all workers.
+
+Network boundaries: provider redirects disabled, TLS rustls, built-in providers
+require HTTPS, custom providers allow HTTPS or loopback HTTP; loopback daemon API
+checks Host/Origin and sends no permissive CORS header; SSRF and policy failures
+fail closed. Desktop Tauri commands accept only loopback daemon paths, use a
+fixed PTY program, canonicalize workspaces, and keep a tight CSP.
+
+## Privacy
+
+Anonymous diagnostics are opt-in and disabled by default. There is no session
+replay, prompt collection, source-code collection, personal profile, or email
+identification. Optional anonymous diagnostics go to PostHog EU Cloud
+(`eu.i.posthog.com`) with IP anonymization (`$ip: null`), geoip disabled, person
+profiles disabled, and a pseudonymous installation id (one-way SHA-256 of host
+name and config path, truncated to 24 hex characters). DO_NOT_TRACK=1 and
+FCODE_TELEMETRY=0 disable all diagnostics globally.
+
+Collected events (opt-in only): app_started, session_created, provider_connected,
+command_executed, update_checked, turn_completed, and $exception (when crash
+reports are enabled). Only allowlisted non-PII properties are sent; turn metrics
+are aggregate integers and enum labels; custom provider names are masked as
+`custom`; unknown events/properties are dropped before any network request.
+Never collected: prompts, chat messages, attachments, generated output, source
+code, diffs, file names, workspace paths, API keys/tokens/secrets/env vars,
+credentials, email/names/usernames, session replay, keystrokes, clipboard, device
+fingerprints.
+
+Controls: Settings -> Privacy & Telemetry has separate opt-in toggles for
+diagnostics and crash reports; advanced local OTLP export is optional and
+independent; environment overrides block egress; `fcode bug-report` and Desktop
+Report a Bug generate a PII-scrubbed draft for review. Contact:
+hello@ftooling.dev; security vulnerabilities follow SECURITY.md.
+
+## Benchmarks (v1.0.5 CI evidence)
+
+Measured on GitHub-hosted ubuntu-latest and windows-latest runners in one CI job:
+run https://github.com/ftooling/fcode/actions/runs/51123349979. Raw evidence:
+benchmarks/results.json and benchmarks/harness-bench-v1.0.5.json.
+
+Selected v1.0.5 numbers:
+
+- fcode warm `--version`: 1.29 ms Ubuntu, 15.69 ms Windows
+- fcode peak RSS: 4.2 MiB
+- fcode cold `--version`: 1.33 ms Ubuntu
+- daemon idle RSS: 14.7 MiB; 10 sessions: 15.2 MiB (Ubuntu)
+- hash read 20k lines: 2.14 ms Ubuntu, 1.54 ms Windows
+- 200 atomic LINE#HASH edits: 4.51 ms Ubuntu, 6.08 ms Windows
+- hash edit throughput: 44,373 edits/s Ubuntu, 32,881 edits/s Windows
+- in-process MCP dispatch median: 0.38 ms
+- SQLite WAL + sqlite-vec + FTS5 RRF (k=60) median: 2.75 ms
+- Hermes Harness-Bench: 7/7 (100.0%) in 5.32 ms
+- Ubuntu binary size: 26.0 MB; Windows binary: 19.5 MB
+
+Method: isolated temporary HOME/USERPROFILE per job; warm startup 3 warmups and
+10 runs; cold startup 5 runs without warmup; Ubuntu uses hyperfine, Windows uses
+.NET Stopwatch with peak working-set polling; missing competitor tools are marked
+N/A honestly; micro-benchmarks exclude model inference latency.
+
+## Open standards
+
+Protocol surfaces:
+
+- MCP: rmcp 3.14.0; negotiated versions 2025-03-26, 2025-06-18, 2025-11-25, 2026-07-28; serverInfo.name `fcode-mcp`; tool schemas SHA-256 locked; stdio frames only on stdout; external MCP client supports stdio, Streamable HTTP, and SSE with per-session trust policy and teardown.
+- ACP: agent-client-protocol 5.9.0; `fcode acp --protocol 1|2`; real engine executor; per-session journal `fcode-acp.sqlite3`; one foreground turn at a time with cooperative cancellation.
+- HTTP + SSE: JSON over loopback HTTP with text/event-stream replay at http://127.0.0.1:8899.
+- Observability: tracing span `gen_ai.chat` with OpenTelemetry GenAI fields; local SQLite TelemetryStore; OTLP export opt-in and off by default; prompt/output capture separately opt-in via FCODE_OTEL_PROMPT_CAPTURE.
+- Storage: bundled rusqlite 0.44.0 SQLite in WAL mode; FTS5; sqlite-vec 0.1.9; RRF k=60; append-only journal with frozen memory snapshots and one writer lock per journal; IPC frames capped at 4 MiB.
+
+Pinned runtime crates: jiff 1.x (1.1.1; chrono banned), rmcp 3.14.0, gix 0.90.0,
+ratatui 0.30.2, crossterm 0.29, axum 0.8.9, reqwest 0.12.28, tokio 1.54.2,
+utoipa 6.0.0, Tauri 2.13.1. Toolchain floor Rust 1.90.
+
+Explicitly not claimed: no Python/LiteLLM runtime, no Electron, no token-level
+streaming to clients in v1.0.5 (clients receive complete steps), no default OTLP
+export, no cross-machine journal sync.
+
+## Harness bridges
+
+Harness bridges are optional stdio MCP servers that delegate bounded tasks to
+other coding harnesses while fcode retains workspace scope, journal, and
+approval boundaries. The bridge manifest contract and install path are
+operational in v1.0.5; agy-bridge (Antigravity), codex-bridge (Codex), and
+claude-bridge (Claude Code) are planned and not bundled. Native presets are
+available now.
+
+Bridge manifest rules: kebab-case name, bounded version, exact protocol string
+`fcode-harness-bridge/1`, stdio command without shell metacharacters and
+NUL-free argv, mandatory workspace_scope capability, no duplicate capabilities.
+Install only after reviewing the manifest: `fcode mcp install --manifest ./bridge.json`.
+
+Delegation: fcode sends task, canonical workspace, model route, prompt, and
+bounded context; bridge streams progress with an fcode turn id; mutating actions
+are forwarded as fcode approval requests and require journaled ApprovalResolved;
+final result is bounded text/artifact; bridge crash is a tool failure and an
+indeterminate side effect is never re-executed.
+
+## Contributing
+
+Development rules: private repository, work on branches and land through PRs,
+never rewrite published history, never commit secrets/tokens/private keys/absolute
+user paths, author/committer match maintainer identity, no bots or Co-Authored-By
+trailers, scratch files stay out of Git.
+
+Source invariants: jiff for date/time (chrono banned), rmcp >= 3.5.1 with schema
+locks and SSRF validation, gix for repository reads/worktree discovery, ratatui
+0.30 with DECSET 2026 synchronized output, winresource only under Windows
+build-dependencies, Windows canonicalization without lexical fallback, no
+Python/LiteLLM runtime dependency, no hidden provider fallback.
+
+Local setup: Rust 1.90+, `cargo install cargo-nextest cargo-deny cargo-xwin just lefthook`,
+`pnpm --dir apps/desktop install`, `pnpm --dir website install`. Run `just ci`
+before every commit; it covers fmt, clippy, workspace tests, cargo-deny,
+cross-check, desktop checks/E2E, docs, brand, hygiene, language, bindings,
+release fidelity, website build/E2E, sitemap, and workflow hardening. Every
+change needs a test and runnable evidence; docs must match shipped behavior.
+Write an ADR under docs/adr/ for new crates/transports or changes to journal
+schema, provider routing/allowlist, tool/shell policy, or swarm protocol.
+Security vulnerabilities: use GitHub Private Vulnerability Reporting per
+SECURITY.md, not a public issue. License: AGPL-3.0-or-later.
+
+## v1.0.6 release notes
+
+- Vertical Pack manifest v2 adds optional `[vertical]`, `[[modes]]`, and declarative `[[ui_panels]]` sections; panels render only bounded schema_version=1 JSON via escaped host templates in Desktop and TUI. APIs: `GET /api/v1/verticals`, `GET /api/v1/verticals/{id}/panels/{panel_id}`, `POST /api/v1/sessions/{id}/vertical`.
+- Per-session notes are stored in SQLite `session_notes` (schema v5, cascade delete), with CLI `fcode notes list|add|delete|export`, TUI `/note` and `/notes`, Desktop Inspector Notes, and Markdown transcript export.
+- Detached daemon turns survive client disconnect; `POST /api/v1/sessions/{id}/prompt` accepts `async: true`, `GET /api/v1/sessions/{id}/turn` reports status, and journal/SSE replay recovers results.
+- Workspace mutation locks serialize file writes/edits/deletes and mutating git commands per canonical git worktree root with bounded queueing, `workspace_lock_busy` errors, OS advisory locks released on SIGKILL, and startup sidecar cleanup (`GET /api/v1/workspace-locks`).
+- Windows Job Objects (`KILL_ON_JOB_CLOSE`) terminate external MCP and plugin child trees.

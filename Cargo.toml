@@ -6,7 +6,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.0.5"
+version = "1.0.6"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "Native Rust coding-agent harness with CLI, TUI, Desktop, swarm and MCP/ACP"
@@ -17,6 +17,7 @@ rust-version = "1.90"
 fcode-protocol = { path = "crates/fcode-protocol" }
 fcode-brand = { path = "crates/fcode-brand" }
 fcode-plugin = { path = "crates/fcode-plugin" }
+fcode-winjob = { path = "crates/fcode-winjob" }
 fcode-provider = { path = "crates/fcode-provider" }
 fcode-swarm = { path = "crates/fcode-swarm" }
 fcode-tools = { path = "crates/fcode-tools" }

@@ -323,3 +323,21 @@ at a time, and cooperative cancellation. Details in
 - [Providers and Models](Providers-and-Models): routes for the sessions these
   extensions talk to.
 - [Troubleshooting](Troubleshooting): MCP servers that will not start.
+
+## v1.0.6 vertical packs and declarative panels
+
+`fcode-plugin.toml` v2 adds optional `[vertical]`, `[[modes]]`, and
+`[[ui_panels]]` sections while keeping v1 manifests valid. Vertical metadata
+defines validated `#RRGGBB` accents and an optional relative
+`system_prompt_file`. Modes map slash commands to permission profiles, prompt
+fragments, default tool hints, and required capabilities. Declarative panels
+target `sidebar`, `inspector`, `topbar_badge`, or `workbench_tab` slots and use
+only bounded schema_version=1 JSON data from a declared plugin command or MCP
+tool. Desktop and TUI escape all rendered values and never execute plugin HTML,
+CSS, or JavaScript.
+
+- `GET /api/v1/verticals`
+- `GET /api/v1/verticals/{id}/panels/{panel_id}`
+- `POST /api/v1/sessions/{id}/vertical`
+- `examples/plugins/example-vertical` is the generic reference pack.
+- ADR 0017 records the design.

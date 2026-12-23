@@ -1,6 +1,6 @@
 # Memory
 
-Status: v1.0.5. fcode keeps the append-only **session journal** (the source of
+Status: v1.0.6. fcode keeps the append-only **session journal** (the source of
 truth for every turn) and the **CoALA memory** layers on top of it in one SQLite
 database, in WAL mode under the daemon's data directory. A local SQLite
 **`TelemetryStore`** sits alongside them.
@@ -100,3 +100,13 @@ data stays under the daemon's data directory rather than `workspace/.fcode/`.
 - One daemon writes the journal. There is no multi-writer or cross-machine sync.
 - Telemetry is local by default; OTLP export and prompt capture are both opt-in.
   See [Security Model](./security.md) for credential redaction boundaries.
+
+## v1.0.6 session notes
+
+Per-session notes live in the same SQLite database beside the append-only
+journal (`session_notes`, schema v5, cascade delete with the session). Use
+`fcode notes list|add|delete|export`, TUI `/note` and `/notes`, or the Desktop
+Inspector Notes panel. Notes are normalized (120 character single-line title,
+10,000 character body, terminal escapes stripped) and included in Markdown
+transcript exports. CoALA memory layers remain the shared long-term knowledge
+store; notes are scoped to one session.

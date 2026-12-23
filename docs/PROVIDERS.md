@@ -1,6 +1,6 @@
 # fcode Providers
 
-Status: v1.0.5. Code: `crates/fcode-provider`, `crates/fcode-daemon/src/provider_backend.rs`.
+Status: v1.0.6. Code: `crates/fcode-provider`, `crates/fcode-daemon/src/provider_backend.rs`.
 
 ---
 

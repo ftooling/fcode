@@ -1,6 +1,6 @@
 # fcode Plugin SDK
 
-Status: v1.0.5. Code: `crates/fcode-plugin`. Reference plugins:
+Status: v1.0.6. Code: `crates/fcode-plugin`. Reference plugins:
 `examples/plugins/`.
 
 fcode ships a Cordis-inspired composable plugin runtime: a service registry with
@@ -323,3 +323,86 @@ Every source file carries:
   and remove the staged copy.
 - `fmath` and `fsecurity` are not bundled; the substrate is generic and tested
   with temporary bundle manifests.
+
+## 10. v1.0.6 vertical packs and declarative UI panels
+
+v1.0.6 adds an optional, backwards-compatible v2 manifest surface for vertical
+workbenches. Existing v1.0.5 manifests parse without changes.
+
+```toml
+name = "example-vertical"
+version = "0.1.0"
+description = "Generic example vertical pack"
+capabilities = ["commands.register", "process", "ui.panels", "vertical.mode", "mcp.bridge"]
+
+[vertical]
+id = "example"
+display_name = "Example Workbench"
+playful_name = "Example Lab"
+tagline = "A small generic vertical template"
+accent_hex = "#E5484D"
+accent_ink_dark = "#FF6B70"
+accent_ink_light = "#090D12"
+default_mode = "focus"
+system_prompt_file = "prompts/vertical.md"
+
+[[modes]]
+id = "focus"
+slash_command = "/example"
+label = "Example Focus"
+description = "Focused read-only workflow"
+permission_profile = "plan"
+system_prompt_append = "Stay within the example workflow."
+default_tools = ["read_file", "search"]
+required_capabilities = ["commands.register", "process"]
+
+[[ui_panels]]
+id = "example_status"
+title = "Example Status"
+slot = "inspector"
+kind = "status_ledger"
+source_command = "status_json"
+refresh_on = "turn_end"
+actions = [{ id = "refresh", label = "Refresh", command = "status_json", args = [] }]
+```
+
+Validation rules:
+
+- `[[ui_panels]]` requires the `ui.panels` capability; `[[modes]]` requires
+  `vertical.mode`; `source_mcp_tool` requires `mcp.bridge`. `[vertical]` metadata
+  alone needs no panel capability, and a panel's `source_command` requires
+  `process`. Panel action commands must reference a declared plugin command or
+  a declared mode slash command.
+- `accent_hex`, `accent_ink_dark`, and `accent_ink_light` must be `#RRGGBB`.
+- `system_prompt_file` is resolved only inside the plugin directory; absolute
+  paths, `..`, backslashes, symlinks, non-regular files, and files over 64 KiB
+  are rejected.
+- Modes use one of `ask`, `plan`, `auto-edit`, or `swarm-auto`. Slash commands
+  start with `/` and are unique per manifest. `required_capabilities` must name
+  declared capabilities.
+- Slots: `sidebar`, `inspector`, `topbar_badge`, `workbench_tab`.
+- Panel kinds and the schema_version=1 JSON contract:
+
+```json
+{"schema_version":1,"kind":"status_ledger","badge":{"label":"...","tone":"neutral|accent|ok|warn|danger"},"items":[{"label":"...","value":"...","tone":"..."}]}
+{"schema_version":1,"kind":"key_value","entries":[{"key":"...","value":"..."}]}
+{"schema_version":1,"kind":"table","columns":["..."],"rows":[["..."]],"empty_text":"..."}
+{"schema_version":1,"kind":"log_stream","lines":[{"ts":"...","level":"info|warn|error","text":"..."}]}
+{"schema_version":1,"kind":"action_bar","actions":[{"id":"...","label":"...","command":"...","args":["..."]}]}
+```
+
+Panel sources are declared plugin commands or MCP tools. Fetches time out
+after 15 seconds and are bounded to 256 KiB; payloads are validated before the
+host renders escaped text. No plugin HTML, CSS, or JavaScript is evaluated.
+
+Daemon endpoints:
+
+- `GET /api/v1/verticals` lists active packs, modes, panels, and MCP bridges.
+- `GET /api/v1/verticals/{id}/panels/{panel_id}` validates and returns one panel
+  payload (optional `session_id` and `cwd` query parameters).
+- `POST /api/v1/sessions/{id}/vertical` accepts `vertical`, `mode`,
+  `slash_command`, or `clear`. Activation injects validated prompt fragments,
+  applies the mode permission profile, and attaches declared MCP bridges.
+- `POST /api/v1/sessions` accepts optional `vertical` and `mode` fields.
+
+See `examples/plugins/example-vertical` and ADR 0017.

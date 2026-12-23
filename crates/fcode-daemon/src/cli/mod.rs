@@ -5,6 +5,7 @@
 
 mod automations;
 mod extensions;
+mod notes;
 mod ops;
 mod providers;
 mod session;
@@ -45,6 +46,7 @@ USAGE:
     fcode models                 Show the strict model allowlist
     fcode providers [COMMAND]    list, search, connect, local, keys, test, add, reload
     fcode sessions               List sessions
+    fcode notes <COMMAND>        list, add, delete, export per-session notes
     fcode memory <COMMAND>       remember, search, list, inspect, prune
     fcode automations <COMMAND>  list, plan, add, run, toggle, remove
     fcode schedule <COMMAND>     Alias for automations (add, list, remove, enable, disable)
@@ -93,6 +95,7 @@ pub fn main_entry() -> std::process::ExitCode {
         "models" => exit(run_async(providers::cmd_models(args))),
         "providers" => exit(run_async(providers::cmd_providers(args))),
         "sessions" => exit(run_async(session::cmd_sessions(args))),
+        "notes" => exit(run_async(notes::cmd_notes(args))),
         "memory" => exit(run_async(session::cmd_memory(args))),
         "automations" | "schedule" => exit(run_async(automations::cmd_automations(args))),
         "skills" => exit(extensions::cmd_skills(args)),

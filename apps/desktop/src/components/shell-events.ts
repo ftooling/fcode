@@ -21,7 +21,7 @@ import { t } from "../i18n";
 import { cleanSessionTitle, displayWorkspacePath, escapeHtml, type Json } from "../lib/format";
 import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
 import { bindGlobalKeymap } from "../shortcuts/keymap";
-import { activeRepoCwd, applyUpdate, continueTurn, fetchEnvironments, fetchGitBranches, fetchSystemInfo, fetchUpdateStatus, fetchWorkspaceRepos, loadExtensions, loadMemory, loadProvidersManage, loadTelemetrySummary, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, refreshSessionMcp, renameSession, resolveApproval, retryLastPrompt, revertEdit, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchGitBranch, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
+import { activeRepoCwd, applyUpdate, continueTurn, deleteSessionNote, exportSessionTranscript, fetchEnvironments, fetchGitBranches, fetchSystemInfo, fetchUpdateStatus, fetchWorkspaceRepos, loadExtensions, loadMemory, loadProvidersManage, loadSessionNotes, loadTelemetrySummary, loadVerticalPanels, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, refreshSessionMcp, renameSession, resolveApproval, retryLastPrompt, revertEdit, runVerticalPanelAction, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchGitBranch, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
 import { copySystemInfo, systemInfoMarkdown } from "../state/actions-settings";
 import { openExternalUrl } from "../api/client";
 import { collapsedProjects, state, togglePinnedWorkspace } from "../state/store";
@@ -631,23 +631,71 @@ function bindInspectorChrome(): void {
     if (!panel) return;
     state.inspector = panel;
     if (panel === "memory") void loadMemory();
+    if (panel === "notes") void loadSessionNotes();
+    if (panel === "vertical") void loadVerticalPanels();
     if (panel === "snapshot") void refreshSessionMcp();
     renderInspectorView(startSwarm); setInspector(true);
   });
   $("#inspector-tabs").addEventListener("keydown", (event) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
     const tabs = [...document.querySelectorAll<HTMLButtonElement>("#inspector-tabs [data-panel]")];
-    const next = tabs[(tabs.findIndex((tab) => tab.dataset.panel === state.inspector) + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
-    next?.click(); next?.focus();
+    if (tabs.length === 0) return;
+    const current = tabs.findIndex((tab) => tab.dataset.panel === state.inspector);
+    let nextIndex = 0;
+    if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = tabs.length - 1;
+    else if (event.key === "ArrowRight") nextIndex = (current + 1) % tabs.length;
+    else nextIndex = (current - 1 + tabs.length) % tabs.length;
+    tabs[nextIndex]?.click();
+    tabs[nextIndex]?.focus();
   });  $("#inspector-body").addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
     const mode = target.closest<HTMLElement>("[data-diff-mode]")?.dataset.diffMode;
     if (mode) { state.diffMode = mode as "unified" | "split"; renderInspectorView(startSwarm); return; }
     if (target.closest("[data-diff-copy]")) { void navigator.clipboard.writeText(state.diff.map((line) => `${line.marker} ${line.text}`).join("\n")); toast(t("toast.copied")); return; }
     if (target.closest("[data-diff-revert]")) { void revertEdit(); return; }
+    const noteDelete = target.closest<HTMLElement>("[data-note-delete]")?.dataset.noteDelete;
+    if (noteDelete) { void deleteSessionNote(noteDelete); return; }
+    if (target.closest("[data-note-export]")) { void exportSessionTranscript(); return; }
+    if (target.closest("[data-notes-retry]")) { void loadSessionNotes(); return; }
+    const verticalRefresh = target.closest<HTMLElement>("[data-vertical-refresh]")?.dataset.verticalRefresh;
+    if (verticalRefresh !== undefined && target.closest("[data-vertical-refresh]")) { void loadVerticalPanels(); return; }
+    const actionEl = target.closest<HTMLElement>("[data-vertical-command]");
+    if (actionEl) {
+      const command = actionEl.dataset.verticalCommand ?? "";
+      let args: string[] = [];
+      try {
+        const parsed = JSON.parse(actionEl.dataset.verticalArgs ?? "[]");
+        if (Array.isArray(parsed)) args = parsed.map(String);
+      } catch {
+        args = [];
+      }
+      void runVerticalPanelAction(command, args);
+      return;
+    }
     if (target.closest("[data-action='start-swarm']")) showSwarmModal(startSwarm);
   });
+  for (const container of ["#vertical-workbench", "#vertical-sidebar", "#vertical-topbar-panels"]) {
+    const node = document.querySelector<HTMLElement>(container);
+    node?.addEventListener("click", (event) => {
+      const target = event.target as HTMLElement;
+      const refresh = target.closest<HTMLElement>("[data-vertical-refresh]");
+      if (refresh) { void loadVerticalPanels(); return; }
+      const actionEl = target.closest<HTMLElement>("[data-vertical-command]");
+      if (actionEl) {
+        const command = actionEl.dataset.verticalCommand ?? "";
+        let args: string[] = [];
+        try {
+          const parsed = JSON.parse(actionEl.dataset.verticalArgs ?? "[]");
+          if (Array.isArray(parsed)) args = parsed.map(String);
+        } catch {
+          args = [];
+        }
+        void runVerticalPanelAction(command, args);
+      }
+    });
+  }
   $("#inspector-body").addEventListener("input", (event) => {
     const input = event.target as HTMLInputElement;
     if (input.id !== "diff-filter") return;

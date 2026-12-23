@@ -23,9 +23,32 @@ pub const ALLOWED_CAPABILITIES: &[&str] = &[
     "commands.register",
     "middleware.tool",
     "ui.settings",
+    "ui.panels",
+    "vertical.mode",
     "automation.trigger",
     "mcp.bridge",
 ];
+
+/// Maximum number of declared commands in one manifest.
+pub const MAX_PLUGIN_COMMANDS: usize = 64;
+/// Maximum number of declared tools in one manifest.
+pub const MAX_PLUGIN_TOOLS: usize = 64;
+/// Maximum number of declared middlewares in one manifest.
+pub const MAX_PLUGIN_MIDDLEWARES: usize = 64;
+/// Maximum number of declared triggers in one manifest.
+pub const MAX_PLUGIN_TRIGGERS: usize = 64;
+/// Maximum number of declared MCP bridges in one manifest.
+pub const MAX_PLUGIN_MCP_BRIDGES: usize = 32;
+/// Maximum number of declared vertical modes in one manifest.
+pub const MAX_VERTICAL_MODES: usize = 16;
+/// Maximum number of declared declarative UI panels in one manifest.
+pub const MAX_VERTICAL_PANELS: usize = 16;
+/// Maximum number of actions attached to one declarative panel.
+pub const MAX_PANEL_ACTIONS: usize = 16;
+/// Maximum bytes of a vertical or mode system prompt append.
+pub const MAX_VERTICAL_PROMPT_BYTES: usize = 32 * 1024;
+/// Maximum bytes read from a vertical `system_prompt_file`.
+pub const MAX_SYSTEM_PROMPT_FILE_BYTES: usize = 64 * 1024;
 
 /// A shell-free command contributed by a plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -96,6 +119,108 @@ pub struct PluginMcpBridgeDef {
     pub args: Vec<String>,
 }
 
+/// Optional vertical workbench metadata declared by a plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PluginVerticalDef {
+    /// Stable vertical identifier (`[a-z0-9_-]`, 1..=48 bytes).
+    pub id: String,
+    /// Human-readable name.
+    pub display_name: String,
+    /// Optional playful product-style name.
+    #[serde(default)]
+    pub playful_name: Option<String>,
+    /// Short one-line tagline.
+    #[serde(default)]
+    pub tagline: Option<String>,
+    /// Surgical accent color as `#RRGGBB`.
+    pub accent_hex: String,
+    /// Ink/accent color for dark surfaces as `#RRGGBB`.
+    #[serde(default)]
+    pub accent_ink_dark: Option<String>,
+    /// Ink/accent color for light surfaces as `#RRGGBB`.
+    #[serde(default)]
+    pub accent_ink_light: Option<String>,
+    /// Default mode id declared in `[[modes]]`.
+    #[serde(default)]
+    pub default_mode: Option<String>,
+    /// Optional prompt file relative to the plugin directory.
+    #[serde(default)]
+    pub system_prompt_file: Option<String>,
+}
+
+/// One slash-command mode contributed by a vertical plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PluginModeDef {
+    /// Unique mode identifier.
+    pub id: String,
+    /// Slash command used to activate this mode (for example `/math`).
+    pub slash_command: String,
+    /// Human-readable mode label.
+    pub label: String,
+    /// Human-readable description.
+    #[serde(default)]
+    pub description: String,
+    /// Permission profile applied when this mode activates.
+    #[serde(default = "default_permission_profile")]
+    pub permission_profile: String,
+    /// Optional prompt fragment appended while this mode is active.
+    #[serde(default)]
+    pub system_prompt_append: String,
+    /// Optional tool allow/hint list exposed to the host UI.
+    #[serde(default)]
+    pub default_tools: Vec<String>,
+    /// Capability tokens the mode requires from the host/plugin.
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
+}
+
+fn default_permission_profile() -> String {
+    "ask".to_string()
+}
+
+/// One declarative panel rendered safely by the host (no HTML/JS).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PluginUiPanelDef {
+    /// Unique panel identifier.
+    pub id: String,
+    /// Panel title.
+    pub title: String,
+    /// Host slot: `sidebar`, `inspector`, `topbar_badge`, or `workbench_tab`.
+    pub slot: String,
+    /// Data shape: `status_ledger`, `key_value`, `table`, `log_stream`, or `action_bar`.
+    pub kind: String,
+    /// Declared plugin command that returns bounded JSON for this panel.
+    #[serde(default)]
+    pub source_command: Option<String>,
+    /// Declared MCP tool name that returns bounded JSON for this panel.
+    #[serde(default)]
+    pub source_mcp_tool: Option<String>,
+    /// Refresh trigger: `session_start`, `turn_end`, or `manual`.
+    #[serde(default = "default_refresh_on")]
+    pub refresh_on: String,
+    /// Optional declarative actions rendered with the panel.
+    #[serde(default)]
+    pub actions: Vec<PluginPanelActionDef>,
+}
+
+fn default_refresh_on() -> String {
+    "manual".to_string()
+}
+
+/// One declarative action button attached to a panel.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PluginPanelActionDef {
+    /// Unique action identifier.
+    pub id: String,
+    /// Button label.
+    pub label: String,
+    /// Plugin slash command or command name to run.
+    pub command: String,
+    /// Optional verbatim arguments.
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
 /// The complete, validated contents of a `fcode-plugin.toml` manifest.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct PluginManifest {
@@ -132,6 +257,15 @@ pub struct PluginManifest {
     /// MCP server bridges contributed by the plugin.
     #[serde(default)]
     pub mcp_bridges: Vec<PluginMcpBridgeDef>,
+    /// Optional vertical workbench metadata (v2 manifests).
+    #[serde(default)]
+    pub vertical: Option<PluginVerticalDef>,
+    /// Vertical slash-command modes (v2 manifests).
+    #[serde(default)]
+    pub modes: Vec<PluginModeDef>,
+    /// Declarative, host-rendered UI panels (v2 manifests).
+    #[serde(default)]
+    pub ui_panels: Vec<PluginUiPanelDef>,
 }
 
 /// Returns `true` when `name` is a valid plugin identifier.
@@ -146,6 +280,146 @@ fn valid_name(name: &str) -> bool {
 /// Returns `true` when `exec` violates the bare-executable safety policy.
 fn unsafe_executable(exec: &str) -> bool {
     exec.is_empty() || exec.contains('/') || exec.contains('\\') || exec.contains("..")
+}
+
+const ALLOWED_SLOTS: &[&str] = &["sidebar", "inspector", "topbar_badge", "workbench_tab"];
+const ALLOWED_PANEL_KINDS: &[&str] = &[
+    "status_ledger",
+    "key_value",
+    "table",
+    "log_stream",
+    "action_bar",
+];
+const ALLOWED_REFRESH_ON: &[&str] = &["session_start", "turn_end", "manual"];
+const ALLOWED_PERMISSION_PROFILES: &[&str] = &["ask", "plan", "auto-edit", "swarm-auto"];
+
+/// Validates a `#RRGGBB` color token.
+pub fn valid_hex_color(value: &str) -> bool {
+    value.len() == 7
+        && value.starts_with('#')
+        && value[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Validates display text: non-empty when required, bounded bytes, no control
+/// characters that could corrupt host terminals or markup.
+fn safe_display_text(value: &str, max: usize, allow_empty: bool) -> bool {
+    if (!allow_empty && value.trim().is_empty()) || value.len() > max {
+        return false;
+    }
+    value.chars().all(|ch| {
+        let code = ch as u32;
+        !((code <= 0x1f) || (0x7f..=0x9f).contains(&code))
+    })
+}
+
+/// Validates a free-form symbol identifier used by modes, panels, and actions.
+fn valid_symbol(value: &str, max: usize) -> bool {
+    let len = value.len();
+    (1..=max).contains(&len)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Validates a relative plugin file path and rejects traversal, roots, and
+/// symlinks. Used at manifest parse time; filesystem resolution repeats the
+/// containment check in [`read_plugin_text_file`].
+pub fn validate_relative_plugin_path(value: &str) -> bool {
+    if value.is_empty() || value.len() > 256 || value.contains('\\') || value.contains('\0') {
+        return false;
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut depth = 0usize;
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                if part.to_string_lossy() == ".." {
+                    return false;
+                }
+                depth += 1;
+            }
+            _ => return false,
+        }
+    }
+    depth > 0
+}
+
+/// Reads a UTF-8 text file declared by a plugin manifest while rejecting
+/// traversal and symlinks inside the plugin directory.
+///
+/// # Errors
+///
+/// Returns a manifest error when the path escapes the plugin root, traverses
+/// a symlink, is not a regular file, exceeds `max_bytes`, or is not UTF-8.
+pub fn read_plugin_text_file(
+    plugin_root: &Path,
+    relative: &str,
+    max_bytes: usize,
+) -> Result<String, PluginError> {
+    if !validate_relative_plugin_path(relative) {
+        return Err(PluginError::Manifest(format!(
+            "unsafe plugin file path: {relative:?}"
+        )));
+    }
+    let canonical_root = std::fs::canonicalize(plugin_root).map_err(PluginError::Io)?;
+    let mut cursor = canonical_root.clone();
+    for component in Path::new(relative).components() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(PluginError::Manifest(format!(
+                "unsafe plugin file path: {relative:?}"
+            )));
+        };
+        cursor.push(part);
+        let metadata = std::fs::symlink_metadata(&cursor).map_err(PluginError::Io)?;
+        if metadata.file_type().is_symlink() {
+            return Err(PluginError::Manifest(format!(
+                "plugin file path traverses a symlink: {relative:?}"
+            )));
+        }
+    }
+    let metadata = std::fs::metadata(&cursor).map_err(PluginError::Io)?;
+    if !metadata.is_file() {
+        return Err(PluginError::Manifest(format!(
+            "plugin file is not a regular file: {relative:?}"
+        )));
+    }
+    if metadata.len() > max_bytes as u64 {
+        return Err(PluginError::Manifest(format!(
+            "plugin file exceeds {max_bytes} bytes: {relative:?}"
+        )));
+    }
+    let canonical = std::fs::canonicalize(&cursor).map_err(PluginError::Io)?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(PluginError::Manifest(format!(
+            "plugin file escapes the plugin directory: {relative:?}"
+        )));
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&canonical)
+            .map_err(PluginError::Io)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(&canonical).map_err(PluginError::Io)?;
+    let mut bytes = Vec::new();
+    use std::io::Read as _;
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(PluginError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(PluginError::Manifest(format!(
+            "plugin file exceeds {max_bytes} bytes: {relative:?}"
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| PluginError::Manifest(format!("plugin file is not valid UTF-8: {relative:?}")))
 }
 
 /// Validates every declaration in a parsed manifest.
@@ -201,6 +475,29 @@ fn validate(manifest: &PluginManifest) -> Result<(), PluginError> {
                 bridge.name
             )));
         }
+        if !valid_symbol(&bridge.name, 64) {
+            return Err(PluginError::Manifest(format!(
+                "invalid MCP bridge name: {:?}",
+                bridge.name
+            )));
+        }
+    }
+    for tool in &manifest.tools {
+        if !valid_symbol(&tool.name, 64) {
+            return Err(PluginError::Manifest(format!(
+                "invalid tool name: {:?}",
+                tool.name
+            )));
+        }
+        let schema_size = serde_json::to_vec(&tool.parameters)
+            .map(|bytes| bytes.len())
+            .unwrap_or(usize::MAX);
+        if schema_size > 64 * 1024 {
+            return Err(PluginError::Manifest(format!(
+                "tool {:?} parameters exceed 65536 bytes",
+                tool.name
+            )));
+        }
     }
 
     let has = |cap: &str| manifest.capabilities.iter().any(|c| c == cap);
@@ -228,6 +525,311 @@ fn validate(manifest: &PluginManifest) -> Result<(), PluginError> {
         return Err(deny("mcp.bridge"));
     }
 
+    if manifest.commands.len() > MAX_PLUGIN_COMMANDS
+        || manifest.tools.len() > MAX_PLUGIN_TOOLS
+        || manifest.middlewares.len() > MAX_PLUGIN_MIDDLEWARES
+        || manifest.triggers.len() > MAX_PLUGIN_TRIGGERS
+        || manifest.mcp_bridges.len() > MAX_PLUGIN_MCP_BRIDGES
+        || manifest.modes.len() > MAX_VERTICAL_MODES
+        || manifest.ui_panels.len() > MAX_VERTICAL_PANELS
+    {
+        return Err(PluginError::Manifest(
+            "manifest declares too many extensions".to_string(),
+        ));
+    }
+
+    if let Some(vertical) = &manifest.vertical {
+        if !valid_name(&vertical.id) {
+            return Err(PluginError::Manifest(format!(
+                "invalid vertical id: {:?}",
+                vertical.id
+            )));
+        }
+        if !safe_display_text(&vertical.display_name, 120, false) {
+            return Err(PluginError::Manifest(
+                "vertical display_name must be safe text of 1..=120 bytes".to_string(),
+            ));
+        }
+        for text in [&vertical.playful_name, &vertical.tagline]
+            .into_iter()
+            .flatten()
+        {
+            if !safe_display_text(text, 240, true) {
+                return Err(PluginError::Manifest(
+                    "vertical playful_name/tagline contains invalid text".to_string(),
+                ));
+            }
+        }
+        if !valid_hex_color(&vertical.accent_hex) {
+            return Err(PluginError::Manifest(format!(
+                "invalid vertical accent_hex: {:?}",
+                vertical.accent_hex
+            )));
+        }
+        for color in [&vertical.accent_ink_dark, &vertical.accent_ink_light]
+            .into_iter()
+            .flatten()
+        {
+            if !valid_hex_color(color) {
+                return Err(PluginError::Manifest(format!(
+                    "invalid vertical accent ink color: {color:?}"
+                )));
+            }
+        }
+        if let Some(file) = &vertical.system_prompt_file
+            && !validate_relative_plugin_path(file)
+        {
+            return Err(PluginError::Manifest(format!(
+                "unsafe vertical system_prompt_file: {file:?}"
+            )));
+        }
+    }
+
+    let mut mode_ids = std::collections::BTreeSet::new();
+    let mut slash_commands = std::collections::BTreeSet::new();
+    for mode in &manifest.modes {
+        if !valid_name(&mode.id) || !mode_ids.insert(mode.id.clone()) {
+            return Err(PluginError::Manifest(format!(
+                "invalid or duplicate mode id: {:?}",
+                mode.id
+            )));
+        }
+        let slash = mode.slash_command.trim();
+        let command_body = slash.strip_prefix('/').unwrap_or("");
+        if slash != mode.slash_command
+            || !valid_symbol(command_body, 48)
+            || !slash_commands.insert(slash.to_ascii_lowercase())
+        {
+            return Err(PluginError::Manifest(format!(
+                "invalid or duplicate mode slash_command: {:?}",
+                mode.slash_command
+            )));
+        }
+        if !safe_display_text(&mode.label, 120, false)
+            || !safe_display_text(&mode.description, 1024, true)
+        {
+            return Err(PluginError::Manifest(format!(
+                "invalid label or description for mode {:?}",
+                mode.id
+            )));
+        }
+        if !ALLOWED_PERMISSION_PROFILES.contains(&mode.permission_profile.as_str()) {
+            return Err(PluginError::Manifest(format!(
+                "invalid permission_profile for mode {:?}",
+                mode.id
+            )));
+        }
+        if mode.system_prompt_append.len() > MAX_VERTICAL_PROMPT_BYTES {
+            return Err(PluginError::Manifest(format!(
+                "system_prompt_append for mode {:?} exceeds {MAX_VERTICAL_PROMPT_BYTES} bytes",
+                mode.id
+            )));
+        }
+        if mode.system_prompt_append.chars().any(|ch| {
+            let code = ch as u32;
+            (code <= 0x1f && ch != '\n' && ch != '\t' && ch != '\r')
+                || (0x7f..=0x9f).contains(&code)
+        }) {
+            return Err(PluginError::Manifest(format!(
+                "system_prompt_append for mode {:?} contains control characters",
+                mode.id
+            )));
+        }
+        if mode.default_tools.len() > 64 {
+            return Err(PluginError::Manifest(format!(
+                "too many default_tools for mode {:?}",
+                mode.id
+            )));
+        }
+        for tool in &mode.default_tools {
+            if tool.trim().is_empty() || tool.len() > 128 || tool.contains('\0') {
+                return Err(PluginError::Manifest(format!(
+                    "invalid default tool name in mode {:?}",
+                    mode.id
+                )));
+            }
+        }
+        for capability in &mode.required_capabilities {
+            if !ALLOWED_CAPABILITIES.contains(&capability.as_str()) {
+                return Err(PluginError::Manifest(format!(
+                    "unknown required capability {capability:?} in mode {:?}",
+                    mode.id
+                )));
+            }
+        }
+    }
+    if let Some(vertical) = &manifest.vertical
+        && let Some(default_mode) = &vertical.default_mode
+        && !mode_ids.contains(default_mode)
+    {
+        return Err(PluginError::Manifest(format!(
+            "vertical default_mode {:?} is not a declared mode",
+            default_mode
+        )));
+    }
+
+    let command_names: std::collections::BTreeSet<&str> = manifest
+        .commands
+        .iter()
+        .map(|command| command.name.trim().trim_start_matches('/'))
+        .collect();
+    let mut panel_ids = std::collections::BTreeSet::new();
+    for panel in &manifest.ui_panels {
+        if !valid_symbol(&panel.id, 48) || !panel_ids.insert(panel.id.clone()) {
+            return Err(PluginError::Manifest(format!(
+                "invalid or duplicate panel id: {:?}",
+                panel.id
+            )));
+        }
+        if !safe_display_text(&panel.title, 120, false) {
+            return Err(PluginError::Manifest(format!(
+                "invalid title for panel {:?}",
+                panel.id
+            )));
+        }
+        if !ALLOWED_SLOTS.contains(&panel.slot.as_str()) {
+            return Err(PluginError::Manifest(format!(
+                "invalid slot {:?} for panel {:?}",
+                panel.slot, panel.id
+            )));
+        }
+        if !ALLOWED_PANEL_KINDS.contains(&panel.kind.as_str()) {
+            return Err(PluginError::Manifest(format!(
+                "invalid kind {:?} for panel {:?}",
+                panel.kind, panel.id
+            )));
+        }
+        if !ALLOWED_REFRESH_ON.contains(&panel.refresh_on.as_str()) {
+            return Err(PluginError::Manifest(format!(
+                "invalid refresh_on {:?} for panel {:?}",
+                panel.refresh_on, panel.id
+            )));
+        }
+        if panel.source_command.is_some() && panel.source_mcp_tool.is_some() {
+            return Err(PluginError::Manifest(format!(
+                "panel {:?} must declare only one source",
+                panel.id
+            )));
+        }
+        if let Some(command) = &panel.source_command {
+            let name = command.trim().trim_start_matches('/');
+            if !command_names.contains(name) {
+                return Err(PluginError::Manifest(format!(
+                    "panel {:?} references undeclared command {:?}",
+                    panel.id, command
+                )));
+            }
+            if !manifest
+                .capabilities
+                .iter()
+                .any(|capability| capability == "process")
+            {
+                return Err(PluginError::CapabilityDenied {
+                    plugin: manifest.name.clone(),
+                    capability: "process".to_string(),
+                });
+            }
+        }
+        if let Some(tool) = &panel.source_mcp_tool
+            && (tool.is_empty()
+                || tool.len() > 128
+                || !tool
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')))
+        {
+            return Err(PluginError::Manifest(format!(
+                "panel {:?} has invalid source_mcp_tool",
+                panel.id
+            )));
+        }
+        if panel.kind == "action_bar"
+            && panel.source_command.is_none()
+            && panel.source_mcp_tool.is_none()
+            && panel.actions.is_empty()
+        {
+            return Err(PluginError::Manifest(format!(
+                "action_bar panel {:?} must declare actions or a source",
+                panel.id
+            )));
+        }
+        if panel.actions.len() > MAX_PANEL_ACTIONS {
+            return Err(PluginError::Manifest(format!(
+                "panel {:?} declares too many actions",
+                panel.id
+            )));
+        }
+        let mut action_ids = std::collections::BTreeSet::new();
+        for action in &panel.actions {
+            if !valid_symbol(&action.id, 48) || !action_ids.insert(action.id.clone()) {
+                return Err(PluginError::Manifest(format!(
+                    "invalid or duplicate action id in panel {:?}",
+                    panel.id
+                )));
+            }
+            if !safe_display_text(&action.label, 120, false) {
+                return Err(PluginError::Manifest(format!(
+                    "invalid action label in panel {:?}",
+                    panel.id
+                )));
+            }
+            let command = action.command.trim().trim_start_matches('/');
+            if command.is_empty()
+                || command.len() > 64
+                || !command
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return Err(PluginError::Manifest(format!(
+                    "invalid action command in panel {:?}",
+                    panel.id
+                )));
+            }
+            let normalized = command.to_ascii_lowercase();
+            let is_mode_command = manifest.modes.iter().any(|mode| {
+                mode.slash_command
+                    .trim_start_matches('/')
+                    .eq_ignore_ascii_case(&normalized)
+            });
+            if !command_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&normalized))
+                && !is_mode_command
+            {
+                return Err(PluginError::Manifest(format!(
+                    "panel {:?} action references undeclared command {:?}",
+                    panel.id, action.command
+                )));
+            }
+            if action.args.len() > 32 || action.args.iter().any(|arg| arg.len() > 1024) {
+                return Err(PluginError::Manifest(format!(
+                    "invalid action args in panel {:?}",
+                    panel.id
+                )));
+            }
+        }
+    }
+
+    let has = |cap: &str| manifest.capabilities.iter().any(|c| c == cap);
+    let deny = |cap: &str| PluginError::CapabilityDenied {
+        plugin: manifest.name.clone(),
+        capability: cap.to_string(),
+    };
+
+    if !manifest.modes.is_empty() && !has("vertical.mode") {
+        return Err(deny("vertical.mode"));
+    }
+    if !manifest.ui_panels.is_empty() && !has("ui.panels") {
+        return Err(deny("ui.panels"));
+    }
+    if manifest
+        .ui_panels
+        .iter()
+        .any(|panel| panel.source_mcp_tool.is_some())
+        && !has("mcp.bridge")
+    {
+        return Err(deny("mcp.bridge"));
+    }
+
     Ok(())
 }
 
@@ -250,6 +852,25 @@ pub fn parse_manifest(text: &str) -> Result<PluginManifest, PluginError> {
         .map_err(|err| PluginError::Manifest(format!("invalid TOML: {err}")))?;
     validate(&manifest)?;
     Ok(manifest)
+}
+
+/// Validates files referenced by a manifest against its plugin directory.
+///
+/// # Errors
+///
+/// Returns [`PluginError::Manifest`] or [`PluginError::Io`] when a referenced
+/// prompt file is missing, traverses a symlink, escapes the plugin directory,
+/// or exceeds its bound.
+pub fn validate_plugin_files(
+    manifest: &PluginManifest,
+    plugin_root: &Path,
+) -> Result<(), PluginError> {
+    if let Some(vertical) = &manifest.vertical
+        && let Some(file) = &vertical.system_prompt_file
+    {
+        read_plugin_text_file(plugin_root, file, MAX_SYSTEM_PROMPT_FILE_BYTES)?;
+    }
+    Ok(())
 }
 
 /// Generates the manifest and README text for a scaffold template.
@@ -414,6 +1035,209 @@ executable = "echo"
                 "executable {executable:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn parses_valid_v2_vertical_manifest() {
+        let text = r##"
+name = "demo-vertical"
+version = "0.2.0"
+description = "Demo vertical"
+capabilities = ["commands.register", "process", "ui.panels", "vertical.mode"]
+
+[vertical]
+id = "demo"
+display_name = "Demo Vertical"
+playful_name = "Demo Lab"
+tagline = "Focused work"
+accent_hex = "#E5484D"
+accent_ink_dark = "#FF6B70"
+accent_ink_light = "#090D12"
+default_mode = "focus"
+system_prompt_file = "prompts/vertical.md"
+
+[[commands]]
+name = "status_json"
+description = "Return demo status"
+executable = "echo"
+args = ["{}"]
+
+[[modes]]
+id = "focus"
+slash_command = "/demo"
+label = "Demo"
+description = "Focused demo mode"
+permission_profile = "plan"
+system_prompt_append = "Stay in demo mode."
+default_tools = ["read_file"]
+required_capabilities = ["commands.register"]
+
+[[ui_panels]]
+id = "status"
+title = "Demo Status"
+slot = "inspector"
+kind = "status_ledger"
+source_command = "status_json"
+refresh_on = "turn_end"
+actions = [{ id = "refresh", label = "Refresh", command = "status_json", args = [] }]
+"##;
+        let manifest = parse_manifest(text).expect("v2 manifest should parse");
+        assert_eq!(manifest.vertical.as_ref().expect("vertical").id, "demo");
+        assert_eq!(manifest.modes.len(), 1);
+        assert_eq!(manifest.ui_panels.len(), 1);
+        assert_eq!(manifest.ui_panels[0].kind, "status_ledger");
+    }
+
+    #[test]
+    fn rejects_v2_vertical_security_and_capability_violations() {
+        let base = |extra: &str| {
+            format!(
+                "name = \"demo\"\nversion = \"0.1.0\"\ndescription = \"Demo\"\ncapabilities = [\"commands.register\", \"process\", \"ui.panels\", \"vertical.mode\"]\n{extra}"
+            )
+        };
+        for bad in ["#BADAC", "E5484D", "#E5484DD", "#GGGGGG"] {
+            let text = base(&format!(
+                "[vertical]\nid = \"demo\"\ndisplay_name = \"Demo\"\naccent_hex = \"{bad}\"\n"
+            ));
+            assert!(
+                matches!(parse_manifest(&text), Err(PluginError::Manifest(_))),
+                "accent {bad:?} should fail"
+            );
+        }
+        for path in [
+            "../escape.md",
+            "/abs.md",
+            "a/../../b.md",
+            "dir\\file.md",
+            "",
+        ] {
+            let text = base(&format!(
+                "[vertical]\nid = \"demo\"\ndisplay_name = \"Demo\"\naccent_hex = \"#E5484D\"\nsystem_prompt_file = '{path}'\n"
+            ));
+            assert!(
+                matches!(parse_manifest(&text), Err(PluginError::Manifest(_))),
+                "path {path:?} should fail"
+            );
+        }
+        let bad_slash = base(
+            "[[modes]]\nid = \"m1\"\nslash_command = \"math\"\nlabel = \"Math\"\npermission_profile = \"ask\"\n",
+        );
+        assert!(matches!(
+            parse_manifest(&bad_slash),
+            Err(PluginError::Manifest(_))
+        ));
+        let bad_profile = base(
+            "[[modes]]\nid = \"m1\"\nslash_command = \"/math\"\nlabel = \"Math\"\npermission_profile = \"yolo\"\n",
+        );
+        assert!(matches!(
+            parse_manifest(&bad_profile),
+            Err(PluginError::Manifest(_))
+        ));
+        let bad_kind = base(
+            "[[commands]]\nname = \"status_json\"\ndescription = \"Status\"\nexecutable = \"echo\"\n[[ui_panels]]\nid = \"p1\"\ntitle = \"P\"\nslot = \"inspector\"\nkind = \"html\"\nsource_command = \"status_json\"\n",
+        );
+        assert!(matches!(
+            parse_manifest(&bad_kind),
+            Err(PluginError::Manifest(_))
+        ));
+        let missing_cmd = base(
+            "[[ui_panels]]\nid = \"p1\"\ntitle = \"P\"\nslot = \"inspector\"\nkind = \"table\"\nsource_command = \"missing\"\n",
+        );
+        assert!(matches!(
+            parse_manifest(&missing_cmd),
+            Err(PluginError::Manifest(_))
+        ));
+        let missing_cap = r##"
+name = "demo"
+version = "0.1.0"
+description = "Demo"
+capabilities = ["commands.register", "process"]
+[[commands]]
+name = "echo"
+description = "Echo"
+executable = "echo"
+[vertical]
+id = "demo"
+display_name = "Demo"
+accent_hex = "#E5484D"
+[[ui_panels]]
+id = "p1"
+title = "P"
+slot = "inspector"
+kind = "action_bar"
+actions = [{ id = "a", label = "A", command = "echo", args = [] }]
+"##;
+        assert!(matches!(
+            parse_manifest(missing_cap),
+            Err(PluginError::CapabilityDenied { capability, .. }) if capability == "ui.panels"
+        ));
+        let vertical_only = r##"
+name = "demo"
+version = "0.1.0"
+description = "Demo"
+capabilities = []
+[vertical]
+id = "demo"
+display_name = "Demo"
+accent_hex = "#E5484D"
+"##;
+        assert!(parse_manifest(vertical_only).is_ok());
+        let mode_only = r##"
+name = "demo"
+version = "0.1.0"
+description = "Demo"
+capabilities = ["vertical.mode"]
+[vertical]
+id = "demo"
+display_name = "Demo"
+accent_hex = "#E5484D"
+default_mode = "m"
+[[modes]]
+id = "m"
+slash_command = "/demo"
+label = "Demo"
+permission_profile = "ask"
+"##;
+        assert!(parse_manifest(mode_only).is_ok());
+        let undeclared_action = base(
+            "[[ui_panels]]\nid = \"p1\"\ntitle = \"P\"\nslot = \"inspector\"\nkind = \"action_bar\"\nactions = [{ id = \"a\", label = \"A\", command = \"missing\", args = [] }]\n",
+        );
+        assert!(matches!(
+            parse_manifest(&undeclared_action),
+            Err(PluginError::Manifest(_))
+        ));
+        let bad_refresh = base(
+            "[[commands]]\nname = \"status_json\"\ndescription = \"Status\"\nexecutable = \"echo\"\n[[ui_panels]]\nid = \"p1\"\ntitle = \"P\"\nslot = \"inspector\"\nkind = \"key_value\"\nsource_command = \"status_json\"\nrefresh_on = \"always\"\n",
+        );
+        assert!(matches!(
+            parse_manifest(&bad_refresh),
+            Err(PluginError::Manifest(_))
+        ));
+    }
+
+    #[test]
+    fn read_plugin_text_file_rejects_traversal_and_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("prompts")).expect("mkdir");
+        std::fs::write(dir.path().join("prompts/vertical.md"), "prompt body").expect("write");
+        let text = read_plugin_text_file(dir.path(), "prompts/vertical.md", 1024)
+            .expect("safe prompt should read");
+        assert_eq!(text, "prompt body");
+        assert!(matches!(
+            read_plugin_text_file(dir.path(), "../outside.md", 1024),
+            Err(PluginError::Manifest(_))
+        ));
+        let outside = tempfile::NamedTempFile::new().expect("outside");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("prompts/link.md"))
+                .expect("symlink");
+            assert!(matches!(
+                read_plugin_text_file(dir.path(), "prompts/link.md", 1024),
+                Err(PluginError::Manifest(_))
+            ));
+        }
+        let _ = outside;
     }
 
     #[test]

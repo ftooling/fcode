@@ -207,6 +207,212 @@ pub(super) fn dispatch_slash(
                 state.set_status("no swarm run in this workspace");
             }
         }
+        "/note" => {
+            if rest.is_empty() {
+                state.set_status("usage: /note <title> [:: body]");
+            } else if state.session.is_none() {
+                state.set_status("no active session · send a prompt first");
+            } else {
+                let (title, body) = rest
+                    .split_once("::")
+                    .map(|(title, body)| (title.trim().to_string(), body.trim().to_string()))
+                    .unwrap_or_else(|| (rest.to_string(), String::new()));
+                if let Some(session) = state.session.clone() {
+                    let client = client.clone();
+                    let tx = tx.clone();
+                    runtime.spawn(async move {
+                        match client.add_session_note(&session, &title, &body).await {
+                            Ok(saved) => {
+                                let note_title = saved["note"]["title"]
+                                    .as_str()
+                                    .unwrap_or(&title)
+                                    .to_string();
+                                let _ = tx.send(UiEvent::ActionDone {
+                                    message: format!("saved note · {note_title}"),
+                                    session: None,
+                                });
+                                if let Ok(notes) = client.session_notes(&session).await {
+                                    let _ = tx.send(UiEvent::Notes(notes));
+                                }
+                            }
+                            Err(error) => {
+                                let _ = tx.send(UiEvent::Error(format!("note failed: {error}")));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        "/notes" => {
+            if let Some(session) = state.session.clone() {
+                state.set_status("loading session notes...");
+                let client = client.clone();
+                let tx = tx.clone();
+                runtime.spawn(async move {
+                    match client.session_notes(&session).await {
+                        Ok(value) => {
+                            let _ = tx.send(UiEvent::Notes(value));
+                        }
+                        Err(error) => {
+                            let _ = tx.send(UiEvent::Error(format!("notes failed: {error}")));
+                        }
+                    }
+                });
+            } else {
+                state.set_status("no active session · load a session first");
+            }
+        }
+        "/panels" => {
+            state.set_status("loading vertical panels...");
+            let client = client.clone();
+            let tx = tx.clone();
+            let session = state.session.clone();
+            let cwd = state.workspace.clone();
+            let packs = state.vertical_packs.clone();
+            let active_vertical = state.active_vertical_id.clone();
+            runtime.spawn(async move {
+                let rows = match active_vertical {
+                    Some(vertical_id) => {
+                        let Some(pack) = packs
+                            .iter()
+                            .find(|pack| pack["id"].as_str() == Some(vertical_id.as_str()))
+                        else {
+                            let _ = tx.send(UiEvent::Panels(vec![format!(
+                                "vertical `{vertical_id}` is not loaded"
+                            )]));
+                            return;
+                        };
+                        let mut rows = Vec::new();
+                        for panel in pack["panels"].as_array().into_iter().flatten() {
+                            let panel_id = panel["id"].as_str().unwrap_or("");
+                            let title = panel["title"].as_str().unwrap_or(panel_id);
+                            let kind = panel["kind"].as_str().unwrap_or("");
+                            match client
+                                .panel_data(
+                                    &vertical_id,
+                                    panel_id,
+                                    session.as_deref(),
+                                    &cwd,
+                                )
+                                .await
+                            {
+                                Ok(value) => {
+                                    rows.push(format!("◆ {title} [{kind}]"));
+                                    rows.extend(format_panel_rows(
+                                        kind,
+                                        &value["data"],
+                                    ));
+                                    rows.push(String::new());
+                                }
+                                Err(error) => {
+                                    rows.push(format!("◆ {title} [{kind}] · error: {error}"));
+                                }
+                            }
+                        }
+                        if rows.is_empty() {
+                            rows.push("active vertical declares no panels".to_string());
+                        }
+                        rows
+                    }
+                    None => {
+                        let mut rows = Vec::new();
+                        for pack in &packs {
+                            let display = pack["display_name"].as_str().unwrap_or("");
+                            let id = pack["id"].as_str().unwrap_or("");
+                            let accent = pack["accent_hex"].as_str().unwrap_or("");
+                            rows.push(format!("◆ {display} ({id}) {accent}"));
+                            for mode in pack["modes"].as_array().into_iter().flatten() {
+                                rows.push(format!(
+                                    "  {}  {}  {}",
+                                    mode["slash_command"].as_str().unwrap_or(""),
+                                    mode["label"].as_str().unwrap_or(""),
+                                    mode["description"].as_str().unwrap_or(""),
+                                ));
+                            }
+                            for panel in pack["panels"].as_array().into_iter().flatten() {
+                                rows.push(format!(
+                                    "  panel  {}  [{} · {}]",
+                                    panel["title"].as_str().unwrap_or(""),
+                                    panel["slot"].as_str().unwrap_or(""),
+                                    panel["kind"].as_str().unwrap_or(""),
+                                ));
+                            }
+                        }
+                        if rows.is_empty() {
+                            rows.push("no vertical packs installed".to_string());
+                        }
+                        rows
+                    }
+                };
+                let _ = tx.send(UiEvent::Panels(rows));
+            });
+        }
+        "/vertical" => {
+            let selection = rest.trim();
+            if selection.is_empty() {
+                state.panels_rows = state
+                    .vertical_packs
+                    .iter()
+                    .map(|pack| {
+                        format!(
+                            "{}  ({})  modes: {}",
+                            pack["display_name"].as_str().unwrap_or(""),
+                            pack["id"].as_str().unwrap_or(""),
+                            pack["modes"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|mode| mode["slash_command"].as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        )
+                    })
+                    .collect();
+                if state.panels_rows.is_empty() {
+                    state.panels_rows = vec!["no vertical packs installed".to_string()];
+                }
+                state.open_mode(Mode::Panels);
+            } else {
+                match ensure_live_session(state, runtime, client, active_session) {
+                    Ok(Some(session)) => {
+                        let body = if matches!(
+                            selection.to_ascii_lowercase().as_str(),
+                            "clear" | "off" | "none"
+                        ) {
+                            json!({"clear": true})
+                        } else if selection.starts_with('/') {
+                            json!({"slash_command": selection})
+                        } else {
+                            json!({"vertical": selection})
+                        };
+                        let client = client.clone();
+                        let tx = tx.clone();
+                        runtime.spawn(async move {
+                            match client.set_session_vertical(&session, body).await {
+                                Ok(value) => {
+                                    let label = value["vertical"]["display_name"]
+                                        .as_str()
+                                        .unwrap_or("cleared")
+                                        .to_string();
+                                    let _ = tx.send(UiEvent::SessionVertical(value));
+                                    let _ = tx.send(UiEvent::ActionDone {
+                                        message: format!("vertical · {label}"),
+                                        session: None,
+                                    });
+                                }
+                                Err(error) => {
+                                    let _ = tx.send(UiEvent::Error(format!(
+                                        "vertical failed: {error}"
+                                    )));
+                                }
+                            }
+                        });
+                    }
+                    Ok(None) => state.set_status("no active session for vertical activation"),
+                    Err(error) => state.set_status(format!("vertical failed: {error}")),
+                }
+            }
+        }
         "/plugins" => {
             let client = client.clone();
             let tx = tx.clone();
@@ -578,6 +784,25 @@ pub(super) fn dispatch_slash(
             for message in &state.messages {
                 text.push_str(&format!("## {:?}\n\n{}\n\n", message.role, message.text));
             }
+            if !state.notes.is_empty() {
+                text.push_str("## Session Notes\n\n");
+                for note in &state.notes {
+                    let title = note["title"].as_str().unwrap_or("");
+                    let body = note["body"].as_str().unwrap_or("");
+                    let created = note["created_at"].as_str().unwrap_or("");
+                    if title.is_empty() {
+                        continue;
+                    }
+                    text.push_str(&format!("### {title}\n\n"));
+                    if !created.is_empty() {
+                        text.push_str(&format!("- Created: {created}\n\n"));
+                    }
+                    if !body.trim().is_empty() {
+                        text.push_str(body.trim());
+                        text.push_str("\n\n");
+                    }
+                }
+            }
             state.set_status(match std::fs::write(&path, text) {
                 Ok(()) => format!(
                     "exported · {}",
@@ -918,6 +1143,39 @@ materializes it on first `GET /api/v1/config/raw?kind=mcp`)"
             state.set_status("local transcript cleared");
         }
         other => {
+            if let Some((vertical_id, mode_id)) = find_vertical_mode_command(state, other) {
+                match ensure_live_session(state, runtime, client, active_session) {
+                    Ok(Some(session)) => {
+                        let client = client.clone();
+                        let tx = tx.clone();
+                        let body = json!({"vertical": vertical_id, "mode": mode_id});
+                        runtime.spawn(async move {
+                            match client.set_session_vertical(&session, body).await {
+                                Ok(value) => {
+                                    let label = value["mode"]["label"]
+                                        .as_str()
+                                        .or_else(|| value["vertical"]["display_name"].as_str())
+                                        .unwrap_or("mode active")
+                                        .to_string();
+                                    let _ = tx.send(UiEvent::SessionVertical(value));
+                                    let _ = tx.send(UiEvent::ActionDone {
+                                        message: format!("vertical mode · {label}"),
+                                        session: None,
+                                    });
+                                }
+                                Err(error) => {
+                                    let _ = tx.send(UiEvent::Error(format!(
+                                        "mode failed: {error}"
+                                    )));
+                                }
+                            }
+                        });
+                    }
+                    Ok(None) => state.set_status("no active session for vertical mode"),
+                    Err(error) => state.set_status(format!("mode failed: {error}")),
+                }
+                return Ok(None);
+            }
             let args = rest
                 .split_whitespace()
                 .map(str::to_string)
@@ -1808,6 +2066,111 @@ fn open_folder_in_os(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+fn find_vertical_mode_command(state: &AppState, command: &str) -> Option<(String, String)> {
+    for pack in &state.vertical_packs {
+        let Some(vertical_id) = pack["id"].as_str() else {
+            continue;
+        };
+        for mode in pack["modes"].as_array().into_iter().flatten() {
+            let slash = mode["slash_command"].as_str().unwrap_or("");
+            if slash.eq_ignore_ascii_case(command) {
+                return Some((
+                    vertical_id.to_string(),
+                    mode["id"].as_str().unwrap_or("").to_string(),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn format_panel_rows(kind: &str, data: &Value) -> Vec<String> {
+    let mut rows = Vec::new();
+    match kind {
+        "status_ledger" => {
+            if let Some(badge) = data.get("badge").filter(|badge| !badge.is_null()) {
+                rows.push(format!(
+                    "  badge: {} [{}]",
+                    badge["label"].as_str().unwrap_or(""),
+                    badge["tone"].as_str().unwrap_or("neutral")
+                ));
+            }
+            for item in data["items"].as_array().into_iter().flatten() {
+                rows.push(format!(
+                    "  {}: {} [{}]",
+                    item["label"].as_str().unwrap_or(""),
+                    item["value"].as_str().unwrap_or(""),
+                    item["tone"].as_str().unwrap_or("neutral")
+                ));
+            }
+        }
+        "key_value" => {
+            for entry in data["entries"].as_array().into_iter().flatten() {
+                rows.push(format!(
+                    "  {}: {}",
+                    entry["key"].as_str().unwrap_or(""),
+                    entry["value"].as_str().unwrap_or("")
+                ));
+            }
+        }
+        "table" => {
+            let columns = data["columns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.as_str())
+                .collect::<Vec<_>>();
+            if !columns.is_empty() {
+                rows.push(format!("  | {} |", columns.join(" | ")));
+            }
+            for row in data["rows"].as_array().into_iter().flatten() {
+                let cells = row
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str())
+                    .collect::<Vec<_>>();
+                if cells.is_empty() {
+                    rows.push(format!(
+                        "  {}",
+                        data["empty_text"].as_str().unwrap_or("(empty)")
+                    ));
+                } else {
+                    rows.push(format!("  | {} |", cells.join(" | ")));
+                }
+            }
+        }
+        "log_stream" => {
+            for line in data["lines"].as_array().into_iter().flatten() {
+                rows.push(format!(
+                    "  [{}] {:<5} {}",
+                    line["ts"].as_str().unwrap_or(""),
+                    line["level"].as_str().unwrap_or("info"),
+                    line["text"].as_str().unwrap_or("")
+                ));
+            }
+        }
+        "action_bar" => {
+            for action in data["actions"].as_array().into_iter().flatten() {
+                rows.push(format!(
+                    "  {} -> {} {} (run from Desktop or plugin command)",
+                    action["label"].as_str().unwrap_or(""),
+                    action["command"].as_str().unwrap_or(""),
+                    action["args"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|value| value.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
+            }
+        }
+        _ => rows.push("  (unknown panel kind)".to_string()),
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2060,6 +2423,52 @@ mod tests {
         let copied = fcode_tui::app::clipboard::last_copied().expect("transcript copied");
         assert!(copied.contains("question"));
         fcode_tui::app::clipboard::clear();
+    }
+
+    #[test]
+    fn vertical_mode_commands_and_panel_rows_render_without_html() {
+        let state = AppState {
+            vertical_packs: vec![json!({
+                "id": "example",
+                "display_name": "Example Workbench",
+                "modes": [{"id": "focus", "slash_command": "/example", "label": "Focus"}],
+                "panels": [{"id": "status", "title": "Status", "kind": "status_ledger"}]
+            })],
+            ..AppState::default()
+        };
+        assert_eq!(
+            find_vertical_mode_command(&state, "/example"),
+            Some(("example".to_string(), "focus".to_string()))
+        );
+        assert_eq!(find_vertical_mode_command(&state, "/missing"), None);
+        let rows = format_panel_rows(
+            "status_ledger",
+            &json!({
+                "schema_version": 1,
+                "kind": "status_ledger",
+                "badge": {"label": "<b>ready</b>", "tone": "ok"},
+                "items": [{"label": "Pipeline", "value": "3/3", "tone": "accent"}]
+            }),
+        );
+        let rendered = rows.join("\n");
+        assert!(rendered.contains("Pipeline: 3/3"));
+        assert!(rendered.contains("<b>ready</b>"));
+        let table = format_panel_rows(
+            "table",
+            &json!({"columns": ["A", "B"], "rows": [["1", "2"]]}),
+        );
+        assert_eq!(table.join("\n"), "  | A | B |\n  | 1 | 2 |");
+    }
+
+    #[test]
+    fn note_slash_requires_an_active_session() {
+        let (runtime, client, tx, active) = fixture();
+        let mut state = AppState::default();
+        dispatch_slash("/note title", &mut state, &runtime, &client, &tx, &active)
+            .expect("note usage");
+        assert!(state.status.contains("no active session"));
+        dispatch_slash("/note", &mut state, &runtime, &client, &tx, &active).expect("note usage");
+        assert!(state.status.contains("usage: /note"));
     }
 
     fn env_fixture() -> AppState {

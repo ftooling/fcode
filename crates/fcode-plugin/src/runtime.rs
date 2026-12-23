@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::context::{EffectScope, ServiceDescriptor, ServiceRegistry};
 use crate::error::PluginError;
 use crate::manifest::{
-    PluginCommand, PluginManifest, PluginMcpBridgeDef, PluginToolDef, PluginTriggerDef,
+    MAX_SYSTEM_PROMPT_FILE_BYTES, PluginCommand, PluginManifest, PluginMcpBridgeDef, PluginModeDef,
+    PluginToolDef, PluginTriggerDef, PluginUiPanelDef, PluginVerticalDef, read_plugin_text_file,
 };
 
 /// The lifecycle state of a plugin inside the runtime.
@@ -92,6 +93,50 @@ pub struct PluginRecordView {
     pub has_ui_schema: bool,
     /// Names of the currently active MCP bridges.
     pub mcp_bridges: Vec<String>,
+    /// Whether an active vertical declaration is present.
+    #[serde(default)]
+    pub has_vertical: bool,
+    /// Active vertical mode identifiers.
+    #[serde(default)]
+    pub modes: Vec<String>,
+    /// Active declarative panel identifiers.
+    #[serde(default)]
+    pub panels: Vec<String>,
+}
+
+/// Serialized view of one active vertical workbench pack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerticalPackView {
+    /// Owning plugin name.
+    pub plugin: String,
+    /// Plugin scope (`builtin`, `workspace`, `user`).
+    pub scope: String,
+    /// Stable vertical identifier.
+    pub id: String,
+    /// Human-readable name.
+    pub display_name: String,
+    /// Optional playful name.
+    pub playful_name: Option<String>,
+    /// Optional tagline.
+    pub tagline: Option<String>,
+    /// Validated `#RRGGBB` accent color.
+    pub accent_hex: String,
+    /// Optional dark-surface ink color.
+    pub accent_ink_dark: Option<String>,
+    /// Optional light-surface ink color.
+    pub accent_ink_light: Option<String>,
+    /// Default mode id.
+    pub default_mode: Option<String>,
+    /// Validated prompt text loaded from `system_prompt_file`.
+    pub system_prompt: String,
+    /// Declared capabilities of the owning plugin.
+    pub capabilities: Vec<String>,
+    /// Declared slash-command modes.
+    pub modes: Vec<PluginModeDef>,
+    /// Declared declarative UI panels.
+    pub panels: Vec<PluginUiPanelDef>,
+    /// MCP bridges declared by the owning plugin.
+    pub mcp_bridges: Vec<PluginMcpBridgeDef>,
 }
 
 /// A point-in-time snapshot of the whole runtime.
@@ -588,6 +633,26 @@ impl CordisRuntime {
         result
     }
 
+    /// Returns declared command names for one ready plugin.
+    #[must_use]
+    pub fn declared_command_names_for_plugin(&self, plugin_name: &str) -> Vec<String> {
+        self.plugins
+            .iter()
+            .find(|record| {
+                record.manifest.name == plugin_name
+                    && record.lifecycle == PluginLifecycleState::Ready
+            })
+            .map(|record| {
+                record
+                    .manifest
+                    .commands
+                    .iter()
+                    .map(|command| command.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Returns all active commands paired with their owning plugin name.
     pub fn registered_commands_detailed(&self) -> Vec<(String, PluginCommand)> {
         let mut result = Vec::new();
@@ -755,9 +820,137 @@ impl CordisRuntime {
                     .map(|b| b.name.clone())
                     .collect()
             } else {
+                empty.clone()
+            },
+            has_vertical: active && record.manifest.vertical.is_some(),
+            modes: if active {
+                record
+                    .manifest
+                    .modes
+                    .iter()
+                    .map(|mode| mode.id.clone())
+                    .collect()
+            } else {
+                empty.clone()
+            },
+            panels: if active {
+                record
+                    .manifest
+                    .ui_panels
+                    .iter()
+                    .map(|panel| panel.id.clone())
+                    .collect()
+            } else {
                 empty
             },
         }
+    }
+
+    /// Returns all active vertical packs with validated metadata, modes and
+    /// declarative panels.
+    pub fn vertical_packs(&self) -> Vec<VerticalPackView> {
+        let mut packs = Vec::new();
+        for record in &self.plugins {
+            if record.lifecycle != PluginLifecycleState::Ready {
+                continue;
+            }
+            let Some(vertical) = &record.manifest.vertical else {
+                continue;
+            };
+            let system_prompt = vertical
+                .system_prompt_file
+                .as_deref()
+                .and_then(|file| {
+                    read_plugin_text_file(&record.root_path, file, MAX_SYSTEM_PROMPT_FILE_BYTES)
+                        .ok()
+                })
+                .unwrap_or_default();
+            packs.push(VerticalPackView {
+                plugin: record.manifest.name.clone(),
+                scope: record.scope.clone(),
+                id: vertical.id.clone(),
+                display_name: vertical.display_name.clone(),
+                playful_name: vertical.playful_name.clone(),
+                tagline: vertical.tagline.clone(),
+                accent_hex: vertical.accent_hex.clone(),
+                accent_ink_dark: vertical.accent_ink_dark.clone(),
+                accent_ink_light: vertical.accent_ink_light.clone(),
+                default_mode: vertical.default_mode.clone(),
+                system_prompt,
+                capabilities: record.manifest.capabilities.clone(),
+                modes: record.manifest.modes.clone(),
+                panels: record.manifest.ui_panels.clone(),
+                mcp_bridges: record.manifest.mcp_bridges.clone(),
+            });
+        }
+        packs
+    }
+
+    /// Finds an active vertical pack by vertical id or plugin name.
+    #[must_use]
+    pub fn find_vertical(&self, id_or_plugin: &str) -> Option<VerticalPackView> {
+        self.vertical_packs()
+            .into_iter()
+            .find(|pack| pack.id == id_or_plugin || pack.plugin == id_or_plugin)
+    }
+
+    /// Finds an active mode by id or slash command within a vertical pack.
+    #[must_use]
+    pub fn find_vertical_mode(
+        &self,
+        id_or_plugin: &str,
+        mode_or_command: &str,
+    ) -> Option<(VerticalPackView, PluginModeDef)> {
+        let pack = self.find_vertical(id_or_plugin)?;
+        let needle = mode_or_command.trim().trim_start_matches('/');
+        let mode = pack
+            .modes
+            .iter()
+            .find(|mode| {
+                mode.id.eq_ignore_ascii_case(needle)
+                    || mode
+                        .slash_command
+                        .trim_start_matches('/')
+                        .eq_ignore_ascii_case(needle)
+            })
+            .cloned()?;
+        Some((pack, mode))
+    }
+
+    /// Finds an active vertical mode by its slash command across all packs.
+    #[must_use]
+    pub fn find_mode_by_slash_command(
+        &self,
+        slash_command: &str,
+    ) -> Option<(VerticalPackView, PluginModeDef)> {
+        let needle = slash_command.trim();
+        let needle = if needle.starts_with('/') {
+            needle.to_string()
+        } else {
+            format!("/{needle}")
+        };
+        for pack in self.vertical_packs() {
+            let found = pack
+                .modes
+                .iter()
+                .find(|mode| mode.slash_command.eq_ignore_ascii_case(&needle))
+                .cloned();
+            if let Some(mode) = found {
+                return Some((pack, mode));
+            }
+        }
+        None
+    }
+
+    /// Returns the shared vertical definition for a plugin when active.
+    pub fn vertical_def(&self, plugin_name: &str) -> Option<PluginVerticalDef> {
+        self.plugins
+            .iter()
+            .find(|record| {
+                record.manifest.name == plugin_name
+                    && record.lifecycle == PluginLifecycleState::Ready
+            })
+            .and_then(|record| record.manifest.vertical.clone())
     }
 
     /// Executes a declared command of a `Ready`, `process`-capable plugin.
@@ -850,7 +1043,12 @@ pub fn run_declared_command(
     }
 
     let mut child = std::process::Command::new(executable);
-    child.current_dir(workspace).env_clear();
+    child
+        .current_dir(workspace)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     if let Some(path) = std::env::var_os("PATH") {
         child.env("PATH", path);
     }
@@ -858,17 +1056,113 @@ pub fn run_declared_command(
         child.env("HOME", home);
     }
     child.args(&command.args).args(extra_args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        child.process_group(0);
+    }
 
-    let output = child.output().map_err(PluginError::Io)?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(PluginError::Execution(format!(
-            "command '{}' failed: {}",
+    let mut child = child.spawn().map_err(PluginError::Io)?;
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::io::AsRawHandle as _;
+        let job = fcode_winjob::JobObject::create().map_err(PluginError::Io)?;
+        job.assign(child.as_raw_handle()).map_err(PluginError::Io)?;
+        Some(job)
+    };
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| PluginError::Execution("plugin command stdout unavailable".to_string()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| PluginError::Execution("plugin command stderr unavailable".to_string()))?;
+    let stdout_reader = std::thread::spawn(move || drain_capped(stdout, SYNC_COMMAND_OUTPUT_CAP));
+    let stderr_reader = std::thread::spawn(move || drain_capped(stderr, SYNC_COMMAND_OUTPUT_CAP));
+    let deadline = std::time::Instant::now() + SYNC_COMMAND_TIMEOUT;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait().map_err(PluginError::Io)? {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                timed_out = true;
+                #[cfg(unix)]
+                {
+                    let pid = child.id();
+                    let _ = std::process::Command::new("kill")
+                        .arg("-KILL")
+                        .arg(format!("-{pid}"))
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                #[cfg(windows)]
+                if let Some(job) = &job {
+                    let _ = job.terminate();
+                }
+                let _ = child.kill();
+                break child.wait().map_err(PluginError::Io)?;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    };
+    #[cfg(windows)]
+    drop(job);
+    let (stdout, stdout_exceeded) = stdout_reader
+        .join()
+        .map_err(|_| PluginError::Execution("plugin stdout reader panicked".to_string()))?;
+    let (stderr, stderr_exceeded) = stderr_reader
+        .join()
+        .map_err(|_| PluginError::Execution("plugin stderr reader panicked".to_string()))?;
+    if timed_out {
+        return Err(PluginError::Execution(format!(
+            "command '{}' timed out after {}s",
             command.name,
-            String::from_utf8_lossy(&output.stderr)
+            SYNC_COMMAND_TIMEOUT.as_secs()
+        )));
+    }
+    if stdout_exceeded || stderr_exceeded {
+        return Err(PluginError::Execution(format!(
+            "command '{}' output exceeded {SYNC_COMMAND_OUTPUT_CAP} bytes",
+            command.name
+        )));
+    }
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    } else {
+        let message = String::from_utf8_lossy(&stderr);
+        let bounded: String = message.chars().take(4096).collect();
+        Err(PluginError::Execution(format!(
+            "command '{}' failed: {bounded}",
+            command.name
         )))
     }
+}
+
+const SYNC_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const SYNC_COMMAND_OUTPUT_CAP: usize = 1024 * 1024;
+
+fn drain_capped<R: std::io::Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
+    let mut output = Vec::new();
+    let mut exceeded = false;
+    let mut buffer = [0u8; 4096];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                if output.len().saturating_add(read) > cap {
+                    exceeded = true;
+                    let remaining = cap.saturating_sub(output.len());
+                    output.extend_from_slice(&buffer[..remaining.min(read)]);
+                } else {
+                    output.extend_from_slice(&buffer[..read]);
+                }
+            }
+        }
+    }
+    (output, exceeded)
 }
 
 /// Depth-first search helper that returns the node sequence of a cycle.
@@ -962,6 +1256,9 @@ mod tests {
             triggers: Vec::new(),
             ui_schema: None,
             mcp_bridges: Vec::new(),
+            vertical: None,
+            modes: Vec::new(),
+            ui_panels: Vec::new(),
         }
     }
 
@@ -1218,11 +1515,14 @@ mod tests {
             "git-guard-plugin",
             "pr-helper-plugin",
             "custom-statusline-plugin",
+            "example-vertical",
         ] {
             let dir = examples_root.join(slug);
             let raw = std::fs::read_to_string(dir.join("fcode-plugin.toml"))
                 .expect("read example plugin manifest");
             let manifest = crate::manifest::parse_manifest(&raw).expect("parse example manifest");
+            crate::manifest::validate_plugin_files(&manifest, &dir)
+                .expect("example plugin referenced files should validate");
             runtime.register(manifest, dir, "example", true);
         }
 
@@ -1230,8 +1530,14 @@ mod tests {
             .start_all()
             .expect("example plugins should start cleanly");
         let snap = runtime.snapshot();
-        assert_eq!(snap.plugins.len(), 3);
-        assert_eq!(snap.ready_count, 3);
+        assert_eq!(snap.plugins.len(), 4);
+        assert_eq!(snap.ready_count, 4);
+        let packs = runtime.vertical_packs();
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].id, "example");
+        assert_eq!(packs[0].modes.len(), 2);
+        assert_eq!(packs[0].panels.len(), 5);
+        assert!(!packs[0].system_prompt.is_empty());
         assert_eq!(snap.pending_count, 0);
         assert_eq!(
             runtime.evaluate_pre_tool("run_command", "{\"command\":\"git push --force\"}"),

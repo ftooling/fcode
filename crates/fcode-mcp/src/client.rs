@@ -401,6 +401,8 @@ enum ClientTransport {
 
 struct StdioTransport {
     child: Child,
+    #[cfg(windows)]
+    job: Option<fcode_winjob::JobObject>,
     #[allow(dead_code)]
     stdin: tokio::process::ChildStdin,
     reader: BufReader<tokio::process::ChildStdout>,
@@ -655,6 +657,10 @@ impl McpClient {
                     if let Some(pid) = guard.child.id() {
                         kill_process_group(pid);
                     }
+                    #[cfg(windows)]
+                    {
+                        guard.job = None;
+                    }
                     let _ = guard.child.start_kill();
                     let _ = guard.child.wait().await;
                     guard.closed = true;
@@ -778,6 +784,10 @@ impl Drop for StdioTransport {
         if let Some(pid) = self.child.id() {
             kill_process_group(pid);
         }
+        #[cfg(windows)]
+        {
+            self.job = None;
+        }
         let _ = self.child.start_kill();
     }
 }
@@ -816,6 +826,18 @@ impl StdioTransport {
         let mut child = command
             .spawn()
             .map_err(|error| McpClientError::Transport(format!("spawn MCP server: {error}")))?;
+        #[cfg(windows)]
+        let job = {
+            let job = fcode_winjob::JobObject::create().map_err(|error| {
+                McpClientError::Transport(format!("create Windows job object: {error}"))
+            })?;
+            if let Some(handle) = child.raw_handle() {
+                job.assign(handle).map_err(|error| {
+                    McpClientError::Transport(format!("assign MCP child to job object: {error}"))
+                })?;
+            }
+            Some(job)
+        };
         let stdin = child
             .stdin
             .take()
@@ -826,6 +848,8 @@ impl StdioTransport {
             .ok_or_else(|| McpClientError::Transport("MCP stdout unavailable".to_string()))?;
         Ok(Self {
             child,
+            #[cfg(windows)]
+            job,
             stdin,
             reader: BufReader::new(stdout),
             next_id: 1,

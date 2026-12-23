@@ -121,7 +121,7 @@ test("About panel shows system info, copies Markdown, links externally, and open
   await openSettings(page);
   await selectSettings(page, "about");
   const pane = page.locator("[data-shell-view='settings'] .settings-hub-pane");
-  await expect(pane).toContainText("v1.0.5");
+  await expect(pane).toContainText("v1.0.6");
   await expect(pane).toContainText("a1b2c3d");
   await expect(pane).toContainText("x86_64-unknown-linux-gnu");
   await expect(pane).toContainText("linux / x86_64");

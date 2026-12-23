@@ -243,6 +243,40 @@ impl McpSessionRegistry {
         names
     }
 
+    /// Disconnect and tear down specific servers for a session while keeping
+    /// all other connected servers untouched.
+    pub async fn disconnect_server_names(&self, session_id: SessionId, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let removed = {
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = sessions.get_mut(&session_id) else {
+                return;
+            };
+            let mut removed = Vec::new();
+            entry.servers.retain(|server| {
+                if names.iter().any(|name| name == &server.config.name) {
+                    removed.push(Arc::clone(server));
+                    false
+                } else {
+                    true
+                }
+            });
+            if entry.servers.is_empty() {
+                sessions.remove(&session_id);
+            }
+            removed
+        };
+        for server in removed {
+            let mut guard = server.client.lock().await;
+            guard.close().await;
+        }
+    }
+
     /// Disconnect and tear down every external server for a session.
     pub async fn disconnect_session(&self, session_id: SessionId) {
         let removed = self

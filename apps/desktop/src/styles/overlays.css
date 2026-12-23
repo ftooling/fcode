@@ -49,7 +49,7 @@
 .command-row .name { font-size: 11.5px; }
 .command-row .hint { margin-left: auto; font-size: 9.5px; }
 
-.toast { position: fixed; right: 16px; bottom: 16px; z-index: var(--z-toast, 500); padding: 8px 12px; border: 1px solid var(--hairline-strong); border-radius: 8px; background: var(--elevated); box-shadow: var(--shadow); color: var(--text); font-size: 11.5px; }
+.toast { position: fixed; right: 16px; bottom: 16px; z-index: var(--z-toast, 500); padding: 8px 12px; border: 1px solid var(--hairline-strong); border-radius: 8px; background: var(--elevated); box-shadow: var(--shadow); color: var(--text); font-size: 11.5px; pointer-events: none; }
 .modal { position: fixed; inset: 0; z-index: var(--z-modal, 300); background: rgba(0, 0, 0, 0.45); backdrop-filter: blur(3px); display: grid; place-items: center; }
 .modal.modal-nested { z-index: var(--z-nested-modal, 400); }
 .modal-card { width: min(560px, 92vw); max-height: 86vh; overflow: auto; padding: 16px; border: 1px solid var(--hairline-strong); border-radius: var(--radius-lg); background: var(--elevated); box-shadow: var(--shadow); }

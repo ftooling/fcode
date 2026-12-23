@@ -141,7 +141,7 @@ const fn brand_fg(theme: ThemeMode) -> &'static str {
 /// Signature signal-red accent for the integrated terminal block in `fcode`.
 const fn brand_red(theme: ThemeMode) -> &'static str {
     match theme {
-        ThemeMode::Dark => "#FF4D4D",
+        ThemeMode::Dark => "#E5484D",
         ThemeMode::Light => "#D92B22",
     }
 }
@@ -405,6 +405,14 @@ mod tests {
         assert!(svg.contains("fill=\"#0b0f14\""));
         assert!(svg.contains("rx=\""));
         assert!(svg.contains("<rect"));
+    }
+
+    #[test]
+    fn mark_svgs_use_canonical_ftooling_brand_tokens() {
+        let dark = render_fcode_mark_svg(None, ThemeMode::Dark, 64);
+        assert!(dark.contains("fill=\"#F4F5F7\""));
+        assert!(dark.contains("fill=\"#E5484D\""));
+        assert!(!dark.contains("#FF4D4D"));
     }
 
     #[test]
