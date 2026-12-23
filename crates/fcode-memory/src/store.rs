@@ -17,7 +17,7 @@ use crate::error::MemoryError;
 use crate::text::{fts_query, searchable_text};
 
 /// Current schema version.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Embedding dimension used by the sqlite-vec index.
 pub const EMBEDDING_DIM: usize = 384;
@@ -121,6 +121,15 @@ impl MemoryStore {
             transaction.pragma_update(None, "user_version", 4)?;
             transaction.commit()?;
         }
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 5 {
+            let transaction = self.conn.unchecked_transaction()?;
+            transaction.execute_batch(MIGRATION_005)?;
+            transaction.pragma_update(None, "user_version", 5)?;
+            transaction.commit()?;
+        }
         Ok(())
     }
 
@@ -218,6 +227,10 @@ impl MemoryStore {
         if exists == 0 {
             return Err(MemoryError::SessionNotFound(session_id.to_string()));
         }
+        transaction.execute(
+            "DELETE FROM session_notes WHERE session_id = ?1",
+            [session_id.to_string()],
+        )?;
         let event_ids: Vec<String> = {
             let mut statement =
                 transaction.prepare("SELECT id FROM events WHERE session_id = ?1")?;
@@ -241,6 +254,109 @@ impl MemoryStore {
         )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Add a note to one session using compatibility normalization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::InvalidNote`] for empty or oversized content,
+    /// [`MemoryError::SessionNotFound`] when the session is missing, or a
+    /// SQLite error.
+    pub fn add_session_note(
+        &self,
+        session_id: SessionId,
+        title: &str,
+        body: &str,
+    ) -> Result<crate::notes::SessionNote, MemoryError> {
+        self.session(session_id)?;
+        let (title, body) =
+            crate::notes::normalize_note_content(title, body).map_err(MemoryError::InvalidNote)?;
+        let note = crate::notes::SessionNote {
+            id: uuid::Uuid::now_v7().to_string(),
+            session_id,
+            title,
+            body,
+            created_at: jiff::Timestamp::now(),
+        };
+        self.conn.execute(
+            "INSERT INTO session_notes (id, session_id, title, body, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                note.id,
+                note.session_id.to_string(),
+                note.title,
+                note.body,
+                note.created_at.to_string(),
+            ],
+        )?;
+        Ok(note)
+    }
+
+    /// List notes for one session in creation order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::SessionNotFound`] when the session is missing or
+    /// a SQLite error.
+    pub fn list_session_notes(
+        &self,
+        session_id: SessionId,
+        limit: u32,
+    ) -> Result<Vec<crate::notes::SessionNote>, MemoryError> {
+        self.session(session_id)?;
+        let limit = i64::from(limit.clamp(1, 1000));
+        let mut statement = self.conn.prepare(
+            "SELECT id, session_id, title, body, created_at
+             FROM session_notes WHERE session_id = ?1
+             ORDER BY created_at ASC, id ASC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![session_id.to_string(), limit], row_to_note)?;
+        let mut notes = Vec::new();
+        for row in rows {
+            notes.push(row?);
+        }
+        Ok(notes)
+    }
+
+    /// List notes across all sessions, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error.
+    pub fn list_all_session_notes(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<crate::notes::SessionNote>, MemoryError> {
+        let limit = i64::from(limit.clamp(1, 5000));
+        let mut statement = self.conn.prepare(
+            "SELECT id, session_id, title, body, created_at
+             FROM session_notes ORDER BY created_at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit], row_to_note)?;
+        let mut notes = Vec::new();
+        for row in rows {
+            notes.push(row?);
+        }
+        Ok(notes)
+    }
+
+    /// Delete one note scoped to its owning session.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error. Returns `Ok(false)` when the note does not exist
+    /// for that session.
+    pub fn delete_session_note(
+        &self,
+        session_id: SessionId,
+        note_id: &str,
+    ) -> Result<bool, MemoryError> {
+        let changed = self.conn.execute(
+            "DELETE FROM session_notes WHERE id = ?1 AND session_id = ?2",
+            params![note_id, session_id.to_string()],
+        )?;
+        Ok(changed > 0)
     }
 
     /// List sessions, newest first.
@@ -949,6 +1065,21 @@ fn register_sqlite_vec() {
     });
 }
 
+fn row_to_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::notes::SessionNote> {
+    let session_id: String = row.get(1)?;
+    let session_id = session_id.parse().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let created_at = parse_timestamp(&row.get::<_, String>(4)?, 4)?;
+    Ok(crate::notes::SessionNote {
+        id: row.get(0)?,
+        session_id,
+        title: row.get(2)?,
+        body: row.get(3)?,
+        created_at,
+    })
+}
+
 fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
     let status_json: String = row.get(4)?;
     let status: SessionStatus = serde_json::from_str(&status_json).map_err(|error| {
@@ -1119,6 +1250,18 @@ END;
 
 const MIGRATION_004: &str = r"
 ALTER TABLE sessions ADD COLUMN parent_id TEXT;
+";
+
+const MIGRATION_005: &str = r"
+CREATE TABLE IF NOT EXISTS session_notes (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS session_notes_session ON session_notes(session_id, created_at ASC);
 ";
 
 /// Build a summary for tests and the daemon.
@@ -1445,5 +1588,45 @@ mod tests {
         assert_eq!(store.search("hidden", 10).expect("search")[0].event, event);
         let loaded = store.load_events(summary.id, 0, 1).expect("load");
         assert_eq!(loaded[0], event);
+    }
+
+    #[test]
+    fn session_notes_crud_validation_and_cascade() {
+        let (_dir, store) = temp_store();
+        let summary = new_summary("notes", "/repo", "mock/model");
+        store.upsert_session(&summary).expect("session");
+        let note = store
+            .add_session_note(summary.id, "Stopped here", "Continue with tests")
+            .expect("add note");
+        assert_eq!(note.title, "Stopped here");
+        assert_eq!(note.body, "Continue with tests");
+        assert!(store.add_session_note(summary.id, "  ", "  ").is_err());
+        let notes = store.list_session_notes(summary.id, 10).expect("list");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, note.id);
+        assert_eq!(store.list_all_session_notes(10).expect("all").len(), 1);
+        assert!(
+            !store
+                .delete_session_note(summary.id, "missing")
+                .expect("missing")
+        );
+        assert!(
+            store
+                .delete_session_note(summary.id, &note.id)
+                .expect("delete")
+        );
+        store
+            .add_session_note(summary.id, "Second", "body")
+            .expect("second");
+        store.delete_session(summary.id).expect("delete session");
+        assert!(matches!(
+            store.list_session_notes(summary.id, 10),
+            Err(MemoryError::SessionNotFound(_))
+        ));
+        let remaining: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM session_notes", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(remaining, 0, "deleting a session must cascade its notes");
     }
 }

@@ -243,6 +243,40 @@ impl McpSessionRegistry {
         names
     }
 
+    /// Disconnect and tear down specific servers for a session while keeping
+    /// all other connected servers untouched.
+    pub async fn disconnect_server_names(&self, session_id: SessionId, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let removed = {
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = sessions.get_mut(&session_id) else {
+                return;
+            };
+            let mut removed = Vec::new();
+            entry.servers.retain(|server| {
+                if names.iter().any(|name| name == &server.config.name) {
+                    removed.push(Arc::clone(server));
+                    false
+                } else {
+                    true
+                }
+            });
+            if entry.servers.is_empty() {
+                sessions.remove(&session_id);
+            }
+            removed
+        };
+        for server in removed {
+            let mut guard = server.client.lock().await;
+            guard.close().await;
+        }
+    }
+
     /// Disconnect and tear down every external server for a session.
     pub async fn disconnect_session(&self, session_id: SessionId) {
         let removed = self
@@ -571,6 +605,7 @@ pub fn load_static_mcp_configs(path: &Path) -> Vec<McpServerConfig> {
             transport,
             command,
             args,
+            cwd: entry["cwd"].as_str().map(str::to_string),
             env,
             url,
             headers,
@@ -643,11 +678,12 @@ mod tests {
     fn static_config_skips_disabled_and_parses_legacy_command() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mcp.json");
+        let cwd = dir.path().to_string_lossy().to_string();
         std::fs::write(
             &path,
             json!({"servers": [
                 {"name": "disabled", "command": "x", "enabled": false},
-                {"name": "legacy", "command": "fcode-mcp --preset git", "enabled": true},
+                {"name": "legacy", "command": "fcode-mcp --preset git", "cwd": cwd, "enabled": true},
                 {"name": "http", "transport": "streamable_http", "url": "http://127.0.0.1:9/mcp", "enabled": true}
             ]})
             .to_string(),
@@ -657,6 +693,7 @@ mod tests {
         assert_eq!(configs.len(), 2);
         assert_eq!(configs[0].command, "fcode-mcp");
         assert_eq!(configs[0].args, vec!["--preset", "git"]);
+        assert_eq!(configs[0].cwd.as_deref(), Some(cwd.as_str()));
         assert_eq!(configs[1].transport, "streamable_http");
     }
 }

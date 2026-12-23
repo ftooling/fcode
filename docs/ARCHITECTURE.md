@@ -1,6 +1,6 @@
 # fcode Architecture
 
-Status: v1.0.5. Covers capability routing, key pools, plugin runtime, automation
+Status: v1.0.6. Covers capability routing, key pools, plugin runtime, automation
 routines, telemetry, and full EN/TR i18n.
 Scope: the native Rust engine, provider runtime, swarm, clients, and security
 boundaries that exist in this repository.
@@ -424,3 +424,22 @@ closed instead of guessing.
   are shipped; token-by-token deltas are not).
 
 The next milestones are in [`ROADMAP.md`](ROADMAP.md).
+
+## 7.2 v1.0.6 vertical packs, notes, detached turns, and workspace locks
+
+- `crates/fcode-plugin` manifest v2 declares optional `[vertical]`, `[[modes]]`,
+  and `[[ui_panels]]`. The host owns rendering for all four declarative slots
+  and validates bounded schema_version=1 JSON before escaped rendering.
+- `crates/fcode-daemon/src/verticals.rs` exposes vertical discovery, bounded
+  panel data, and per-session vertical activation (prompt append, MCP bridges,
+  permission profile).
+- `crates/fcode-memory` schema v5 adds `session_notes`; the daemon exposes
+  `/api/v1/notes` and `/api/v1/sessions/{id}/notes` with Markdown export, and
+  CLI/TUI/Desktop provide parity.
+- `crates/fcode-daemon/src/turns.rs` runs turns in daemon-owned Tokio tasks so
+  HTTP disconnects only drop waiters; clients can use `async: true`, the turn
+  status endpoint, or journal/SSE replay. Desktop launches the daemon detached.
+- `crates/fcode-daemon/src/workspace_lock.rs` serializes mutating tool calls per
+  canonical git worktree root with an in-process async mutex plus OS advisory
+  file lock, bounded wait, and `workspace_lock_busy` errors.
+- `crates/fcode-winjob` wraps Windows Job Objects for MCP and plugin children.

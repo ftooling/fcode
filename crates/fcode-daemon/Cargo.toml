@@ -35,6 +35,7 @@ fcode-memory.workspace = true
 fcode-plugin.workspace = true
 fcode-provider.workspace = true
 fcode-swarm.workspace = true
+gix = { version = "0.90", default-features = false, features = ["sha1"] }
 futures = "0.3"
 async-stream = "0.3"
 fcode-tools.workspace = true
@@ -63,6 +64,9 @@ tower = { version = "0.5", features = ["util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[target.'cfg(windows)'.dependencies]
+fcode-winjob.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

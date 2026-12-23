@@ -31,10 +31,13 @@ import {
   switchModel,
   systemInfoMarkdown,
   updateDiagnostics,
+  addSessionNote,
+  loadSessionNotes,
 } from "../state/actions";
 import { state } from "../state/store";
 import { renderAutomationsStudioModal } from "./automations";
 import { renderDiffPanel } from "./diff";
+import { activeVerticalPanels, renderPanelSlot } from "./vertical-panels";
 import { attachImagePath, isImagePath } from "./image-attachments";
 import { openImporterModal } from "./importer-modal";
 import {
@@ -86,6 +89,19 @@ export async function handleSharedFormSubmit(
     await loadMemory();
     ctx.toast(t("memory.saved"));
     ctx.onAfterChange();
+    return true;
+  }
+  if (form.id === "note-create-form") {
+    const title = form.querySelector<HTMLInputElement>("#note-title")?.value ?? "";
+    const body = form.querySelector<HTMLTextAreaElement>("#note-body")?.value ?? "";
+    if (!title.trim() && !body.trim()) return true;
+    const saved = await addSessionNote(title, body);
+    if (saved) {
+      const current = document.querySelector<HTMLFormElement>("#note-create-form");
+      current?.reset();
+      await loadSessionNotes();
+      ctx.onAfterChange();
+    }
     return true;
   }
   if (form.id === "plugin-create-form") {
@@ -440,14 +456,100 @@ function renderSessionOptionsInspector(): string {
   </div>`;
 }
 
+function renderNotesInspector(): string {
+  const notes = Array.isArray(state.sessionNotes) ? state.sessionNotes : [];
+  const list = state.sessionNotesError
+    ? `<div class="vertical-panel-error" role="alert">${escapeHtml(t("notes.loadFailed", { error: state.sessionNotesError }))} <button type="button" class="ghost-button small" data-notes-retry="1">${escapeHtml(t("notes.retry"))}</button></div>`
+    : notes.length
+      ? notes
+          .map((raw: any) => {
+            const id = String(raw?.id ?? "");
+            const title = String(raw?.title ?? "");
+            const body = String(raw?.body ?? "");
+            const created = String(raw?.created_at ?? "");
+            return `<article class="note-item" data-note-id="${escapeHtml(id)}"><div class="note-item-head"><strong>${escapeHtml(title)}</strong><span class="meta">${escapeHtml(created)}</span><button type="button" class="ghost-button small danger" data-note-delete="${escapeHtml(id)}" aria-label="${escapeHtml(t("notes.deleteAria", { title }))}">${escapeHtml(t("common.delete"))}</button></div>${body ? `<pre class="note-body">${escapeHtml(body)}</pre>` : ""}</article>`;
+          })
+          .join("")
+      : `<div class="empty">${escapeHtml(t("notes.empty"))}</div>`;
+  return `<div class="inspector-section" data-notes-section>
+    <div class="settings-row"><h3>${escapeHtml(t("notes.title"))}</h3><button type="button" class="ghost-button small" data-note-export="1">${escapeHtml(t("notes.exportTranscript"))}</button></div>
+    <form id="note-create-form" class="side-form note-form">
+      <label for="note-title">${escapeHtml(t("notes.titleAria"))}</label>
+      <input id="note-title" name="title" type="text" maxlength="120" placeholder="${escapeHtml(t("notes.titlePlaceholder"))}" aria-label="${escapeHtml(t("notes.titleAria"))}" autocomplete="off">
+      <label for="note-body">${escapeHtml(t("notes.bodyAria"))}</label>
+      <textarea id="note-body" name="body" rows="3" placeholder="${escapeHtml(t("notes.bodyPlaceholder"))}" aria-label="${escapeHtml(t("notes.bodyAria"))}"></textarea>
+      <button type="submit" class="primary-button">${escapeHtml(t("notes.save"))}</button>
+    </form>
+    <div class="note-list">${list}</div>
+  </div>`;
+}
+
+function syncVerticalInspectorTabs(): void {
+  const tabs = document.querySelector<HTMLElement>("#inspector-tabs");
+  if (!tabs) return;
+  const existing = tabs.querySelector<HTMLButtonElement>("[data-vertical-inspector-tab]");
+  const pack = state.activeVertical as any;
+  const panels = activeVerticalPanels("inspector");
+  if (!pack?.display_name || panels.length === 0) {
+    existing?.remove();
+    return;
+  }
+  const verticalId = String(pack.id ?? pack.plugin ?? "");
+  if (existing && existing.dataset.verticalId === verticalId) {
+    existing.textContent = String(pack.display_name);
+    return;
+  }
+  existing?.remove();
+  const button = document.createElement("button");
+  button.type = "button";
+  button.dataset.panel = "vertical";
+  button.dataset.verticalInspectorTab = "1";
+  button.dataset.verticalId = verticalId;
+  button.setAttribute("role", "tab");
+  button.setAttribute("aria-controls", "inspector-body");
+  button.textContent = String(pack.display_name);
+  tabs.insertBefore(button, tabs.querySelector("[data-panel='notes']"));
+}
+
+function renderVerticalInspector(): string {
+  const panels = activeVerticalPanels("inspector");
+  if (panels.length === 0) {
+    const packs = Array.isArray(state.verticalPacks) ? state.verticalPacks : [];
+    if (packs.length === 0) {
+      return `<div class="inspector-section"><div class="empty">${escapeHtml(t("vertical.noPacks"))}</div></div>`;
+    }
+    const list = (packs as any[])
+      .map((pack) => {
+        const modes = (Array.isArray(pack?.modes) ? pack.modes : [])
+          .map((mode: any) => escapeHtml(String(mode?.slash_command ?? "")))
+          .join(" ");
+        return `<div class="vertical-pack-row"><strong>${escapeHtml(String(pack?.display_name ?? ""))}</strong><span class="meta">${escapeHtml(String(pack?.id ?? ""))}</span><span class="meta">${modes}</span></div>`;
+      })
+      .join("");
+    return `<div class="inspector-section vertical-inspector" data-panel-slot="inspector"><p class="hint">${escapeHtml(t("vertical.choosePack"))}</p>${list}</div>`;
+  }
+  return `<div class="inspector-section vertical-inspector" data-panel-slot="inspector">${renderPanelSlot("inspector")}</div>`;
+}
+
 export function renderInspectorView(startSwarmFn: (goal: string) => Promise<void>): void {
+  syncVerticalInspectorTabs();
+  let activeTabId = "";
   for (const button of document.querySelectorAll<HTMLButtonElement>("#inspector-tabs button")) {
     const active = button.dataset.panel === state.inspector;
     button.classList.toggle("active", active);
     button.setAttribute("aria-selected", String(active));
+    button.tabIndex = active ? 0 : -1;
+    if (button.dataset.panel) button.id = `inspector-tab-${button.dataset.panel}`;
+    if (active) activeTabId = button.id;
   }
   const body = document.querySelector<HTMLElement>("#inspector-body");
   if (!body) return;
+  if (activeTabId) body.setAttribute("aria-labelledby", activeTabId);
+  const focusedRefresh = document.activeElement instanceof HTMLElement &&
+    body.contains(document.activeElement)
+    ? document.activeElement.closest<HTMLElement>("[data-vertical-refresh]")?.dataset.verticalRefresh ?? ""
+    : "";
+  void focusedRefresh;
   if (state.inspector === "swarm") {
     body.innerHTML = renderMissionControl(state);
     return;
@@ -465,6 +567,52 @@ export function renderInspectorView(startSwarmFn: (goal: string) => Promise<void
       <div class="inspector-section"><h3>Stored entries (${state.memory.length})</h3>
         ${state.memory.map((item) => `<div class="memory-item"><div class="meta">${escapeHtml(String(item.layer ?? ""))} · ${escapeHtml(String(item.id ?? ""))}</div><div class="content">${escapeHtml(String(item.content ?? ""))}</div></div>`).join("") || `<div class="empty">${escapeHtml(t("memory.empty"))}</div>`}
       </div>`;
+    return;
+  }
+  if (state.inspector === "notes") {
+    const existing = body.querySelector<HTMLFormElement>("#note-create-form");
+    const draftTitle = existing?.querySelector<HTMLInputElement>("#note-title")?.value ?? "";
+    const draftBody = existing?.querySelector<HTMLTextAreaElement>("#note-body")?.value ?? "";
+    const active = document.activeElement instanceof HTMLElement && body.contains(document.activeElement)
+      ? document.activeElement
+      : null;
+    const activeId = active?.id ?? "";
+    const selectionStart = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
+      ? active.selectionStart
+      : null;
+    const selectionEnd = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
+      ? active.selectionEnd
+      : null;
+    body.innerHTML = renderNotesInspector();
+    if (existing) {
+      const titleInput = body.querySelector<HTMLInputElement>("#note-title");
+      const bodyInput = body.querySelector<HTMLTextAreaElement>("#note-body");
+      if (titleInput) titleInput.value = draftTitle;
+      if (bodyInput) bodyInput.value = draftBody;
+    }
+    if (activeId) {
+      const restored = body.querySelector<HTMLElement>(`#${activeId}`);
+      restored?.focus();
+      if (
+        restored instanceof HTMLInputElement ||
+        restored instanceof HTMLTextAreaElement
+      ) {
+        if (selectionStart !== null && selectionEnd !== null) {
+          try {
+            restored.setSelectionRange(selectionStart, selectionEnd);
+          } catch {
+            // Some input types do not support selection ranges.
+          }
+        }
+      }
+    }
+    return;
+  }
+  if (state.inspector === "vertical") {
+    body.innerHTML = renderVerticalInspector();
+    if (focusedRefresh) {
+      body.querySelector<HTMLElement>(`[data-vertical-refresh="${focusedRefresh}"]`)?.focus();
+    }
     return;
   }
   const s = state.sessionSummary;

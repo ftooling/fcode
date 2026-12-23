@@ -110,6 +110,68 @@ impl DaemonClient {
         self.post("/api/v1/providers/connect", body).await
     }
 
+    /// Discover active vertical workbench packs, modes, and panels.
+    pub async fn verticals(&self) -> Result<Value, String> {
+        self.get("/api/v1/verticals").await
+    }
+
+    /// Read one session's active vertical state.
+    pub async fn session_vertical(&self, session: &str) -> Result<Value, String> {
+        self.get(&format!("/api/v1/sessions/{session}/vertical"))
+            .await
+    }
+
+    /// Activate, switch, or clear a vertical/mode for one session.
+    pub async fn set_session_vertical(&self, session: &str, body: Value) -> Result<Value, String> {
+        self.post(&format!("/api/v1/sessions/{session}/vertical"), body)
+            .await
+    }
+
+    /// Fetch one declarative panel payload.
+    pub async fn panel_data(
+        &self,
+        vertical_id: &str,
+        panel_id: &str,
+        session: Option<&str>,
+        cwd: &str,
+    ) -> Result<Value, String> {
+        let mut path = format!(
+            "/api/v1/verticals/{}/panels/{}?cwd={}",
+            urlencode(vertical_id),
+            urlencode(panel_id),
+            urlencode(cwd)
+        );
+        if let Some(session) = session {
+            path.push_str(&format!("&session_id={}", urlencode(session)));
+        }
+        self.get(&path).await
+    }
+
+    /// List notes for one session.
+    pub async fn session_notes(&self, session: &str) -> Result<Value, String> {
+        self.get(&format!("/api/v1/sessions/{session}/notes")).await
+    }
+
+    /// Add a note to one session.
+    pub async fn add_session_note(
+        &self,
+        session: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<Value, String> {
+        self.post(
+            &format!("/api/v1/sessions/{session}/notes"),
+            json!({"title": title, "body": body}),
+        )
+        .await
+    }
+
+    /// Delete one note from a session.
+    pub async fn delete_session_note(&self, session: &str, note_id: &str) -> Result<Value, String> {
+        self.delete(&format!("/api/v1/sessions/{session}/notes/{note_id}"))
+            .await
+    }
+
     /// Run a registered plugin slash command through the daemon.
     pub async fn run_plugin_command(
         &self,
@@ -616,6 +678,14 @@ pub enum UiEvent {
     ProvidersManage(Vec<String>),
     /// Cordis plugins overlay rows.
     Plugins(Vec<String>),
+    /// Declarative vertical panel rows.
+    Panels(Vec<String>),
+    /// Per-session notes object.
+    Notes(Value),
+    /// Session vertical activation object.
+    SessionVertical(Value),
+    /// Discovered vertical packs object.
+    Verticals(Value),
     /// Skills overlay rows.
     Skills(Vec<String>),
     /// Telemetry usage overlay rows.

@@ -18,6 +18,7 @@ pub mod importer;
 pub mod ipc;
 pub mod mcp_session;
 pub mod net_tools;
+pub mod notes_api;
 pub mod permission;
 pub mod plugins_api;
 pub mod posthog;
@@ -30,7 +31,10 @@ pub mod session_policy;
 pub mod state;
 pub mod swarm_runtime;
 pub mod telemetry_api;
+pub mod turns;
 pub mod updater;
+pub mod verticals;
+pub mod workspace_lock;
 
 pub use acp_executor::EngineAcpExecutor;
 pub use dispatcher::WorkspaceDispatcher;

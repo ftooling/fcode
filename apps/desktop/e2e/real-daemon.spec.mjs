@@ -349,17 +349,22 @@ async function openAdvancedProviderWizard(page) {
   await expect(page.locator("[data-wizard-provider-name]")).toBeVisible();
 }
 
-async function ensureEchoProvider(page) {
+async function ensureEchoProvider(page, providerName = "local-echo") {
   const label = (await page.locator("#model-button-label").textContent().catch(() => "")) ?? "";
-  if (label.includes("local-echo/")) return;
+  if (label.includes(`${providerName}/`)) return;
   await openAdvancedProviderWizard(page);
-  await page.locator("[data-wizard-provider-name]").fill("local-echo");
+  await page.locator("[data-wizard-provider-name]").fill(providerName);
   await page.locator("[data-wizard-base-url]").fill(`http://127.0.0.1:${stubPort}/v1`);
-  await page.locator("[data-wizard-new-key-name]").fill("queue-key");
-  await page.locator("[data-wizard-new-key-secret]").fill("tk-real-queue-0001");
+  await page.locator("[data-wizard-new-key-name]").fill(`${providerName}-key`);
+  await page.locator("[data-wizard-new-key-secret]").fill(`tk-real-${providerName}-0001`);
   await page.locator("[data-wizard-discover]").click();
   await page.locator("[data-wizard-save]").click();
   await page.locator("#modal[hidden]").waitFor({ state: "attached" });
+  await page.locator("#prompt").fill(`/model ${providerName}/local-test-model`);
+  await page.locator("#send").click();
+  await expect(page.locator("#model-button-label")).toContainText(`${providerName}/`, {
+    timeout: 10_000,
+  });
 }
 
 async function setTheme(page, desired) {
@@ -452,9 +457,11 @@ test.beforeAll(async () => {
     }
   }
   env.FCODE_CONFIG_DIR = tmpConfig;
-  env.FCODE_DATA_DIR = tmpDir;
+  env.FCODE_DATA_DIR = path.join(tmpDir, "data");
+  fs.mkdirSync(env.FCODE_DATA_DIR, { recursive: true });
   env.XDG_DATA_HOME = tmpDir;
   env.XDG_STATE_HOME = tmpDir;
+  env.PATH = `${path.join(REPO_ROOT, "target", "debug")}${path.delimiter}${env.PATH ?? ""}`;
 
   daemon = spawn(
     DAEMON_BIN,
@@ -800,6 +807,81 @@ test("EN/TR i18n & Dark/Light geometry check across 4 viewports against real dae
     await expect(page.locator("#side-tabs [data-tab='settings']")).toContainText("Ayarlar");
     await assertGeometry(page, viewport);
   }
+
+  expect(errors).toEqual([]);
+});
+
+test("declarative vertical panels and session notes render end-to-end", async ({
+  page,
+}) => {
+  const errors = attachDiagnostics(page);
+
+  await openApp(page);
+  await ensureEchoProvider(page, "local-v106");
+  await page.locator("#prompt").fill("/model local-v106/local-test-model");
+  await page.locator("#send").click();
+  await expect(page.locator("#model-button-label")).toContainText("local-v106/", {
+    timeout: 10_000,
+  });
+  await page.locator("#prompt").fill("hello from v106 e2e");
+  await page.locator("#send").click();
+  await expect(page.locator("#session-id")).not.toHaveText("draft", {
+    timeout: 20_000,
+  });
+  await expect(page.locator(".message.assistant").first()).toBeVisible({
+    timeout: 20_000,
+  });
+
+  // Session notes: add through the inspector form and verify persistence.
+  await page.locator("#inspector-toggle").click();
+  await page.locator("#inspector-tabs [data-panel='notes']").click();
+  await page.locator("#note-title").fill("Draft title");
+  await page.locator("#inspector-tabs [data-panel='notes']").click();
+  await expect(page.locator("#note-title")).toHaveValue("Draft title", { timeout: 5_000 });
+  await page.locator("#note-title").fill("Morning handoff");
+  await page.locator("#note-body").fill("Check vertical panels and notes");
+  await page.locator("#note-create-form button[type='submit']").click();
+  await expect(page.locator(".note-item").first()).toContainText("Morning handoff", {
+    timeout: 10_000,
+  });
+  await page.locator("#inspector-close").click();
+
+  // Activate the generic example vertical pack via slash command.
+  await page.locator("#prompt").fill("/vertical example");
+  await page.locator("#send").click();
+  const badge = page.locator("#vertical-badge");
+  await expect(badge).toBeVisible({ timeout: 10_000 });
+  await expect(badge).toContainText("Example Workbench");
+  const accent = await page.evaluate(() =>
+    getComputedStyle(document.documentElement).getPropertyValue("--vertical-accent").trim(),
+  );
+  expect(accent.toLowerCase()).toBe("#e5484d");
+
+  // Declarative inspector panel fetched from the example plugin command.
+  await page.locator("#inspector-toggle").click();
+  await page.locator("#inspector-tabs [data-panel='vertical']").click();
+  const inspectorBody = page.locator("#inspector-body");
+  await expect(inspectorBody).toContainText("Example Status", { timeout: 10_000 });
+  await expect(inspectorBody).toContainText("Pipeline", { timeout: 10_000 });
+  await expect(inspectorBody.locator("[data-vertical-panel='example_status']")).toHaveAttribute(
+    "data-panel-kind",
+    "status_ledger",
+  );
+  await expect(
+    page.locator("#vertical-topbar-panels [data-vertical-panel='example_badge']"),
+  ).toHaveAttribute("data-panel-kind", "action_bar");
+  await expect(
+    page.locator("#vertical-sidebar [data-vertical-panel='example_details']"),
+  ).toBeVisible();
+  await expect(
+    page.locator("#vertical-workbench [data-vertical-panel='example_table']"),
+  ).toBeVisible();
+
+  // Remove the note from the notes panel.
+  await page.locator("#inspector-tabs [data-panel='notes']").click();
+  await expect(page.locator(".note-item").first()).toContainText("Morning handoff");
+  await page.locator("[data-note-delete]").first().click();
+  await expect(page.locator(".note-item")).toHaveCount(0, { timeout: 10_000 });
 
   expect(errors).toEqual([]);
 });

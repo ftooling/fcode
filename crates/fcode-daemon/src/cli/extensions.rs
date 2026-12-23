@@ -106,6 +106,14 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
                 }
             }
         }
+        "panel-demo" => {
+            let kind = args.first().map(String::as_str).unwrap_or("status_ledger");
+            let payload = plugin_panel_demo(kind)?;
+            println!(
+                "{}",
+                serde_json::to_string(&payload).map_err(|error| error.to_string())?
+            );
+        }
         "install" => {
             let url = args
                 .first()
@@ -670,4 +678,52 @@ pub(super) async fn cmd_commands(mut args: Vec<String>) -> Result<(), String> {
         other => return Err(format!("unknown commands command `{other}`")),
     }
     Ok(())
+}
+
+/// Cross-platform sample payloads for the shared declarative panel contract.
+fn plugin_panel_demo(kind: &str) -> Result<Value, String> {
+    match kind {
+        "status_ledger" => Ok(json!({
+            "schema_version": 1,
+            "kind": "status_ledger",
+            "badge": {"label": "ready", "tone": "ok"},
+            "items": [
+                {"label": "Pipeline", "value": "example", "tone": "accent"},
+                {"label": "Checks", "value": "3/3", "tone": "ok"}
+            ]
+        })),
+        "key_value" => Ok(json!({
+            "schema_version": 1,
+            "kind": "key_value",
+            "entries": [
+                {"key": "Vertical", "value": "example"},
+                {"key": "Status", "value": "active"}
+            ]
+        })),
+        "table" => Ok(json!({
+            "schema_version": 1,
+            "kind": "table",
+            "columns": ["Name", "State"],
+            "rows": [["alpha", "done"], ["beta", "pending"]],
+            "empty_text": "No rows"
+        })),
+        "log_stream" => Ok(json!({
+            "schema_version": 1,
+            "kind": "log_stream",
+            "lines": [
+                {"ts": "t0", "level": "info", "text": "vertical panel demo"},
+                {"ts": "t1", "level": "warn", "text": "sample warning"}
+            ]
+        })),
+        "action_bar" => Ok(json!({
+            "schema_version": 1,
+            "kind": "action_bar",
+            "actions": [
+                {"id": "refresh", "label": "Refresh", "command": "status_json", "args": []}
+            ]
+        })),
+        other => Err(format!(
+            "unknown panel demo kind `{other}`; use status_ledger, key_value, table, log_stream, or action_bar"
+        )),
+    }
 }

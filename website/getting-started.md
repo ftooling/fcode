@@ -1,8 +1,8 @@
-# Getting Started (v1.0.5)
+# Getting Started (v1.0.6)
 
 fcode is a native Rust coding-agent harness. One daemon owns the journal and the
 agent loop; the terminal, the desktop app, and editor integrations are clients of
-that daemon. This page covers v1.0.5 and gets you from a clone to a verified
+that daemon. This page covers v1.0.6 and gets you from a clone to a verified
 change.
 
 ## Requirements
@@ -57,7 +57,7 @@ PowerShell, curl, Homebrew, and Scoop channels are documented on the
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
-Signing is pending SignPath Foundation approval; until then releases are unsigned and verified with `SHA256SUMS.txt` (see [SECURITY.md](./security)).
+SignPath Foundation has approved fcode; test-signing CI is active, and production Authenticode signing turns on once the HSM release certificate is issued. Until then releases are unsigned and verified with `SHA256SUMS.txt` (see [SECURITY.md](./security)).
 :::
 
 ## Zero-config launch

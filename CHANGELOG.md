@@ -4,6 +4,33 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-23
+
+### New Features
+
+- Vertical Pack manifest v2 (`[vertical]`, `[[modes]]`, `[[ui_panels]]`) with strict validation, bounded declarative panels, safe escaped host rendering on Desktop and TUI, surgical accent theming, and `GET /api/v1/verticals`, `GET /api/v1/verticals/{id}/panels/{panel_id}`, and `POST /api/v1/sessions/{id}/vertical`.
+- Per-session vertical/mode activation with validated system prompt injection, declared MCP bridge attachment, permission profiles, and vertical slash commands in Desktop, TUI, and the API.
+- Native per-session notes: SQLite migration v5 `session_notes`, CLI `fcode notes list|add|delete|export`, session notes HTTP API, TUI `/note` and `/notes`, Desktop inspector Notes pane, and notes included in transcript exports.
+- Detached daemon turns: prompts run in daemon-owned background tasks, optional `async: true` acknowledgement, turn status endpoint, and client-disconnect survival with journal/SSE replay on reconnect.
+- Workspace-wide canonical repository mutation locks keyed by git worktree root, with bounded queued wait, `workspace_lock_busy` structured failures, cross-process advisory file locks, and crash-safe release.
+- Windows Job Object (`KILL_ON_JOB_CLOSE`) assignment for external MCP and plugin child process trees.
+
+### Bug Fixes
+
+- Desktop daemon launch detaches on Unix and Windows so closing the window no longer interrupts active shared daemon turns; reopen re-attaches to the healthy daemon and replays journal state.
+- Brand generator palette aligned with canonical ftooling tokens, website OG social preview image and `llms-full.txt` synced, and `fcode-docs` CLI topic synchronized with the real CLI help.
+- Generic example vertical pack under `examples/plugins/example-vertical` proving modes, declarative panels, and the MCP bridge pipeline.
+
+### Security & Hygiene
+
+- Explicit `runtime_mode` is a permission ceiling for `/permission` and vertical mode profiles; panel MCP sources require trust in approval-required sessions; non-loopback HTTP binds require `FCODE_ALLOW_REMOTE_API=1` plus `FCODE_API_TOKEN` Bearer auth; panel/plugin workspaces reject the config/data directories; plugin deletion and prompt file reads harden canonical containment and `O_NOFOLLOW`.
+
+### Documentation
+
+- ADR 0017 (vertical packs and declarative UI panels) and ADR 0018 (detached turns and workspace mutation locks), plugin SDK and session notes documentation updates, plus security model updates for permission ceilings, panel MCP trust, remote bind opt-in, and path hardening.
+
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.5...v1.0.6
+
 ## [1.0.5] - 2026-12-22
 
 ### New Features

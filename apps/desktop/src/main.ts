@@ -37,6 +37,7 @@ import {
   renderSidePanel,
   renderUpdatePill,
   renderWorkspaceTabs,
+  setInspector,
   toast,
 } from "./components/shell";
 import { openRenameSessionDialog } from "./components/shell-events";
@@ -57,6 +58,7 @@ import {
   loadSessionSummary,
   loadSwarm,
   loadTelemetrySummary,
+  loadVerticals,
   loadWorkspaceFiles,
   newDraft,
   openWorkspace,
@@ -93,6 +95,7 @@ async function poll(): Promise<void> {
 async function boot(): Promise<void> {
   const shell = new AppShellController({ root: document, initialView: "chat" });
   (window as unknown as { __fcodeShell?: AppShellController }).__fcodeShell = shell;
+  void loadVerticals();
 
   const renderShellView = (view: ShellView = (state.activeView as ShellView) || "chat") => {
     state.activeView = view;
@@ -145,6 +148,7 @@ async function boot(): Promise<void> {
     renderInspector: () => renderInspectorView(startSwarm),
     renderWorkspaceTabs,
     renderUpdatePill,
+    setInspector,
     applyTheme,
     applyLocaleToChrome,
     toast,
@@ -252,7 +256,7 @@ async function boot(): Promise<void> {
     state.cwd = String(info.cwd ?? "");
     state.branch = String(info.branch ?? "main");
     state.daemon = String(info.daemon ?? "");
-    state.version = String(info.version ?? "1.0.5");
+    state.version = String(info.version ?? "1.0.6");
     $("#workspace-name").textContent = workspaceName(state.cwd) || t("sidebar.chooseFolder");
     $("#workspace-path").textContent = state.cwd ? displayWorkspacePath(state.cwd) : "";
     $("#branch").textContent = state.branch;

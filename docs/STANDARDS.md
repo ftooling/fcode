@@ -1,6 +1,6 @@
 # Open standards
 
-Status: v1.0.5. fcode implements these standards directly. The “Status” column
+Status: v1.0.6. fcode implements these standards directly. The “Status” column
 distinguishes shipped behavior from boundaries that intentionally fail closed.
 
 | Standard | Version / profile | Status | Where |

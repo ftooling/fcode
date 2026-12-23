@@ -29,6 +29,8 @@ export interface UiRenderHooks {
   showShellView?: (view: ShellView) => void;
   /** Re-render the top-right update pill after update status changes. */
   renderUpdatePill?: () => void;
+  /** Open or close the inspector with shared focus/scrim/aria management. */
+  setInspector?: (open: boolean) => void;
 }
 
 /** Live binding: reassigned once by `registerActionHooks` during boot. */

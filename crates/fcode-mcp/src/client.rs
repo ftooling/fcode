@@ -78,6 +78,9 @@ pub struct McpServerConfig {
     /// Arguments for stdio servers.
     #[serde(default)]
     pub args: Vec<String>,
+    /// Optional working directory for stdio servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     /// Extra environment variables for stdio servers.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -109,6 +112,7 @@ impl std::fmt::Debug for McpServerConfig {
             .field("transport", &self.transport)
             .field("command", &self.command)
             .field("args_count", &self.args.len())
+            .field("cwd", &self.cwd)
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("url", &self.url)
             .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
@@ -159,6 +163,7 @@ impl McpServerConfig {
                 "timeout_ms must be between {MIN_SERVER_TIMEOUT_MS} and {MAX_SERVER_TIMEOUT_MS}"
             )));
         }
+        self.canonical_cwd()?;
         match self.transport_kind()? {
             McpTransportKind::Stdio => {
                 if self.command.trim().is_empty() {
@@ -193,6 +198,44 @@ impl McpServerConfig {
             }
         }
         Ok(())
+    }
+
+    /// Resolve and validate the optional stdio working directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpClientError::Config`] when the configured path is empty,
+    /// contains control characters, cannot be canonicalized, or is not a
+    /// directory.
+    pub fn canonical_cwd(&self) -> Result<Option<std::path::PathBuf>, McpClientError> {
+        let Some(raw) = self.cwd.as_deref() else {
+            return Ok(None);
+        };
+        if raw.trim().is_empty() {
+            return Err(McpClientError::Config(format!(
+                "MCP server `{}` cwd must not be empty",
+                self.name
+            )));
+        }
+        if raw.chars().any(char::is_control) {
+            return Err(McpClientError::Config(format!(
+                "MCP server `{}` cwd must not contain control characters",
+                self.name
+            )));
+        }
+        let canonical = std::fs::canonicalize(raw).map_err(|error| {
+            McpClientError::Config(format!(
+                "MCP server `{}` cwd `{raw}` is not an existing canonical directory: {error}",
+                self.name
+            ))
+        })?;
+        if !canonical.is_dir() {
+            return Err(McpClientError::Config(format!(
+                "MCP server `{}` cwd `{raw}` is not a directory",
+                self.name
+            )));
+        }
+        Ok(Some(canonical))
     }
 
     /// Validate the server name, transport fields, and URL (including DNS).
@@ -401,6 +444,8 @@ enum ClientTransport {
 
 struct StdioTransport {
     child: Child,
+    #[cfg(windows)]
+    job: Option<fcode_winjob::JobObject>,
     #[allow(dead_code)]
     stdin: tokio::process::ChildStdin,
     reader: BufReader<tokio::process::ChildStdout>,
@@ -655,6 +700,10 @@ impl McpClient {
                     if let Some(pid) = guard.child.id() {
                         kill_process_group(pid);
                     }
+                    #[cfg(windows)]
+                    {
+                        guard.job = None;
+                    }
                     let _ = guard.child.start_kill();
                     let _ = guard.child.wait().await;
                     guard.closed = true;
@@ -778,6 +827,10 @@ impl Drop for StdioTransport {
         if let Some(pid) = self.child.id() {
             kill_process_group(pid);
         }
+        #[cfg(windows)]
+        {
+            self.job = None;
+        }
         let _ = self.child.start_kill();
     }
 }
@@ -792,6 +845,9 @@ impl StdioTransport {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .env_clear();
+        if let Some(cwd) = config.canonical_cwd()? {
+            command.current_dir(cwd);
+        }
         #[cfg(unix)]
         command.process_group(0);
         for key in [
@@ -816,6 +872,18 @@ impl StdioTransport {
         let mut child = command
             .spawn()
             .map_err(|error| McpClientError::Transport(format!("spawn MCP server: {error}")))?;
+        #[cfg(windows)]
+        let job = {
+            let job = fcode_winjob::JobObject::create().map_err(|error| {
+                McpClientError::Transport(format!("create Windows job object: {error}"))
+            })?;
+            if let Some(handle) = child.raw_handle() {
+                job.assign(handle).map_err(|error| {
+                    McpClientError::Transport(format!("assign MCP child to job object: {error}"))
+                })?;
+            }
+            Some(job)
+        };
         let stdin = child
             .stdin
             .take()
@@ -826,6 +894,8 @@ impl StdioTransport {
             .ok_or_else(|| McpClientError::Transport("MCP stdout unavailable".to_string()))?;
         Ok(Self {
             child,
+            #[cfg(windows)]
+            job,
             stdin,
             reader: BufReader::new(stdout),
             next_id: 1,
@@ -1385,6 +1455,36 @@ mod tests {
     }
 
     #[test]
+    fn stdio_cwd_is_validated_and_backwards_compatible() {
+        let mut config = test_config("stdio", String::new());
+        config.command = "fcode-mcp".to_string();
+        assert!(config.validate_fields().is_ok());
+        let serialized = serde_json::to_value(&config).expect("serialize");
+        assert!(serialized.get("cwd").is_none());
+        let legacy: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "name": "legacy",
+            "command": "fcode-mcp"
+        }))
+        .expect("legacy config");
+        assert!(legacy.cwd.is_none());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        config.cwd = Some(dir.path().to_string_lossy().to_string());
+        assert!(config.validate_fields().is_ok());
+        assert!(
+            config
+                .canonical_cwd()
+                .expect("canonical cwd")
+                .is_some_and(|path| path.is_dir())
+        );
+
+        config.cwd = Some(format!("{}\0bad", dir.path().display()));
+        assert!(config.validate_fields().is_err());
+        config.cwd = Some(dir.path().join("missing").to_string_lossy().to_string());
+        assert!(config.validate_fields().is_err());
+    }
+
+    #[test]
     fn timeout_bounds_are_validated() {
         let mut config = test_config("streamable_http", "http://127.0.0.1:3000/mcp".to_string());
         config.timeout_ms = Some(0);
@@ -1415,6 +1515,7 @@ mod tests {
             transport: kind.to_string(),
             command: String::new(),
             args: Vec::new(),
+            cwd: None,
             env: BTreeMap::new(),
             url: Some(url),
             headers: BTreeMap::new(),

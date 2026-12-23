@@ -259,3 +259,17 @@ for the protocol versions involved.
 
 
 TUI session commands include `/new`, `/rename <title>`, `/delete confirm`, `/copy`, `/open`, and `/brand` (wordmark reveal). Typing `@` opens a fuzzy picker over git-tracked files; Tab or Enter inserts `@path`, and sending attaches the referenced file content as bounded context.
+
+## v1.0.6 notes, vertical panels, and detached turns
+
+- `fcode notes list|add|delete|export` manages per-session notes stored in the
+  SQLite journal database. TUI commands are `/note <title> [:: body]` and
+  `/notes`.
+- TUI renders the active vertical badge in the header, exposes vertical mode
+  slash commands, and displays declarative panel data with `/panels`. Use
+  `/vertical <id|/mode|clear>` to activate a pack.
+- Daemon prompts run in detached background tasks; `POST .../prompt` accepts
+  `async: true`, `GET /api/v1/sessions/{id}/turn` exposes status, and SSE replay
+  plus the events API recover a completed turn after a client disconnect.
+- Workspace mutation tools serialize per canonical git worktree root; queue
+  status is visible at `GET /api/v1/workspace-locks`.

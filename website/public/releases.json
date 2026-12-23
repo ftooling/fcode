@@ -2,6 +2,14 @@
   "schema_version": 1,
   "releases": [
     {
+      "tag": "v1.0.6",
+      "version": "1.0.6",
+      "name": "fcode v1.0.6",
+      "published_at": "2026-12-23T00:00:00Z",
+      "url": "https://github.com/ftooling/fcode/releases/tag/v1.0.6",
+      "notes": "### New Features\n\n- Vertical Pack manifest v2 with declarative UI panels, modes, safe host rendering, accent tokens, and per-session activation across CLI, TUI, Desktop, and API.\n- Native per-session notes in SQLite with CLI `fcode notes`, TUI `/note` + `/notes`, Desktop Notes inspector, and transcript export integration.\n- Detached daemon turns surviving client disconnects with async acknowledgement, status endpoint, and SSE replay.\n- Workspace-wide canonical repository mutation locks with bounded queueing and crash-safe cleanup, plus Windows Job Object child-tree teardown.\n\n### Bug Fixes and Hygiene\n\n- Desktop detaches the daemon on launch and reattaches cleanly on reopen.\n- Brand palette alignment, website OG preview, `llms-full.txt`, and CLI docs synchronization.\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.5...v1.0.6"
+    },
+    {
       "tag": "v1.0.5",
       "version": "1.0.5",
       "name": "fcode v1.0.5",

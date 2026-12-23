@@ -43,9 +43,9 @@ pub enum PixelToken {
     BodyShadow = 3,
     /// Ink used for eyes and the terminal-prompt eye.
     EyeInk = 4,
-    /// Signature crimson block-cursor eye.
+    /// Signature signal-red block-cursor eye.
     AccentRed = 5,
-    /// Teal signal accent.
+    /// Signal ink accent.
     SignalTeal = 6,
     /// Amber signal accent.
     SignalAmber = 7,
@@ -116,9 +116,9 @@ pub enum Expression {
     Thinking,
     /// Amber tool sparks while work happens.
     Working,
-    /// Ear tips lit with teal and violet.
+    /// Ear tips lit with signal ink and violet.
     Swarm,
-    /// Happy `^ ^` eyes and a teal spark.
+    /// Happy `^ ^` eyes and a signal ink spark.
     Success,
     /// `x x` alert eyes with a crimson pulse.
     Error,
@@ -553,12 +553,12 @@ pub fn mini_frames(expr: Expression) -> &'static [MiniFrame] {
 pub const fn rgb(token: PixelToken, theme: ThemeMode) -> Option<(u8, u8, u8)> {
     let c: (u8, u8, u8) = match (token, theme) {
         (PixelToken::Transparent, _) => return None,
-        (PixelToken::BodyPrimary, ThemeMode::Dark) => (0xF0, 0xF0, 0xF2),
+        (PixelToken::BodyPrimary, ThemeMode::Dark) => (0xF4, 0xF5, 0xF7),
         (PixelToken::BodyHighlight, ThemeMode::Dark) => (0xFF, 0xFF, 0xFF),
-        (PixelToken::BodyShadow, ThemeMode::Dark) => (0x6B, 0x72, 0x80),
-        (PixelToken::EyeInk, ThemeMode::Dark) => (0x0B, 0x0F, 0x14),
-        (PixelToken::AccentRed, ThemeMode::Dark) => (0xFF, 0x3B, 0x30),
-        (PixelToken::SignalTeal, ThemeMode::Dark) => (0x58, 0xC4, 0xDC),
+        (PixelToken::BodyShadow, ThemeMode::Dark) => (0x7C, 0x8A, 0x99),
+        (PixelToken::EyeInk, ThemeMode::Dark) => (0x09, 0x0D, 0x12),
+        (PixelToken::AccentRed, ThemeMode::Dark) => (0xE5, 0x48, 0x4D),
+        (PixelToken::SignalTeal, ThemeMode::Dark) => (0xFF, 0x6B, 0x70),
         (PixelToken::SignalAmber, ThemeMode::Dark) => (0xF5, 0xC4, 0x51),
         (PixelToken::SignalViolet, ThemeMode::Dark) => (0xB4, 0x8E, 0xAD),
         (PixelToken::BodyPrimary, ThemeMode::Light) => (0x1B, 0x1F, 0x27),
@@ -578,7 +578,7 @@ pub const fn hex(token: PixelToken, theme: ThemeMode) -> Option<&'static str> {
     match token {
         PixelToken::Transparent => None,
         PixelToken::BodyPrimary => Some(if matches!(theme, ThemeMode::Dark) {
-            "#F0F0F2"
+            "#F4F5F7"
         } else {
             "#1B1F27"
         }),
@@ -588,22 +588,22 @@ pub const fn hex(token: PixelToken, theme: ThemeMode) -> Option<&'static str> {
             "#374151"
         }),
         PixelToken::BodyShadow => Some(if matches!(theme, ThemeMode::Dark) {
-            "#6B7280"
+            "#7C8A99"
         } else {
             "#9CA3AF"
         }),
         PixelToken::EyeInk => Some(if matches!(theme, ThemeMode::Dark) {
-            "#0B0F14"
+            "#090D12"
         } else {
             "#F3F3F1"
         }),
         PixelToken::AccentRed => Some(if matches!(theme, ThemeMode::Dark) {
-            "#FF3B30"
+            "#E5484D"
         } else {
             "#D92B22"
         }),
         PixelToken::SignalTeal => Some(if matches!(theme, ThemeMode::Dark) {
-            "#58C4DC"
+            "#FF6B70"
         } else {
             "#0E7C7B"
         }),
@@ -657,8 +657,8 @@ fn ansi256(token: PixelToken, theme: ThemeMode) -> Option<u8> {
         (PixelToken::BodyHighlight, ThemeMode::Dark) => Some(231),
         (PixelToken::BodyShadow, ThemeMode::Dark) => Some(244),
         (PixelToken::EyeInk, ThemeMode::Dark) => Some(16),
-        (PixelToken::AccentRed, ThemeMode::Dark) => Some(196),
-        (PixelToken::SignalTeal, ThemeMode::Dark) => Some(80),
+        (PixelToken::AccentRed, ThemeMode::Dark) => Some(167),
+        (PixelToken::SignalTeal, ThemeMode::Dark) => Some(203),
         (PixelToken::SignalAmber, ThemeMode::Dark) => Some(221),
         (PixelToken::SignalViolet, ThemeMode::Dark) => Some(146),
         (PixelToken::BodyPrimary, ThemeMode::Light) => Some(16),
@@ -679,7 +679,7 @@ fn ansi16(token: PixelToken, theme: ThemeMode) -> Option<&'static str> {
         (PixelToken::BodyShadow, ThemeMode::Dark) => Some("90"),
         (PixelToken::EyeInk, ThemeMode::Dark) => Some("30"),
         (PixelToken::AccentRed, ThemeMode::Dark) => Some("91"),
-        (PixelToken::SignalTeal, ThemeMode::Dark) => Some("96"),
+        (PixelToken::SignalTeal, ThemeMode::Dark) => Some("91"),
         (PixelToken::SignalAmber, ThemeMode::Dark) => Some("93"),
         (PixelToken::SignalViolet, ThemeMode::Dark) => Some("95"),
         (PixelToken::BodyPrimary | PixelToken::BodyHighlight, ThemeMode::Light) => Some("30"),
@@ -903,6 +903,22 @@ mod tests {
             assert_eq!(PixelToken::from_u8(v), tok);
         }
         assert_eq!(PixelToken::from_u8(42), PixelToken::Transparent);
+    }
+
+    #[test]
+    fn dark_palette_matches_canonical_ftooling_tokens() {
+        let expected = [
+            (PixelToken::BodyPrimary, "#F4F5F7", (0xF4, 0xF5, 0xF7)),
+            (PixelToken::BodyHighlight, "#FFFFFF", (0xFF, 0xFF, 0xFF)),
+            (PixelToken::BodyShadow, "#7C8A99", (0x7C, 0x8A, 0x99)),
+            (PixelToken::EyeInk, "#090D12", (0x09, 0x0D, 0x12)),
+            (PixelToken::AccentRed, "#E5484D", (0xE5, 0x48, 0x4D)),
+            (PixelToken::SignalTeal, "#FF6B70", (0xFF, 0x6B, 0x70)),
+        ];
+        for (token, hex_value, rgb_value) in expected {
+            assert_eq!(hex(token, ThemeMode::Dark), Some(hex_value));
+            assert_eq!(rgb(token, ThemeMode::Dark), Some(rgb_value));
+        }
     }
 
     #[test]

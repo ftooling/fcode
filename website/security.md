@@ -1,6 +1,6 @@
 # Security Model
 
-This page describes boundaries that exist in the code of v1.0.5: not
+This page describes boundaries that exist in the code of v1.0.6: not
 aspirational controls. The full contract lives in
 [`docs/SECURITY_MODEL.md`](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
 
@@ -8,7 +8,7 @@ aspirational controls. The full contract lives in
 
 - **Roles:** maintainers own source, release workflow, and signing approvals; GitHub Actions builds tagged release artifacts; SignPath Foundation reviews and approves code signing.
 - **Pipeline:** `.github/workflows/release.yml` builds release artifacts on tagged commits with pinned actions, least-privilege permissions, and published `SHA256SUMS.txt` checksums.
-- **Status:** code signing activates once SignPath Foundation approval is complete. Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Until then releases are unsigned and verified with SHA-256 checksums.
+- **Status:** SignPath Foundation has approved fcode for free code signing through [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Test-signing CI (`.github/workflows/signpath-test.yml`, `workflow_dispatch` only) is active with the self-signed test certificate. Production Authenticode signing turns on once the SignPath HSM release certificate is issued and the `SIGNPATH_RELEASE_ENABLED` release variable is enabled. v1.0.6 release artifacts are unsigned and verified with SHA-256 checksums (`SHA256SUMS.txt`).
 - **Privacy:** [https://ftooling.dev/fcode/privacy](https://ftooling.dev/fcode/privacy).
 
 ## Trust boundaries
@@ -288,3 +288,16 @@ Telemetry is local-first and opt-in, with nothing to undo afterwards:
 
 See [`SECURITY.md`](https://github.com/ftooling/fcode/blob/main/SECURITY.md).
 Do not open a public issue: use GitHub Private Vulnerability Reporting.
+
+## v1.0.6 boundaries
+
+- Vertical pack manifests validate colors, relative prompt files (traversal and
+  symlinks rejected), capability requirements, and content bounds. Declarative
+  panels are data-only JSON validated before escaped host rendering.
+- Canonical repository mutation locks serialize file writes/edits/deletes and
+  mutating git commands with bounded wait and structured `workspace_lock_busy`
+  errors; advisory file locks release on SIGKILL.
+- Windows MCP and plugin children run in a `KILL_ON_JOB_CLOSE` Job Object.
+- Session notes strip control sequences and are local to the database and
+  explicit exports. Detached turns keep the existing approval, sandbox, and
+  write-ahead claim guarantees.

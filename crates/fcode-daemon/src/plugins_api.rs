@@ -142,6 +142,10 @@ pub fn discover_and_load_runtime(workspace: Option<&FsPath>) -> fcode_plugin::Co
                     continue;
                 }
             };
+            if let Err(err) = fcode_plugin::validate_plugin_files(&manifest, &dir) {
+                tracing::warn!(%err, path = %manifest_path.display(), "plugin file validation failed");
+                continue;
+            }
             let name = manifest.name.clone();
             records.retain(|(existing, _, _, _)| existing != &name);
             records.push((name, manifest, dir, scope));
@@ -187,6 +191,7 @@ fn overview(runtime: &fcode_plugin::CordisRuntime, plugins_json: &FsPath) -> Val
         "ui_schemas": runtime.registered_ui_schemas().into_iter()
             .map(|(name, schema)| json!({ "name": name, "schema": schema }))
             .collect::<Vec<_>>(),
+        "vertical_packs": runtime.vertical_packs(),
         "services": format!("{:?}", runtime.service_registry()),
     })
 }
@@ -368,6 +373,24 @@ async fn run_plugin_command(
     workspace: PathBuf,
     args: Vec<String>,
 ) -> Result<String, ApiError> {
+    run_plugin_command_bounded(
+        definition,
+        workspace,
+        args,
+        MAX_PLUGIN_COMMAND_OUTPUT,
+        Duration::from_secs(30),
+    )
+    .await
+    .map_err(ApiError::internal)
+}
+
+pub(crate) async fn run_plugin_command_bounded(
+    definition: fcode_plugin::PluginCommand,
+    workspace: PathBuf,
+    args: Vec<String>,
+    output_cap: usize,
+    timeout: Duration,
+) -> Result<String, String> {
     let executable = &definition.executable;
     if executable.is_empty()
         || executable.contains('/')
@@ -375,9 +398,7 @@ async fn run_plugin_command(
         || executable == "."
         || executable == ".."
     {
-        return Err(ApiError::bad_request(format!(
-            "invalid bare executable name '{executable}'"
-        )));
+        return Err(format!("invalid bare executable name '{executable}'"));
     }
     let mut command = tokio::process::Command::new(executable);
     command
@@ -398,20 +419,32 @@ async fn run_plugin_command(
     command.process_group(0);
     let mut child = command
         .spawn()
-        .map_err(|error| ApiError::internal(format!("plugin command failed to start: {error}")))?;
+        .map_err(|error| format!("plugin command failed to start: {error}"))?;
+    #[cfg(windows)]
+    let job = {
+        let job = fcode_winjob::JobObject::create()
+            .map_err(|error| format!("create Windows job object: {error}"))?;
+        if let Some(handle) = child.raw_handle() {
+            job.assign(handle)
+                .map_err(|error| format!("assign plugin child to job object: {error}"))?;
+        }
+        Some(job)
+    };
     #[cfg(unix)]
     let pid = child.id();
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| ApiError::internal("plugin command stdout unavailable"))?;
+        .ok_or_else(|| "plugin command stdout unavailable".to_string())?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| ApiError::internal("plugin command stderr unavailable"))?;
-    let stdout_task = tokio::spawn(read_plugin_stream(stdout, MAX_PLUGIN_COMMAND_OUTPUT));
-    let stderr_task = tokio::spawn(read_plugin_stream(stderr, MAX_PLUGIN_COMMAND_OUTPUT));
+        .ok_or_else(|| "plugin command stderr unavailable".to_string())?;
+    let stdout_task = tokio::spawn(read_plugin_stream(stdout, output_cap));
+    let stderr_task = tokio::spawn(read_plugin_stream(stderr, output_cap));
     let wait = async {
+        #[cfg(windows)]
+        let _job = &job;
         let status = child
             .wait()
             .await
@@ -426,27 +459,59 @@ async fn run_plugin_command(
             .map_err(|error| format!("plugin stderr: {error}"))?;
         Ok::<_, String>((status, stdout, stderr))
     };
-    match tokio::time::timeout(Duration::from_secs(30), wait).await {
+    match tokio::time::timeout(timeout, wait).await {
         Ok(Ok((status, stdout, stderr))) => {
             if status.success() {
                 Ok(String::from_utf8_lossy(&stdout).into_owned())
             } else {
-                Err(ApiError::internal(format!(
+                Err(format!(
                     "command '{}' failed: {}",
                     definition.name,
                     String::from_utf8_lossy(&stderr)
-                )))
+                ))
             }
         }
-        Ok(Err(error)) => Err(ApiError::internal(error)),
+        Ok(Err(error)) => Err(error),
         Err(_) => {
             #[cfg(unix)]
             if let Some(pid) = pid {
                 kill_plugin_process_group(pid);
             }
-            Err(ApiError::internal("plugin command timed out after 30s"))
+            #[cfg(windows)]
+            if let Some(job) = &job {
+                let _ = job.terminate();
+            }
+            Err(format!(
+                "plugin command timed out after {}s",
+                timeout.as_secs()
+            ))
         }
     }
+}
+
+fn validate_command_workspace(raw_cwd: PathBuf) -> Result<PathBuf, ApiError> {
+    let workspace = dunce::canonicalize(&raw_cwd)
+        .map_err(|err| ApiError::bad_request(format!("invalid workspace cwd: {err}")))?;
+    if !workspace.is_dir() {
+        return Err(ApiError::bad_request("workspace cwd is not a directory"));
+    }
+    let config_root = fcode_provider::config_store::config_dir();
+    if let Ok(config_root) = dunce::canonicalize(config_root)
+        && workspace.starts_with(config_root)
+    {
+        return Err(ApiError::bad_request(
+            "workspace_not_allowed: plugin commands cannot run inside the fcode config directory",
+        ));
+    }
+    let data_root = crate::schedule::data_dir();
+    if let Ok(data_root) = dunce::canonicalize(data_root)
+        && workspace.starts_with(data_root)
+    {
+        return Err(ApiError::bad_request(
+            "workspace_not_allowed: plugin commands cannot run inside the fcode data directory",
+        ));
+    }
+    Ok(workspace)
 }
 
 #[derive(Debug, Deserialize)]
@@ -468,11 +533,7 @@ async fn execute_command(
         .cwd
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let workspace = dunce::canonicalize(&raw_cwd)
-        .map_err(|err| ApiError::bad_request(format!("invalid workspace cwd: {err}")))?;
-    if !workspace.is_dir() {
-        return Err(ApiError::bad_request("workspace cwd is not a directory"));
-    }
+    let workspace = validate_command_workspace(raw_cwd)?;
     let definition = {
         let runtime = lock_plugins_read(&state);
         let command = if body.command.trim().is_empty() {
@@ -517,9 +578,26 @@ async fn delete_plugin(
             .map_err(|err| ApiError::internal(err.to_string()))?;
     }
 
-    // Only remove user-scoped plugin directories, and only on explicit request.
-    if query.delete_files && root_path.starts_with(plugins_root()) {
-        let _ = std::fs::remove_dir_all(&root_path);
+    // Only remove canonical user-scoped plugin directories, and only on
+    // explicit request. Reject symlinked roots and anything outside the
+    // canonical plugins root.
+    if query.delete_files {
+        let canonical_root = dunce::canonicalize(&root_path)
+            .map_err(|err| ApiError::bad_request(format!("invalid plugin root: {err}")))?;
+        let plugins_canonical =
+            dunce::canonicalize(plugins_root()).unwrap_or_else(|_| plugins_root());
+        let is_symlink = std::fs::symlink_metadata(&root_path)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(true);
+        let is_child =
+            canonical_root != plugins_canonical && canonical_root.starts_with(&plugins_canonical);
+        if is_symlink || !is_child {
+            return Err(ApiError::bad_request(
+                "plugin root is not a safe user-scoped plugin directory",
+            ));
+        }
+        std::fs::remove_dir_all(&canonical_root)
+            .map_err(|err| ApiError::internal(format!("remove plugin directory: {err}")))?;
     }
 
     Ok(Json(json!({ "ok": true, "unloaded": name })))
@@ -559,11 +637,7 @@ async fn run_command(
         .cwd
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let workspace = dunce::canonicalize(&raw_cwd)
-        .map_err(|err| ApiError::bad_request(format!("invalid workspace cwd: {err}")))?;
-    if !workspace.is_dir() {
-        return Err(ApiError::bad_request("workspace cwd is not a directory"));
-    }
+    let workspace = validate_command_workspace(raw_cwd)?;
     let (plugin, label, definition) = {
         let runtime = lock_plugins_read(&state);
         let (plugin, found) = runtime

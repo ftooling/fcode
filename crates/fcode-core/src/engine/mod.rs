@@ -1471,6 +1471,72 @@ impl SessionEngine {
         Ok(())
     }
 
+    /// Add a per-session note stored beside the journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the session is missing, the note is invalid,
+    /// or SQLite fails.
+    pub fn add_note(
+        &self,
+        session_id: SessionId,
+        title: &str,
+        body: &str,
+    ) -> Result<fcode_memory::SessionNote, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.add_session_note(session_id, title, body)?)
+    }
+
+    /// List notes for one session in creation order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the session is missing or SQLite fails.
+    pub fn notes(
+        &self,
+        session_id: SessionId,
+        limit: u32,
+    ) -> Result<Vec<fcode_memory::SessionNote>, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.list_session_notes(session_id, limit)?)
+    }
+
+    /// List notes across all sessions, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn all_notes(&self, limit: u32) -> Result<Vec<fcode_memory::SessionNote>, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.list_all_session_notes(limit)?)
+    }
+
+    /// Delete one note scoped to its owning session.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn delete_note(&self, session_id: SessionId, note_id: &str) -> Result<bool, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.delete_session_note(session_id, note_id)?)
+    }
+
     /// Full-text search across the durable journal.
     ///
     /// # Errors

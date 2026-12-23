@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Furkan Köykıran
+
+name = "example-vertical"
+version = "0.1.0"
+description = "Generic example vertical workbench proving declarative UI panels, modes, and the MCP bridge pipeline."
+capabilities = [
+  "commands.register",
+  "process",
+  "ui.panels",
+  "vertical.mode",
+  "mcp.bridge",
+]
+
+[vertical]
+id = "example"
+display_name = "Example Workbench"
+playful_name = "Example Lab"
+tagline = "A small, generic vertical pack template"
+accent_hex = "#E5484D"
+accent_ink_dark = "#FF6B70"
+accent_ink_light = "#090D12"
+default_mode = "focus"
+system_prompt_file = "prompts/vertical.md"
+
+[[commands]]
+name = "status_json"
+description = "Return the example vertical status ledger"
+executable = "fcode"
+args = ["plugins", "panel-demo", "status_ledger"]
+
+[[commands]]
+name = "details_json"
+description = "Return the example vertical key/value details"
+executable = "fcode"
+args = ["plugins", "panel-demo", "key_value"]
+
+[[commands]]
+name = "table_json"
+description = "Return the example vertical table"
+executable = "fcode"
+args = ["plugins", "panel-demo", "table"]
+
+[[commands]]
+name = "logs_json"
+description = "Return the example vertical log stream"
+executable = "fcode"
+args = ["plugins", "panel-demo", "log_stream"]
+
+[[modes]]
+id = "focus"
+slash_command = "/example"
+label = "Example Focus"
+description = "Focused example workbench mode"
+permission_profile = "plan"
+system_prompt_append = "Stay within the example workbench workflow and cite workspace files."
+default_tools = ["read_file", "search"]
+required_capabilities = ["commands.register", "process"]
+
+[[modes]]
+id = "execute"
+slash_command = "/example-run"
+label = "Example Execute"
+description = "Example workbench mode that can edit workspace files"
+permission_profile = "auto-edit"
+system_prompt_append = "Produce small, verified edits for the example workbench task."
+default_tools = ["read_file", "edit_file", "write_file"]
+required_capabilities = ["commands.register", "process"]
+
+[[ui_panels]]
+id = "example_status"
+title = "Example Status"
+slot = "inspector"
+kind = "status_ledger"
+source_command = "status_json"
+refresh_on = "turn_end"
+actions = [
+  { id = "refresh", label = "Refresh", command = "status_json", args = [] },
+]
+
+[[ui_panels]]
+id = "example_details"
+title = "Example Details"
+slot = "sidebar"
+kind = "key_value"
+source_command = "details_json"
+refresh_on = "session_start"
+
+[[ui_panels]]
+id = "example_table"
+title = "Example Table"
+slot = "workbench_tab"
+kind = "table"
+source_command = "table_json"
+refresh_on = "manual"
+
+[[ui_panels]]
+id = "example_logs"
+title = "Example Logs"
+slot = "inspector"
+kind = "log_stream"
+source_command = "logs_json"
+refresh_on = "manual"
+
+[[ui_panels]]
+id = "example_badge"
+title = "Example Badge"
+slot = "topbar_badge"
+kind = "action_bar"
+refresh_on = "manual"
+actions = [
+  { id = "refresh_status", label = "Refresh Status", command = "status_json", args = [] },
+]
+
+[[mcp_bridges]]
+name = "example-files"
+command = "fcode"
+args = ["mcp", "serve", "--preset", "fcode-filesystem"]

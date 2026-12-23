@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Furkan Köykıran
 
 name = "pr-helper-plugin"
-version = "1.0.5"
+version = "1.0.6"
 description = "PR diff & branch summary helper injecting git-guard service"
 
 capabilities = ["commands.register", "tools.register", "process"]

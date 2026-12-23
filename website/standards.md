@@ -1,6 +1,6 @@
 # Open Standards
 
-Status: v1.0.5. fcode speaks protocols it does not own. This page records what
+Status: v1.0.6. fcode speaks protocols it does not own. This page records what
 is actually pinned in the tree: crate versions come from `Cargo.lock`, protocol
 versions from the negotiation code: so you can check the claim against the
 source.

@@ -88,6 +88,17 @@ fn remap_palette(color: Color, palette: &ThemePalette) -> Color {
     }
 }
 
+fn parse_hex_color(value: &str) -> Option<Color> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let red = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let green = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let blue = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Color::Rgb(red, green, blue))
+}
+
 impl AppState {
     /// Resolve the active theme palette. System follows the terminal defaults
     /// (Reset) so it stays visually distinct from the bundled dark palette.
@@ -242,6 +253,8 @@ impl AppState {
             Mode::Automations => self.render_automations(area, buffer),
             Mode::Providers => self.render_providers_overlay(area, buffer),
             Mode::Plugins => self.render_plugins_overlay(area, buffer),
+            Mode::Panels => self.render_panels_overlay(area, buffer),
+            Mode::Notes => self.render_notes_overlay(area, buffer),
             Mode::Skills => self.render_skills_overlay(area, buffer),
             Mode::Usage => self.render_usage_overlay(area, buffer),
             Mode::ModePicker => self.render_mode_picker(area, buffer),
@@ -355,6 +368,17 @@ impl AppState {
             brand.push(Span::styled(
                 format!("  {badge}"),
                 Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if let Some(vertical) = &self.active_vertical {
+            let color = self
+                .active_vertical_accent
+                .as_deref()
+                .and_then(parse_hex_color)
+                .unwrap_or(ACCENT);
+            brand.push(Span::styled(
+                format!("  ◆ {}", truncate(vertical, 24)),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
             ));
         }
         let branch_label = self

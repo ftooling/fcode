@@ -209,6 +209,22 @@ to connect one, or start with `--model <provider/model>`",
         Arc::clone(&generation),
         tx.clone(),
     ));
+    {
+        let client = client.clone();
+        let tx = tx.clone();
+        let active_session = Arc::clone(&active_session);
+        runtime.spawn(async move {
+            if let Ok(value) = client.verticals().await {
+                let _ = tx.send(UiEvent::Verticals(value));
+            }
+            let selected = active_session.lock().ok().and_then(|guard| guard.clone());
+            if let Some(session) = selected
+                && let Ok(value) = client.session_vertical(&session).await
+            {
+                let _ = tx.send(UiEvent::SessionVertical(value));
+            }
+        });
+    }
 
     let mut fullscreen = !options.inline;
     let mut quit = false;
@@ -455,6 +471,59 @@ pub(super) fn apply_ui_event(
         UiEvent::Plugins(rows) => {
             state.plugins_rows = rows;
             state.open_mode(Mode::Plugins);
+        }
+        UiEvent::Panels(rows) => {
+            state.panels_rows = rows;
+            state.open_mode(Mode::Panels);
+            state.set_status("panels · Esc closes · Up/Down scroll");
+        }
+        UiEvent::Notes(value) => {
+            state.notes = value["notes"].as_array().cloned().unwrap_or_default();
+            let rows = state
+                .notes
+                .iter()
+                .map(|note| {
+                    let title = note["title"].as_str().unwrap_or("");
+                    let created = note["created_at"].as_str().unwrap_or("");
+                    let id = note["id"].as_str().unwrap_or("");
+                    let body = note["body"].as_str().unwrap_or("");
+                    if body.is_empty() {
+                        format!("{title}  [{created}]  id={id}")
+                    } else {
+                        format!(
+                            "{title}  [{created}]  id={id}\n  {}",
+                            body.replace('\n', " ")
+                        )
+                    }
+                })
+                .collect::<Vec<_>>();
+            state.notes_rows = if rows.is_empty() {
+                vec!["no notes for this session · /note <title>".to_string()]
+            } else {
+                rows
+            };
+            state.open_mode(Mode::Notes);
+            state.set_status("session notes · Esc closes · Up/Down scroll · /note adds");
+        }
+        UiEvent::Verticals(value) => {
+            state.vertical_packs = value["vertical_packs"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+        }
+        UiEvent::SessionVertical(value) => {
+            let pack = &value["vertical"];
+            let mode = &value["mode"];
+            state.active_vertical = pack["display_name"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| pack["id"].as_str().map(str::to_string));
+            state.active_vertical_id = pack["id"].as_str().map(str::to_string);
+            state.active_vertical_accent = pack["accent_hex"].as_str().map(str::to_string);
+            state.active_mode = mode["id"].as_str().map(str::to_string);
+            if let Some(permission) = value["permission_mode"].as_str() {
+                state.permission_mode = permission.to_string();
+            }
         }
         UiEvent::Skills(rows) => {
             state.skills_rows = rows;

@@ -333,6 +333,14 @@ const sessionActions = loadTsModule("src/state/actions-session.ts", {
     refreshCatalog: async () => {},
   },
   "./actions-workspace": { handleWorkspaceSlash: async () => false },
+  "./actions-vertical": {
+    activateVertical: async () => false,
+    addSessionNote: async () => false,
+    applyVerticalAccent: () => {},
+    loadSessionNotes: async () => {},
+    loadSessionVertical: async () => {},
+    loadVerticalPanels: async () => {},
+  },
 });
 
 function resetState() {

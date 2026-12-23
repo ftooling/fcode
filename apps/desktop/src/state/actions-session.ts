@@ -11,6 +11,15 @@ import { t } from "../i18n";
 import { formatId, humanStatus, modelWithEffort, statusClass, workspaceName, type Json } from "../lib/format";
 import { parseMentionPaths } from "../lib/mentions";
 import { buildTranscriptMarkdown } from "../lib/session-transcript";
+import {
+  activateVertical,
+  addSessionNote,
+  applyVerticalAccent,
+  loadSessionNotes,
+  loadSessionVertical,
+  loadVerticalPanels,
+  loadVerticals,
+} from "./actions-vertical";
 import { dequeuePrompt, enqueuePrompt, removeQueuedPrompt, setBaseModel, state } from "./store";
 import { el, hooks, pushSystemNote, syncWindowTitle } from "./actions-context";
 import { handleSettingsSlash, patchSettings, refreshCatalog } from "./actions-settings";
@@ -359,6 +368,11 @@ export function newDraft(): void {
   state.approval = null;
   state.approvalInspect = false;
   state.pending = false;
+  state.activeVertical = null;
+  state.activeVerticalMode = null;
+  state.verticalPanelData = {};
+  state.sessionNotes = [];
+  applyVerticalAccent();
   syncWindowTitle();
   hooks.renderChat();
   hooks.renderInspector();
@@ -411,6 +425,9 @@ export async function createSession(): Promise<void> {
   if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
   await refreshSessionMcp(sessionId);
   if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  await loadSessionNotes(sessionId);
+  await loadSessionVertical(sessionId);
+  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
   attachSessionStream(sessionId);
 }
 
@@ -460,6 +477,9 @@ export async function switchSession(id: string): Promise<void> {
   await loadSessionSummary();
   if (state.selectionEpoch !== epoch || state.session !== id) return;
   await refreshSessionMcp(id);
+  if (state.selectionEpoch !== epoch || state.session !== id) return;
+  await loadSessionNotes(id);
+  await loadSessionVertical(id);
   if (state.selectionEpoch !== epoch || state.session !== id) return;
   syncWindowTitle();
   attachSessionStream(id);
@@ -619,6 +639,7 @@ async function submitPromptText(trimmed: string): Promise<void> {
     }
     hooks.renderChat();
     hooks.renderInspector();
+    void loadVerticalPanels("turn_end");
     const next = dequeuePrompt();
     if (next) void sendPrompt(next.text);
   }
@@ -767,11 +788,12 @@ export async function exportSessionTranscript(sessionId?: string): Promise<void>
   const target = (sessionId ?? state.session ?? "").trim();
   if (!target) return;
   try {
-    const [snapshot, page] = await Promise.all([
+    const [snapshot, page, notesRes] = await Promise.all([
       apiGet<Json>(`/api/v1/sessions/${encodeURIComponent(target)}`),
       apiGet<{ events?: Json[] }>(
         `/api/v1/sessions/${encodeURIComponent(target)}/events?after_seq=0&limit=1000`,
       ),
+      apiGet<{ notes?: Json[] }>(`/api/v1/sessions/${encodeURIComponent(target)}/notes`).catch(() => ({ notes: [] })),
     ]);
     const summary = (snapshot.summary ?? snapshot.session?.summary ?? snapshot.session ?? {}) as Json;
     const environment = state.activeEnvironmentId && state.activeEnvironmentId !== "local"
@@ -787,6 +809,7 @@ export async function exportSessionTranscript(sessionId?: string): Promise<void>
         model: String(summary.model ?? state.model ?? ""),
       },
       page.events ?? [],
+      Array.isArray(notesRes.notes) ? notesRes.notes : [],
     );
     if (typeof document === "undefined" || typeof URL === "undefined" || typeof Blob === "undefined") {
       throw new Error("download unavailable");
@@ -825,6 +848,63 @@ export async function handleSlash(line: string): Promise<void> {
     hooks.openAutomationsStudio();
     return;
   }
+  if (command === "/note") {
+    if (!arg) {
+      hooks.toast(t("notes.usage"));
+      return;
+    }
+    if (!state.session) await ensureSession();
+    if (!state.session) return;
+    const [title, body] = arg.includes("::")
+      ? arg.split("::", 2).map((part) => part.trim())
+      : [arg.trim(), ""];
+    await addSessionNote(title ?? arg, body ?? "");
+    await loadSessionNotes();
+    hooks.renderInspector();
+    return;
+  }
+  if (command === "/notes") {
+    state.inspector = "notes";
+    await loadSessionNotes();
+    hooks.renderInspector();
+    hooks.setInspector?.(true);
+    return;
+  }
+  if (command === "/panels") {
+    if (!state.activeVertical) {
+      hooks.toast(t("vertical.noActive"));
+      return;
+    }
+    state.inspector = "vertical";
+    await loadVerticalPanels();
+    hooks.renderInspector();
+    hooks.setInspector?.(true);
+    return;
+  }
+  if (command === "/vertical") {
+    if (!arg) {
+      state.inspector = "vertical";
+      await loadVerticals();
+      hooks.renderInspector();
+      hooks.setInspector?.(true);
+      return;
+    }
+    if (!state.session) await ensureSession();
+    if (!state.session) return;
+    if (["clear", "off", "none"].includes(arg.toLowerCase())) {
+      await activateVertical({ clear: true });
+    } else if (arg.startsWith("/")) {
+      await activateVertical({ slash_command: arg });
+    } else if (arg.includes(" ")) {
+      const [vertical, mode] = arg.split(/\s+/, 2);
+      await activateVertical({ vertical, mode });
+    } else {
+      await activateVertical({ vertical: arg });
+    }
+    return;
+  }
+
+
   if (command === "/providers") {
     hooks.openProviderWizard();
     return;
@@ -873,6 +953,19 @@ export async function handleSlash(line: string): Promise<void> {
   }
   if (await handleWorkspaceSlash(command, arg)) return;
   if (await handleSettingsSlash(command, arg)) return;
+  // Vertical mode slash commands (/math, /prove, /hack, /bounty, ...).
+  const verticalMode = (state.verticalPacks as any[])
+    .flatMap((pack) => (Array.isArray(pack?.modes) ? pack.modes.map((mode: any) => ({ pack, mode })) : []))
+    .find(({ mode }) => String(mode?.slash_command ?? "").toLowerCase() === command.toLowerCase());
+  if (verticalMode) {
+    if (!state.session) await ensureSession();
+    if (!state.session) return;
+    await activateVertical({
+      vertical: verticalMode.pack.id,
+      mode: verticalMode.mode.id,
+    });
+    return;
+  }
   // Plugin/bundle slash commands registered in the daemon runtime.
   const pluginCommands = new Set(
     (Array.isArray((state as any).pluginsRuntime?.commands) ? (state as any).pluginsRuntime.commands : [])
@@ -884,7 +977,7 @@ export async function handleSlash(line: string): Promise<void> {
   );
   const builtinSlash = new Set([
     "/rename", "/undo", "/clear", "/help", "/model", "/swarm", "/ask", "/plan", "/auto",
-    "/providers", "/automations", "/memory",
+    "/providers", "/automations", "/memory", "/note", "/notes", "/panels", "/vertical",
   ]);
   if (command && !builtinSlash.has(command.toLowerCase()) && pluginCommands.has(command.toLowerCase())) {
     try {

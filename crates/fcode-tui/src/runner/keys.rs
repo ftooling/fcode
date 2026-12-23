@@ -575,6 +575,18 @@ pub(super) fn handle_key(
             }
             Ok(None)
         }
+        Mode::Panels | Mode::Notes => {
+            match key.code {
+                KeyCode::Esc => state.close_mode(),
+                KeyCode::Up => state.scroll = state.scroll.saturating_sub(1),
+                KeyCode::Down => state.scroll = state.scroll.saturating_add(1),
+                KeyCode::PageUp => state.scroll = state.scroll.saturating_sub(10),
+                KeyCode::PageDown => state.scroll = state.scroll.saturating_add(10),
+                KeyCode::Home => state.scroll = 0,
+                _ => {}
+            }
+            Ok(None)
+        }
         Mode::Memory
         | Mode::Mcp
         | Mode::Automations

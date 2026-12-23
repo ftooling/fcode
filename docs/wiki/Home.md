@@ -4,10 +4,10 @@
 the journal and the agent loop; a Ratatui terminal, a Tauri v2 desktop app, and
 a headless CLI are clients of that daemon.
 
-Version: **v1.0.5** · License: **AGPL-3.0-or-later** · Documentation:
+Version: **v1.0.6** · License: **AGPL-3.0-or-later** · Documentation:
 **https://ftooling.dev/fcode/** · Repository: **public**
 
-## What is in v1.0.5
+## What is in v1.0.6
 
 - `/connect` searches an embedded catalog of 330 providers and uses a two-step
   setup (pick provider, paste key or one-click local/Vertex ADC, Connect and
@@ -35,7 +35,7 @@ Version: **v1.0.5** · License: **AGPL-3.0-or-later** · Documentation:
   the telemetry SQLite roundtrip, brand-spec determinism, and dispatch
   throughput.
 
-### New in v1.0.5
+### New in v1.0.6
 
 - Native Google Vertex AI dialect with pure-Rust ADC/OAuth2 Bearer auth,
   global/regional endpoints, Gemini `functionResponse`, `thoughtSignature`
@@ -160,3 +160,10 @@ for the gates (`just ci`), the code invariants, and the ADR policy. Report
 vulnerabilities through GitHub Private Vulnerability Reporting or
 security@ftooling.dev, never in a public issue: see
 [SECURITY.md](https://github.com/ftooling/fcode/blob/main/SECURITY.md).
+
+### New in v1.0.6
+
+- Declarative vertical pack v2 manifests (`[vertical]`, `[[modes]]`, `[[ui_panels]]`) with safe host rendering in Desktop and TUI.
+- Native per-session notes (`fcode notes`, `/note`, `/notes`, Desktop Notes inspector) stored in SQLite with transcript export.
+- Detached daemon turns surviving client disconnects with async acknowledgement, status endpoint, and SSE/journal replay.
+- Workspace-wide canonical repository mutation locks with bounded queueing, crash-safe cleanup, and Windows Job Object child-tree teardown.

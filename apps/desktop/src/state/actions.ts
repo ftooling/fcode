@@ -10,3 +10,4 @@ export * from "./actions-context";
 export * from "./actions-settings";
 export * from "./actions-workspace";
 export * from "./actions-session";
+export * from "./actions-vertical";

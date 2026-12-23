@@ -1,7 +1,7 @@
 # Desktop App
 
 `fcode-desktop` is a Tauri v2 application with a TypeScript client over the same
-loopback daemon the TUI uses. This page describes v1.0.5. Every panel (transcript,
+loopback daemon the TUI uses. This page describes v1.0.6. Every panel (transcript,
 diff, swarm graph, memory, schedules) is a projection of daemon state, not a
 private copy.
 
@@ -227,3 +227,12 @@ Linux; Node 22+ with `pnpm` for the webview.
 
 The full list of residual risks: including why the frontend must stay trusted
 code: is in the [Security Model](./security.md).
+## v1.0.6 vertical panels, notes, and detached daemon
+
+Desktop renders active vertical packs as a topbar badge, inspector tab,
+sidebar panel, and chat workbench strip using escaped declarative templates and
+a surgical `--vertical-accent` CSS variable. The Inspector Notes tab adds,
+deletes, and exports per-session notes with transcripts. The Tauri shell launches
+`fcode-daemon` detached and reuses a healthy daemon on reopen; turns execute in
+daemon-owned tasks so closing the window does not interrupt an active turn, and
+reopening replays the durable journal.

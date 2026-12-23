@@ -19,6 +19,8 @@ import { setMascotExpression } from "./mascot";
 import { projectTreeMarkup } from "./project-tree";
 import { applyTerminalTheme } from "./terminal";
 import { renderWelcomeMarkup } from "./welcome";
+import { renderPanelSlot } from "./vertical-panels";
+import { applyVerticalAccent } from "../state/actions-vertical";
 import { startWorking, stopWorking, updateWorking } from "./working";
 import { bindArtifactsPanelEvents, extractArtifactsFromMarkdown, renderArtifactsPanel } from "./artifacts-panel";
 import { t } from "../i18n";
@@ -105,6 +107,7 @@ export function applyTheme(): void {
   localStorage.setItem("fcode-theme", state.theme);
   applyTerminalTheme();
   refreshWordmark();
+  applyVerticalAccent();
 }
 export function applyLocaleToChrome(): void {
   document.documentElement.lang = state.locale;
@@ -120,6 +123,7 @@ export function applyLocaleToChrome(): void {
     ["#terminal-button", t("terminal.title")], ["#terminal-close", t("common.close")], ["#attach-button", t("chrome.attachButton")],
     ["#stop-button", t("chrome.stopButton")], ["#approval-indicator", t("chrome.awaitingApproval")], ["#working-bar .working-hint", t("composer.escInterrupt")],
     ["#inspector-tabs [data-panel='swarm']", t("chrome.mission")], ["#inspector-tabs [data-panel='diff']", t("chrome.diff")], ["#inspector-tabs [data-panel='memory']", t("chrome.memory")],
+    ["#inspector-tabs [data-panel='notes']", t("chrome.notes")],
     ["#inspector-tabs [data-panel='snapshot']", t("chrome.terminal")], ["#terminal-tab-pty", t("chrome.terminal")], ["#terminal-tab-log", t("chrome.daemonLog")],
     ["#terminal-hint", t("chrome.ptyHint")], ["#artifacts-pill", t("artifacts.title")],
   ];
@@ -420,6 +424,43 @@ function firstVisibleChatAnchor(chat: HTMLElement, inner: HTMLElement): { key: s
   return null;
 }
 
+function renderVerticalChrome(): void {
+  const pack = state.activeVertical as any;
+  const badge = q("#vertical-badge");
+  if (badge) {
+    if (pack && pack.display_name) {
+      badge.hidden = false;
+      badge.textContent = `◆ ${String(pack.display_name)}`;
+      badge.title = String(pack.tagline ?? pack.display_name);
+      badge.dataset.verticalId = String(pack.id ?? "");
+      badge.dataset.verticalMode = String((state.activeVerticalMode as any)?.id ?? "");
+    } else {
+      badge.hidden = true;
+      badge.textContent = "";
+      delete badge.dataset.verticalId;
+      delete badge.dataset.verticalMode;
+    }
+  }
+  const topbarPanels = q("#vertical-topbar-panels");
+  if (topbarPanels) {
+    const html = renderPanelSlot("topbar_badge");
+    topbarPanels.hidden = !html;
+    setHtmlIfChanged(topbarPanels, html);
+  }
+  const sidebar = q("#vertical-sidebar");
+  if (sidebar) {
+    const html = renderPanelSlot("sidebar");
+    sidebar.hidden = !html;
+    setHtmlIfChanged(sidebar, html);
+  }
+  const workbench = q("#vertical-workbench");
+  if (workbench) {
+    const html = renderPanelSlot("workbench_tab");
+    workbench.hidden = !html;
+    setHtmlIfChanged(workbench, html);
+  }
+}
+
 export function renderChat(): void {
   const chat = $("#chat");
   ensureChatListeners(chat);
@@ -575,6 +616,7 @@ export function renderChat(): void {
   } else stopWorking();
   if (document.querySelector("#welcome-wordmark")) refreshWordmark();
   renderArtifactsDrawer();
+  renderVerticalChrome();
 }
 
 export function renderSidePanel(): void {

@@ -61,6 +61,14 @@ pub struct CreateSessionBody {
     #[serde(default)]
     #[schema(nullable)]
     pub system_prompt_append: Option<String>,
+    /// Optional vertical workbench pack id or plugin name to activate.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub vertical: Option<String>,
+    /// Optional vertical mode id or slash command to activate.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub mode: Option<String>,
     /// Optional per-session agent step budget override (4..=512).
     #[serde(default)]
     #[schema(nullable)]
@@ -81,6 +89,11 @@ pub struct CreateSessionBody {
     #[serde(default)]
     #[schema(nullable)]
     pub trust_mcp: Option<bool>,
+    /// Return immediately when the inline prompt turn is detached instead of
+    /// waiting for completion.
+    #[serde(default, rename = "async")]
+    #[schema(nullable)]
+    pub r#async: Option<bool>,
 }
 
 /// One base64-encoded image attached to a prompt.
@@ -117,6 +130,11 @@ pub struct PromptBody {
     #[serde(default)]
     #[schema(nullable)]
     pub model: Option<String>,
+    /// Return immediately with the accepted turn id instead of waiting for the
+    /// detached turn outcome.
+    #[serde(default, rename = "async")]
+    #[schema(nullable)]
+    pub r#async: Option<bool>,
 }
 
 /// Cancel request body.
@@ -209,6 +227,7 @@ fn api_error(error: &CoreError) -> (StatusCode, Json<ApiError>) {
     let status = match error {
         CoreError::Store(fcode_memory::MemoryError::SessionNotFound(_))
         | CoreError::SessionNotFound(_) => StatusCode::NOT_FOUND,
+        CoreError::Store(fcode_memory::MemoryError::InvalidNote(_)) => StatusCode::BAD_REQUEST,
         CoreError::Store(fcode_memory::MemoryError::EventConflict(_))
         | CoreError::SessionBusy(_)
         | CoreError::SessionClosed(_)
@@ -256,6 +275,7 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/v1/sessions/{id}/events", get(session_events))
         .route("/api/v1/sessions/{id}/prompt", post(submit_prompt))
+        .route("/api/v1/sessions/{id}/turn", get(session_turn_status))
         .route("/api/v1/sessions/{id}/cancel", post(cancel_turn))
         .route("/api/v1/sessions/{id}/approvals", post(resolve_approval))
         .route("/api/v1/sessions/{id}/end", post(end_session))
@@ -277,6 +297,42 @@ pub fn router(state: Arc<DaemonState>) -> Router {
 
 /// Reject browser/DNS-rebinding requests that do not target loopback.
 async fn loopback_guard(request: Request, next: Next) -> Response {
+    if let Ok(expected) = std::env::var("FCODE_API_TOKEN")
+        && !expected.trim().is_empty()
+    {
+        let provided = request
+            .headers()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .unwrap_or_default();
+        let expected = expected.trim();
+        let matches = provided.len() == expected.len()
+            && provided
+                .bytes()
+                .zip(expected.bytes())
+                .fold(0u8, |acc, (left, right)| acc | (left ^ right))
+                == 0;
+        if !matches {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"code": "invalid_api_token", "message": "daemon API token required"})),
+            )
+                .into_response();
+        }
+    }
+    if let Some(site) = request
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        && !matches!(site, "none" | "same-origin" | "same-site")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"code": "cross_site_denied", "message": "cross-site browser request denied"})),
+        )
+            .into_response();
+    }
     let host = request
         .headers()
         .get("host")
@@ -359,6 +415,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         snapshot_session,
         session_events,
         submit_prompt,
+        session_turn_status,
         cancel_turn,
         resolve_approval,
         end_session,
@@ -528,6 +585,9 @@ async fn create_session(
             trust_mcp: headless_trust,
         },
     );
+    state
+        .verticals
+        .set_base(session_id, system_prompt_append.clone());
     if let Some(env_id) = environment_id.as_deref() {
         state.environments.bind_session(session_id, env_id);
     }
@@ -565,22 +625,45 @@ async fn create_session(
         ));
     }
 
+    let mut vertical_activation = None;
+    if let Some(activation) = crate::verticals::create_activation(body.vertical, body.mode) {
+        match crate::verticals::activate_vertical_for_session(&state, session_id, activation).await
+        {
+            Ok(value) => vertical_activation = Some(value),
+            Err(error) => {
+                let _ = state.engine.delete_session(session_id);
+                state.permissions.clear(session_id);
+                state.policies.clear(session_id);
+                state.verticals.remove(session_id);
+                state.mcp.disconnect_session(session_id).await;
+                return Err((
+                    error.status,
+                    Json(ApiError {
+                        code: error.code.to_string(),
+                        message: error.message,
+                    }),
+                ));
+            }
+        }
+    }
     let turn_id = if let Some(prompt) = body.prompt {
-        let outcome = state
-            .engine
-            .submit_prompt_with_options(
-                session_id,
-                TurnId::new(),
-                prompt,
-                PromptOptions {
-                    max_steps: body.max_steps.map(|value| value as usize),
-                    max_tokens: body.max_tokens,
-                    model: None,
-                },
-            )
-            .await
-            .map_err(|e| api_error(&e))?;
-        Some(outcome.turn_id)
+        let result = crate::turns::run_or_accept(
+            &state,
+            session_id,
+            prompt,
+            Vec::new(),
+            PromptOptions {
+                max_steps: body.max_steps.map(|value| value as usize),
+                max_tokens: body.max_tokens,
+                model: None,
+            },
+            body.r#async.unwrap_or(false),
+        )
+        .await
+        .map_err(|e| api_error(&e))?;
+        result["turnId"]
+            .as_str()
+            .and_then(|value| TurnId::from_str(value).ok())
     } else {
         None
     };
@@ -602,6 +685,7 @@ async fn create_session(
         "session": summary,
         "turnId": turn_id,
         "mcp": state.mcp.session_view(session_id),
+        "vertical": vertical_activation,
     })))
 }
 
@@ -626,6 +710,7 @@ async fn delete_session(
     state.read_only.clear(id);
     state.approvals.clear_session(id);
     state.policies.clear(id);
+    state.verticals.remove(id);
     state.mcp.disconnect_session(id).await;
     Ok(Json(json!({ "deleted": true, "id": id })))
 }
@@ -656,76 +741,61 @@ async fn submit_prompt(
         .into_iter()
         .map(|image| PromptImage::new(image.name, image.mime_type, image.data_base64))
         .collect::<Vec<_>>();
-    let policy = state.policies.get(id);
-    let permission = state.permissions.mode(id);
-    let provider = state
+    let value = crate::turns::run_or_accept(
+        &state,
+        id,
+        body.text,
+        images,
+        PromptOptions {
+            max_steps: body.max_steps.map(|value| value as usize),
+            max_tokens: body.max_tokens,
+            model: body.model,
+        },
+        body.r#async.unwrap_or(false),
+    )
+    .await
+    .map_err(|error| api_error(&error))?;
+    Ok(Json(value))
+}
+
+#[utoipa::path(get, path = "/api/v1/sessions/{id}/turn", responses((status = 200, description = "Turn status")))]
+async fn session_turn_status(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Query(query): Query<TurnStatusQuery>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    state
         .engine
         .snapshot(id)
-        .ok()
-        .and_then(|snapshot| snapshot.summary.model.split('/').next().map(str::to_string));
-    let started = std::time::Instant::now();
-    // The engine validates attachment count, MIME allowlist, and size caps
-    // before the turn is reserved, so invalid images surface as a clean
-    // 400 Bad Request through `api_error`.
-    let outcome = state
-        .engine
-        .submit_prompt_with_images_options(
-            id,
-            TurnId::new(),
-            body.text,
-            images,
-            PromptOptions {
-                max_steps: body.max_steps.map(|value| value as usize),
-                max_tokens: body.max_tokens,
-                model: body.model,
-            },
-        )
-        .await;
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            crate::posthog::capture_turn_summary(
-                &policy,
-                permission,
-                provider.as_deref(),
-                "error",
-                0,
-                None,
-                duration_ms,
-            )
-            .await;
-            return Err(api_error(&error));
-        }
-    };
-    let stop_reason = match outcome.stop {
-        fcode_core::TurnStop::Completed => "completed",
-        fcode_core::TurnStop::Cancelled => "cancelled",
-        fcode_core::TurnStop::Paused => "max_steps_reached",
-    };
-    crate::posthog::capture_turn_summary(
-        &policy,
-        permission,
-        provider.as_deref(),
-        stop_reason,
-        outcome.step_count,
-        outcome.usage,
-        duration_ms,
-    )
-    .await;
+        .map_err(|error| api_error(&error))?;
+    let active = crate::turns::active_json(&state.turns, id);
+    let completed = query
+        .turn_id
+        .as_deref()
+        .and_then(|value| TurnId::from_str(value).ok())
+        .and_then(|turn_id| state.turns.completed(id, turn_id));
+    let completed_json = completed.map(|completion| match completion {
+        Ok(outcome) => json!({
+            "status": "completed",
+            "outcome": crate::turns::outcome_json(&outcome),
+        }),
+        Err(message) => json!({
+            "status": "failed",
+            "error": message,
+        }),
+    });
     Ok(Json(json!({
-        "turnId": outcome.turn_id,
-        "stop": match outcome.stop {
-            fcode_core::TurnStop::Completed => "completed",
-            fcode_core::TurnStop::Cancelled => "cancelled",
-            fcode_core::TurnStop::Paused => "paused",
-        },
-        "pauseReason": outcome.pause_reason,
-        "stepLimit": outcome.step_limit,
-        "assistantText": outcome.assistant_text,
-        "stepCount": outcome.step_count,
-        "usage": outcome.usage,
+        "sessionId": id,
+        "active": active,
+        "completed": completed_json,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TurnStatusQuery {
+    #[serde(default)]
+    pub turn_id: Option<String>,
 }
 
 #[utoipa::path(post, path = "/api/v1/sessions/{id}/cancel", request_body = CancelBody, responses((status = 200, description = "Cancelled")))]
@@ -982,6 +1052,27 @@ async fn set_permission(
                 }),
             )
         })?;
+    let policy = state.policies.get(id);
+    if let Some(runtime_mode) = policy.runtime_mode {
+        let rank = |value: crate::permission::PermissionMode| match value {
+            crate::permission::PermissionMode::Ask | crate::permission::PermissionMode::Plan => 0u8,
+            crate::permission::PermissionMode::AutoEdit => 1,
+            crate::permission::PermissionMode::SwarmAuto => 2,
+        };
+        if rank(mode) > rank(runtime_mode.permission_mode()) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(ApiError {
+                    code: "permission_escalation_denied".into(),
+                    message: format!(
+                        "permission mode `{}` exceeds runtime mode `{}`",
+                        mode.as_str(),
+                        runtime_mode.as_str()
+                    ),
+                }),
+            ));
+        }
+    }
     state.permissions.set(id, mode);
     Ok(Json(json!({"mode": mode.as_str()})))
 }

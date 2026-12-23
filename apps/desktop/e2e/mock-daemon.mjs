@@ -105,16 +105,16 @@ export function mockDaemon() {
 
   const updateStatus = () => ({
     update_available: scenario === "update",
-    latest_version: scenario === "update" ? "v1.5.0" : "v1.0.5",
-    current_version: "1.0.5",
+    latest_version: scenario === "update" ? "v1.5.0" : "v1.0.6",
+    current_version: "1.0.6",
     status: scenario === "update" ? "update_available" : "up_to_date",
     notes_summary: scenario === "update"
       ? "v1.5.0 · faster artifact previews, richer multi-repo discovery, and safer approvals."
-      : "fcode v1.0.5 is the current release.",
+      : "fcode v1.0.6 is the current release.",
     notes: scenario === "update"
       ? "## What's Changed\n\n### New Features\n\n- **Faster artifact previews** with sandboxed rendering\n- Rich multi-repo discovery ([#20](https://github.com/ftooling/fcode/pull/20))\n\n### Bug Fixes\n\n- Safer approvals and provider recovery"
       : "## What's Changed\n\n### Bug Fixes\n\n- **Provider recovery** and branch switching polish",
-    release_url: scenario === "update" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : "https://github.com/ftooling/fcode/releases/tag/v1.0.5",
+    release_url: scenario === "update" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : "https://github.com/ftooling/fcode/releases/tag/v1.0.6",
     asset_name: scenario === "update" ? "fcode_1.5.0_x64-setup.exe" : null,
   });
 
@@ -163,12 +163,12 @@ export function mockDaemon() {
   });
 
   const bugReport = (title) => {
-    const safeTitle = String(title || "Bug report: fcode v1.0.5");
+    const safeTitle = String(title || "Bug report: fcode v1.0.6");
     const markdown = [
       `# ${safeTitle}`,
       "",
       "## Environment",
-      "- Version: 1.0.5",
+      "- Version: 1.0.6",
       "- Workspace: /home/<USER>/workspace/fcode",
       "- Runtime: desktop mock",
       "",
@@ -469,7 +469,7 @@ export function mockDaemon() {
     {
       id: "builtin:swarm",
       name: "swarm",
-      version: "1.0.5",
+      version: "1.0.6",
       enabled: true,
       builtin: true,
       description: "Built-in /swarm multi-agent coordinator skill",
@@ -585,7 +585,7 @@ export function mockDaemon() {
     return branchState.get(key);
   };
   const systemInfo = {
-    version: "1.0.5",
+    version: "1.0.6",
     os: "linux",
     arch: "x86_64",
     target: "x86_64-unknown-linux-gnu",
@@ -655,7 +655,7 @@ export function mockDaemon() {
   };
   const invoke = async (command, args = {}) => {
     if (command === "daemon_health") return "ok";
-    if (command === "workspace_info") return JSON.stringify({ cwd: rawWorkspaceCwd, branch: "main", daemon: "http://127.0.0.1:8899", version: "1.0.5" });
+    if (command === "workspace_info") return JSON.stringify({ cwd: rawWorkspaceCwd, branch: "main", daemon: "http://127.0.0.1:8899", version: "1.0.6" });
     if (command === "set_workspace") return JSON.stringify({ cwd: args.path ?? cwd, branch: "main" });
     if (command === "daemon_get") {
       const path = String(args.path ?? "");

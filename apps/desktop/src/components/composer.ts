@@ -80,6 +80,10 @@ export function slashCommands(cwd: string): SlashCommand[] {
     make("/memory", t("composer.slash.memory")),
     make("/undo", t("composer.slash.undo")),
     make("/clear", t("composer.slash.clear")),
+    make("/note", t("notes.usage"), " <title>"),
+    make("/notes", t("notes.title")),
+    make("/panels", t("vertical.slashPanelsDesc")),
+    make("/vertical", t("vertical.slashVerticalDesc"), t("vertical.slashVerticalArgs")),
   ];
   const seen = new Set(builtin.map((entry) => entry.command));
   const runtime = (state as any).pluginsRuntime?.commands;
@@ -97,6 +101,16 @@ export function slashCommands(cwd: string): SlashCommand[] {
           " [args]",
         ),
       );
+    }
+  }
+  const packs = Array.isArray((state as any).verticalPacks) ? (state as any).verticalPacks : [];
+  for (const pack of packs) {
+    const modes = Array.isArray(pack?.modes) ? pack.modes : [];
+    for (const mode of modes) {
+      const command = String(mode?.slash_command ?? "").trim();
+      if (!command || seen.has(command)) continue;
+      seen.add(command);
+      builtin.push(make(command, `${String(mode?.description ?? mode?.label ?? "").trim()} · ${String(pack?.display_name ?? "")}`));
     }
   }
   return builtin;
