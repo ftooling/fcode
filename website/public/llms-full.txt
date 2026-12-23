@@ -44,8 +44,10 @@ ModelNotAllowed before an HTTP request is built.
 
 Release installers and checksums for v1.0.6 are on
 https://github.com/ftooling/fcode/releases. Install scripts verify
-SHA256SUMS.txt before updating PATH. Code signing is pending SignPath Foundation
-approval; until then releases are unsigned and verified with checksums.
+SHA256SUMS.txt before updating PATH. SignPath Foundation has approved fcode;
+test-signing CI is active, and production Authenticode signing turns on once the
+HSM release certificate is issued. Until then releases are unsigned and verified
+with checksums.
 
 Install channels:
 

@@ -279,7 +279,26 @@ anything is scheduled:
 
 ---
 
-## 13. Reporting
+## 13. Code signing and release integrity
+
+- SignPath Foundation approved `fcode` for free code signing through
+  [SignPath.io](https://signpath.io/), certificate by
+  [SignPath Foundation](https://signpath.org/).
+- `.github/workflows/signpath-test.yml` is a `workflow_dispatch`-only CI
+  workflow that signs a test `fcode.exe` with the `test-signing` policy
+  (self-signed test certificate) and checks the Authenticode signer certificate.
+  Test signatures are not production release signatures.
+- `.github/workflows/release.yml` builds tagged releases with pinned actions,
+  least-privilege permissions, and published `SHA256SUMS.txt` checksums.
+  Production Authenticode signing is gated behind the repository variable
+  `SIGNPATH_RELEASE_ENABLED == 'true'` and the `release-signing` policy using the
+  SignPath HSM release certificate. It remains disabled until that certificate
+  is issued, so v1.0.6 release artifacts ship unsigned and are verified with
+  SHA-256 checksums.
+
+---
+
+## 14. Reporting
 
 See [`SECURITY.md`](../SECURITY.md). Do not open a public issue for a
 vulnerability. Use GitHub Private Vulnerability Reporting.

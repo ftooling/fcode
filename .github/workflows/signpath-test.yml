@@ -1,0 +1,109 @@
+name: SignPath test signing
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: signpath-test-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUST_TOOLCHAIN: "stable"
+
+jobs:
+  build-windows:
+    name: Build Windows CLI
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build fcode.exe
+        shell: bash
+        run: cargo build --release --locked -p fcode-cli --bin fcode
+      - name: Stage flat signing input
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p signpath-staging
+          cp target/release/fcode.exe signpath-staging/fcode.exe
+      - name: Upload signing input artifact
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signpath-test-windows
+          path: signpath-staging/fcode.exe
+          if-no-files-found: error
+
+  sign-windows-test:
+    name: Sign Windows test build
+    needs: [build-windows]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Submit SignPath test signing request
+        id: signpath
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          organization-id: e1febdeb-ea30-4d78-837d-edd62a665458
+          project-slug: fcode
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: windows-zip
+          github-artifact-id: ${{ needs.build-windows.outputs.artifact-id }}
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          wait-for-completion: "true"
+          output-artifact-directory: signed
+      - name: Verify Authenticode signature
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "signed" -Recurse -Filter "fcode.exe" -File | Select-Object -First 1
+          if (-not $exe) {
+            throw "SignPath did not return fcode.exe"
+          }
+          $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
+          Write-Host "Status: $($sig.Status)"
+          Write-Host "Subject: $($sig.SignerCertificate.Subject)"
+          Write-Host "Thumbprint: $($sig.SignerCertificate.Thumbprint)"
+          if ($null -eq $sig.SignerCertificate -or $sig.Status -in @("NotSigned", "HashMismatch", "NotSupportedFileFormat")) {
+            throw "fcode.exe Authenticode verification failed: Status=$($sig.Status)"
+          }
+      - name: Publish Signing Request URL
+        shell: bash
+        env:
+          SIGNING_REQUEST_ID: ${{ steps.signpath.outputs.signing-request-id }}
+          SIGNING_REQUEST_URL: ${{ steps.signpath.outputs.signing-request-web-url }}
+          SIGNED_ARTIFACT_URL: ${{ steps.signpath.outputs.signed-artifact-download-url }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## SignPath test signing"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Signing request ID | \`${SIGNING_REQUEST_ID}\` |"
+            echo "| Signing request URL | ${SIGNING_REQUEST_URL} |"
+            echo "| Signed artifact URL | ${SIGNED_ARTIFACT_URL} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "SignPath Signing Request URL: ${SIGNING_REQUEST_URL}"

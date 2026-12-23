@@ -96,6 +96,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -116,6 +117,53 @@ jobs:
       - name: Verify baked commit and version
         shell: bash
         run: bash scripts/check-release-fidelity.sh target/release/fcode.exe target/release/fcode-daemon.exe target/release/fcode-tui.exe target/release/fcode-mcp.exe
+      - name: Stage SignPath production input
+        if: ${{ vars.SIGNPATH_RELEASE_ENABLED == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p signpath-release-input
+          for name in fcode fcode-daemon fcode-tui fcode-mcp; do
+            cp "target/release/${name}.exe" "signpath-release-input/${name}.exe"
+          done
+      - name: Upload SignPath production artifact
+        id: signpath_release_upload
+        if: ${{ vars.SIGNPATH_RELEASE_ENABLED == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signpath-release-input
+          path: signpath-release-input/*.exe
+          if-no-files-found: error
+          retention-days: 1
+      - name: Submit SignPath production signing request
+        id: signpath_release_sign
+        if: ${{ vars.SIGNPATH_RELEASE_ENABLED == 'true' }}
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          organization-id: e1febdeb-ea30-4d78-837d-edd62a665458
+          project-slug: fcode
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: windows-zip
+          github-artifact-id: ${{ steps.signpath_release_upload.outputs.artifact-id }}
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          wait-for-completion: "true"
+          output-artifact-directory: signpath-release-signed
+      - name: Verify production Authenticode signatures
+        if: ${{ vars.SIGNPATH_RELEASE_ENABLED == 'true' }}
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path "signpath-release-signed" -Recurse -Filter "*.exe" -File
+          if (-not $signed) {
+            throw "SignPath did not return signed Windows executables"
+          }
+          foreach ($file in $signed) {
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            Write-Host "$($file.Name): $($sig.Status) subject=$($sig.SignerCertificate.Subject) thumbprint=$($sig.SignerCertificate.Thumbprint)"
+            if ($sig.Status -ne "Valid") {
+              throw "production Authenticode signature invalid for $($file.Name): $($sig.Status)"
+            }
+            Copy-Item -Force $file.FullName (Join-Path "target/release" $file.Name)
+          }
       - name: Stage Tauri sidecars
         shell: bash
         run: |
@@ -224,6 +272,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
+          pattern: "{linux-x64,linux-arm64,windows-x64,macos-*}"
           merge-multiple: true
       - name: Checksums
         run: |

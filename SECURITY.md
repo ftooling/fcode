@@ -52,7 +52,7 @@ Include:
 
 - **Roles:** the maintainer team owns the source, release workflow, and signing approvals; GitHub Actions builds release artifacts from tagged commits; SignPath Foundation reviews the project and approves code signing.
 - **Pipeline:** release artifacts are produced by the GitHub Actions workflow in `.github/workflows/release.yml` on tagged commits, with pinned actions, least-privilege permissions, and published `SHA256SUMS.txt` checksums.
-- **Status:** code signing will be activated after SignPath Foundation approval is completed. Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Until then, release artifacts are unsigned and verified through published SHA-256 checksums.
+- **Status:** SignPath Foundation has approved fcode for free code signing through [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Test-signing CI (`.github/workflows/signpath-test.yml`, `workflow_dispatch` only) is active with the self-signed test certificate. Production Authenticode signing turns on once the SignPath HSM release certificate is issued and the `SIGNPATH_RELEASE_ENABLED` release variable is enabled. v1.0.6 release artifacts are unsigned and verified through published SHA-256 checksums.
 - **Privacy:** signing metadata and release verification follow the privacy policy at [https://ftooling.dev/fcode/privacy](https://ftooling.dev/fcode/privacy).
 
 ## Security architecture
