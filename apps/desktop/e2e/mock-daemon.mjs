@@ -593,6 +593,90 @@ export function mockDaemon() {
     runtime: "Rust (release)",
     daemon: "fcode-daemon",
   };
+  const visualVerticalPack = {
+    plugin: "acme-release",
+    scope: "workspace",
+    id: "acme-release",
+    display_name: "ACME Release",
+    playful_name: null,
+    tagline: "Release workbench for acme-api",
+    accent_hex: "#E5484D",
+    accent_ink_dark: "#FF6B70",
+    accent_ink_light: "#C42B33",
+    default_mode: "triage",
+    system_prompt: "Neutral release workbench fixture for deterministic screenshots.",
+    capabilities: ["process", "files"],
+    modes: [{
+      id: "triage",
+      slash_command: "/triage",
+      label: "Triage",
+      description: "Triage release blockers for acme-api",
+      permission_profile: "auto-edit",
+      system_prompt_append: "",
+      default_tools: [],
+      required_capabilities: [],
+    }],
+    panels: [
+      { id: "acme_release_status", title: "Release Status", slot: "inspector", kind: "status_ledger", source_command: "status_json", source_mcp_tool: null, refresh_on: "session_start", actions: [] },
+      { id: "acme_release_badge", title: "Release Gate", slot: "topbar_badge", kind: "action_bar", source_command: null, source_mcp_tool: null, refresh_on: "manual", actions: [{ id: "run-checks", label: "Run checks", command: "/triage", args: [] }] },
+      { id: "acme_release_details", title: "Release Details", slot: "sidebar", kind: "key_value", source_command: "details_json", source_mcp_tool: null, refresh_on: "session_start", actions: [] },
+      { id: "acme_release_table", title: "Checks Matrix", slot: "workbench_tab", kind: "table", source_command: "checks_json", source_mcp_tool: null, refresh_on: "session_start", actions: [] },
+    ],
+    mcp_bridges: [],
+  };
+  const visualPanelData = {
+    acme_release_status: {
+      schema_version: 1,
+      kind: "status_ledger",
+      badge: { label: "Ready to ship", tone: "ok" },
+      items: [
+        { label: "Tests", value: "14 / 14 passing", tone: "ok" },
+        { label: "Review threads", value: "0 open", tone: "ok" },
+        { label: "Bundle delta", value: "-1.8 KB", tone: "accent" },
+        { label: "Workspace locks", value: "1 held", tone: "neutral" },
+      ],
+    },
+    acme_release_badge: { schema_version: 1, kind: "action_bar" },
+    acme_release_details: {
+      schema_version: 1,
+      kind: "key_value",
+      entries: [
+        { key: "Version", value: "1.0.6" },
+        { key: "Branch", value: "main" },
+        { key: "Owner", value: "Release crew" },
+        { key: "Window", value: "17:40 UTC" },
+      ],
+    },
+    acme_release_table: {
+      schema_version: 1,
+      kind: "table",
+      columns: ["Check", "Scope", "Status"],
+      rows: [
+        ["Unit tests", "src/rateLimit.ts", "pass"],
+        ["Typecheck", "acme-api", "pass"],
+        ["Contract tests", "headers", "pass"],
+        ["Package audit", "deps", "pass"],
+      ],
+    },
+  };
+  const visualNotes = scenario === "visuals"
+    ? [
+        {
+          id: "019b0000-0000-7000-8000-0000000000a1",
+          session_id: sessions[0].id,
+          title: "Rate-limit middleware notes",
+          body: "Token bucket capacity 60, refill 1/s.\nRetry-After derives from refillPerSecond.\nAdd stale-key eviction test before merge.",
+          created_at: "2026-12-23T17:40:00Z",
+        },
+        {
+          id: "019b0000-0000-7000-8000-0000000000a2",
+          session_id: sessions[0].id,
+          title: "Release checklist",
+          body: "Run unit + contract checks, confirm transcript export, tag after review.",
+          created_at: "2026-12-23T17:42:00Z",
+        },
+      ]
+    : [];
   const responses = {
     "/api/v1/system/info": systemInfo,
     "/api/v1/commands": { commands: [{ name: "/focus", plugin: "focus-mode", description: "Focus the current workspace", args: [] }] },
@@ -744,6 +828,43 @@ export function mockDaemon() {
       if (bare === "/api/v1/config/raw") {
         const kind = new URLSearchParams(path.split("?")[1] ?? "").get("kind") ?? "mcp";
         return JSON.stringify({ kind, format: kind === "providers" ? "toml" : "json", path: `/mock/.config/fcode/${kind}`, content: rawConfigs[kind] ?? "{}" });
+      }
+      if (bare === "/api/v1/verticals") {
+        return JSON.stringify({
+          schema_version: 1,
+          vertical_packs: scenario === "visuals" ? [visualVerticalPack] : [],
+          modes: [],
+          panels: [],
+        });
+      }
+      const verticalPanelMatch = /^\/api\/v1\/verticals\/([^/]+)\/panels\/([^/]+)$/.exec(bare);
+      if (verticalPanelMatch) {
+        const panelId = decodeURIComponent(verticalPanelMatch[2] ?? "");
+        return JSON.stringify({
+          ok: true,
+          panel_id: panelId,
+          data: scenario === "visuals" ? (visualPanelData[panelId] ?? null) : null,
+        });
+      }
+      const sessionNotesMatch = /^\/api\/v1\/sessions\/([^/]+)\/notes$/.exec(bare);
+      if (sessionNotesMatch) {
+        const sid = decodeURIComponent(sessionNotesMatch[1] ?? "");
+        const notes = visualNotes.filter((note) => note.session_id === sid);
+        return JSON.stringify({ ok: true, session_id: sid, count: notes.length, notes });
+      }
+      const sessionVerticalMatch = /^\/api\/v1\/sessions\/([^/]+)\/vertical$/.exec(bare);
+      if (sessionVerticalMatch) {
+        const sid = decodeURIComponent(sessionVerticalMatch[1] ?? "");
+        const active = scenario === "visuals";
+        return JSON.stringify({
+          ok: true,
+          session_id: sid,
+          vertical: active ? visualVerticalPack : null,
+          mode: active ? visualVerticalPack.modes[0] : null,
+          state: { vertical_id: active ? visualVerticalPack.id : null, mode_id: active ? "triage" : null },
+          permission_mode: active ? "auto-edit" : "ask",
+          mcp: { servers: [], tools: [] },
+        });
       }
       const sessionMcpMatch = /^\/api\/v1\/sessions\/([^/]+)\/mcp$/.exec(bare);
       if (sessionMcpMatch) {

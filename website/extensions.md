@@ -70,7 +70,7 @@ A plugin is a directory containing an `fcode-plugin.toml` manifest:
 
 ```toml
 name = "journal-summary"
-version = "1.0.5"
+version = "1.0.6"
 description = "Draft a journal summary from the journal"
 capabilities = ["process", "files"]
 
@@ -255,7 +255,7 @@ stdio backed by the same policy engine as the daemon:
 are covered by the SHA-256 schema lock. Install one with
 `fcode mcp install fcode-git`.
 
-::: warning What v1.0.5 ships
+::: warning What v1.0.6 ships
 The MCP **server** (stdio) and **external MCP client** (stdio, Streamable HTTP,
 and SSE with per-session `mcp_servers`, static `mcp.json`, headless trust policy,
 `mcp__<server>__<tool>` namespacing, per-server timeouts, and teardown), native
@@ -301,5 +301,7 @@ from a declared plugin command or MCP tool (256 KiB cap, 15 second timeout).
 Accent colors are validated as `#RRGGBB`; every value is escaped and no plugin
 HTML, CSS, or JavaScript is evaluated. Per-session activation via
 `POST /api/v1/sessions/{id}/vertical` injects validated prompt fragments,
-applies the mode permission profile, and attaches declared MCP bridges. See
-`examples/plugins/example-vertical` and ADR 0017.
+applies the mode permission profile, and attaches declared MCP bridges. Vertical
+MCP bridges inherit the canonical session workspace `cwd`; panel sources require
+trust in approval-required sessions. See `examples/plugins/example-vertical` and
+ADR 0017.

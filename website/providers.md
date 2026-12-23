@@ -228,7 +228,7 @@ lists, SSE merge, reasoning preservation, tool-call assembly, and sanitized
 errors.
 
 
-## Two-step setup and Vertex AI (v1.0.5)
+## Two-step setup and Vertex AI
 
 Pick a provider on step 1 (detected local servers on top, popular and searchable
 catalog below), then paste an API key or use one-click connect for local servers

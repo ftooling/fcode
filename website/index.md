@@ -1,34 +1,64 @@
 ---
 layout: home
+homeShowcase: true
 title: fcode
 titleTemplate: native coding-agent harness
-hero:
-  name: fcode
-  text: Native coding-agent harness
-  tagline: Human intent in, verified software change out. One event-sourced Rust daemon behind a Ratatui terminal, a Tauri v2 desktop app, and a headless CLI.
-  image:
-    src: /fcode-mascot.svg
-    alt: fcode mascot
-  actions:
-    - theme: brand
-      text: Get Started
-      link: /getting-started
-    - theme: alt
-      text: CLI & TUI
-      link: /cli-tui
-    - theme: alt
-      text: View on GitHub
-      link: https://github.com/ftooling/fcode
-features:
-  - title: One engine, every front end
-    details: "The fcode CLI/Ratatui TUI, the Tauri v2 desktop app, and ACP/MCP clients all replay the same append-only journal. The daemon is the only journal writer, so there is no second client-side history."
-  - title: Zero-config launch, 330 providers
-    details: "fcode starts with no configuration: it registers providers whose keys are already in your environment and probes loopback ports for local OpenAI-compatible servers. /connect searches a catalog of 330 providers, and every provider carries an explicit model list. An unlisted model fails with ModelNotAllowed before any HTTP request is built."
-  - title: A native swarm
-    details: "The built-in /swarm runs an orchestrator, planner, cross-family critic, and parallel workers in isolated git worktrees. A logical file-lock bus fails conflicting workers on declared writes, and a critic veto stops every worker."
-  - title: Rust-only runtime
-    details: "No Python, no LiteLLM, no Electron. jiff, rmcp, gix, ratatui 0.30, SQLite, and Tauri v2 over one Cargo workspace with static binaries."
+description: Native Rust coding-agent harness with one event-sourced daemon, Ratatui TUI, Tauri v2 desktop app, native swarm, and strict model allowlist.
 ---
+
+# fcode
+
+Native coding-agent harness. Human intent in, verified software change out. One
+event-sourced Rust daemon behind a Ratatui terminal, a Tauri v2 desktop app, a
+headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.6.
+
+## One engine, every front end
+
+- **Event-sourced daemon:** SQLite WAL journal, sole writer, shared by CLI, TUI,
+  Desktop, ACP, and MCP clients.
+- **Zero-config launch, 330 providers:** existing environment keys and local
+  loopback servers register on first launch; `/connect` searches the catalog.
+  Every route is explicit and an unlisted model fails with `ModelNotAllowed`.
+- **Native swarm:** orchestrator, planner, critic, and worktree workers with a
+  file-lock conflict bus and critic veto.
+- **Rust-only runtime:** no Python, LiteLLM, Node, or Electron. `jiff`, `rmcp`,
+  `gix`, `ratatui 0.30`, SQLite, and Tauri v2 in one Cargo workspace.
+
+## New in v1.0.6
+
+- **Vertical Pack v2 and declarative UI panels:** optional `[vertical]`,
+  slash-command `[[modes]]`, and host-rendered `[[ui_panels]]` across `sidebar`,
+  `inspector`, `topbar_badge`, and `workbench_tab` slots from bounded
+  schema_version=1 JSON. Escaped host rendering, validated accents, and
+  per-session activation.
+- **Session Notes:** SQLite `session_notes` (schema v5), CLI
+  `fcode notes list|add|delete|export`, TUI `/note` and `/notes`, Desktop
+  Inspector Notes, and Markdown transcript export.
+- **Detached daemon turns:** prompts run in daemon-owned tasks and survive
+  client disconnects; `async: true`, turn status endpoint, and journal/SSE
+  replay recover results.
+- **Canonical workspace mutation locks:** serialize file writes, edits, deletes,
+  and mutating git commands per canonical git worktree root with bounded
+  queueing, structured `workspace_lock_busy` errors, and OS advisory locks
+  released on SIGKILL.
+- **MCP bridge session `cwd`:** vertical MCP bridges inherit the canonical
+  session workspace `cwd`; panel sources require trust in approval-required
+  sessions.
+- **Signing status:** SignPath Foundation has approved fcode; test-signing CI is
+  verified and active, production Authenticode signing turns on once the HSM
+  release certificate is issued. Releases are verified with `SHA256SUMS.txt`
+  until then.
+
+## Shipped verticals
+
+- [ftooling/fsecurity](https://github.com/ftooling/fsecurity) v0.1.0 source and
+  Linux preview release artifacts with `SHA256SUMS.txt`.
+- [ftooling/fmath](https://github.com/ftooling/fmath) v0.1.0 source and Linux
+  preview release artifacts with `SHA256SUMS.txt`.
+- [ftooling/freverse](https://github.com/ftooling/freverse) v0.1.0 Linux x86_64
+  preview tarball with `SHA256SUMS.txt`; other platforms build from source.
+- [ftooling/vertical-template](https://github.com/ftooling/vertical-template)
+  v0.1.0 source template for manifest v2 packs.
 
 ## Install
 
@@ -36,53 +66,17 @@ Installers and checksums for v1.0.6 are published on the
 [GitHub releases page](https://github.com/ftooling/fcode/releases). The install
 scripts fetch a release and verify `SHA256SUMS.txt` before touching your `PATH`.
 
-::: code-group
-
-```powershell [Windows PowerShell]
-# scripts/install.ps1: release channel
+```powershell
+# Windows PowerShell
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
-
-# options: -Version 1.0.6  -InstallDir <path>  -NoPath
-# default install dir: %LOCALAPPDATA%\fcode\bin
 ```
 
-```bash [Linux / macOS]
-# scripts/install.sh: release channel
+```bash
+# Linux / macOS
 curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
-
-# options: FCODE_VERSION=1.0.6  FCODE_PREFIX=~/.local  FCODE_NO_PATH=1
-# installs fcode, fcode-daemon, fcode-tui, fcode-mcp and verifies SHA256SUMS.txt
-```
-
-```text [Desktop · NSIS]
-# Windows installer produced by `just desktop-win`
-fcode_1.0.6_x64-setup.exe
-
-# Bundles the desktop app plus fcode, fcode-daemon, fcode-tui, and fcode-mcp.
-# Requires the WebView2 runtime.
-```
-
-```bash [Homebrew]
 brew tap ftooling/tap
 brew install fcode
 ```
-
-```powershell [Scoop]
-scoop bucket add fcode https://github.com/ftooling/scoop-bucket.git
-scoop install fcode
-```
-
-```bash [Cargo · from source]
-# Rust 1.90+ (edition 2024)
-git clone https://github.com/ftooling/fcode.git
-cd fcode
-cargo install --path crates/fcode-daemon --locked
-```
-
-:::
-
-Prefer to build everything from source, including the desktop app?
-[Getting Started](./getting-started.md) covers the full build.
 
 ## First commands
 
@@ -91,68 +85,35 @@ fcode doctor                 # diagnose credentials, data dir, daemon, sibling b
 fcode                        # interactive TUI (starts the daemon if needed)
 fcode run "Read the architecture, run the relevant tests, and report evidence."
 fcode swarm "Add a small health-check endpoint and verify it with the test suite."
+fcode notes list             # per-session notes
 ```
-
-## About the name
-
-The formal name is `fcode`, which is what package managers, URLs, and search engines see. It also answers to `f*ckcode` when a build fails at the worst possible moment. Hover the wordmark in the top-left corner if you want the playful version, or leave it alone. The binaries and install commands stay plain `fcode` either way.
-
-## In action
-
-Screenshots from the WebView2 and ConPTY verification runs.
-
-**Desktop: welcome screen**
-
-![fcode desktop dark](/demo/desktop-dark.png)
-
-![fcode desktop light](/demo/desktop-light.png)
-
-**Desktop: swarm topology and inter-agent messages**
-
-![fcode swarm](/demo/desktop-swarm.png)
-
-**Desktop: automation planner**
-
-![fcode automations](/demo/desktop-automations.png)
-
-**Desktop: MCP manager**
-
-![fcode MCP manager](/demo/desktop-mcp.png)
-
-**Desktop: settings hub**
-
-![fcode settings hub](/demo/desktop-settings.png)
-
-**TUI: welcome screen**
-
-![fcode TUI](/demo/tui-welcome.png)
 
 ## Benchmarks at a glance
 
 Measured live on GitHub-hosted CI runners (`ubuntu-latest` + `windows-latest`)
 against all installable CLI competitors in the same job
 (`benchmarks/results.json`,
-[run 51123349979](https://github.com/ftooling/fcode/actions/runs/51123349979)):
+[run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809)):
 
 | Tool | Ubuntu `--version` warm | Windows `--version` warm | Ubuntu peak RSS | Cold `--version` (Ubuntu) | Binary (Ubuntu / Windows) |
 |---|---:|---:|---:|---:|---:|
-| `fcode` | 1.29 ms | 15.69 ms | 4.2 MiB | 1.33 ms | 26.0 MB / 19.5 MB |
-| `opencode` | 107.24 ms | 111.40 ms | 89.1 MiB | 99.60 ms | 270.5 MB / 272.6 MB |
-| `claude` | 11.70 ms | 31.37 ms | 40.7 MiB | 11.71 ms | 326.4 MB / 328.4 MB |
-| `codex` | 41.83 ms | 82.84 ms | 49.7 MiB | 41.83 ms | 0.0 MB / 0.0 MB |
-| `gemini` | 1647.17 ms | 1524.46 ms | 213.7 MiB | 1676.78 ms | 0.0 MB / 0.0 MB |
-| `aider` | 799.46 ms | 901.90 ms | 75.9 MiB | 829.89 ms | 0.0 MB / 0.1 MB |
+| `fcode` | 1.27 ms | 30.92 ms | 4.1 MiB | 1.33 ms | 26.6 MB / 19.8 MB |
+| `opencode` | 105.09 ms | 174.26 ms | 89.1 MiB | 103.21 ms | 270.5 MB / 272.6 MB |
+| `claude` | 11.66 ms | 47.24 ms | 40.8 MiB | 11.46 ms | 326.4 MB / 328.5 MB |
+| `codex` | 42.10 ms | 110.67 ms | 49.7 MiB | 42.40 ms | 0.0 MB / 0.0 MB |
+| `gemini` | 1665.54 ms | 2424.75 ms | 213.6 MiB | 1661.34 ms | 0.0 MB / 0.0 MB |
+| `aider` | 823.50 ms | 1202.65 ms | 75.8 MiB | 838.40 ms | 0.0 MB / 0.1 MB |
 
 | Internal fcode metric | Measured |
 |---|---:|
-| Daemon RSS, idle (Ubuntu) | **14.7 MiB** |
-| Daemon RSS, 10 sessions (Ubuntu) | **15.2 MiB** |
-| Hash read (20k lines, Ubuntu) | **2.14 ms** |
-| 200 atomic LINE#HASH edits (Ubuntu) | **4.51 ms** |
-| Hash edit throughput (Ubuntu / Windows) | **44,373 / 32,881 edits/s** |
-| In-process MCP DuplexStream dispatch median | **0.38 ms** (500 samples) |
-| SQLite WAL + sqlite-vec (v0.1.9) + FTS5 RRF (`k=60`) median | **2.75 ms** (1,000 events) |
-| Hermes Harness-Bench | **7/7 (100.0%)** in **5.32 ms** |
+| Daemon RSS, idle (Ubuntu) | **15.1 MiB** |
+| Daemon RSS, 10 sessions (Ubuntu) | **16.1 MiB** |
+| Hash read (20k lines, Ubuntu) | **2.00 ms** |
+| 200 atomic LINE#HASH edits (Ubuntu) | **4.32 ms** |
+| Hash edit throughput (Ubuntu / Windows) | **46,269 / 30,276 edits/s** |
+| In-process MCP DuplexStream dispatch median | **0.42 ms** (500 samples) |
+| SQLite WAL + sqlite-vec (v0.1.9) + FTS5 RRF (`k=60`) median | **2.72 ms** (1,000 events) |
+| Hermes Harness-Bench | **7/7 (100.0%)** in **5.03 ms** |
 
 Cells marked `N/A (not installed)` or `N/A (install failed)` mean the official CLI
 package was not measured on that runner. Full methodology, caveats, and architecture
@@ -163,7 +124,7 @@ comparison: [Benchmarks](./benchmarks.md).
 fcode speaks protocols it does not own, and says so:
 
 - **MCP** `2026-07-28` server over stdio with SHA-256-locked tool schemas, plus
-  a v1.0.5 external MCP client supporting stdio, Streamable HTTP, and SSE.
+  a per-session external MCP client supporting stdio, Streamable HTTP, and SSE.
 - **ACP** v1 and v2 with a real engine executor behind `fcode acp`.
 - **OpenAI-compatible** chat completions, the **Responses API**, **Anthropic
   Messages**, **Gemini generateContent**, and **Vertex AI** `generateContent`
@@ -171,11 +132,15 @@ fcode speaks protocols it does not own, and says so:
 - **OpenTelemetry** `gen_ai.chat` spans and an append-only **SQLite** journal
   (WAL, FTS5, sqlite-vec).
 
-v1.0.5 also adds a shared two-step provider setup across CLI, TUI, and
-Desktop: pick a detected local server or any of the 330 catalog providers,
-then connect with an API key, one-click local connect, or Vertex AI ADC. The
-external MCP client scopes servers per session with a trust policy and tears
-them down when the session ends.
+The shared two-step provider setup spans CLI, TUI, and Desktop: pick a detected
+local server or any of the 330 catalog providers, then connect with an API key,
+one-click local connect, or Vertex AI ADC. The full list, with the exact
+versions fcode pins, is on the [Open Standards](./standards.md) page.
 
-The full list, with the exact versions fcode pins, is on the
-[Open Standards](./standards.md) page.
+## About the name
+
+The formal name is `fcode`, which is what package managers, URLs, and search
+engines see. It also answers to `f*ckcode` when a build fails at the worst
+possible moment. Hover the wordmark in the top-left corner if you want the
+playful version, or leave it alone. The binaries and install commands stay plain
+`fcode` either way.

@@ -320,7 +320,7 @@ elsewhere) launched in the selected workspace.
 
 ---
 
-## 7.1 v1.0.5 provider, headless, and MCP flow
+## 7.1 Provider, headless, and MCP flow
 
 - Provider wire drivers: `openai_chat`, `openai_responses`,
   `anthropic_messages`, `gemini_native`, and native `vertex`. Vertex uses ADC

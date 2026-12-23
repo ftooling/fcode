@@ -2,18 +2,37 @@
 // Copyright (C) 2026 Furkan Köykıran
 
 // Real-browser Playwright E2E for the built VitePress documentation site.
-// Runs against `vitepress preview` of the actual static build: search index,
-// navigation, theme switching, code copy, mobile drawer, links, images,
-// console errors, HTTP failures, and horizontal overflow.
+// Covers unified ftooling geometry, theme parity, the interactive showcase,
+// keyboard accessibility, reduced motion, search, links, images, freshness,
+// console errors, HTTP failures, third-party requests, and overflow.
 
 import { test, expect } from "playwright/test";
 
 const SITE_ORIGIN = "http://127.0.0.1:4174";
 const BASE = `${SITE_ORIGIN}/fcode/`;
+const VIEWPORTS = [
+  { width: 1280, height: 720 },
+  { width: 1440, height: 900 },
+  { width: 1920, height: 1080 },
+  { width: 390, height: 844 },
+];
+const DEMO_FILES = [
+  "desktop-dark.png",
+  "desktop-light.png",
+  "desktop-swarm.png",
+  "desktop-automations.png",
+  "desktop-mcp.png",
+  "desktop-settings.png",
+  "desktop-verticals.png",
+  "desktop-notes.png",
+  "tui-welcome.png",
+  "tui-welcome.gif",
+];
 
 function trackPage(page) {
   const errors = [];
   const badResponses = [];
+  const externalRequests = [];
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
   });
@@ -23,7 +42,13 @@ function trackPage(page) {
       badResponses.push(`${response.status()} ${response.url()}`);
     }
   });
-  return { errors, badResponses };
+  page.on("request", (request) => {
+    const url = request.url();
+    if (/^https?:\/\//.test(url) && !url.startsWith(SITE_ORIGIN)) {
+      externalRequests.push(url);
+    }
+  });
+  return { errors, badResponses, externalRequests };
 }
 
 async function expectNoOverflow(page, label) {
@@ -43,22 +68,288 @@ async function brokenImages(page) {
   );
 }
 
+async function setTheme(page, theme) {
+  const html = page.locator("html");
+  const isDark = await html.evaluate((el) => el.classList.contains("dark"));
+  if ((theme === "dark") !== isDark) {
+    const toggle = page.locator(".theme-toggle, .VPSwitchAppearance").first();
+    await toggle.click();
+    await expect.poll(() => html.evaluate((el) => el.classList.contains("dark"))).toBe(theme === "dark");
+  }
+}
 
-test("brand wordmark rests on fcode, reveals f*ckcode with zero layout shift and navigates to /fcode/", async ({ page }) => {
+async function expectHeaderGeometry(page, label, selector) {
+  const report = await page.evaluate((sel) => {
+    const header = document.querySelector(sel);
+    if (!header) return null;
+    const style = getComputedStyle(header);
+    const container = header.querySelector(".header-inner, .container");
+    const containerStyle = container ? getComputedStyle(container) : null;
+    const rect = header.getBoundingClientRect();
+    const containerRect = container?.getBoundingClientRect();
+    const positioningRoot = header.closest(".VPNav") || header;
+    return {
+      height: rect.height,
+      top: rect.top,
+      borderBottomWidth: style.borderBottomWidth,
+      borderBottomColor: style.borderBottomColor,
+      boxShadow: style.boxShadow,
+      position: getComputedStyle(positioningRoot).position,
+      containerMaxWidth: containerStyle?.maxWidth,
+      containerWidth: containerRect?.width,
+      paddingInline: containerStyle ? parseFloat(containerStyle.paddingLeft) + parseFloat(containerStyle.paddingRight) : 0,
+    };
+  }, selector);
+  expect(report, `${label}: header ${selector} missing`).not.toBeNull();
+  expect(Math.abs(report.height - 64), `${label}: header height`).toBeLessThanOrEqual(0.6);
+  expect(Math.abs(report.top), `${label}: header top`).toBeLessThanOrEqual(1);
+  expect(report.borderBottomWidth, `${label}: header border`).toBe("1px");
+  expect(report.boxShadow, `${label}: header shadow`).toBe("none");
+  expect(["sticky", "fixed"], `${label}: header positioning`).toContain(report.position);
+  if (report.containerWidth !== undefined) {
+    expect(report.containerWidth, `${label}: header container width`).toBeLessThanOrEqual(1264.5);
+    if (page.viewportSize().width >= 1280) {
+      expect(report.containerWidth - report.paddingInline, `${label}: header content width`).toBeLessThanOrEqual(1201);
+      expect(report.containerWidth - report.paddingInline, `${label}: header content width min`).toBeGreaterThan(1180);
+    }
+  }
+}
+
+async function expectUnifiedChrome(page, label, theme) {
+  const report = await page.evaluate(() => {
+    const radius = (sel) => {
+      const el = document.querySelector(sel);
+      return el ? getComputedStyle(el).borderRadius : null;
+    };
+    const shadow = (sel) => {
+      const el = document.querySelector(sel);
+      return el ? getComputedStyle(el).boxShadow : null;
+    };
+    const border = (sel) => {
+      const el = document.querySelector(sel);
+      return el ? getComputedStyle(el).borderTopWidth : null;
+    };
+    const footer = document.querySelector(".site-footer");
+    const footerStyle = footer ? getComputedStyle(footer) : null;
+    const footerCols = document.querySelector(".site-footer .footer-cols");
+    const legal = document.querySelector(".site-footer .footer-bottom");
+    const logo = [...document.querySelectorAll(".site-header .brand-mark, .VPNavBarTitle .logo")]
+      .find((el) => el.getBoundingClientRect().width > 0);
+    const logoRect = logo?.getBoundingClientRect();
+    const btn = document.querySelector(".hero .btn, .VPButton");
+    const showcase = document.querySelector("[data-showcase]");
+    return {
+      bodyBg: getComputedStyle(document.body).backgroundColor,
+      bodyColor: getComputedStyle(document.body).color,
+      bodyFont: getComputedStyle(document.body).fontFamily,
+      footerBorder: footerStyle?.borderTopWidth,
+      footerBg: footerStyle?.backgroundColor,
+      footerCols: footerCols ? getComputedStyle(footerCols).gridTemplateColumns.split(" ").length : 0,
+      legalFont: legal ? getComputedStyle(legal).fontFamily : "",
+      legalSize: legal ? getComputedStyle(legal).fontSize : "",
+      logoWidth: logoRect?.width,
+      logoHeight: logoRect?.height,
+      buttonRadius: btn ? getComputedStyle(btn).borderRadius : null,
+      cardRadius: radius(".feature-card"),
+      cardShadow: shadow(".feature-card"),
+      cardBorder: border(".feature-card"),
+      verticalRadius: radius(".vertical-card"),
+      showcaseRadius: radius("[data-showcase]"),
+      showcaseBorder: showcase ? getComputedStyle(showcase).borderTopWidth : null,
+      showcaseShadow: shadow("[data-showcase]"),
+      copyRadius: radius(".copy-control"),
+      statusRadius: radius(".status-stamp"),
+      statusBorder: border(".status-stamp"),
+      headerLinks: [...document.querySelectorAll(".site-header .site-nav a, .VPNavBarMenuLink")].map((link) => ({
+        href: link.getAttribute("href"),
+        target: link.getAttribute("target"),
+        rel: link.getAttribute("rel"),
+      })),
+    };
+  });
+
+  const expected = theme === "dark"
+    ? { bg: "rgb(9, 13, 18)", color: "rgb(244, 245, 247)" }
+    : { bg: "rgb(244, 245, 247)", color: "rgb(18, 21, 28)" };
+  expect(report.bodyBg, `${label}: body bg`).toBe(expected.bg);
+  expect(report.bodyColor, `${label}: body color`).toBe(expected.color);
+  expect(report.bodyFont).toContain("Archivo");
+  expect(report.footerBorder, `${label}: footer top border`).toBe("1px");
+  expect(report.footerBg, `${label}: footer background`).toBe(theme === "dark" ? "rgb(14, 20, 27)" : "rgb(255, 255, 255)");
+  const viewportWidth = page.viewportSize().width;
+  const expectedFooterCols = viewportWidth <= 560 ? 1 : viewportWidth <= 760 ? 2 : 3;
+  expect(report.footerCols, `${label}: footer link columns`).toBe(expectedFooterCols);
+  expect(report.legalFont).toContain("IBM Plex Mono");
+  expect(report.legalSize).toBe("11.2px");
+  expect(report.logoWidth, `${label}: mark width`).toBeGreaterThanOrEqual(29);
+  expect(report.logoWidth, `${label}: mark width max`).toBeLessThanOrEqual(31);
+  expect(report.logoHeight, `${label}: mark height`).toBeGreaterThanOrEqual(29);
+  expect(report.logoHeight, `${label}: mark height max`).toBeLessThanOrEqual(31);
+  if (report.buttonRadius) expect(report.buttonRadius, `${label}: button radius`).toBe("4px");
+  if (report.copyRadius) expect(report.copyRadius, `${label}: copy radius`).toBe("4px");
+  if (report.cardRadius) {
+    expect(report.cardRadius, `${label}: card radius`).toBe("8px");
+    expect(report.cardShadow, `${label}: card shadow`).toBe("none");
+    expect(report.cardBorder, `${label}: card border`).toBe("1px");
+  }
+  if (report.verticalRadius) expect(report.verticalRadius, `${label}: vertical radius`).toBe("8px");
+  if (report.showcaseRadius) {
+    expect(report.showcaseRadius, `${label}: showcase radius`).toBe("6px");
+    expect(report.showcaseBorder, `${label}: showcase border`).toBe("1px");
+    expect(report.showcaseShadow, `${label}: showcase shadow`).toBe("none");
+  }
+  if (report.statusRadius) {
+    expect(report.statusRadius, `${label}: status stamp radius`).toBe("4px");
+    expect(report.statusBorder, `${label}: status stamp border`).toBe("1px");
+  }
+  for (const href of ["https://ftooling.dev/", "https://ftooling.dev/blog/"]) {
+    const link = report.headerLinks.find((item) => item.href === href);
+    expect(link, `${label}: header link ${href}`).toBeTruthy();
+    expect(link.target, `${label}: ${href} target`).toBe("_blank");
+    expect(link.rel ?? "", `${label}: ${href} rel`).toContain("noopener");
+    expect(link.rel ?? "", `${label}: ${href} rel`).toContain("noreferrer");
+  }
+}
+
+test("unified geometry, typography, links, and zero overflow across four viewports in dark and light themes", async ({ page }) => {
+  const tracker = trackPage(page);
+  for (const viewport of VIEWPORTS) {
+    await page.setViewportSize(viewport);
+    for (const theme of ["dark", "light"]) {
+      await page.goto(BASE, { waitUntil: "networkidle" });
+      await setTheme(page, theme);
+      const label = `landing ${viewport.width}x${viewport.height} ${theme}`;
+      await expectNoOverflow(page, label);
+      await expectHeaderGeometry(page, label, ".site-header");
+      await expectUnifiedChrome(page, label, theme);
+      const heroCols = await page.locator(".hero-grid").evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length);
+      expect(heroCols, `${label}: hero columns`).toBe(viewport.width <= 960 ? 1 : 2);
+      expect(await brokenImages(page), `${label}: broken images`).toEqual([]);
+
+      await page.goto(`${BASE}benchmarks`, { waitUntil: "networkidle" });
+      await setTheme(page, theme);
+      const docsLabel = `docs ${viewport.width}x${viewport.height} ${theme}`;
+      await expectNoOverflow(page, docsLabel);
+      await expectHeaderGeometry(page, docsLabel, ".VPNavBar");
+      await expectUnifiedChrome(page, docsLabel, theme);
+      expect(await brokenImages(page), `${docsLabel}: broken images`).toEqual([]);
+    }
+  }
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
+});
+
+test("showcase tabs support roving tabindex, keyboard navigation, copy, and replay without autoplay", async ({ page }) => {
+  const tracker = trackPage(page);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto(BASE, { waitUntil: "networkidle" });
+
+  const showcase = page.locator("[data-showcase]");
+  await expect(showcase).toBeVisible();
+  const tabs = showcase.locator("[role='tab']");
+  await expect(tabs).toHaveCount(4);
+  await expect(tabs.nth(0)).toContainText("Desktop");
+  await expect(tabs.nth(1)).toContainText("Swarm");
+  await expect(tabs.nth(2)).toContainText("TUI");
+  await expect(tabs.nth(3)).toContainText("Vertical Packs");
+  await expect(showcase).toHaveAttribute("data-product", "fcode");
+  const panel = showcase.locator("[role='tabpanel']");
+  await expect(panel).toHaveAttribute("id", "showcase-panel-desktop");
+  await expect(panel).toHaveAttribute("aria-labelledby", "showcase-tab-desktop");
+
+  const tabIndices = async () => tabs.evaluateAll((els) => els.map((el) => el.getAttribute("tabindex")));
+  expect(await tabIndices()).toEqual(["0", "-1", "-1", "-1"]);
+  await tabs.nth(0).focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(tabs.nth(1)).toHaveAttribute("aria-selected", "true");
+  await expect(tabs.nth(1)).toHaveAttribute("tabindex", "0");
+  await expect(tabs.nth(0)).toHaveAttribute("tabindex", "-1");
+  await expect(panel).toHaveAttribute("id", "showcase-panel-swarm");
+  expect(await page.evaluate(() => document.activeElement?.getAttribute("data-showcase-tab"))).toBe("swarm");
+  await page.keyboard.press("End");
+  await expect(tabs.nth(3)).toHaveAttribute("aria-selected", "true");
+  await expect(showcase).toHaveAttribute("data-product", "vertical-template");
+  await expect(panel).toHaveAttribute("id", "showcase-panel-verticals");
+  await page.keyboard.press("Home");
+  await expect(tabs.nth(0)).toHaveAttribute("aria-selected", "true");
+  await expect(showcase).toHaveAttribute("data-product", "fcode");
+  await page.keyboard.press("ArrowLeft");
+  await expect(tabs.nth(3)).toHaveAttribute("aria-selected", "true");
+  expect(await tabIndices()).toEqual(["-1", "-1", "-1", "0"]);
+
+  // Copy the active command set and announce the state.
+  await tabs.nth(0).click();
+  await expect(panel).toHaveAttribute("id", "showcase-panel-desktop");
+  const copyButton = showcase.locator(".showcase-copy");
+  await copyButton.click();
+  await expect(copyButton).toContainText("Copied");
+  await expect(copyButton).toHaveClass(/is-copied/);
+  const copiedText = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copiedText).toContain("fcode --version");
+  expect(copiedText).toContain("/notes");
+  await expect(showcase.locator("[role='status']")).toContainText("Copied");
+
+  // Step copy copies the single command.
+  const firstStepCopy = showcase.locator(".showcase-step-copy").first();
+  await firstStepCopy.click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("fcode --version");
+
+  // No autoplay on load: all steps stay visible without interaction.
+  await page.waitForTimeout(1100);
+  await expect(showcase.locator(".showcase-term-body")).toHaveAttribute("data-visible-steps", "3");
+
+  // Replay reveals steps one by one after explicit activation.
+  await showcase.locator(".showcase-replay").click();
+  await expect(showcase.locator(".showcase-term-body")).toHaveAttribute("data-visible-steps", "1");
+  await expect(showcase.locator(".showcase-step").first()).toBeVisible();
+  await expect.poll(async () => Number(await showcase.locator(".showcase-term-body").getAttribute("data-visible-steps")), { timeout: 4000 }).toBe(3);
+  await expect(showcase.locator(".showcase-replay")).toContainText("Replay");
+
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
+});
+
+test("showcase honors prefers-reduced-motion with instant replay and no transitions", async ({ page }) => {
+  const tracker = trackPage(page);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto(BASE, { waitUntil: "networkidle" });
+  const showcase = page.locator("[data-showcase]");
+  await expect(showcase.locator(".showcase-term-body")).toHaveAttribute("data-visible-steps", "3");
+  await showcase.locator(".showcase-replay").click();
+  await expect(showcase.locator(".showcase-term-body")).toHaveAttribute("data-visible-steps", "3");
+  await expect(showcase.locator(".showcase-step")).toHaveCount(3);
+  const motion = await page.evaluate(() => {
+    const tab = document.querySelector(".showcase-tab");
+    const wordmark = document.querySelector(".wordmark-face");
+    return {
+      scroll: getComputedStyle(document.documentElement).scrollBehavior,
+      tabTransition: tab ? getComputedStyle(tab).transitionDuration : "",
+      wordmarkTransition: wordmark ? getComputedStyle(wordmark).transitionDuration : "",
+    };
+  });
+  expect(motion.scroll).toBe("auto");
+  expect(motion.tabTransition === "0s" || motion.tabTransition === "0s, 0s, 0s").toBeTruthy();
+  expect(motion.wordmarkTransition === "0s" || motion.wordmarkTransition === "0s, 0s").toBeTruthy();
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
+});
+
+test("docs navbar, wordmark reveal, brand tokens, theme toggle, and v1.0.6 freshness", async ({ page, request }) => {
   const tracker = trackPage(page);
   await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
-  const wordmark = page.locator(".brand-wordmark");
+
+  // Wordmark on docs: resting fcode, hover/focus reveals f*ckcode with zero shift.
+  const wordmark = page.locator(".VPNavBarTitle .brand-wordmark");
   await expect(wordmark).toBeVisible();
   await expect(wordmark).toHaveAttribute("aria-label", "fcode");
   await expect(wordmark.locator(".wordmark-formal")).toHaveText("fcode");
   await expect(wordmark.locator(".wordmark-playful")).toHaveText("f*ckcode");
   expect(await page.content()).not.toContain("f*ccode");
-  expect(await page.locator("body").innerText()).not.toContain("f*ccode");
-
-  // The navbar title anchor owns navigation to /fcode/.
   const titleLink = page.locator(".VPNavBarTitle .title");
   await expect(titleLink).toHaveAttribute("href", /\/fcode\/$/);
-
   const beforeBox = await wordmark.boundingBox();
   const beforeScroll = await page.evaluate(() => document.documentElement.scrollWidth);
   await wordmark.hover();
@@ -68,32 +359,21 @@ test("brand wordmark rests on fcode, reveals f*ckcode with zero layout shift and
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(beforeScroll);
   await expectNoOverflow(page, "wordmark reveal");
 
-  await page.mouse.move(0, 0);
-  await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
-  for (let i = 0; i < 12; i += 1) {
-    await page.keyboard.press("Tab");
-    if (await page.evaluate(() => document.activeElement?.classList.contains("title"))) break;
-  }
-  expect(await page.evaluate(() => document.activeElement?.classList.contains("title"))).toBe(true);
-  await expect(wordmark.locator(".wordmark-playful")).toHaveCSS("opacity", "1");
-  const focusBox = await wordmark.boundingBox();
-  expect(Math.abs((focusBox?.width ?? 0) - (beforeBox?.width ?? 0))).toBeLessThanOrEqual(0.5);
-
-  await titleLink.click();
-  await expect(page).toHaveURL(/^http:\/\/127\.0\.0\.1:4174\/fcode\/$/);
-  expect(tracker.errors, "console errors").toEqual([]);
-  expect(tracker.badResponses, "HTTP failures").toEqual([]);
-});
-
-test("navbar links back to ftooling.dev and docs render canonical brand tokens and v1.0.6", async ({ page, request }) => {
-  const tracker = trackPage(page);
+  // Landing wordmark reveal too.
   await page.goto(BASE, { waitUntil: "networkidle" });
-  const backlink = page.locator(".VPNavBar a[href='https://ftooling.dev'], .VPNavBar a[href='https://ftooling.dev/']");
-  await expect(backlink).toBeVisible();
-  await expect(backlink).toContainText("ftooling.dev");
-  await expect(page.locator(".VPNavBarMenuLink", { hasText: "v1.0.6" })).toBeVisible();
-  await expect(page.locator("html")).toHaveClass(/dark/);
+  const homeWordmark = page.locator(".site-header .brand-wordmark");
+  await expect(homeWordmark).toBeVisible();
+  await expect(homeWordmark.locator(".wordmark-formal")).toHaveText("fcode");
+  await expect(homeWordmark.locator(".wordmark-playful")).toHaveText("f*ckcode");
+  const homeBefore = await homeWordmark.boundingBox();
+  await homeWordmark.hover();
+  await expect(homeWordmark.locator(".wordmark-playful")).toHaveCSS("opacity", "1");
+  const homeHover = await homeWordmark.boundingBox();
+  expect(Math.abs((homeHover?.width ?? 0) - (homeBefore?.width ?? 0))).toBeLessThanOrEqual(0.5);
 
+  // Brand tokens and typography on docs.
+  await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
+  await expect(page.locator("html")).toHaveClass(/dark/);
   const brandTokens = await page.evaluate(async () => {
     const css = [...document.styleSheets]
       .flatMap((sheet) => {
@@ -105,7 +385,6 @@ test("navbar links back to ftooling.dev and docs render canonical brand tokens a
       })
       .join("\n")
       .toLowerCase();
-    const backlink = document.querySelector(".VPNavBar a[href^='https://ftooling.dev']");
     const logo = document.querySelector(".VPNavBarTitle .logo");
     await document.fonts.ready;
     const archivo = await document.fonts.load('16px "Archivo"', "fcode");
@@ -115,10 +394,12 @@ test("navbar links back to ftooling.dev and docs render canonical brand tokens a
       bodyFont: getComputedStyle(document.body).fontFamily,
       bg: getComputedStyle(document.body).backgroundColor,
       color: getComputedStyle(document.body).color,
-      backlinkInk: backlink ? getComputedStyle(backlink).color : "",
       logoSrc: logo ? logo.getAttribute("src") || "" : "",
+      logoWidth: logo?.getBoundingClientRect().width ?? 0,
       archivoLoaded: archivo.length,
       plexLoaded: plex.length,
+      appearanceTarget: document.querySelector(".VPNavBarAppearance")?.getBoundingClientRect().width ?? 0,
+      socialTarget: document.querySelector(".VPNavBar .VPSocialLink")?.getBoundingClientRect().width ?? 0,
     };
   });
   expect(brandTokens.css).not.toContain("#58c4dc");
@@ -130,10 +411,13 @@ test("navbar links back to ftooling.dev and docs render canonical brand tokens a
   expect(brandTokens.bodyFont).toContain("Archivo");
   expect(brandTokens.bg).toBe("rgb(9, 13, 18)");
   expect(brandTokens.color).toBe("rgb(244, 245, 247)");
-  expect(brandTokens.backlinkInk).toBe("rgb(255, 107, 112)");
   expect(brandTokens.logoSrc).toContain("/fcode/fcode-mark-on-dark.svg");
+  expect(brandTokens.logoWidth).toBeGreaterThanOrEqual(29);
+  expect(brandTokens.logoWidth).toBeLessThanOrEqual(31);
   expect(brandTokens.archivoLoaded).toBeGreaterThan(0);
   expect(brandTokens.plexLoaded).toBeGreaterThan(0);
+  expect(brandTokens.appearanceTarget).toBeGreaterThanOrEqual(44);
+  expect(brandTokens.socialTarget).toBeGreaterThanOrEqual(44);
 
   const mascot = await request.get(`${BASE}fcode-mascot.svg`);
   expect(mascot.status()).toBeLessThan(400);
@@ -141,31 +425,29 @@ test("navbar links back to ftooling.dev and docs render canonical brand tokens a
 
   await page.locator(".VPSwitchAppearance").click();
   await expect(page.locator("html")).not.toHaveClass(/dark/);
-  const lightTokens = await page.evaluate(() => {
-    const backlink = document.querySelector(".VPNavBar a[href^='https://ftooling.dev']");
-    return {
-      bg: getComputedStyle(document.body).backgroundColor,
-      color: getComputedStyle(document.body).color,
-      backlinkInk: backlink ? getComputedStyle(backlink).color : "",
-    };
-  });
+  const lightTokens = await page.evaluate(() => ({
+    bg: getComputedStyle(document.body).backgroundColor,
+    color: getComputedStyle(document.body).color,
+  }));
   expect(lightTokens.bg).toBe("rgb(244, 245, 247)");
   expect(lightTokens.color).toBe("rgb(18, 21, 28)");
-  expect(lightTokens.backlinkInk).toBe("rgb(196, 43, 51)");
 
-  for (const path of ["", "getting-started", "standards"]) {
+  for (const path of ["", "getting-started", "standards", "benchmarks", "extensions", "swarm"]) {
     await page.goto(path ? `${BASE}${path}` : BASE, { waitUntil: "networkidle" });
-    await expect(page.locator("body")).toContainText("v1.0.6");
+    const bodyText = await page.locator("body").innerText();
+    expect(bodyText, `${path || "home"} contains v1.0.6`).toContain("v1.0.6");
+    expect(bodyText, `${path || "home"} contains stale v1.0.5`).not.toMatch(/\bv?1\.0\.5\b/);
+    expect(await brokenImages(page), `${path || "home"} broken images`).toEqual([]);
   }
-  await expect(page.locator("h1").first()).toContainText("Open Standards");
   expect(tracker.errors, "console errors").toEqual([]);
   expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
-test("search opens, returns results, and navigates to mcp and benchmark pages", async ({ page }) => {
+test("search opens from docs, returns results, and navigates to mcp and benchmark pages", async ({ page }) => {
   const tracker = trackPage(page);
-  await page.goto(BASE, { waitUntil: "networkidle" });
-  await expectNoOverflow(page, "home desktop");
+  await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
+  await expectNoOverflow(page, "getting-started desktop");
 
   await page.locator(".VPNavBarSearchButton").click();
   const input = page.locator("#localsearch-input");
@@ -191,11 +473,12 @@ test("search opens, returns results, and navigates to mcp and benchmark pages", 
 
   expect(tracker.errors, "console errors").toEqual([]);
   expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
   expect(await brokenImages(page), "broken images").toEqual([]);
   await expectNoOverflow(page, "benchmarks desktop");
 });
 
-test("theme toggle, code copy, nav/sidebar navigation, and mobile drawer work", async ({ page }) => {
+test("theme toggle, code copy, nav/sidebar navigation, and mobile menus work", async ({ page }) => {
   const tracker = trackPage(page);
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
@@ -224,13 +507,33 @@ test("theme toggle, code copy, nav/sidebar navigation, and mobile drawer work", 
 
   expect(tracker.errors, "console errors").toEqual([]);
   expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
   expect(await brokenImages(page), "broken images").toEqual([]);
 
+  // Mobile landing menu: 44px toggle, scroll lock, Escape close.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(BASE, { waitUntil: "networkidle" });
   await expectNoOverflow(page, "home mobile");
+  const homeMenu = page.locator(".site-header .menu-toggle");
+  const menuBox = await homeMenu.boundingBox();
+  expect(menuBox?.width ?? 0).toBeGreaterThanOrEqual(44);
+  expect(menuBox?.height ?? 0).toBeGreaterThanOrEqual(44);
+  await homeMenu.click();
+  await expect(page.locator(".site-header .mobile-panel")).toBeVisible();
+  expect(await page.evaluate(() => document.body.classList.contains("menu-open"))).toBe(true);
+  await expectNoOverflow(page, "home mobile menu open");
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".site-header .mobile-panel")).toBeHidden();
+  expect(await page.evaluate(() => document.body.classList.contains("menu-open"))).toBe(false);
+
+  // Mobile docs drawer.
+  await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
+  await expectNoOverflow(page, "getting-started mobile");
   const hamburger = page.locator(".VPNavBarHamburger");
   await expect(hamburger).toBeVisible();
+  const burgerBox = await hamburger.boundingBox();
+  expect(burgerBox?.width ?? 0).toBeGreaterThanOrEqual(44);
+  expect(burgerBox?.height ?? 0).toBeGreaterThanOrEqual(44);
   await hamburger.click();
   const screen = page.locator(".VPNavScreen");
   await expect(screen).toBeVisible();
@@ -246,9 +549,10 @@ test("theme toggle, code copy, nav/sidebar navigation, and mobile drawer work", 
   await expectNoOverflow(page, "mobile getting-started");
   expect(tracker.errors, "console errors").toEqual([]);
   expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
-test("all internal links, images, and page resources resolve without errors", async ({ page, request }) => {
+test("all internal links, images, demo captures, and page resources resolve without errors", async ({ page, request }) => {
   const tracker = trackPage(page);
   const pages = [
     "",
@@ -264,6 +568,7 @@ test("all internal links, images, and page resources resolve without errors", as
     "standards",
     "harness-bridges",
     "contributing",
+    "privacy",
   ];
   const seenLinks = new Set();
   const seenAssets = new Set();
@@ -272,6 +577,7 @@ test("all internal links, images, and page resources resolve without errors", as
     const response = await request.get(url);
     expect(response.status(), `${url} status`).toBeLessThan(400);
     const html = await response.text();
+    expect(html, `${url} stale v1.0.5 marker`).not.toMatch(/\bv?1\.0\.5\b/);
     for (const match of html.matchAll(/(?:href|src)="([^"]+)"/g)) {
       const value = match[1];
       if (!value || value.startsWith("#") || value.startsWith("data:") || value.startsWith("mailto:")) continue;
@@ -291,6 +597,14 @@ test("all internal links, images, and page resources resolve without errors", as
     await page.goto(url, { waitUntil: "networkidle" });
     expect(await brokenImages(page), `${url} broken images`).toEqual([]);
     await expectNoOverflow(page, `${url} desktop`);
+    const text = await page.locator("body").innerText();
+    expect(text, `${url} stale v1.0.5 text`).not.toMatch(/\bv?1\.0\.5\b/);
+  }
+  for (const file of DEMO_FILES) {
+    const asset = `${BASE}demo/${file}`;
+    const response = await request.get(asset);
+    expect(response.status(), `demo capture ${file}`).toBeLessThan(400);
+    expect((await response.body()).byteLength, `demo capture ${file} bytes`).toBeGreaterThan(4096);
   }
   for (const link of seenLinks) {
     const response = await request.get(link);
@@ -302,4 +616,5 @@ test("all internal links, images, and page resources resolve without errors", as
   }
   expect(tracker.errors, "console errors").toEqual([]);
   expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });

@@ -38,6 +38,12 @@
   --ft-amber: #f59e0b;
   --ft-amber-ink: #fbb43b;
   --ft-amber-soft: rgba(245, 158, 11, 0.16);
+  --ft-slate: #64748b;
+  --ft-slate-ink: #94a3b8;
+  --ft-slate-soft: rgba(100, 116, 139, 0.18);
+  --ft-lime: #84cc16;
+  --ft-lime-ink: #a3e635;
+  --ft-lime-soft: rgba(132, 204, 22, 0.16);
 
   --ft-focus: #ff6b70;
   --ft-grid-line: rgba(244, 245, 247, 0.06);
@@ -95,8 +101,10 @@
   --ft-ease: cubic-bezier(0.2, 0, 0, 1);
 }
 
+/* VitePress renders its light theme by removing .dark instead of setting .light. */
 .light,
-[data-theme="light"] {
+[data-theme="light"],
+html:not(.dark) {
   color-scheme: light;
 
   /* Bone Light surfaces */
@@ -126,6 +134,12 @@
   --ft-amber: #f59e0b;
   --ft-amber-ink: #b45309;
   --ft-amber-soft: rgba(180, 83, 9, 0.12);
+  --ft-slate: #64748b;
+  --ft-slate-ink: #475569;
+  --ft-slate-soft: rgba(71, 85, 105, 0.12);
+  --ft-lime: #84cc16;
+  --ft-lime-ink: #4d7c0f;
+  --ft-lime-soft: rgba(77, 124, 15, 0.12);
 
   --ft-focus: #c42b33;
   --ft-grid-line: rgba(18, 21, 28, 0.08);
@@ -159,5 +173,21 @@
   --ft-product: var(--ft-amber);
   --ft-product-ink: var(--ft-amber-ink);
   --ft-product-soft: var(--ft-amber-soft);
+  --ft-product-contrast: #0b0e14;
+}
+
+[data-product="vertical-template"],
+.ft-product-vertical-template {
+  --ft-product: var(--ft-slate);
+  --ft-product-ink: var(--ft-slate-ink);
+  --ft-product-soft: var(--ft-slate-soft);
+  --ft-product-contrast: #0b0e14;
+}
+
+[data-product="freverse"],
+.ft-product-freverse {
+  --ft-product: var(--ft-lime);
+  --ft-product-ink: var(--ft-lime-ink);
+  --ft-product-soft: var(--ft-lime-soft);
   --ft-product-contrast: #0b0e14;
 }

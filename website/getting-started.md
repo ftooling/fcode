@@ -32,11 +32,11 @@ Binary outputs:
 
 | Binary | Purpose |
 |---|---|
-| `target/release/fcode` | unified CLI (v1.0.5) |
-| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.5) |
-| `target/release/fcode-tui` | Ratatui client (v1.0.5) |
-| `target/release/fcode-mcp` | MCP server over stdio (v1.0.5) |
-| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.5) |
+| `target/release/fcode` | unified CLI (v1.0.6) |
+| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.6) |
+| `target/release/fcode-tui` | Ratatui client (v1.0.6) |
+| `target/release/fcode-mcp` | MCP server over stdio (v1.0.6) |
+| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.6) |
 
 To install the CLI and the daemon onto your `PATH` instead:
 

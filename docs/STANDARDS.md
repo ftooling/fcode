@@ -9,7 +9,7 @@ distinguishes shipped behavior from boundaries that intentionally fail closed.
 | Agent Client Protocol | ACP v1 and v2 | Shipped over stdio with cancellation and session lifecycle | `crates/fcode-acp` |
 | OpenTelemetry GenAI | `gen_ai.*` semantic conventions | Local SQLite `TelemetryStore` with `/usage`; OTLP export is opt-in and off by default; secrets and all configured provider keys are redacted | `crates/fcode-core/src/telemetry.rs` |
 | Cordis plugin DI | Capability-manifest plugin container | Shipped; plugins receive only declared, granted capabilities behind the tool/network/path gates | `crates/fcode-plugin` |
-| Hermes Harness-Bench | 7-task harness suite | `7/7 (100.0%)` in the v1.0.5 benchmark run | `crates/fcode-bench`, `benchmarks/harness-bench-v1.0.5.json` |
+| Hermes Harness-Bench | 7-task harness suite | `7/7 (100.0%)` in the v1.0.6 benchmark run | `crates/fcode-bench`, `benchmarks/harness-bench-v1.0.6.json` |
 | Date and time | `jiff` 1.x | Shipped for all timestamps; `chrono` is banned by `deny.toml` | workspace `Cargo.lock` |
 | Synchronized terminal output | DECSET 2026 | Shipped in every TUI frame, including the exit guard | `crates/fcode-tui` |
 | OpenAPI | 3.1 document | Served at `/openapi.json` with `utoipa` | `crates/fcode-daemon/src/http.rs` |
@@ -44,17 +44,17 @@ distinguishes shipped behavior from boundaries that intentionally fail closed.
 - Cordis plugins run with a capability manifest; the NL automation planner
   requires explicit approval and keeps `cwd` inside approved workspace roots.
 
-## Verified v1.0.5 baseline
+## Verified v1.0.6 baseline
 
-From `benchmarks/results.json` and `benchmarks/harness-bench-v1.0.5.json` (2026-12-22T17:35:56Z):
+From `benchmarks/results.json` and `benchmarks/harness-bench-v1.0.6.json` (2026-12-23T17:46:35Z):
 
 | Measurement | Result |
 |---|---|
-| `fcode --version` (Ubuntu, warm) | `1.29 ms` |
-| `fcode --help` (Ubuntu, warm) | `1.28 ms` |
-| `opencode --version` (Ubuntu, warm) | `107.24 ms` |
-| `fcode --version` (Windows, warm) | `15.69 ms` |
-| Edit throughput | `44,373 edits/s` |
-| MCP `DuplexStream` | `0.38 ms` |
-| Hybrid memory | `2.75 ms` |
+| `fcode --version` (Ubuntu, warm) | `1.27 ms` |
+| `fcode --help` (Ubuntu, warm) | `1.26 ms` |
+| `opencode --version` (Ubuntu, warm) | `105.09 ms` |
+| `fcode --version` (Windows, warm) | `30.92 ms` |
+| Edit throughput | `46,269 edits/s` |
+| MCP `DuplexStream` | `0.42 ms` |
+| Hybrid memory | `2.72 ms` |
 | Hermes Harness-Bench | `7/7 (100.0%)` |

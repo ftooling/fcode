@@ -37,8 +37,8 @@ cargo install --path crates/fcode-daemon --locked
 ```
 
 Prebuilt binaries, `SHA256SUMS.txt`, and the Windows NSIS installer ship on
-[ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) starting at
-`v1.0.5`: see [Getting Started](Getting-Started) for one-line PowerShell, curl,
+[ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) for
+`v1.0.6`: see [Getting Started](Getting-Started) for one-line PowerShell, curl,
 Homebrew, and Scoop commands.
 
 ## Which models can it reach?
@@ -134,13 +134,13 @@ disk.
 
 Four CoALA layers (`working`, `episodic`, `semantic`, `procedural`) over an
 append-only oplog, backed by FTS5 and sqlite-vec with reciprocal rank fusion.
-Hybrid queries measured at a 2.75 ms median over 1,000 events on the Ubuntu CI
+Hybrid queries measured at a 2.72 ms median over 1,000 events on the Ubuntu CI
 runner. See
 [Benchmarks and Standards](Benchmarks-and-Standards).
 
 ## How fast is it?
 
-On the dual-OS CI runners, `fcode --help` measured a 1.28 ms median on Ubuntu (15.57 ms on Windows), 200 atomic anchored edits took 4.51 ms (44,373 edits/s), and one MCP tool dispatch took 0.38 ms median. Binary footprint is **26.0 MB** vs **270.5 MB** for `opencode v2.6.4`; all installable CLI competitors were measured in the same CI job (see the tables). All with methodology attached; see [Benchmarks and Standards](Benchmarks-and-Standards).
+On the dual-OS CI runners, `fcode --help` measured a 1.26 ms median on Ubuntu (31.04 ms on Windows), 200 atomic anchored edits took 4.32 ms (46,269 edits/s), and one MCP tool dispatch took 0.42 ms median. Binary footprint is **26.6 MB** vs **270.5 MB** for `opencode v2.6.4`; all installable CLI competitors were measured in the same CI job (see the tables). All with methodology attached; see [Benchmarks and Standards](Benchmarks-and-Standards).
 
 ## Does it phone home?
 

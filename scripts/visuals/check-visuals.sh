@@ -27,7 +27,7 @@ check_png() {
   echo "VISUAL_OK: $file ${dims} ${colors} colors"
 }
 
-for name in desktop-dark desktop-light desktop-swarm desktop-automations desktop-mcp desktop-settings; do
+for name in desktop-dark desktop-light desktop-swarm desktop-automations desktop-mcp desktop-settings desktop-verticals desktop-notes; do
   check_png "$root_dir/desktop/${name}.png" 1440 900
 done
 check_png "$root_dir/tui/tui-welcome.png" 1200 720

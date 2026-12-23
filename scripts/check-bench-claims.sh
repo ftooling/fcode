@@ -7,7 +7,8 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 json="$root/benchmarks/results.json"
-harness_json="$root/benchmarks/harness-bench-v1.0.5.json"
+release="$(jq -r '.release' "$json")"
+harness_json="$root/benchmarks/harness-bench-v${release}.json"
 tables=(
   "$root/README.md"
   "$root/docs/BENCHMARKS.md"
@@ -19,7 +20,6 @@ tables=(
 all=("${tables[@]}")
 competitor_tools=(opencode claude codex gemini aider)
 
-release="$(jq -r '.release' "$json")"
 version="$(awk -F'"' '/^version = / {print $2; exit}' "$root/Cargo.toml")"
 if [ "$release" != "$version" ]; then
   # Benchmark evidence may come from an older release when a patch release does
@@ -206,8 +206,12 @@ for stale in \
   "2.26 ms" "151.90 ms" "27,891 edits/s" "146.47 ms" "27,343 edits/s" \
   "1.10 ms" "1.01 ms" "1.03 ms" "31.27 ms" "31.29 ms" "23.5 MB" "17.2 MB" \
   "13.6 MiB" "14.3 MiB" "57,201 edits/s" "33,720 edits/s" "0.33 ms" "2.18 ms" "4.63 ms" \
+  "1.29 ms" "1.28 ms" "15.69 ms" "15.57 ms" "15.46 ms" "15.65 ms" \
+  "44,373 edits/s" "32,881 edits/s" "0.38 ms" "2.75 ms" "5.32 ms" \
+  "2.14 ms" "1.54 ms" "4.51 ms" "6.08 ms" "34.45 ms" "1.34 ms" \
+  "26.0 MB" "19.5 MB" "14.7 MiB" "15.2 MiB" \
   "results-v1.4.0.json" "results-v1.3.0.json" "results-v1.0.0.json" \
-  "harness-bench-v1.4.0.json" "harness-bench-v1.0.0.json" \
+  "harness-bench-v1.4.0.json" "harness-bench-v1.0.5.json" "harness-bench-v1.0.0.json" \
   "Ryzen" "3550H" "Radeon Vega" "EPYC" "AMD EPYC"; do
   expect_none "$stale"
 done
@@ -219,7 +223,7 @@ fi
 if grep -rnE 'benchmarks/(results|harness-bench)-v1\.[0-9]+\.[0-9]+\.json' \
   "$root/README.md" "$root/CONTRIBUTING.md" "$root/docs" "$root/website" \
   --include='*.md' --include='*.txt' \
-  | grep -vF 'harness-bench-v1.0.5.json' >&2; then
+  | grep -vF "harness-bench-v${release}.json" >&2; then
   echo "BENCH_DRIFT: stale benchmark JSON reference found in markdown" >&2
   fail=1
 fi

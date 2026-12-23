@@ -10,7 +10,7 @@
 <p align="center"><strong>Native Rust coding-agent harness: CLI, Ratatui TUI, Tauri v2 Desktop, MCP, ACP, and multi-agent /swarm on one event-sourced engine.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/ftooling/fcode/releases/tag/v1.0.6"><img alt="Release v1.0.5" src="https://img.shields.io/badge/release-v1.0.6-e5484d.svg" /></a>
+  <a href="https://github.com/ftooling/fcode/releases/tag/v1.0.6"><img alt="Release v1.0.6" src="https://img.shields.io/badge/release-v1.0.6-e5484d.svg" /></a>
   <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7dd3a8.svg" /></a>
   <a href="https://www.rust-lang.org/"><img alt="Rust 1.90+" src="https://img.shields.io/badge/Rust-1.90+-d97757.svg" /></a>
   <a href="docs/STANDARDS.md"><img alt="MCP 2026-07-28" src="https://img.shields.io/badge/MCP-2026--07--28-b48ead.svg" /></a>
@@ -27,12 +27,12 @@
 
 Most coding agents wrap a Node.js or Python loop around shell calls and keep separate UI histories. `fcode` compiles into one native Rust workspace: a single daemon owns the append-only SQLite journal, and the CLI, Ratatui TUI, Tauri v2 Desktop app, ACP editor clients, and MCP servers stay in sync against that journal.
 
-- **No Python, Node, or Electron:** `fcode --version` starts in **1.29 ms** warm (**1.33 ms** cold, **4.2 MiB** peak RSS), and the idle daemon sits at **14.7 MiB**.
-- **Edits fail closed on drift:** Every file write uses `LINE#HASH` anchors (`44,373 edits/s`) with automatic checkpoints before mutation.
+- **No Python, Node, or Electron:** `fcode --version` starts in **1.27 ms** warm (**1.33 ms** cold, **4.1 MiB** peak RSS), and the idle daemon sits at **15.1 MiB**.
+- **Edits fail closed on drift:** Every file write uses `LINE#HASH` anchors (`46,269 edits/s`) with automatic checkpoints before mutation.
 - **Zero-config launch, 330 providers:** Pick up existing env keys or local servers automatically (`Ollama`, `LM Studio`, `llama.cpp`, `vLLM`), or connect via the two-step searchable `/connect` catalog across OpenAI, Anthropic, Google Gemini, Google Vertex AI (ADC, no API key), OpenRouter, and custom gateways. Unsupported wire dialects are visibly marked unavailable instead of failing silently.
 - **Built-in `/swarm` coordination:** An orchestrator, planner, cross-family critic, and git worktree workers run as real engine sessions with logical file locks and critic veto.
-- **v1.0.6 vertical substrate and resilience:** declarative v2 plugin vertical packs (`[vertical]`, `[[modes]]`, `[[ui_panels]]`) rendered safely in Desktop/TUI, native per-session notes (`fcode notes`, `/note`, Desktop Notes inspector), detached daemon turns surviving client disconnects, workspace-wide canonical repo mutation locks, and Windows Job Object child-tree teardown.
-- **Desktop and TUI parity:** 6 zero-credential internal MCP presets (`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`, `fcode-diagnostics`, `fcode-docs`), plus a v1.0.5 per-session external MCP client over stdio, Streamable HTTP, and SSE with ephemeral `mcp_servers`, static `mcp.json`, namespaced tools, timeouts, and teardown. Headless ACP/daemon hooks add runtime modes, per-session system prompt append, `max_steps`, model `#variant` selection, and structured tool/usage events. Shell commands route over real WSL and SSH sessions; clipboard images paste straight into multimodal models; providers can be imported or deleted through shared daemon APIs; EN/TR UI locales and 9 themes ship throughout.
+- **v1.0.6 vertical substrate and resilience:** declarative v2 plugin vertical packs (`[vertical]`, `[[modes]]`, `[[ui_panels]]`) rendered safely in Desktop/TUI, MCP bridge session `cwd` inheritance, native per-session notes (`fcode notes`, `/note`, Desktop Notes inspector), detached daemon turns surviving client disconnects, workspace-wide canonical repo mutation locks, and Windows Job Object child-tree teardown.
+- **Desktop and TUI parity:** 6 zero-credential internal MCP presets (`fcode-filesystem`, `fcode-git`, `fcode-memory`, `fcode-web`, `fcode-diagnostics`, `fcode-docs`), plus a per-session external MCP client over stdio, Streamable HTTP, and SSE with ephemeral `mcp_servers`, static `mcp.json`, namespaced tools, timeouts, and teardown. Headless ACP/daemon hooks add runtime modes, per-session system prompt append, `max_steps`, model `#variant` selection, and structured tool/usage events. Shell commands route over real WSL and SSH sessions; clipboard images paste straight into multimodal models; providers can be imported or deleted through shared daemon APIs; EN/TR UI locales and 9 themes ship throughout.
 
 ## About the name
 
@@ -78,27 +78,27 @@ fcode run "..."      # single-shot headless run
 |---|---|---|
 | ![Desktop dark](assets/demo/desktop-dark.png) | ![Desktop light](assets/demo/desktop-light.png) | ![Ratatui TUI](assets/demo/tui-welcome.png) |
 
-## Benchmarks (`v1.0.5` evidence)
+## Benchmarks (`v1.0.6` evidence)
 
-Benchmark evidence was recorded on v1.0.5. Measured on GitHub-hosted standard CI runners (`ubuntu-latest` and
+Benchmark evidence was recorded on v1.0.6. Measured on GitHub-hosted standard CI runners (`ubuntu-latest` and
 `windows-latest`) against all installable CLI competitors in the same job
-([run 51123349979](https://github.com/ftooling/fcode/actions/runs/51123349979),
+([run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809),
 [benchmarks/results.json](benchmarks/results.json)):
 
 | Tool | Ubuntu `--version` warm | Windows `--version` warm | Ubuntu peak RSS | Cold `--version` (Ubuntu) | Binary (Ubuntu / Windows) |
 |---|---:|---:|---:|---:|---:|
-| `fcode` | 1.29 ms | 15.69 ms | 4.2 MiB | 1.33 ms | 26.0 MB / 19.5 MB |
-| `opencode` | 107.24 ms | 111.40 ms | 89.1 MiB | 99.60 ms | 270.5 MB / 272.6 MB |
-| `claude` | 11.70 ms | 31.37 ms | 40.7 MiB | 11.71 ms | 326.4 MB / 328.4 MB |
-| `codex` | 41.83 ms | 82.84 ms | 49.7 MiB | 41.83 ms | 0.0 MB / 0.0 MB |
-| `gemini` | 1647.17 ms | 1524.46 ms | 213.7 MiB | 1676.78 ms | 0.0 MB / 0.0 MB |
-| `aider` | 799.46 ms | 901.90 ms | 75.9 MiB | 829.89 ms | 0.0 MB / 0.1 MB |
+| `fcode` | 1.27 ms | 30.92 ms | 4.1 MiB | 1.33 ms | 26.6 MB / 19.8 MB |
+| `opencode` | 105.09 ms | 174.26 ms | 89.1 MiB | 103.21 ms | 270.5 MB / 272.6 MB |
+| `claude` | 11.66 ms | 47.24 ms | 40.8 MiB | 11.46 ms | 326.4 MB / 328.5 MB |
+| `codex` | 42.10 ms | 110.67 ms | 49.7 MiB | 42.40 ms | 0.0 MB / 0.0 MB |
+| `gemini` | 1665.54 ms | 2424.75 ms | 213.6 MiB | 1661.34 ms | 0.0 MB / 0.0 MB |
+| `aider` | 823.50 ms | 1202.65 ms | 75.8 MiB | 838.40 ms | 0.0 MB / 0.1 MB |
 
-Internal engine metrics (`benchmarks/results.json` & `benchmarks/harness-bench-v1.0.5.json`): daemon idle **14.7 MiB** (10 sessions **15.2 MiB**), `LINE#HASH` **44,373 edits/s**, in-process MCP dispatch **0.38 ms** median, CoALA hybrid memory **2.75 ms** median (1,000 events), Hermes Harness-Bench **7/7 (100.0%)** in `5.32 ms`. `0.0 MB` means a thin npm or launcher shim rather than a standalone native binary (the runtime is in the installed package tree, shown in the full footprint table). Full methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Internal engine metrics (`benchmarks/results.json` & `benchmarks/harness-bench-v1.0.6.json`): daemon idle **15.1 MiB** (10 sessions **16.1 MiB**), `LINE#HASH` **46,269 edits/s**, in-process MCP dispatch **0.42 ms** median, CoALA hybrid memory **2.72 ms** median (1,000 events), Hermes Harness-Bench **7/7 (100.0%)** in `5.03 ms`. `0.0 MB` means a thin npm or launcher shim rather than a standalone native binary (the runtime is in the installed package tree, shown in the full footprint table). Full methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## How fcode compares
 
-Comparison notes checked against upstream docs on 2026-12-22; measured CLI versions are the v1.0.5 run above.
+Comparison notes checked against upstream docs on 2026-12-23; measured CLI versions are the v1.0.6 run above.
 
 | Tool | Runtime | Surfaces | Providers | Edits & Multi-agent | Protocols |
 |---|---|---|---|---|---|
