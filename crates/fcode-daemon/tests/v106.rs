@@ -919,6 +919,11 @@ args = ["--preset", "fcode-filesystem"]
     }
     let path_env = std::env::join_paths(path_entries).expect("PATH");
 
+    let socket_path = if cfg!(windows) {
+        PathBuf::from(format!(r"\\.\pipe\fcode-v106-cwd-{}", std::process::id()))
+    } else {
+        data_dir.join("ipc").join("fcode.sock")
+    };
     let port = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
         listener.local_addr().expect("addr").port()
@@ -932,7 +937,7 @@ args = ["--preset", "fcode-filesystem"]
             .arg("--http")
             .arg(format!("127.0.0.1:{port}"))
             .arg("--socket")
-            .arg(data_dir.join("ipc").join("fcode.sock"))
+            .arg(&socket_path)
             .env("FCODE_DATA_DIR", &data_dir)
             .env("FCODE_CONFIG_DIR", &config_dir)
             .env("PATH", &path_env)
@@ -951,11 +956,17 @@ args = ["--preset", "fcode-filesystem"]
             .expect("spawn daemon"),
     );
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(2))
         .build()
         .expect("client");
     let mut healthy = false;
     for _ in 0..300 {
+        if let Ok(Some(status)) = daemon.0.try_wait() {
+            panic!(
+                "daemon exited early with {status}: {}",
+                std::fs::read_to_string(data_dir.join("daemon.err")).unwrap_or_default()
+            );
+        }
         if let Ok(response) = client.get(format!("{base}/healthz")).send().await
             && response.status().is_success()
         {
