@@ -224,7 +224,7 @@ export async function runVerticalPanelAction(command: string, args: string[] = [
   try {
     const res = await apiPost<Json>("/api/v1/commands/run", {
       command: trimmed,
-      args,
+      args: args.map((value) => String(value)),
       cwd: state.cwd,
     });
     const output = String((res as any).output ?? "").trim();

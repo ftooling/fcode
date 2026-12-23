@@ -425,6 +425,7 @@ fn convert_mcp_servers(servers: Vec<McpServer>) -> Result<Vec<McpServerConfig>> 
                     transport: "stdio".to_string(),
                     command: stdio.command.to_string_lossy().to_string(),
                     args: stdio.args,
+                    cwd: None,
                     env: stdio
                         .env
                         .into_iter()
@@ -443,6 +444,7 @@ fn convert_mcp_servers(servers: Vec<McpServer>) -> Result<Vec<McpServerConfig>> 
                 transport: "streamable_http".to_string(),
                 command: String::new(),
                 args: Vec::new(),
+                cwd: None,
                 env: BTreeMap::new(),
                 url: Some(http.url),
                 headers: http
@@ -460,6 +462,7 @@ fn convert_mcp_servers(servers: Vec<McpServer>) -> Result<Vec<McpServerConfig>> 
                 transport: "sse".to_string(),
                 command: String::new(),
                 args: Vec::new(),
+                cwd: None,
                 env: BTreeMap::new(),
                 url: Some(sse.url),
                 headers: sse

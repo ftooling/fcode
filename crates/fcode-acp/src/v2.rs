@@ -525,6 +525,7 @@ fn convert_mcp_servers(servers: Vec<McpServer>) -> Result<Vec<McpServerConfig>> 
                         .filter_map(Value::as_str)
                         .map(str::to_string)
                         .collect(),
+                    cwd: None,
                     env: map("env"),
                     url: None,
                     headers: BTreeMap::new(),
@@ -543,6 +544,7 @@ fn convert_mcp_servers(servers: Vec<McpServer>) -> Result<Vec<McpServerConfig>> 
                 },
                 command: String::new(),
                 args: Vec::new(),
+                cwd: None,
                 env: BTreeMap::new(),
                 url: value["url"].as_str().map(str::to_string),
                 headers: map("headers"),

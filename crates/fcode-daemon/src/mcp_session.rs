@@ -605,6 +605,7 @@ pub fn load_static_mcp_configs(path: &Path) -> Vec<McpServerConfig> {
             transport,
             command,
             args,
+            cwd: entry["cwd"].as_str().map(str::to_string),
             env,
             url,
             headers,
@@ -677,11 +678,12 @@ mod tests {
     fn static_config_skips_disabled_and_parses_legacy_command() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mcp.json");
+        let cwd = dir.path().to_string_lossy().to_string();
         std::fs::write(
             &path,
             json!({"servers": [
                 {"name": "disabled", "command": "x", "enabled": false},
-                {"name": "legacy", "command": "fcode-mcp --preset git", "enabled": true},
+                {"name": "legacy", "command": "fcode-mcp --preset git", "cwd": cwd, "enabled": true},
                 {"name": "http", "transport": "streamable_http", "url": "http://127.0.0.1:9/mcp", "enabled": true}
             ]})
             .to_string(),
@@ -691,6 +693,7 @@ mod tests {
         assert_eq!(configs.len(), 2);
         assert_eq!(configs[0].command, "fcode-mcp");
         assert_eq!(configs[0].args, vec!["--preset", "git"]);
+        assert_eq!(configs[0].cwd.as_deref(), Some(cwd.as_str()));
         assert_eq!(configs[1].transport, "streamable_http");
     }
 }

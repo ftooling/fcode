@@ -1284,6 +1284,7 @@ Example mcp.json:
       {
         "name": "my-server",
         "command": "npx -y @modelcontextprotocol/server-example",
+        "cwd": "/absolute/path/to/project", // optional stdio working directory
         "scope": "global",        // "global" or "project"
         "project": null,           // absolute project path when scope is "project"
         "enabled": true

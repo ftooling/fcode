@@ -403,6 +403,8 @@ Daemon endpoints:
 - `POST /api/v1/sessions/{id}/vertical` accepts `vertical`, `mode`,
   `slash_command`, or `clear`. Activation injects validated prompt fragments,
   applies the mode permission profile, and attaches declared MCP bridges.
+- Vertical MCP bridges inherit the canonical session workspace `cwd`; workspaces
+  resolving inside the fcode config or data directories are rejected.
 - `POST /api/v1/sessions` accepts optional `vertical` and `mode` fields.
 
 See `examples/plugins/example-vertical` and ADR 0017.

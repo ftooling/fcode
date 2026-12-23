@@ -50,11 +50,12 @@ intent and return bounded JSON; the host owns every pixel and control.
    `POST /api/v1/sessions/{id}/vertical` (also accepted as `vertical`/`mode`
    fields on `POST /api/v1/sessions`). Activation injects validated vertical
    and mode prompt fragments into the existing session system prompt append,
-   attaches declared MCP bridges through the existing per-session MCP registry,
-   and applies the mode permission profile. Sandbox, path, SSRF, and tool
-   allowlist boundaries are unchanged. A mode permission profile may not exceed
-   the session's explicit `runtime_mode` ceiling, and untrusted MCP panel
-   sources stay blocked in approval-required sessions.
+   attaches declared MCP bridges through the existing per-session MCP registry
+   with the canonical session workspace `cwd` (rejecting fcode config and data
+   directories), and applies the mode permission profile. Sandbox, path, SSRF,
+   and tool allowlist boundaries are unchanged. A mode permission profile may
+   not exceed the session's explicit `runtime_mode` ceiling, and untrusted MCP
+   panel sources stay blocked in approval-required sessions.
 4. Desktop renders active vertical slots in the top bar, inspector, sidebar and
    chat workbench strip from escaped templates; TUI renders an active vertical
    badge in the header, exposes vertical modes as slash commands, and renders

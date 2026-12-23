@@ -157,6 +157,17 @@ fn validate_mcp_raw(content: &str) -> Result<(), String> {
         }
         validate_string_map(item, "headers")?;
         validate_string_map(item, "env")?;
+        if let Some(cwd) = item.get("cwd") {
+            let cwd = cwd
+                .as_str()
+                .ok_or_else(|| "mcp server `cwd` must be a string".to_string())?;
+            if cwd.trim().is_empty() || cwd.chars().any(char::is_control) {
+                return Err(
+                    "mcp server `cwd` must be a non-empty path without control characters"
+                        .to_string(),
+                );
+            }
+        }
 
         if matches!(transport, "streamable_http" | "sse") {
             if item

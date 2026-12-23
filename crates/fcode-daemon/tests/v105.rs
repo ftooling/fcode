@@ -219,6 +219,7 @@ fn mcp_server_config(url: &str) -> McpServerConfig {
         transport: "streamable_http".to_string(),
         command: String::new(),
         args: Vec::new(),
+        cwd: None,
         env: Default::default(),
         url: Some(url.to_string()),
         headers: Default::default(),

@@ -5,7 +5,7 @@
 //! vertical/mode activation.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -470,6 +470,51 @@ async fn panel_data(
     })))
 }
 
+fn canonical_workspace(raw: &Path, subject: &str) -> Result<PathBuf, VerticalApiError> {
+    let workspace = dunce::canonicalize(raw).map_err(|error| {
+        VerticalApiError::bad_request(
+            "invalid_workspace",
+            format!("invalid workspace cwd: {error}"),
+        )
+    })?;
+    if !workspace.is_dir() {
+        return Err(VerticalApiError::bad_request(
+            "invalid_workspace",
+            "workspace cwd is not a directory",
+        ));
+    }
+    let config_root = fcode_provider::config_store::config_dir();
+    if let Ok(config_root) = dunce::canonicalize(&config_root)
+        && workspace.starts_with(&config_root)
+    {
+        return Err(VerticalApiError::bad_request(
+            "workspace_not_allowed",
+            format!("{subject} cannot run inside the fcode config directory"),
+        ));
+    }
+    let data_root = crate::schedule::data_dir();
+    if let Ok(data_root) = dunce::canonicalize(&data_root)
+        && workspace.starts_with(&data_root)
+    {
+        return Err(VerticalApiError::bad_request(
+            "workspace_not_allowed",
+            format!("{subject} cannot run inside the fcode data directory"),
+        ));
+    }
+    Ok(workspace)
+}
+
+fn session_workspace_cwd(
+    state: &DaemonState,
+    session_id: SessionId,
+) -> Result<PathBuf, VerticalApiError> {
+    let snapshot = state
+        .engine
+        .snapshot(session_id)
+        .map_err(|error| VerticalApiError::not_found("session_not_found", error.to_string()))?;
+    canonical_workspace(Path::new(&snapshot.summary.cwd), "vertical MCP bridges")
+}
+
 fn panel_workspace(
     state: &DaemonState,
     query: &PanelQuery,
@@ -514,37 +559,7 @@ fn panel_workspace(
     } else {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     };
-    let workspace = dunce::canonicalize(&raw).map_err(|error| {
-        VerticalApiError::bad_request(
-            "invalid_workspace",
-            format!("invalid workspace cwd: {error}"),
-        )
-    })?;
-    if !workspace.is_dir() {
-        return Err(VerticalApiError::bad_request(
-            "invalid_workspace",
-            "workspace cwd is not a directory",
-        ));
-    }
-    let config_root = fcode_provider::config_store::config_dir();
-    if let Ok(config_root) = dunce::canonicalize(&config_root)
-        && workspace.starts_with(&config_root)
-    {
-        return Err(VerticalApiError::bad_request(
-            "workspace_not_allowed",
-            "panel commands cannot run inside the fcode config directory",
-        ));
-    }
-    let data_root = crate::schedule::data_dir();
-    if let Ok(data_root) = dunce::canonicalize(&data_root)
-        && workspace.starts_with(&data_root)
-    {
-        return Err(VerticalApiError::bad_request(
-            "workspace_not_allowed",
-            "panel commands cannot run inside the fcode data directory",
-        ));
-    }
-    Ok(workspace)
+    canonical_workspace(&raw, "panel commands")
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -559,7 +574,12 @@ pub struct ActivateVerticalBody {
     clear: bool,
 }
 
-fn bridge_configs(pack: &VerticalPackView, default_trusted: bool) -> Vec<McpServerConfig> {
+fn bridge_configs(
+    pack: &VerticalPackView,
+    default_trusted: bool,
+    cwd: Option<&Path>,
+) -> Vec<McpServerConfig> {
+    let cwd = cwd.map(|path| path.to_string_lossy().into_owned());
     pack.mcp_bridges
         .iter()
         .map(|bridge| McpServerConfig {
@@ -567,6 +587,7 @@ fn bridge_configs(pack: &VerticalPackView, default_trusted: bool) -> Vec<McpServ
             transport: "stdio".to_string(),
             command: bridge.command.clone(),
             args: bridge.args.clone(),
+            cwd: cwd.clone(),
             env: Default::default(),
             url: None,
             headers: Default::default(),
@@ -737,7 +758,12 @@ pub async fn activate_vertical_for_session(
         ));
     }
     let default_trusted = policy.trust_mcp;
-    let configs = bridge_configs(&pack, default_trusted);
+    let bridge_cwd = if pack.mcp_bridges.is_empty() {
+        None
+    } else {
+        Some(session_workspace_cwd(state, session_id)?)
+    };
+    let configs = bridge_configs(&pack, default_trusted, bridge_cwd.as_deref());
     if !configs.is_empty()
         && policy.runtime_mode == Some(crate::session_policy::RuntimeMode::ApprovalRequired)
         && !default_trusted

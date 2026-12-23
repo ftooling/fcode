@@ -121,6 +121,49 @@ async fn fake_llm_handler(
     }))
 }
 
+async fn cwd_bridge_llm_handler(
+    State(requests): State<Capture>,
+    Json(body): Json<Value>,
+) -> Response {
+    requests.lock().expect("llm requests").push(body.clone());
+    let has_tool_result = body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|message| message["role"] == "tool");
+    if !has_tool_result {
+        return json_response(json!({
+            "id": "chatcmpl-cwd-1",
+            "model": "model-x",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_cwd_bridge",
+                        "type": "function",
+                        "function": {
+                            "name": "mcp__cwdprobe__fcode_policy_check",
+                            "arguments": "{\"path\":\".\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }));
+    }
+    json_response(json!({
+        "id": "chatcmpl-cwd-2",
+        "model": "model-x",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "bridge cwd verified"},
+            "finish_reason": "stop"
+        }]
+    }))
+}
+
 async fn spawn_fake_llm(delay_ms: u64) -> (String, Capture) {
     let requests: Capture = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
@@ -797,6 +840,201 @@ refresh_on = "manual"
         "untrusted panel fetch must not invoke the MCP tool"
     );
     let _ = plugin_dir;
+}
+
+#[tokio::test]
+async fn vertical_mcp_bridge_uses_canonical_session_workspace_cwd() {
+    use std::process::{Command, Stdio};
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let launch_dir = root.path().join("daemon-dir-a");
+    let session_dir = root.path().join("session-dir-b");
+    let data_dir = root.path().join("data");
+    let config_dir = root.path().join("config");
+    let plugin_dir = config_dir.join("plugins").join("cwd-vertical");
+    std::fs::create_dir_all(&launch_dir).expect("launch dir");
+    std::fs::create_dir_all(&session_dir).expect("session dir");
+    std::fs::create_dir_all(data_dir.join("ipc")).expect("data dir");
+    std::fs::create_dir_all(&plugin_dir).expect("plugin dir");
+    let canonical_session = dunce::canonicalize(&session_dir).expect("canonical session dir");
+    let canonical_launch = dunce::canonicalize(&launch_dir).expect("canonical launch dir");
+    assert_ne!(canonical_session, canonical_launch);
+
+    std::fs::write(
+        plugin_dir.join("fcode-plugin.toml"),
+        r##"name = "cwd-vertical"
+version = "0.1.0"
+description = "CWD bridge fixture"
+capabilities = ["mcp.bridge"]
+
+[vertical]
+id = "cwddemo"
+display_name = "CWD Demo"
+accent_hex = "#E5484D"
+
+[[mcp_bridges]]
+name = "cwdprobe"
+command = "fcode-mcp"
+args = ["--preset", "fcode-filesystem"]
+"##,
+    )
+    .expect("manifest");
+
+    let requests: Capture = Arc::new(Mutex::new(Vec::new()));
+    let llm_app = Router::new()
+        .route("/v1/chat/completions", post(cwd_bridge_llm_handler))
+        .with_state(Arc::clone(&requests));
+    let llm_url = spawn_router(llm_app).await;
+    std::fs::write(
+        config_dir.join("providers.toml"),
+        format!(
+            "[providers.mock]\nbase_url = \"{llm_url}/v1\"\nwire = \"openai_chat\"\nchat_models = [\"model-x\"]\n"
+        ),
+    )
+    .expect("providers.toml");
+
+    let fcode_bin = PathBuf::from(env!("CARGO_BIN_EXE_fcode"));
+    let bin_dir = fcode_bin.parent().expect("bin dir").to_path_buf();
+    let mcp_bin = bin_dir.join(if cfg!(windows) {
+        "fcode-mcp.exe"
+    } else {
+        "fcode-mcp"
+    });
+    assert!(
+        mcp_bin.is_file(),
+        "expected {} to be built for workspace tests",
+        mcp_bin.display()
+    );
+    let mut path_entries = vec![bin_dir];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let path_env = std::env::join_paths(path_entries).expect("PATH");
+
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
+        listener.local_addr().expect("addr").port()
+    };
+    let base = format!("http://127.0.0.1:{port}");
+    let mut daemon = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_fcode-daemon"))
+            .current_dir(&launch_dir)
+            .arg("--db")
+            .arg(data_dir.join("fcode.sqlite3"))
+            .arg("--http")
+            .arg(format!("127.0.0.1:{port}"))
+            .arg("--socket")
+            .arg(data_dir.join("ipc").join("fcode.sock"))
+            .env("FCODE_DATA_DIR", &data_dir)
+            .env("FCODE_CONFIG_DIR", &config_dir)
+            .env("PATH", &path_env)
+            .env_remove("VULTR_INFERENCE_API_KEY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(data_dir.join("daemon.err"))
+                    .map(Stdio::from)
+                    .unwrap_or(Stdio::null()),
+            )
+            .spawn()
+            .expect("spawn daemon"),
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("client");
+    let mut healthy = false;
+    for _ in 0..300 {
+        if let Ok(response) = client.get(format!("{base}/healthz")).send().await
+            && response.status().is_success()
+        {
+            healthy = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        healthy,
+        "daemon health: {}",
+        std::fs::read_to_string(data_dir.join("daemon.err")).unwrap_or_default()
+    );
+
+    let (status, created) = http_json(
+        &client,
+        "POST",
+        &format!("{base}/api/v1/sessions"),
+        Some(json!({
+            "cwd": session_dir.to_string_lossy(),
+            "model": "mock/model-x",
+            "runtime_mode": "auto",
+            "trust_mcp": true,
+            "vertical": "cwddemo"
+        })),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "create failed: {created}");
+    assert_eq!(created["vertical"]["vertical"]["id"], json!("cwddemo"));
+    assert_eq!(created["vertical"]["mcp_error"], Value::Null, "{created}");
+    assert_eq!(
+        created["vertical"]["mcp"]["servers"][0]["name"],
+        json!("cwdprobe")
+    );
+    let session_id = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+
+    let (status, outcome) = http_json(
+        &client,
+        "POST",
+        &format!("{base}/api/v1/sessions/{session_id}/prompt"),
+        Some(json!({
+            "text": "verify the vertical bridge working directory",
+            "model": "mock/model-x"
+        })),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "prompt failed: {outcome}");
+    assert_eq!(outcome["assistantText"], json!("bridge cwd verified"));
+
+    let captured = requests.lock().expect("llm requests").clone();
+    assert!(captured.len() >= 2, "expected MCP tool round trip");
+    let last = captured.last().expect("last request");
+    let tool_results: Vec<&Value> = last["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    assert_eq!(tool_results.len(), 1, "expected one tool result");
+    let content = tool_results[0]["content"].as_str().expect("tool content");
+    let resolved_text = serde_json::from_str::<Value>(content)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("resolved")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| content.trim_matches('"').to_string());
+    let resolved = dunce::canonicalize(PathBuf::from(resolved_text)).expect("resolved path");
+    assert_eq!(
+        resolved, canonical_session,
+        "bridge must inherit the session workspace, not the daemon launch directory"
+    );
+    assert_ne!(resolved, canonical_launch);
+    let _ = daemon.0.kill();
 }
 
 #[tokio::test]
