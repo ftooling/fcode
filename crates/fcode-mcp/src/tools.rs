@@ -1493,7 +1493,6 @@ pub fn domain_specs() -> Vec<ToolSpec> {
     ]
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
