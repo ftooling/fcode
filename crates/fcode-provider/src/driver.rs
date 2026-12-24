@@ -144,11 +144,15 @@ impl<T: HttpTransport> OpenAiChatDriver<T> {
             let retry_after_secs = response
                 .header("retry-after")
                 .and_then(|value| parse_retry_after(value, jiff::Timestamp::now()));
+            let hint = classify_http_error_body(&response.body)
+                .map(|category| format!(" ({category})"))
+                .unwrap_or_default();
             return Err(ProviderError::Http {
                 provider: self.provider.clone(),
                 status: response.status,
-                message: "non-success response; body withheld to avoid echoing credentials"
-                    .to_string(),
+                message: format!(
+                    "non-success response{hint}; body withheld to avoid echoing credentials"
+                ),
                 retry_after_secs,
             });
         }
@@ -197,6 +201,67 @@ pub fn vultr<T: HttpTransport>(
     transport: T,
 ) -> Result<OpenAiChatDriver<T>, ProviderError> {
     OpenAiChatDriver::new(ProviderId::Vultr, VULTR_BASE_URL, api_key, transport)
+}
+
+/// Extract a bounded, non-PII category from an OpenAI-style error body
+/// without retaining or echoing raw upstream text. The response body itself is
+/// still never surfaced to callers, logs, or telemetry.
+fn classify_http_error_body(body: &[u8]) -> Option<&'static str> {
+    if body.is_empty() || body.len() > 64 * 1024 {
+        return None;
+    }
+    let text = std::str::from_utf8(body).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(text).ok()?;
+    let error = parsed.get("error")?;
+    let message = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let code = error
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let error_type = error
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if message.contains("image") || code.contains("image") || error_type.contains("image") {
+        return Some("unsupported_image");
+    }
+    if (message.contains("context") || error_type.contains("context"))
+        && (message.contains("length") || message.contains("token") || message.contains("limit"))
+    {
+        return Some("context_length");
+    }
+    if message.contains("max_tokens")
+        || message.contains("maximum tokens")
+        || message.contains("token limit")
+    {
+        return Some("max_tokens");
+    }
+    if message.contains("tool") || error_type.contains("tool") {
+        return Some("tool_schema");
+    }
+    if message.contains("rate") || error_type.contains("rate") {
+        return Some("rate_limit");
+    }
+    if message.contains("api key")
+        || message.contains("credential")
+        || message.contains("unauthor")
+        || message.contains("forbidden")
+    {
+        return Some("auth_error");
+    }
+    if message.contains("model") || error_type.contains("model") {
+        return Some("model_error");
+    }
+    if !message.is_empty() || !code.is_empty() || !error_type.is_empty() {
+        return Some("invalid_request");
+    }
+    None
 }
 
 pub(crate) fn normalize_base_url(
@@ -464,6 +529,23 @@ mod tests {
         let display = format!("{error}");
         assert!(matches!(error, ProviderError::InvalidResponse(_)));
         assert!(!display.contains("test-key"));
+    }
+
+    #[test]
+    fn http_error_category_is_classified_without_echoing_body() {
+        let response = HttpResponse::new(
+            400,
+            [("content-type".to_string(), "application/json".to_string())],
+            br#"{"error":{"message":"Unsupported image format for Bearer test-key","type":"invalid_request_error"}}"#.to_vec(),
+        );
+        let (driver, _transport) = chat_driver(response);
+        let error = block_on(driver.chat(&request("mock-model-fast"))).expect_err("http error");
+        let display = format!("{error}");
+        assert!(matches!(error, ProviderError::Http { status: 400, .. }));
+        assert!(display.contains("unsupported_image"));
+        assert!(display.contains("body withheld"));
+        assert!(!display.contains("test-key"));
+        assert!(!display.contains("Unsupported image format"));
     }
 
     #[test]

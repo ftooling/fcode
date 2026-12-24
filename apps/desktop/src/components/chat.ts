@@ -7,6 +7,7 @@ import { t } from "../i18n";
 import { escapeHtml, markdown } from "../lib/format";
 import type { DiffLineView, MessageImageView, MessageView, ToolView } from "../state/types";
 import { renderMascotAvatar } from "./mascot";
+import { reportErrorButtonMarkup } from "./error-report";
 
 /**
  * Persistent disclosure state keyed by stable group/card ids. Native
@@ -288,11 +289,16 @@ export function renderMessageElement(message: MessageView, messageKey = ""): HTM
     const retry = message.errorCode !== "session_busy"
       ? `<button type="button" class="ghost-button small" data-action="retry-last-prompt">${escapeHtml(t("common.retry"))}</button>`
       : "";
+    const report = reportErrorButtonMarkup({
+      code: message.errorCode,
+      message: message.text,
+      details: message.details,
+    });
     body.innerHTML = `<div class="error-card" role="alert">
       <strong class="error-card-title">${escapeHtml(t("chat.errorTitle"))}</strong>
       <p class="error-card-message">${escapeHtml(message.text || t("error.generic"))}</p>
       ${details}
-      <div class="error-card-actions">${retry}</div>
+      <div class="error-card-actions">${report}${retry}</div>
     </div>`;
     wrapper.appendChild(body);
     return wrapper;

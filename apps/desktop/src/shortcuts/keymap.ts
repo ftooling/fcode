@@ -10,6 +10,7 @@ import { state } from "../state/store";
 
 export interface KeymapHandlers {
   newDraft: () => void;
+  openNewWindow: () => void;
   toggleSidebar: () => void;
   toggleTerminal: () => void;
   cycleReasoning: () => void;
@@ -50,6 +51,11 @@ export function bindGlobalKeymap(handlers: KeymapHandlers): void {
     if (modifier && key === ",") {
       event.preventDefault();
       handlers.openSettingsHub();
+      return;
+    }
+    if (modifier && event.shiftKey && key === "n") {
+      event.preventDefault();
+      handlers.openNewWindow();
       return;
     }
     if (modifier && key === "n") {

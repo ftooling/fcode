@@ -23,7 +23,9 @@ side effect passes through a daemon-side gate.
   `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or a custom provider's env name).
 - `ApiKey` has a redacted `Debug` and no serialization.
 - Provider HTTP errors withhold the response body, so an upstream cannot echo a
-  credential into logs.
+  credential into logs. A bounded non-PII category hint (for example
+  `unsupported_image` or `invalid_request`) and the HTTP status may be retained
+  for diagnostics without echoing raw body text.
 - Shell child processes get a sanitized environment: variables containing
   `API_KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `SSH_AUTH_SOCK`, or
   `OPENCODE*` are removed.

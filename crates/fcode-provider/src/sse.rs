@@ -352,7 +352,7 @@ struct ChatDelta {
     role: Option<ChatRole>,
     #[serde(default)]
     content: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "reasoning")]
     reasoning_content: Option<String>,
     #[serde(default, deserialize_with = "null_to_default")]
     tool_calls: Vec<ToolCallDelta>,
@@ -589,6 +589,18 @@ mod tests {
         assert_eq!(message.content.as_deref(), Some("hello"));
         assert_eq!(message.reasoning_content.as_deref(), Some("hi"));
         assert_eq!(merged.usage.expect("usage").total_tokens, 5);
+    }
+
+    #[test]
+    fn reasoning_alias_is_merged_like_reasoning_content() {
+        let body = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning\":\"plan \",\"content\":\"ok\"}}]}\n\n",
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let response = merge_sse_chat(body).expect("merge reasoning alias");
+        let message = response.assistant_message().expect("assistant");
+        assert_eq!(message.reasoning_content.as_deref(), Some("plan done"));
     }
 
     #[test]

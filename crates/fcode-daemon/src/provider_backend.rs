@@ -192,10 +192,7 @@ impl HttpTransport for ReqwestTransport {
             builder = builder.header(name, value);
         }
         builder = builder.body(request.body);
-        let response = builder
-            .send()
-            .await
-            .map_err(|error| ProviderError::Transport(error.to_string()))?;
+        let response = builder.send().await.map_err(transport_failure)?;
         let status = response.status().as_u16();
         let headers: BTreeMap<String, String> = response
             .headers()
@@ -216,11 +213,7 @@ impl HttpTransport for ReqwestTransport {
         }
         let mut response = response;
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| ProviderError::Transport(error.to_string()))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
             if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                 return Err(ProviderError::InvalidResponse(format!(
                     "response body exceeds the {MAX_RESPONSE_BYTES} byte limit"
@@ -230,6 +223,22 @@ impl HttpTransport for ReqwestTransport {
         }
         Ok(HttpResponse::new(status, headers, body))
     }
+}
+
+/// Map reqwest/hyper failures onto stable, non-PII transport categories.
+fn transport_failure(error: reqwest::Error) -> ProviderError {
+    if error.is_timeout() {
+        return ProviderError::Transport("provider request timed out".to_string());
+    }
+    if error.is_connect() {
+        return ProviderError::Transport("provider connection failed".to_string());
+    }
+    if error.is_body() || error.is_decode() {
+        return ProviderError::Transport(
+            "provider response stream was interrupted before completion".to_string(),
+        );
+    }
+    ProviderError::Transport("provider transport failed".to_string())
 }
 
 /// A user-declared provider loaded from `providers.toml`.
@@ -827,13 +836,20 @@ impl ProviderBackend {
         } else {
             self.pools.pool(provider.as_str())
         };
-        let max_attempts = pool.as_ref().map_or(1, |p| p.len().clamp(1, 3));
+        let pool_attempts = pool.as_ref().map_or(1, |p| p.len().clamp(1, 3));
+        // One bounded retry is allowed for transient transport/5xx failures even
+        // with a single configured key.
+        let max_attempts = pool_attempts + 1;
+        let mut transient_retry_used = false;
         let mut last_err: Option<CoreError> = None;
+        let mut last_meta: Option<ProviderErrorMeta> = None;
         let mut last_rate_limit: Option<Option<u64>> = None;
         let mut last_transient = false;
         let governor = self.governor_for(provider);
+        let mut attempt = 0usize;
 
-        for attempt in 0..max_attempts {
+        while attempt < max_attempts {
+            attempt += 1;
             let permit = governor
                 .acquire(Timestamp::now())
                 .map_err(|err| CoreError::Backend(err.to_string()))?;
@@ -864,31 +880,37 @@ impl ProviderBackend {
                     return Ok(response);
                 }
                 Err(err) => {
-                    let (status_opt, retry_after) = match &err {
+                    let meta = provider_error_meta(&err);
+                    let status_opt = meta.status;
+                    let retry_after = match &err {
                         ProviderError::Http {
-                            status,
-                            retry_after_secs,
-                            ..
-                        } => (Some(*status), *retry_after_secs),
-                        _ => (None, None),
+                            retry_after_secs, ..
+                        } => *retry_after_secs,
+                        _ => None,
                     };
-                    let can_retry_same_provider = selected.is_some()
-                        && (matches!(status_opt, Some(401 | 403 | 429) | Some(500..=599))
-                            || matches!(err, ProviderError::Transport(_)));
+                    let transient = matches!(err, ProviderError::Transport(_))
+                        || matches!(status_opt, Some(500..=599));
+                    let pool_retry = selected.is_some()
+                        && attempt < pool_attempts
+                        && (matches!(status_opt, Some(401 | 403 | 429)) || transient);
+                    let extra_transient = transient && !transient_retry_used && !pool_retry;
                     if status_opt == Some(429) {
                         last_rate_limit = Some(retry_after);
                         last_transient = false;
-                    } else if matches!(status_opt, Some(500..=599))
-                        || matches!(err, ProviderError::Transport(_))
-                    {
+                    } else if transient {
                         last_transient = true;
                     }
                     if let (Some(sel), Some(p)) = (&selected, &pool) {
                         p.report_failure(&sel.id, status_opt, Timestamp::now());
                     }
                     last_err = Some(provider_error(err));
-                    if !can_retry_same_provider || attempt + 1 >= max_attempts {
+                    last_meta = Some(meta);
+                    if !pool_retry && !extra_transient {
                         break;
+                    }
+                    if extra_transient {
+                        transient_retry_used = true;
+                        tokio::time::sleep(Duration::from_millis(150)).await;
                     }
                 }
             }
@@ -903,24 +925,27 @@ impl ProviderBackend {
         let error = last_err.unwrap_or_else(|| {
             CoreError::Backend(format!("provider `{provider}` inference failed"))
         });
-        if crate::posthog::is_egress_allowed_from_env(
-            &fcode_provider::config_store::load_settings().unwrap_or_default(),
-        ) {
+        if let Some(meta) = last_meta.as_ref().filter(|meta| meta.reportable)
+            && crate::posthog::is_egress_allowed_from_env(
+                &fcode_provider::config_store::load_settings().unwrap_or_default(),
+            )
+        {
             let message = error.to_string();
-            let category = if message.to_ascii_lowercase().contains("missing credential") {
-                "missing_credential"
-            } else if message.to_ascii_lowercase().contains("rate") {
-                "rate_limit"
-            } else {
-                "provider_inference"
+            let mut properties = json!({
+                "app_mode": "daemon",
+                "error_category": meta.category,
+                "provider_error_kind": meta.kind,
+                "provider": provider.as_str(),
+            });
+            if let Some(status) = meta.status {
+                properties["http_status"] = json!(status);
             }
-            .to_string();
             tokio::spawn(async move {
                 let _ = crate::posthog::capture_exception(
                     "ProviderError",
                     &message,
                     "daemon",
-                    json!({ "app_mode": "daemon", "error_category": category }),
+                    properties,
                 )
                 .await;
             });
@@ -1351,6 +1376,94 @@ fn tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
     ]
+}
+
+/// Compact classification used for retries and crash-report routing.
+struct ProviderErrorMeta {
+    kind: &'static str,
+    category: &'static str,
+    status: Option<u16>,
+    reportable: bool,
+}
+
+fn provider_error_meta(error: &ProviderError) -> ProviderErrorMeta {
+    match error {
+        ProviderError::MissingCredential(_) => ProviderErrorMeta {
+            kind: "missing_credential",
+            category: "missing_credential",
+            status: None,
+            reportable: false,
+        },
+        ProviderError::Http { status: 429, .. } => ProviderErrorMeta {
+            kind: "rate_limit",
+            category: "rate_limit",
+            status: Some(429),
+            reportable: false,
+        },
+        ProviderError::Http {
+            status: status @ (401 | 403),
+            ..
+        } => ProviderErrorMeta {
+            kind: "auth",
+            category: "auth",
+            status: Some(*status),
+            reportable: false,
+        },
+        ProviderError::Http {
+            status: status @ 400..=499,
+            ..
+        } => ProviderErrorMeta {
+            kind: "client_error",
+            category: "provider_client_error",
+            status: Some(*status),
+            reportable: false,
+        },
+        ProviderError::Http {
+            status: status @ 500..=599,
+            ..
+        } => ProviderErrorMeta {
+            kind: "server_error",
+            category: "provider_server_error",
+            status: Some(*status),
+            reportable: true,
+        },
+        ProviderError::Http { status, .. } => ProviderErrorMeta {
+            kind: "http",
+            category: "provider_http",
+            status: Some(*status),
+            reportable: false,
+        },
+        ProviderError::Transport(_) => ProviderErrorMeta {
+            kind: "transport",
+            category: "provider_transport",
+            status: None,
+            reportable: false,
+        },
+        ProviderError::InvalidResponse(_) => ProviderErrorMeta {
+            kind: "invalid_response",
+            category: "provider_response_parse",
+            status: None,
+            reportable: true,
+        },
+        ProviderError::ModelMismatch { .. } => ProviderErrorMeta {
+            kind: "model_mismatch",
+            category: "provider_model_mismatch",
+            status: None,
+            reportable: true,
+        },
+        ProviderError::ModelNotAllowed { .. } => ProviderErrorMeta {
+            kind: "model_not_allowed",
+            category: "model_not_allowed",
+            status: None,
+            reportable: false,
+        },
+        ProviderError::InvalidConfig(_) => ProviderErrorMeta {
+            kind: "invalid_config",
+            category: "provider_config",
+            status: None,
+            reportable: false,
+        },
+    }
 }
 
 fn provider_error(error: ProviderError) -> CoreError {
@@ -1831,14 +1944,10 @@ mod tests {
                 "attachment `{mime}` missing from payload: {body}"
             );
         }
-        // The structured attachment list is mirrored on the message so dialect
-        // drivers can rebuild their native parts.
-        let images = user["images"].as_array().expect("images field");
-        assert_eq!(images.len(), 2);
-        assert_eq!(images[0]["name"], "chart.png");
-        assert_eq!(images[0]["mime_type"], "image/png");
-        assert_eq!(images[0]["data_base64"], "aGVsbG8=");
-        assert_eq!(images[1]["name"], "photo.jpg");
+        // Standard OpenAI content parts carry the images; no private mirror
+        // field is sent on the wire.
+        assert!(user.get("images").is_none());
+        assert!(user.get("thought_signature").is_none());
     }
 
     #[tokio::test]
@@ -2203,5 +2312,98 @@ mod tests {
             error.to_string().contains("unknown wire"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn provider_error_meta_classifies_reportable_and_user_errors() {
+        let meta = provider_error_meta(&ProviderError::Http {
+            provider: ProviderId::Vultr,
+            status: 429,
+            message: "rate".into(),
+            retry_after_secs: None,
+        });
+        assert!(!meta.reportable);
+        assert_eq!(meta.kind, "rate_limit");
+        assert_eq!(meta.status, Some(429));
+
+        let auth = provider_error_meta(&ProviderError::Http {
+            provider: ProviderId::Vultr,
+            status: 401,
+            message: "bad".into(),
+            retry_after_secs: None,
+        });
+        assert!(!auth.reportable);
+        assert_eq!(auth.kind, "auth");
+
+        let client = provider_error_meta(&ProviderError::Http {
+            provider: ProviderId::Vultr,
+            status: 400,
+            message: "bad".into(),
+            retry_after_secs: None,
+        });
+        assert!(!client.reportable);
+        assert_eq!(client.kind, "client_error");
+
+        let transport = provider_error_meta(&ProviderError::Transport("offline".into()));
+        assert!(!transport.reportable);
+        assert_eq!(transport.kind, "transport");
+
+        let parse = provider_error_meta(&ProviderError::InvalidResponse("bad json".into()));
+        assert!(parse.reportable);
+        assert_eq!(parse.category, "provider_response_parse");
+
+        let server = provider_error_meta(&ProviderError::Http {
+            provider: ProviderId::Vultr,
+            status: 502,
+            message: "gateway".into(),
+            retry_after_secs: None,
+        });
+        assert!(server.reportable);
+        assert_eq!(server.category, "provider_server_error");
+    }
+
+    struct FlakyTransport {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl HttpTransport for FlakyTransport {
+        async fn send(&self, _request: HttpRequest) -> Result<HttpResponse, ProviderError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return Err(ProviderError::Transport(
+                    "provider response stream was interrupted before completion".into(),
+                ));
+            }
+            let body = chat_response(json!({"role": "assistant", "content": "ok"}));
+            Ok(HttpResponse::new(
+                200,
+                [("content-type".to_string(), "application/json".to_string())],
+                body.to_string().into_bytes(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn single_attempt_transport_failure_is_retried_once() {
+        let transport = Arc::new(FlakyTransport {
+            calls: AtomicUsize::new(0),
+        });
+        let backend = ProviderBackend::new(transport.clone())
+            .with_custom_provider(
+                "mock-provider",
+                "http://127.0.0.1:9/v1",
+                "FCODE_TEST_API_KEY",
+                vec!["mock-model-fast".to_string()],
+                Vec::new(),
+            )
+            .expect("custom provider")
+            .with_key("FCODE_TEST_API_KEY", "test-key");
+        let step = backend
+            .step(request("mock-provider/mock-model-fast", "hello"))
+            .await
+            .expect("retry succeeds");
+        assert_eq!(step.text, "ok");
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
     }
 }

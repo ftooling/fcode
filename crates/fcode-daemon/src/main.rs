@@ -18,8 +18,9 @@ USAGE:
 OPTIONS:
     --db <PATH>       SQLite journal (default: ./fcode.sqlite3)
     --socket <PATH>   UDS/Named Pipe path
-    --http <ADDR>     HTTP bind address (default: 127.0.0.1:0)
+    --http <ADDR>     HTTP bind address (default: 127.0.0.1:<profile port>)
     --max-steps <N>   Default agent step budget per turn (4..512)
+    --profile <NAME>  Runtime profile: dev, rc, or stable
     --version         Print the version and exit
     -h, --help        Print this help and exit
 ";
@@ -32,16 +33,25 @@ struct Options {
 }
 
 fn parse_args() -> Result<Option<Options>, String> {
-    let mut args = std::env::args().skip(1);
+    let mut raw = std::env::args().skip(1).collect::<Vec<_>>();
+    if let Some(profile) = fcode_protocol::profile::take_profile_flag(&mut raw)? {
+        fcode_protocol::profile::set_active_profile(profile);
+    }
+    let mut args = raw.into_iter();
     let mut db = PathBuf::from("fcode.sqlite3");
     let mut socket = ipc::default_socket_path();
-    let mut http_addr = "127.0.0.1:0".to_string();
+    let mut http_addr = format!("127.0.0.1:{}", fcode_protocol::profile::http_port());
     let mut max_steps = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => db = PathBuf::from(args.next().ok_or("--db requires a path")?),
             "--socket" => socket = PathBuf::from(args.next().ok_or("--socket requires a path")?),
             "--http" => http_addr = args.next().ok_or("--http requires an address")?,
+            "--profile" => {
+                // Already consumed by `take_profile_flag`; keep a clear error
+                // if a caller bypasses the pre-scan.
+                return Err("--profile is parsed before other flags".to_string());
+            }
             "--max-steps" => {
                 max_steps = Some(
                     args.next()
@@ -181,6 +191,21 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
         .with_mcp(mcp)
         .with_workspace_locks(workspace_locks);
     let shutdown = CancellationToken::new();
+    let updater_token = uuid::Uuid::new_v4().simple().to_string();
+    let token_path = fcode_daemon::schedule::data_dir().join("updater.token");
+    if let Some(parent) = token_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&token_path, &updater_token).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    let state = state
+        .with_updater_token(updater_token)
+        .with_shutdown(shutdown.clone());
     let forced = CancellationToken::new();
 
     let ipc_state = state.clone();

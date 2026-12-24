@@ -37,10 +37,13 @@ pub const ALLOWED_EVENTS: [&str; 7] = [
 
 /// Non-PII property allowlist. Any additional property is dropped before a
 /// payload is built, even if it was scrubbed.
-const ALLOWED_PROPERTY_KEYS: [&str; 11] = [
+const ALLOWED_PROPERTY_KEYS: [&str; 14] = [
     "app_mode",
     "error_category",
     "version",
+    "environment",
+    "http_status",
+    "provider_error_kind",
     "input_tokens",
     "cached_input_tokens",
     "output_tokens",
@@ -121,6 +124,33 @@ fn sanitize_allowed_property(name: &str, value: &Value) -> Option<Value> {
         }
         "error_category" => Some(Value::String(scrub_text(value.as_str()?))),
         "version" => Some(Value::String(scrub_text(value.as_str()?))),
+        "environment" => {
+            let text = value.as_str()?;
+            let environment = match text.trim().to_ascii_lowercase().as_str() {
+                "dev" | "development" => "dev",
+                "rc" | "beta" | "preview" => "rc",
+                "stable" | "prod" | "production" => "stable",
+                _ => return None,
+            };
+            Some(Value::String(environment.to_string()))
+        }
+        "http_status" => {
+            let status = value.as_u64()?;
+            if (100..=599).contains(&status) {
+                Some(Value::from(status))
+            } else {
+                None
+            }
+        }
+        "provider_error_kind" => {
+            let raw = value.as_str()?;
+            let cleaned = scrub_text(raw);
+            if cleaned.is_empty() || cleaned.len() > 64 {
+                None
+            } else {
+                Some(Value::String(cleaned))
+            }
+        }
         "app_mode" => {
             let text = value.as_str()?;
             Some(json!(normalize_app_mode(Some(text))))
@@ -797,6 +827,10 @@ pub async fn capture_event_with(
         "version".to_string(),
         json!(fcode_protocol::PROTOCOL_VERSION),
     );
+    props.insert(
+        "environment".to_string(),
+        json!(fcode_protocol::profile::active_environment().environment()),
+    );
     props.insert("surface".to_string(), json!(normalized_surface(surface)));
     props.insert(
         "app_mode".to_string(),
@@ -805,7 +839,7 @@ pub async fn capture_event_with(
         )),
     );
     for name in ALLOWED_PROPERTY_KEYS {
-        if name == "app_mode" {
+        if name == "app_mode" || name == "environment" {
             continue;
         }
         if let Some(value) = raw_input_map.get(name)
@@ -1128,8 +1162,9 @@ pub fn build_bug_report(title: Option<&str>, notes: Option<&str>) -> BugReportOu
     let arch = std::env::consts::ARCH;
     let version = fcode_protocol::PROTOCOL_VERSION;
 
+    let environment = fcode_protocol::profile::active_environment().environment();
     let markdown = format!(
-        "## Summary\n\n{notes}\n\n## Environment\n\n- OS: `{os}`\n- Arch: `{arch}`\n- Version: `{version}`\n\n## Recent log or crash excerpt\n\n```text\n{excerpt}\n```\n"
+        "## Summary\n\n{notes}\n\n## Environment\n\n- OS: `{os}`\n- Arch: `{arch}`\n- Version: `{version}`\n- Environment: `{environment}`\n\n## Recent log or crash excerpt\n\n```text\n{excerpt}\n```\n"
     );
 
     let github_url = format!(
@@ -1822,5 +1857,34 @@ mod tests {
         assert!(!request.contains("secret-mode"));
         assert!(!request.contains("not-a-number"));
         assert!(!request.contains("must be dropped"));
+    }
+
+    #[test]
+    fn environment_and_provider_error_properties_are_sanitized() {
+        assert_eq!(
+            sanitize_allowed_property("environment", &json!("DEV")),
+            Some(json!("dev"))
+        );
+        assert_eq!(
+            sanitize_allowed_property("environment", &json!("rc")),
+            Some(json!("rc"))
+        );
+        assert_eq!(
+            sanitize_allowed_property("environment", &json!("nightly")),
+            None
+        );
+        assert_eq!(
+            sanitize_allowed_property("http_status", &json!(502)),
+            Some(json!(502))
+        );
+        assert_eq!(sanitize_allowed_property("http_status", &json!(999)), None);
+        assert_eq!(
+            sanitize_allowed_property("provider_error_kind", &json!("server_error")),
+            Some(json!("server_error"))
+        );
+        assert_eq!(
+            sanitize_allowed_property("provider_error_kind", &json!("")),
+            None
+        );
     }
 }

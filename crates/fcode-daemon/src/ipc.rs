@@ -293,17 +293,20 @@ where
 /// Resolve the IPC socket path for the current platform.
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
+    let profile = fcode_protocol::profile::active_profile();
     #[cfg(unix)]
     {
+        let app_dir = profile.app_name("fcode");
         if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
-            return PathBuf::from(runtime).join("fcode/daemon.sock");
+            return PathBuf::from(runtime).join(app_dir).join("daemon.sock");
         }
         let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
-        PathBuf::from(format!("/tmp/fcode-{user}")).join("daemon.sock")
+        PathBuf::from(format!("/tmp/{}-{user}", profile.app_name("fcode"))).join("daemon.sock")
     }
     #[cfg(windows)]
     {
-        PathBuf::from(r"\\.\pipe\fcode-daemon-v1")
+        let suffix = profile.dir_suffix();
+        PathBuf::from(format!(r"\\.\pipe\fcode-daemon-v1{suffix}"))
     }
 }
 

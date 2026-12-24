@@ -97,7 +97,7 @@ impl AnimationState {
     #[must_use]
     pub fn tokens_per_second(&self) -> Option<f64> {
         let seconds = self.elapsed().as_secs_f64();
-        (self.tokens > 0 && seconds >= 0.25).then(|| self.tokens as f64 / seconds)
+        (self.tokens > 0 && seconds >= 0.25).then_some(self.tokens as f64 / seconds)
     }
 
     /// Compact elapsed timer (`4.2s`, `1m 03s`).

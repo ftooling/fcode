@@ -70,6 +70,7 @@ Three columns over one workspace:
 | <kbd>Shift</kbd>+<kbd>Enter</kbd> | newline |
 | <kbd>Ctrl</kbd>+<kbd>K</kbd> / <kbd>Ctrl</kbd>+<kbd>P</kbd> | command palette |
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> | new draft session (created on the first message) |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd> | open a new independent desktop window on the shared daemon |
 | <kbd>Ctrl</kbd>+<kbd>B</kbd> | toggle sidebar |
 | <kbd>Ctrl</kbd>+backtick / <kbd>Ctrl</kbd>+<kbd>~</kbd> / <kbd>Ctrl</kbd>+<kbd>/</kbd> | toggle terminal |
 | <kbd>Tab</kbd> | toggle Swarm / agent view while composing |
@@ -189,6 +190,13 @@ variant is a client hint, stripped before the HTTP call.
   Opt-in OTLP export via `FCODE_OTEL_PROMPT_CAPTURE`. `/usage` shows per-session
   token consumption.
 - **Theme**: Light/Dark system toggles, persists per-session.
+
+## Updates, profiles, and reporting
+
+- **Profiles:** `FCODE_PROFILE=dev|rc|stable` (or `fcode --profile dev`) isolates config, data, IPC sockets, and loopback ports. `dev` uses `fcode-dev` and port `8900`; `rc` uses `fcode-rc` and port `8898`; `stable` keeps `fcode` and `8899`.
+- **Update channel and background downloads:** Settings -> Updates offers the default stable channel and an opt-in release-candidate channel. When auto-download is enabled (default), a detected update downloads and verifies its SHA-256 digest in the background with live progress in the top-right pill and Settings. Cache entries are invalidated whenever the running version or channel changes.
+- **Restart to update:** before applying, Desktop persists window bounds, open workspaces, the active session, locale, theme, and a `just_updated_from` marker. Windows shuts down the owned `fcode-daemon.exe`, runs the verified NSIS installer silently through a detached trampoline, and relaunches the app; Linux and macOS open the verified artifact with explicit instructions instead of exiting silently. The next launch restores the previous session and shows a localized What's New view once.
+- **Contextual Report on GitHub:** error cards and banners for reportable core failures (daemon disconnect, updater verification/apply failure, SQLite/journal conflict, unexpected provider response parse error, unhandled renderer error) show a localized Report on GitHub button wired to the PII-scrubbed bug-report preview and pre-filled GitHub issue link. Missing/invalid API keys, rate limits, offline/DNS timeouts, and cancellations never show the button.
 
 ## Terminal and daemon log
 

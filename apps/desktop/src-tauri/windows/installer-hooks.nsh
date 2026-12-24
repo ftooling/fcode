@@ -80,3 +80,18 @@ fcode_path_write:
   WriteRegExpandStr HKCU "Environment" "Path" "$0"
   System::Call 'user32::SendMessageTimeoutW(i 0xffff, i 0x001A, i 0, w "Environment", i 0, i 5000, *i .r0)'
 !macroend
+
+
+; Stop a lingering fcode-daemon.exe installed in this directory before files
+; are replaced during a silent update. Daemons from other profiles or dev
+; checkouts keep running. The install dir is passed as a PowerShell argument
+; (never interpolated into script text) so apostrophes or spaces are safe.
+!macro NSIS_HOOK_PREINSTALL
+  FileOpen $0 "$TEMP\fcode-stop-daemon.ps1" w
+  FileWrite $0 'param([string]$$InstallDir); Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq "fcode-daemon.exe" -and $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$InstallDir, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }'
+  FileClose $0
+  nsExec::ExecToLog '"powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$TEMP\fcode-stop-daemon.ps1" -InstallDir "$INSTDIR"'
+  Pop $0
+  Delete "$TEMP\fcode-stop-daemon.ps1"
+  Sleep 300
+!macroend

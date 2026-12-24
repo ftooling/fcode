@@ -22,9 +22,9 @@ The diagnostics toggle sends a small set of strictly anonymous events with non-P
 | `session_created` | an agent session is created | `surface`, `os`, `arch`, `version`, `app_mode` |
 | `provider_connected` | a provider is saved or imported | `surface`, `os`, `arch`, `version`, `app_mode` |
 | `command_executed` | an approved tool command runs | `surface`, `os`, `arch`, `version`, `app_mode` |
-| `update_checked` | an update check runs | `surface`, `os`, `arch`, `version`, `app_mode` |
+| `update_checked` | an update check runs | `surface`, `os`, `arch`, `version`, `environment`, `app_mode` |
 | `turn_completed` | one agent turn finishes or fails | aggregate numbers and enum labels only: `input_tokens`, `cached_input_tokens`, `output_tokens`, `step_count`, `stop_reason` (`completed`, `max_steps_reached`, `cancelled`, `error`), `duration_ms`, `permission_mode` (`ask`, `plan`, `auto-edit`, `swarm-auto`, `approval-required`, `auto-accept-edits`, `auto`, `full-access`), `surface` (`cli`, `tui`, `desktop`, `acp`, `daemon`, `mcp`, `unknown` fallback), masked `provider` (catalog ids only; any custom provider is sent as `custom`), `os`, `arch`, `version`, `app_mode` |
-| `$exception` | an anonymous crash report is enabled and an error occurs | `error_category`, `surface`, `os`, `arch`, `version`, `app_mode` |
+| `$exception` | an anonymous crash report is enabled and a reportable core error occurs | `error_category`, `provider_error_kind`, `http_status`, `surface`, `os`, `arch`, `version`, `environment`, `app_mode` |
 
 Unknown event names and non-allowlisted properties are dropped before any network request is built. Numeric turn metrics must be non-negative integers, stop/permission/surface values are validated against fixed enums, and custom provider names are masked as `custom`. Error messages and crash fields are additionally scrubbed for keys, tokens, email addresses, and user paths.
 

@@ -26,6 +26,17 @@ import { handleSettingsSlash, patchSettings, refreshCatalog } from "./actions-se
 import { handleWorkspaceSlash } from "./actions-workspace";
 import type { MessageImageView, PermissionMode, ToolView, UiState } from "./types";
 
+const ACTIVE_SESSION_STORAGE = "fcode-active-session";
+
+function persistActiveSession(id: string | null): void {
+  try {
+    if (id) localStorage.setItem(ACTIVE_SESSION_STORAGE, id);
+    else localStorage.removeItem(ACTIVE_SESSION_STORAGE);
+  } catch {
+    // Storage can be unavailable in hardened webviews.
+  }
+}
+
 let closeSse: (() => void) | null = null;
 let createInFlight: Promise<void> | null = null;
 /** Images captured for the in-flight prompt; attached to the matching user event. */
@@ -353,6 +364,7 @@ export function newDraft(): void {
   closeSse = null;
   state.selectionEpoch += 1;
   state.session = null;
+  persistActiveSession(null);
   state.sessionSummary = null;
   state.sessionMcp = null;
   state.sessionStatus = "idle";
@@ -402,6 +414,7 @@ export async function createSession(): Promise<void> {
   }
   const epoch = ++state.selectionEpoch;
   state.session = sessionId;
+  persistActiveSession(sessionId);
   state.events = [];
   state.messages = [];
   state.lastSeq = 0;
@@ -460,6 +473,7 @@ export async function switchSession(id: string): Promise<void> {
   hooks.showShellView?.("chat");
   const epoch = ++state.selectionEpoch;
   state.session = id;
+  persistActiveSession(id);
   state.events = [];
   state.messages = [];
   state.lastSeq = 0;

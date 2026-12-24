@@ -211,13 +211,17 @@ pub fn data_dir() -> PathBuf {
     if let Ok(path) = std::env::var("FCODE_DATA_DIR") {
         return PathBuf::from(path);
     }
+    let app_dir = fcode_protocol::profile::profile_dir_name(
+        "fcode",
+        fcode_protocol::profile::active_profile(),
+    );
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".local")
         .join("share")
-        .join("fcode")
+        .join(app_dir)
 }
 
 /// Load the schedule file, or an empty one when absent.

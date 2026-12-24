@@ -386,6 +386,10 @@ struct SettingsPatch {
     #[serde(default)]
     update_check_enabled: Option<bool>,
     #[serde(default)]
+    update_channel: Option<String>,
+    #[serde(default)]
+    update_auto_download_enabled: Option<bool>,
+    #[serde(default)]
     onboarding_completed: Option<bool>,
     #[serde(default)]
     swarm_role_overrides: Option<BTreeMap<String, String>>,
@@ -415,6 +419,8 @@ fn settings_json(s: &GlobalSettings) -> Value {
         "diagnostics_enabled": s.diagnostics_enabled,
         "crash_reports_enabled": s.crash_reports_enabled,
         "update_check_enabled": s.update_check_enabled,
+        "update_channel": s.update_channel,
+        "update_auto_download_enabled": s.update_auto_download_enabled,
         "onboarding_completed": s.onboarding_completed,
         "max_agent_steps": s.max_agent_steps,
     })
@@ -1735,6 +1741,16 @@ async fn settings_patch(
     }
     if let Some(v) = input.update_check_enabled {
         settings.update_check_enabled = v;
+    }
+    if let Some(v) = input.update_channel {
+        settings.update_channel = if v.trim().eq_ignore_ascii_case("rc") {
+            "rc".to_string()
+        } else {
+            "stable".to_string()
+        };
+    }
+    if let Some(v) = input.update_auto_download_enabled {
+        settings.update_auto_download_enabled = v;
     }
     if let Some(v) = input.onboarding_completed {
         settings.onboarding_completed = v;

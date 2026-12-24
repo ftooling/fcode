@@ -56,6 +56,9 @@ const WIRED_ACTIONS = new Set([
   "telemetry-push",
   "toggle-mascot-animation",
   "toggle-mcp-add",
+  "new-window",
+  "report-error",
+  "dismiss-report-error",
   "use-automation-suggestion",
 ]);
 
@@ -104,6 +107,11 @@ const WIRED_DATA_ATTRS = new Set([
   "data-update-check",
   "data-update-apply",
   "data-update-notes",
+  "data-update-channel",
+  "data-update-auto-download",
+  "data-update-restart",
+  "data-whats-new-close",
+  "data-report-copy",
   "data-updater-close",
   "data-release-notes-close",
   "data-import-preview",

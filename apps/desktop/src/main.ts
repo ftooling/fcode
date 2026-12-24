@@ -5,7 +5,14 @@
 
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
-import { daemonHealth, fetchWorkspaceInfo } from "./api/client";
+import {
+  acknowledgeUpdateLaunch,
+  daemonHealth,
+  fetchWorkspaceInfo,
+  getRestoreState,
+  getWindowContext,
+  openNewWindow,
+} from "./api/client";
 import { refreshWordmark, startWordmark } from "./components/brand";
 import { mountBrandLockup } from "./components/brand-lockup";
 import { registerPaletteActions } from "./components/command-palette";
@@ -22,6 +29,9 @@ import { closeModal, showHelpModal, showManualPathModal, showSwarmModal } from "
 import { openImporterModal } from "./components/importer-modal";
 import { renderOnboardingModal } from "./components/onboarding-wizard";
 import { openUpdaterModal } from "./components/updater-modal";
+import { openWhatsNew, maybeOpenWhatsNewAfterUpgrade } from "./components/whats-new";
+import { surfaceReportableError } from "./components/error-report";
+import { THEME_OPTIONS } from "./lib/themes";
 import { renderAutomationsPage } from "./components/automations";
 import { renderMcpPage, renderModelsPage, renderSettingsPage } from "./components/settings-view";
 import { renderPluginsPage } from "./components/plugins-view";
@@ -74,7 +84,7 @@ import {
   syncSettingsFromDaemon,
   syncWindowTitle,
 } from "./state/actions";
-import { rememberWorkspace, state } from "./state/store";
+import { persistLocale, rememberWorkspace, saveWorkspaces, state } from "./state/store";
 
 async function poll(): Promise<void> {
   if (state.polling) return;
@@ -93,6 +103,62 @@ async function poll(): Promise<void> {
 }
 
 async function boot(): Promise<void> {
+  window.addEventListener("error", (event) => {
+    surfaceReportableError({
+      message: event.message || "Uncaught renderer error",
+      details: event.error instanceof Error ? (event.error.stack ?? event.error.message) : String(event.error ?? ""),
+      context: "window-error",
+    });
+  });
+  window.addEventListener("unhandledrejection", (event) => {
+    const reason = event.reason;
+    surfaceReportableError({
+      message: reason instanceof Error ? reason.message : String(reason ?? "Unhandled rejection"),
+      details: reason instanceof Error ? (reason.stack ?? reason.message) : String(reason ?? ""),
+      context: "unhandled-rejection",
+    });
+  });
+
+  const restoreState = await getRestoreState().catch(() => ({} as Record<string, unknown>));
+  const windowRoute = await getWindowContext().catch(() => ({} as { cwd?: string | null; session_id?: string | null }));
+  const whatsNewQuery = new URLSearchParams(location.search).get("whatsnew");
+  const storedUpdatedFrom = (() => {
+    try {
+      return localStorage.getItem("fcode-just-updated-from") ?? "";
+    } catch {
+      return "";
+    }
+  })();
+  const justUpdatedFrom = String(restoreState.just_updated_from ?? "") || storedUpdatedFrom;
+  if (typeof restoreState.locale === "string" && (restoreState.locale === "en" || restoreState.locale === "tr")) {
+    persistLocale(restoreState.locale);
+  }
+  if (
+    typeof restoreState.theme === "string"
+    && THEME_OPTIONS.some((option) => option.id === restoreState.theme)
+  ) {
+    state.theme = restoreState.theme as typeof state.theme;
+    try {
+      localStorage.setItem("fcode-theme", state.theme);
+    } catch {
+      // ignore storage failures
+    }
+  }
+  if (Array.isArray(restoreState.workspaces) && restoreState.workspaces.length > 0) {
+    const restored = (restoreState.workspaces as Array<Record<string, unknown>>)
+      .filter((entry) => entry && typeof entry.path === "string")
+      .map((entry) => ({
+        path: String(entry.path),
+        name: String(entry.name ?? String(entry.path).split(/[\\/]/).filter(Boolean).pop() ?? "workspace"),
+        pinned: Boolean(entry.pinned),
+        lastUsed: Number(entry.lastUsed) || Date.now(),
+      }));
+    if (restored.length > 0) {
+      state.workspaces = restored.slice(0, 12);
+      saveWorkspaces();
+    }
+  }
+
   const shell = new AppShellController({ root: document, initialView: "chat" });
   (window as unknown as { __fcodeShell?: AppShellController }).__fcodeShell = shell;
   void loadVerticals();
@@ -167,6 +233,12 @@ async function boot(): Promise<void> {
 
   registerPaletteActions(() => [
     { id: "new-session", title: t("chrome.newSession"), hint: "Ctrl+N", run: newDraft },
+    {
+      id: "new-window",
+      title: t("chrome.newWindow"),
+      hint: "Ctrl+Shift+N",
+      run: () => openNewWindow(state.cwd || null, state.session),
+    },
     { id: "open-folder", title: t("chrome.openFolderMenu"), hint: t("palette.hint.workspace"), run: pickWorkspace },
     { id: "providers", title: t("wizard.title"), hint: t("palette.hint.providers"), run: openWizardDialog },
     {
@@ -256,6 +328,7 @@ async function boot(): Promise<void> {
     state.cwd = String(info.cwd ?? "");
     state.branch = String(info.branch ?? "main");
     state.daemon = String(info.daemon ?? "");
+    if (state.daemon) window.__FCODE_DAEMON_URL__ = state.daemon;
     state.version = String(info.version ?? "1.0.6");
     $("#workspace-name").textContent = workspaceName(state.cwd) || t("sidebar.chooseFolder");
     $("#workspace-path").textContent = state.cwd ? displayWorkspacePath(state.cwd) : "";
@@ -277,6 +350,18 @@ async function boot(): Promise<void> {
       void refreshSchedules();
     }
   }, 8000);
+  setInterval(() => {
+    const phase = state.updateProgress?.phase;
+    if (phase === "downloading" || phase === "checking") {
+      const signature = `${phase}:${state.updateProgress?.percent ?? 0}`;
+      void fetchUpdateStatus(false).then(() => {
+        const next = `${state.updateProgress?.phase ?? ""}:${state.updateProgress?.percent ?? 0}`;
+        if (next !== signature && state.activeView === "settings") {
+          (window as unknown as { __fcodeRenderShellView?: () => void }).__fcodeRenderShellView?.();
+        }
+      });
+    }
+  }, 1200);
 
   try {
     await daemonHealth();
@@ -309,8 +394,20 @@ async function boot(): Promise<void> {
         },
       });
     }
-    const linked = new URLSearchParams(location.search).get("session");
-    if (linked) {
+    if (windowRoute.cwd && String(windowRoute.cwd) !== state.cwd) {
+      await openWorkspace(String(windowRoute.cwd));
+    }
+    let storedActiveSession = "";
+    try {
+      storedActiveSession = localStorage.getItem("fcode-active-session") ?? "";
+    } catch {
+      storedActiveSession = "";
+    }
+    const linked = windowRoute.session_id
+      || new URLSearchParams(location.search).get("session")
+      || restoreState.active_session_id
+      || storedActiveSession;
+    if (typeof linked === "string" && linked && state.sessions.some((row) => row.id === linked)) {
       await switchSession(linked);
     } else {
       newDraft();
@@ -320,6 +417,20 @@ async function boot(): Promise<void> {
     await loadMemory();
     renderSidePanel();
     renderInspectorView(startSwarm);
+    const acknowledged = () => {
+      void acknowledgeUpdateLaunch();
+    };
+    if (whatsNewQuery === "force") {
+      openWhatsNew({
+        version: state.version,
+        remoteNotes: state.updateStatus?.notes ?? undefined,
+        onDismiss: acknowledged,
+      });
+    } else if (whatsNewQuery) {
+      maybeOpenWhatsNewAfterUpgrade(whatsNewQuery, acknowledged);
+    } else if (justUpdatedFrom) {
+      maybeOpenWhatsNewAfterUpgrade(justUpdatedFrom, acknowledged);
+    }
   } catch (error) {
     state.daemonOnline = false;
     $("#daemon-dot").classList.remove("ready");

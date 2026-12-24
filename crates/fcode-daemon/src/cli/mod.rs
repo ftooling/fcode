@@ -29,7 +29,6 @@ use crate::{EngineAcpExecutor, ProviderBackend, WorkspaceDispatcher, schedule};
 /// first ready route reported by the daemon (see [`resolve_model`]) or
 /// require an explicit `--model` / `FCODE_MODEL`.
 pub(super) const DEFAULT_MODEL: &str = "";
-pub(super) const DEFAULT_DAEMON: &str = "http://127.0.0.1:8899";
 
 const HELP: &str = "\
 fcode: native coding-agent harness
@@ -62,6 +61,7 @@ USAGE:
     fcode doctor [--redact]      Diagnose credentials, daemon, and data dir
     fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
     fcode update [--check|--yes] Check and verify GitHub Releases updates
+    --profile <NAME>             Runtime profile: dev (8900), rc (8898), stable (8899)
     --version, -h, --help
 
 RUN OPTIONS:
@@ -81,7 +81,16 @@ SWARM OPTIONS:
 
 /// Entry point invoked by the `fcode` binary.
 pub fn main_entry() -> std::process::ExitCode {
-    let mut args = std::env::args().skip(1);
+    let mut raw = std::env::args().skip(1).collect::<Vec<_>>();
+    match fcode_protocol::profile::take_profile_flag(&mut raw) {
+        Ok(Some(profile)) => fcode_protocol::profile::set_active_profile(profile),
+        Ok(None) => {}
+        Err(message) => {
+            eprintln!("fcode: {message}");
+            return std::process::ExitCode::FAILURE;
+        }
+    }
+    let mut args = raw.into_iter();
     let Some(command) = args.next() else {
         return exit(run_tui(Vec::new()));
     };
@@ -192,6 +201,10 @@ pub(super) fn sibling(name: &str) -> PathBuf {
 fn exec_sibling(name: &str, args: &[String]) -> Result<(), String> {
     let status = Command::new(sibling(name))
         .args(args)
+        .env(
+            "FCODE_PROFILE",
+            fcode_protocol::profile::active_profile().as_str(),
+        )
         .status()
         .map_err(|error| format!("cannot start {name}: {error}"))?;
     if status.success() {
@@ -206,6 +219,10 @@ fn run_tui(args: Vec<String>) -> Result<(), String> {
     let url = runtime.block_on(async { ensure_daemon().await.map(|api| api.base) })?;
     let mut command = Command::new(sibling("fcode-tui"));
     command.env("FCODE_DAEMON_URL", &url);
+    command.env(
+        "FCODE_PROFILE",
+        fcode_protocol::profile::active_profile().as_str(),
+    );
     command.args(args);
     let status = command
         .status()
@@ -225,8 +242,7 @@ pub(super) struct Api {
 
 impl Api {
     pub(super) fn new() -> Result<Self, String> {
-        let base = std::env::var("FCODE_DAEMON_URL").unwrap_or_else(|_| DEFAULT_DAEMON.to_string());
-        Self::with_base(base)
+        Self::with_base(fcode_protocol::profile::default_daemon_url())
     }
 
     pub(super) fn with_base(base: impl Into<String>) -> Result<Self, String> {
@@ -315,7 +331,14 @@ pub(super) async fn ensure_daemon() -> Result<Api, String> {
         .arg("--db")
         .arg(data.join("fcode.sqlite3"))
         .arg("--http")
-        .arg("127.0.0.1:8899")
+        .arg(format!(
+            "127.0.0.1:{}",
+            fcode_protocol::profile::http_port()
+        ))
+        .env(
+            "FCODE_PROFILE",
+            fcode_protocol::profile::active_profile().as_str(),
+        )
         .stdout(log.try_clone().map_err(|error| error.to_string())?)
         .stderr(log);
     #[cfg(unix)]
@@ -357,8 +380,11 @@ pub(super) fn truncate(value: &str, max: usize) -> String {
 
 /// Retained for command parsing tests.
 #[must_use]
-pub fn model_defaults() -> BTreeMap<&'static str, &'static str> {
-    BTreeMap::from([("model", DEFAULT_MODEL), ("daemon", DEFAULT_DAEMON)])
+pub fn model_defaults() -> BTreeMap<&'static str, String> {
+    BTreeMap::from([
+        ("model", DEFAULT_MODEL.to_string()),
+        ("daemon", fcode_protocol::profile::default_daemon_url()),
+    ])
 }
 
 /// First ready chat `provider/model` route in a daemon `/api/v1/models`

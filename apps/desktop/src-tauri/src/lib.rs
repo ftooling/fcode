@@ -8,9 +8,11 @@
 //! `portable-pty` child, and custom provider config is validated before it is
 //! written to `providers.toml`.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Mutex;
 
@@ -20,11 +22,39 @@ use reqwest::redirect::Policy;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use specta::Type;
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_specta::{collect_commands, collect_events, Builder};
 
-/// Only the loopback daemon is ever contacted.
-const DAEMON_URL: &str = "http://127.0.0.1:8899";
+/// Only the loopback daemon is ever contacted; the URL follows the active
+/// profile, and `FCODE_DAEMON_URL` is accepted only when it targets loopback.
+fn daemon_url() -> String {
+    let fallback = format!("http://127.0.0.1:{}", fcode_protocol::profile::http_port());
+    let Ok(raw) = std::env::var("FCODE_DAEMON_URL") else {
+        return fallback;
+    };
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return fallback;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return fallback;
+    };
+    if url.scheme() != "http"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return fallback;
+    }
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        trimmed.to_string()
+    } else {
+        fallback
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize, Type, tauri_specta::Event)]
 struct PtyOutput(String);
@@ -42,7 +72,7 @@ struct ClipboardImage {
 /// Encode bytes as standard base64 without pulling an extra runtime crate.
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut output = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let first = chunk[0];
         let second = *chunk.get(1).unwrap_or(&0);
@@ -81,15 +111,22 @@ impl Drop for PtyState {
 }
 
 struct DesktopState {
-    pty: Mutex<Option<PtyState>>,
+    /// Per-window PTY sessions keyed by webview window label so multiple
+    /// windows never share terminal state or cross-talk on PTY output events.
+    pty: Mutex<HashMap<String, PtyState>>,
     workspace: Mutex<PathBuf>,
+    /// Per-window launch route (`cwd` / `session`) consumed by a new window.
+    window_routes: Mutex<HashMap<String, String>>,
+    next_window_id: AtomicU64,
 }
 
 impl Default for DesktopState {
     fn default() -> Self {
         Self {
-            pty: Mutex::new(None),
+            pty: Mutex::new(HashMap::new()),
             workspace: Mutex::new(resolve_initial_workspace()),
+            window_routes: Mutex::new(HashMap::new()),
+            next_window_id: AtomicU64::new(1),
         }
     }
 }
@@ -167,9 +204,13 @@ fn daemon_binary_candidates() -> Vec<PathBuf> {
     {
         if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
             if !local_appdata.is_empty() {
+                let app_dir = fcode_protocol::profile::profile_dir_name(
+                    "fcode",
+                    fcode_protocol::profile::active_profile(),
+                );
                 out.push(
                     PathBuf::from(local_appdata)
-                        .join("fcode")
+                        .join(app_dir)
                         .join("bin")
                         .join("fcode-daemon.exe"),
                 );
@@ -186,6 +227,7 @@ fn daemon_binary_candidates() -> Vec<PathBuf> {
 }
 
 async fn ensure_daemon_running() {
+    let daemon = daemon_url();
     let Ok(probe) = reqwest::Client::builder()
         .redirect(Policy::none())
         .timeout(std::time::Duration::from_millis(500))
@@ -193,7 +235,7 @@ async fn ensure_daemon_running() {
     else {
         return;
     };
-    if let Ok(resp) = probe.get(format!("{DAEMON_URL}/healthz")).send().await {
+    if let Ok(resp) = probe.get(format!("{daemon}/healthz")).send().await {
         if resp.status().is_success() {
             if let Ok(text) = resp.text().await {
                 if text.contains("\"ok\"") || text.contains("fcode") {
@@ -214,7 +256,12 @@ async fn ensure_daemon_running() {
         cmd.arg("--db")
             .arg(data.join("fcode.sqlite3"))
             .arg("--http")
-            .arg("127.0.0.1:8899")
+            .arg(format!("127.0.0.1:{}", fcode_protocol::profile::http_port()))
+            .env(
+                "FCODE_PROFILE",
+                fcode_protocol::profile::active_profile().as_str(),
+            )
+            .env("FCODE_DATA_DIR", &data)
             .stdin(std::process::Stdio::null());
         #[cfg(unix)]
         cmd.arg("--socket").arg(data.join("ipc").join("fcode.sock"));
@@ -239,6 +286,9 @@ async fn ensure_daemon_running() {
             cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
         }
         if let Ok(child) = cmd.spawn() {
+            // Record the spawned PID so an update restart can stop exactly the
+            // daemon owned by this desktop profile.
+            let _ = std::fs::write(data.join("daemon.pid"), child.id().to_string());
             // Deliberately hand the child to the OS: dropping the handle never
             // kills the daemon. Reopen attaches to the healthy daemon via the
             // health probe above and replays journal events.
@@ -246,7 +296,7 @@ async fn ensure_daemon_running() {
             for _ in 0..40 {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 if probe
-                    .get(format!("{DAEMON_URL}/healthz"))
+                    .get(format!("{daemon}/healthz"))
                     .send()
                     .await
                     .is_ok_and(|r| r.status().is_success())
@@ -402,7 +452,7 @@ async fn response_text(response: reqwest::Response) -> Result<String, String> {
 #[specta::specta]
 async fn daemon_health() -> Result<String, String> {
     let response = client()?
-        .get(format!("{DAEMON_URL}/healthz"))
+        .get(format!("{}/healthz", daemon_url()))
         .send()
         .await
         .map_err(|error| error.to_string())?;
@@ -414,7 +464,7 @@ async fn daemon_health() -> Result<String, String> {
 async fn daemon_get(path: String) -> Result<String, String> {
     validate_path(&path)?;
     let response = client()?
-        .get(format!("{DAEMON_URL}{path}"))
+        .get(format!("{}{path}", daemon_url()))
         .send()
         .await
         .map_err(|error| error.to_string())?;
@@ -427,7 +477,7 @@ async fn daemon_post(path: String, body: String) -> Result<String, String> {
     validate_path(&path)?;
     let body: Value = serde_json::from_str(&body).map_err(|error| error.to_string())?;
     let response = client()?
-        .post(format!("{DAEMON_URL}{path}"))
+        .post(format!("{}{path}", daemon_url()))
         .json(&body)
         .send()
         .await
@@ -441,7 +491,7 @@ async fn daemon_patch(path: String, body: String) -> Result<String, String> {
     validate_path(&path)?;
     let body: Value = serde_json::from_str(&body).map_err(|error| error.to_string())?;
     let response = client()?
-        .patch(format!("{DAEMON_URL}{path}"))
+        .patch(format!("{}{path}", daemon_url()))
         .json(&body)
         .send()
         .await
@@ -454,7 +504,7 @@ async fn daemon_patch(path: String, body: String) -> Result<String, String> {
 async fn daemon_delete(path: String) -> Result<String, String> {
     validate_path(&path)?;
     let response = client()?
-        .delete(format!("{DAEMON_URL}{path}"))
+        .delete(format!("{}{path}", daemon_url()))
         .send()
         .await
         .map_err(|error| error.to_string())?;
@@ -472,7 +522,7 @@ fn workspace_info(state: State<'_, DesktopState>) -> Result<String, String> {
     Ok(json!({
         "cwd": workspace.display().to_string(),
         "branch": detect_branch(&workspace),
-        "daemon": DAEMON_URL,
+        "daemon": daemon_url(),
         "version": env!("CARGO_PKG_VERSION"),
         "commit": fcode_protocol::BUILD_COMMIT,
         "platform": std::env::consts::OS,
@@ -859,7 +909,7 @@ fn pack_clipboard_rgba(width: usize, height: usize, bytes: &[u8]) -> Option<Vec<
     if bytes.len() == expected {
         return Some(bytes.to_vec());
     }
-    if height == 0 || bytes.len() % height != 0 {
+    if height == 0 || !bytes.len().is_multiple_of(height) {
         return None;
     }
     let stride = bytes.len() / height;
@@ -994,12 +1044,21 @@ fn read_image_path(path: String) -> Result<Option<ClipboardImage>, String> {
 
 #[tauri::command]
 #[specta::specta]
-fn spawn_shell(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
+fn spawn_shell(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    window_label: String,
+) -> Result<(), String> {
+    let window_label = if window_label.trim().is_empty() {
+        "main".to_string()
+    } else {
+        window_label
+    };
     if state
         .pty
         .lock()
         .map_err(|error| error.to_string())?
-        .is_some()
+        .contains_key(&window_label)
     {
         return Ok(());
     }
@@ -1125,6 +1184,7 @@ fn spawn_shell(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), Str
             let _ = writer.flush();
         }
     });
+    let reader_label = window_label.clone();
     let reader = std::thread::spawn(move || {
         let mut buffer = [0u8; 8192];
         loop {
@@ -1132,25 +1192,49 @@ fn spawn_shell(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), Str
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let text = String::from_utf8_lossy(&buffer[..n]).to_string();
-                    let _ = app.emit("pty-output", PtyOutput(text));
+                    let target = app.get_webview_window(&reader_label);
+                    match target {
+                        Some(window) => {
+                            let _ = window.emit("pty-output", PtyOutput(text));
+                        }
+                        None => {
+                            let _ = app.emit("pty-output", PtyOutput(text));
+                        }
+                    }
                 }
             }
         }
     });
-    *state.pty.lock().map_err(|error| error.to_string())? = Some(PtyState {
-        _master: pair.master,
-        child,
-        writer: tx,
-        reader: Some(reader),
-    });
+    state
+        .pty
+        .lock()
+        .map_err(|error| error.to_string())?
+        .insert(
+            window_label,
+            PtyState {
+                _master: pair.master,
+                child,
+                writer: tx,
+                reader: Some(reader),
+            },
+        );
     Ok(())
 }
 
 #[tauri::command]
 #[specta::specta]
-fn write_shell(state: State<'_, DesktopState>, data: String) -> Result<(), String> {
+fn write_shell(
+    state: State<'_, DesktopState>,
+    window_label: String,
+    data: String,
+) -> Result<(), String> {
+    let window_label = if window_label.trim().is_empty() {
+        "main".to_string()
+    } else {
+        window_label
+    };
     let guard = state.pty.lock().map_err(|error| error.to_string())?;
-    let pty = guard.as_ref().ok_or("terminal is not running")?;
+    let pty = guard.get(&window_label).ok_or("terminal is not running")?;
     pty.writer
         .try_send(data.into_bytes())
         .map_err(|_| "terminal input is full; drop some output and retry".to_string())
@@ -1344,7 +1428,7 @@ async fn add_custom_provider(
     std::fs::rename(&tmp, &path).map_err(|error| error.to_string())?;
     if let Ok(http) = client() {
         let _ = http
-            .post(format!("{DAEMON_URL}/api/v1/providers/reload"))
+            .post(format!("{}/api/v1/providers/reload", daemon_url()))
             .json(&json!({}))
             .send()
             .await;
@@ -1717,28 +1801,140 @@ fn open_project_terminal(state: State<'_, DesktopState>, path: String) -> Result
     Ok(dir.display().to_string())
 }
 
-/// Launch a SHA256-verified update asset staged by the daemon inside the
-/// fixed data-directory `updates/` folder. Rejects any path outside that
-/// folder so a compromised renderer cannot execute arbitrary files.
+fn restore_state_path() -> PathBuf {
+    data_dir().join("restore-state.json")
+}
+
+fn read_restore_state() -> Value {
+    std::fs::read_to_string(restore_state_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+fn write_restore_state(value: &Value) -> Result<(), String> {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    let tmp = dir.join("restore-state.json.tmp");
+    std::fs::write(&tmp, text).map_err(|error| error.to_string())?;
+    if std::fs::rename(&tmp, restore_state_path()).is_err() {
+        let _ = std::fs::remove_file(restore_state_path());
+        std::fs::rename(&tmp, restore_state_path()).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 #[specta::specta]
-fn install_staged_update(path: String) -> Result<String, String> {
+fn get_restore_state() -> Result<String, String> {
+    Ok(read_restore_state().to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn acknowledge_update_launch() -> Result<(), String> {
+    let mut state = read_restore_state();
+    if let Some(object) = state.as_object_mut() {
+        object.remove("just_updated_from");
+    }
+    write_restore_state(&state)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn window_context(state: State<'_, DesktopState>, window_label: String) -> Result<String, String> {
+    let label = if window_label.trim().is_empty() {
+        "main".to_string()
+    } else {
+        window_label
+    };
+    let route = state
+        .window_routes
+        .lock()
+        .map_err(|error| error.to_string())?
+        .remove(&label)
+        .unwrap_or_else(|| "{}".to_string());
+    Ok(route)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn open_new_window(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    cwd: Option<String>,
+    session_id: Option<String>,
+) -> Result<String, String> {
+    let label = loop {
+        let sequence = state.next_window_id.fetch_add(1, Ordering::SeqCst);
+        let candidate = format!("window-{sequence}");
+        if app.get_webview_window(&candidate).is_none() {
+            break candidate;
+        }
+    };
+    let route = json!({
+        "cwd": cwd.filter(|value| !value.trim().is_empty()),
+        "session_id": session_id.filter(|value| !value.trim().is_empty()),
+    })
+    .to_string();
+    state
+        .window_routes
+        .lock()
+        .map_err(|error| error.to_string())?
+        .insert(label.clone(), route);
+    let window = match WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
+        .title("fcode")
+        .inner_size(1440.0, 900.0)
+        .min_inner_size(960.0, 640.0)
+        .build()
+    {
+        Ok(window) => window,
+        Err(error) => {
+            if let Ok(mut routes) = state.window_routes.lock() {
+                routes.remove(&label);
+            }
+            return Err(format!("cannot open new window: {error}"));
+        }
+    };
+    let cleanup_app = app.clone();
+    let cleanup_label = label.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            let state = cleanup_app.state::<DesktopState>();
+            if let Ok(mut sessions) = state.pty.lock() {
+                sessions.remove(&cleanup_label);
+            }
+            if let Ok(mut routes) = state.window_routes.lock() {
+                routes.remove(&cleanup_label);
+            };
+        }
+    });
+    Ok(label)
+}
+
+/// Validate that a staged update path points at a file inside the fixed
+/// per-profile updates staging folder.
+fn validate_staged_update_path(path: &str) -> Result<PathBuf, String> {
     let candidate = dunce::canonicalize(path.trim())
         .map_err(|error| format!("staged update is not accessible: {error}"))?;
     if !candidate.is_file() {
         return Err("staged update must be a file".to_string());
     }
     let mut staging_roots = vec![data_dir().join("updates")];
-    // The standalone daemon historically stages under the home data folder;
-    // accept that fixed user-owned location as well as the desktop data dir.
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        staging_roots.push(
-            PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("fcode")
-                .join("updates"),
-        );
+    // Legacy stable daemon staging location stays readable only for the stable
+    // profile; dev/rc profiles cannot install assets from another profile.
+    if fcode_protocol::profile::active_profile() == fcode_protocol::profile::Profile::Stable {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            staging_roots.push(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("fcode")
+                    .join("updates"),
+            );
+        }
     }
     let inside_staging = staging_roots
         .iter()
@@ -1746,6 +1942,16 @@ fn install_staged_update(path: String) -> Result<String, String> {
     if !inside_staging {
         return Err("staged update must be a file inside the update staging folder".to_string());
     }
+    Ok(candidate)
+}
+
+/// Launch a SHA256-verified update asset staged by the daemon inside the
+/// fixed data-directory `updates/` folder. Rejects any path outside that
+/// folder so a compromised renderer cannot execute arbitrary files.
+#[tauri::command]
+#[specta::specta]
+fn install_staged_update(path: String) -> Result<String, String> {
+    let candidate = validate_staged_update_path(&path)?;
     #[cfg(windows)]
     {
         let extension = candidate
@@ -1766,6 +1972,259 @@ fn install_staged_update(path: String) -> Result<String, String> {
         open_path_in_os(&candidate)?;
     }
     Ok(candidate.display().to_string())
+}
+
+fn merge_restore_state(
+    restore_json: &str,
+    bounds: Option<WindowBoundsState>,
+    just_updated_from: Option<&str>,
+) -> Result<(), String> {
+    if restore_json.len() > 128 * 1024 {
+        return Err("restore state payload is too large".to_string());
+    }
+    let payload: Value = if restore_json.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(restore_json).map_err(|error| format!("restore state: {error}"))?
+    };
+    let mut state = read_restore_state();
+    let Some(object) = state.as_object_mut() else {
+        return Err("restore state is not a JSON object".to_string());
+    };
+    if let Some(workspaces) = payload.get("workspaces").and_then(Value::as_array) {
+        let trimmed = workspaces
+            .iter()
+            .filter_map(|entry| {
+                let entry = entry.as_object()?;
+                let path = entry.get("path")?.as_str()?;
+                if path.trim().is_empty() || path.len() > 4096 {
+                    return None;
+                }
+                Some(json!({
+                    "path": path,
+                    "name": entry.get("name").and_then(Value::as_str).unwrap_or("").chars().take(120).collect::<String>(),
+                    "pinned": entry.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+                    "lastUsed": entry.get("lastUsed").and_then(Value::as_u64).unwrap_or(0),
+                }))
+            })
+            .take(12)
+            .collect::<Vec<_>>();
+        object.insert("workspaces".to_string(), Value::Array(trimmed));
+    }
+    if let Some(session_id) = payload
+        .get("active_session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+    {
+        object.insert(
+            "active_session_id".to_string(),
+            Value::String(session_id.to_string()),
+        );
+    }
+    if let Some(locale) = payload
+        .get("locale")
+        .and_then(Value::as_str)
+        .filter(|value| matches!(*value, "en" | "tr"))
+    {
+        object.insert("locale".to_string(), Value::String(locale.to_string()));
+    }
+    if let Some(theme) = payload
+        .get("theme")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 64)
+    {
+        object.insert("theme".to_string(), Value::String(theme.to_string()));
+    }
+    if let Some(bounds) = bounds {
+        save_window_bounds(&bounds);
+        object.insert(
+            "bounds".to_string(),
+            serde_json::to_value(bounds).map_err(|error| error.to_string())?,
+        );
+    }
+    if let Some(previous) = just_updated_from {
+        object.insert(
+            "just_updated_from".to_string(),
+            Value::String(previous.to_string()),
+        );
+    }
+    write_restore_state(&state)
+}
+
+#[cfg(windows)]
+fn write_relaunch_trampoline(
+    installer: &Path,
+    exe: &Path,
+    desktop_pid: u32,
+) -> Result<PathBuf, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let dir = data_dir().join("updates");
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let script = dir.join("relaunch-update.ps1");
+    let contents = r#"param(
+  [Parameter(Mandatory=$true)][string]$Installer,
+  [Parameter(Mandatory=$true)][string]$Exe,
+  [Parameter(Mandatory=$true)][int]$ProcessId
+)
+$deadline = (Get-Date).AddSeconds(30)
+while ((Get-Date) -lt $deadline) {
+  $running = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+  if (-not $running) { break }
+  Start-Sleep -Milliseconds 250
+}
+Start-Sleep -Milliseconds 400
+try { Start-Process -FilePath $Installer -ArgumentList '/S' -Wait -PassThru | Out-Null } catch { }
+if (Test-Path -LiteralPath $Exe) { Start-Process -FilePath $Exe | Out-Null }
+"#;
+    std::fs::write(&script, contents).map_err(|error| error.to_string())?;
+    let mut command = std::process::Command::new("powershell.exe");
+    command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script)
+        .arg("-Installer")
+        .arg(installer)
+        .arg("-Exe")
+        .arg(exe)
+        .arg("-ProcessId")
+        .arg(desktop_pid.to_string())
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    command
+        .spawn()
+        .map_err(|error| format!("cannot launch update relaunch trampoline: {error}"))?;
+    Ok(script)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+async fn shutdown_daemon_for_update() {
+    let daemon = daemon_url();
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .timeout(std::time::Duration::from_millis(1200))
+        .build()
+    else {
+        return;
+    };
+    if let Ok(token) = std::fs::read_to_string(data_dir().join("updater.token")) {
+        let token = token.trim().to_string();
+        if !token.is_empty() {
+            let _ = client
+                .post(format!("{daemon}/api/v1/daemon/shutdown"))
+                .header("x-fcode-updater-token", token)
+                .json(&json!({ "reason": "update" }))
+                .send()
+                .await;
+        }
+    }
+    for _ in 0..25 {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let healthy = client
+            .get(format!("{daemon}/healthz"))
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success());
+        if !healthy {
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(pid) = std::fs::read_to_string(data_dir().join("daemon.pid"))
+            .map(|text| text.trim().to_string())
+            .and_then(|text| text.parse::<u32>().map_err(|_| std::io::Error::other("pid")))
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            // Verify the PID still belongs to fcode-daemon.exe before killing
+            // its process tree so a stale PID file can never target another app.
+            let script = format!(
+                "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction SilentlyContinue;                  if ($p -and $p.Name -eq 'fcode-daemon.exe') {{ Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue }}"
+            );
+            let _ = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &script,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+}
+
+/// Persist restore state, stop the owned daemon cleanly, and apply a verified
+/// update. On Windows this launches a detached trampoline that runs the NSIS
+/// installer silently and relaunches the updated app; on Linux/macOS the
+/// verified artifact is opened with explicit manual instructions instead of
+/// silently exiting.
+#[tauri::command]
+#[specta::specta]
+async fn apply_update_and_restart(
+    app: AppHandle,
+    path: String,
+    restore_json: String,
+) -> Result<String, String> {
+    let candidate = validate_staged_update_path(&path)?;
+    let bounds = app
+        .get_webview_window("main")
+        .and_then(|window| snapshot_window_bounds(&window));
+    #[cfg(windows)]
+    {
+        let extension = candidate
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if extension != "exe" {
+            return Err("Windows staged updates must be an .exe installer".to_string());
+        }
+        let current_version = env!("CARGO_PKG_VERSION");
+        merge_restore_state(&restore_json, bounds, Some(current_version))?;
+        shutdown_daemon_for_update().await;
+        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        let script = write_relaunch_trampoline(&candidate, &exe, std::process::id())?;
+        let exit_app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(650));
+            exit_app.exit(0);
+        });
+        Ok(json!({
+            "ok": true,
+            "restarted": true,
+            "mode": "windows-nsis",
+            "path": candidate.display().to_string(),
+            "trampoline": script.display().to_string(),
+        })
+        .to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        merge_restore_state(&restore_json, bounds, None)?;
+        open_path_in_os(&candidate)?;
+        Ok(json!({
+            "ok": true,
+            "restarted": false,
+            "mode": "manual",
+            "path": candidate.display().to_string(),
+            "message": "verified update opened; follow the installer instructions and relaunch fcode",
+        })
+        .to_string())
+    }
 }
 
 fn specta_builder() -> Builder<tauri::Wry> {
@@ -1793,7 +2252,12 @@ fn specta_builder() -> Builder<tauri::Wry> {
             open_external_url,
             open_project_folder,
             open_project_terminal,
-            install_staged_update
+            install_staged_update,
+            get_restore_state,
+            acknowledge_update_launch,
+            window_context,
+            open_new_window,
+            apply_update_and_restart
         ])
         .events(collect_events![PtyOutput])
 }
@@ -1901,11 +2365,15 @@ fn data_dir() -> PathBuf {
             return PathBuf::from(explicit);
         }
     }
+    let app_dir = fcode_protocol::profile::profile_dir_name(
+        "fcode",
+        fcode_protocol::profile::active_profile(),
+    );
     #[cfg(windows)]
     {
         if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
             if !local_appdata.is_empty() {
-                return PathBuf::from(local_appdata).join("fcode");
+                return PathBuf::from(local_appdata).join(&app_dir);
             }
         }
     }
@@ -1913,7 +2381,7 @@ fn data_dir() -> PathBuf {
     {
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
             if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("fcode");
+                return PathBuf::from(xdg).join(&app_dir);
             }
         }
     }
@@ -1923,7 +2391,7 @@ fn data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".local")
         .join("share")
-        .join("fcode")
+        .join(app_dir)
 }
 
 fn provider_config_path() -> PathBuf {
@@ -2065,7 +2533,7 @@ mod tests {
     #[test]
     fn pack_clipboard_rgba_accepts_tight_and_padded_rows() {
         let tight = vec![1, 2, 3, 4, 5, 6, 7, 8];
-        assert_eq!(pack_clipboard_rgba(2, 1, &tight), Some(tight));
+        assert_eq!(pack_clipboard_rgba(2, 1, &tight), Some(tight.clone()));
         // Two rows of 2 RGBA pixels (8 bytes) padded to a 12-byte stride.
         let padded = vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 10, 11, 12, 13, 14, 15, 16, 17, 9, 9, 9, 9,

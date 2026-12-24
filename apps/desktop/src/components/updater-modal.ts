@@ -12,6 +12,7 @@ import { escapeHtml, markdown } from "../lib/format";
 import { pushManagedOverlay } from "../ui/overlay";
 import { state } from "../state/store";
 import type { UpdateStatus } from "../state/types";
+import { fetchUpdateStatus, patchSettings, restartToUpdate } from "../state/actions-settings";
 
 type UpdateCallback = () => Promise<void>;
 
@@ -90,14 +91,59 @@ export function renderUpdaterSection(onCheck: UpdateCallback, onApply: UpdateCal
   return updaterCardMarkup(currentStatus());
 }
 
+function updaterProgressMarkup(): string {
+  const progress = state.updateProgress;
+  if (!progress || progress.phase === "idle" || progress.phase === "checking") return "";
+  const percent = Math.max(0, Math.min(100, Math.round(Number(progress.percent ?? 0))));
+  if (progress.phase === "downloading") {
+    return `<div class="updater-progress" data-update-progress data-phase="downloading">
+      <div class="updater-progress-head">
+        <span>${escapeHtml(t("updater.downloading", { percent }))}</span>
+        <strong>${percent}%</strong>
+      </div>
+      <div class="updater-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
+        <div class="updater-progress-fill" style="width:${percent}%"></div>
+      </div>
+    </div>`;
+  }
+  if (progress.phase === "ready_to_restart") {
+    return `<div class="updater-progress" data-update-progress data-phase="ready_to_restart">
+      <div class="updater-progress-head">
+        <span>${escapeHtml(t("updater.readyToRestart"))}</span>
+        <strong>100%</strong>
+      </div>
+      <div class="updater-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+        <div class="updater-progress-fill" style="width:100%"></div>
+      </div>
+    </div>`;
+  }
+  if (progress.phase === "error") {
+    return `<div class="updater-progress is-error" data-update-progress data-phase="error">
+      <div class="updater-progress-head">
+        <span>${escapeHtml(t("updater.downloadError", { error: String(progress.error ?? "unknown") }))}</span>
+      </div>
+    </div>`;
+  }
+  return "";
+}
+
 function updaterCardMarkup(status: UpdateStatus): string {
   const current = String(status.current_version || `v${state.version}`);
   const label = statusLabel(status.status);
   const canApply = status.status === "update_available" && status.update_available;
+  const progress = state.updateProgress;
+  const downloading = progress?.phase === "downloading";
+  const ready = progress?.phase === "ready_to_restart" || state.updateReady;
   const notesText = releaseNotesMarkdown(status);
   const notes = markdown(notesText);
   const hasNotes = Boolean(String(status.notes ?? status.notes_summary ?? "").trim());
   const releaseUrl = status.release_url ? String(status.release_url) : "";
+  const channel = state.updateChannel === "rc" ? "rc" : "stable";
+  const percent = Math.max(0, Math.min(100, Math.round(Number(progress?.percent ?? 0))));
+  const applyLabel = downloading
+    ? t("updater.pillDownloading", { percent })
+    : t("updater.downloadVerify");
+  const applyDisabled = !canApply || downloading || ready;
 
   return `<div class="updater-card" data-updater-card>
     <div class="updater-head">
@@ -109,12 +155,31 @@ function updaterCardMarkup(status: UpdateStatus): string {
       <span>${escapeHtml(t("updater.latest"))} <strong>${escapeHtml(releaseTag(status))}</strong></span>
       ${status.asset_name ? `<span>${escapeHtml(t("updater.asset"))} <code>${escapeHtml(status.asset_name)}</code></span>` : ""}
     </div>
+    <div class="updater-preferences">
+      <label class="updater-pref-field">
+        <span>${escapeHtml(t("updater.channel"))}</span>
+        <select data-update-channel aria-label="${escapeHtml(t("updater.channel"))}">
+          <option value="stable"${channel === "stable" ? " selected" : ""}>${escapeHtml(t("updater.channelStable"))}</option>
+          <option value="rc"${channel === "rc" ? " selected" : ""}>${escapeHtml(t("updater.channelRc"))}</option>
+        </select>
+        <small>${escapeHtml(t("updater.channelDesc"))}</small>
+      </label>
+      <label class="updater-pref-toggle">
+        <input type="checkbox" data-update-auto-download${state.updateAutoDownload ? " checked" : ""}>
+        <span>
+          <strong>${escapeHtml(t("updater.autoDownload"))}</strong>
+          <small>${escapeHtml(t("updater.autoDownloadDesc"))}</small>
+        </span>
+      </label>
+    </div>
+    ${updaterProgressMarkup()}
     <p class="updater-notes-label">${escapeHtml(t("updater.notesTitle"))}</p>
     <div class="updater-notes markdown-body" data-updater-notes tabindex="0" role="region" aria-label="${escapeHtml(t("updater.notesTitle"))}">${notes}</div>
     ${(hasNotes || releaseUrl) ? `<button type="button" class="link-button updater-release" data-update-notes ${MIN}>${escapeHtml(t("updater.viewNotes"))}</button>` : ""}
     <div class="updater-actions">
       <button type="button" class="ghost-button small" data-update-check>${escapeHtml(t("updater.checkNow"))}</button>
-      <button type="button" class="primary-button small" data-update-apply${canApply ? "" : " disabled"}>${escapeHtml(t("updater.downloadVerify"))}</button>
+      ${ready ? `<button type="button" class="primary-button small" data-update-restart>${escapeHtml(t("updater.restartNow"))}</button>` : ""}
+      <button type="button" class="primary-button small" data-update-apply${applyDisabled ? " disabled" : ""}>${escapeHtml(applyLabel)}</button>
     </div>
   </div>`;
 }
@@ -130,6 +195,23 @@ function bindCard(card: HTMLElement, onCheck: UpdateCallback, onApply: UpdateCal
   });
   card.querySelector<HTMLElement>("[data-update-notes]")?.addEventListener("click", () => {
     openReleaseNotesModal(currentStatus());
+  });
+  const restart = card.querySelector<HTMLElement>("[data-update-restart]");
+  if (restart) {
+    restart.addEventListener("click", () => {
+      void restartToUpdate();
+    });
+  }
+  const channel = card.querySelector<HTMLSelectElement>("[data-update-channel]");
+  channel?.addEventListener("change", () => {
+    const value = channel.value === "rc" ? "rc" : "stable";
+    state.updateChannel = value;
+    void patchSettings({ update_channel: value }).then(() => onCheck());
+  });
+  const auto = card.querySelector<HTMLInputElement>("[data-update-auto-download]");
+  auto?.addEventListener("change", () => {
+    state.updateAutoDownload = auto.checked;
+    void patchSettings({ update_auto_download_enabled: auto.checked }).then(() => onCheck());
   });
 }
 
@@ -183,6 +265,26 @@ export function openUpdaterModal(onCheck: UpdateCallback, onApply: UpdateCallbac
     });
     target.querySelector<HTMLElement>("[data-update-notes]")?.addEventListener("click", () => {
       openReleaseNotesModal(currentStatus());
+    });
+    target.querySelector<HTMLElement>("[data-update-restart]")?.addEventListener("click", () => {
+      void restartToUpdate();
+    });
+    const channel = target.querySelector<HTMLSelectElement>("[data-update-channel]");
+    channel?.addEventListener("change", () => {
+      const value = channel.value === "rc" ? "rc" : "stable";
+      state.updateChannel = value;
+      void patchSettings({ update_channel: value }).then(async () => {
+        await fetchUpdateStatus(true);
+        refresh();
+      });
+    });
+    const auto = target.querySelector<HTMLInputElement>("[data-update-auto-download]");
+    auto?.addEventListener("change", () => {
+      state.updateAutoDownload = auto.checked;
+      void patchSettings({ update_auto_download_enabled: auto.checked }).then(async () => {
+        await fetchUpdateStatus(true);
+        refresh();
+      });
     });
   };
 
