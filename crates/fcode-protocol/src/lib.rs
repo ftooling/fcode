@@ -15,6 +15,7 @@ pub mod event;
 pub mod ids;
 pub mod ipc;
 pub mod paths;
+pub mod profile;
 mod schema;
 pub mod session;
 

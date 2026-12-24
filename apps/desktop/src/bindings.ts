@@ -61,17 +61,17 @@ async setWorkspace(path: string) : Promise<Result<string, string>> {
     else return { status: "error", error: e  as any };
 }
 },
-async spawnShell() : Promise<Result<null, string>> {
+async spawnShell(windowLabel: string) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("spawn_shell") };
+    return { status: "ok", data: await TAURI_INVOKE("spawn_shell", { windowLabel }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async writeShell(data: string) : Promise<Result<null, string>> {
+async writeShell(windowLabel: string, data: string) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("write_shell", { data }) };
+    return { status: "ok", data: await TAURI_INVOKE("write_shell", { windowLabel, data }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -117,6 +117,10 @@ async createWorktree(repository: string, name: string) : Promise<Result<string, 
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Create a worktree at an explicit destination using a validated branch
+ * name. Arguments are passed to git directly (never through a shell).
+ */
 async createWorktreeAt(repository: string, branch: string, path: string) : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("create_worktree_at", { repository, branch, path }) };
@@ -167,6 +171,11 @@ async openConfigPath(kind: string, cwd: string | null) : Promise<Result<string, 
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Open a validated external http(s) or mailto URL with the host browser.
+ * The URL is passed as a single argument (never through a shell) and its
+ * scheme is restricted so a compromised WebView cannot launch local files.
+ */
 async openExternalUrl(url: string) : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("open_external_url", { url }) };
@@ -191,9 +200,61 @@ async openProjectTerminal(path: string) : Promise<Result<string, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Launch a SHA256-verified update asset staged by the daemon inside the
+ * fixed data-directory `updates/` folder. Rejects any path outside that
+ * folder so a compromised renderer cannot execute arbitrary files.
+ */
 async installStagedUpdate(path: string) : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("install_staged_update", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getRestoreState() : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_restore_state") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async acknowledgeUpdateLaunch() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("acknowledge_update_launch") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async windowContext(windowLabel: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("window_context", { windowLabel }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async openNewWindow(cwd: string | null, sessionId: string | null) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("open_new_window", { cwd, sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Persist restore state, stop the owned daemon cleanly, and apply a verified
+ * update. On Windows this launches a detached trampoline that runs the NSIS
+ * installer silently and relaunches the updated app; on Linux/macOS the
+ * verified artifact is opened with explicit manual instructions instead of
+ * silently exiting.
+ */
+async applyUpdateAndRestart(path: string, restoreJson: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("apply_update_and_restart", { path, restoreJson }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

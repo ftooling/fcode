@@ -36,7 +36,8 @@ USAGE:
     fcode-tui [OPTIONS]
 
 OPTIONS:
-    --daemon <URL>    Daemon base URL (default: FCODE_DAEMON_URL or 127.0.0.1:8899)
+    --daemon <URL>    Daemon base URL (default: FCODE_DAEMON_URL or profile port)
+    --profile <NAME>  Runtime profile: dev, rc, or stable
     --session <ID>    Resume a session
     --model <ROUTE>   Model for a new session
     --cwd <PATH>      Workspace for a new session
@@ -69,13 +70,16 @@ pub fn main_entry() -> std::process::ExitCode {
 }
 
 fn parse_options() -> Result<Option<Options>, String> {
-    let mut daemon =
-        std::env::var("FCODE_DAEMON_URL").unwrap_or_else(|_| "http://127.0.0.1:8899".to_string());
+    let mut raw_args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let Some(profile) = fcode_protocol::profile::take_profile_flag(&mut raw_args)? {
+        fcode_protocol::profile::set_active_profile(profile);
+    }
+    let mut daemon = fcode_protocol::profile::default_daemon_url();
     let mut session = None;
     let mut model = std::env::var("FCODE_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
     let mut cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let mut inline = false;
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--daemon" => daemon = args.next().ok_or("--daemon requires a URL")?,
@@ -703,13 +707,17 @@ pub(super) fn data_dir() -> PathBuf {
     if let Ok(path) = std::env::var("FCODE_DATA_DIR") {
         return PathBuf::from(path);
     }
+    let app_dir = fcode_protocol::profile::profile_dir_name(
+        "fcode",
+        fcode_protocol::profile::active_profile(),
+    );
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".local")
         .join("share")
-        .join("fcode")
+        .join(app_dir)
 }
 
 pub(super) fn detect_branch(cwd: &std::path::Path) -> String {

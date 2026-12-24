@@ -70,10 +70,11 @@
 .topbar-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; min-width: 0; }
 .update-pill {
   display: inline-flex; align-items: center; gap: 5px; min-height: 28px;
-  max-width: 180px; padding: 0 9px; border-radius: 99px;
+  max-width: min(52vw, 460px); padding: 0 10px; border-radius: 99px;
   border: 1px solid color-mix(in srgb, var(--teal) 48%, var(--hairline));
   background: color-mix(in srgb, var(--teal) 14%, var(--elevated));
-  color: var(--teal); font-size: 10px; font-weight: 650; white-space: nowrap;
+  color: var(--teal); font-size: 10.5px; font-weight: 650; white-space: nowrap;
+  flex: 0 1 auto;
 }
 .update-pill[hidden] { display: none; }
 .update-pill:hover, .update-pill:focus-visible {
@@ -81,7 +82,7 @@
   border-color: color-mix(in srgb, var(--teal) 68%, var(--hairline));
 }
 .update-pill-dot { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 99px; background: var(--teal); box-shadow: 0 0 6px var(--teal); }
-#update-pill-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#update-pill-label { min-width: 0; overflow: visible; text-overflow: clip; }
 .session-heading { min-width: 0; }
 .session-title {
   font-size: 13.5px; font-weight: 650; letter-spacing: -0.01em;

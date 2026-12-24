@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Furkan Köykıran
 //! Shell event wiring: mode/repo/env pickers, sidebar tabs, inspector,
 //! workspace, model, palette, terminal and global shortcuts.
-import { apiDelete, apiPost } from "../api/client";
+import { apiDelete, apiPost, openNewWindow, openExternalUrl } from "../api/client";
 import type { ApprovalDecision } from "./approval";
 import { extractArtifactsFromMarkdown } from "./artifacts-panel";
 import { bindChatInteractions } from "./chat";
@@ -10,6 +10,7 @@ import { closeCommandPalette, openCommandPalette, renderCommandPalette, runPalet
 import { bindContextMenus, openProjectContextMenu, openSessionContextMenu } from "./context-menus";
 import { renderModelMenuMarkup } from "./composer";
 import { bindModalInteractions, handleSharedFormSubmit, handleSharedShellAction, openUpdaterModalDialog, openWizardDialog, renderInspectorView } from "./inspector-and-admin";
+import { dismissReportErrorBanner, openContextualErrorReport } from "./error-report";
 import { openReleaseNotesModal } from "./updater-modal";
 import { applyMcpAuthVisibility, openConfigTarget, openRawConfigModal, selectMcpTab } from "./raw-config";
 import { closeModal, showCloneRepoModal, showConfirmModal, showManualPathModal, showModal, showNewWorktreeModal, showRenameSessionModal, showSwarmModal } from "./modals";
@@ -22,8 +23,7 @@ import { cleanSessionTitle, displayWorkspacePath, escapeHtml, type Json } from "
 import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
 import { bindGlobalKeymap } from "../shortcuts/keymap";
 import { activeRepoCwd, applyUpdate, continueTurn, deleteSessionNote, exportSessionTranscript, fetchEnvironments, fetchGitBranches, fetchSystemInfo, fetchUpdateStatus, fetchWorkspaceRepos, loadExtensions, loadMemory, loadProvidersManage, loadSessionNotes, loadTelemetrySummary, loadVerticalPanels, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, refreshSessionMcp, renameSession, resolveApproval, retryLastPrompt, revertEdit, runVerticalPanelAction, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchGitBranch, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
-import { copySystemInfo, systemInfoMarkdown } from "../state/actions-settings";
-import { openExternalUrl } from "../api/client";
+import { copySystemInfo, systemInfoMarkdown, restartToUpdate } from "../state/actions-settings";
 import { collapsedProjects, state, togglePinnedWorkspace } from "../state/store";
 import { PERMISSION_MODES, REASONING_EFFORTS, SETTINGS_SECTIONS, type PermissionMode, type ReasoningEffort, type SettingsSection } from "../state/types";
 import { $, applyTheme, renderArtifactsDrawer, renderChat, renderModeMenu, renderModelButton, renderSidePanel, renderUpdatePill, renderWorkspaceTabs, setInspector, toast } from "./shell-chrome";
@@ -520,6 +520,7 @@ function bindWorkspaceChrome(showShellView: (view: ShellView) => void): void {
         badge: e.pinned ? "pinned" : undefined,
       })),
       headerHtml: `<div class="picker-quick-actions">
+        <button type="button" class="ghost-button small" data-action="new-window">${t("chrome.newWindow")}</button>
         <button type="button" class="ghost-button small" data-action="clone-repo">${t("chrome.cloneRepo")}</button>
         <button type="button" class="ghost-button small" data-action="new-worktree">${t("chrome.newWorktree")}</button>
         <button type="button" class="ghost-button small" data-action="manual-path">${t("chrome.enterPath")}</button>
@@ -539,7 +540,8 @@ function bindWorkspaceChrome(showShellView: (view: ShellView) => void): void {
     const pin = target.closest<HTMLElement>("[data-pin]")?.dataset.pin;
     if (pin) { togglePinnedWorkspace(pin); renderWorkspaceTabs(); openWs(); return; }
     const action = target.closest<HTMLElement>("[data-action]")?.dataset.action;
-    if (action === "pick-folder") { wsMenu.hidden = true; closeAllFloatingSurfaces(); void pickWorkspace(); }
+    if (action === "new-window") { wsMenu.hidden = true; closeAllFloatingSurfaces(); void openNewWindow(state.cwd || null, state.session); }
+    else if (action === "pick-folder") { wsMenu.hidden = true; closeAllFloatingSurfaces(); void pickWorkspace(); }
     else if (action === "manual-path") { wsMenu.hidden = true; closeAllFloatingSurfaces(); showManualPathModal(openWorkspace); }
     else if (action === "clone-repo") { wsMenu.hidden = true; closeAllFloatingSurfaces(); showCloneRepoModal(openWorkspace, toast); }
     else if (action === "new-worktree") { wsMenu.hidden = true; closeAllFloatingSurfaces(); showNewWorktreeModal(openWorkspace, toast); }
@@ -725,22 +727,36 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
   });
   const updatePill = document.querySelector<HTMLButtonElement>("#update-pill");
   updatePill?.addEventListener("click", async () => {
-    if (state.updateReady) {
-      const staged = state.updateStagedPath;
-      if (staged) {
-        try {
-          const { installStagedUpdate } = await import("../api/client");
-          const installed = await installStagedUpdate(staged);
-          if (installed) toast(t("updater.installing"));
-          else toast(t("updater.installerOpened"));
-        } catch (error) {
-          toast(`update install failed: ${String(error)}`);
-        }
-      }
+    if (state.updateProgress?.phase === "ready_to_restart" || state.updateReady) {
+      await restartToUpdate();
+      renderUpdatePill();
+      return;
+    }
+    if (state.updateProgress?.phase === "downloading") {
+      const settingsTab = document.querySelector<HTMLElement>("#side-tabs [data-tab='settings']");
+      settingsTab?.click();
       return;
     }
     await applyUpdate();
     renderUpdatePill();
+  });
+  document.addEventListener("click", async (event) => {
+    const target = event.target as HTMLElement | null;
+    const reportButton = target?.closest?.<HTMLElement>("[data-action='report-error']");
+    if (reportButton) {
+      event.preventDefault();
+      await openContextualErrorReport({
+        code: reportButton.dataset.errorCode,
+        message: reportButton.dataset.errorMessage,
+        details: reportButton.dataset.errorDetails,
+      });
+      return;
+    }
+    if (target?.closest?.("[data-action='dismiss-report-error']")) {
+      event.preventDefault();
+      dismissReportErrorBanner();
+      return;
+    }
   });
   $("#sidebar-toggle").addEventListener("click", toggleSidebar);
   bindReasoningPicker();
@@ -995,6 +1011,11 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
       rerenderActive();
       return;
     }
+    if (target.closest("[data-update-restart]")) {
+      await restartToUpdate();
+      rerenderActive();
+      return;
+    }
 
     if (!action) return;
 
@@ -1136,6 +1157,22 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
         rerenderActive();
         return;
       }
+      if (target.matches("[data-update-channel]")) {
+        const value = (target as HTMLSelectElement).value === "rc" ? "rc" : "stable";
+        state.updateChannel = value;
+        await patchSettings({ update_channel: value });
+        await fetchUpdateStatus(true);
+        rerenderActive();
+        return;
+      }
+      if (target.matches("[data-update-auto-download]")) {
+        const checked = (target as HTMLInputElement).checked;
+        state.updateAutoDownload = checked;
+        await patchSettings({ update_auto_download_enabled: checked });
+        await fetchUpdateStatus(true);
+        rerenderActive();
+        return;
+      }
       if (target.matches("[data-setting='mascot_enabled']")) {
         state.formal = !(target as HTMLInputElement).checked;
         localStorage.setItem("fcode-formal", state.formal ? "1" : "0");
@@ -1240,6 +1277,7 @@ export function bindEvents(showShellView: (view: ShellView) => void = () => {}):
   bindModalInteractions({ toast, applyTheme, renderAll: renderChat, startSwarm, openWorkspace });
   bindGlobalKeymap({
     newDraft,
+    openNewWindow: () => { void openNewWindow(state.cwd || null, state.session); },
     toggleSidebar,
     toggleTerminal: () => void toggleTerminal(undefined, toast),
     cycleReasoning,

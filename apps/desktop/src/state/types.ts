@@ -172,12 +172,26 @@ export interface ArtifactEntry {
 export interface UpdateStatus {
   status: "disabled" | "up_to_date" | "update_available" | "unavailable";
   current_version: string;
+  channel?: "stable" | "rc" | string;
   latest_version?: string | null;
   update_available: boolean;
   release_url?: string | null;
   notes_summary?: string | null;
   notes?: string | null;
   asset_name?: string | null;
+  asset_url?: string | null;
+  checked_at_epoch_secs?: number;
+  error?: string | null;
+}
+
+export interface UpdateProgress {
+  phase: "idle" | "checking" | "downloading" | "ready_to_restart" | "error" | string;
+  percent: number;
+  path?: string | null;
+  error?: string | null;
+  latest_version?: string | null;
+  current_version?: string;
+  channel?: string;
 }
 
 export type PermissionMode = "ask" | "plan" | "auto-edit" | "swarm-auto";
@@ -342,8 +356,11 @@ export interface UiState {
   diagnosticsEnabled: boolean;
   maxAgentSteps: number;
   updateCheckEnabled: boolean;
+  updateChannel: "stable" | "rc";
+  updateAutoDownload: boolean;
   onboardingCompleted: boolean;
   updateStatus: UpdateStatus | null;
+  updateProgress: UpdateProgress | null;
   /** True once the verified update asset is staged and ready to install. */
   updateReady: boolean;
   /** Local path of the staged verified update asset. */

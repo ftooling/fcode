@@ -29,6 +29,8 @@ export function mockDaemon() {
     diagnostics_enabled: false,
     crash_reports_enabled: false,
     update_check_enabled: true,
+    update_channel: "stable",
+    update_auto_download_enabled: true,
     telemetry_enabled: false,
     theme: "dark",
     locale: "en",
@@ -41,6 +43,8 @@ export function mockDaemon() {
   if (typeof persisted.diagnostics_enabled === "boolean") settings.diagnostics_enabled = persisted.diagnostics_enabled;
   if (typeof persisted.crash_reports_enabled === "boolean") settings.crash_reports_enabled = persisted.crash_reports_enabled;
   if (typeof persisted.update_check_enabled === "boolean") settings.update_check_enabled = persisted.update_check_enabled;
+  if (persisted.update_channel === "stable" || persisted.update_channel === "rc") settings.update_channel = persisted.update_channel;
+  if (typeof persisted.update_auto_download_enabled === "boolean") settings.update_auto_download_enabled = persisted.update_auto_download_enabled;
   if (typeof persisted.telemetry_enabled === "boolean") settings.telemetry_enabled = persisted.telemetry_enabled;
   if (typeof persisted.formal_mascot === "boolean") settings.formal_mascot = persisted.formal_mascot;
   if (typeof persisted.swarm_auto_routing === "boolean") settings.swarm_auto_routing = persisted.swarm_auto_routing;
@@ -103,19 +107,23 @@ export function mockDaemon() {
     { id: "ssh:prod-eu", name: "ssh:prod-eu", kind: "ssh", host: "198.51.100.10", user: "deploy", source: "ssh" },
   ];
 
+  window.__FCODE_MOCK_PROGRESS = scenario === "update-progress"
+    ? { phase: "downloading", percent: 42, latest_version: "v1.5.0", current_version: "1.0.6", channel: settings.update_channel }
+    : null;
   const updateStatus = () => ({
-    update_available: scenario === "update",
-    latest_version: scenario === "update" ? "v1.5.0" : "v1.0.6",
+    update_available: scenario === "update" || scenario === "update-progress",
+    latest_version: scenario === "update" || scenario === "update-progress" ? "v1.5.0" : "v1.0.6",
     current_version: "1.0.6",
-    status: scenario === "update" ? "update_available" : "up_to_date",
-    notes_summary: scenario === "update"
+    channel: settings.update_channel,
+    status: scenario === "update" || scenario === "update-progress" ? "update_available" : "up_to_date",
+    notes_summary: scenario === "update" || scenario === "update-progress"
       ? "v1.5.0 · faster artifact previews, richer multi-repo discovery, and safer approvals."
       : "fcode v1.0.6 is the current release.",
-    notes: scenario === "update"
+    notes: scenario === "update" || scenario === "update-progress"
       ? "## What's Changed\n\n### New Features\n\n- **Faster artifact previews** with sandboxed rendering\n- Rich multi-repo discovery ([#20](https://github.com/ftooling/fcode/pull/20))\n\n### Bug Fixes\n\n- Safer approvals and provider recovery"
       : "## What's Changed\n\n### Bug Fixes\n\n- **Provider recovery** and branch switching polish",
-    release_url: scenario === "update" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : "https://github.com/ftooling/fcode/releases/tag/v1.0.6",
-    asset_name: scenario === "update" ? "fcode_1.5.0_x64-setup.exe" : null,
+    release_url: scenario === "update" || scenario === "update-progress" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : "https://github.com/ftooling/fcode/releases/tag/v1.0.6",
+    asset_name: scenario === "update" || scenario === "update-progress" ? "fcode_1.5.0_x64-setup.exe" : null,
   });
 
   const telemetrySummary = {
@@ -162,8 +170,9 @@ export function mockDaemon() {
     conflicts: [],
   });
 
-  const bugReport = (title) => {
+  const bugReport = (title, notes) => {
     const safeTitle = String(title || "Bug report: fcode v1.0.6");
+    const details = String(notes ?? "").trim() || "Diagnostics are scrubbed before this preview is produced.";
     const markdown = [
       `# ${safeTitle}`,
       "",
@@ -173,7 +182,7 @@ export function mockDaemon() {
       "- Runtime: desktop mock",
       "",
       "## Notes",
-      "Diagnostics are scrubbed before this preview is produced.",
+      details,
     ].join("\n");
     return {
       ok: true,
@@ -367,10 +376,17 @@ export function mockDaemon() {
     { seq: 3, kind: { type: "assistant_message", data: { text: "Progress summary: inspected the workspace and saved the remaining steps.", model: "mock-provider/mock-model-fast", usage: { input_tokens: 640, output_tokens: 180 } } } },
     { seq: 4, kind: { type: "turn_paused", data: { turn_id: "tp1", reason: "max_steps_reached", step_limit: 64 } } },
   ];
+  const errorFixture = scenario === "reportable-error"
+    ? { code: "provider_response_parse", message: "invalid provider response: SSE data is not a valid chat chunk", details: "provider parse failure fixture" }
+    : scenario === "auth-error"
+      ? { code: "auth", message: "invalid api key: missing credential for provider `vultr` (HTTP 401)", details: "HTTP 401" }
+      : scenario === "network-error"
+        ? { code: "network", message: "provider DNS resolution failed: offline or timeout", details: "dns failure fixture" }
+        : { code: "backend", message: "The provider is temporarily unavailable.", details: "provider unavailable fixture" };
   const errorEvents = [
     { seq: 1, kind: { type: "session_started", data: { cwd, model: "mock-provider/mock-model-fast", title: "Error card fixture" } } },
     { seq: 2, kind: { type: "user_message", data: { text: "Run the unavailable provider step." } } },
-    { seq: 3, kind: { type: "error", data: { error: { code: "backend", message: "The provider is temporarily unavailable.", retryable: true, details: { provider: "mock" } } } } },
+    { seq: 3, kind: { type: "error", data: { error: { ...errorFixture, retryable: true, details: { provider: "mock", detail: errorFixture.details } } } } },
   ];
   const longPromptToken = "long-turkish-prompt-fixture-token-".repeat(12);
   const longPromptEvents = [
@@ -415,7 +431,7 @@ export function mockDaemon() {
           ? longChatEvents
           : scenario === "pause"
             ? pauseEvents
-            : scenario === "error"
+            : scenario === "error" || scenario === "reportable-error" || scenario === "auth-error" || scenario === "network-error"
               ? errorEvents
               : scenario === "longprompt"
                 ? longPromptEvents
@@ -739,7 +755,7 @@ export function mockDaemon() {
   };
   const invoke = async (command, args = {}) => {
     if (command === "daemon_health") return "ok";
-    if (command === "workspace_info") return JSON.stringify({ cwd: rawWorkspaceCwd, branch: "main", daemon: "http://127.0.0.1:8899", version: "1.0.6" });
+    if (command === "workspace_info") return JSON.stringify({ cwd: rawWorkspaceCwd, branch: "main", daemon: "http://127.0.0.1:8899", version: scenario === "whatsnew" ? "1.0.7-rc.1" : "1.0.6" });
     if (command === "set_workspace") return JSON.stringify({ cwd: args.path ?? cwd, branch: "main" });
     if (command === "daemon_get") {
       const path = String(args.path ?? "");
@@ -778,7 +794,28 @@ export function mockDaemon() {
         const after = Number(new URLSearchParams(path.split("?")[1] ?? "").get("after_seq") ?? 0);
         return JSON.stringify({ events: eventsFor(sid).filter((event) => Number(event.seq ?? 0) > after) });
       }
-      if (bare === "/api/v1/update/status") return JSON.stringify(updateStatus());
+      if (bare === "/api/v1/update/status") {
+        let progress = window.__FCODE_MOCK_PROGRESS ?? null;
+        if (scenario === "update-progress" && progress?.phase === "downloading") {
+          const polls = Number(window.__FCODE_PROGRESS_POLLS ?? 0);
+          window.__FCODE_PROGRESS_POLLS = polls + 1;
+          if (polls >= 2) {
+            const next = Math.min(100, Number(progress.percent ?? 0) + 30);
+            progress = next >= 100
+              ? {
+                  phase: "ready_to_restart",
+                  percent: 100,
+                  path: "/mock/updates/fcode_1.5.0_x64-setup.exe",
+                  latest_version: "v1.5.0",
+                  current_version: "1.0.6",
+                  channel: settings.update_channel,
+                }
+              : { ...progress, percent: next, channel: settings.update_channel };
+            window.__FCODE_MOCK_PROGRESS = progress;
+          }
+        }
+        return JSON.stringify({ ok: true, update: updateStatus(), progress });
+      }
       if (bare === "/api/v1/telemetry/diagnostics") return JSON.stringify({ ok: true, diagnostics_enabled: settings.diagnostics_enabled });
       if (bare === "/api/v1/telemetry/summary") return JSON.stringify(telemetrySummary);
       if (bare === "/api/v1/mcp") return JSON.stringify({ servers: mcpServers });
@@ -899,6 +936,8 @@ export function mockDaemon() {
       const bare = path.split("?")[0] ?? path;
       if (bare === "/api/v1/settings") {
         const patch = JSON.parse(String(args.body ?? "{}"));
+        window.__FCODE_SETTINGS_PATCHES = window.__FCODE_SETTINGS_PATCHES ?? [];
+        window.__FCODE_SETTINGS_PATCHES.push(patch);
         if (patch && typeof patch === "object") Object.assign(settings, patch);
         persistSettings();
         return JSON.stringify(settings);
@@ -1073,7 +1112,11 @@ export function mockDaemon() {
       }
       if (bare === "/api/v1/update/apply") {
         window.__FCODE_UPDATE_APPLIES = Number(window.__FCODE_UPDATE_APPLIES ?? 0) + 1;
-        return JSON.stringify({ ok: true, path: "/mock/updates/fcode_1.5.0_x64-setup.exe", message: "update downloaded · sha256 verified" });
+        const stagedPath = "/mock/updates/fcode_1.5.0_x64-setup.exe";
+        if (scenario === "update-progress") {
+          window.__FCODE_MOCK_PROGRESS = { phase: "ready_to_restart", percent: 100, path: stagedPath, latest_version: "v1.5.0", current_version: "1.0.6", channel: settings.update_channel };
+        }
+        return JSON.stringify({ ok: true, path: stagedPath, message: "update downloaded · sha256 verified", progress: window.__FCODE_MOCK_PROGRESS ?? null });
       }
       if (bare === "/api/v1/telemetry/diagnostics") {
         if (typeof body.diagnostics_enabled === "boolean") {
@@ -1083,7 +1126,7 @@ export function mockDaemon() {
         return JSON.stringify({ ok: true, diagnostics_enabled: settings.diagnostics_enabled });
       }
       if (bare === "/api/v1/telemetry/bug-report") {
-        return JSON.stringify(bugReport(body.title));
+        return JSON.stringify(bugReport(body.title, body.notes));
       }
       if (bare === "/api/v1/import/preview") {
         return JSON.stringify(importPreview(body.sources));
@@ -1171,6 +1214,30 @@ export function mockDaemon() {
     if (command === "create_worktree_at") return String(args.path ?? "/workspace/fcode-wt");
     if (command === "open_config_path") return `/mock/${args.kind}`;
     if (command === "spawn_shell" || command === "write_shell") return null;
+    if (command === "get_restore_state") return localStorage.getItem("fcode-mock-restore") ?? "{}";
+    if (command === "acknowledge_update_launch") {
+      try {
+        const restore = JSON.parse(localStorage.getItem("fcode-mock-restore") ?? "{}");
+        delete restore.just_updated_from;
+        localStorage.setItem("fcode-mock-restore", JSON.stringify(restore));
+      } catch {
+        localStorage.removeItem("fcode-mock-restore");
+      }
+      return null;
+    }
+    if (command === "window_context") return "{}";
+    if (command === "open_new_window") {
+      window.__FCODE_NEW_WINDOWS = Number(window.__FCODE_NEW_WINDOWS ?? 0) + 1;
+      window.__FCODE_LAST_NEW_WINDOW = { cwd: args.cwd ?? null, session_id: args.sessionId ?? null };
+      return "window-1";
+    }
+    if (command === "apply_update_and_restart") {
+      window.__FCODE_UPDATE_RESTARTS = Number(window.__FCODE_UPDATE_RESTARTS ?? 0) + 1;
+      window.__FCODE_UPDATE_RESTART_PAYLOAD = (() => {
+        try { return JSON.parse(String(args.restoreJson ?? "{}")); } catch { return {}; }
+      })();
+      return JSON.stringify({ ok: true, restarted: true, mode: "mock", path: String(args.path ?? "") });
+    }
     if (command === "daemon_log_tail") return "";
     if (command === "list_files") return JSON.stringify(["apps/desktop/src/main.ts", "crates/fcode-core/src/engine.rs", "docs/BENCHMARKS.md"]);
     if (command === "plugin:event|listen") return 0;

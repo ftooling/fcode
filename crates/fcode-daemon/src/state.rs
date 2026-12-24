@@ -67,6 +67,10 @@ pub struct DaemonState {
     /// workspace opens and by session creation; raw cwd query values are never
     /// trusted on their own.
     authorized_workspaces: Arc<Mutex<BTreeSet<(String, String)>>>,
+    /// Graceful shutdown signal shared by HTTP handlers and the daemon loop.
+    shutdown: tokio_util::sync::CancellationToken,
+    /// Per-process token written to the profile data dir for updater shutdown.
+    updater_token: Option<String>,
 }
 
 impl DaemonState {
@@ -100,7 +104,35 @@ impl DaemonState {
             mcp_config_file: crate::schedule::data_dir().join("mcp.json"),
             policies: Arc::new(SessionPolicyRegistry::new()),
             authorized_workspaces: Arc::new(Mutex::new(BTreeSet::new())),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            updater_token: None,
         }
+    }
+
+    /// Attach the process shutdown token so HTTP handlers can request a clean exit.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: tokio_util::sync::CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    /// Attach the updater shutdown token minted at daemon startup.
+    #[must_use]
+    pub fn with_updater_token(mut self, token: String) -> Self {
+        self.updater_token = Some(token);
+        self
+    }
+
+    /// Expected updater shutdown token, when configured.
+    #[must_use]
+    pub fn updater_token(&self) -> Option<&str> {
+        self.updater_token.as_deref()
+    }
+
+    /// Shared graceful shutdown signal.
+    #[must_use]
+    pub fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self.shutdown.clone()
     }
 
     /// Authorize one normalized workspace scope for file/mention APIs.

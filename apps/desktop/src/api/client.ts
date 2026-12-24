@@ -283,16 +283,102 @@ export async function selectWorkspace(path: string): Promise<Json> {
   return { cwd: path, branch: "main" };
 }
 
+/** Current Tauri webview window label (falls back to `main` in browser mode). */
+export function currentWindowLabel(): string {
+  try {
+    const internals = (window as unknown as {
+      __TAURI_INTERNALS__?: {
+        metadata?: {
+          currentWindow?: { label?: string };
+          currentWebview?: { label?: string };
+        };
+      };
+    }).__TAURI_INTERNALS__;
+    const label = internals?.metadata?.currentWindow?.label
+      ?? internals?.metadata?.currentWebview?.label
+      ?? "main";
+    return typeof label === "string" && label.trim() ? label : "main";
+  } catch {
+    return "main";
+  }
+}
+
 export async function spawnShell(): Promise<void> {
   if (isTauri()) {
-    unwrap(await commands.spawnShell());
+    unwrap(await commands.spawnShell(currentWindowLabel()));
   }
 }
 
 export async function writeShell(data: string): Promise<void> {
   if (isTauri()) {
-    await commands.writeShell(data);
+    await commands.writeShell(currentWindowLabel(), data);
   }
+}
+
+/** Spawn an independent desktop window attached to the same shared daemon. */
+export async function openNewWindow(cwd?: string | null, sessionId?: string | null): Promise<string> {
+  if (isTauri()) {
+    return unwrap(await commands.openNewWindow(cwd ?? null, sessionId ?? null));
+  }
+  window.open(window.location.href, "_blank", "noopener");
+  return "browser";
+}
+
+/** Read persisted restore state (`just_updated_from`, workspaces, session, locale, theme). */
+export async function getRestoreState(): Promise<Json> {
+  if (!isTauri()) {
+    try {
+      const previous = localStorage.getItem("fcode-just-updated-from");
+      return previous ? { just_updated_from: previous } : {};
+    } catch {
+      return {};
+    }
+  }
+  try {
+    const raw = unwrap(await commands.getRestoreState());
+    const parsed = JSON.parse(raw || "{}") as Json;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function acknowledgeUpdateLaunch(): Promise<void> {
+  try {
+    localStorage.removeItem("fcode-just-updated-from");
+  } catch {
+    // ignore storage failures
+  }
+  if (!isTauri()) return;
+  try {
+    await commands.acknowledgeUpdateLaunch();
+  } catch {
+    // best effort
+  }
+}
+
+/** Per-window launch route assigned by `open_new_window` (cwd / session). */
+export async function getWindowContext(): Promise<{ cwd?: string | null; session_id?: string | null }> {
+  if (!isTauri()) return {};
+  try {
+    const raw = unwrap(await commands.windowContext(currentWindowLabel()));
+    const parsed = JSON.parse(raw || "{}") as { cwd?: string | null; session_id?: string | null };
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Persist restore state, stop the owned daemon, and apply the verified update. */
+export async function applyUpdateAndRestart(
+  path: string,
+  restore: Json,
+): Promise<{ ok: boolean; restarted: boolean; mode?: string; path?: string; message?: string }> {
+  if (!isTauri()) {
+    return { ok: true, restarted: false, mode: "browser", path, message: "" };
+  }
+  const raw = unwrap(await commands.applyUpdateAndRestart(path, JSON.stringify(restore)));
+  return JSON.parse(raw) as { ok: boolean; restarted: boolean; mode?: string; path?: string; message?: string };
 }
 
 export async function fetchDaemonLogTail(lines = 200): Promise<string> {

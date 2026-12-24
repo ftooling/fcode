@@ -10,7 +10,7 @@
 //! `unavailable` status, never as a hard failure.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::{
@@ -35,6 +35,9 @@ const HTTP_TIMEOUT_SECS: u64 = 4;
 /// Release-notes summaries are truncated to this many characters.
 const NOTES_MAX_CHARS: usize = 400;
 
+/// Hard upper bound for a staged update asset download.
+const MAX_UPDATE_ASSET_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Where a release check came out one of these four ways.
 const STATUS_DISABLED: &str = "disabled";
 const STATUS_UP_TO_DATE: &str = "up_to_date";
@@ -50,10 +53,22 @@ pub struct UpdateConfig {
     pub api_base: String,
     /// True when checks are suppressed by environment or user settings.
     pub disabled: bool,
+    /// Update channel: `stable` (full releases only) or `rc` (includes pre-releases).
+    pub channel: String,
+    /// Download and verify detected updates in the background.
+    pub auto_download: bool,
     /// JSON cache file for the last completed check.
     pub cache_path: PathBuf,
     /// Version string of the running binary.
     pub current_version: String,
+}
+
+fn normalize_channel(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("rc") {
+        "rc".to_string()
+    } else {
+        "stable".to_string()
+    }
 }
 
 impl UpdateConfig {
@@ -71,13 +86,14 @@ impl UpdateConfig {
             .trim_end_matches('/')
             .to_string();
         let env_disabled = std::env::var("FCODE_NO_UPDATE_CHECK").is_ok_and(|v| v.trim() == "1");
-        let settings_disabled = !load_settings()
-            .map(|s| s.update_check_enabled)
-            .unwrap_or(true);
+        let settings = load_settings().unwrap_or_default();
+        let settings_disabled = !settings.update_check_enabled;
         Self {
             repo,
             api_base,
             disabled: env_disabled || settings_disabled,
+            channel: normalize_channel(&settings.update_channel),
+            auto_download: settings.update_auto_download_enabled,
             cache_path: data_dir().join("update-check.json"),
             current_version: fcode_protocol::PROTOCOL_VERSION.to_string(),
         }
@@ -91,6 +107,9 @@ pub struct UpdateCheckResult {
     pub status: String,
     /// Version of the running binary at check time.
     pub current_version: String,
+    /// Update channel used for the check (`stable` or `rc`).
+    #[serde(default = "default_channel")]
+    pub channel: String,
     /// Latest published version tag, when known.
     pub latest_version: Option<String>,
     /// True only when `status == "update_available"`.
@@ -113,6 +132,10 @@ pub struct UpdateCheckResult {
     pub error: Option<String>,
 }
 
+fn default_channel() -> String {
+    "stable".to_string()
+}
+
 fn now_epoch_secs() -> i64 {
     jiff::Timestamp::now().as_second()
 }
@@ -121,6 +144,7 @@ fn base_result(config: &UpdateConfig, status: &str, error: Option<String>) -> Up
     UpdateCheckResult {
         status: status.to_string(),
         current_version: config.current_version.clone(),
+        channel: config.channel.clone(),
         latest_version: None,
         update_available: false,
         release_url: None,
@@ -134,35 +158,129 @@ fn base_result(config: &UpdateConfig, status: &str, error: Option<String>) -> Up
     }
 }
 
-/// Return the cached check result when it is younger than the cache TTL.
+/// Return the cached check result when it is younger than the cache TTL and
+/// still matches the live running version and update channel.
+///
+/// A stale cache from another binary version or channel is rejected instead of
+/// offering an update that is already installed or outside the chosen channel.
+/// `update_available` is always recomputed against `config.current_version`.
 #[must_use]
 pub fn cached_status(config: &UpdateConfig) -> Option<UpdateCheckResult> {
     let text = std::fs::read_to_string(&config.cache_path).ok()?;
-    let cached: UpdateCheckResult = serde_json::from_str(&text).ok()?;
+    let mut cached: UpdateCheckResult = serde_json::from_str(&text).ok()?;
     let age = now_epoch_secs().checked_sub(cached.checked_at_epoch_secs)?;
-    if (0..CACHE_MAX_AGE_SECS).contains(&age) {
-        Some(cached)
+    if !(0..CACHE_MAX_AGE_SECS).contains(&age) {
+        return None;
+    }
+    if cached.current_version != config.current_version {
+        return None;
+    }
+    let cached_channel = normalize_channel(&cached.channel);
+    if cached_channel != config.channel {
+        return None;
+    }
+    if cached.update_available
+        && !cached
+            .latest_version
+            .as_deref()
+            .is_some_and(|latest| is_newer_version(&config.current_version, latest))
+    {
+        return None;
+    }
+    let newer = cached
+        .latest_version
+        .as_deref()
+        .is_some_and(|latest| is_newer_version(&config.current_version, latest));
+    cached.update_available = newer;
+    cached.status = if newer {
+        STATUS_UPDATE_AVAILABLE.to_string()
+    } else if cached.status == STATUS_UPDATE_AVAILABLE {
+        STATUS_UP_TO_DATE.to_string()
     } else {
-        None
+        cached.status
+    };
+    cached.channel = config.channel.clone();
+    Some(cached)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum PrereleaseId {
+    Numeric(u64),
+    Alpha(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedVersion {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<PrereleaseId>,
+}
+
+impl Ord for ParsedVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.major
+            .cmp(&other.major)
+            .then_with(|| self.minor.cmp(&other.minor))
+            .then_with(|| self.patch.cmp(&other.patch))
+            .then_with(
+                || match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    // A final release sorts after every pre-release of the same core.
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    (false, false) => self.prerelease.cmp(&other.prerelease),
+                },
+            )
     }
 }
 
-fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
-    let core = value
-        .trim()
-        .trim_start_matches('v')
-        .trim_start_matches('V')
-        .split(['-', '+'])
-        .next()?;
+impl PartialOrd for ParsedVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_version(value: &str) -> Option<ParsedVersion> {
+    let trimmed = value.trim().trim_start_matches('v').trim_start_matches('V');
+    let without_build = trimmed.split('+').next()?;
+    let (core, prerelease_raw) = match without_build.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     let patch = parts.next()?.parse().ok()?;
-    Some((major, minor, patch))
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut prerelease = Vec::new();
+    if let Some(raw) = prerelease_raw {
+        if raw.is_empty() {
+            return None;
+        }
+        for identifier in raw.split('.') {
+            if identifier.is_empty() {
+                return None;
+            }
+            if let Ok(number) = identifier.parse::<u64>() {
+                prerelease.push(PrereleaseId::Numeric(number));
+            } else {
+                prerelease.push(PrereleaseId::Alpha(identifier.to_ascii_lowercase()));
+            }
+        }
+    }
+    Some(ParsedVersion {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
 }
 
-/// True when `latest` parses as a strictly newer `v?MAJOR.MINOR.PATCH` than
-/// `current`. Unparseable inputs never trigger a false update prompt.
+/// True when `latest` parses as a strictly newer `v?MAJOR.MINOR.PATCH[-pre]`
+/// than `current`. Unparseable inputs never trigger a false update prompt.
 #[must_use]
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
     match (parse_version(current), parse_version(latest)) {
@@ -270,9 +388,62 @@ fn validate_updater_url(config: &UpdateConfig, raw_url: &str) -> Result<(), Stri
 
 fn release_url(config: &UpdateConfig) -> Result<String, String> {
     validate_repo_slug(&config.repo)?;
-    let url = format!("{}/repos/{}/releases/latest", config.api_base, config.repo);
+    let url = if config.channel == "rc" {
+        format!(
+            "{}/repos/{}/releases?per_page=30",
+            config.api_base, config.repo
+        )
+    } else {
+        format!("{}/repos/{}/releases/latest", config.api_base, config.repo)
+    };
     validate_updater_url(config, &url)?;
     Ok(url)
+}
+
+/// RC channel accepts final releases and `rc`/`beta` prereleases, skipping
+/// unrelated nightly or alpha tags.
+fn rc_channel_eligible(version: &ParsedVersion) -> bool {
+    version.prerelease.is_empty()
+        || version
+            .prerelease
+            .iter()
+            .any(|identifier| match identifier {
+                PrereleaseId::Alpha(value) => value.starts_with("rc") || value.starts_with("beta"),
+                PrereleaseId::Numeric(_) => false,
+            })
+}
+
+fn result_from_release_list(
+    config: &UpdateConfig,
+    body: &Value,
+) -> Result<UpdateCheckResult, String> {
+    let releases = body
+        .as_array()
+        .ok_or("invalid release list: expected a JSON array")?;
+    let mut candidates: Vec<(&Value, ParsedVersion)> = Vec::new();
+    for release in releases {
+        if release
+            .get("draft")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(tag) = release.get("tag_name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(version) = parse_version(tag) else {
+            continue;
+        };
+        if !rc_channel_eligible(&version) {
+            continue;
+        }
+        candidates.push((release, version));
+    }
+    let Some((best, _)) = candidates.into_iter().max_by(|a, b| a.1.cmp(&b.1)) else {
+        return Err("no published releases found for the rc channel".to_string());
+    };
+    Ok(result_from_release(config, best))
 }
 
 fn http_client(config: &UpdateConfig) -> Result<reqwest::Client, String> {
@@ -335,18 +506,6 @@ async fn get_text(
     let resp = send_validated_get(client, config, url).await?;
     resp.text()
         .await
-        .map_err(|e| format!("failed to read {url}: {e}"))
-}
-
-async fn get_bytes(
-    client: &reqwest::Client,
-    config: &UpdateConfig,
-    url: &str,
-) -> Result<Vec<u8>, String> {
-    let resp = send_validated_get(client, config, url).await?;
-    resp.bytes()
-        .await
-        .map(|b| b.to_vec())
         .map_err(|e| format!("failed to read {url}: {e}"))
 }
 
@@ -439,6 +598,7 @@ fn result_from_release(config: &UpdateConfig, body: &Value) -> UpdateCheckResult
     UpdateCheckResult {
         status: status.to_string(),
         current_version: config.current_version.clone(),
+        channel: config.channel.clone(),
         latest_version,
         update_available,
         release_url,
@@ -498,7 +658,18 @@ pub async fn check_updates(config: &UpdateConfig, force_refresh: bool) -> Update
         let text = get_text(&client, config, &url).await?;
         let body: Value =
             serde_json::from_str(&text).map_err(|e| format!("invalid release json: {e}"))?;
-        Ok(result_from_release(config, &body))
+        if config.channel == "rc" {
+            result_from_release_list(config, &body)
+        } else {
+            if body
+                .get("prerelease")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Err("stable channel ignores pre-release tags".to_string());
+            }
+            Ok(result_from_release(config, &body))
+        }
     }
     .await;
     match outcome {
@@ -518,25 +689,9 @@ pub async fn check_updates(config: &UpdateConfig, force_refresh: bool) -> Update
 
 /// Compute SHA256 over `bytes` and compare against `expected_hex`.
 pub fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
-    let expected: String = expected_hex
-        .trim()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    let expected = expected.to_ascii_lowercase();
-    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("expected checksum is not a 64-char sha256 hex digest".to_string());
-    }
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    let computed = format!("{:x}", hasher.finalize());
-    if computed == expected {
-        Ok(())
-    } else {
-        Err(format!(
-            "sha256 mismatch: expected {expected}, computed {computed}"
-        ))
-    }
+    verify_sha256_digest(&hasher.finalize(), expected_hex)
 }
 
 /// Find the hex digest for `asset_name` in a `sha256sum`-style document.
@@ -560,6 +715,181 @@ pub fn parse_checksum_for_asset(text: &str, asset_name: &str) -> Option<String> 
     None
 }
 
+/// Background download phase exposed by `GET /api/v1/update/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateProgress {
+    /// `idle`, `checking`, `downloading`, `ready_to_restart`, or `error`.
+    pub phase: String,
+    /// Download completion percentage (0..=100).
+    pub percent: u8,
+    /// Staged verified asset path when `ready_to_restart`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Last download/verification error when `error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Version this progress belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    /// Running version this progress was recorded for.
+    pub current_version: String,
+    /// Channel this progress was recorded for.
+    pub channel: String,
+}
+
+impl Default for UpdateProgress {
+    fn default() -> Self {
+        Self {
+            phase: "idle".to_string(),
+            percent: 0,
+            path: None,
+            error: None,
+            latest_version: None,
+            current_version: String::new(),
+            channel: "stable".to_string(),
+        }
+    }
+}
+
+static UPDATE_PROGRESS: OnceLock<Mutex<UpdateProgress>> = OnceLock::new();
+
+fn progress_lock() -> &'static Mutex<UpdateProgress> {
+    UPDATE_PROGRESS.get_or_init(|| Mutex::new(UpdateProgress::default()))
+}
+
+/// Snapshot the current background update progress.
+#[must_use]
+pub fn current_progress() -> UpdateProgress {
+    progress_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn reset_progress_for_config(config: &UpdateConfig) -> UpdateProgress {
+    let mut guard = progress_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.current_version != config.current_version || guard.channel != config.channel {
+        *guard = UpdateProgress {
+            phase: "idle".to_string(),
+            percent: 0,
+            path: None,
+            error: None,
+            latest_version: None,
+            current_version: config.current_version.clone(),
+            channel: config.channel.clone(),
+        };
+    }
+    guard.clone()
+}
+
+fn update_progress<F: FnOnce(&mut UpdateProgress)>(mutate: F) -> UpdateProgress {
+    let mut guard = progress_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    mutate(&mut guard);
+    guard.clone()
+}
+
+fn start_background_download(config: UpdateConfig, result: UpdateCheckResult) {
+    let Some(latest) = result.latest_version.clone() else {
+        return;
+    };
+    let should_start = {
+        let mut guard = progress_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.current_version != config.current_version || guard.channel != config.channel {
+            *guard = UpdateProgress {
+                phase: "idle".to_string(),
+                percent: 0,
+                path: None,
+                error: None,
+                latest_version: None,
+                current_version: config.current_version.clone(),
+                channel: config.channel.clone(),
+            };
+        }
+        let already_ready = guard.phase == "ready_to_restart"
+            && guard.latest_version.as_deref() == Some(latest.as_str())
+            && guard
+                .path
+                .as_deref()
+                .is_some_and(|path| Path::new(path).is_file());
+        if guard.phase == "downloading" && guard.latest_version.as_deref() == Some(latest.as_str())
+            || already_ready
+        {
+            false
+        } else {
+            guard.phase = "downloading".to_string();
+            guard.percent = 0;
+            guard.path = None;
+            guard.error = None;
+            guard.latest_version = Some(latest);
+            true
+        }
+    };
+    if !should_start {
+        return;
+    }
+    tokio::spawn(async move {
+        let outcome =
+            download_and_verify_with_progress(&config, &result, &staging_dir(), |percent| {
+                update_progress(|progress| {
+                    if progress.phase == "downloading" {
+                        progress.percent = percent;
+                    }
+                });
+            })
+            .await;
+        match outcome {
+            Ok(path) => {
+                update_progress(|progress| {
+                    progress.phase = "ready_to_restart".to_string();
+                    progress.percent = 100;
+                    progress.path = Some(path.display().to_string());
+                    progress.error = None;
+                });
+            }
+            Err(error) => {
+                update_progress(|progress| {
+                    progress.phase = "error".to_string();
+                    progress.error = Some(error);
+                });
+            }
+        }
+    });
+}
+
+fn normalize_expected_digest(expected_hex: &str) -> Result<String, String> {
+    let expected: String = expected_hex
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let expected = expected.to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("expected checksum is not a 64-char sha256 hex digest".to_string());
+    }
+    Ok(expected)
+}
+
+fn verify_sha256_digest(computed: &[u8], expected_hex: &str) -> Result<(), String> {
+    let expected = normalize_expected_digest(expected_hex)?;
+    let computed_hex = computed
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if computed_hex == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "sha256 mismatch: expected {expected}, computed {computed_hex}"
+        ))
+    }
+}
+
 /// Download the platform asset into `dest_dir` and verify its SHA256 from the
 /// release checksum document. A checksum document is mandatory; on mismatch
 /// the corrupt temp file is removed and an error is returned.
@@ -567,6 +897,17 @@ pub async fn download_and_verify(
     config: &UpdateConfig,
     result: &UpdateCheckResult,
     dest_dir: &Path,
+) -> Result<PathBuf, String> {
+    download_and_verify_with_progress(config, result, dest_dir, |_| {}).await
+}
+
+/// Streaming variant of [`download_and_verify`] that reports a monotonic
+/// download percentage to `on_progress` (`0..=100`).
+pub async fn download_and_verify_with_progress<F: Fn(u8)>(
+    config: &UpdateConfig,
+    result: &UpdateCheckResult,
+    dest_dir: &Path,
+    on_progress: F,
 ) -> Result<PathBuf, String> {
     let asset_name = result
         .asset_name
@@ -588,46 +929,108 @@ pub async fn download_and_verify(
         .rsplit(['/', '\\'])
         .next()
         .filter(|n| !n.is_empty() && *n != "." && *n != "..")
-        .ok_or("invalid asset name in release")?;
+        .ok_or("invalid asset name in release")?
+        .to_string();
 
     let client = http_client(config)?;
     let sums_text = get_text(&client, config, checksum_url).await?;
-    let expected = parse_checksum_for_asset(&sums_text, safe_name)
+    let expected = parse_checksum_for_asset(&sums_text, &safe_name)
         .ok_or_else(|| format!("asset '{safe_name}' is not listed in the checksum document"))?;
-    let bytes = get_bytes(&client, config, asset_url).await?;
+    normalize_expected_digest(&expected)?;
 
-    let dest = dest_dir.to_path_buf();
-    let name = safe_name.to_string();
-    tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-        std::fs::create_dir_all(&dest)
-            .map_err(|e| format!("failed to create {}: {e}", dest.display()))?;
-        let tmp = dest.join(format!(".{name}.part"));
-        let final_path = dest.join(&name);
-        if let Err(e) = std::fs::write(&tmp, &bytes) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("failed to write {}: {e}", tmp.display()));
-        }
-        if let Err(e) = verify_sha256_hex(&bytes, &expected) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        match std::fs::rename(&tmp, &final_path) {
-            Ok(()) => {}
-            Err(first_error) => {
-                // Windows `rename` refuses to clobber an existing file; retry
-                // once after removing the previous download.
-                let replaced = std::fs::remove_file(&final_path)
-                    .and_then(|()| std::fs::rename(&tmp, &final_path));
-                if replaced.is_err() {
+    let response = send_validated_get(&client, config, asset_url).await?;
+    let total = response.content_length();
+    if let Some(length) = total
+        && length > MAX_UPDATE_ASSET_BYTES
+    {
+        return Err(format!(
+            "update asset is {length} bytes, limit is {MAX_UPDATE_ASSET_BYTES}"
+        ));
+    }
+
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("failed to create {}: {e}", dest_dir.display()))?;
+    let tmp = dest_dir.join(format!(".{safe_name}.part"));
+    let final_path = dest_dir.join(&safe_name);
+    {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+        use std::io::Write as _;
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let mut response = response;
+        let mut last_percent: u8 = 0;
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(error) => {
+                    drop(file);
                     let _ = std::fs::remove_file(&tmp);
-                    return Err(format!("failed to move download into place: {first_error}"));
+                    return Err(format!("failed to read update asset: {error}"));
                 }
+            };
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_UPDATE_ASSET_BYTES {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!(
+                    "update asset exceeds the {MAX_UPDATE_ASSET_BYTES} byte limit"
+                ));
+            }
+            hasher.update(&chunk);
+            if let Err(error) = file.write_all(&chunk) {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("failed to write {}: {error}", tmp.display()));
+            }
+            let percent = match total {
+                Some(total) if total > 0 => {
+                    ((downloaded.saturating_mul(100) / total).min(99)) as u8
+                }
+                _ => 0,
+            };
+            if percent > last_percent {
+                last_percent = percent;
+                on_progress(percent);
             }
         }
-        Ok(final_path)
-    })
-    .await
-    .map_err(|e| format!("download staging task failed: {e}"))?
+        if let Err(error) = file.flush() {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("failed to flush {}: {error}", tmp.display()));
+        }
+        if let Some(expected_total) = total
+            && downloaded != expected_total
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "update asset ended early: received {downloaded} of {expected_total} bytes"
+            ));
+        }
+        let digest = hasher.finalize();
+        if let Err(error) = verify_sha256_digest(&digest, &expected) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+    }
+    match std::fs::rename(&tmp, &final_path) {
+        Ok(()) => {}
+        Err(first_error) => {
+            // Windows `rename` refuses to clobber an existing file; retry
+            // once after removing the previous download.
+            let replaced =
+                std::fs::remove_file(&final_path).and_then(|()| std::fs::rename(&tmp, &final_path));
+            if replaced.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("failed to move download into place: {first_error}"));
+            }
+        }
+    }
+    on_progress(100);
+    Ok(final_path)
 }
 
 fn staging_dir() -> PathBuf {
@@ -707,7 +1110,33 @@ async fn status_handler(Query(query): Query<StatusQuery>) -> Json<Value> {
         Some("1") | Some("true")
     );
     let config = UpdateConfig::load();
+    let before = reset_progress_for_config(&config);
+    if before.phase != "downloading" && before.phase != "ready_to_restart" {
+        update_progress(|progress| {
+            progress.phase = "checking".to_string();
+            progress.error = None;
+        });
+    }
     let result = check_updates(&config, force_refresh).await;
+    {
+        let latest = result.latest_version.clone();
+        update_progress(|progress| {
+            progress.current_version = config.current_version.clone();
+            progress.channel = config.channel.clone();
+            if latest.is_some() {
+                progress.latest_version = latest;
+            }
+            if result.status != STATUS_UPDATE_AVAILABLE && progress.phase == "checking" {
+                progress.phase = "idle".to_string();
+                progress.percent = 0;
+                progress.path = None;
+                progress.error = None;
+            }
+        });
+    }
+    if result.status == STATUS_UPDATE_AVAILABLE && result.update_available && config.auto_download {
+        start_background_download(config.clone(), result.clone());
+    }
     if crate::posthog::is_egress_allowed_from_env(
         &fcode_provider::config_store::load_settings().unwrap_or_default(),
     ) {
@@ -717,7 +1146,11 @@ async fn status_handler(Query(query): Query<StatusQuery>) -> Json<Value> {
             json!({ "app_mode": "daemon" }),
         ));
     }
-    Json(json!({ "ok": true, "update": result }))
+    Json(json!({
+        "ok": true,
+        "update": result,
+        "progress": current_progress(),
+    }))
 }
 
 async fn apply_handler() -> Json<Value> {
@@ -729,13 +1162,93 @@ async fn apply_handler() -> Json<Value> {
             "error": format!("no update available (status: {})", result.status),
         }));
     }
-    match download_and_verify(&config, &result, &staging_dir()).await {
-        Ok(path) => Json(json!({
+    let latest = result.latest_version.clone();
+    // If the background task is already downloading this exact asset, wait
+    // for it instead of opening a second writer on the same `.part` file.
+    let mut waited_ms = 0u32;
+    loop {
+        let progress = current_progress();
+        let same_target = progress.latest_version == latest
+            && progress.current_version == config.current_version
+            && progress.channel == config.channel;
+        if same_target && progress.phase == "downloading" {
+            if waited_ms >= 180_000 {
+                return Json(json!({
+                    "ok": false,
+                    "error": "background update download did not finish in time",
+                    "progress": progress,
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            waited_ms += 150;
+            continue;
+        }
+        break;
+    }
+    let existing = {
+        let progress = current_progress();
+        if progress.phase == "ready_to_restart"
+            && progress.latest_version == latest
+            && progress.current_version == config.current_version
+            && progress.channel == config.channel
+            && progress
+                .path
+                .as_deref()
+                .is_some_and(|path| Path::new(path).is_file())
+        {
+            progress.path
+        } else {
+            None
+        }
+    };
+    if let Some(path) = existing {
+        return Json(json!({
             "ok": true,
-            "path": path.display().to_string(),
+            "path": path,
             "message": "downloaded and sha256-verified; replace the running binary with this file to finish updating",
-        })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+            "progress": current_progress(),
+        }));
+    }
+    update_progress(|progress| {
+        progress.phase = "downloading".to_string();
+        progress.percent = 0;
+        progress.path = None;
+        progress.error = None;
+        progress.latest_version = latest;
+        progress.current_version = config.current_version.clone();
+        progress.channel = config.channel.clone();
+    });
+    let outcome = download_and_verify_with_progress(&config, &result, &staging_dir(), |percent| {
+        update_progress(|progress| {
+            if progress.phase == "downloading" {
+                progress.percent = percent;
+            }
+        });
+    })
+    .await;
+    match outcome {
+        Ok(path) => {
+            let path_string = path.display().to_string();
+            update_progress(|progress| {
+                progress.phase = "ready_to_restart".to_string();
+                progress.percent = 100;
+                progress.path = Some(path_string.clone());
+                progress.error = None;
+            });
+            Json(json!({
+                "ok": true,
+                "path": path_string,
+                "message": "downloaded and sha256-verified; replace the running binary with this file to finish updating",
+                "progress": current_progress(),
+            }))
+        }
+        Err(e) => {
+            update_progress(|progress| {
+                progress.phase = "error".to_string();
+                progress.error = Some(e.clone());
+            });
+            Json(json!({ "ok": false, "error": e, "progress": current_progress() }))
+        }
     }
 }
 
@@ -781,6 +1294,8 @@ mod tests {
             repo: "ftooling/fcode".to_string(),
             api_base: format!("http://127.0.0.1:{port}"),
             disabled,
+            channel: "stable".to_string(),
+            auto_download: false,
             cache_path,
             current_version: current.to_string(),
         }
@@ -860,7 +1375,44 @@ mod tests {
                         }
                     }
                     let request = String::from_utf8_lossy(&request).into_owned();
-                    let response = if request.starts_with("GET /repos/") {
+                    let response = if request.starts_with("GET /repos/")
+                        && request.contains("per_page")
+                    {
+                        let rc = json!({
+                            "tag_name": "v99.0.0-rc.2",
+                            "name": "Release v99.0.0-rc.2",
+                            "draft": false,
+                            "prerelease": true,
+                            "html_url": "https://example.test/releases/v99.0.0-rc.2",
+                            "body": "RC notes",
+                            "assets": [
+                                { "name": "fcode-linux-x86_64.tar.gz", "browser_download_url": format!("http://127.0.0.1:{port}/dl/fcode-linux-x86_64.tar.gz") },
+                                { "name": "SHA256SUMS", "browser_download_url": format!("http://127.0.0.1:{port}/sums/SHA256SUMS") },
+                            ]
+                        });
+                        let stable = json!({
+                            "tag_name": &release_tag,
+                            "name": format!("Release {release_tag}"),
+                            "draft": false,
+                            "prerelease": false,
+                            "html_url": format!("https://example.test/releases/{release_tag}"),
+                            "body": "Stable notes",
+                            "assets": [
+                                { "name": "fcode-linux-x86_64.tar.gz", "browser_download_url": format!("http://127.0.0.1:{port}/dl/fcode-linux-x86_64.tar.gz") },
+                                { "name": "SHA256SUMS", "browser_download_url": format!("http://127.0.0.1:{port}/sums/SHA256SUMS") },
+                            ]
+                        });
+                        let alpha = json!({
+                            "tag_name": "v100.0.0-alpha.1",
+                            "name": "Alpha build",
+                            "draft": false,
+                            "prerelease": true,
+                            "html_url": "https://example.test/releases/v100.0.0-alpha.1",
+                            "body": "Alpha notes",
+                            "assets": [],
+                        });
+                        http_ok("application/json", &json!([rc, stable, alpha]).to_string())
+                    } else if request.starts_with("GET /repos/") {
                         http_ok("application/json", &release_json(&release_tag, port))
                     } else if request.starts_with("GET /sums/") {
                         let sums = format!(
@@ -1089,6 +1641,8 @@ mod tests {
             repo: "ftooling/fcode".to_string(),
             api_base: "https://api.github.com".to_string(),
             disabled: false,
+            channel: "stable".to_string(),
+            auto_download: false,
             cache_path: dir.path().join("update-check.json"),
             current_version: "1.0.2".to_string(),
         };
@@ -1096,5 +1650,152 @@ mod tests {
         assert!(validate_updater_url(&config, "http://127.0.0.1:9999/evil.exe").is_err());
         assert!(validate_updater_url(&config, "https://evil.example.com/evil.exe").is_err());
         assert!(validate_updater_url(&config, "https://user:pass@github.com/a/b").is_err());
+    }
+
+    #[test]
+    fn prerelease_semver_ordering() {
+        assert!(is_newer_version("1.0.6", "v1.0.7-rc.1"));
+        assert!(is_newer_version("1.0.7-rc.1", "v1.0.7-rc.2"));
+        assert!(is_newer_version("1.0.7-rc.2", "1.0.7"));
+        assert!(is_newer_version("1.0.7-rc.1", "1.0.7"));
+        assert!(!is_newer_version("1.0.7", "1.0.7-rc.1"));
+        assert!(!is_newer_version("1.0.7-rc.2", "1.0.7-rc.1"));
+        assert!(!is_newer_version("1.0.7-rc.1", "1.0.7-rc.1"));
+        assert!(is_newer_version("1.0.7-rc.1", "1.0.7-rc.10"));
+        assert!(!is_newer_version("1.0.7-rc.1+build.7", "1.0.7-rc.1"));
+    }
+
+    #[test]
+    fn cached_status_rejects_stale_version_channel_and_update_flag() {
+        let dir = test_temp_dir();
+        let config = UpdateConfig {
+            repo: "ftooling/fcode".to_string(),
+            api_base: "http://127.0.0.1:1".to_string(),
+            disabled: false,
+            channel: "stable".to_string(),
+            auto_download: false,
+            cache_path: dir.path().join("update-check.json"),
+            current_version: "1.2.0".to_string(),
+        };
+        let write = |cached: &UpdateCheckResult| {
+            std::fs::write(
+                &config.cache_path,
+                serde_json::to_string(cached).expect("json"),
+            )
+            .expect("write cache");
+        };
+        let base = UpdateCheckResult {
+            status: STATUS_UPDATE_AVAILABLE.to_string(),
+            current_version: "1.2.0".to_string(),
+            channel: "stable".to_string(),
+            latest_version: Some("v99.0.0".to_string()),
+            update_available: true,
+            release_url: None,
+            notes_summary: None,
+            notes: None,
+            asset_name: None,
+            asset_url: None,
+            checksum_url: None,
+            checked_at_epoch_secs: now_epoch_secs(),
+            error: None,
+        };
+        write(&base);
+        assert!(cached_status(&config).is_some());
+
+        let mut old_version = base.clone();
+        old_version.current_version = "1.1.0".to_string();
+        write(&old_version);
+        assert!(
+            cached_status(&config).is_none(),
+            "version mismatch must invalidate cache"
+        );
+
+        let mut other_channel = base.clone();
+        other_channel.channel = "rc".to_string();
+        write(&other_channel);
+        assert!(
+            cached_status(&config).is_none(),
+            "channel mismatch must invalidate cache"
+        );
+
+        let mut stale_available = base.clone();
+        stale_available.latest_version = Some("v1.2.0".to_string());
+        write(&stale_available);
+        assert!(
+            cached_status(&config).is_none(),
+            "update_available without a newer latest must invalidate cache"
+        );
+
+        let mut stale_flag = base;
+        stale_flag.update_available = false;
+        stale_flag.status = STATUS_UP_TO_DATE.to_string();
+        write(&stale_flag);
+        let recomputed = cached_status(&config).expect("cache valid");
+        assert!(
+            recomputed.update_available,
+            "update_available is recomputed live"
+        );
+        assert_eq!(recomputed.status, STATUS_UPDATE_AVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn rc_channel_selects_newest_release_including_prerelease() {
+        let mock = spawn_mock_api("v98.0.0", FAKE_ASSET_SHA256).await;
+        let dir = test_temp_dir();
+        let mut config = test_config(
+            mock.port,
+            dir.path().join("update-check.json"),
+            "1.0.6",
+            false,
+        );
+        config.channel = "rc".to_string();
+        let result = check_updates(&config, true).await;
+        assert_eq!(result.channel, "rc");
+        assert_eq!(result.status, STATUS_UPDATE_AVAILABLE);
+        assert_eq!(result.latest_version.as_deref(), Some("v99.0.0-rc.2"));
+        assert!(result.update_available);
+
+        let stable_config = test_config(
+            mock.port,
+            dir.path().join("stable-check.json"),
+            "1.0.6",
+            false,
+        );
+        let stable = check_updates(&stable_config, true).await;
+        assert_eq!(stable.latest_version.as_deref(), Some("v98.0.0"));
+    }
+
+    #[tokio::test]
+    async fn streaming_download_reports_progress_and_verifies() {
+        let mock = spawn_mock_api("v99.0.0", FAKE_ASSET_SHA256).await;
+        let dir = test_temp_dir();
+        let dest = dir.path().join("staging");
+        let config = test_config(
+            mock.port,
+            dir.path().join("update-check.json"),
+            "1.2.0",
+            false,
+        );
+        let result = check_updates(&config, true).await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let path = download_and_verify_with_progress(&config, &result, &dest, |percent| {
+            seen_clone
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(percent);
+        })
+        .await
+        .expect("streamed verified download");
+        assert!(path.exists());
+        let seen = seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert!(
+            seen.last().copied() == Some(100),
+            "progress ends at 100: {seen:?}"
+        );
+        assert!(seen.iter().all(|percent| *percent <= 100));
     }
 }

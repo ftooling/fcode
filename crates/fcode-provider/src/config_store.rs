@@ -41,12 +41,16 @@ pub fn config_dir() -> PathBuf {
     {
         return PathBuf::from(dir);
     }
+    let app_dir = fcode_protocol::profile::profile_dir_name(
+        "fcode",
+        fcode_protocol::profile::active_profile(),
+    );
     #[cfg(windows)]
     {
         if let Ok(appdata) = std::env::var("APPDATA")
             && !appdata.is_empty()
         {
-            return PathBuf::from(appdata).join("fcode");
+            return PathBuf::from(appdata).join(&app_dir);
         }
     }
     #[cfg(not(windows))]
@@ -54,17 +58,17 @@ pub fn config_dir() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
             && !xdg.is_empty()
         {
-            return PathBuf::from(xdg).join("fcode");
+            return PathBuf::from(xdg).join(&app_dir);
         }
     }
     for home_var in ["HOME", "USERPROFILE"] {
         if let Ok(home) = std::env::var(home_var)
             && !home.is_empty()
         {
-            return PathBuf::from(home).join(".config").join("fcode");
+            return PathBuf::from(home).join(".config").join(&app_dir);
         }
     }
-    PathBuf::from(".config").join("fcode")
+    PathBuf::from(".config").join(app_dir)
 }
 
 /// Normalize a non-existent path lexically by resolving against the current
@@ -152,6 +156,10 @@ fn default_locale() -> String {
 
 fn default_theme() -> String {
     "dark".to_string()
+}
+
+fn default_update_channel() -> String {
+    "stable".to_string()
 }
 
 fn default_max_agent_steps() -> u32 {
@@ -293,6 +301,12 @@ pub struct GlobalSettings {
     /// Opt-in background GitHub Releases update check.
     #[serde(default = "default_true")]
     pub update_check_enabled: bool,
+    /// Update channel: `"stable"` (default) or opt-in `"rc"` for pre-releases.
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    /// Download and SHA-256 verify a detected update in the background.
+    #[serde(default = "default_true")]
+    pub update_auto_download_enabled: bool,
     /// Whether the first-run onboarding wizard has been completed or dismissed.
     #[serde(default)]
     pub onboarding_completed: bool,
@@ -322,6 +336,8 @@ impl Default for GlobalSettings {
             diagnostics_enabled: false,
             crash_reports_enabled: false,
             update_check_enabled: default_true(),
+            update_channel: default_update_channel(),
+            update_auto_download_enabled: default_true(),
             onboarding_completed: false,
             swarm_auto_routing: default_true(),
             default_model: None,
@@ -845,5 +861,13 @@ wire = "openai_chat"
         );
         assert_eq!(loaded.default_model.as_deref(), Some("example/mini"));
         assert_eq!(loaded.swarm_role_overrides["fast_scout"], "example/mini");
+    }
+
+    #[test]
+    fn update_defaults_are_stable_channel_with_auto_download() {
+        let defaults = GlobalSettings::default();
+        assert_eq!(defaults.update_channel, "stable");
+        assert!(defaults.update_auto_download_enabled);
+        assert!(defaults.update_check_enabled);
     }
 }

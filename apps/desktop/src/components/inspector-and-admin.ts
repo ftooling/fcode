@@ -27,6 +27,7 @@ import {
   refreshCatalog,
   refreshMcp,
   refreshSchedules,
+  restartToUpdate,
   switchLocale,
   switchModel,
   systemInfoMarkdown,
@@ -916,6 +917,11 @@ export function bindModalInteractions(ctx: {
       openSettingsHubDialog();
       return;
     }
+    if (target.closest("[data-update-restart]")) {
+      await restartToUpdate();
+      openSettingsHubDialog();
+      return;
+    }
     if (action === "open-raw-config") {
       const kind = actionEl?.dataset.configKind ?? "mcp";
       await openRawConfigModal(kind, ctx.toast);
@@ -1286,6 +1292,18 @@ export function bindModalInteractions(ctx: {
         } else {
           ctx.toast(t("toast.settingsSaved"));
         }
+        openSettingsHubDialog();
+      } else if (target.matches("[data-update-channel]")) {
+        const value = (target as HTMLSelectElement).value === "rc" ? "rc" : "stable";
+        state.updateChannel = value;
+        await patchSettings({ update_channel: value });
+        await fetchUpdateStatus(true);
+        openSettingsHubDialog();
+      } else if (target.matches("[data-update-auto-download]")) {
+        const checked = (target as HTMLInputElement).checked;
+        state.updateAutoDownload = checked;
+        await patchSettings({ update_auto_download_enabled: checked });
+        await fetchUpdateStatus(true);
         openSettingsHubDialog();
       } else if (target.matches("[data-setting='max_agent_steps']")) {
         const parsed = Number.parseInt((target as HTMLInputElement).value, 10);

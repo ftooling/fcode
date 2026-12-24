@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -289,6 +289,7 @@ pub fn router(state: Arc<DaemonState>) -> Router {
             "/api/v1/sessions/{id}/permission",
             get(permission).post(set_permission),
         )
+        .route("/api/v1/daemon/shutdown", post(shutdown_daemon))
         .route("/openapi.json", get(openapi))
         .merge(crate::api_extra::router())
         .layer(middleware::from_fn(loopback_guard))
@@ -448,6 +449,100 @@ pub struct ApiDoc;
 
 async fn openapi() -> Json<utoipa::openapi::OpenApi> {
     Json(ApiDoc::openapi())
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ShutdownBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+const UPDATER_TOKEN_HEADER: &str = "x-fcode-updater-token";
+
+fn shutdown_requested_by_updater(body: &ShutdownBody) -> bool {
+    body.reason
+        .as_deref()
+        .is_some_and(|reason| reason.trim().eq_ignore_ascii_case("update"))
+}
+
+fn tokens_match(expected: &str, provided: &str) -> bool {
+    let expected = expected.as_bytes();
+    let provided = provided.as_bytes();
+    if expected.is_empty() || expected.len() != provided.len() {
+        return false;
+    }
+    expected
+        .iter()
+        .zip(provided)
+        .fold(0u8, |acc, (left, right)| acc | (left ^ right))
+        == 0
+}
+
+fn updater_shutdown_authorized(state: &DaemonState, headers: &HeaderMap) -> bool {
+    let Some(expected) = state.updater_token() else {
+        return false;
+    };
+    let provided = headers
+        .get(UPDATER_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    tokens_match(expected, provided)
+}
+
+fn shutdown_is_safe(state: &DaemonState, body: &ShutdownBody) -> bool {
+    if shutdown_requested_by_updater(body) {
+        return true;
+    }
+    // Without an explicit updater request, only an idle daemon may stop.
+    state
+        .engine
+        .list_sessions(fcode_protocol::MAX_SESSION_PAGE)
+        .map(|sessions| {
+            sessions.iter().all(|session| {
+                !matches!(
+                    session.status,
+                    fcode_protocol::SessionStatus::Active
+                        | fcode_protocol::SessionStatus::AwaitingApproval
+                )
+            })
+        })
+        .unwrap_or(false)
+}
+
+async fn shutdown_daemon(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(body): Json<ShutdownBody>,
+) -> Result<Json<Value>, (StatusCode, Json<ApiError>)> {
+    if !updater_shutdown_authorized(&state, &headers) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ApiError {
+                code: "unauthorized".into(),
+                message: "shutdown requires the per-process updater token".into(),
+            }),
+        ));
+    }
+    if !shutdown_is_safe(&state, &body) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                code: "daemon_busy".into(),
+                message: "active turns are running; retry when the daemon is idle".into(),
+            }),
+        ));
+    }
+    let token = state.shutdown_token();
+    tokio::spawn(async move {
+        // Let the HTTP response flush before the graceful shutdown begins.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        token.cancel();
+    });
+    Ok(Json(json!({
+        "ok": true,
+        "shutting_down": true,
+        "reason": body.reason.unwrap_or_else(|| "idle".to_string()),
+    })))
 }
 
 #[utoipa::path(get, path = "/healthz", responses((status = 200, description = "Health")))]
@@ -1296,5 +1391,13 @@ mod tests {
             "seq".into(),
         )));
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn updater_shutdown_token_matching_is_exact() {
+        assert!(tokens_match("abc123", "abc123"));
+        assert!(!tokens_match("abc123", "abc124"));
+        assert!(!tokens_match("abc123", ""));
+        assert!(!tokens_match("", ""));
     }
 }

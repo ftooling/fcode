@@ -939,6 +939,7 @@ version = "1.0.6"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "fcode-protocol",
  "jiff",
  "ring",
  "serde",

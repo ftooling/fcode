@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default window capability",
-  "windows": ["main"],
+  "windows": ["main", "window-*"],
   "permissions": ["core:default", "dialog:allow-open"]
 }

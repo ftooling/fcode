@@ -24,7 +24,7 @@ The diagnostics toggle sends a small set of strictly anonymous events with non-P
 | `command_executed` | an approved tool command runs | `surface`, `os`, `arch`, `version`, `app_mode` |
 | `update_checked` | an update check runs | `surface`, `os`, `arch`, `version`, `app_mode` |
 | `turn_completed` | one agent turn finishes or fails | aggregate numbers and enum labels only: `input_tokens`, `cached_input_tokens`, `output_tokens`, `step_count`, `stop_reason` (`completed`, `max_steps_reached`, `cancelled`, `error`), `duration_ms`, `permission_mode` (`ask`, `plan`, `auto-edit`, `swarm-auto`, `approval-required`, `auto-accept-edits`, `auto`, `full-access`), `surface` (`cli`, `tui`, `desktop`, `acp`, `daemon`, `mcp`, `unknown` fallback), masked `provider` (catalog ids only; any custom provider is sent as `custom`), `os`, `arch`, `version`, `app_mode` |
-| `$exception` | crash reports are enabled and an error occurs | `error_category`, `surface`, `os`, `arch`, `version`, `app_mode` |
+| `$exception` | crash reports are enabled and a reportable core error occurs | `error_category`, `provider_error_kind`, `http_status`, `surface`, `os`, `arch`, `version`, `environment`, `app_mode` |
 
 Unknown event names and non-allowlisted properties are dropped before any network request is built. Numeric turn metrics must be non-negative integers, stop/permission/surface values are validated against fixed enums, and custom provider names are masked as `custom`. Error messages and crash fields are additionally scrubbed for keys, tokens, email addresses, and user paths.
 
@@ -42,7 +42,8 @@ Unknown event names and non-allowlisted properties are dropped before any networ
 - **Settings -> Privacy & Telemetry**: separate opt-in toggles for anonymous usage diagnostics and anonymous crash reports. Both are off by default.
 - **Advanced local OTLP export**: optional export of local usage spans to your own OpenTelemetry collector. This is independent from PostHog diagnostics and stays off until configured.
 - **Environment overrides**: set `DO_NOT_TRACK=1` or `FCODE_TELEMETRY=0` to block diagnostics egress globally.
-- **Local bug reports**: `fcode bug-report` and Desktop "Report a Bug" generate a PII-scrubbed draft that you can review before opening a GitHub issue.
+- **Local bug reports**: `fcode bug-report`, Desktop "Report a Bug", and contextual "Report on GitHub" buttons on reportable core errors generate a PII-scrubbed draft that you can review before opening a GitHub issue. Missing API keys, rate limits, offline/DNS timeouts, and cancellations never show the report button.
+- **Environment attribution**: every optional event carries `environment` (`dev`, `rc`, or `stable`) inferred from `FCODE_PROFILE` and prerelease version suffixes.
 
 ## Storage and retention
 

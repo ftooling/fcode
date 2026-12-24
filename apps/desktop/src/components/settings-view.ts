@@ -659,6 +659,7 @@ function hubShortcuts(): string {
     [t("settings.sc.palette"), "Ctrl/Cmd + K"],
     [t("settings.sc.sidebar"), "Ctrl/Cmd + B"],
     [t("settings.sc.newChat"), "Ctrl/Cmd + N"],
+    [t("settings.sc.newWindow"), "Ctrl/Cmd + Shift + N"],
     [t("settings.sc.settings"), "Ctrl/Cmd + ,"],
   ];
   return `<div class="hub-section" data-settings-section="shortcuts">

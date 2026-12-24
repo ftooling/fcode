@@ -5,6 +5,7 @@
 //! left sidebar and the standalone artifacts drawer.
 
 import { approvalMarkup } from "./approval";
+import { surfaceReportableError } from "./error-report";
 import { refreshWordmark, setActivity } from "./brand";
 import {
   renderBusyRow,
@@ -96,6 +97,7 @@ export function toast(message: string): void {
   el.hidden = false;
   const live = q<HTMLElement>("#live-status");
   if (live) live.textContent = message;
+  surfaceReportableError({ message, context: "toast" });
   window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => { el.hidden = true; }, 4200);
 }
@@ -212,24 +214,44 @@ export function renderUpdatePill(): void {
   const label = document.querySelector<HTMLElement>("#update-pill-label");
   if (!pill || !label) return;
   const status = state.updateStatus;
+  const progress = state.updateProgress;
   const available = Boolean(status && status.status === "update_available" && status.update_available);
   if (!available) {
     pill.hidden = true;
     label.textContent = "";
     pill.removeAttribute("title");
+    pill.removeAttribute("aria-label");
     return;
   }
   const rawVersion = status?.latest_version ? String(status.latest_version) : "";
   const version = rawVersion ? (rawVersion.startsWith("v") ? rawVersion : `v${rawVersion}`) : "v?";
-  const text = state.updateReady
-    ? t("updater.pillRestart")
-    : t("updater.pillAvailable", { version });
+  const percent = Math.max(0, Math.min(100, Math.round(Number(progress?.percent ?? 0))));
+  let text: string;
+  let title: string;
+  let mode = "available";
+  if (progress?.phase === "downloading") {
+    text = t("updater.pillDownloading", { percent });
+    title = t("updater.downloading", { percent });
+    mode = "downloading";
+  } else if (progress?.phase === "ready_to_restart") {
+    text = t("updater.pillReady", { version });
+    title = t("updater.pillReadyTitle", { version });
+    mode = "ready";
+  } else if (state.updateReady) {
+    text = t("updater.pillRestart");
+    title = t("updater.pillReadyTitle", { version });
+    mode = "ready";
+  } else {
+    text = t("updater.pillAvailable", { version });
+    title = text;
+  }
   pill.hidden = false;
   pill.dataset.updateVersion = version;
-  pill.dataset.updateReady = String(state.updateReady);
+  pill.dataset.updateReady = String(mode === "ready");
+  pill.dataset.updatePhase = mode;
   label.textContent = text;
-  pill.title = text;
-  pill.setAttribute("aria-label", text);
+  pill.title = title;
+  pill.setAttribute("aria-label", title);
 }
 
 export function renderModelButton(): void {

@@ -68,7 +68,8 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
     /// DeepSeek-compatible reasoning text. Must be preserved on later turns.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Some compatible gateways (Vultr) name the JSON field `reasoning`.
+    #[serde(default, alias = "reasoning", skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     /// Tool calls emitted by the assistant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -196,12 +197,6 @@ impl Serialize for ChatMessage {
         if self.name.is_some() {
             field_count += 1;
         }
-        if has_images {
-            field_count += 1;
-        }
-        if self.thought_signature.is_some() {
-            field_count += 1;
-        }
         let mut state = serializer.serialize_struct("ChatMessage", field_count)?;
         state.serialize_field("role", &self.role)?;
         if has_images {
@@ -220,12 +215,6 @@ impl Serialize for ChatMessage {
         }
         if let Some(name) = &self.name {
             state.serialize_field("name", name)?;
-        }
-        if has_images {
-            state.serialize_field("images", &self.images)?;
-        }
-        if let Some(signature) = &self.thought_signature {
-            state.serialize_field("thought_signature", signature)?;
         }
         state.end()
     }
@@ -644,10 +633,24 @@ mod tests {
             content[2]["image_url"]["url"],
             serde_json::json!("data:image/jpeg;base64,d29ybGQ=")
         );
-        let images = json["images"].as_array().expect("images mirror");
-        assert_eq!(images.len(), 2);
-        assert_eq!(images[0]["name"], serde_json::json!("diagram.png"));
-        assert_eq!(images[0]["mime_type"], serde_json::json!("image/png"));
+        // Standard OpenAI content parts carry the images; the private
+        // attachment mirror and Gemini signature never leak onto the wire.
+        assert!(json.get("images").is_none());
+        assert!(json.get("thought_signature").is_none());
+    }
+
+    #[test]
+    fn reasoning_alias_is_accepted_on_deserialization() {
+        let message: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "content": "ok",
+            "reasoning": "from vultr"
+        }))
+        .expect("deserialize reasoning alias");
+        assert_eq!(message.reasoning_content.as_deref(), Some("from vultr"));
+        let serialized = serde_json::to_value(&message).expect("serialize");
+        assert_eq!(serialized["reasoning_content"], "from vultr");
+        assert!(serialized.get("reasoning").is_none());
     }
 
     #[test]

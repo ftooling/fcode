@@ -4,13 +4,13 @@
 //! Catalog, settings sync, locale, telemetry, diagnostics, bug reports and
 //! update-management actions.
 
-import { apiGet, apiPatch, apiPost, isTauri } from "../api/client";
+import { apiGet, apiPatch, apiPost, applyUpdateAndRestart, isTauri } from "../api/client";
 import { t, type Locale } from "../i18n";
 import type { Json } from "../lib/format";
 import { THEME_OPTIONS } from "../lib/themes";
 import { pickReadyChatModel, persistLocale, setBaseModel, state } from "./store";
 import { el, hooks, syncWindowTitle } from "./actions-context";
-import type { SessionRow, ThemeId, UpdateStatus } from "./types";
+import type { SessionRow, ThemeId, UpdateProgress, UpdateStatus } from "./types";
 
 const THEME_IDS: readonly ThemeId[] = THEME_OPTIONS.map((option) => option.id);
 
@@ -118,6 +118,12 @@ export async function syncSettingsFromDaemon(): Promise<void> {
     if (typeof res.update_check_enabled === "boolean") {
       state.updateCheckEnabled = res.update_check_enabled;
     }
+    if (res.update_channel === "rc" || res.update_channel === "stable") {
+      state.updateChannel = res.update_channel;
+    }
+    if (typeof res.update_auto_download_enabled === "boolean") {
+      state.updateAutoDownload = res.update_auto_download_enabled;
+    }
     if (typeof res.max_agent_steps === "number" && Number.isFinite(res.max_agent_steps)) {
       state.maxAgentSteps = Math.max(4, Math.min(512, Math.round(res.max_agent_steps)));
     }
@@ -153,6 +159,12 @@ export async function patchSettings(patch: Json): Promise<boolean> {
   }
   if (typeof patch.update_check_enabled === "boolean") {
     state.updateCheckEnabled = patch.update_check_enabled;
+  }
+  if (patch.update_channel === "rc" || patch.update_channel === "stable") {
+    state.updateChannel = patch.update_channel;
+  }
+  if (typeof patch.update_auto_download_enabled === "boolean") {
+    state.updateAutoDownload = patch.update_auto_download_enabled;
   }
   if (typeof patch.onboarding_completed === "boolean") {
     state.onboardingCompleted = patch.onboarding_completed;
@@ -271,10 +283,26 @@ export async function buildBugReport(title?: string, notes?: string): Promise<vo
   }
 }
 
+function applyUpdateProgress(raw: unknown): void {
+  if (!raw || typeof raw !== "object") return;
+  const progress = raw as UpdateProgress;
+  if (typeof progress.phase !== "string") return;
+  state.updateProgress = progress;
+  if (progress.phase === "ready_to_restart") {
+    if (progress.path) state.updateStagedPath = String(progress.path);
+    if (typeof progress.percent !== "number" || !Number.isFinite(progress.percent)) {
+      progress.percent = 100;
+    }
+  } else if (progress.phase === "downloading" || progress.phase === "checking" || progress.phase === "error") {
+    if (progress.phase === "error") state.updateReady = false;
+  }
+}
+
 export async function fetchUpdateStatus(refresh = false): Promise<void> {
   try {
     const res = await apiGet<Json>(`/api/v1/update/status${refresh ? "?refresh=1" : ""}`);
     state.updateStatus = (res.update ?? res) as UpdateStatus;
+    if (res.progress) applyUpdateProgress(res.progress);
     hooks.renderUpdatePill?.();
     if (state.sideTab === "settings") hooks.renderSidePanel();
     if (state.settingsHubOpen && state.settingsSection === "updates") hooks.openSettingsHub();
@@ -286,6 +314,7 @@ export async function fetchUpdateStatus(refresh = false): Promise<void> {
 export async function applyUpdate(): Promise<void> {
   try {
     const res = await apiPost<Json>("/api/v1/update/apply", {});
+    if (res.progress) applyUpdateProgress(res.progress);
     if (res.ok === false) {
       state.updateReady = false;
       state.updateStagedPath = "";
@@ -299,6 +328,35 @@ export async function applyUpdate(): Promise<void> {
     await fetchUpdateStatus(true);
   } catch (error) {
     hooks.toast(`update failed: ${String(error)}`);
+  }
+}
+
+/** Persist Sandbox/restore context and apply a verified update with restart. */
+export async function restartToUpdate(): Promise<void> {
+  const staged = state.updateStagedPath || String(state.updateProgress?.path ?? "");
+  if (!staged) {
+    hooks.toast(t("updater.downloadError", { error: "no staged update is ready" }));
+    return;
+  }
+  const restore = {
+    workspaces: state.workspaces,
+    active_session_id: state.session,
+    locale: state.locale,
+    theme: state.theme,
+  } as unknown as Json;
+  try {
+    const result = await applyUpdateAndRestart(staged, restore);
+    if (result.ok && result.restarted) {
+      hooks.toast(t("updater.restarting"));
+      return;
+    }
+    if (result.ok) {
+      hooks.toast(t("updater.restartManual"));
+      return;
+    }
+    hooks.toast(t("updater.restartFailed", { error: result.message ?? "unknown" }));
+  } catch (error) {
+    hooks.toast(t("updater.restartFailed", { error: String(error) }));
   }
 }
 
