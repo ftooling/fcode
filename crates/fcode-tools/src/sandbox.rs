@@ -356,7 +356,7 @@ pub fn landlock_supported() -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "windows")))]
 mod tests {
     use super::*;
 
