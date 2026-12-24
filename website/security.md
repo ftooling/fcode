@@ -169,7 +169,10 @@ the sandbox; both still apply.
     the workspace and scoped temp directory plus optional `internetClient`
     capability, launches with
     `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, and tears down with a
-    kill-on-close Job Object;
+    kill-on-close Job Object. Standard AppContainer access to its own profile
+    storage and locations granting `ALL APPLICATION PACKAGES` remains; the CI
+    escape test verifies ordinary user temp locations outside the granted
+    workspace are denied;
   - missing helpers or native sandbox setup failures exit 126 without running
     the command unsandboxed;
 - `FCODE_DENY_SHELL` fails closed: any value other than `0`, `false`, `no`,

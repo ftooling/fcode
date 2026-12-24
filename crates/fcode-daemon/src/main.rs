@@ -350,10 +350,23 @@ fn sandbox_exec(args: Vec<String>) -> std::process::ExitCode {
     }
     #[cfg(target_os = "windows")]
     {
-        match fcode_tools::sandbox::run_windows_sandboxed(&policy, &program, &program_args, &[]) {
+        let cwd = match std::env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(error) => {
+                eprintln!("fcode-daemon sandbox-exec: cannot read cwd: {error}");
+                return std::process::ExitCode::from(126);
+            }
+        };
+        match fcode_tools::sandbox::run_windows_sandboxed(
+            &policy,
+            &program,
+            &program_args,
+            &cwd,
+            &[],
+        ) {
             Ok(code) => {
                 eprintln!("fcode sandbox: AppContainer");
-                std::process::ExitCode::from((code & 0xff) as u8)
+                std::process::exit(code);
             }
             Err(error) => {
                 eprintln!("fcode-daemon sandbox-exec: {error}");

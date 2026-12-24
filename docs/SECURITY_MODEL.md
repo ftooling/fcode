@@ -113,7 +113,10 @@ Regression tests cover:
     scoped temp directory plus read/execute access and an optional
     `internetClient` capability, launches the child with
     `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, and assigns it to a
-    kill-on-close Job Object;
+    kill-on-close Job Object. The child also keeps standard AppContainer
+    access (its own profile storage and locations that grant
+    `ALL APPLICATION PACKAGES`); the escape test verifies ordinary user temp
+    locations outside the granted workspace are denied;
   - if the helper or native sandbox setup fails, the command exits 126 and
     never runs unsandboxed.
 

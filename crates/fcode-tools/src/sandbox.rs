@@ -129,41 +129,36 @@ fn sbpl_literal(path: &Path) -> Result<String, ToolsError> {
 /// Reads stay permissive for system toolchains, while writes are denied
 /// globally and re-allowed only inside the workspace, the scoped
 /// `.fcode-tmp` directory, and the standard null/terminal devices. Sensitive
-/// fcode config stores and SSH keys under `$HOME` are explicitly unreadable.
-/// Outbound networking is denied unless `policy.allow_network` is true.
+/// credential and fcode config stores under `$HOME` are explicitly denied
+/// last, because Seatbelt is last-match-wins. Outbound networking is denied
+/// unless `policy.allow_network` is true.
 ///
 /// # Errors
 ///
-/// Returns [`ToolsError::Sandbox`] if a path cannot be encoded safely.
+/// Returns [`ToolsError::Sandbox`] if the workspace or any sensitive/read-only
+/// path cannot be canonicalized or encoded safely.
 pub fn seatbelt_profile(policy: &SandboxPolicy) -> Result<String, ToolsError> {
-    let canonical_workspace =
-        std::fs::canonicalize(&policy.workspace).unwrap_or_else(|_| policy.workspace.clone());
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    build_seatbelt_profile(policy, home.as_deref())
+}
+
+fn build_seatbelt_profile(
+    policy: &SandboxPolicy,
+    home: Option<&Path>,
+) -> Result<String, ToolsError> {
+    let canonical_workspace = std::fs::canonicalize(&policy.workspace).map_err(|error| {
+        ToolsError::Sandbox(format!(
+            "cannot canonicalize workspace {}: {error}",
+            policy.workspace.display()
+        ))
+    })?;
     let workspace = sbpl_literal(&canonical_workspace)?;
     let temp = sbpl_literal(&canonical_workspace.join(".fcode-tmp"))?;
     let mut profile = String::from("(version 1)\n(allow default)\n");
     if !policy.allow_network {
         profile.push_str("(deny network*)\n");
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-    {
-        for relative in [
-            ".ssh",
-            ".aws",
-            ".gnupg",
-            ".config/fcode",
-            ".config/fcode-dev",
-            ".config/fcode-rc",
-        ] {
-            let sensitive = home.join(relative);
-            if sensitive.exists()
-                && !canonical_workspace.starts_with(&sensitive)
-                && let Ok(literal) = sbpl_literal(&sensitive)
-            {
-                profile.push_str(&format!("(deny file-read* (subpath {literal}))\n"));
-            }
-        }
     }
     profile.push_str("(deny file-write*)\n");
     profile.push_str(&format!(
@@ -180,11 +175,35 @@ pub fn seatbelt_profile(policy: &SandboxPolicy) -> Result<String, ToolsError> {
     }
     profile.push_str(")\n");
     for root in &policy.read_only {
-        if root.exists()
-            && !canonical_workspace.starts_with(root)
-            && let Ok(literal) = sbpl_literal(root)
-        {
+        if root.exists() && !canonical_workspace.starts_with(root) {
+            let literal = sbpl_literal(root)?;
             profile.push_str(&format!("(allow file-read* (subpath {literal}))\n"));
+        }
+    }
+    // Seatbelt evaluates rules in order with last match winning, so the
+    // credential denies must stay after every allow rule.
+    if let Some(home) = home {
+        for relative in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".config/fcode",
+            ".config/fcode-dev",
+            ".config/fcode-rc",
+            ".git-credentials",
+            ".npmrc",
+            ".netrc",
+            ".pypirc",
+            ".kube",
+            ".config/gh",
+            ".docker",
+        ] {
+            let sensitive = home.join(relative);
+            if canonical_workspace.starts_with(&sensitive) {
+                continue;
+            }
+            let literal = sbpl_literal(&sensitive)?;
+            profile.push_str(&format!("(deny file-read* (subpath {literal}))\n"));
         }
     }
     Ok(profile)
@@ -217,25 +236,27 @@ pub fn run_windows_sandboxed(
     policy: &SandboxPolicy,
     program: &str,
     args: &[String],
+    cwd: &Path,
     extra_env: &[(&str, String)],
 ) -> Result<i32, ToolsError> {
     #[cfg(target_os = "windows")]
     {
         let temp = policy.workspace.join(".fcode-tmp");
-        fcode_winjob::appcontainer::run(
+        fcode_winjob::appcontainer::run(fcode_winjob::appcontainer::SandboxRequest {
             program,
             args,
-            &policy.workspace,
-            &temp,
-            &policy.read_only,
-            policy.allow_network,
+            workspace: &policy.workspace,
+            cwd,
+            temp_dir: &temp,
+            read_only: &policy.read_only,
+            allow_network: policy.allow_network,
             extra_env,
-        )
+        })
         .map_err(|error| ToolsError::Sandbox(error.to_string()))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (policy, program, args, extra_env);
+        let _ = (policy, program, args, cwd, extra_env);
         Err(ToolsError::SandboxUnavailable(
             "Windows AppContainer is only available on Windows".to_string(),
         ))
@@ -341,13 +362,17 @@ mod tests {
 
     #[test]
     fn seatbelt_profile_restricts_writes_and_network() {
-        let workspace = std::path::PathBuf::from("/tmp/fcode-seatbelt-workspace");
-        let mut policy = SandboxPolicy::workspace(&workspace);
+        let workspace = tempfile::tempdir().expect("workspace");
+        let canonical = std::fs::canonicalize(workspace.path()).expect("canonical");
+        let mut policy = SandboxPolicy::workspace(workspace.path());
         policy.allow_network = false;
         let profile = seatbelt_profile(&policy).expect("profile");
         assert!(profile.contains("(version 1)"));
         assert!(profile.contains("(deny file-write*)"));
-        assert!(profile.contains("(allow file-write* (subpath \"/tmp/fcode-seatbelt-workspace\")"));
+        assert!(profile.contains(&format!(
+            "(allow file-write* (subpath \"{}\")",
+            canonical.display()
+        )));
         assert!(profile.contains("(literal \"/dev/null\")"));
         assert!(profile.contains("(deny network*)"));
         policy.allow_network = true;
@@ -356,11 +381,54 @@ mod tests {
     }
 
     #[test]
+    fn seatbelt_profile_applies_credential_denies_after_allows() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let home = tempfile::tempdir().expect("home");
+        let mut policy = SandboxPolicy::workspace(workspace.path());
+        policy.read_only.push(home.path().to_path_buf());
+        let profile = build_seatbelt_profile(&policy, Some(home.path())).expect("profile");
+        let last_allow = profile
+            .rfind("(allow file-read*")
+            .expect("read allow present");
+        let last_deny = profile
+            .rfind("(deny file-read* (subpath")
+            .expect("credential deny present");
+        assert!(last_deny > last_allow, "denies must follow allows");
+        for expected in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".config/fcode",
+            ".git-credentials",
+            ".npmrc",
+            ".netrc",
+            ".kube",
+        ] {
+            assert!(
+                profile.contains(&format!("/{expected}\"")),
+                "missing credential deny for {expected}: {profile}"
+            );
+        }
+    }
+
+    #[test]
     fn seatbelt_profile_rejects_unsafe_path_quotes() {
         let mut policy = SandboxPolicy::workspace("/tmp/bad\"path");
         policy.read_only.clear();
         assert!(matches!(
             seatbelt_profile(&policy),
+            Err(ToolsError::Sandbox(_))
+        ));
+    }
+
+    #[test]
+    fn seatbelt_profile_fails_closed_for_unsafe_home() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut policy = SandboxPolicy::workspace(workspace.path());
+        policy.read_only.clear();
+        let bad_home = Path::new("/tmp/bad\"home");
+        assert!(matches!(
+            build_seatbelt_profile(&policy, Some(bad_home)),
             Err(ToolsError::Sandbox(_))
         ));
     }

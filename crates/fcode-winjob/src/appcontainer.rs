@@ -12,6 +12,26 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Parameters for one AppContainer sandbox launch.
+pub struct SandboxRequest<'a> {
+    /// Program name or path to launch.
+    pub program: &'a str,
+    /// Program arguments.
+    pub args: &'a [String],
+    /// Workspace root that receives write access.
+    pub workspace: &'a Path,
+    /// Current working directory inside the workspace.
+    pub cwd: &'a Path,
+    /// Scoped temp directory that receives write access.
+    pub temp_dir: &'a Path,
+    /// Read-only toolchain/system roots to grant read/execute access.
+    pub read_only: &'a [PathBuf],
+    /// Whether to grant the `internetClient` capability.
+    pub allow_network: bool,
+    /// Extra environment variables for the child.
+    pub extra_env: &'a [(&'a str, String)],
+}
+
 /// Run a program inside a Windows AppContainer scoped to `workspace`.
 ///
 /// Returns the child exit code. On non-Windows hosts this fails with
@@ -22,24 +42,8 @@ use std::path::{Path, PathBuf};
 /// Returns the OS error when profile creation, ACL updates, or process
 /// creation fail.
 #[cfg(windows)]
-pub fn run(
-    program: &str,
-    args: &[String],
-    workspace: &Path,
-    temp_dir: &Path,
-    read_only: &[PathBuf],
-    allow_network: bool,
-    extra_env: &[(&str, String)],
-) -> io::Result<i32> {
-    imp::run(
-        program,
-        args,
-        workspace,
-        temp_dir,
-        read_only,
-        allow_network,
-        extra_env,
-    )
+pub fn run(request: SandboxRequest<'_>) -> io::Result<i32> {
+    imp::run(request)
 }
 
 /// Non-Windows placeholder for the AppContainer launcher.
@@ -48,15 +52,7 @@ pub fn run(
 ///
 /// Always returns `Unsupported` outside Windows.
 #[cfg(not(windows))]
-pub fn run(
-    _program: &str,
-    _args: &[String],
-    _workspace: &Path,
-    _temp_dir: &Path,
-    _read_only: &[PathBuf],
-    _allow_network: bool,
-    _extra_env: &[(&str, String)],
-) -> io::Result<i32> {
+pub fn run(_request: SandboxRequest<'_>) -> io::Result<i32> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Windows AppContainer is only available on Windows",
@@ -351,20 +347,34 @@ mod imp {
         block
     }
 
-    pub(super) fn run(
-        program: &str,
-        args: &[String],
-        workspace: &Path,
-        temp_dir: &Path,
-        read_only: &[PathBuf],
-        allow_network: bool,
-        extra_env: &[(&str, String)],
-    ) -> io::Result<i32> {
+    pub(super) fn run(request: super::SandboxRequest<'_>) -> io::Result<i32> {
+        let super::SandboxRequest {
+            program,
+            args,
+            workspace,
+            cwd,
+            temp_dir,
+            read_only,
+            allow_network,
+            extra_env,
+        } = request;
         let workspace = std::fs::canonicalize(workspace)?;
         if !workspace.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("workspace is not a directory: {}", workspace.display()),
+            ));
+        }
+        let cwd = std::fs::canonicalize(cwd).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot canonicalize cwd {}: {error}", cwd.display()),
+            )
+        })?;
+        if !cwd.is_dir() || !cwd.starts_with(&workspace) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cwd is outside the sandbox workspace: {}", cwd.display()),
             ));
         }
         std::fs::create_dir_all(temp_dir)?;
@@ -424,7 +434,7 @@ mod imp {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let cwd_w = wide(&clean_path(&workspace));
+        let cwd_w = wide(&clean_path(&cwd));
         let env_w = build_environment_block(&temp_dir, extra_env);
 
         let mut capability_sid = OwnedCapabilitySid(std::ptr::null_mut());
@@ -439,13 +449,14 @@ mod imp {
                     &mut cap,
                 )
             };
-            if ok != 0 && !cap.is_null() {
-                capability_sid.0 = cap;
-                capability_entries.push(SID_AND_ATTRIBUTES {
-                    Sid: cap,
-                    Attributes: SE_GROUP_ENABLED_ATTRIBUTE,
-                });
+            if ok == 0 || cap.is_null() {
+                return Err(io::Error::last_os_error());
             }
+            capability_sid.0 = cap;
+            capability_entries.push(SID_AND_ATTRIBUTES {
+                Sid: cap,
+                Attributes: SE_GROUP_ENABLED_ATTRIBUTE,
+            });
         }
         let security_capabilities = SECURITY_CAPABILITIES {
             AppContainerSid: sid.0,
@@ -468,7 +479,9 @@ mod imp {
                 "InitializeProcThreadAttributeList returned zero size",
             ));
         }
-        let mut attribute_buffer = vec![0u8; attribute_size];
+        // The attribute list is pointer-aligned Win32 storage, so backing it
+        // with u64 words avoids an unaligned pointer while keeping enough bytes.
+        let mut attribute_buffer = vec![0u64; attribute_size.div_ceil(8)];
         let attribute_list = attribute_buffer.as_mut_ptr().cast();
         // SAFETY: buffer is sized by the previous call.
         let initialized =

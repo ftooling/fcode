@@ -27,6 +27,10 @@ existing shell allowlist, environment sanitization, path policy, or SSRF guard.
    `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` inside a kill-on-close Job
    Object. The `internetClient` capability SID is granted only when
    `allow_network` is true. The Win32 FFI remains isolated in `fcode-winjob`.
+   Residual AppContainer defaults remain: the container can write its own
+   profile storage and locations whose DACL grants `ALL APPLICATION PACKAGES`;
+   the escape test checks ordinary user temp paths outside the granted
+   workspace.
 3. **Unified helper path.** `WorkspaceDispatcher::run_command` always routes
    local shell commands through `fcode-daemon sandbox-exec <workspace> --
    <program> <args>`. The helper applies Landlock on Linux, wraps Seatbelt on

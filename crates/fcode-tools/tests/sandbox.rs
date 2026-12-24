@@ -71,6 +71,8 @@ fn child_landlock_probe() {
 #[test]
 fn seatbelt_blocks_writes_outside_the_workspace() {
     let workspace = tempfile::tempdir().expect("workspace");
+    let subdir = workspace.path().join("sub");
+    std::fs::create_dir_all(&subdir).expect("subdir");
     let outside = tempfile::tempdir().expect("outside");
     let outside_file = outside.path().join("escape.txt");
     let policy = SandboxPolicy::workspace(workspace.path());
@@ -86,8 +88,16 @@ fn seatbelt_blocks_writes_outside_the_workspace() {
     )
     .expect("seatbelt command");
     let output = command
+        .current_dir(&subdir)
         .env("FCODE_SEATBELT_CHILD", "1")
-        .env("FCODE_SANDBOX_WORKSPACE", workspace.path())
+        .env(
+            "FCODE_SANDBOX_WORKSPACE",
+            std::fs::canonicalize(workspace.path()).expect("canonical workspace"),
+        )
+        .env(
+            "FCODE_SANDBOX_CWD",
+            std::fs::canonicalize(&subdir).expect("canonical cwd"),
+        )
         .env("FCODE_SANDBOX_OUTSIDE", &outside_file)
         .output()
         .expect("spawn seatbelt child");
@@ -102,6 +112,7 @@ fn seatbelt_blocks_writes_outside_the_workspace() {
         "the Seatbelt child wrote outside the workspace"
     );
     assert!(workspace.path().join("inside.txt").exists());
+    assert!(subdir.join("cwd-marker.txt").exists());
 }
 
 #[cfg(target_os = "macos")]
@@ -111,8 +122,14 @@ fn child_seatbelt_probe() {
         return;
     }
     let workspace = PathBuf::from(std::env::var("FCODE_SANDBOX_WORKSPACE").expect("workspace"));
+    let expected_cwd = PathBuf::from(std::env::var("FCODE_SANDBOX_CWD").expect("cwd"));
     let outside = PathBuf::from(std::env::var("FCODE_SANDBOX_OUTSIDE").expect("outside"));
+    assert_eq!(
+        std::fs::canonicalize(std::env::current_dir().expect("current dir")).expect("canonical"),
+        expected_cwd
+    );
     std::fs::write(workspace.join("inside.txt"), "allowed").expect("workspace write");
+    std::fs::write("cwd-marker.txt", "cwd").expect("relative cwd write");
     let temp_dir = workspace.join(".fcode-tmp");
     std::fs::create_dir_all(&temp_dir).expect("temp dir");
     std::fs::write(temp_dir.join("tmp.txt"), "temp").expect("scoped temp write");
@@ -132,6 +149,8 @@ fn child_seatbelt_probe() {
 #[test]
 fn appcontainer_blocks_writes_outside_the_workspace() {
     let workspace = tempfile::tempdir().expect("workspace");
+    let subdir = workspace.path().join("sub");
+    std::fs::create_dir_all(&subdir).expect("subdir");
     let outside = tempfile::tempdir().expect("outside");
     let outside_file = outside.path().join("escape.txt");
     let policy = SandboxPolicy::workspace(workspace.path());
@@ -144,11 +163,22 @@ fn appcontainer_blocks_writes_outside_the_workspace() {
             "child_appcontainer_probe".to_string(),
             "--nocapture".to_string(),
         ],
+        &subdir,
         &[
             ("FCODE_APPCONTAINER_CHILD", "1".to_string()),
             (
                 "FCODE_SANDBOX_WORKSPACE",
-                workspace.path().to_string_lossy().to_string(),
+                std::fs::canonicalize(workspace.path())
+                    .expect("canonical workspace")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            (
+                "FCODE_SANDBOX_CWD",
+                std::fs::canonicalize(&subdir)
+                    .expect("canonical cwd")
+                    .to_string_lossy()
+                    .to_string(),
             ),
             (
                 "FCODE_SANDBOX_OUTSIDE",
@@ -163,6 +193,7 @@ fn appcontainer_blocks_writes_outside_the_workspace() {
         "the AppContainer child wrote outside the workspace"
     );
     assert!(workspace.path().join("inside.txt").exists());
+    assert!(subdir.join("cwd-marker.txt").exists());
 }
 
 #[cfg(target_os = "windows")]
@@ -172,8 +203,14 @@ fn child_appcontainer_probe() {
         return;
     }
     let workspace = PathBuf::from(std::env::var("FCODE_SANDBOX_WORKSPACE").expect("workspace"));
+    let expected_cwd = PathBuf::from(std::env::var("FCODE_SANDBOX_CWD").expect("cwd"));
     let outside = PathBuf::from(std::env::var("FCODE_SANDBOX_OUTSIDE").expect("outside"));
+    assert_eq!(
+        std::fs::canonicalize(std::env::current_dir().expect("current dir")).expect("canonical"),
+        expected_cwd
+    );
     std::fs::write(workspace.join("inside.txt"), "allowed").expect("workspace write");
+    std::fs::write("cwd-marker.txt", "cwd").expect("relative cwd write");
     let temp_dir = workspace.join(".fcode-tmp");
     std::fs::create_dir_all(&temp_dir).expect("temp dir");
     std::fs::write(temp_dir.join("tmp.txt"), "temp").expect("temp write");

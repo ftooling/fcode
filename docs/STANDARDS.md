@@ -19,7 +19,7 @@ distinguishes shipped behavior from boundaries that intentionally fail closed.
 | Windows Known Folders | `%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%` | Shipped for data, config, and installer paths | installer and scripts |
 | Landlock | Linux ABI via the sandbox helper | Shipped when the helper and kernel support it; shell fails closed otherwise | `crates/fcode-tools/src/sandbox.rs` |
 | macOS Seatbelt | SBPL profile via `/usr/bin/sandbox-exec` | Shipped for daemon shell commands with workspace write confinement, scoped temp, device allowlists, sensitive-read denies, and optional network denial; real escape test on macOS CI | `crates/fcode-tools/src/sandbox.rs` |
-| Windows AppContainer | Per-workspace profile + security capabilities + Job Object | Shipped for daemon shell commands with workspace/temp ACLs, optional internetClient capability, and kill-on-close teardown; real escape test on Windows CI | `crates/fcode-winjob/src/appcontainer.rs` |
+| Windows AppContainer | Per-workspace profile + security capabilities + Job Object | Shipped for daemon shell commands with workspace/temp ACLs, optional internetClient capability, and kill-on-close teardown; relies on default AppContainer restrictions for other locations and has a real escape test on Windows CI | `crates/fcode-winjob/src/appcontainer.rs` |
 | JSON-RPC | 2.0 | Shipped for ACP and MCP transports | `fcode-acp`, `rmcp` |
 | OAuth | 2.1 PKCE with same-origin `resource_metadata` | Guarded and tested for validated remote MCP metadata | `crates/fcode-mcp/src/ssrf.rs` |
 
