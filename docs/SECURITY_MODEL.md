@@ -100,10 +100,22 @@ Regression tests cover:
 - destructive patterns are rejected;
 - a hard 180-second timeout and `kill_on_drop`;
 - the child environment is sanitized;
-- on Linux, the command runs through a `sandbox-exec` helper that applies a
-  Landlock ruleset (`HardRequirement`) restricting writes to the workspace and
-  read-only system roots;
-- on Windows/macOS, shell fails closed until AppContainer/Seatbelt is wired.
+- local shell commands run through the `fcode-daemon sandbox-exec` helper:
+  - on Linux, Landlock (`HardRequirement`) restricts writes to the workspace
+    and read-only system roots;
+  - on macOS, a Seatbelt SBPL profile executed with `/usr/bin/sandbox-exec`
+    denies writes outside the canonical workspace, `workspace/.fcode-tmp`, and
+    the standard null/terminal devices, denies reads of `~/.ssh`, `~/.aws`,
+    `~/.gnupg`, and fcode config stores, and denies networking when
+    `allow_network` is false;
+  - on Windows, a per-workspace AppContainer profile
+    (`fcode-ws-<workspace hash>`) grants write ACLs only for the workspace and
+    scoped temp directory plus read/execute access and an optional
+    `internetClient` capability, launches the child with
+    `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, and assigns it to a
+    kill-on-close Job Object;
+  - if the helper or native sandbox setup fails, the command exits 126 and
+    never runs unsandboxed.
 
 Cancellation is best-effort for an operation that has already started. An
 interrupted claim is closed as `indeterminate` and is never re-executed; a
@@ -114,8 +126,8 @@ says the outcome is unknown rather than claiming the change was rolled back.
 or `allow` disables shell.
 
 Known residual risk: allowlisted build tools (`cargo`, `pnpm`, `git`) can execute
-project-defined build scripts. Landlock limits filesystem writes but does not
-review code. Treat untrusted repositories as untrusted input and use a VM or
+project-defined build scripts. Landlock, Seatbelt, and AppContainer limit
+filesystem/network reach but do not review code. Treat untrusted repositories as untrusted input and use a VM or
 container for adversarial code.
 
 ---
@@ -213,8 +225,9 @@ machine and never expose the loopback port to a network.
 - The PTY uses a fixed program and a user-selected workspace; callers cannot
   inject a program path. The environment is rebuilt from a small allowlist so
   provider keys are not inherited. On Linux the PTY runs through the same
-  Landlock `sandbox-exec` helper as the daemon shell; Windows/macOS use the fixed
-  shell because their OS sandbox is not wired.
+  Landlock `sandbox-exec` helper as the daemon shell; Windows and macOS PTY
+  sessions use the fixed shell surface (daemon shell tool execution is
+  sandboxed on all three targets through Seatbelt and AppContainer).
 - `set_workspace` canonicalizes an existing directory.
 - `add_custom_provider` validates the name, URL, env var, and model list before
   writing `providers.toml`.

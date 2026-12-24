@@ -66,7 +66,6 @@ pub fn run(
 #[cfg(windows)]
 mod imp {
     use std::collections::BTreeMap;
-    use std::ffi::OsStr;
     use std::io;
     use std::path::{Path, PathBuf};
 
@@ -107,12 +106,9 @@ mod imp {
         value.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn wide_os(value: &OsStr) -> Vec<u16> {
-        value
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect()
+    fn clean_path(path: &Path) -> String {
+        let text = path.to_string_lossy().into_owned();
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
     }
 
     struct OwnedSid(PSID);
@@ -180,7 +176,7 @@ mod imp {
         inheritance: u32,
         required: bool,
     ) -> io::Result<()> {
-        let path_w = wide_os(path.as_os_str());
+        let path_w = wide(&clean_path(path));
         let mut old_dacl: *mut ACL = std::ptr::null_mut();
         let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: valid path and out pointers; returned descriptor freed below.
@@ -210,7 +206,7 @@ mod imp {
         let mut entry: EXPLICIT_ACCESS_W = unsafe { std::mem::zeroed() };
         entry.grfAccessPermissions = permissions;
         entry.grfAccessMode = GRANT_ACCESS;
-        entry.grfInheritance = inheritance as _;
+        entry.grfInheritance = inheritance;
         entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
         entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
         entry.Trustee.ptstrName = sid.cast::<u16>();
@@ -259,7 +255,7 @@ mod imp {
     }
 
     fn profile_name_for_workspace(workspace: &Path) -> String {
-        let normalized = workspace.to_string_lossy().replace('\\', "/");
+        let normalized = clean_path(workspace).replace('\\', "/");
         #[cfg(windows)]
         let normalized = normalized.to_ascii_lowercase();
         let digest = Sha256::digest(normalized.as_bytes());
@@ -338,7 +334,7 @@ mod imp {
 
     fn build_environment_block(temp_dir: &Path, extra_env: &[(&str, String)]) -> Vec<u16> {
         let mut map: BTreeMap<String, String> = std::env::vars().collect();
-        let temp = temp_dir.display().to_string();
+        let temp = clean_path(temp_dir);
         map.insert("TEMP".to_string(), temp.clone());
         map.insert("TMP".to_string(), temp);
         for (key, value) in extra_env {
@@ -417,17 +413,18 @@ mod imp {
             }
         }
 
-        let mut command_line = quote_windows_arg(program_path.to_string_lossy().as_ref());
+        let program_text = clean_path(&program_path);
+        let mut command_line = quote_windows_arg(&program_text);
         for arg in args {
             command_line.push(' ');
             command_line.push_str(&quote_windows_arg(arg));
         }
-        let program_w = wide_os(program_path.as_os_str());
+        let program_w = wide(&program_text);
         let mut command_line_w: Vec<u16> = command_line
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let cwd_w = wide_os(workspace.as_os_str());
+        let cwd_w = wide(&clean_path(&workspace));
         let env_w = build_environment_block(&temp_dir, extra_env);
 
         let mut capability_sid = OwnedCapabilitySid(std::ptr::null_mut());
@@ -450,7 +447,7 @@ mod imp {
                 });
             }
         }
-        let mut security_capabilities = SECURITY_CAPABILITIES {
+        let security_capabilities = SECURITY_CAPABILITIES {
             AppContainerSid: sid.0,
             Capabilities: if capability_entries.is_empty() {
                 std::ptr::null_mut()

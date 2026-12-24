@@ -136,8 +136,10 @@ fn sbpl_literal(path: &Path) -> Result<String, ToolsError> {
 ///
 /// Returns [`ToolsError::Sandbox`] if a path cannot be encoded safely.
 pub fn seatbelt_profile(policy: &SandboxPolicy) -> Result<String, ToolsError> {
-    let workspace = sbpl_literal(&policy.workspace)?;
-    let temp = sbpl_literal(&policy.workspace.join(".fcode-tmp"))?;
+    let canonical_workspace =
+        std::fs::canonicalize(&policy.workspace).unwrap_or_else(|_| policy.workspace.clone());
+    let workspace = sbpl_literal(&canonical_workspace)?;
+    let temp = sbpl_literal(&canonical_workspace.join(".fcode-tmp"))?;
     let mut profile = String::from("(version 1)\n(allow default)\n");
     if !policy.allow_network {
         profile.push_str("(deny network*)\n");
@@ -155,10 +157,11 @@ pub fn seatbelt_profile(policy: &SandboxPolicy) -> Result<String, ToolsError> {
             ".config/fcode-rc",
         ] {
             let sensitive = home.join(relative);
-            if sensitive.exists() && !policy.workspace.starts_with(&sensitive) {
-                if let Ok(literal) = sbpl_literal(&sensitive) {
-                    profile.push_str(&format!("(deny file-read* (subpath {literal}))\n"));
-                }
+            if sensitive.exists()
+                && !canonical_workspace.starts_with(&sensitive)
+                && let Ok(literal) = sbpl_literal(&sensitive)
+            {
+                profile.push_str(&format!("(deny file-read* (subpath {literal}))\n"));
             }
         }
     }
@@ -178,7 +181,7 @@ pub fn seatbelt_profile(policy: &SandboxPolicy) -> Result<String, ToolsError> {
     profile.push_str(")\n");
     for root in &policy.read_only {
         if root.exists()
-            && !policy.workspace.starts_with(root)
+            && !canonical_workspace.starts_with(root)
             && let Ok(literal) = sbpl_literal(root)
         {
             profile.push_str(&format!("(allow file-read* (subpath {literal}))\n"));
@@ -200,12 +203,7 @@ pub fn seatbelt_command(
 ) -> Result<std::process::Command, ToolsError> {
     let profile = seatbelt_profile(policy)?;
     let mut command = std::process::Command::new("/usr/bin/sandbox-exec");
-    command
-        .arg("-p")
-        .arg(profile)
-        .arg("--")
-        .arg(program)
-        .args(args);
+    command.arg("-p").arg(profile).arg(program).args(args);
     Ok(command)
 }
 

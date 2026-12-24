@@ -87,4 +87,4 @@ claim and does not include model inference.
 | SQLite WAL + FTS5 + sqlite-vec | shipped |
 | CoALA memory | shipped |
 | Landlock | shipped when available |
-| Seatbelt / AppContainer | fail closed; not wired |
+| Seatbelt / AppContainer | shipped for daemon shell commands with real escape tests |

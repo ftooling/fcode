@@ -328,7 +328,7 @@ workspace binaries are rejected; interpreters and network fetchers are denied by
 default; FCODE_SHELL_ALLOWLIST extends explicitly; destructive patterns and a
 180-second timeout apply; on Linux a Landlock sandbox restricts writes to the
 workspace and read-only system roots; Windows and macOS shell fails closed until
-AppContainer/Seatbelt wiring. FCODE_DENY_SHELL fails closed.
+AppContainer on Windows and Seatbelt on macOS; missing helpers fail closed and FCODE_DENY_SHELL disables shell.
 
 Web tools: web_fetch and docs_lookup require HTTPS, reject credentials in URLs,
 block localhost/metadata/internal/private/IMDS addresses, resolve DNS then pin
