@@ -2,3 +2,6 @@ User-agent: *
 Allow: /
 
 Sitemap: https://ftooling.dev/fcode/sitemap.xml
+
+# Bilingual documentation: /fcode/ (English), /fcode/tr/ (Turkish).
+# Explicit URLs are never redirected by locale.

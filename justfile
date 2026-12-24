@@ -62,6 +62,7 @@ website-check:
     pnpm --dir website install --frozen-lockfile
     pnpm --dir website build
     node scripts/check-site-sitemap.mjs
+    node scripts/check-site-i18n-seo.mjs
 
 website-e2e:
     pnpm --dir website build

@@ -22,7 +22,7 @@ if (!existsSync(sitemapPath)) {
   if (!xml.trimStart().startsWith("<?xml")) failures.push("sitemap.xml has no XML declaration");
   if (!xml.includes("<urlset")) failures.push("sitemap.xml has no <urlset>");
   const urls = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((match) => match[1]);
-  if (urls.length < 5) failures.push(`sitemap.xml has too few URLs: ${urls.length}`);
+  if (urls.length < 28) failures.push(`sitemap.xml has too few URLs: ${urls.length} (expected EN + TR pages)`);
   if (!urls.every((url) => url.startsWith("https://ftooling.dev/fcode/"))) {
     failures.push("sitemap.xml contains a URL outside https://ftooling.dev/fcode/");
   }
@@ -30,9 +30,34 @@ if (!existsSync(sitemapPath)) {
     "https://ftooling.dev/fcode/",
     "https://ftooling.dev/fcode/getting-started",
     "https://ftooling.dev/fcode/privacy",
+    "https://ftooling.dev/fcode/tr/",
+    "https://ftooling.dev/fcode/tr/getting-started",
+    "https://ftooling.dev/fcode/tr/privacy",
   ];
   for (const url of required) {
     if (!urls.includes(url)) failures.push(`sitemap.xml is missing ${url}`);
+  }
+  const blocks = [...xml.matchAll(/<url>([\s\S]*?)<\/url>/g)].map((match) => match[1]);
+  for (const block of blocks) {
+    const loc = block.match(/<loc>([^<]+)<\/loc>/)?.[1] ?? "unknown";
+    const isTr = loc.startsWith("https://ftooling.dev/fcode/tr/");
+    for (const lang of ["en", "tr", "x-default"]) {
+      if (!block.includes(`hreflang="${lang}"`)) {
+        failures.push(`sitemap.xml ${loc} missing alternate hreflang=${lang}`);
+      }
+    }
+    const enHref = block.match(/hreflang="en" href="([^"]+)"/)?.[1] ?? "";
+    const trHref = block.match(/hreflang="tr" href="([^"]+)"/)?.[1] ?? "";
+    const xDefault = block.match(/hreflang="x-default" href="([^"]+)"/)?.[1] ?? "";
+    if (isTr && !trHref.startsWith("https://ftooling.dev/fcode/tr/")) {
+      failures.push(`sitemap.xml ${loc} Turkish alternate points outside /fcode/tr/`);
+    }
+    if (!isTr && enHref !== loc) {
+      failures.push(`sitemap.xml ${loc} English alternate does not match loc`);
+    }
+    if (xDefault !== enHref) {
+      failures.push(`sitemap.xml ${loc} x-default must equal English alternate`);
+    }
   }
 }
 

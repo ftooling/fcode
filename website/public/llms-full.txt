@@ -470,3 +470,28 @@ SECURITY.md, not a public issue. License: AGPL-3.0-or-later.
 - Windows Job Objects (`KILL_ON_JOB_CLOSE`) terminate external MCP and plugin child trees.
 - SignPath Foundation has approved fcode; test-signing CI is verified and active, and production Authenticode signing turns on once the HSM release certificate is issued.
 - Shipped v0.1.0 verticals: `ftooling/fsecurity`, `ftooling/fmath`, `ftooling/freverse` (Linux preview release assets with `SHA256SUMS.txt`; other platforms build from source), and `ftooling/vertical-template` (v0.1.0 source template release with no binary assets).
+
+## Türkçe özet
+
+fcode, tek bir olay kaynaklı SQLite WAL günlüğünü sahiplenen yerel Rust daemon arkasında Ratatui TUI, Tauri v2 masaüstü uygulaması, CLI, MCP, ACP ve yerleşik /swarm istemcilerini bir araya getiren bir kodlama ajanı iskeletidir. Daemon günlüğün tek yazarıdır; istemciler aynı oturum durumunu paylaşır. Çalışma zamanı Python, LiteLLM veya Electron gerektirmez. Sürüm v1.0.6, lisans AGPL-3.0-or-later, yayıncı ftooling.
+
+İlk açılış yapılandırma dosyası gerektirmez. Sağlayıcı ön ayarları mevcut ortam kimlik bilgileriyle kaydolur, yerel OpenAI uyumlu sunucular otomatik yoklanır ve /connect 330 sağlayıcılık katalogda arama yapar. Her rota açıktır; listede olmayan model HTTP isteği kurulmadan ModelNotAllowed ile reddedilir.
+
+### Türkçe dokümantasyon haritası
+
+- Genel Bakış: https://ftooling.dev/fcode/tr/
+- Başlangıç: https://ftooling.dev/fcode/tr/getting-started
+- CLI ve TUI: https://ftooling.dev/fcode/tr/cli-tui
+- Masaüstü Uygulaması: https://ftooling.dev/fcode/tr/desktop
+- Sürü Orkestrasyonu: https://ftooling.dev/fcode/tr/swarm
+- Sağlayıcılar ve Modeller: https://ftooling.dev/fcode/tr/providers
+- Uzantılar: https://ftooling.dev/fcode/tr/extensions
+- Bellek: https://ftooling.dev/fcode/tr/memory
+- Güvenlik Modeli: https://ftooling.dev/fcode/tr/security
+- Gizlilik Politikası: https://ftooling.dev/fcode/tr/privacy
+- Kıyaslamalar: https://ftooling.dev/fcode/tr/benchmarks
+- Açık Standartlar: https://ftooling.dev/fcode/tr/standards
+- Harness Köprüleri: https://ftooling.dev/fcode/tr/harness-bridges
+- Katkıda Bulunma: https://ftooling.dev/fcode/tr/contributing
+
+Hreflang: İngilizce /fcode/ ve Türkçe /fcode/tr/ sayfaları birbirine rel=alternate hreflang=en, hreflang=tr ve hreflang=x-default bağlantılarıyla bağlanır. Açık URL adresleri dil tercihine göre yönlendirilmez; localStorage ftooling-locale anahtarı en ya da tr değerini taşır.

@@ -27,6 +27,17 @@ const DEMO_FILES = [
   "desktop-notes.png",
   "tui-welcome.png",
   "tui-welcome.gif",
+  "tui-welcome.webm",
+  "tui-welcome.mp4",
+  "card/desktop-sessions.webp",
+  "card/desktop-notes.webp",
+  "card/desktop-mcp.webp",
+  "card/desktop-automations.webp",
+  "card/tui-welcome.webp",
+  "card/swarm-mission.webp",
+  "card/swarm-agents.webp",
+  "card/verticals-pack.webp",
+  "card/verticals-status.webp",
 ];
 
 function trackPage(page) {
@@ -66,6 +77,26 @@ async function brokenImages(page) {
       .map((image) => ({ src: image.src, ok: image.complete && image.naturalWidth > 0 }))
       .filter((item) => !item.ok),
   );
+}
+
+function parseRgb(value) {
+  const match = value.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function relativeLuminance(rgb) {
+  const channels = rgb.map((value) => {
+    const scaled = value / 255;
+    return scaled <= 0.04045 ? scaled / 12.92 : ((scaled + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+function contrastRatio(foreground, background) {
+  const first = relativeLuminance(parseRgb(foreground));
+  const second = relativeLuminance(parseRgb(background));
+  return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
 }
 
 async function setTheme(page, theme) {
@@ -115,7 +146,7 @@ async function expectHeaderGeometry(page, label, selector) {
   }
 }
 
-async function expectUnifiedChrome(page, label, theme) {
+async function expectUnifiedChrome(page, label, theme, locale = "en") {
   const report = await page.evaluate(() => {
     const radius = (sel) => {
       const el = document.querySelector(sel);
@@ -202,37 +233,65 @@ async function expectUnifiedChrome(page, label, theme) {
     expect(report.statusRadius, `${label}: status stamp radius`).toBe("4px");
     expect(report.statusBorder, `${label}: status stamp border`).toBe("1px");
   }
-  for (const href of ["https://ftooling.dev/", "https://ftooling.dev/blog/"]) {
+  const portalLinks = locale === "tr"
+    ? ["https://ftooling.dev/tr/", "https://ftooling.dev/tr/blog/"]
+    : ["https://ftooling.dev/", "https://ftooling.dev/blog/"];
+  for (const href of portalLinks) {
     const link = report.headerLinks.find((item) => item.href === href);
     expect(link, `${label}: header link ${href}`).toBeTruthy();
-    expect(link.target, `${label}: ${href} target`).toBe("_blank");
-    expect(link.rel ?? "", `${label}: ${href} rel`).toContain("noopener");
-    expect(link.rel ?? "", `${label}: ${href} rel`).toContain("noreferrer");
+    expect(link.target, `${label}: ${href} target`).toBe("_self");
   }
 }
 
-test("unified geometry, typography, links, and zero overflow across four viewports in dark and light themes", async ({ page }) => {
+test("unified geometry, typography, links, and zero overflow across four viewports in dark and light themes for EN and TR", async ({ page }) => {
   const tracker = trackPage(page);
   for (const viewport of VIEWPORTS) {
     await page.setViewportSize(viewport);
-    for (const theme of ["dark", "light"]) {
-      await page.goto(BASE, { waitUntil: "networkidle" });
-      await setTheme(page, theme);
-      const label = `landing ${viewport.width}x${viewport.height} ${theme}`;
-      await expectNoOverflow(page, label);
-      await expectHeaderGeometry(page, label, ".site-header");
-      await expectUnifiedChrome(page, label, theme);
-      const heroCols = await page.locator(".hero-grid").evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length);
-      expect(heroCols, `${label}: hero columns`).toBe(viewport.width <= 960 ? 1 : 2);
-      expect(await brokenImages(page), `${label}: broken images`).toEqual([]);
+    for (const locale of [{ key: "en", prefix: "" }, { key: "tr", prefix: "tr/" }]) {
+      for (const theme of ["dark", "light"]) {
+        const base = `${BASE}${locale.prefix}`;
+        await page.goto(base, { waitUntil: "networkidle" });
+        await setTheme(page, theme);
+        const label = `${locale.key} landing ${viewport.width}x${viewport.height} ${theme}`;
+        await expectNoOverflow(page, label);
+        await expectHeaderGeometry(page, label, ".site-header");
+        await expectUnifiedChrome(page, label, theme, locale.key);
+        const heroCols = await page.locator(".hero-grid").evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length);
+        expect(heroCols, `${label}: hero columns`).toBe(viewport.width <= 960 ? 1 : 2);
+        expect(await brokenImages(page), `${label}: broken images`).toEqual([]);
+        const colors = await page.evaluate(() => {
+          const style = (selector) => {
+            const el = document.querySelector(selector);
+            if (!el) return null;
+            const computed = getComputedStyle(el);
+            let node = el;
+            let background = "rgba(0, 0, 0, 0)";
+            while (node && (background === "rgba(0, 0, 0, 0)" || background === "transparent")) {
+              background = getComputedStyle(node).backgroundColor;
+              node = node.parentElement;
+            }
+            return { color: computed.color, background };
+          };
+          return {
+            body: style("body"),
+            heroLead: style(".hero-lead"),
+            surfaceSummary: style(".surface-summary"),
+            ecosystemNote: style(".ecosystem-note"),
+          };
+        });
+        for (const [name, pair] of Object.entries(colors)) {
+          expect(pair, `${label}: ${name} missing`).not.toBeNull();
+          expect(contrastRatio(pair.color, pair.background), `${label}: ${name} contrast`).toBeGreaterThanOrEqual(4.5);
+        }
 
-      await page.goto(`${BASE}benchmarks`, { waitUntil: "networkidle" });
-      await setTheme(page, theme);
-      const docsLabel = `docs ${viewport.width}x${viewport.height} ${theme}`;
-      await expectNoOverflow(page, docsLabel);
-      await expectHeaderGeometry(page, docsLabel, ".VPNavBar");
-      await expectUnifiedChrome(page, docsLabel, theme);
-      expect(await brokenImages(page), `${docsLabel}: broken images`).toEqual([]);
+        await page.goto(`${base}benchmarks`, { waitUntil: "networkidle" });
+        await setTheme(page, theme);
+        const docsLabel = `${locale.key} docs ${viewport.width}x${viewport.height} ${theme}`;
+        await expectNoOverflow(page, docsLabel);
+        await expectHeaderGeometry(page, docsLabel, ".VPNavBar");
+        await expectUnifiedChrome(page, docsLabel, theme, locale.key);
+        expect(await brokenImages(page), `${docsLabel}: broken images`).toEqual([]);
+      }
     }
   }
   expect(tracker.errors, "console errors").toEqual([]);
@@ -572,33 +631,39 @@ test("all internal links, images, demo captures, and page resources resolve with
   ];
   const seenLinks = new Set();
   const seenAssets = new Set();
-  for (const path of pages) {
-    const url = path ? `${BASE}${path}` : BASE;
-    const response = await request.get(url);
-    expect(response.status(), `${url} status`).toBeLessThan(400);
-    const html = await response.text();
-    expect(html, `${url} stale v1.0.5 marker`).not.toMatch(/\bv?1\.0\.5\b/);
-    for (const match of html.matchAll(/(?:href|src)="([^"]+)"/g)) {
-      const value = match[1];
-      if (!value || value.startsWith("#") || value.startsWith("data:") || value.startsWith("mailto:")) continue;
-      if (value.startsWith("http://") || value.startsWith("https://")) {
-        if (value.startsWith(SITE_ORIGIN)) {
-          if (value.includes("/fcode/")) seenLinks.add(value.split("#")[0]);
+  for (const locale of ["en", "tr"]) {
+    for (const path of pages) {
+      const url = locale === "tr"
+        ? path ? `${BASE}tr/${path}` : `${BASE}tr/`
+        : path ? `${BASE}${path}` : BASE;
+      const response = await request.get(url);
+      expect(response.status(), `${url} status`).toBeLessThan(400);
+      const html = await response.text();
+      expect(html, `${url} stale v1.0.5 marker`).not.toMatch(/\bv?1\.0\.5\b/);
+      expect(html, `${url} current v1.0.6 marker`).toContain("1.0.6");
+      for (const match of html.matchAll(/(?:href|src)="([^"]+)"/g)) {
+        const value = match[1];
+        if (!value || value.startsWith("#") || value.startsWith("data:") || value.startsWith("mailto:")) continue;
+        if (value.startsWith("http://") || value.startsWith("https://")) {
+          if (value.startsWith(SITE_ORIGIN)) {
+            if (value.includes("/fcode/")) seenLinks.add(value.split("#")[0]);
+          }
+          continue;
         }
-        continue;
+        const resolved = new URL(value, url).href;
+        if (resolved.includes("/assets/") || /\.(png|jpe?g|gif|svg|ico|webp|mp4|webm|woff2?|css|js)(\?|$)/i.test(resolved)) {
+          if (resolved.startsWith(SITE_ORIGIN)) seenAssets.add(resolved);
+        } else if (resolved.startsWith(BASE)) {
+          seenLinks.add(resolved.split("#")[0]);
+        }
       }
-      const resolved = new URL(value, url).href;
-      if (resolved.includes("/assets/") || /\.(png|jpe?g|gif|svg|ico|webp|woff2?|css|js)(\?|$)/i.test(resolved)) {
-        if (resolved.startsWith(SITE_ORIGIN)) seenAssets.add(resolved);
-      } else if (resolved.startsWith(BASE)) {
-        seenLinks.add(resolved.split("#")[0]);
-      }
+      await page.goto(url, { waitUntil: "networkidle" });
+      expect(await brokenImages(page), `${url} broken images`).toEqual([]);
+      await expectNoOverflow(page, `${url} desktop`);
+      const text = await page.locator("body").innerText();
+      expect(text, `${url} stale v1.0.5 text`).not.toMatch(/\bv?1\.0\.5\b/);
+      expect(text, `${url} current v1.0.6 text`).toContain("v1.0.6");
     }
-    await page.goto(url, { waitUntil: "networkidle" });
-    expect(await brokenImages(page), `${url} broken images`).toEqual([]);
-    await expectNoOverflow(page, `${url} desktop`);
-    const text = await page.locator("body").innerText();
-    expect(text, `${url} stale v1.0.5 text`).not.toMatch(/\bv?1\.0\.5\b/);
   }
   for (const file of DEMO_FILES) {
     const asset = `${BASE}demo/${file}`;
@@ -614,6 +679,223 @@ test("all internal links, images, demo captures, and page resources resolve with
     const response = await request.get(asset);
     expect(response.status(), `asset ${asset}`).toBeLessThan(400);
   }
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
+});
+
+test("EN and TR locale switcher persists ftooling-locale, maps routes, and never hard-redirects explicit URLs", async ({ page }) => {
+  const tracker = trackPage(page);
+  await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
+  const html = page.locator("html");
+  await expect(html).toHaveAttribute("lang", "en-US");
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("ftooling-locale"))).toBe("en");
+  await expect(page).toHaveTitle(/Getting Started/);
+  await expect(page.locator("link[rel='canonical']")).toHaveAttribute("href", "https://ftooling.dev/fcode/getting-started");
+  await expect(page.locator("link[rel='alternate'][hreflang='en']")).toHaveAttribute("href", "https://ftooling.dev/fcode/getting-started");
+  await expect(page.locator("link[rel='alternate'][hreflang='tr']")).toHaveAttribute("href", "https://ftooling.dev/fcode/tr/getting-started");
+  await expect(page.locator("link[rel='alternate'][hreflang='x-default']")).toHaveAttribute("href", "https://ftooling.dev/fcode/getting-started");
+  await expect(page.locator("meta[property='og:locale']")).toHaveAttribute("content", "en_US");
+  await expect(page.locator("meta[property='og:locale:alternate']")).toHaveAttribute("content", "tr_TR");
+  const jsonLd = JSON.parse(await page.locator("script[type='application/ld+json']").first().textContent());
+  const software = jsonLd["@graph"].find((node) => node["@type"] === "SoftwareApplication");
+  expect(software.softwareVersion).toBe("1.0.6");
+  expect(software.url).toBe("https://ftooling.dev/fcode/");
+
+  const enSwitch = page.locator(".VPNavBar .lang-switch a[data-locale-switch='en']");
+  const trSwitch = page.locator(".VPNavBar .lang-switch a[data-locale-switch='tr']");
+  await expect(enSwitch).toHaveAttribute("href", "/fcode/getting-started");
+  await expect(enSwitch).toHaveAttribute("aria-current", "page");
+  await expect(trSwitch).toHaveAttribute("href", "/fcode/tr/getting-started");
+
+  await trSwitch.click();
+  await expect(page).toHaveURL(`${SITE_ORIGIN}/fcode/tr/getting-started`);
+  await expect(html).toHaveAttribute("lang", "tr-TR");
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("ftooling-locale"))).toBe("tr");
+  await expect(page.locator("h1").first()).toContainText(/Başlangıç/);
+  await expectNoOverflow(page, "tr getting-started desktop");
+  await expect(page.locator("link[rel='canonical']")).toHaveAttribute("href", "https://ftooling.dev/fcode/tr/getting-started");
+  await expect(page.locator("link[rel='alternate'][hreflang='en']")).toHaveAttribute("href", "https://ftooling.dev/fcode/getting-started");
+  await expect(page.locator("link[rel='alternate'][hreflang='tr']")).toHaveAttribute("href", "https://ftooling.dev/fcode/tr/getting-started");
+  await expect(page.locator("meta[property='og:locale']")).toHaveAttribute("content", "tr_TR");
+  await expect(page.locator("meta[property='og:locale:alternate']")).toHaveAttribute("content", "en_US");
+  const trJsonLd = JSON.parse(await page.locator("script[type='application/ld+json']").first().textContent());
+  expect(trJsonLd["@graph"].find((node) => node["@type"] === "SoftwareApplication").url).toBe("https://ftooling.dev/fcode/");
+  const trNav = await page.locator(".VPNavBarMenuLink").evaluateAll((links) => links.map((link) => ({ href: link.getAttribute("href"), target: link.getAttribute("target") })));
+  expect(trNav).toContainEqual({ href: "https://ftooling.dev/tr/", target: "_self" });
+  expect(trNav).toContainEqual({ href: "https://ftooling.dev/tr/blog/", target: "_self" });
+  expect(trNav.some((link) => link.href === "https://ftooling.dev/blog/")).toBe(false);
+  const trFooter = await page.locator(".site-footer a").evaluateAll((links) => links.map((link) => ({ href: link.getAttribute("href"), target: link.getAttribute("target") })));
+  expect(trFooter).toContainEqual({ href: "https://ftooling.dev/tr/", target: "_self" });
+  expect(trFooter).toContainEqual({ href: "https://ftooling.dev/tr/blog/", target: "_self" });
+  expect(trFooter.some((link) => link.href === "https://ftooling.dev/blog/")).toBe(false);
+
+  await page.goto(`${BASE}tr/`, { waitUntil: "networkidle" });
+  await expect(page.locator("html")).toHaveAttribute("lang", "tr-TR");
+  await expect(page.locator("#hero-title")).toContainText("Tek daemon.");
+  await expect(page.locator("#hero-title")).toContainText("Her yüzey.");
+  await expect(page.locator("[data-showcase] [role='tab']").nth(0)).toContainText("Desktop");
+  await expect(page.locator("[data-showcase] [role='tab']").nth(3)).toContainText("Dikey Paketler");
+  await expect(page.locator("[data-ecosystem] .ecosystem-label")).toHaveText("Üzerine kurulu ve birlikte çalıştığı");
+  await expectNoOverflow(page, "tr home desktop");
+  await page.locator(".site-header .lang-switch a[data-locale-switch='en']").click();
+  await expect(page).toHaveURL(`${SITE_ORIGIN}/fcode/`);
+  await expect(page.locator("html")).toHaveAttribute("lang", "en-US");
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("ftooling-locale"))).toBe("en");
+  await expect(page.locator("#hero-title")).toContainText("One daemon.");
+
+  // Explicit URLs are never redirected away by the stored locale preference.
+  await page.evaluate(() => localStorage.setItem("ftooling-locale", "en"));
+  await page.goto(`${BASE}tr/`, { waitUntil: "networkidle" });
+  await expect(page).toHaveURL(`${SITE_ORIGIN}/fcode/tr/`);
+  await expect(page.locator("html")).toHaveAttribute("lang", "tr-TR");
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("ftooling-locale"))).toBe("tr");
+  await page.evaluate(() => localStorage.setItem("ftooling-locale", "tr"));
+  await page.goto(BASE, { waitUntil: "networkidle" });
+  await expect(page).toHaveURL(`${SITE_ORIGIN}/fcode/`);
+  await expect(page.locator("html")).toHaveAttribute("lang", "en-US");
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("ftooling-locale"))).toBe("en");
+
+  // Mobile docs drawer exposes the same locale switch.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
+  await page.locator(".VPNavBarHamburger").click();
+  const mobileSwitch = page.locator(".VPNavScreen .lang-switch a[data-locale-switch='tr']");
+  await expect(mobileSwitch).toBeVisible();
+  await mobileSwitch.click();
+  await expect(page).toHaveURL(`${SITE_ORIGIN}/fcode/tr/getting-started`);
+  await expect(page.locator("html")).toHaveAttribute("lang", "tr-TR");
+  await expectNoOverflow(page, "tr getting-started mobile");
+
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
+});
+
+test("hover surface cards preview real captures, keep video lazy, and honor reduced motion", async ({ page }) => {
+  const tracker = trackPage(page);
+  const videoRequests = [];
+  page.on("request", (request) => {
+    if (/tui-welcome\.(webm|mp4)/.test(request.url())) videoRequests.push(request.url());
+  });
+  await page.goto(BASE, { waitUntil: "networkidle" });
+  const surfaces = page.locator("[data-surfaces]");
+  await expect(surfaces).toBeVisible();
+  await expect(surfaces.locator("[data-surface-card]")).toHaveCount(4);
+  const desktop = surfaces.locator("[data-surface-card='desktop']");
+  const terminal = surfaces.locator("[data-surface-card='terminal']");
+  const swarm = surfaces.locator("[data-surface-card='swarm']");
+  const verticals = surfaces.locator("[data-surface-card='verticals']");
+  for (const card of [desktop, terminal, swarm, verticals]) {
+    await expect(card).toHaveAttribute("data-surface-active", "false");
+    await expect(card).toHaveAttribute("data-surface-frame", "0");
+  }
+  await expect(desktop.locator(".surface-frame").first()).toHaveAttribute("width", "720");
+  await expect(desktop.locator(".surface-frame").first()).toHaveAttribute("height", "450");
+  await expect(desktop.locator(".surface-frame").first()).toHaveClass(/is-active/);
+  await expect(desktop.locator(".surface-frame").first()).not.toHaveAttribute("aria-hidden", "true");
+  await expect(desktop.locator(".surface-frame").nth(1)).toHaveAttribute("aria-hidden", "true");
+  expect(videoRequests, "video bytes fetched before hover").toEqual([]);
+  const terminalVideo = terminal.locator("video");
+  await expect(terminalVideo).toHaveAttribute("preload", "none");
+  await expect(terminalVideo).toHaveAttribute("muted", "");
+  await expect(terminalVideo).toHaveAttribute("loop", "");
+  await expect(terminalVideo).toHaveAttribute("playsinline", "");
+  await expect(terminalVideo).not.toHaveAttribute("poster", /.*/);
+
+  const links = await surfaces.locator(".surface-link").evaluateAll((anchors) => anchors.map((a) => ({ href: a.getAttribute("href"), target: a.getAttribute("target") })));
+  expect(links).toEqual([
+    { href: "/fcode/desktop", target: "_self" },
+    { href: "/fcode/cli-tui", target: "_self" },
+    { href: "/fcode/swarm", target: "_self" },
+    { href: "/fcode/extensions", target: "_self" },
+  ]);
+
+  await desktop.hover();
+  await expect(desktop).toHaveAttribute("data-surface-active", "true");
+  await expect(desktop).toHaveAttribute("data-surface-frame", "1");
+  await expect.poll(async () => Number(await desktop.getAttribute("data-surface-frame")), { timeout: 4500 }).not.toBe(1);
+  await page.mouse.move(4, 4);
+  await expect(desktop).toHaveAttribute("data-surface-active", "false");
+  await expect(desktop).toHaveAttribute("data-surface-frame", "0");
+
+  await desktop.locator("button.surface-media").focus();
+  await expect(desktop).toHaveAttribute("data-surface-active", "true");
+  await page.evaluate(() => document.activeElement?.blur());
+  await expect(desktop).toHaveAttribute("data-surface-active", "false");
+
+  await terminal.hover();
+  await expect(terminal).toHaveAttribute("data-surface-active", "true");
+  await expect.poll(() => page.evaluate(() => document.querySelector("[data-surface-card='terminal'] video")?.paused), { timeout: 6000 }).toBe(false);
+  expect(videoRequests.length, "video bytes fetched only after hover").toBeGreaterThan(0);
+  const playing = await page.evaluate(() => {
+    const card = document.querySelector("[data-surface-card='terminal']");
+    const video = card.querySelector("video");
+    return { active: card.getAttribute("data-surface-active"), ready: video.classList.contains("is-ready") };
+  });
+  expect(playing.active).toBe("true");
+  await page.mouse.move(4, 4);
+  await expect(terminal).toHaveAttribute("data-surface-active", "false");
+  await expect.poll(() => page.evaluate(() => document.querySelector("[data-surface-card='terminal'] video")?.paused)).toBe(true);
+  expect(await page.evaluate(() => document.querySelector("[data-surface-card='terminal'] video")?.currentTime ?? 0)).toBe(0);
+  await expect(terminal.locator("video")).not.toHaveClass(/is-ready/);
+  await expect(terminal.locator(".surface-still")).not.toHaveClass(/is-hidden/);
+
+  const ecosystem = page.locator("[data-ecosystem]");
+  await expect(ecosystem).toBeVisible();
+  await expect(ecosystem.locator(".ecosystem-label")).toHaveText("Built on & works with");
+  await expect(ecosystem.locator(".ecosystem-micro")).toContainText("330+ model providers");
+  await expect(ecosystem.locator("[data-logo]")).toHaveCount(15);
+  await expect(ecosystem.locator("svg.logo-mark")).toHaveCount(15);
+  await expect(ecosystem.locator("img")).toHaveCount(0);
+  await expect(ecosystem.locator("a")).toHaveCount(0);
+  const ecosystemText = await ecosystem.innerText();
+  expect(ecosystemText).not.toMatch(/Trusted by|Sponsored by|Partners/i);
+  await expect(ecosystem.locator("[data-logo='rust'] .ecosystem-name")).toHaveText("Rust");
+  await expect(ecosystem.locator(".ecosystem-note").first()).toContainText("SignPath Foundation");
+
+  // Reduced motion: stills stay still and the video never plays or loads.
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const reducedRequests = [];
+  page.on("request", (request) => {
+    if (/tui-welcome\.(webm|mp4)/.test(request.url())) reducedRequests.push(request.url());
+  });
+  await page.goto(BASE, { waitUntil: "networkidle" });
+  const reducedDesktop = page.locator("[data-surface-card='desktop']");
+  await reducedDesktop.hover();
+  await expect(reducedDesktop).toHaveAttribute("data-surface-active", "true");
+  await page.waitForTimeout(350);
+  await expect(reducedDesktop).toHaveAttribute("data-surface-frame", "0");
+  const reducedTerminal = page.locator("[data-surface-card='terminal']");
+  await reducedTerminal.hover();
+  await expect(reducedTerminal).toHaveAttribute("data-surface-active", "true");
+  await page.waitForTimeout(350);
+  await expect.poll(() => page.evaluate(() => document.querySelector("[data-surface-card='terminal'] video")?.paused)).toBe(true);
+  expect(reducedRequests).toEqual([]);
+  const motion = await page.evaluate(() => {
+    const card = document.querySelector(".surface-card");
+    const frame = document.querySelector(".surface-frame");
+    return {
+      card: card ? getComputedStyle(card).transitionDuration : "",
+      frame: frame ? getComputedStyle(frame).transitionDuration : "",
+    };
+  });
+  expect(motion.card === "0s" || motion.card === "0s, 0s").toBeTruthy();
+  expect(motion.frame === "0s" || motion.frame === "0s, 0s").toBeTruthy();
+
+  // Turkish hover cards link to Turkish docs.
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto(`${BASE}tr/`, { waitUntil: "networkidle" });
+  const trLinks = await page.locator("[data-surfaces] .surface-link").evaluateAll((anchors) => anchors.map((a) => ({ href: a.getAttribute("href"), target: a.getAttribute("target") })));
+  expect(trLinks).toEqual([
+    { href: "/fcode/tr/desktop", target: "_self" },
+    { href: "/fcode/tr/cli-tui", target: "_self" },
+    { href: "/fcode/tr/swarm", target: "_self" },
+    { href: "/fcode/tr/extensions", target: "_self" },
+  ]);
+  await expect(page.locator("[data-ecosystem] .ecosystem-label")).toHaveText("Üzerine kurulu ve birlikte çalıştığı");
+  await expect(page.locator("[data-surfaces][data-locale='tr']")).toHaveCount(1);
+
   expect(tracker.errors, "console errors").toEqual([]);
   expect(tracker.badResponses, "HTTP failures").toEqual([]);
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
