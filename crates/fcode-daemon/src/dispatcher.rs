@@ -1147,44 +1147,39 @@ fn sandboxed_command(
     args: &[String],
     workspace: &Path,
 ) -> Result<tokio::process::Command, CoreError> {
-    #[cfg(target_os = "linux")]
-    {
-        let helper = std::env::var("FCODE_SANDBOX_HELPER")
-            .ok()
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|exe| exe.parent().map(|parent| parent.join("fcode-daemon")))
+    let helper_name = if cfg!(windows) {
+        "fcode-daemon.exe"
+    } else {
+        "fcode-daemon"
+    };
+    let helper = std::env::var("FCODE_SANDBOX_HELPER")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe().ok().and_then(|exe| {
+                if exe.file_name().is_some_and(|name| name == helper_name) {
+                    Some(exe)
+                } else {
+                    exe.parent().map(|parent| parent.join(helper_name))
+                }
             })
-            .ok_or_else(|| {
-                CoreError::Backend(
-                    "sandbox helper is not available; shell fails closed".to_string(),
-                )
-            })?;
-        if !helper.exists() {
-            return Err(CoreError::Backend(
-                "sandbox helper is not available; shell fails closed".to_string(),
-            ));
-        }
-        let mut command = tokio::process::Command::new(helper);
-        command
-            .arg("sandbox-exec")
-            .arg(workspace)
-            .arg("--")
-            .arg(program)
-            .args(args);
-        Ok(command)
+        })
+        .ok_or_else(|| {
+            CoreError::Backend("sandbox helper is not available; shell fails closed".to_string())
+        })?;
+    if !helper.exists() {
+        return Err(CoreError::Backend(
+            "sandbox helper is not available; shell fails closed".to_string(),
+        ));
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // Windows AppContainer/macOS Seatbelt are explicit future boundaries;
-        // until they are wired, shell stays disabled on those hosts.
-        let _ = (program, args, workspace);
-        Err(CoreError::Backend(
-            "OS sandbox is not available on this host; shell fails closed".to_string(),
-        ))
-    }
+    let mut command = tokio::process::Command::new(helper);
+    command
+        .arg("sandbox-exec")
+        .arg(workspace)
+        .arg("--")
+        .arg(program)
+        .args(args);
+    Ok(command)
 }
 
 fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path) {

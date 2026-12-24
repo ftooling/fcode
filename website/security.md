@@ -158,11 +158,23 @@ the sandbox; both still apply.
 - destructive patterns are rejected;
 - a hard 180-second timeout with `kill_on_drop`;
 - the child environment is sanitized;
-- on Linux the command runs through a `sandbox-exec` helper that applies a
-  Landlock ruleset restricting writes to the workspace and read-only system
-  roots;
-- on Windows and macOS shell **fails closed** until AppContainer/Seatbelt is
-  wired (a roadmap item);
+- local shell commands run through the `fcode-daemon sandbox-exec` helper:
+  - on Linux, Landlock restricts writes to the workspace and read-only system
+    roots;
+  - on macOS, a Seatbelt SBPL profile via `/usr/bin/sandbox-exec` denies writes
+    outside the workspace, `workspace/.fcode-tmp`, and the null/terminal
+    devices, denies reads of SSH/cloud credential directories and fcode config
+    stores, and denies networking when `allow_network` is false;
+  - on Windows, a per-workspace AppContainer profile grants write ACLs only for
+    the workspace and scoped temp directory plus optional `internetClient`
+    capability, launches with
+    `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, and tears down with a
+    kill-on-close Job Object. Standard AppContainer access to its own profile
+    storage and locations granting `ALL APPLICATION PACKAGES` remains; the CI
+    escape test verifies ordinary user temp locations outside the granted
+    workspace are denied;
+  - missing helpers or native sandbox setup failures exit 126 without running
+    the command unsandboxed;
 - `FCODE_DENY_SHELL` fails closed: any value other than `0`, `false`, `no`,
   `off`, or `allow` disables shell.
 
@@ -173,7 +185,8 @@ outcome is unknown rather than claiming the change was rolled back.
 
 ::: warning Residual risk
 Allowlisted build tools (`cargo`, `pnpm`, `git`) can execute project-defined
-build scripts. Landlock limits filesystem writes but does not review code. Treat
+build scripts. Landlock, Seatbelt, and AppContainer limit filesystem and
+network reach but do not review code. Treat
 untrusted repositories as untrusted input and use a VM or container for
 adversarial code.
 :::

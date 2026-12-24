@@ -68,7 +68,7 @@ fcode run --model ollama/llama3.2:3b \
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| every `run_command` fails on Windows or macOS | shell **fails closed** by design until AppContainer / Seatbelt helpers ship (roadmap) | file edits, TUI, desktop, MCP, and ACP all still work; use `project_diagnostics` alternatives or run the command yourself |
+| every `run_command` fails on Windows or macOS with exit 126 | the OS sandbox helper could not start or a native ACL/Seatbelt profile setup failed | check that `fcode-daemon` sits next to the CLI/desktop binary and that the workspace is writable; file edits, TUI, desktop, MCP, and ACP still work |
 | `command \`python\` is not on the shell allowlist` | `python` is not on the default shell allowlist | use an allowlisted tool, or run it outside fcode; interpreters are denied by default even after extending the allowlist (`command \`python\` is denied`) |
 | shell is entirely disabled | `FCODE_DENY_SHELL` is set to anything other than `0`, `false`, `no`, `off`, `allow` | unset it or set `FCODE_DENY_SHELL=0` |
 | a command times out | hard 180-second limit with `kill_on_drop` | split the work; cancellation after the fact is best-effort |

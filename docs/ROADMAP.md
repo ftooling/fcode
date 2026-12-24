@@ -187,8 +187,7 @@ Still-future engine items:
 
 Platform and distribution hardening:
 
-- Windows AppContainer helper for shell execution (currently fails closed).
-- macOS Seatbelt helper.
+- Windows AppContainer and macOS Seatbelt shell sandboxes shipped in v1.0.7 with real CI escape tests (desktop PTY sandboxing on Windows/macOS remains next).
 - Signed Windows installer and release provenance (SLSA-style attestations).
 - Reproducible builds and SBOM.
 - Larger-session pagination and compaction strategy in the TUI.

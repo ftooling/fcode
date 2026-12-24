@@ -81,7 +81,7 @@ Only bare, allowlisted program names (`cargo`, `git`, `just`, `pnpm`, `rg`, …)
 through a policy layer with a 180-second timeout, a sanitized child environment,
 and a Landlock sandbox on Linux. Interpreters (`bash`, `python`, `node`) and
 network fetchers (`curl`, `wget`) are denied by default. On Windows and macOS
-shell fails closed until the AppContainer and Seatbelt helpers ship.
+shell runs isolated inside per-workspace AppContainer profiles on Windows and Seatbelt profiles on macOS; any sandbox setup failure exits 126 without running the command unsandboxed.
 
 Details in the
 [Security Model](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
@@ -163,7 +163,7 @@ remote daemon mode with token auth is on the roadmap, not shipped.
 Linux and Windows are the tested paths: the benchmark and CI suites run on
 GitHub-hosted runners (`ubuntu-latest` and `windows-latest`), plus a real Windows
 E2E run for the installer and desktop. macOS builds, but shell execution there
-fails closed until the Seatbelt helper ships.
+runs inside a Seatbelt profile that restricts writes to the workspace and denies networking when policy disables it; setup failures fail closed.
 
 ## How do I contribute?
 

@@ -12,6 +12,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: 1
   RUST_TOOLCHAIN: "stable"
   FCODE_GIT_COMMIT: ${{ github.sha }}
@@ -202,15 +203,20 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     strategy:
       fail-fast: false
       matrix:
         include:
+          # Both macOS architectures build on fast Apple Silicon runners.
+          # x86_64 is cross-compiled with the installed Rust target instead of
+          # queueing on the legacy Intel runner pool.
           - arch: aarch64
-            runner: macos-latest
+            runner: macos-15
             triple: aarch64-apple-darwin
           - arch: x86_64
-            runner: macos-15-intel
+            runner: macos-15
             triple: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -309,15 +315,32 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          prerelease=false
+          case "$GITHUB_REF_NAME" in
+            v*-rc.*|v*-beta.*) prerelease=true ;;
+          esac
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+            if [ "$prerelease" = true ]; then
+              gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --prerelease --latest=false
+            else
+              gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --prerelease=false --latest
+            fi
           else
-            gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "fcode $GITHUB_REF_NAME" \
-              --notes-file release-notes.md
+            if [ "$prerelease" = true ]; then
+              gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+                --prerelease --latest=false \
+                --title "fcode $GITHUB_REF_NAME" \
+                --notes-file release-notes.md
+            else
+              gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+                --latest \
+                --title "fcode $GITHUB_REF_NAME" \
+                --notes-file release-notes.md
+            fi
           fi
       - name: Open changelog and release feed PR
+        if: ${{ !contains(github.ref_name, '-rc.') && !contains(github.ref_name, '-beta.') }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -347,6 +370,7 @@ jobs:
             echo "::notice::Branch ${branch} was pushed; open the PR manually because organization policy disables Actions PR creation."
           fi
       - name: Notify org profile and docs site refresh
+        if: ${{ !contains(github.ref_name, '-rc.') && !contains(github.ref_name, '-beta.') }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
