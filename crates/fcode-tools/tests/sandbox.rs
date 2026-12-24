@@ -7,6 +7,12 @@ use std::path::PathBuf;
 
 use fcode_tools::{SandboxPolicy, apply, landlock_supported};
 
+#[cfg(target_os = "windows")]
+fn clean_windows_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    text.strip_prefix("\\\\?\\").unwrap_or(&text).to_string()
+}
+
 #[test]
 fn landlock_blocks_writes_outside_the_workspace() {
     if !landlock_supported() {
@@ -168,22 +174,15 @@ fn appcontainer_blocks_writes_outside_the_workspace() {
             ("FCODE_APPCONTAINER_CHILD", "1".to_string()),
             (
                 "FCODE_SANDBOX_WORKSPACE",
-                std::fs::canonicalize(workspace.path())
-                    .expect("canonical workspace")
-                    .to_string_lossy()
-                    .to_string(),
+                clean_windows_path(
+                    &std::fs::canonicalize(workspace.path()).expect("canonical workspace"),
+                ),
             ),
             (
                 "FCODE_SANDBOX_CWD",
-                std::fs::canonicalize(&subdir)
-                    .expect("canonical cwd")
-                    .to_string_lossy()
-                    .to_string(),
+                clean_windows_path(&std::fs::canonicalize(&subdir).expect("canonical cwd")),
             ),
-            (
-                "FCODE_SANDBOX_OUTSIDE",
-                outside_file.to_string_lossy().to_string(),
-            ),
+            ("FCODE_SANDBOX_OUTSIDE", clean_windows_path(&outside_file)),
         ],
     )
     .expect("appcontainer child");
@@ -205,9 +204,17 @@ fn child_appcontainer_probe() {
     let workspace = PathBuf::from(std::env::var("FCODE_SANDBOX_WORKSPACE").expect("workspace"));
     let expected_cwd = PathBuf::from(std::env::var("FCODE_SANDBOX_CWD").expect("cwd"));
     let outside = PathBuf::from(std::env::var("FCODE_SANDBOX_OUTSIDE").expect("outside"));
+    // AppContainer tokens cannot call the mount-manager-backed canonicalize
+    // API on Windows, so compare the resolved paths directly instead.
+    let current = std::env::current_dir().expect("current dir");
+    let current_text = current.to_string_lossy();
+    let current_clean = current_text
+        .strip_prefix("\\\\?\\")
+        .unwrap_or(&current_text);
+    let expected_text = expected_cwd.to_string_lossy();
     assert_eq!(
-        std::fs::canonicalize(std::env::current_dir().expect("current dir")).expect("canonical"),
-        expected_cwd
+        current_clean.to_ascii_lowercase(),
+        expected_text.to_ascii_lowercase()
     );
     std::fs::write(workspace.join("inside.txt"), "allowed").expect("workspace write");
     std::fs::write("cwd-marker.txt", "cwd").expect("relative cwd write");
