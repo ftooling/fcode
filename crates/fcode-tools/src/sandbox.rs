@@ -61,10 +61,10 @@ fn default_read_only_roots() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         for key in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(path) = std::env::var_os(key).map(PathBuf::from) {
-                if path.exists() {
-                    roots.push(path);
-                }
+            if let Some(path) = std::env::var_os(key).map(PathBuf::from)
+                && path.exists()
+            {
+                roots.push(path);
             }
         }
     }
