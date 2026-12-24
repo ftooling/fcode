@@ -295,23 +295,25 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
 }
 
 fn sandbox_exec(args: Vec<String>) -> std::process::ExitCode {
-    #[cfg(unix)]
+    let mut args = args.into_iter();
+    let Some(workspace) = args.next() else {
+        eprintln!("fcode-daemon sandbox-exec: workspace is required");
+        return std::process::ExitCode::from(126);
+    };
+    if args.next().as_deref() != Some("--") {
+        eprintln!("fcode-daemon sandbox-exec: expected `--` before the program");
+        return std::process::ExitCode::from(126);
+    }
+    let Some(program) = args.next() else {
+        eprintln!("fcode-daemon sandbox-exec: program is required");
+        return std::process::ExitCode::from(126);
+    };
+    let program_args: Vec<String> = args.collect();
+    let policy = fcode_tools::SandboxPolicy::workspace(&workspace);
+
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
-        let mut args = args.into_iter();
-        let Some(workspace) = args.next() else {
-            eprintln!("fcode-daemon sandbox-exec: workspace is required");
-            return std::process::ExitCode::from(126);
-        };
-        if args.next().as_deref() != Some("--") {
-            eprintln!("fcode-daemon sandbox-exec: expected `--` before the program");
-            return std::process::ExitCode::from(126);
-        }
-        let Some(program) = args.next() else {
-            eprintln!("fcode-daemon sandbox-exec: program is required");
-            return std::process::ExitCode::from(126);
-        };
-        let policy = fcode_tools::SandboxPolicy::workspace(&workspace);
         match fcode_tools::sandbox::apply(&policy) {
             Ok(kind) => eprintln!("fcode sandbox: {kind:?}"),
             Err(error) => {
@@ -319,17 +321,49 @@ fn sandbox_exec(args: Vec<String>) -> std::process::ExitCode {
                 return std::process::ExitCode::from(126);
             }
         }
-        let error = std::process::Command::new(program)
-            .args(args)
+        let error = std::process::Command::new(&program)
+            .args(&program_args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .exec();
         eprintln!("fcode-daemon sandbox-exec: exec failed: {error}");
         std::process::ExitCode::from(126)
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = args;
+        use std::os::unix::process::CommandExt;
+        let mut command =
+            match fcode_tools::sandbox::seatbelt_command(&policy, &program, &program_args) {
+                Ok(command) => command,
+                Err(error) => {
+                    eprintln!("fcode-daemon sandbox-exec: {error}");
+                    return std::process::ExitCode::from(126);
+                }
+            };
+        eprintln!("fcode sandbox: Seatbelt");
+        let error = command
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .exec();
+        eprintln!("fcode-daemon sandbox-exec: exec failed: {error}");
+        std::process::ExitCode::from(126)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match fcode_tools::sandbox::run_windows_sandboxed(&policy, &program, &program_args, &[]) {
+            Ok(code) => {
+                eprintln!("fcode sandbox: AppContainer");
+                std::process::ExitCode::from((code & 0xff) as u8)
+            }
+            Err(error) => {
+                eprintln!("fcode-daemon sandbox-exec: {error}");
+                std::process::ExitCode::from(126)
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (policy, program, program_args);
         eprintln!("fcode-daemon sandbox-exec: unsupported host");
         std::process::ExitCode::from(126)
     }

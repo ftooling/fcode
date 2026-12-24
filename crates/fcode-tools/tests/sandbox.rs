@@ -66,3 +66,122 @@ fn child_landlock_probe() {
         Err(error) => eprintln!("outside write denied: {error}"),
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_blocks_writes_outside_the_workspace() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let outside = tempfile::tempdir().expect("outside");
+    let outside_file = outside.path().join("escape.txt");
+    let policy = SandboxPolicy::workspace(workspace.path());
+    let exe = std::env::current_exe().expect("exe");
+    let mut command = fcode_tools::sandbox::seatbelt_command(
+        &policy,
+        &exe.to_string_lossy(),
+        &[
+            "--exact".to_string(),
+            "child_seatbelt_probe".to_string(),
+            "--nocapture".to_string(),
+        ],
+    )
+    .expect("seatbelt command");
+    let output = command
+        .env("FCODE_SEATBELT_CHILD", "1")
+        .env("FCODE_SANDBOX_WORKSPACE", workspace.path())
+        .env("FCODE_SANDBOX_OUTSIDE", &outside_file)
+        .output()
+        .expect("spawn seatbelt child");
+    assert!(
+        output.status.success(),
+        "seatbelt child failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !outside_file.exists(),
+        "the Seatbelt child wrote outside the workspace"
+    );
+    assert!(workspace.path().join("inside.txt").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn child_seatbelt_probe() {
+    if std::env::var("FCODE_SEATBELT_CHILD").as_deref() != Ok("1") {
+        return;
+    }
+    let workspace = PathBuf::from(std::env::var("FCODE_SANDBOX_WORKSPACE").expect("workspace"));
+    let outside = PathBuf::from(std::env::var("FCODE_SANDBOX_OUTSIDE").expect("outside"));
+    std::fs::write(workspace.join("inside.txt"), "allowed").expect("workspace write");
+    let temp_dir = workspace.join(".fcode-tmp");
+    std::fs::create_dir_all(&temp_dir).expect("temp dir");
+    std::fs::write(temp_dir.join("tmp.txt"), "temp").expect("scoped temp write");
+    use std::io::Write as _;
+    let mut null = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .expect("/dev/null open");
+    null.write_all(b"probe").expect("/dev/null write");
+    match std::fs::write(&outside, "escape") {
+        Ok(()) => panic!("Seatbelt allowed an outside write to {}", outside.display()),
+        Err(error) => eprintln!("outside write denied: {error}"),
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn appcontainer_blocks_writes_outside_the_workspace() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let outside = tempfile::tempdir().expect("outside");
+    let outside_file = outside.path().join("escape.txt");
+    let policy = SandboxPolicy::workspace(workspace.path());
+    let exe = std::env::current_exe().expect("exe");
+    let exit = fcode_tools::sandbox::run_windows_sandboxed(
+        &policy,
+        &exe.to_string_lossy(),
+        &[
+            "--exact".to_string(),
+            "child_appcontainer_probe".to_string(),
+            "--nocapture".to_string(),
+        ],
+        &[
+            ("FCODE_APPCONTAINER_CHILD", "1".to_string()),
+            (
+                "FCODE_SANDBOX_WORKSPACE",
+                workspace.path().to_string_lossy().to_string(),
+            ),
+            (
+                "FCODE_SANDBOX_OUTSIDE",
+                outside_file.to_string_lossy().to_string(),
+            ),
+        ],
+    )
+    .expect("appcontainer child");
+    assert_eq!(exit, 0, "AppContainer child probe failed");
+    assert!(
+        !outside_file.exists(),
+        "the AppContainer child wrote outside the workspace"
+    );
+    assert!(workspace.path().join("inside.txt").exists());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn child_appcontainer_probe() {
+    if std::env::var("FCODE_APPCONTAINER_CHILD").as_deref() != Ok("1") {
+        return;
+    }
+    let workspace = PathBuf::from(std::env::var("FCODE_SANDBOX_WORKSPACE").expect("workspace"));
+    let outside = PathBuf::from(std::env::var("FCODE_SANDBOX_OUTSIDE").expect("outside"));
+    std::fs::write(workspace.join("inside.txt"), "allowed").expect("workspace write");
+    let temp_dir = workspace.join(".fcode-tmp");
+    std::fs::create_dir_all(&temp_dir).expect("temp dir");
+    std::fs::write(temp_dir.join("tmp.txt"), "temp").expect("temp write");
+    match std::fs::write(&outside, "escape") {
+        Ok(()) => panic!(
+            "AppContainer allowed an outside write to {}",
+            outside.display()
+        ),
+        Err(error) => eprintln!("outside write denied: {error}"),
+    }
+}

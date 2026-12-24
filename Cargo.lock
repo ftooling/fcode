@@ -988,6 +988,7 @@ name = "fcode-tools"
 version = "1.0.6"
 dependencies = [
  "fcode-protocol",
+ "fcode-winjob",
  "gix",
  "ignore",
  "landlock",
@@ -1023,6 +1024,7 @@ dependencies = [
 name = "fcode-winjob"
 version = "1.0.6"
 dependencies = [
+ "sha2 0.10.9",
  "windows-sys 0.61.2",
 ]
 

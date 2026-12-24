@@ -5,11 +5,12 @@
 //!
 //! Linux uses Landlock to restrict filesystem writes to the workspace and
 //! read-only system roots. Sandboxing is irreversible for the calling process,
-//! so callers apply it to a worker/child, never to the daemon process. Windows
-//! AppContainer and macOS Seatbelt are explicit boundaries; unsupported hosts
-//! fail closed.
+//! so callers apply it to a worker/child, never to the daemon process. macOS
+//! uses a Seatbelt profile executed through `/usr/bin/sandbox-exec`, and
+//! Windows launches the child inside a per-workspace AppContainer profile
+//! through the safe `fcode-winjob` FFI wrapper. Unsupported hosts fail closed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::ToolsError;
 
@@ -48,12 +49,25 @@ impl SandboxPolicy {
 }
 
 fn default_read_only_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    let mut roots = Vec::new();
+    #[cfg(not(windows))]
     let mut roots = [
         "/bin", "/usr", "/lib", "/lib64", "/etc", "/sys", "/run", "/opt",
     ]
     .into_iter()
     .map(PathBuf::from)
     .collect::<Vec<_>>();
+    #[cfg(windows)]
+    {
+        for key in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(path) = std::env::var_os(key).map(PathBuf::from) {
+                if path.exists() {
+                    roots.push(path);
+                }
+            }
+        }
+    }
     // Device nodes and toolchain caches are allowlisted individually. In
     // particular, /proc is not mounted into the sandbox (it exposes another
     // process's environment), and the cargo/git config roots are not exposed
@@ -70,7 +84,10 @@ fn default_read_only_roots() -> Vec<PathBuf> {
             roots.push(path);
         }
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
         for relative in [
             ".cargo/bin",
             ".cargo/registry",
@@ -89,6 +106,144 @@ fn default_read_only_roots() -> Vec<PathBuf> {
     roots.into_iter().filter(|path| path.exists()).collect()
 }
 
+fn sbpl_literal(path: &Path) -> Result<String, ToolsError> {
+    let text = path.to_str().ok_or_else(|| {
+        ToolsError::Sandbox(format!(
+            "non-UTF-8 path cannot be represented in SBPL: {path:?}"
+        ))
+    })?;
+    if text.is_empty()
+        || text
+            .chars()
+            .any(|ch| matches!(ch, '"' | '\\' | '\n' | '\r' | '\0'))
+    {
+        return Err(ToolsError::Sandbox(
+            "path contains characters forbidden in a Seatbelt profile literal".to_string(),
+        ));
+    }
+    Ok(format!("\"{text}\""))
+}
+
+/// Build the macOS Seatbelt SBPL profile for `policy`.
+///
+/// Reads stay permissive for system toolchains, while writes are denied
+/// globally and re-allowed only inside the workspace, the scoped
+/// `.fcode-tmp` directory, and the standard null/terminal devices. Sensitive
+/// fcode config stores and SSH keys under `$HOME` are explicitly unreadable.
+/// Outbound networking is denied unless `policy.allow_network` is true.
+///
+/// # Errors
+///
+/// Returns [`ToolsError::Sandbox`] if a path cannot be encoded safely.
+pub fn seatbelt_profile(policy: &SandboxPolicy) -> Result<String, ToolsError> {
+    let workspace = sbpl_literal(&policy.workspace)?;
+    let temp = sbpl_literal(&policy.workspace.join(".fcode-tmp"))?;
+    let mut profile = String::from("(version 1)\n(allow default)\n");
+    if !policy.allow_network {
+        profile.push_str("(deny network*)\n");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        for relative in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".config/fcode",
+            ".config/fcode-dev",
+            ".config/fcode-rc",
+        ] {
+            let sensitive = home.join(relative);
+            if sensitive.exists() && !policy.workspace.starts_with(&sensitive) {
+                if let Ok(literal) = sbpl_literal(&sensitive) {
+                    profile.push_str(&format!("(deny file-read* (subpath {literal}))\n"));
+                }
+            }
+        }
+    }
+    profile.push_str("(deny file-write*)\n");
+    profile.push_str(&format!(
+        "(allow file-write* (subpath {workspace}) (subpath {temp})"
+    ));
+    for device in [
+        "/dev/null",
+        "/dev/zero",
+        "/dev/tty",
+        "/dev/urandom",
+        "/dev/random",
+    ] {
+        profile.push_str(&format!(" (literal \"{device}\")"));
+    }
+    profile.push_str(")\n");
+    for root in &policy.read_only {
+        if root.exists()
+            && !policy.workspace.starts_with(root)
+            && let Ok(literal) = sbpl_literal(root)
+        {
+            profile.push_str(&format!("(allow file-read* (subpath {literal}))\n"));
+        }
+    }
+    Ok(profile)
+}
+
+/// Build a command that runs `program` under `/usr/bin/sandbox-exec` with the
+/// Seatbelt profile for `policy`.
+///
+/// # Errors
+///
+/// Returns [`ToolsError::Sandbox`] when the profile cannot be built.
+pub fn seatbelt_command(
+    policy: &SandboxPolicy,
+    program: &str,
+    args: &[String],
+) -> Result<std::process::Command, ToolsError> {
+    let profile = seatbelt_profile(policy)?;
+    let mut command = std::process::Command::new("/usr/bin/sandbox-exec");
+    command
+        .arg("-p")
+        .arg(profile)
+        .arg("--")
+        .arg(program)
+        .args(args);
+    Ok(command)
+}
+
+/// Run a program inside a Windows AppContainer scoped to `policy`.
+///
+/// # Errors
+///
+/// Returns [`ToolsError::SandboxUnavailable`] on non-Windows hosts and
+/// [`ToolsError::Sandbox`] when profile/ACL/process setup fails.
+pub fn run_windows_sandboxed(
+    policy: &SandboxPolicy,
+    program: &str,
+    args: &[String],
+    extra_env: &[(&str, String)],
+) -> Result<i32, ToolsError> {
+    #[cfg(target_os = "windows")]
+    {
+        let temp = policy.workspace.join(".fcode-tmp");
+        fcode_winjob::appcontainer::run(
+            program,
+            args,
+            &policy.workspace,
+            &temp,
+            &policy.read_only,
+            policy.allow_network,
+            extra_env,
+        )
+        .map_err(|error| ToolsError::Sandbox(error.to_string()))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (policy, program, args, extra_env);
+        Err(ToolsError::SandboxUnavailable(
+            "Windows AppContainer is only available on Windows".to_string(),
+        ))
+    }
+}
+
 /// Apply the strongest available sandbox to the current process.
 ///
 /// # Errors
@@ -105,7 +260,7 @@ pub fn apply(policy: &SandboxPolicy) -> Result<SandboxKind, ToolsError> {
     {
         let _ = policy;
         Err(ToolsError::SandboxUnavailable(
-            "AppContainer requires a native Windows helper; use fcode-daemon sandbox host"
+            "AppContainer wraps the child via run_windows_sandboxed / fcode-daemon sandbox-exec"
                 .to_string(),
         ))
     }
@@ -113,7 +268,7 @@ pub fn apply(policy: &SandboxPolicy) -> Result<SandboxKind, ToolsError> {
     {
         let _ = policy;
         Err(ToolsError::SandboxUnavailable(
-            "Seatbelt sandbox is not available on this host".to_string(),
+            "Seatbelt wraps the child via seatbelt_command / fcode-daemon sandbox-exec".to_string(),
         ))
     }
 }
@@ -179,5 +334,36 @@ pub fn landlock_supported() -> bool {
     #[cfg(not(target_os = "linux"))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seatbelt_profile_restricts_writes_and_network() {
+        let workspace = std::path::PathBuf::from("/tmp/fcode-seatbelt-workspace");
+        let mut policy = SandboxPolicy::workspace(&workspace);
+        policy.allow_network = false;
+        let profile = seatbelt_profile(&policy).expect("profile");
+        assert!(profile.contains("(version 1)"));
+        assert!(profile.contains("(deny file-write*)"));
+        assert!(profile.contains("(allow file-write* (subpath \"/tmp/fcode-seatbelt-workspace\")"));
+        assert!(profile.contains("(literal \"/dev/null\")"));
+        assert!(profile.contains("(deny network*)"));
+        policy.allow_network = true;
+        let network_profile = seatbelt_profile(&policy).expect("profile");
+        assert!(!network_profile.contains("(deny network*)"));
+    }
+
+    #[test]
+    fn seatbelt_profile_rejects_unsafe_path_quotes() {
+        let mut policy = SandboxPolicy::workspace("/tmp/bad\"path");
+        policy.read_only.clear();
+        assert!(matches!(
+            seatbelt_profile(&policy),
+            Err(ToolsError::Sandbox(_))
+        ));
     }
 }

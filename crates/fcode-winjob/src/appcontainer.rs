@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Windows AppContainer workspace sandbox launcher.
+//!
+//! Creates (or reuses) a per-workspace AppContainer profile, grants the
+//! workspace and scoped temp directory write access plus read/execute access
+//! to the program and selected toolchain roots, then launches the child with
+//! `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` inside a kill-on-close Job
+//! Object. Network capability is granted only when requested.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Run a program inside a Windows AppContainer scoped to `workspace`.
+///
+/// Returns the child exit code. On non-Windows hosts this fails with
+/// `Unsupported`.
+///
+/// # Errors
+///
+/// Returns the OS error when profile creation, ACL updates, or process
+/// creation fail.
+#[cfg(windows)]
+pub fn run(
+    program: &str,
+    args: &[String],
+    workspace: &Path,
+    temp_dir: &Path,
+    read_only: &[PathBuf],
+    allow_network: bool,
+    extra_env: &[(&str, String)],
+) -> io::Result<i32> {
+    imp::run(
+        program,
+        args,
+        workspace,
+        temp_dir,
+        read_only,
+        allow_network,
+        extra_env,
+    )
+}
+
+/// Non-Windows placeholder for the AppContainer launcher.
+///
+/// # Errors
+///
+/// Always returns `Unsupported` outside Windows.
+#[cfg(not(windows))]
+pub fn run(
+    _program: &str,
+    _args: &[String],
+    _workspace: &Path,
+    _temp_dir: &Path,
+    _read_only: &[PathBuf],
+    _allow_network: bool,
+    _extra_env: &[(&str, String)],
+) -> io::Result<i32> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Windows AppContainer is only available on Windows",
+    ))
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::collections::BTreeMap;
+    use std::ffi::OsStr;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use crate::JobObject;
+    use sha2::{Digest, Sha256};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetEntriesInAclW,
+        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+    };
+    use windows_sys::Win32::Security::Isolation::{
+        CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, FreeSid, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
+        SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+        InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+        UpdateProcThreadAttribute, WaitForSingleObject,
+    };
+
+    const SE_GROUP_ENABLED_ATTRIBUTE: u32 = 0x0000_0004;
+    const INTERNET_CLIENT_CAPABILITY: &str = "S-1-15-3-1";
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn wide_os(value: &OsStr) -> Vec<u16> {
+        value
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    struct OwnedSid(PSID);
+
+    impl Drop for OwnedSid {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: SID was allocated by CreateAppContainerProfile/Derive.
+                unsafe {
+                    FreeSid(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedCapabilitySid(PSID);
+
+    impl Drop for OwnedCapabilitySid {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: SID was allocated by ConvertStringSidToSidW (LocalAlloc).
+                unsafe {
+                    LocalFree(self.0 as HLOCAL);
+                }
+            }
+        }
+    }
+
+    fn create_or_derive_profile(name: &str) -> io::Result<OwnedSid> {
+        let name_w = wide(name);
+        let display = wide("fcode sandbox");
+        let description = wide("fcode workspace AppContainer sandbox");
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: valid UTF-16 strings, zero capabilities, valid out pointer.
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                name_w.as_ptr(),
+                display.as_ptr(),
+                description.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
+        if hr >= 0 && !sid.is_null() {
+            return Ok(OwnedSid(sid));
+        }
+        let mut derived: PSID = std::ptr::null_mut();
+        // SAFETY: valid name and out pointer.
+        let derived_hr =
+            unsafe { DeriveAppContainerSidFromAppContainerName(name_w.as_ptr(), &mut derived) };
+        if derived_hr >= 0 && !derived.is_null() {
+            return Ok(OwnedSid(derived));
+        }
+        Err(io::Error::other(format!(
+            "AppContainer profile setup failed (0x{:08x} / 0x{:08x})",
+            hr as u32, derived_hr as u32
+        )))
+    }
+
+    fn grant_access(
+        path: &Path,
+        sid: PSID,
+        permissions: u32,
+        inheritance: u32,
+        required: bool,
+    ) -> io::Result<()> {
+        let path_w = wide_os(path.as_os_str());
+        let mut old_dacl: *mut ACL = std::ptr::null_mut();
+        let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: valid path and out pointers; returned descriptor freed below.
+        let error = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old_dacl,
+                std::ptr::null_mut(),
+                &mut security_descriptor,
+            )
+        };
+        if error != 0 {
+            return if required {
+                Err(io::Error::other(format!(
+                    "GetNamedSecurityInfoW {} failed: {error}",
+                    path.display()
+                )))
+            } else {
+                Ok(())
+            };
+        }
+        // SAFETY: EXPLICIT_ACCESS_W is a plain-old-data Win32 struct.
+        let mut entry: EXPLICIT_ACCESS_W = unsafe { std::mem::zeroed() };
+        entry.grfAccessPermissions = permissions;
+        entry.grfAccessMode = GRANT_ACCESS;
+        entry.grfInheritance = inheritance as _;
+        entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+        entry.Trustee.ptstrName = sid.cast::<u16>();
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: one valid entry, existing DACL may be null, out pointer valid.
+        let error = unsafe { SetEntriesInAclW(1, &entry, old_dacl, &mut new_dacl) };
+        let result = if error == 0 {
+            // SAFETY: valid path and new DACL; owner/group/SACL omitted.
+            let set_error = unsafe {
+                SetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    new_dacl,
+                    std::ptr::null(),
+                )
+            };
+            if set_error == 0 || !required {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "SetNamedSecurityInfoW {} failed: {set_error}",
+                    path.display()
+                )))
+            }
+        } else if required {
+            Err(io::Error::other(format!(
+                "SetEntriesInAclW {} failed: {error}",
+                path.display()
+            )))
+        } else {
+            Ok(())
+        };
+        // SAFETY: both pointers were allocated by the Win32 ACL APIs.
+        unsafe {
+            if !new_dacl.is_null() {
+                LocalFree(new_dacl as HLOCAL);
+            }
+            if !security_descriptor.is_null() {
+                LocalFree(security_descriptor as HLOCAL);
+            }
+        }
+        result
+    }
+
+    fn profile_name_for_workspace(workspace: &Path) -> String {
+        let normalized = workspace.to_string_lossy().replace('\\', "/");
+        #[cfg(windows)]
+        let normalized = normalized.to_ascii_lowercase();
+        let digest = Sha256::digest(normalized.as_bytes());
+        let mut hex = String::with_capacity(24);
+        for byte in digest.iter().take(12) {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        format!("fcode-ws-{hex}")
+    }
+
+    fn resolve_program(program: &str, env: &BTreeMap<String, String>) -> io::Result<PathBuf> {
+        let direct = PathBuf::from(program);
+        if direct.is_absolute() || program.contains(['/', '\\']) {
+            return if direct.is_file() {
+                Ok(direct)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("program not found: {program}"),
+                ))
+            };
+        }
+        let path_value = env
+            .get("PATH")
+            .or_else(|| {
+                env.iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+                    .map(|(_, value)| value)
+            })
+            .cloned()
+            .unwrap_or_default();
+        for dir in path_value.split(';').filter(|dir| !dir.trim().is_empty()) {
+            for extension in ["", ".exe", ".com"] {
+                let candidate = Path::new(dir.trim()).join(format!("{program}{extension}"));
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("program not found on PATH: {program}"),
+        ))
+    }
+
+    fn quote_windows_arg(arg: &str) -> String {
+        if arg.is_empty() {
+            return "\"\"".to_string();
+        }
+        if !arg.contains([' ', '\t', '"']) {
+            return arg.to_string();
+        }
+        let mut out = String::from("\"");
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                other => {
+                    if backslashes > 0 {
+                        out.push_str(&"\\".repeat(backslashes));
+                        backslashes = 0;
+                    }
+                    out.push(other);
+                }
+            }
+        }
+        out.push_str(&"\\".repeat(backslashes * 2));
+        out.push('"');
+        out
+    }
+
+    fn build_environment_block(temp_dir: &Path, extra_env: &[(&str, String)]) -> Vec<u16> {
+        let mut map: BTreeMap<String, String> = std::env::vars().collect();
+        let temp = temp_dir.display().to_string();
+        map.insert("TEMP".to_string(), temp.clone());
+        map.insert("TMP".to_string(), temp);
+        for (key, value) in extra_env {
+            map.insert((*key).to_string(), value.clone());
+        }
+        let mut entries: Vec<(String, String)> = map.into_iter().collect();
+        entries.sort_by_key(|(key, _)| key.to_ascii_uppercase());
+        let mut block = Vec::new();
+        for (key, value) in entries {
+            block.extend(format!("{key}={value}").encode_utf16());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    pub(super) fn run(
+        program: &str,
+        args: &[String],
+        workspace: &Path,
+        temp_dir: &Path,
+        read_only: &[PathBuf],
+        allow_network: bool,
+        extra_env: &[(&str, String)],
+    ) -> io::Result<i32> {
+        let workspace = std::fs::canonicalize(workspace)?;
+        if !workspace.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("workspace is not a directory: {}", workspace.display()),
+            ));
+        }
+        std::fs::create_dir_all(temp_dir)?;
+        let temp_dir = std::fs::canonicalize(temp_dir)?;
+        let env_map: BTreeMap<String, String> = std::env::vars().collect();
+        let program_path = resolve_program(program, &env_map)?;
+        let program_path = std::fs::canonicalize(&program_path).unwrap_or(program_path);
+
+        let profile_name = profile_name_for_workspace(&workspace);
+        let sid = create_or_derive_profile(&profile_name)?;
+        grant_access(
+            &workspace,
+            sid.0,
+            FILE_ALL_ACCESS,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            true,
+        )?;
+        grant_access(
+            &temp_dir,
+            sid.0,
+            FILE_ALL_ACCESS,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            true,
+        )?;
+        grant_access(
+            &program_path,
+            sid.0,
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            0,
+            false,
+        )?;
+        for root in read_only {
+            if root.exists() && !root.starts_with(&workspace) {
+                let inheritance = if root.is_dir() {
+                    SUB_CONTAINERS_AND_OBJECTS_INHERIT
+                } else {
+                    0
+                };
+                grant_access(
+                    root,
+                    sid.0,
+                    FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+                    inheritance,
+                    false,
+                )?;
+            }
+        }
+
+        let mut command_line = quote_windows_arg(program_path.to_string_lossy().as_ref());
+        for arg in args {
+            command_line.push(' ');
+            command_line.push_str(&quote_windows_arg(arg));
+        }
+        let program_w = wide_os(program_path.as_os_str());
+        let mut command_line_w: Vec<u16> = command_line
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let cwd_w = wide_os(workspace.as_os_str());
+        let env_w = build_environment_block(&temp_dir, extra_env);
+
+        let mut capability_sid = OwnedCapabilitySid(std::ptr::null_mut());
+        let mut capability_entries: Vec<SID_AND_ATTRIBUTES> = Vec::new();
+        if allow_network {
+            let sid_string = wide(INTERNET_CLIENT_CAPABILITY);
+            let mut cap: PSID = std::ptr::null_mut();
+            // SAFETY: valid SID string and out pointer.
+            let ok = unsafe {
+                windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW(
+                    sid_string.as_ptr(),
+                    &mut cap,
+                )
+            };
+            if ok != 0 && !cap.is_null() {
+                capability_sid.0 = cap;
+                capability_entries.push(SID_AND_ATTRIBUTES {
+                    Sid: cap,
+                    Attributes: SE_GROUP_ENABLED_ATTRIBUTE,
+                });
+            }
+        }
+        let mut security_capabilities = SECURITY_CAPABILITIES {
+            AppContainerSid: sid.0,
+            Capabilities: if capability_entries.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                capability_entries.as_mut_ptr()
+            },
+            CapabilityCount: capability_entries.len() as u32,
+            Reserved: 0,
+        };
+
+        let mut attribute_size = 0usize;
+        // SAFETY: sizing call with null pointer is documented to fail with the required size.
+        unsafe {
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attribute_size);
+        }
+        if attribute_size == 0 {
+            return Err(io::Error::other(
+                "InitializeProcThreadAttributeList returned zero size",
+            ));
+        }
+        let mut attribute_buffer = vec![0u8; attribute_size];
+        let attribute_list = attribute_buffer.as_mut_ptr().cast();
+        // SAFETY: buffer is sized by the previous call.
+        let initialized =
+            unsafe { InitializeProcThreadAttributeList(attribute_list, 1, 0, &mut attribute_size) };
+        if initialized == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let attribute_result = unsafe {
+            UpdateProcThreadAttribute(
+                attribute_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                (&raw const security_capabilities).cast(),
+                std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        if attribute_result == 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: attribute_list initialized above.
+            unsafe {
+                DeleteProcThreadAttributeList(attribute_list);
+            }
+            return Err(error);
+        }
+
+        // SAFETY: STARTUPINFOEXW is plain Win32 struct zeroed before initialization.
+        let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        // SAFETY: GetStdHandle is side-effect free for these constants.
+        unsafe {
+            startup.StartupInfo.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+            startup.StartupInfo.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+            startup.StartupInfo.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        }
+        if startup.StartupInfo.hStdInput == INVALID_HANDLE_VALUE {
+            startup.StartupInfo.hStdInput = std::ptr::null_mut();
+        }
+        if startup.StartupInfo.hStdOutput == INVALID_HANDLE_VALUE {
+            startup.StartupInfo.hStdOutput = std::ptr::null_mut();
+        }
+        if startup.StartupInfo.hStdError == INVALID_HANDLE_VALUE {
+            startup.StartupInfo.hStdError = std::ptr::null_mut();
+        }
+        startup.lpAttributeList = attribute_list;
+
+        let job = JobObject::create()?;
+        // SAFETY: all buffers remain alive until CreateProcessW returns.
+        let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let created = unsafe {
+            CreateProcessW(
+                program_w.as_ptr(),
+                command_line_w.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | CREATE_SUSPENDED
+                    | CREATE_NO_WINDOW,
+                env_w.as_ptr().cast(),
+                cwd_w.as_ptr(),
+                &raw const startup.StartupInfo,
+                &mut process_info,
+            )
+        };
+        // SAFETY: attribute_list initialized above and no longer needed after CreateProcessW.
+        unsafe {
+            DeleteProcThreadAttributeList(attribute_list);
+        }
+        if created == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let assign_result = job.assign(process_info.hProcess as std::os::windows::io::RawHandle);
+        if let Err(error) = assign_result {
+            // SAFETY: child is suspended and owned here; terminate before closing.
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(process_info.hProcess, 1);
+                CloseHandle(process_info.hThread);
+                CloseHandle(process_info.hProcess);
+            }
+            return Err(error);
+        }
+        // SAFETY: thread handle is valid and suspended since CREATE_SUSPENDED.
+        let resumed = unsafe { ResumeThread(process_info.hThread) };
+        if resumed == u32::MAX {
+            let error = io::Error::last_os_error();
+            // SAFETY: closing owned handles; dropping job terminates child.
+            unsafe {
+                CloseHandle(process_info.hThread);
+                CloseHandle(process_info.hProcess);
+            }
+            return Err(error);
+        }
+        // SAFETY: process handle is valid; INFINITE waits for exit.
+        let wait = unsafe { WaitForSingleObject(process_info.hProcess, INFINITE) };
+        if wait != WAIT_OBJECT_0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: closing owned handles.
+            unsafe {
+                CloseHandle(process_info.hThread);
+                CloseHandle(process_info.hProcess);
+            }
+            return Err(error);
+        }
+        let mut exit_code: u32 = 1;
+        // SAFETY: process handle is valid and exited.
+        let got_code = unsafe { GetExitCodeProcess(process_info.hProcess, &mut exit_code) };
+        // SAFETY: closing owned handles; job handle closes on drop.
+        unsafe {
+            CloseHandle(process_info.hThread);
+            CloseHandle(process_info.hProcess);
+        }
+        if got_code == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(exit_code as i32)
+    }
+}

@@ -8,7 +8,10 @@
 //! child lifetime means closing or dropping the handle terminates the whole
 //! tree, matching Unix process-group teardown. The crate is a no-op on
 //! non-Windows hosts and isolates the audited Win32 FFI from crates that
-//! forbid unsafe code.
+//! forbid unsafe code. The `appcontainer` module provides the workspace
+//! AppContainer child-process launcher used by the shell sandbox.
+
+pub mod appcontainer;
 
 /// A Windows Job Object configured to kill all assigned processes when the
 /// last handle closes.
