@@ -5,6 +5,14 @@ on:
     branches: [main]
     paths:
       - "website/**"
+      - "scripts/check-site-sitemap.mjs"
+      - "scripts/check-site-i18n-seo.mjs"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    paths:
+      - "website/**"
+      - "scripts/check-site-sitemap.mjs"
+      - "scripts/check-site-i18n-seo.mjs"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
@@ -34,6 +42,23 @@ jobs:
         run: |
           pnpm --dir website install --frozen-lockfile
           pnpm --dir website build
+      - name: Validate sitemap, i18n, SEO, accessibility, and contrast
+        run: |
+          node scripts/check-site-sitemap.mjs
+          node scripts/check-site-i18n-seo.mjs
+      - name: Stage built site under /fcode for offline link check
+        run: |
+          rm -rf /tmp/fcode-site
+          mkdir -p /tmp/fcode-site
+          cp -r website/.vitepress/dist /tmp/fcode-site/fcode
+      - name: Link check built docs with lychee
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          args: >-
+            --no-progress --offline --root-dir /tmp/fcode-site
+            --fallback-extensions html --index-files index.html --include-fragments
+            --exclude '^mailto:'
+            '/tmp/fcode-site/fcode/**/*.html'
       - name: Install Playwright Chromium
         run: pnpm --dir website exec playwright install --with-deps chromium
       - name: Website Playwright E2E
@@ -44,6 +69,7 @@ jobs:
 
   deploy:
     name: Deploy
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10

@@ -34,3 +34,20 @@ closed.
 - Source: https://github.com/ftooling/fcode
 - Website: https://ftooling.dev/fcode/
 - Security: security@ftooling.dev
+
+## Türkçe dokümantasyon
+
+- [Genel Bakış](https://ftooling.dev/fcode/tr/): mimari ve tasarım hedefleri
+- [Başlangıç](https://ftooling.dev/fcode/tr/getting-started): kurulum ve ilk çalıştırma
+- [CLI & TUI](https://ftooling.dev/fcode/tr/cli-tui): komutlar, tuş atamaları ve eğik çizgi komutları
+- [Masaüstü Uygulaması](https://ftooling.dev/fcode/tr/desktop): AppShell yerleşimi, yazım alanı, seçiciler, ayarlar
+- [Sürü Orkestrasyonu](https://ftooling.dev/fcode/tr/swarm): yerleşik /swarm becerisi, worktree ağaçları ve rol yönlendirmesi
+- [Sağlayıcılar ve Modeller](https://ftooling.dev/fcode/tr/providers): /connect kataloğu, KeyPool, özel ve yerel uç noktalar
+- [Uzantılar](https://ftooling.dev/fcode/tr/extensions): yerel/uzak MCP sunucuları, eklentiler, beceriler, ham yapılandırma
+- [Bellek](https://ftooling.dev/fcode/tr/memory): yalnızca ekleme yapılan günlük, CoALA katmanları, karma erişim
+- [Güvenlik Modeli](https://ftooling.dev/fcode/tr/security): izinler, SSRF koruması, yol sandbox, telemetri
+- [Kıyaslamalar](https://ftooling.dev/fcode/tr/benchmarks): ölçülen açılış, ayak izi, RSS ve harness paketi
+- [Açık Standartlar](https://ftooling.dev/fcode/tr/standards): MCP, ACP, SSE, OpenAPI, JSON Schema
+- [Katkıda Bulunma](https://ftooling.dev/fcode/tr/contributing): çalışma alanı kuralları ve just ci kapıları
+- [Gizlilik Politikası](https://ftooling.dev/fcode/tr/privacy): yerel veri, telemetri ve tanılama
+- [Harness Köprüleri](https://ftooling.dev/fcode/tr/harness-bridges): editör ve harness köprü sözleşmeleri
