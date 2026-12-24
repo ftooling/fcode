@@ -788,169 +788,6 @@ pub fn tool_specs() -> Vec<ToolSpec> {
     specs
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn context(dir: &std::path::Path) -> ToolContext {
-        ToolContext::new(dir, true).expect("context")
-    }
-
-    fn valid_stale_hash(hash: &str) -> String {
-        let mut chars: Vec<char> = hash.chars().collect();
-        chars[0] = if chars[0] == '0' { '1' } else { '0' };
-        chars.into_iter().collect()
-    }
-
-    #[test]
-    fn concurrent_edits_to_one_anchor_apply_exactly_once() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("race.txt");
-        std::fs::write(&path, "alpha\nbeta\ngamma\n").expect("write");
-        let context = context(dir.path());
-        let read = read_handler(&context, serde_json::json!({"path": "race.txt"})).expect("read");
-        let read: ReadOutput = serde_json::from_value(read).expect("decode");
-        let anchor = read.lines[1].clone();
-        let barrier = Arc::new(std::sync::Barrier::new(8));
-        let mut handles = Vec::new();
-        for index in 0..8 {
-            let context = context.clone();
-            let barrier = Arc::clone(&barrier);
-            let anchor = anchor.clone();
-            handles.push(std::thread::spawn(move || {
-                barrier.wait();
-                edit_handler(
-                    &context,
-                    serde_json::json!({
-                        "path": "race.txt",
-                        "edits": [{
-                            "line": anchor.line,
-                            "hash": anchor.hash,
-                            "text": format!("winner-{index}")
-                        }]
-                    }),
-                )
-                .is_ok()
-            }));
-        }
-        let successes = handles
-            .into_iter()
-            .map(|handle| handle.join().expect("join"))
-            .filter(|success| *success)
-            .count();
-        assert_eq!(successes, 1, "exactly one anchored edit may win");
-        let content = std::fs::read_to_string(&path).expect("read");
-        assert!(content.starts_with("alpha\nwinner-"));
-        assert!(content.ends_with("\ngamma\n"));
-        assert_eq!(content.lines().count(), 3);
-    }
-
-    #[test]
-    fn read_returns_anchors_and_ranges() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("main.rs"),
-            "fn main() {\n    println!();\n}\n",
-        )
-        .expect("write");
-        let context = context(dir.path());
-        let value = read_handler(
-            &context,
-            serde_json::json!({"path": "main.rs", "start_line": 2, "end_line": 3}),
-        )
-        .expect("read");
-        let output: ReadOutput = serde_json::from_value(value).expect("decode");
-        assert_eq!(output.total_lines, 3);
-        assert_eq!(output.lines.len(), 2);
-        assert_eq!(output.lines[0].line, 2);
-        assert_eq!(output.lines[0].hash.len(), fcode_tools::HASH_CHARS);
-        assert!(output.lines[0].text.contains("println"));
-    }
-
-    #[test]
-    fn edit_applies_an_anchor_and_rejects_stale_hashes() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("file.txt");
-        std::fs::write(&path, "one\ntwo\n").expect("write");
-        let context = context(dir.path());
-        let read = read_handler(&context, serde_json::json!({"path": "file.txt"})).expect("read");
-        let read: ReadOutput = serde_json::from_value(read).expect("decode");
-        let second = &read.lines[1];
-        let value = edit_handler(
-            &context,
-            serde_json::json!({
-                "path": "file.txt",
-                "edits": [{"line": second.line, "hash": second.hash, "text": "TWO"}]
-            }),
-        )
-        .expect("edit");
-        let output: EditOutput = serde_json::from_value(value).expect("decode");
-        assert_eq!(output.applied, 1);
-        assert_eq!(std::fs::read_to_string(&path).expect("read"), "one\nTWO\n");
-
-        assert!(
-            edit_handler(
-                &context,
-                serde_json::json!({
-                    "path": "file.txt",
-                    "edits": [{"line": 1, "hash": valid_stale_hash(&read.lines[0].hash), "text": "x"}]
-                }),
-            )
-            .is_err()
-        );
-        assert_eq!(std::fs::read_to_string(&path).expect("read"), "one\nTWO\n");
-    }
-
-    #[test]
-    fn docs_cli_and_shortcuts_match_current_cli_help_surface() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let context = context(dir.path());
-        let cli = docs_handler(&context, serde_json::json!({"topic": "cli"})).expect("cli docs");
-        let content = cli["sections"][0]["content"].as_str().expect("content");
-        for needle in [
-            "fcode run <prompt>",
-            "fcode swarm <goal>",
-            "fcode daemon [OPTIONS]",
-            "fcode acp [--protocol 1|2]",
-            "fcode notes <COMMAND> ...",
-            "fcode bug-report [--json]",
-            "fcode update [--check|--yes]",
-            "--runtime-mode <mode>",
-            "--output-format <fmt>",
-            "--plan-model <ROUTE>",
-            "--no-worktrees",
-        ] {
-            assert!(content.contains(needle), "missing `{needle}` in cli docs");
-        }
-        let shortcuts = docs_handler(&context, serde_json::json!({"topic": "shortcuts"}))
-            .expect("shortcut docs");
-        let shortcuts = shortcuts["sections"][0]["content"]
-            .as_str()
-            .expect("content");
-        assert!(shortcuts.contains("fcode notes <COMMAND> ..."));
-    }
-
-    #[test]
-    fn search_finds_content_and_policy_reports_escapes() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("notes.md"), "unique-token-here\n").expect("write");
-        let context = context(dir.path());
-        let hits =
-            search_handler(&context, serde_json::json!({"query": "unique-token"})).expect("search");
-        let hits: SearchOutput = serde_json::from_value(hits).expect("decode");
-        assert_eq!(hits.count, 1);
-        assert_eq!(hits.hits[0].line, Some(1));
-
-        let denied = policy_handler(
-            &context,
-            serde_json::json!({"path": "../outside.txt", "access": "read"}),
-        )
-        .expect("policy");
-        let denied: PolicyOutput = serde_json::from_value(denied).expect("decode");
-        assert!(!denied.allowed);
-    }
-}
-
 /// Name of the read-only git status tool.
 pub const GIT_STATUS_TOOL: &str = "fcode_git_status";
 /// Name of the read-only git diff tool.
@@ -1654,4 +1491,168 @@ pub fn domain_specs() -> Vec<ToolSpec> {
             handler: docs_handler,
         },
     ]
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(dir: &std::path::Path) -> ToolContext {
+        ToolContext::new(dir, true).expect("context")
+    }
+
+    fn valid_stale_hash(hash: &str) -> String {
+        let mut chars: Vec<char> = hash.chars().collect();
+        chars[0] = if chars[0] == '0' { '1' } else { '0' };
+        chars.into_iter().collect()
+    }
+
+    #[test]
+    fn concurrent_edits_to_one_anchor_apply_exactly_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("race.txt");
+        std::fs::write(&path, "alpha\nbeta\ngamma\n").expect("write");
+        let context = context(dir.path());
+        let read = read_handler(&context, serde_json::json!({"path": "race.txt"})).expect("read");
+        let read: ReadOutput = serde_json::from_value(read).expect("decode");
+        let anchor = read.lines[1].clone();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            let context = context.clone();
+            let barrier = Arc::clone(&barrier);
+            let anchor = anchor.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                edit_handler(
+                    &context,
+                    serde_json::json!({
+                        "path": "race.txt",
+                        "edits": [{
+                            "line": anchor.line,
+                            "hash": anchor.hash,
+                            "text": format!("winner-{index}")
+                        }]
+                    }),
+                )
+                .is_ok()
+            }));
+        }
+        let successes = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join"))
+            .filter(|success| *success)
+            .count();
+        assert_eq!(successes, 1, "exactly one anchored edit may win");
+        let content = std::fs::read_to_string(&path).expect("read");
+        assert!(content.starts_with("alpha\nwinner-"));
+        assert!(content.ends_with("\ngamma\n"));
+        assert_eq!(content.lines().count(), 3);
+    }
+
+    #[test]
+    fn read_returns_anchors_and_ranges() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("main.rs"),
+            "fn main() {\n    println!();\n}\n",
+        )
+        .expect("write");
+        let context = context(dir.path());
+        let value = read_handler(
+            &context,
+            serde_json::json!({"path": "main.rs", "start_line": 2, "end_line": 3}),
+        )
+        .expect("read");
+        let output: ReadOutput = serde_json::from_value(value).expect("decode");
+        assert_eq!(output.total_lines, 3);
+        assert_eq!(output.lines.len(), 2);
+        assert_eq!(output.lines[0].line, 2);
+        assert_eq!(output.lines[0].hash.len(), fcode_tools::HASH_CHARS);
+        assert!(output.lines[0].text.contains("println"));
+    }
+
+    #[test]
+    fn edit_applies_an_anchor_and_rejects_stale_hashes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file.txt");
+        std::fs::write(&path, "one\ntwo\n").expect("write");
+        let context = context(dir.path());
+        let read = read_handler(&context, serde_json::json!({"path": "file.txt"})).expect("read");
+        let read: ReadOutput = serde_json::from_value(read).expect("decode");
+        let second = &read.lines[1];
+        let value = edit_handler(
+            &context,
+            serde_json::json!({
+                "path": "file.txt",
+                "edits": [{"line": second.line, "hash": second.hash, "text": "TWO"}]
+            }),
+        )
+        .expect("edit");
+        let output: EditOutput = serde_json::from_value(value).expect("decode");
+        assert_eq!(output.applied, 1);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "one\nTWO\n");
+
+        assert!(
+            edit_handler(
+                &context,
+                serde_json::json!({
+                    "path": "file.txt",
+                    "edits": [{"line": 1, "hash": valid_stale_hash(&read.lines[0].hash), "text": "x"}]
+                }),
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "one\nTWO\n");
+    }
+
+    #[test]
+    fn docs_cli_and_shortcuts_match_current_cli_help_surface() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = context(dir.path());
+        let cli = docs_handler(&context, serde_json::json!({"topic": "cli"})).expect("cli docs");
+        let content = cli["sections"][0]["content"].as_str().expect("content");
+        for needle in [
+            "fcode run <prompt>",
+            "fcode swarm <goal>",
+            "fcode daemon [OPTIONS]",
+            "fcode acp [--protocol 1|2]",
+            "fcode notes <COMMAND> ...",
+            "fcode bug-report [--json]",
+            "fcode update [--check|--yes]",
+            "--runtime-mode <mode>",
+            "--output-format <fmt>",
+            "--plan-model <ROUTE>",
+            "--no-worktrees",
+        ] {
+            assert!(content.contains(needle), "missing `{needle}` in cli docs");
+        }
+        let shortcuts = docs_handler(&context, serde_json::json!({"topic": "shortcuts"}))
+            .expect("shortcut docs");
+        let shortcuts = shortcuts["sections"][0]["content"]
+            .as_str()
+            .expect("content");
+        assert!(shortcuts.contains("fcode notes <COMMAND> ..."));
+    }
+
+    #[test]
+    fn search_finds_content_and_policy_reports_escapes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("notes.md"), "unique-token-here\n").expect("write");
+        let context = context(dir.path());
+        let hits =
+            search_handler(&context, serde_json::json!({"query": "unique-token"})).expect("search");
+        let hits: SearchOutput = serde_json::from_value(hits).expect("decode");
+        assert_eq!(hits.count, 1);
+        assert_eq!(hits.hits[0].line, Some(1));
+
+        let denied = policy_handler(
+            &context,
+            serde_json::json!({"path": "../outside.txt", "access": "read"}),
+        )
+        .expect("policy");
+        let denied: PolicyOutput = serde_json::from_value(denied).expect("decode");
+        assert!(!denied.allowed);
+    }
 }
