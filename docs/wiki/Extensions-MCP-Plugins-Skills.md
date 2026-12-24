@@ -72,7 +72,7 @@ raw config and global/workspace folder actions.
 
 ```toml
 name = "release-notes"
-version = "1.0.5"
+version = "1.0.6"
 description = "Draft release notes from the journal"
 capabilities = ["process", "files"]
 
@@ -233,13 +233,12 @@ engine as the daemon:
 - The stdio server never writes protocol noise to stdout.
 
 ::: warning Runtime boundary
-v1.0.5 ships the MCP server, native presets, remote server management, the
-schema lock, the SSRF guard, the bridge contract, and the refined management
-surface (two-tab add flow, raw config editor/system-open, Plugins/Skills tabs).
-The daemon's own agent tool loop still uses the native `fcode-tools` set:
-invoking external MCP servers from inside a provider turn is not part of this
-release. Connectors therefore feed MCP clients (editors, other agents) and the
-management panels. See `docs/ROADMAP.md`.
+v1.0.6 ships the MCP server, native presets, the schema lock, the SSRF guard,
+the bridge contract, the per-session external MCP client over stdio,
+Streamable HTTP, and HTTP+SSE, and vertical MCP bridges that inherit the
+canonical session workspace `cwd`. External MCP tools are namespaced
+`mcp__<server>__<tool>`, bounded by per-server timeouts, and torn down when the
+session ends. See `docs/ROADMAP.md`.
 :::
 
 ## Raw config editing

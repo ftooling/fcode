@@ -6,7 +6,7 @@ and SSE to the daemon: it never owns a second history.
 
 ## `fcode --help`
 
-Verbatim output of `fcode --help` on v1.0.5:
+Verbatim output of `fcode --help` on v1.0.6:
 
 ```text
 fcode: native coding-agent harness
@@ -23,6 +23,7 @@ USAGE:
     fcode models                 Show the strict model allowlist
     fcode providers [COMMAND]    list, search, connect, local, keys, test, add, reload
     fcode sessions               List sessions
+    fcode notes <COMMAND>        list, add, delete, export per-session notes
     fcode memory <COMMAND>       remember, search, list, inspect, prune
     fcode automations <COMMAND>  list, plan, add, run, toggle, remove
     fcode schedule <COMMAND>     Alias for automations (add, list, remove, enable, disable)
@@ -57,7 +58,7 @@ SWARM OPTIONS:
 
 The default route comes from `FCODE_MODEL`, falling back to the first ready
 provider. `fcode --version` prints the version and baked short git commit SHA
-(`fcode 1.0.5 (commit abc1234)`).
+(`fcode 1.0.6 (commit abc1234)`).
 
 ## Headless runs
 

@@ -105,30 +105,19 @@ export default defineConfig({
     lineNumbers: true,
   },
   themeConfig: {
-    logo: '/fcode-mark-on-dark.svg',
+    logo: { light: '/fcode-mark-light.svg', dark: '/fcode-mark-on-dark.svg' },
     // The custom theme renders the stacked fcode / f*ckcode wordmark in the
     // top-left lockup; the title anchor links to /fcode/.
     siteTitle: false,
     siteTitleString: 'fcode · native coding-agent harness',
     nav: [
-      { text: 'ftooling.dev', link: rootSite },
       { text: 'Guide', link: '/getting-started' },
       { text: 'CLI & TUI', link: '/cli-tui' },
       { text: 'Desktop', link: '/desktop' },
       { text: 'Swarm', link: '/swarm' },
-      {
-        text: 'Reference',
-        items: [
-          { text: 'Providers & Models', link: '/providers' },
-          { text: 'Extensions', link: '/extensions' },
-          { text: 'Memory', link: '/memory' },
-          { text: 'Security', link: '/security' },
-          { text: 'Privacy', link: '/privacy' },
-          { text: 'Benchmarks', link: '/benchmarks' },
-          { text: 'Open Standards', link: '/standards' },
-        ],
-      },
-      { text: 'v1.0.6', link: 'https://github.com/ftooling/fcode/releases' },
+      { text: 'ftooling.dev', link: `${rootSite}/`, target: '_blank', rel: 'noopener noreferrer' },
+      { text: 'Blog', link: `${rootSite}/blog/`, target: '_blank', rel: 'noopener noreferrer' },
+      { text: 'v1.0.6', link: 'https://github.com/ftooling/fcode/releases', target: '_blank', rel: 'noopener noreferrer' },
     ],
     sidebar: {
       '/': [
@@ -194,10 +183,6 @@ export default defineConfig({
     sidebarMenuLabel: 'Menu',
     returnToTopLabel: 'Return to top',
     langMenuLabel: 'Change language',
-    externalLinkIcon: true,
-    footer: {
-      message: 'Native coding-agent harness · AGPL-3.0-or-later',
-      copyright: 'Copyright (C) 2026 Furkan Köykıran',
-    },
+    externalLinkIcon: false,
   },
 })

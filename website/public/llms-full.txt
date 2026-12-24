@@ -373,25 +373,25 @@ independent; environment overrides block egress; `fcode bug-report` and Desktop
 Report a Bug generate a PII-scrubbed draft for review. Contact:
 hello@ftooling.dev; security vulnerabilities follow SECURITY.md.
 
-## Benchmarks (v1.0.5 CI evidence)
+## Benchmarks (v1.0.6 CI evidence)
 
 Measured on GitHub-hosted ubuntu-latest and windows-latest runners in one CI job:
-run https://github.com/ftooling/fcode/actions/runs/51123349979. Raw evidence:
-benchmarks/results.json and benchmarks/harness-bench-v1.0.5.json.
+run https://github.com/ftooling/fcode/actions/runs/51396888809. Raw evidence:
+benchmarks/results.json and benchmarks/harness-bench-v1.0.6.json.
 
-Selected v1.0.5 numbers:
+Selected v1.0.6 numbers:
 
-- fcode warm `--version`: 1.29 ms Ubuntu, 15.69 ms Windows
-- fcode peak RSS: 4.2 MiB
+- fcode warm `--version`: 1.27 ms Ubuntu, 30.92 ms Windows
+- fcode peak RSS: 4.1 MiB
 - fcode cold `--version`: 1.33 ms Ubuntu
-- daemon idle RSS: 14.7 MiB; 10 sessions: 15.2 MiB (Ubuntu)
-- hash read 20k lines: 2.14 ms Ubuntu, 1.54 ms Windows
-- 200 atomic LINE#HASH edits: 4.51 ms Ubuntu, 6.08 ms Windows
-- hash edit throughput: 44,373 edits/s Ubuntu, 32,881 edits/s Windows
-- in-process MCP dispatch median: 0.38 ms
-- SQLite WAL + sqlite-vec + FTS5 RRF (k=60) median: 2.75 ms
-- Hermes Harness-Bench: 7/7 (100.0%) in 5.32 ms
-- Ubuntu binary size: 26.0 MB; Windows binary: 19.5 MB
+- daemon idle RSS: 15.1 MiB; 10 sessions: 16.1 MiB (Ubuntu)
+- hash read 20k lines: 2.00 ms Ubuntu, 2.05 ms Windows
+- 200 atomic LINE#HASH edits: 4.32 ms Ubuntu, 6.61 ms Windows
+- hash edit throughput: 46,269 edits/s Ubuntu, 30,276 edits/s Windows
+- in-process MCP dispatch median: 0.42 ms
+- SQLite WAL + sqlite-vec + FTS5 RRF (k=60) median: 2.72 ms
+- Hermes Harness-Bench: 7/7 (100.0%) in 5.03 ms
+- Ubuntu binary size: 26.6 MB; Windows binary: 19.8 MB
 
 Method: isolated temporary HOME/USERPROFILE per job; warm startup 3 warmups and
 10 runs; cold startup 5 runs without warmup; Ubuntu uses hyperfine, Windows uses
@@ -413,7 +413,7 @@ ratatui 0.30.2, crossterm 0.29, axum 0.8.9, reqwest 0.12.28, tokio 1.54.2,
 utoipa 6.0.0, Tauri 2.13.1. Toolchain floor Rust 1.90.
 
 Explicitly not claimed: no Python/LiteLLM runtime, no Electron, no token-level
-streaming to clients in v1.0.5 (clients receive complete steps), no default OTLP
+streaming to clients in v1.0.6 (clients receive complete steps), no default OTLP
 export, no cross-machine journal sync.
 
 ## Harness bridges
@@ -421,7 +421,7 @@ export, no cross-machine journal sync.
 Harness bridges are optional stdio MCP servers that delegate bounded tasks to
 other coding harnesses while fcode retains workspace scope, journal, and
 approval boundaries. The bridge manifest contract and install path are
-operational in v1.0.5; agy-bridge (Antigravity), codex-bridge (Codex), and
+operational in v1.0.6; agy-bridge (Antigravity), codex-bridge (Codex), and
 claude-bridge (Claude Code) are planned and not bundled. Native presets are
 available now.
 
@@ -466,4 +466,7 @@ SECURITY.md, not a public issue. License: AGPL-3.0-or-later.
 - Per-session notes are stored in SQLite `session_notes` (schema v5, cascade delete), with CLI `fcode notes list|add|delete|export`, TUI `/note` and `/notes`, Desktop Inspector Notes, and Markdown transcript export.
 - Detached daemon turns survive client disconnect; `POST /api/v1/sessions/{id}/prompt` accepts `async: true`, `GET /api/v1/sessions/{id}/turn` reports status, and journal/SSE replay recovers results.
 - Workspace mutation locks serialize file writes/edits/deletes and mutating git commands per canonical git worktree root with bounded queueing, `workspace_lock_busy` errors, OS advisory locks released on SIGKILL, and startup sidecar cleanup (`GET /api/v1/workspace-locks`).
+- Vertical MCP bridges inherit the canonical session workspace `cwd`; panel sources require trust in approval-required sessions.
 - Windows Job Objects (`KILL_ON_JOB_CLOSE`) terminate external MCP and plugin child trees.
+- SignPath Foundation has approved fcode; test-signing CI is verified and active, and production Authenticode signing turns on once the HSM release certificate is issued.
+- Shipped v0.1.0 verticals: `ftooling/fsecurity`, `ftooling/fmath`, `ftooling/freverse` (Linux preview release assets with `SHA256SUMS.txt`; other platforms build from source), and `ftooling/vertical-template` (v0.1.0 source template release with no binary assets).

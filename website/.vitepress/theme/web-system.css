@@ -1,0 +1,52 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 Furkan Köykıran */
+
+/* ftooling Web System contract tokens.
+   Consumed by https://ftooling.dev and https://ftooling.dev/fcode/.
+   Contract documentation: docs/WEB_SYSTEM.md. */
+
+@import url("./tokens.css");
+
+:root {
+  /* Structural rhythm */
+  --ft-web-container: 1200px;
+  --ft-web-gutter: clamp(1rem, 3vw, 2rem);
+  --ft-web-header-h: 64px;
+  --ft-web-grid-size: 72px;
+  --ft-web-grid-offset: -1px;
+  --ft-web-section-pad: clamp(3.75rem, 7vw, 6.5rem);
+  --ft-web-hero-pad-y: clamp(3.5rem, 7vw, 6.5rem);
+  --ft-web-hero-pad-b: clamp(3.25rem, 6vw, 5.5rem);
+
+  /* Radii contract: chips 2px, controls 4px, terminal/showcase 6px, surfaces 8px */
+  --ft-web-radius-chip: 2px;
+  --ft-web-radius-control: 4px;
+  --ft-web-radius-panel: 6px;
+  --ft-web-radius-surface: 8px;
+
+  /* Grid mask: radial mask only, never a colored gradient fill */
+  --ft-web-grid-mask: radial-gradient(ellipse 72% 78% at 68% 42%, #000 0%, rgba(0, 0, 0, 0.55) 52%, transparent 100%);
+
+  /* Controls */
+  --ft-web-btn-pad-y: 0.8rem;
+  --ft-web-btn-pad-x: 1.15rem;
+  --ft-web-btn-font: 0.95rem;
+  --ft-web-touch-target: 44px;
+
+  /* Showcase */
+  --ft-web-showcase-radius: 6px;
+  --ft-web-showcase-term-font: 0.8125rem;
+  --ft-web-showcase-term-leading: 1.75;
+  --ft-web-showcase-step-gap: 0.9rem;
+  --ft-web-showcase-replay-ms: 900;
+
+  /* Motion */
+  --ft-web-motion-duration: 160ms;
+  --ft-web-motion-ease: cubic-bezier(0.2, 0, 0, 1);
+
+  /* Product accents scoped by data-product; defaults to Signal Red */
+  --ft-product: var(--ft-accent);
+  --ft-product-ink: var(--ft-accent-ink);
+  --ft-product-soft: var(--ft-accent-soft);
+  --ft-product-contrast: var(--ft-accent-contrast);
+}

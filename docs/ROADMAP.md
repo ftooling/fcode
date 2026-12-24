@@ -1,7 +1,28 @@
 # fcode Roadmap
 
-Status: v1.0.5 shipped. The milestones below are future work; none of them exist
+Status: v1.0.6 shipped. The milestones below are future work; none of them exist
 today.
+
+---
+
+## v1.0.6: shipped
+
+- Vertical Pack manifest v2 (`[vertical]`, `[[modes]]`, `[[ui_panels]]`) with
+  strict validation, bounded schema_version=1 declarative panels, escaped host
+  rendering on Desktop and TUI, surgical accent theming, and per-session
+  activation across CLI, TUI, Desktop, and API.
+- Native per-session notes in SQLite (`session_notes`, schema v5): CLI
+  `fcode notes list|add|delete|export`, TUI `/note` and `/notes`, Desktop
+  Inspector Notes, and transcript export integration.
+- Detached daemon turns surviving client disconnects with `async: true`
+  acknowledgement, turn status endpoint, journal/SSE replay, and detached
+  Desktop daemon launch.
+- Canonical repository mutation locks with bounded queueing, structured
+  `workspace_lock_busy` errors, SIGKILL-safe advisory release, and Windows Job
+  Object child-tree teardown for external MCP and plugin processes.
+- Vertical MCP bridges inherit the canonical session workspace `cwd`;
+  SignPath Foundation test-signing CI is active pending the HSM release
+  certificate.
 
 ---
 

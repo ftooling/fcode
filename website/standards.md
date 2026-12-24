@@ -10,17 +10,17 @@ source.
 | Standard | Status | Where |
 |---|---|---|
 | Cordis plugin DI | Capability-manifest plugin container; only declared, granted capabilities are injected and undeclared access fails closed | `crates/fcode-plugin` |
-| Hermes Harness-Bench | `7/7 (100.0%)` in the verified v1.0.5 run | `crates/fcode-bench`, `benchmarks/harness-bench-v1.0.5.json` |
+| Hermes Harness-Bench | `7/7 (100.0%)` in the verified v1.0.6 run | `crates/fcode-bench`, `benchmarks/harness-bench-v1.0.6.json` |
 | OpenTelemetry GenAI | Local SQLite `TelemetryStore` with `/usage`; OTLP export opt-in and off by default; secrets redacted | `crates/fcode-core/src/telemetry.rs` |
 | `jiff` | 1.x for all date/time work; `chrono` banned by `deny.toml` | `Cargo.lock`, `deny.toml` |
 
-The v1.0.5 run is recorded in `benchmarks/results.json` and
-`benchmarks/harness-bench-v1.0.5.json`; numbers and methodology live on the
+The v1.0.6 run is recorded in `benchmarks/results.json` and
+`benchmarks/harness-bench-v1.0.6.json`; numbers and methodology live on the
 [Benchmarks](./benchmarks.md) page.
 
 ## Protocol surfaces
 
-| Protocol | Version in v1.0.5 | Entry point |
+| Protocol | Version in v1.0.6 | Entry point |
 |---|---|---|
 | **MCP** (Model Context Protocol) | negotiated by `rmcp` 3.14.0; supports `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28` | `fcode mcp serve`, `fcode mcp <COMMAND>` |
 | **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.9.0; `--protocol 1` and `--protocol 2` | `fcode acp --protocol 1\|2` |
@@ -53,7 +53,7 @@ What the server exposes:
 - The stdio transport writes protocol frames only: no log noise on stdout.
 
 ::: warning Server and validated client
-v1.0.5 ships the MCP **server** over stdio and a real external MCP **client**
+v1.0.6 ships the MCP **server** over stdio and a real external MCP **client**
 with stdio, Streamable HTTP, and SSE transports. Sessions connect static
 `mcp.json` servers plus host-injected per-session `mcp_servers`; tools are
 namespaced `mcp__<server>__<tool>`. Stdio servers require `trust_mcp=true` or
@@ -161,7 +161,7 @@ edition 2024).
 - **No Python and no LiteLLM** anywhere in the runtime dependency tree.
 - **No Electron**; the desktop is Tauri v2 with the system webview.
 - **No token-level streaming to clients.** The protocol carries assistant
-  deltas, but the engine does not emit them in v1.0.5: clients receive
+  deltas, but the engine does not emit them in v1.0.6: clients receive
   complete steps. We do not advertise partial-delta rendering.
 - **No default OTLP export**: telemetry is local SQLite unless opt-in OTLP
   export is explicitly configured (see above).

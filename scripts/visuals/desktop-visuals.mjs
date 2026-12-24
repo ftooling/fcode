@@ -60,6 +60,9 @@ async function screenshot(page, name) {
   if (/\bAMD\b|EPYC|Ryzen|Radeon/i.test(body) || homeLeak.test(body)) {
     throw new Error(`personal/local leak detected in ${name}`);
   }
+  if (/\bv?1\.0\.5\b/.test(body)) {
+    throw new Error(`stale v1.0.5 version badge detected in ${name}`);
+  }
   return { name, bytes: size };
 }
 
@@ -120,6 +123,31 @@ try {
   await page.waitForFunction(() => document.querySelector("#app")?.classList.contains("inspector-open"), null, { timeout: 5000 });
   await page.waitForTimeout(500);
   results.push(await screenshot(page, "desktop-swarm.png"));
+
+  // v1.0.6 vertical pack: declarative panels in topbar, sidebar, workbench,
+  // and the inspector tab, all rendered from the neutral acme-release fixture.
+  await page.goto(url, { waitUntil: "networkidle" });
+  await page.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
+  await page.locator("#vertical-badge").waitFor({ state: "visible", timeout: 15_000 });
+  await page.waitForFunction(() => document.querySelector("#vertical-badge")?.textContent?.includes("ACME Release"), null, { timeout: 10_000 });
+  await page.locator("#vertical-sidebar [data-vertical-panel='acme_release_details']").waitFor({ state: "visible", timeout: 10_000 });
+  await page.locator("#vertical-workbench [data-vertical-panel='acme_release_table'] .vertical-table tbody tr").first().waitFor({ state: "visible", timeout: 10_000 });
+  await page.locator("#vertical-topbar-panels [data-vertical-panel='acme_release_badge']").waitFor({ state: "visible", timeout: 10_000 });
+  await page.click("#inspector-toggle");
+  await page.waitForFunction(() => document.querySelector("#app")?.classList.contains("inspector-open"), null, { timeout: 5000 });
+  const verticalTab = page.locator("#inspector-tabs [data-vertical-inspector-tab]");
+  await verticalTab.waitFor({ state: "visible", timeout: 10_000 });
+  await verticalTab.click();
+  await page.locator("#inspector-body [data-vertical-panel='acme_release_status'] .vertical-ledger-row").first().waitFor({ state: "visible", timeout: 10_000 });
+  await page.waitForTimeout(500);
+  results.push(await screenshot(page, "desktop-verticals.png"));
+
+  // v1.0.6 session notes: Inspector Notes tab with real SQLite-backed shape.
+  await page.locator("#inspector-tabs [data-panel='notes']").click();
+  await page.locator("#inspector-body .note-item").first().waitFor({ state: "visible", timeout: 10_000 });
+  await page.waitForFunction(() => document.querySelectorAll("#inspector-body .note-item").length >= 2, null, { timeout: 10_000 });
+  await page.waitForTimeout(400);
+  results.push(await screenshot(page, "desktop-notes.png"));
 
   process.stdout.write(`${JSON.stringify({ ok: true, outDir, screenshots: results }, null, 2)}\n`);
 } finally {

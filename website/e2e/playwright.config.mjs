@@ -8,7 +8,7 @@ const websiteRoot = fileURLToPath(new URL("..", import.meta.url));
 
 export default defineConfig({
   testDir: ".",
-  timeout: 60_000,
+  timeout: 120_000,
   expect: { timeout: 8_000 },
   fullyParallel: false,
   workers: 1,

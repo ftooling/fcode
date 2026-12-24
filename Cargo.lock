@@ -954,7 +954,7 @@ name = "fcode-provider"
 version = "1.0.6"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures",
  "jiff 1.1.1",
  "ring",

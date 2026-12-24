@@ -6,9 +6,9 @@ same CI job on GitHub-hosted standard runners, inside an isolated temporary
 were built/installed and measured together; unavailable tools are marked
 `N/A (not installed)` or `N/A (install failed)` and never guessed.
 
-This page publishes the recorded v1.0.5 run. Raw evidence: `benchmarks/results.json` (schema 1, release 1.0.5) and
-`benchmarks/harness-bench-v1.0.5.json`, from [run 51123349979](https://github.com/ftooling/fcode/actions/runs/51123349979)
-(commit `f720f8a`, 2026-12-22T17:35:56Z).
+This page publishes the recorded v1.0.6 run. Raw evidence: `benchmarks/results.json` (schema 1, release 1.0.6) and
+`benchmarks/harness-bench-v1.0.6.json`, from [run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809)
+(commit `e1b15f2`, 2026-12-23T17:46:35Z).
 
 ## Runners
 
@@ -18,7 +18,7 @@ This page publishes the recorded v1.0.5 run. Raw evidence: `benchmarks/results.j
 | Platform | Linux x86_64 | Windows x64 |
 | Rust | `rustc 1.100.1 (20ddd0171 2026-11-25)` | `rustc 1.100.1 (20ddd0171 2026-11-25)` |
 | Timer | `hyperfine 2.0.0` | .NET `Stopwatch` |
-| Generated at | 2026-12-22T17:35:56Z | 2026-12-22T17:39:07Z |
+| Generated at | 2026-12-23T17:46:35Z | 2026-12-23T17:54:00Z |
 
 Reproduce:
 
@@ -41,43 +41,43 @@ package could not be measured on that runner in this run.
 
 | Tool | Ubuntu `--version` | Ubuntu `--help` | Windows `--version` | Windows `--help` |
 |---|---:|---:|---:|---:|
-| `fcode` | 1.29 ms | 1.28 ms | 15.69 ms | 15.57 ms |
-| `opencode` | 107.24 ms | 106.43 ms | 111.40 ms | 112.55 ms |
-| `claude` | 11.70 ms | 40.23 ms | 31.37 ms | 73.09 ms |
-| `codex` | 41.83 ms | 41.94 ms | 82.84 ms | 82.87 ms |
-| `gemini` | 1647.17 ms | 1646.71 ms | 1524.46 ms | 1509.87 ms |
-| `aider` | 799.46 ms | 812.02 ms | 901.90 ms | 952.06 ms |
+| `fcode` | 1.27 ms | 1.26 ms | 30.92 ms | 31.04 ms |
+| `opencode` | 105.09 ms | 104.13 ms | 174.26 ms | 156.02 ms |
+| `claude` | 11.66 ms | 41.12 ms | 47.24 ms | 90.18 ms |
+| `codex` | 42.10 ms | 42.19 ms | 110.67 ms | 110.54 ms |
+| `gemini` | 1665.54 ms | 1711.92 ms | 2424.75 ms | 2438.70 ms |
+| `aider` | 823.50 ms | 843.24 ms | 1202.65 ms | 1244.53 ms |
 
 ### Peak RSS for the `--version` probe (Windows sampled working set)
 
 | Tool | Ubuntu `--version` peak RSS | Windows `--version` peak RSS |
 |---|---:|---:|
-| `fcode` | 4.2 MiB | 2.3 MiB |
-| `opencode` | 89.1 MiB | 77.8 MiB |
-| `claude` | 40.7 MiB | 8.1 MiB |
-| `codex` | 49.7 MiB | 35.0 MiB |
-| `gemini` | 213.7 MiB | 128.9 MiB |
-| `aider` | 75.9 MiB | 86.1 MiB |
+| `fcode` | 4.1 MiB | 2.3 MiB |
+| `opencode` | 89.1 MiB | 78.1 MiB |
+| `claude` | 40.8 MiB | 16.6 MiB |
+| `codex` | 49.7 MiB | 32.2 MiB |
+| `gemini` | 213.6 MiB | 126.2 MiB |
+| `aider` | 75.8 MiB | 86.2 MiB |
 
 ### Cold startup (no warmup, 5 runs; `--version` / `--help` median)
 
 | Tool | Ubuntu `--version` | Ubuntu `--help` | Windows `--version` | Windows `--help` |
 |---|---:|---:|---:|---:|
-| `fcode` | 1.33 ms | 1.29 ms | 15.46 ms | 15.65 ms |
-| `opencode` | 99.60 ms | 104.91 ms | 109.61 ms | 112.26 ms |
-| `claude` | 11.71 ms | 42.93 ms | 30.66 ms | 68.38 ms |
-| `codex` | 41.83 ms | 41.59 ms | 79.48 ms | 89.60 ms |
-| `gemini` | 1676.78 ms | 1663.46 ms | 1537.37 ms | 1500.08 ms |
-| `aider` | 829.89 ms | 812.51 ms | 851.24 ms | 935.96 ms |
+| `fcode` | 1.33 ms | 1.31 ms | 30.38 ms | 31.26 ms |
+| `opencode` | 103.21 ms | 105.94 ms | 155.01 ms | 156.41 ms |
+| `claude` | 11.46 ms | 41.15 ms | 47.28 ms | 88.64 ms |
+| `codex` | 42.40 ms | 43.39 ms | 103.09 ms | 107.96 ms |
+| `gemini` | 1661.34 ms | 1680.12 ms | 2433.10 ms | 2435.51 ms |
+| `aider` | 838.40 ms | 842.56 ms | 1198.65 ms | 1220.17 ms |
 
 ### Installed footprint (binary / package)
 
 | Tool | Version (Ubuntu) | Ubuntu binary | Ubuntu package | Version (Windows) | Windows binary | Windows package |
 |---|---|---:|---:|---|---:|---:|
-| `fcode` | 1.0.5 | 26.0 MB | 26.0 MB | 1.0.5 | 19.5 MB | 19.5 MB |
+| `fcode` | 1.0.6 | 26.6 MB | 26.6 MB | 1.0.6 | 19.8 MB | 19.8 MB |
 | `opencode` | opencode v2.6.4 | 270.5 MB | 270.5 MB | opencode v2.6.4 | 272.6 MB | 272.6 MB |
-| `claude` | 2.1.355 (Claude Code) | 326.4 MB | 326.6 MB | 2.1.355 (Claude Code) | 328.4 MB | 657.1 MB |
-| `codex` | codex-cli 0.179.0 | 0.0 MB | 432.9 MB | codex-cli 0.179.0 | 0.0 MB | 508.9 MB |
+| `claude` | 2.1.357 (Claude Code) | 326.4 MB | 326.7 MB | 2.1.357 (Claude Code) | 328.5 MB | 657.2 MB |
+| `codex` | codex-cli 0.180.0 | 0.0 MB | 436.4 MB | codex-cli 0.180.0 | 0.0 MB | 515.2 MB |
 | `gemini` | 0.74.1 | 0.0 MB | 126.1 MB | 0.74.1 | 0.0 MB | 135.4 MB |
 | `aider` | aider 0.86.2 | 0.0 MB | 649.2 MB | aider 0.86.2 | 0.1 MB | 607.8 MB |
 
@@ -89,23 +89,23 @@ MCP uses 500 in-process `DuplexStream` calls.
 
 | Metric | Ubuntu runner | Windows runner |
 |---|---:|---:|
-| Daemon RSS, idle | 14.7 MiB | N/A |
-| Daemon RSS, 10 sessions | 15.2 MiB | N/A |
-| Hash read, 20k lines | 2.14 ms | 1.54 ms |
-| 200 atomic LINE#HASH edits | 4.51 ms | 6.08 ms |
-| Hash edit throughput | 44,373 edits/s | 32,881 edits/s |
-| Repository search median | 34.45 ms | 1.34 ms |
-| In-process MCP dispatch median | 0.38 ms | N/A |
-| SQLite WAL + sqlite-vec + FTS5 RRF (`k=60`) median | 2.75 ms | N/A |
-| Hermes Harness-Bench | 7/7 (100.0%) in 5.32 ms | N/A |
+| Daemon RSS, idle | 15.1 MiB | N/A |
+| Daemon RSS, 10 sessions | 16.1 MiB | N/A |
+| Hash read, 20k lines | 2.00 ms | 2.05 ms |
+| 200 atomic LINE#HASH edits | 4.32 ms | 6.61 ms |
+| Hash edit throughput | 46,269 edits/s | 30,276 edits/s |
+| Repository search median | 38.90 ms | 1.75 ms |
+| In-process MCP dispatch median | 0.42 ms | N/A |
+| SQLite WAL + sqlite-vec + FTS5 RRF (`k=60`) median | 2.72 ms | N/A |
+| Hermes Harness-Bench | 7/7 (100.0%) in 5.03 ms | N/A |
 
-Raw evidence: `benchmarks/harness-bench-v1.0.5.json`.
+Raw evidence: `benchmarks/harness-bench-v1.0.6.json`.
 
 ## Architecture and feature comparison
 
 Each tool below solved part of the workflow well. This table compares runtime
 architecture and shipped capabilities, checked against upstream documentation on
-2026-12-22:
+2026-12-23:
 
 | Tool | Runtime | Surfaces | Provider routing | Edit model | Multi-agent / worktrees | Memory / MCP / ACP |
 |---|---|---|---|---|---|---|

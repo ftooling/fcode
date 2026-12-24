@@ -190,6 +190,6 @@ conflicts (`!! conflict on <path>`) and per-agent results.
   see.
 - The critic fallback is a different route, not necessarily a different model
   family.
-- The conflict bus is in-process and per-run; one daemon per journal in v1.0.5.
+- The conflict bus is in-process and per-run; one daemon per journal.
 
 See [Providers & Models](./providers.md) for the routes involved.
