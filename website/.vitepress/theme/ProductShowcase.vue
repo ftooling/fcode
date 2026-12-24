@@ -145,7 +145,7 @@ onBeforeUnmount(() => {
           class="showcase-tab"
           :class="{ 'is-active': tab.id === activeTab.id }"
           :aria-selected="tab.id === activeTab.id ? 'true' : 'false'"
-          :aria-controls="`showcase-panel-${tab.id}`"
+          :aria-controls="tab.id === activeTab.id ? `showcase-panel-${tab.id}` : undefined"
           :tabindex="tab.id === activeTab.id ? 0 : -1"
           :data-showcase-tab="tab.id"
           @click="selectTab(tab.id)"
@@ -159,7 +159,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="showcase-action showcase-replay"
-          :aria-label="copy.replayAria"
+          :aria-label="replaying ? copy.replaying : copy.replay"
           :aria-busy="replaying ? 'true' : 'false'"
           @click="replay"
         >
@@ -170,7 +170,7 @@ onBeforeUnmount(() => {
           type="button"
           class="showcase-action showcase-copy"
           :class="{ 'is-copied': copiedKey === 'all' }"
-          :aria-label="`${copy.copyAriaPrefix} ${activeTab.label}`"
+          :aria-label="`${copiedKey === 'all' ? copy.copied : copy.copy} ${activeTab.label}`"
           @click="copyActiveCommands"
         >
           <svg v-if="copiedKey === 'all'" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
@@ -264,7 +264,7 @@ onBeforeUnmount(() => {
     </div>
 
     <span class="sr-only" role="status" aria-live="polite">
-      {{ copiedKey ? copy.copied : replaying ? copy.replaying : '' }}
+      {{ copiedKey === 'all' ? `${copy.copied} ${activeTab.label}` : copiedKey ? copy.copied : replaying ? copy.replaying : '' }}
     </span>
   </figure>
 </template>

@@ -269,7 +269,7 @@ function buildPageHead(relativePath: string, title: string | undefined, descript
     ['meta', { name: 'twitter:description', content: pageDescription }],
     ['meta', { name: 'twitter:image', content: ogImage }],
     ['meta', { name: 'twitter:image:alt', content: meta.homeTitle }],
-    ['script', { type: 'application/ld+json' }, JSON.stringify(structuredData(locale))],
+    ['script', { type: 'application/ld+json' }, JSON.stringify(structuredData(locale)).replace(/</g, '\\u003c')],
   ]
   if (isTr) {
     head.push([

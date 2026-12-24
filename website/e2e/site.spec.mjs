@@ -738,7 +738,7 @@ test("EN and TR locale switcher persists ftooling-locale, maps routes, and never
   await expect(page.locator("[data-showcase] [role='tab']").nth(3)).toContainText("Dikey Paketler");
   await expect(page.locator("[data-ecosystem] .ecosystem-label")).toHaveText("Üzerine kurulu ve birlikte çalıştığı");
   await expectNoOverflow(page, "tr home desktop");
-  await page.locator(".site-header .lang-switch a[data-locale-switch='en']").click();
+  await page.locator(".site-header .header-controls .lang-switch a[data-locale-switch='en']").click();
   await expect(page).toHaveURL(`${SITE_ORIGIN}/fcode/`);
   await expect(page.locator("html")).toHaveAttribute("lang", "en-US");
   await expect.poll(() => page.evaluate(() => localStorage.getItem("ftooling-locale"))).toBe("en");

@@ -8,6 +8,12 @@ on:
       - "scripts/check-site-sitemap.mjs"
       - "scripts/check-site-i18n-seo.mjs"
       - ".github/workflows/docs.yml"
+  pull_request:
+    paths:
+      - "website/**"
+      - "scripts/check-site-sitemap.mjs"
+      - "scripts/check-site-i18n-seo.mjs"
+      - ".github/workflows/docs.yml"
   workflow_dispatch:
 
 permissions: {}
@@ -63,6 +69,7 @@ jobs:
 
   deploy:
     name: Deploy
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10

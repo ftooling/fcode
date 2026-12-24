@@ -97,4 +97,4 @@ export const SHARED_UI: Record<
 }
 
 /** Inlined before hydration so the shared ftooling-locale key tracks the URL. */
-export const LOCALE_MEMORY_SCRIPT = `(function(){try{var k='ftooling-locale',p=location.pathname;if(p==='/fcode/tr'||p.indexOf('/fcode/tr/')===0){localStorage.setItem(k,'tr');}else if(p.indexOf('/fcode/')===0){localStorage.setItem(k,'en');}}catch(e){}})();`
+export const LOCALE_MEMORY_SCRIPT = `(function(){try{var k='ftooling-locale',p=location.pathname;if(p==='/tr'||p.indexOf('/tr/')===0||p==='/fcode/tr'||p.indexOf('/fcode/tr/')===0){localStorage.setItem(k,'tr');}else if(p==='/'||p.indexOf('/blog/')===0||p.indexOf('/fcode/')===0){localStorage.setItem(k,'en');}}catch(e){}})();`

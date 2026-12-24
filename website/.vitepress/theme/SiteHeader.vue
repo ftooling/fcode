@@ -2,7 +2,7 @@
 <!-- Copyright (C) 2026 Furkan Köykıran -->
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useData, withBase } from 'vitepress'
 import BrandWordmark from './BrandWordmark.vue'
 import LocaleSwitcher from './LocaleSwitcher.vue'
@@ -26,6 +26,7 @@ const ui = computed(() => SHARED_UI[resolvedLocale.value])
 const menuOpen = ref(false)
 const theme = ref<'dark' | 'light'>('dark')
 const menuButton = ref<HTMLButtonElement | null>(null)
+const mobilePanel = ref<HTMLElement | null>(null)
 
 const homeHref = computed(() => withBase(docsRoute(resolvedLocale.value)))
 const portalHref = computed(() => portalUrl(resolvedLocale.value))
@@ -35,6 +36,24 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && menuOpen.value) {
     closeMenu()
     menuButton.value?.focus()
+    return
+  }
+  if (event.key !== 'Tab' || !menuOpen.value) return
+  const links = mobilePanel.value
+    ? [...mobilePanel.value.querySelectorAll<HTMLAnchorElement>('a[href]')]
+    : []
+  if (links.length === 0) return
+  const first = links[0]
+  const last = links[links.length - 1]
+  const active = document.activeElement
+  if (event.shiftKey) {
+    if (active === first || active === menuButton.value) {
+      event.preventDefault()
+      ;(active === menuButton.value ? last : menuButton.value)?.focus()
+    }
+  } else if (active === last || active === menuButton.value) {
+    event.preventDefault()
+    ;(active === last ? menuButton.value : first)?.focus()
   }
 }
 
@@ -58,8 +77,12 @@ function toggleTheme(): void {
   }
 }
 
-watch(menuOpen, (open) => {
+watch(menuOpen, async (open) => {
   if (typeof document !== 'undefined') document.body.classList.toggle('menu-open', open)
+  if (open) {
+    await nextTick()
+    mobilePanel.value?.querySelector<HTMLElement>('a[href],button')?.focus()
+  }
 })
 
 watch(resolvedLocale, () => {
@@ -81,11 +104,11 @@ onBeforeUnmount(() => {
   <header class="site-header" :data-locale="resolvedLocale">
     <div class="ft-container header-inner">
       <div class="brand-lockup">
-        <a class="brand-mark-link" :href="homeHref" :aria-label="ui.homeLabel">
-          <img class="brand-mark mark-on-dark" :src="withBase('/fcode-mark-on-dark.svg')" width="30" height="30" alt="" decoding="async" />
-          <img class="brand-mark mark-on-light" :src="withBase('/fcode-mark-light.svg')" width="30" height="30" alt="" decoding="async" />
-        </a>
         <a class="brand-home" :href="homeHref" :aria-label="ui.homeLabel">
+          <span class="brand-mark-link" aria-hidden="true">
+            <img class="brand-mark mark-on-dark" :src="withBase('/fcode-mark-on-dark.svg')" width="30" height="30" alt="" decoding="async" />
+            <img class="brand-mark mark-on-light" :src="withBase('/fcode-mark-light.svg')" width="30" height="30" alt="" decoding="async" />
+          </span>
           <BrandWordmark formal="fcode" playful="f*ckcode" />
         </a>
       </div>
@@ -133,7 +156,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="menuOpen" id="mobile-nav-panel" class="mobile-panel">
+    <div v-show="menuOpen" id="mobile-nav-panel" ref="mobilePanel" class="mobile-panel">
       <nav class="ft-container mobile-nav" :aria-label="ui.mobileNavLabel">
         <a
           v-for="link in copy.navLinks"

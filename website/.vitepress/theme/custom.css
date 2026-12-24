@@ -285,7 +285,7 @@ body {
 
 .VPNavBarMenuLink {
   min-height: var(--ft-web-header-h);
-  padding: 0 0.725rem;
+  padding: 0 0.6rem;
   border-bottom: 1px solid transparent;
   font-size: 0.9rem;
   font-weight: 500;

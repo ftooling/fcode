@@ -38,7 +38,10 @@ const linkHref = computed(() => withBase(docsRoute(props.locale, props.card.link
 const ariaLabel = computed(() => props.previewAria.replace('{{name}}', props.card.name))
 
 function canAnimate(): boolean {
-  return typeof window !== 'undefined' && !reducedMotion.value && !saveData.value
+  if (typeof window === 'undefined' || reducedMotion.value) return false
+  const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
+  saveData.value = connection?.saveData === true
+  return !saveData.value
 }
 
 function stopFrameTimer(): void {
@@ -148,7 +151,13 @@ onMounted(() => {
   reducedMotion.value = motionQuery?.matches === true
   onMotionChange = () => {
     reducedMotion.value = motionQuery?.matches === true
-    if (reducedMotion.value) deactivate()
+    if (reducedMotion.value) {
+      deactivate()
+    } else if (active.value) {
+      resetPlayback()
+      active.value = false
+      activate()
+    }
   }
   motionQuery?.addEventListener('change', onMotionChange)
   const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
@@ -232,7 +241,7 @@ onBeforeUnmount(() => {
         />
       </template>
       <span class="surface-caption mono-label">
-        <span class="surface-caption-text">{{ captionLabel }}</span>
+        <span class="surface-caption-text" aria-live="polite">{{ captionLabel }}</span>
         <span v-if="frameCount > 1" class="surface-bars" aria-hidden="true">
           <span
             v-for="(frame, index) in card.frames"

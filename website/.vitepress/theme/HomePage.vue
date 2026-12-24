@@ -26,6 +26,9 @@ const installRows = computed(() => [
 ])
 
 const copiedId = ref('')
+const copiedLabel = computed(
+  () => installRows.value.find((row) => row.id === copiedId.value)?.label ?? '',
+)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 
 function docsHref(path: string): string {
@@ -55,7 +58,7 @@ onBeforeUnmount(() => {
     <a class="skip-link" href="#main-content">{{ ui.skip }}</a>
     <SiteHeader :locale="locale" />
 
-    <main id="main-content">
+    <main id="main-content" tabindex="-1">
       <section class="hero" aria-labelledby="hero-title">
         <div class="ft-container hero-grid">
           <div class="hero-copy">
@@ -157,7 +160,7 @@ onBeforeUnmount(() => {
             <div v-for="row in installRows" :key="row.id" class="install-row">
               <span class="mono-label">{{ row.label }}</span>
               <code class="install-command">{{ row.command }}</code>
-              <button type="button" class="copy-control" :class="{ 'is-copied': copiedId === row.id }" :aria-label="`${copy.install.copyAriaPrefix} ${row.label}`" @click="copyCommand(row.id, row.command)">
+              <button type="button" class="copy-control" :class="{ 'is-copied': copiedId === row.id }" :aria-label="`${copiedId === row.id ? copy.install.copied : copy.install.copy} ${row.label}`" @click="copyCommand(row.id, row.command)">
                 {{ copiedId === row.id ? copy.install.copied : copy.install.copy }}
               </button>
             </div>
@@ -167,7 +170,7 @@ onBeforeUnmount(() => {
             <span class="note-sep">·</span>
             <a class="text-link" :href="docsHref('getting-started')">{{ copy.install.buildFromSource }}</a>
           </p>
-          <span class="sr-only" role="status" aria-live="polite">{{ copiedId ? copy.install.copied : '' }}</span>
+          <span class="sr-only" role="status" aria-live="polite">{{ copiedId ? `${copy.install.copied} ${copiedLabel}` : '' }}</span>
         </div>
       </section>
 
@@ -180,9 +183,10 @@ onBeforeUnmount(() => {
           </div>
           <div class="table-wrap">
             <table class="bench-table">
+              <caption class="sr-only">{{ copy.benchmarks.title }}</caption>
               <thead>
                 <tr>
-                  <th v-for="column in copy.benchmarks.columns" :key="column">{{ column }}</th>
+                  <th v-for="column in copy.benchmarks.columns" :key="column" scope="col">{{ column }}</th>
                 </tr>
               </thead>
               <tbody>

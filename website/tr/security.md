@@ -7,7 +7,7 @@ Bu sayfa v1.0.6 kodunda var olan sınırları anlatır: arzu edilen kontrolleri 
 - **Roller:** bakımcılar kaynağın, sürüm iş akışının ve imzalama onaylarının sahibidir; GitHub Actions etiketli sürüm çıktılarını oluşturur; SignPath Foundation kod imzalamayı inceler ve onaylar.
 - **İş akışı:** `.github/workflows/release.yml`, sabitlenmiş action'larla, en az ayrıcalıklı izinlerle ve yayımlanmış `SHA256SUMS.txt` sağlama toplamlarıyla etiketli commit'lerde sürüm çıktıları oluşturur.
 - **Durum:** SignPath Foundation fcode'u [SignPath.io](https://signpath.io/) üzerinden ücretsiz kod imzalama için onayladı, sertifika [SignPath Foundation](https://signpath.org/) tarafından sağlanır. Test imzalama CI'ı (`.github/workflows/signpath-test.yml`, yalnızca `workflow_dispatch`) kendinden imzalı test sertifikasıyla etkindir. Üretim Authenticode imzalaması, SignPath HSM sürüm sertifikası verildiğinde ve `SIGNPATH_RELEASE_ENABLED` sürüm değişkeni etkinleştirildiğinde devreye girer. v1.0.6 sürüm çıktıları imzasızdır ve SHA-256 sağlama toplamlarıyla (`SHA256SUMS.txt`) doğrulanır.
-- **Gizlilik:** [https://ftooling.dev/fcode/privacy](https://ftooling.dev/fcode/privacy).
+- **Gizlilik:** [https://ftooling.dev/fcode/tr/privacy](https://ftooling.dev/fcode/tr/privacy).
 
 ## Güven sınırları
 

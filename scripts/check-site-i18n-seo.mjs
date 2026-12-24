@@ -7,14 +7,14 @@
 // switcher hrefs and aria-current, cross-site portal link targets, freshness,
 // image alt text, single h1, no em dashes, and token contrast ratios.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const dist = join(root, "website/.vitepress/dist");
 const site = "https://ftooling.dev/fcode";
-const pages = [
+const requiredRoutes = [
   "",
   "getting-started",
   "cli-tui",
@@ -31,6 +31,41 @@ const pages = [
   "privacy",
 ];
 const failures = [];
+const cargoVersion = (() => {
+  const match = /^version\s*=\s*"([^"]+)"/m.exec(readFileSync(join(root, "Cargo.toml"), "utf8"));
+  return match ? match[1] : null;
+})();
+if (!cargoVersion) fail("could not read workspace version from Cargo.toml");
+
+function discoverRoutes(locale) {
+  const prefix = locale === "tr" ? "tr/" : "";
+  const baseDir = locale === "tr" ? join(dist, "tr") : dist;
+  const routes = new Set();
+  if (!existsSync(baseDir)) return routes;
+  for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".html")) continue;
+    if (locale === "en" && entry.name === "404.html") continue;
+    const route = entry.name.replace(/\.html$/, "");
+    routes.add(route === "index" ? "" : route);
+  }
+  return [...routes].map((route) => ({ locale, route, prefix }));
+}
+
+const discovered = {
+  en: new Set(discoverRoutes("en").map((item) => item.route)),
+  tr: new Set(discoverRoutes("tr").map((item) => item.route)),
+};
+for (const route of requiredRoutes) {
+  if (!discovered.en.has(route)) fail(`missing built EN page '${route || "home"}'`);
+  if (!discovered.tr.has(route)) fail(`missing built TR page '${route || "home"}'`);
+}
+for (const route of discovered.en) {
+  if (!discovered.tr.has(route)) fail(`locale parity: TR missing for '${route || "home"}'`);
+}
+for (const route of discovered.tr) {
+  if (!discovered.en.has(route)) fail(`locale parity: EN missing for '${route || "home"}'`);
+}
+const pages = [...new Set([...discovered.en, ...discovered.tr])].sort((a, b) => a.localeCompare(b));
 
 function fail(message) {
   failures.push(message);
@@ -112,7 +147,7 @@ for (const locale of ["en", "tr"]) {
         fail(`${label}: hreflang ${hreflang} is ${JSON.stringify(links)}, expected ${expected}`);
       }
     }
-    const meta = (key, value) => {
+    const meta = (key) => {
       const tags = [...html.matchAll(/<meta\b[^>]*>/g)].map((m) => m[0]);
       const match = tags.find((tag) =>
         key.startsWith("og:") || key.startsWith("article:")
@@ -121,16 +156,16 @@ for (const locale of ["en", "tr"]) {
       );
       return match ? attr(match, "content") : null;
     };
-    if (meta("og:locale", "og:locale") !== ogLocale) {
-      fail(`${label}: og:locale is ${meta("og:locale", "og:locale")}, expected ${ogLocale}`);
+    if (meta("og:locale") !== ogLocale) {
+      fail(`${label}: og:locale is ${meta("og:locale")}, expected ${ogLocale}`);
     }
-    if (meta("og:locale:alternate", "og:locale:alternate") !== altOgLocale) {
+    if (meta("og:locale:alternate") !== altOgLocale) {
       fail(`${label}: og:locale:alternate is not ${altOgLocale}`);
     }
-    if (meta("og:url", "og:url") !== canonical) {
-      fail(`${label}: og:url is ${meta("og:url", "og:url")}, expected ${canonical}`);
+    if (meta("og:url") !== canonical) {
+      fail(`${label}: og:url is ${meta("og:url")}, expected ${canonical}`);
     }
-    if (!meta("twitter:card", "twitter:card") || !meta("og:title", "og:title") || !meta("og:description", "og:description")) {
+    if (!meta("twitter:card") || !meta("og:title") || !meta("og:description")) {
       fail(`${label}: incomplete Open Graph/Twitter metadata`);
     }
 
@@ -145,7 +180,7 @@ for (const locale of ["en", "tr"]) {
           const software = graph.find((node) => node["@type"] === "SoftwareApplication");
           const org = graph.find((node) => node["@type"] === "Organization");
           if (!software || !org) fail(`${label}: JSON-LD graph missing SoftwareApplication or Organization`);
-          if (software?.softwareVersion !== "1.0.6") fail(`${label}: JSON-LD softwareVersion is ${software?.softwareVersion}`);
+          if (software?.softwareVersion !== cargoVersion) fail(`${label}: JSON-LD softwareVersion is ${software?.softwareVersion}, expected ${cargoVersion}`);
           if (software?.url !== `${site}/`) fail(`${label}: JSON-LD SoftwareApplication url must stay canonical English`);
           if (!String(software?.downloadUrl ?? "").startsWith(`${site}/`)) fail(`${label}: JSON-LD downloadUrl must stay on English docs`);
         } catch (error) {
@@ -191,8 +226,9 @@ for (const locale of ["en", "tr"]) {
       fail(`${label}: cross-locale blog link leaked on page`);
     }
 
-    if (!html.includes("1.0.6")) {
-      fail(`${label}: missing current v1.0.6 marker`);
+    const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/)?.[1] ?? "";
+    if (!main.includes(cargoVersion ?? "")) {
+      fail(`${label}: main content is missing current version ${cargoVersion}`);
     }
     if (/\b1\.0\.5\b/.test(html)) {
       fail(`${label}: contains stale 1.0.5 marker`);
@@ -206,9 +242,9 @@ for (const locale of ["en", "tr"]) {
     if (images.some((tag) => !/\salt(?=[\s=>])/.test(tag))) {
       fail(`${label}: image without alt attribute`);
     }
-    const unnamedButtons = [...html.matchAll(/<button\b[^>]*>/g)].map((m) => m[0]).filter((tag) => {
-      const rest = html.slice(html.indexOf(tag) + tag.length);
-      const text = rest.slice(0, rest.indexOf("</button>")).replace(/<[^>]+>/g, "").trim();
+    const unnamedButtons = [...html.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g)].filter((match) => {
+      const tag = match[0].slice(0, match[0].indexOf(">"));
+      const text = match[1].replace(/<[^>]+>/g, "").trim();
       return text.length === 0 && !attr(tag, "aria-label") && !attr(tag, "title");
     });
     if (unnamedButtons.length > 0) {
