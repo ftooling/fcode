@@ -1929,7 +1929,7 @@ fn discover_child_projects(root: &Path, max_depth: usize, max_repos: usize) -> V
             let manifest = local_manifest(&path);
             if !manifest.is_empty()
                 && let Some(kind) = manifest_kind_name(&manifest)
-                && let Ok(canonical) = dunce::canonicalize(&path)
+                && let Ok(canonical) = fcode_tools::resolve_path(&path)
                 && canonical.starts_with(root)
                 && let Ok(relative) = canonical.strip_prefix(root)
             {

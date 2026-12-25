@@ -405,11 +405,7 @@ mod imp {
         }
         if let Ok(system_drive) = std::env::var("SystemDrive") {
             let trimmed = system_drive.trim();
-            if !trimmed.is_empty()
-                && !links
-                    .iter()
-                    .any(|link| link.ends_with(&format!("{trimmed}")))
-            {
+            if !trimmed.is_empty() && !links.iter().any(|link| link.ends_with(trimmed)) {
                 links.push(format!(r"\GLOBAL??\{trimmed}"));
             }
         }
