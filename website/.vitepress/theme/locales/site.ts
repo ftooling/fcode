@@ -47,7 +47,7 @@ export function siteChrome(locale: Locale): SiteChromeCopy {
           { label: 'Rehber', path: 'getting-started' },
           { label: 'CLI & TUI', path: 'cli-tui' },
           { label: 'Masaüstü', path: 'desktop' },
-          { label: 'Sürü', path: 'swarm' },
+          { label: 'Swarm', path: 'swarm' },
           { label: 'Kıyaslamalar', path: 'benchmarks' },
         ]
       : [
@@ -64,7 +64,7 @@ export function siteChrome(locale: Locale): SiteChromeCopy {
     releaseNote: isTr ? 'sürümü' : 'release',
     footer: {
       tagline: isTr
-        ? 'Yerel kodlama ajanı iskeleti. Ratatui terminali, Tauri v2 masaüstü uygulaması, CLI, MCP, ACP ve yerleşik /swarm arkasında tek olay kaynaklı Rust daemon.'
+        ? 'Yerel Rust kodlama ajanı. Ratatui TUI, Tauri v2 masaüstü uygulaması, CLI, MCP, ACP ve yerleşik /swarm tek olay kaynaklı daemon üzerinde çalışır.'
         : 'Native coding-agent harness. One event-sourced Rust daemon behind a Ratatui terminal, a Tauri v2 desktop app, a CLI, MCP, ACP, and built-in /swarm.',
       headings: isTr
         ? { docs: 'Dokümanlar', ecosystem: 'Ekosistem', project: 'Proje' }
@@ -74,8 +74,8 @@ export function siteChrome(locale: Locale): SiteChromeCopy {
             { label: 'Başlangıç', path: 'getting-started' },
             { label: 'CLI & TUI', path: 'cli-tui' },
             { label: 'Masaüstü Uygulaması', path: 'desktop' },
-            { label: 'Sürü', path: 'swarm' },
-            { label: 'Eklentiler', path: 'extensions' },
+            { label: 'Swarm', path: 'swarm' },
+            { label: 'Dikey Paketler', path: 'extensions' },
             { label: 'Kıyaslamalar', path: 'benchmarks' },
             { label: 'Açık Standartlar', path: 'standards' },
           ]
@@ -112,7 +112,7 @@ export function siteChrome(locale: Locale): SiteChromeCopy {
             { label: 'Contributing', path: 'contributing' },
           ],
       legal: isTr
-        ? 'Yerel kodlama ajanı iskeleti · AGPL-3.0-or-later'
+        ? 'Yerel Rust kodlama ajanı · AGPL-3.0-or-later'
         : 'Native coding-agent harness · AGPL-3.0-or-later',
       copyright: 'Copyright (C) 2026 Furkan Köykıran',
     },
@@ -165,6 +165,8 @@ export interface EcosystemLogo {
     | 'acp'
     | 'lean4'
     | 'z3'
+    | 'opentelemetry'
+    | 'actions'
     | 'github'
     | 'cloudflare'
     | 'signpath'
@@ -191,17 +193,17 @@ export interface EcosystemCopy {
 
 export const SURFACES: Record<Locale, SurfacesCopy> = {
   en: {
-    kicker: '01 / REAL SURFACES / HOVER TO PREVIEW',
+    kicker: '01 / REAL SURFACES',
     title: 'One daemon. Four surfaces. Real captures.',
-    lead: 'Rest on any frame for a crisp still from v1.0.6. Hover or focus to play the real capture or step through real product screens. No mockups, no stock art, no autoplay audio.',
-    hint: 'Hover or focus to preview. Reduced-motion and Save-Data keep the still.',
+    lead: 'Four surfaces of the same fcode daemon, captured from real builds. Hover or focus a card to preview. The TUI capture comes from the v1.0.7-rc.2 prerelease.',
+    hint: '',
     previewAria: 'Preview the {{name}} surface',
     cards: [
       {
         id: 'desktop',
         name: 'Desktop',
         role: 'Tauri v2 desktop app',
-        meta: 'Linux / macOS / Windows',
+        meta: 'macOS / Linux / Windows',
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         summary:
@@ -240,7 +242,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         summary:
-          'A full-screen Ratatui client over the same daemon loop. The capture plays only after you point at it.',
+          'A full-screen Ratatui client over the same daemon loop, streamed over HTTP and SSE.',
         kind: 'video',
         frames: [
           {
@@ -253,8 +255,8 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
           webm: '/demo/tui-welcome.webm',
           mp4: '/demo/tui-welcome.mp4',
           still: '/demo/card/tui-welcome.webp',
-          label: 'fcode Ratatui TUI welcome capture, 15 seconds',
-          alt: 'Recorded fcode Ratatui terminal UI welcome screen from v1.0.6.',
+          label: 'fcode Ratatui TUI welcome capture (v1.0.7-rc.2)',
+          alt: 'Recorded fcode Ratatui terminal UI welcome screen from v1.0.7-rc.2.',
         },
         linkLabel: 'Open fcode docs',
         linkPath: 'cli-tui',
@@ -263,7 +265,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         id: 'swarm',
         name: 'Swarm',
         role: 'Built-in /swarm',
-        meta: 'planner / critic / worktrees',
+        meta: 'planner · critic',
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         summary:
@@ -272,7 +274,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         frames: [
           {
             src: '/demo/card/swarm-mission.webp',
-            label: 'Mission Control',
+            label: 'Kontrol Paneli',
             alt: 'fcode desktop showing a native /swarm run with planner, critic, and worker status in Mission Control.',
           },
           {
@@ -288,7 +290,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         id: 'verticals',
         name: 'Verticals',
         role: 'Vertical Pack v2 panels',
-        meta: 'fsecurity / fmath / freverse',
+        meta: 'fsecurity · fmath',
         accentName: 'Signal Amber',
         accentHex: '#F59E0B',
         summary:
@@ -312,17 +314,17 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
     ],
   },
   tr: {
-    kicker: '01 / GERÇEK YÜZEYLER / ÖNİZLEMEK İÇİN ÜZERİNE GELİN',
+    kicker: '01 / GERÇEK YÜZEYLER',
     title: 'Tek daemon. Dört yüzey. Gerçek kayıtlar.',
-    lead: 'Herhangi bir karede v1.0.6 sürümünden keskin bir durağan görüntü sizi karşılar. Üzerine gelince ya da odaklanınca gerçek kayıt oynar veya gerçek ürün ekranları adım adım geçilir. Sahte arayüz yok, stok görsel yok, otomatik ses yok.',
-    hint: 'Önizlemek için üzerine gelin ya da odaklanın. Hareketi azaltma ve Save-Data ayarları durağan görüntüyü korur.',
+    lead: 'Aynı fcode daemon’ının dört yüzeyi, gerçek derlemelerden alınmıştır. Canlı kayıtları görmek için kartın üzerine gelin. TUI kaydı v1.0.7-rc.2 ön sürümündendir.',
+    hint: '',
     previewAria: '{{name}} yüzeyini önizle',
     cards: [
       {
         id: 'desktop',
         name: 'Desktop',
         role: 'Tauri v2 masaüstü uygulaması',
-        meta: 'Linux / macOS / Windows',
+        meta: 'macOS / Linux / Windows',
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         summary:
@@ -361,7 +363,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         summary:
-          'Aynı daemon döngüsü üzerinde tam ekran bir Ratatui istemcisi. Kayıt yalnızca siz işaret ettikten sonra oynar.',
+          'Aynı daemon döngüsü üzerinde tam ekran Ratatui istemcisi; HTTP ve SSE ile bağlanır.',
         kind: 'video',
         frames: [
           {
@@ -374,8 +376,8 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
           webm: '/demo/tui-welcome.webm',
           mp4: '/demo/tui-welcome.mp4',
           still: '/demo/card/tui-welcome.webp',
-          label: 'fcode Ratatui TUI karşılama kaydı, 15 saniye',
-          alt: 'fcode Ratatui terminal arayüzü karşılama ekranının v1.0.6 kaydı.',
+          label: 'fcode Ratatui TUI karşılama kaydı (v1.0.7-rc.2)',
+          alt: 'fcode Ratatui terminal arayüzü karşılama ekranının v1.0.7-rc.2 kaydı.',
         },
         linkLabel: 'fcode dokümanlarını aç',
         linkPath: 'cli-tui',
@@ -384,16 +386,16 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         id: 'swarm',
         name: 'Swarm',
         role: 'Yerleşik /swarm',
-        meta: 'planlayıcı / eleştirmen / worktree',
+        meta: 'planner · critic',
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         summary:
-          'Görev Kontrolü orkestratörü, planlayıcıyı, eleştirmeni, worktree çalışanlarını, mesajları ve dosya kilitlerini gösterir.',
+          'Kontrol Paneli orkestratörü, planlayıcıyı, eleştirmeni, worktree çalışanlarını, mesajları ve dosya kilitlerini gösterir.',
         kind: 'frames',
         frames: [
           {
             src: '/demo/card/swarm-mission.webp',
-            label: 'Görev Kontrolü',
+            label: 'Kontrol Paneli',
             alt: 'fcode masaüstü Görev Kontrolü içinde planlayıcı, eleştirmen ve çalışan durumlarıyla yerel /swarm koşusunu gösteriyor.',
           },
           {
@@ -409,11 +411,11 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         id: 'verticals',
         name: 'Verticals',
         role: 'Vertical Pack v2 panelleri',
-        meta: 'fsecurity / fmath / freverse',
+        meta: 'fsecurity · fmath',
         accentName: 'Signal Amber',
         accentHex: '#F59E0B',
         summary:
-          'Ana makinenin çizdiği bildirimsel paneller: üst çubuk durum defteri, kenar çubuğu, çalışma tezgahı tablosu ve denetçi.',
+          'Yerel paneller: üst durum çubuğu, oturum listesi, çalışma alanı ve denetçi.',
         kind: 'frames',
         frames: [
           {
@@ -423,7 +425,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
           },
           {
             src: '/demo/card/verticals-status.webp',
-            label: 'Sürüm Durumu yakın plan',
+            label: 'Sürüm durumu yakın plan',
             alt: 'fcode Release Status durum defteri panelinin testler, inceleme dizileri ve çalışma alanı kilitleriyle yakın planı.',
           },
         ],
@@ -437,7 +439,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
 export const ECOSYSTEM: Record<Locale, EcosystemCopy> = {
   en: {
     kicker: 'ECOSYSTEM',
-    label: 'Built on & works with',
+    label: 'Infrastructure and compatible standards',
     micro: 'Built on open standards and native Rust. Connects to 330+ model providers.',
     coreTitle: 'Core & standards',
     infraTitle: 'Infrastructure & code signing',
@@ -454,9 +456,11 @@ export const ECOSYSTEM: Record<Locale, EcosystemCopy> = {
       { id: 'acp', name: 'ACP' },
       { id: 'lean4', name: 'Lean 4' },
       { id: 'z3', name: 'Z3' },
+      { id: 'opentelemetry', name: 'OpenTelemetry' },
     ],
     infra: [
       { id: 'github', name: 'GitHub' },
+      { id: 'actions', name: 'GitHub Actions' },
       { id: 'cloudflare', name: 'Cloudflare' },
       { id: 'signpath', name: 'SignPath Foundation' },
     ],
@@ -469,7 +473,7 @@ export const ECOSYSTEM: Record<Locale, EcosystemCopy> = {
   },
   tr: {
     kicker: 'EKOSİSTEM',
-    label: 'Üzerine kurulu ve birlikte çalıştığı',
+    label: 'Altyapı ve uyumlu standartlar',
     micro: 'Açık standartlar ve yerel Rust üzerine kurulu. 330+ model sağlayıcısına bağlanır.',
     coreTitle: 'Çekirdek ve standartlar',
     infraTitle: 'Altyapı ve kod imzalama',
@@ -486,9 +490,11 @@ export const ECOSYSTEM: Record<Locale, EcosystemCopy> = {
       { id: 'acp', name: 'ACP' },
       { id: 'lean4', name: 'Lean 4' },
       { id: 'z3', name: 'Z3' },
+      { id: 'opentelemetry', name: 'OpenTelemetry' },
     ],
     infra: [
       { id: 'github', name: 'GitHub' },
+      { id: 'actions', name: 'GitHub Actions' },
       { id: 'cloudflare', name: 'Cloudflare' },
       { id: 'signpath', name: 'SignPath Foundation' },
     ],

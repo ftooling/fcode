@@ -479,3 +479,483 @@
     transform: none;
   }
 }
+
+/* Phase 3.5B high-craft hero, command explorer, surfaces, ecosystem strip */
+
+.hero-inner {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding-block: clamp(2.25rem, 4vw, 3.25rem) clamp(2.25rem, 4vw, 3rem);
+}
+
+.hero-inner .kicker {
+  margin-bottom: 1rem;
+}
+
+.hero-inner .hero-title {
+  max-width: 16ch;
+  margin-bottom: 1.1rem;
+  font-size: clamp(2.6rem, 5.4vw, 4.65rem);
+  line-height: 0.98;
+}
+
+.hero-inner .hero-title-accent {
+  display: inline;
+}
+
+.hero-inner .hero-lead {
+  max-width: 62ch;
+  margin-bottom: 1.6rem;
+  font-size: clamp(1.05rem, 1.35vw, 1.22rem);
+  line-height: 1.55;
+}
+
+.hero-inner .hero-actions {
+  margin-bottom: 1.35rem;
+}
+
+.hero-install {
+  width: min(100%, 780px);
+  margin-bottom: 1.35rem;
+  overflow: hidden;
+  border: 1px solid var(--ft-code-border);
+  border-radius: 6px;
+  background: var(--ft-code-bg);
+}
+
+.hero-install-tabs {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--ft-code-border);
+  background: var(--ft-bg-alt);
+}
+
+.hero-install-tab {
+  height: 34px;
+  padding: 0 0.85rem;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  font-family: var(--ft-font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ft-text-3);
+  cursor: pointer;
+}
+
+.hero-install-tab:hover {
+  color: var(--ft-text-1);
+}
+
+.hero-install-tab.is-active {
+  border-bottom-color: var(--ft-accent);
+  color: var(--ft-accent-ink);
+}
+
+.hero-install-tab:focus-visible,
+.hero-copy-btn:focus-visible {
+  outline: 2px solid var(--ft-focus);
+  outline-offset: -2px;
+}
+
+.hero-install-row {
+  display: flex;
+  align-items: stretch;
+}
+
+.hero-install-cmd {
+  flex: 1;
+  min-width: 0;
+  padding: 0.72rem 0.85rem;
+  overflow-x: auto;
+  font-family: var(--ft-font-mono);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--ft-text-1);
+  white-space: nowrap;
+  scrollbar-width: thin;
+}
+
+.hero-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex: none;
+  padding: 0 0.9rem;
+  border: 0;
+  border-left: 1px solid var(--ft-code-border);
+  background: transparent;
+  font-family: var(--ft-font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ft-text-2);
+  cursor: pointer;
+}
+
+.hero-copy-btn:hover,
+.hero-copy-btn.is-copied {
+  background: var(--ft-accent-soft);
+  color: var(--ft-accent-ink);
+}
+
+.hero-inner .hero-release-row {
+  max-width: 860px;
+  padding-top: 0;
+  border-top: 0;
+  gap: 0.5rem 1rem;
+}
+
+.hero-release-pre {
+  color: var(--ft-text-2);
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.4rem;
+  border: 1px solid var(--ft-border-strong);
+  border-radius: 2px;
+  font-family: var(--ft-font-mono);
+  font-size: 0.6rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ft-text-3);
+}
+
+.status-pill.is-stable {
+  border-color: var(--ft-accent);
+  color: var(--ft-accent-ink);
+}
+
+/* Dedicated 4-card hover showcase */
+
+.surfaces-section .surface-grid {
+  gap: 1rem;
+}
+
+.surface-top {
+  min-height: 46px;
+  padding: 0.7rem 0.8rem;
+}
+
+.surface-name {
+  font-size: 1.02rem;
+  white-space: nowrap;
+}
+
+.surface-meta {
+  font-size: 0.58rem;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+.surface-media {
+  aspect-ratio: 16 / 10;
+}
+
+.surface-caption {
+  padding: 0.42rem 0.62rem;
+}
+
+.surface-caption-text {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  line-height: 1.25;
+}
+
+.surface-role {
+  min-height: 1.1rem;
+  margin: 0.7rem 0.85rem 0;
+  white-space: nowrap;
+}
+
+.surface-summary {
+  margin: 0.3rem 0.85rem 0.75rem;
+  font-size: 0.82rem;
+}
+
+.surface-foot {
+  min-height: 44px;
+  flex-wrap: nowrap;
+  padding: 0.65rem 0.85rem;
+}
+
+.surface-link,
+.surface-accent {
+  white-space: nowrap;
+}
+
+/* Dedicated balanced 40/60 tabbed command explorer */
+
+.showcase {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  align-items: stretch;
+  max-width: none;
+}
+
+.showcase-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  min-width: 0;
+  padding: 0.75rem 0.9rem 0.95rem;
+  border-right: 1px solid var(--ft-code-border);
+  background: var(--ft-bg-alt);
+}
+
+.showcase-rail .showcase-tabs {
+  flex-wrap: wrap;
+  gap: 0.15rem;
+  overflow: visible;
+  padding-bottom: 0.55rem;
+  border-bottom: 1px solid var(--ft-code-border);
+}
+
+.showcase-context {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-width: 0;
+}
+
+.showcase-context .showcase-meta {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.4rem;
+}
+
+.showcase-context .showcase-name {
+  font-size: 1.1rem;
+}
+
+.showcase-context .showcase-role {
+  display: block;
+  margin: 0;
+  font-size: 0.78rem;
+}
+
+.showcase-context .showcase-summary {
+  font-size: 0.84rem;
+}
+
+.showcase-context .showcase-controls {
+  margin: 0.15rem 0 0;
+}
+
+.showcase-context .showcase-links {
+  margin-top: auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.85rem;
+}
+
+.showcase > .showcase-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 0.9rem 0.95rem 0.85rem;
+  background: var(--ft-code-bg);
+}
+
+.showcase > .showcase-panel .showcase-terminal {
+  flex: 1;
+  background: var(--ft-code-bg);
+}
+
+.showcase > .showcase-panel .showcase-term-body {
+  min-height: 270px;
+}
+
+.showcase-source {
+  max-width: none;
+  margin: 0;
+  font-size: 0.68rem;
+  line-height: 1.45;
+  color: var(--ft-text-3);
+}
+
+/* Monochrome ecosystem strip */
+
+.ecosystem-section .ecosystem {
+  margin-top: 0;
+}
+
+.ecosystem .ecosystem-head .kicker {
+  margin-bottom: 0;
+}
+
+.ecosystem-groups {
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1.1fr) minmax(0, 0.95fr);
+  gap: 1.5rem;
+}
+
+.ecosystem-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 0;
+  border-top: 1px solid var(--ft-border);
+  border-left: 1px solid var(--ft-border);
+}
+
+.ecosystem-item {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+  padding: 0.55rem 0.6rem;
+  border: 0;
+  border-right: 1px solid var(--ft-border);
+  border-bottom: 1px solid var(--ft-border);
+  border-radius: 0;
+  background: var(--ft-bg);
+  color: var(--ft-text-2);
+  font-size: 0.74rem;
+  line-height: 1.25;
+}
+
+.ecosystem-item .logo-mark {
+  width: 17px;
+  height: 17px;
+  color: var(--ft-text-1);
+}
+
+/* Benchmark table: highlight fcode row */
+
+.bench-table tr.is-fcode td {
+  background: var(--ft-accent-soft);
+}
+
+.bench-table tr.is-fcode td:first-child {
+  box-shadow: inset 2px 0 0 var(--ft-accent);
+}
+
+/* Turkish locale: never apply locale-sensitive CSS uppercase to ASCII brand/tech tokens */
+
+html[lang='tr'] .mono-label,
+html[lang='tr'] .kicker,
+html[lang='tr'] .terminal-meta,
+html[lang='tr'] .status-stamp,
+html[lang='tr'] .showcase-tab,
+html[lang='tr'] .hero-install-tab,
+html[lang='tr'] .hero-copy-btn,
+html[lang='tr'] .status-pill,
+html[lang='tr'] .release-chip,
+html[lang='tr'] .copy-control {
+  text-transform: none;
+}
+
+@media (max-width: 1040px) {
+  .showcase {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .showcase-rail {
+    border-right: 0;
+    border-bottom: 1px solid var(--ft-code-border);
+  }
+}
+
+@media (max-width: 760px) {
+  .hero-inner .hero-title {
+    max-width: none;
+    font-size: clamp(2.25rem, 10vw, 3.2rem);
+  }
+
+  .hero-install-row {
+    flex-wrap: wrap;
+  }
+
+  .hero-install-cmd {
+    flex-basis: 100%;
+    white-space: normal;
+    word-break: break-all;
+  }
+
+  .hero-copy-btn {
+    width: 100%;
+    justify-content: center;
+    padding: 0.55rem 0.9rem;
+    border-top: 1px solid var(--ft-code-border);
+    border-left: 0;
+  }
+
+  .ecosystem-groups {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-install-tab,
+  .hero-copy-btn {
+    transition: none;
+  }
+}
+
+/* Final hero fold and surface alignment refinements */
+.hero-inner {
+  padding-block: clamp(1.75rem, 3.2vw, 2.75rem) clamp(1.5rem, 2.8vw, 2.25rem);
+}
+
+.hero-inner .hero-title {
+  max-width: none;
+  font-size: clamp(2.4rem, 4.9vw, 4.25rem);
+  margin-bottom: 1rem;
+}
+
+.hero-inner .hero-lead {
+  margin-bottom: 1.35rem;
+}
+
+.hero-inner .hero-actions {
+  margin-bottom: 1.1rem;
+}
+
+.hero-install {
+  margin-bottom: 1.1rem;
+}
+
+.surfaces-section {
+  padding-top: clamp(1.25rem, 2.5vw, 2rem);
+}
+
+.surfaces-section .section-head {
+  margin-bottom: 1.15rem;
+}
+
+.surfaces-section .section-title {
+  margin-bottom: 0.6rem;
+  font-size: clamp(1.7rem, 2.8vw, 2.35rem);
+}
+
+.surfaces-section .section-lead {
+  font-size: 0.98rem;
+}
+
+html[lang^='tr'] .mono-label,
+html[lang^='tr'] .kicker,
+html[lang^='tr'] .terminal-meta,
+html[lang^='tr'] .status-stamp,
+html[lang^='tr'] .showcase-tab,
+html[lang^='tr'] .hero-install-tab,
+html[lang^='tr'] .hero-copy-btn,
+html[lang^='tr'] .status-pill,
+html[lang^='tr'] .release-chip,
+html[lang^='tr'] .copy-control {
+  text-transform: none;
+}
+
+html[lang^='tr'] th,
+html[lang^='tr'] .bench-table th,
+html[lang^='tr'] .bench-table td {
+  text-transform: none;
+}

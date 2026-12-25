@@ -9,7 +9,7 @@ type SiteLocale = 'en' | 'tr'
 const descriptionEn =
   'fcode is a native Rust coding-agent harness: one event-sourced daemon, a Ratatui TUI, a Tauri v2 desktop app, a native swarm, and a strict multi-provider model allowlist.'
 const descriptionTr =
-  'fcode yerel Rust ile yazılmış bir kodlama ajanı iskeletidir: tek olay kaynaklı daemon, Ratatui TUI, Tauri v2 masaüstü uygulaması, yerleşik sürü ve sıkı çoklu sağlayıcı model izin listesi.'
+  'fcode, yerel Rust ile yazılmış tek daemon mimarili bir kodlama ajanıdır: Ratatui terminali, Tauri v2 masaüstü uygulaması, CLI, MCP, ACP ve yerleşik /swarm aynı olay kaynaklı çekirdek üzerinde çalışır.'
 
 const github = 'https://github.com/ftooling/fcode'
 const site = 'https://ftooling.dev/fcode'
@@ -27,7 +27,7 @@ const LOCALE_META: Record<
     description: descriptionEn,
     softwareDescription:
       'Native Rust coding agent: one event-sourced daemon behind CLI, Ratatui TUI, Tauri v2 desktop, MCP, ACP, and built-in /swarm.',
-    homeTitle: 'fcode · native coding-agent harness',
+    homeTitle: 'fcode · native Rust coding agent',
   },
   tr: {
     lang: 'tr-TR',
@@ -35,7 +35,7 @@ const LOCALE_META: Record<
     description: descriptionTr,
     softwareDescription:
       'Yerel Rust kodlama ajanı: CLI, Ratatui TUI, Tauri v2 masaüstü, MCP, ACP ve yerleşik /swarm tek olay kaynaklı bir daemon üzerinde çalışır.',
-    homeTitle: 'fcode · yerel kodlama ajanı iskeleti',
+    homeTitle: 'fcode · yerel Rust kodlama ajanı',
   },
 }
 
@@ -95,7 +95,7 @@ function themeConfigFor(locale: SiteLocale) {
           { text: 'Rehber', link: docsLinks('getting-started') },
           { text: 'CLI & TUI', link: docsLinks('cli-tui') },
           { text: 'Masaüstü', link: docsLinks('desktop') },
-          { text: 'Sürü', link: docsLinks('swarm') },
+          { text: 'Swarm', link: docsLinks('swarm') },
           { text: 'ftooling.dev', link: `${rootSite}/tr/`, target: '_self' },
           { text: 'Blog', link: `${rootSite}/tr/blog/`, target: '_self' },
           {
@@ -143,9 +143,9 @@ function themeConfigFor(locale: SiteLocale) {
               text: 'Çalışma Zamanı',
               collapsed: false,
               items: [
-                { text: 'Sürü Orkestrasyonu', link: '/tr/swarm' },
+                { text: 'Swarm Orkestrasyonu', link: '/tr/swarm' },
                 { text: 'Sağlayıcılar ve Modeller', link: '/tr/providers' },
-                { text: 'Uzantılar: MCP, Eklentiler, Beceriler', link: '/tr/extensions' },
+                { text: 'Uzantılar: MCP, Dikey Paketler, Beceriler', link: '/tr/extensions' },
                 { text: 'Bellek', link: '/tr/memory' },
                 { text: 'Güvenlik Modeli', link: '/tr/security' },
                 { text: 'Gizlilik Politikası', link: '/tr/privacy' },

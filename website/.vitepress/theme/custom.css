@@ -506,6 +506,11 @@ body {
   color: var(--ft-text-3);
 }
 
+html[lang^="tr"] .vp-doc th,
+html[lang^="tr"] .vp-doc .custom-block .custom-block-title {
+  text-transform: none;
+}
+
 .vp-doc td,
 .vp-doc th {
   border: 1px solid var(--ft-border);

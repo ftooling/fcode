@@ -25,6 +25,13 @@ const installRows = computed(() => [
   { id: 'brew', label: copy.value.install.rowsLabel.brew, command: INSTALL_COMMANDS.brew },
 ])
 
+const heroInstallKind = ref<'unix' | 'windows'>('unix')
+const heroInstall = computed(() => ({
+  id: heroInstallKind.value,
+  label: heroInstallKind.value === 'unix' ? copy.value.install.rowsLabel.unix : copy.value.install.rowsLabel.windows,
+  command: heroInstallKind.value === 'unix' ? INSTALL_COMMANDS.unix : INSTALL_COMMANDS.windows,
+}))
+
 const copiedId = ref('')
 const copiedLabel = computed(
   () => installRows.value.find((row) => row.id === copiedId.value)?.label ?? '',
@@ -60,40 +67,80 @@ onBeforeUnmount(() => {
 
     <main id="main-content" tabindex="-1">
       <section class="hero" aria-labelledby="hero-title">
-        <div class="ft-container hero-grid">
-          <div class="hero-copy">
-            <p class="kicker">{{ copy.hero.kicker }}</p>
-            <h1 id="hero-title" class="hero-title">
-              {{ copy.hero.titleLead }}
-              <span class="hero-title-accent">{{ copy.hero.titleAccent }}</span>
-            </h1>
-            <p class="hero-lead">{{ copy.hero.lead }}</p>
-            <div class="hero-actions">
-              <a class="btn btn-primary" :href="docsHref('getting-started')">{{ copy.hero.getStarted }}</a>
-              <a class="btn btn-ghost" :href="docsHref('cli-tui')">{{ copy.hero.cliTui }}</a>
-              <a class="btn btn-ghost" href="https://github.com/ftooling/fcode" target="_blank" rel="noopener noreferrer">
-                {{ copy.hero.viewGithub }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
-              </a>
+        <div class="ft-container hero-inner">
+          <p class="kicker">{{ copy.hero.kicker }}</p>
+          <h1 id="hero-title" class="hero-title">
+            {{ copy.hero.titleLead }}
+            <span class="hero-title-accent">{{ copy.hero.titleAccent }}</span>
+          </h1>
+          <p class="hero-lead">{{ copy.hero.lead }}</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" :href="docsHref('getting-started')">{{ copy.hero.getStarted }}</a>
+            <a class="btn btn-ghost" :href="docsHref('cli-tui')">{{ copy.hero.cliTui }}</a>
+            <a class="btn btn-ghost" href="https://github.com/ftooling/fcode" target="_blank" rel="noopener noreferrer">
+              {{ copy.hero.viewGithub }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
+            </a>
+          </div>
+
+          <div class="hero-install" data-hero-install>
+            <div class="hero-install-tabs" role="tablist" :aria-label="copy.hero.installLabel">
+              <button
+                type="button"
+                role="tab"
+                class="hero-install-tab"
+                :class="{ 'is-active': heroInstallKind === 'unix' }"
+                :aria-selected="heroInstallKind === 'unix' ? 'true' : 'false'"
+                data-install-os="unix"
+                @click="heroInstallKind = 'unix'"
+              >
+                {{ copy.hero.osUnix }}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="hero-install-tab"
+                :class="{ 'is-active': heroInstallKind === 'windows' }"
+                :aria-selected="heroInstallKind === 'windows' ? 'true' : 'false'"
+                data-install-os="windows"
+                @click="heroInstallKind = 'windows'"
+              >
+                {{ copy.hero.osWindows }}
+              </button>
             </div>
-            <div class="hero-release-row">
-              <div class="hero-release-meta">
-                <span class="hero-mascot">
-                  <img :src="withBase('/fcode-mascot.svg')" width="44" height="44" :alt="copy.hero.mascotAlt" decoding="async" />
-                </span>
-                <span class="hero-release-label">{{ copy.hero.latestRelease }}</span>
-                <a class="mono-tag hero-version" href="https://github.com/ftooling/fcode/releases/tag/v1.0.6" target="_blank" rel="noopener noreferrer">
-                  v1.0.6<span class="sr-only"> {{ copy.hero.releaseNotes }} ({{ copy.hero.externalNewTab }})</span>
-                </a>
-                <span class="hero-release-date">2026-12-23</span>
-              </div>
-              <a class="hero-release-link" href="https://github.com/ftooling/fcode/releases/tag/v1.0.6" target="_blank" rel="noopener noreferrer">
-                {{ copy.hero.releaseNotes }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
-              </a>
+            <div class="hero-install-row">
+              <code class="hero-install-cmd"><span class="term-prompt" aria-hidden="true">$</span> {{ heroInstall.command }}</code>
+              <button
+                type="button"
+                class="hero-copy-btn"
+                :class="{ 'is-copied': copiedId === `hero-${heroInstall.id}` }"
+                :aria-label="`${copy.install.copyAriaPrefix} ${heroInstall.label}`"
+                data-hero-copy
+                @click="copyCommand(`hero-${heroInstall.id}`, heroInstall.command)"
+              >
+                {{ copiedId === `hero-${heroInstall.id}` ? copy.install.copied : copy.install.copy }}
+              </button>
             </div>
           </div>
 
-          <div class="hero-showcase">
-            <ProductShowcase :locale="locale" />
+          <div class="hero-release-row">
+            <div class="hero-release-meta">
+              <span class="hero-mascot">
+                <img :src="withBase('/fcode-mascot.svg')" width="44" height="44" :alt="copy.hero.mascotAlt" decoding="async" />
+              </span>
+              <span class="status-pill is-stable">{{ copy.hero.latestRelease }}</span>
+              <a class="mono-tag hero-version" href="https://github.com/ftooling/fcode/releases/tag/v1.0.6" target="_blank" rel="noopener noreferrer">
+                v1.0.6<span class="sr-only"> {{ copy.hero.releaseNotes }} ({{ copy.hero.externalNewTab }})</span>
+              </a>
+              <span class="hero-release-date">2026-12-23</span>
+            </div>
+            <a class="hero-release-meta hero-release-pre" :href="copy.hero.prereleaseHref" target="_blank" rel="noopener noreferrer">
+              <span class="status-pill">{{ copy.hero.prereleaseLabel }}</span>
+              <span class="mono-tag">{{ copy.hero.prereleaseTag }}</span>
+              <span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
+            </a>
+            <a class="hero-release-link" href="https://github.com/ftooling/fcode/releases/tag/v1.0.6" target="_blank" rel="noopener noreferrer">
+              {{ copy.hero.releaseNotes }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
+            </a>
           </div>
         </div>
       </section>
@@ -106,6 +153,22 @@ onBeforeUnmount(() => {
             <p class="section-lead">{{ surfaces.lead }}</p>
           </div>
           <SurfaceCards :locale="locale" />
+        </div>
+      </section>
+
+      <section id="explorer" class="section explorer-section">
+        <div class="ft-container">
+          <div class="section-head">
+            <p class="kicker">{{ copy.explorer.kicker }}</p>
+            <h2 class="section-title">{{ copy.explorer.title }}</h2>
+            <p class="section-lead">{{ copy.explorer.lead }}</p>
+          </div>
+          <ProductShowcase :locale="locale" />
+        </div>
+      </section>
+
+      <section id="ecosystem-section" class="section ecosystem-section">
+        <div class="ft-container">
           <EcosystemStrip :locale="locale" />
         </div>
       </section>
@@ -190,7 +253,7 @@ onBeforeUnmount(() => {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="row in BENCHMARK_ROWS" :key="row.tool">
+                <tr v-for="row in BENCHMARK_ROWS" :key="row.tool" :class="{ 'is-fcode': row.tool === 'fcode' }">
                   <td><code>{{ row.tool }}</code></td>
                   <td>{{ row.ubuntu }}</td>
                   <td>{{ row.windows }}</td>

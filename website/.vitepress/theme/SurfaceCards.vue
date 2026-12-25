@@ -22,6 +22,5 @@ const copy = computed(() => SURFACES[props.locale])
         :preview-aria="copy.previewAria"
       />
     </div>
-    <p class="surface-hint mono-label">{{ copy.hint }}</p>
   </div>
 </template>
