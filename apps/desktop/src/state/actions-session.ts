@@ -616,6 +616,16 @@ function dequeuePromptForCurrentSession(sessionId: string | null = state.session
   return next ?? null;
 }
 
+function clearQueueDrainForSession(sessionId: string | null): void {
+  if (!sessionId) return;
+  deferredBusyRetrySessions.delete(sessionId);
+  if (queueDrainTimer && queueDrainSession === sessionId) {
+    clearTimeout(queueDrainTimer);
+    queueDrainTimer = null;
+    queueDrainSession = null;
+  }
+}
+
 /** Retry draining a queue after a daemon busy race settles, bound to its originating session. */
 function scheduleQueueDrain(sessionId: string | null, delay = 200): void {
   if (!sessionId) return;
@@ -665,6 +675,7 @@ export async function sendPrompt(text: string): Promise<void> {
     }
   }
   if (!state.session) return;
+  clearQueueDrainForSession(state.session);
   // Capture the target session before any synchronization await so a mid-await
   // session switch cannot redirect this prompt into another conversation.
   const targetSession = state.session;
@@ -913,6 +924,7 @@ export async function sendQueuedNow(id: string): Promise<void> {
     ];
     state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
     hooks.renderChat();
+    clearQueueDrainForSession(state.session);
     if (state.pending) {
       pendingSteerDispatch = true;
       await requestTurnCancel();
@@ -1358,11 +1370,6 @@ export async function stopTurn(): Promise<void> {
   // overrides any pending Send-now steer or drain timer.
   stopRequested = true;
   pendingSteerDispatch = false;
-  deferredBusyRetrySessions.delete(state.session);
-  if (queueDrainTimer) {
-    clearTimeout(queueDrainTimer);
-    queueDrainTimer = null;
-    queueDrainSession = null;
-  }
+  clearQueueDrainForSession(state.session);
   await requestTurnCancel();
 }

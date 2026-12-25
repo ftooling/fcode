@@ -896,3 +896,58 @@ test("explicit Send now after Stop rearms steer dispatch before turn settles", a
   }
   assert.deepEqual(promptTexts, ["base turn", "steer me"]);
 });
+
+test("manual Send now retires rearmed busy retry so a paused turn keeps follow-ups queued", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-A";
+  harness.state.selectionEpoch = 1;
+  let attemptsA = 0;
+  let resolveManual;
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/sessions/session-A/prompt")) {
+      attemptsA += 1;
+      if (attemptsA === 1) {
+        throw {
+          status: 409,
+          code: "SessionBusy",
+          message: "session session-A already has an active turn",
+        };
+      }
+      if (body.text === "manual takeover") {
+        return new Promise((resolve) => {
+          resolveManual = () => resolve({ stop: "paused" });
+        });
+      }
+      return { stop: "completed" };
+    }
+    return {};
+  });
+  await harness.actions.sendPrompt("manual takeover");
+  assert.equal(attemptsA, 1);
+  assert.equal(harness.state.queuedPrompts.length, 1);
+
+  await harness.actions.switchSession("session-B");
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(attemptsA, 1);
+
+  await harness.actions.switchSession("session-A");
+  const queuedId = harness.state.queuedPrompts[0]?.id;
+  assert.ok(queuedId, "queued prompt should exist on return to A");
+  const manual = harness.actions.sendQueuedNow(queuedId);
+  for (let attempt = 0; attempt < 20 && !resolveManual; attempt += 1) await tick();
+  assert.ok(resolveManual, "manual send should be in flight");
+
+  await harness.actions.sendPrompt("stay paused follow-up");
+  assert.deepEqual(
+    harness.state.queuedPrompts.map((item) => item.text),
+    ["stay paused follow-up"],
+  );
+  resolveManual();
+  await manual;
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(attemptsA, 2);
+  assert.deepEqual(
+    harness.state.queuedPrompts.map((item) => item.text),
+    ["stay paused follow-up"],
+  );
+});
