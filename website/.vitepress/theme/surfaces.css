@@ -518,7 +518,7 @@
 }
 
 .hero-install {
-  width: min(100%, 780px);
+  width: min(100%, 880px);
   margin-bottom: 1.35rem;
   overflow: hidden;
   border: 1px solid var(--ft-code-border);
