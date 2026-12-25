@@ -257,17 +257,24 @@ impl CheckpointStore {
             let meta: Meta = serde_json::from_str(&text).map_err(|error| error.to_string())?;
             if let Some(recorded_root) = meta.root.as_deref() {
                 let recorded_root = Path::new(recorded_root);
+                if recorded_root != workspace {
+                    return Err(format!(
+                        "checkpoint root `{}` does not match workspace `{}`",
+                        recorded_root.display(),
+                        workspace.display()
+                    ));
+                }
                 let recorded_canonical = dunce::canonicalize(recorded_root).map_err(|error| {
                     format!(
                         "checkpoint root `{}` is unavailable: {error}",
                         recorded_root.display()
                     )
                 })?;
-                if recorded_canonical != workspace {
+                if recorded_canonical != recorded_root {
                     return Err(format!(
-                        "checkpoint root `{}` does not match workspace `{}`",
-                        recorded_canonical.display(),
-                        workspace.display()
+                        "checkpoint root `{}` now resolves to `{}`",
+                        recorded_root.display(),
+                        recorded_canonical.display()
                     ));
                 }
             }

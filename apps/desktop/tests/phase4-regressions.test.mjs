@@ -793,3 +793,106 @@ test("repo sync failure does not roll back another session selection", async () 
   assert.equal(harness.state.selectedRepoPath, "/tmp/project/child-b");
   assert.equal(harness.toasts.includes("repos.selectFailed"), false);
 });
+
+test("deferred busy retry resumes when switching back to session A unless stopped", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-A";
+  harness.state.selectionEpoch = 1;
+  let attemptsA = 0;
+  harness.setApiPost(async (path) => {
+    if (path.endsWith("/sessions/session-A/prompt")) {
+      attemptsA += 1;
+      if (attemptsA === 1) {
+        throw {
+          status: 409,
+          code: "SessionBusy",
+          message: "session session-A already has an active turn",
+        };
+      }
+      return { stop: "completed" };
+    }
+    return {};
+  });
+  await harness.actions.sendPrompt("resume after return");
+  assert.equal(attemptsA, 1);
+  assert.equal(harness.state.queuedPrompts.length, 1);
+
+  await harness.actions.switchSession("session-B");
+  // Let A's initial retry timer fire while B is active.
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(attemptsA, 1);
+  assert.equal(harness.state.queuedPrompts.length, 1);
+
+  await harness.actions.switchSession("session-A");
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(attemptsA, 2);
+  assert.equal(harness.state.queuedPrompts.length, 0);
+
+  // Now verify Stop prevents deferred busy retry from resuming on return.
+  const stoppedHarness = createActionsModule();
+  stoppedHarness.state.session = "session-A";
+  stoppedHarness.state.selectionEpoch = 1;
+  let stoppedAttempts = 0;
+  stoppedHarness.setApiPost(async (path) => {
+    if (path.endsWith("/sessions/session-A/prompt")) {
+      stoppedAttempts += 1;
+      throw {
+        status: 409,
+        code: "SessionBusy",
+        message: "session session-A already has an active turn",
+      };
+    }
+    return {};
+  });
+  await stoppedHarness.actions.sendPrompt("do not resume");
+  assert.equal(stoppedAttempts, 1);
+  await stoppedHarness.actions.stopTurn();
+  await stoppedHarness.actions.switchSession("session-B");
+  await stoppedHarness.actions.switchSession("session-A");
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(stoppedAttempts, 1);
+  assert.equal(stoppedHarness.state.queuedPrompts.length, 1);
+});
+
+test("explicit Send now after Stop rearms steer dispatch before turn settles", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-1";
+  let resolveBase;
+  let cancelCalls = 0;
+  const promptTexts = [];
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/cancel")) {
+      cancelCalls += 1;
+      return {};
+    }
+    if (path.endsWith("/prompt")) {
+      promptTexts.push(body.text);
+      if (body.text === "base turn") {
+        return new Promise((resolve) => {
+          resolveBase = () => resolve({ stop: "cancelled" });
+        });
+      }
+      return { stop: "completed" };
+    }
+    return {};
+  });
+  const active = harness.actions.sendPrompt("base turn");
+  for (let attempt = 0; attempt < 20 && !resolveBase; attempt += 1) await tick();
+  assert.ok(resolveBase, "base turn should be in flight");
+  await harness.actions.sendPrompt("steer me");
+  const queuedId = harness.state.queuedPrompts[0]?.id;
+  assert.ok(queuedId, "steer prompt should be queued");
+  await harness.actions.sendQueuedNow(queuedId);
+  assert.equal(cancelCalls, 1);
+  await harness.actions.stopTurn();
+  assert.equal(cancelCalls, 2);
+  await harness.actions.sendQueuedNow(queuedId);
+  assert.equal(cancelCalls, 3);
+  resolveBase();
+  await active;
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    if (promptTexts.includes("steer me")) break;
+    await tick();
+  }
+  assert.deepEqual(promptTexts, ["base turn", "steer me"]);
+});

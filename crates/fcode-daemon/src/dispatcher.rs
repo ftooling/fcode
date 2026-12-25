@@ -196,6 +196,33 @@ impl WorkspaceDispatcher {
         Ok(PathBuf::from(canonical_selected))
     }
 
+    async fn resolve_default_remote_cwd(
+        env_id: &str,
+        workspace: &Path,
+    ) -> Result<PathBuf, CoreError> {
+        let env_owned = env_id.to_string();
+        Self::resolve_default_remote_cwd_with(env_id, workspace, |path| {
+            let env_owned = env_owned.clone();
+            let path = path.to_string();
+            async move { canonicalize_remote_path(&env_owned, &path).await }
+        })
+        .await
+    }
+
+    async fn resolve_default_remote_cwd_with<F, Fut>(
+        env_id: &str,
+        workspace: &Path,
+        canonicalize: F,
+    ) -> Result<PathBuf, CoreError>
+    where
+        F: Fn(&str) -> Fut,
+        Fut: std::future::Future<Output = Result<String, CoreError>>,
+    {
+        let raw_root = remote_posix_cwd(env_id, workspace);
+        let canonical_root = canonicalize(&raw_root).await?;
+        Ok(PathBuf::from(canonical_root))
+    }
+
     /// Validate an already-bound remote repository against the canonical
     /// remote workspace root. The bound path was canonicalized when claimed,
     /// so the raw workspace path (which may itself be a symlink) must be
@@ -1115,10 +1142,11 @@ impl ToolDispatcher for WorkspaceDispatcher {
             .active_repos
             .as_ref()
             .and_then(|repos| repos.get(session_id));
+        let env_id = self.environment_for(session_id);
         match selected {
-            Some(selected) => {
-                let env_id = self.environment_for(session_id);
-                Self::resolve_active_repo(&env_id, cwd, &selected).await
+            Some(selected) => Self::resolve_active_repo(&env_id, cwd, &selected).await,
+            None if env_id != DEFAULT_ENVIRONMENT_ID => {
+                Self::resolve_default_remote_cwd(&env_id, cwd).await
             }
             None => Ok(cwd.to_path_buf()),
         }
@@ -3065,6 +3093,37 @@ mod phase4_tests {
         .await
         .expect_err("bound path outside canonical root must be rejected");
         assert!(matches!(escaped, CoreError::Workspace(_)), "{escaped:?}");
+    }
+
+    #[tokio::test]
+    async fn default_remote_cwd_is_canonicalized_during_binding() {
+        let canonical_mapping = |path: &str| {
+            let canonical = match path {
+                "/srv/link" => "/srv/real",
+                "/srv/real" => "/srv/real",
+                other => other,
+            };
+            let canonical = canonical.to_string();
+            async move { Ok(canonical) }
+        };
+        let bound = WorkspaceDispatcher::resolve_default_remote_cwd_with(
+            "ssh:prod",
+            Path::new("/srv/link"),
+            canonical_mapping,
+        )
+        .await
+        .expect("default remote cwd resolves through symlink");
+        assert_eq!(bound, PathBuf::from("/srv/real"));
+
+        let validated = WorkspaceDispatcher::resolve_bound_remote_active_repo_with(
+            "ssh:prod",
+            Path::new("/srv/link"),
+            bound.to_str().expect("utf-8"),
+            canonical_mapping,
+        )
+        .await
+        .expect("bound canonical default remote root is accepted");
+        assert_eq!(validated, PathBuf::from("/srv/real"));
     }
 
     #[tokio::test]

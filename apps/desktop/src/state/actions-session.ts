@@ -43,6 +43,8 @@ let createInFlight: Promise<void> | null = null;
 let submitInFlight = false;
 let queueDrainTimer: ReturnType<typeof setTimeout> | null = null;
 let queueDrainSession: string | null = null;
+/** Sessions whose busy-retry timer fired while another session was selected. */
+const deferredBusyRetrySessions = new Set<string>();
 /** Set when the user requests Stop; the current turn must not auto-drain the queue. */
 let stopRequested = false;
 /** One explicit Send-now steer may dispatch after its own cancellation settles. */
@@ -582,6 +584,14 @@ export async function switchSession(id: string): Promise<void> {
   if (state.selectionEpoch !== epoch || state.session !== id) return;
   syncWindowTitle();
   attachSessionStream(id);
+  if (deferredBusyRetrySessions.has(id)) {
+    const hasQueued = state.queuedPrompts.some((item) => !item.sessionId || item.sessionId === id);
+    if (hasQueued) {
+      scheduleQueueDrain(id);
+    } else {
+      deferredBusyRetrySessions.delete(id);
+    }
+  }
   hooks.renderSidePanel();
   hooks.renderInspector();
 }
@@ -609,6 +619,7 @@ function dequeuePromptForCurrentSession(sessionId: string | null = state.session
 /** Retry draining a queue after a daemon busy race settles, bound to its originating session. */
 function scheduleQueueDrain(sessionId: string | null, delay = 200): void {
   if (!sessionId) return;
+  deferredBusyRetrySessions.add(sessionId);
   if (queueDrainTimer) {
     if (queueDrainSession === sessionId) return;
     clearTimeout(queueDrainTimer);
@@ -623,6 +634,7 @@ function scheduleQueueDrain(sessionId: string | null, delay = 200): void {
       scheduleQueueDrain(sessionId, delay);
       return;
     }
+    deferredBusyRetrySessions.delete(sessionId);
     const next = dequeuePromptForCurrentSession(sessionId);
     if (next) void sendPrompt(next.text);
   }, delay);
@@ -881,9 +893,17 @@ export async function sendQueuedNow(id: string): Promise<void> {
   const found = state.queuedPrompts.find((item) => item.id === id);
   if (!found) return;
   if (found.sessionId && found.sessionId !== state.session) return;
-  // Already promoted to a steer while the active turn is cancelling; avoid a
-  // second cancel/send from a double-click.
-  if (state.pending && found.kind === "steer" && state.queuedPrompts[0]?.id === id) return;
+  // Already promoted to a steer with an active dispatch intent while the turn
+  // is cancelling; avoid a second cancel/send from a double-click, while still
+  // allowing an explicit Send now after Stop cleared pendingSteerDispatch.
+  if (
+    state.pending &&
+    pendingSteerDispatch &&
+    found.kind === "steer" &&
+    state.queuedPrompts[0]?.id === id
+  ) {
+    return;
+  }
   sendingQueuedIds.add(id);
   try {
     const steer = { ...found, kind: "steer" as const };
@@ -1338,6 +1358,7 @@ export async function stopTurn(): Promise<void> {
   // overrides any pending Send-now steer or drain timer.
   stopRequested = true;
   pendingSteerDispatch = false;
+  deferredBusyRetrySessions.delete(state.session);
   if (queueDrainTimer) {
     clearTimeout(queueDrainTimer);
     queueDrainTimer = null;
