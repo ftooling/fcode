@@ -73,7 +73,7 @@ mod imp {
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, OBJ_CASE_INSENSITIVE,
-        UNICODE_STRING, WAIT_OBJECT_0,
+        UNICODE_STRING, WAIT_ABANDONED, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
         EXPLICIT_ACCESS_W, GRANT_ACCESS, GetExplicitEntriesFromAclW, GetNamedSecurityInfoW,
@@ -102,18 +102,58 @@ mod imp {
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-        InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-        PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-        UpdateProcThreadAttribute, WaitForSingleObject,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateMutexW,
+        CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ReleaseMutex,
+        ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+        WaitForSingleObject,
     };
 
     const SE_GROUP_ENABLED_ATTRIBUTE: u32 = 0x0000_0004;
     const INTERNET_CLIENT_CAPABILITY: &str = "S-1-15-3-1";
+    const DACL_MUTEX_NAME: &str = r"Local\fcode-appcontainer-dacl";
 
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Cross-process guard serializing read-merge-write DACL updates across
+    /// concurrent sandbox helper processes.
+    struct DaclUpdateGuard {
+        handle: HANDLE,
+    }
+
+    impl DaclUpdateGuard {
+        fn acquire() -> io::Result<Self> {
+            let name = wide(DACL_MUTEX_NAME);
+            // SAFETY: null security attributes and a NUL-terminated name.
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: handle is a valid mutex handle created above.
+            let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+            if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+                let error = io::Error::last_os_error();
+                // SAFETY: handle is owned and no longer needed after failed wait.
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(error);
+            }
+            Ok(Self { handle })
+        }
+    }
+
+    impl Drop for DaclUpdateGuard {
+        fn drop(&mut self) {
+            // SAFETY: handle is owned and locked by this guard.
+            unsafe {
+                ReleaseMutex(self.handle);
+                CloseHandle(self.handle);
+            }
+        }
     }
 
     fn clean_path(path: &Path) -> String {
@@ -331,6 +371,11 @@ mod imp {
         inheritance: u32,
         required: bool,
     ) -> io::Result<()> {
+        let _guard = match DaclUpdateGuard::acquire() {
+            Ok(guard) => guard,
+            Err(error) if required => return Err(error),
+            Err(_) => return Ok(()),
+        };
         let path_w = wide(&clean_path(path));
         let mut old_dacl: *mut ACL = std::ptr::null_mut();
         let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -430,6 +475,9 @@ mod imp {
     /// Set one ACE on an already-open kernel/device handle without Win32
     /// inheritance propagation.
     fn set_handle_dacl(handle: HANDLE, object_type: i32, sid: PSID, permissions: u32) -> bool {
+        let Ok(_guard) = DaclUpdateGuard::acquire() else {
+            return false;
+        };
         let mut old_dacl: *mut ACL = std::ptr::null_mut();
         let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: valid handle and out pointers; descriptor freed below.
@@ -648,6 +696,7 @@ mod imp {
     /// the system does not propagate unrelated inheritable ACEs across the
     /// entire ancestor subtree (which would stall on system directories).
     fn grant_access_no_propagate(path: &Path, sid: PSID, permissions: u32) -> io::Result<()> {
+        let _guard = DaclUpdateGuard::acquire()?;
         let path_w = wide(&clean_path(path));
         let mut old_dacl: *mut ACL = std::ptr::null_mut();
         let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();

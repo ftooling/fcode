@@ -37,6 +37,76 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
   throw new Error(`timeout waiting for ${label}${lastError ? `: ${lastError}` : ""}`);
 }
 
+function normalizeWindowsPath(value) {
+  return String(value ?? "")
+    .trim()
+    .replace(/\//g, "\\")
+    .replace(/\\+$/, "")
+    .toLowerCase();
+}
+
+function ensureLocalFixture(dir) {
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  const writeIfMissing = (relative, content) => {
+    const target = path.join(dir, relative);
+    if (!fs.existsSync(target)) fs.writeFileSync(target, content);
+  };
+  writeIfMissing(
+    "Cargo.toml",
+    "[package]\nname = \"e2e-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+  );
+  writeIfMissing(path.join("src", "lib.rs"), "pub fn ok() -> bool { true }\n");
+  fs.writeFileSync(path.join(dir, "target.txt"), "baseline line\n");
+  if (!fs.existsSync(path.join(dir, ".git"))) {
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+  }
+  execFileSync("git", ["-C", dir, "config", "user.name", "E2E Fixture"]);
+  execFileSync("git", ["-C", dir, "config", "user.email", "fixture@example.invalid"]);
+  execFileSync("git", ["-C", dir, "add", "-A"]);
+  try {
+    execFileSync(
+      "git",
+      ["-C", dir, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "e2e fixture"],
+      { stdio: "ignore" },
+    );
+  } catch {
+    // Fixture already committed with the desired baseline.
+  }
+  const dirty = execFileSync("git", ["-C", dir, "status", "--porcelain", "--", "target.txt"]).toString();
+  if (dirty.trim()) {
+    throw new Error(`local E2E fixture target.txt is not committed: ${dirty}`);
+  }
+}
+
+async function ensureFixtureWorkspace(page, fixtureDir) {
+  ensureLocalFixture(fixtureDir);
+  const readWorkspace = () =>
+    page.evaluate(() => document.querySelector("#workspace-path")?.textContent?.trim() ?? "");
+  const current = await readWorkspace();
+  if (normalizeWindowsPath(current) === normalizeWindowsPath(fixtureDir)) return;
+  const switched = await page.evaluate(async (target) => {
+    const internals = window.__TAURI_INTERNALS__;
+    if (!internals || typeof internals.invoke !== "function") return false;
+    await internals.invoke("set_workspace", { path: target });
+    return true;
+  }, fixtureDir);
+  if (!switched) {
+    throw new Error(`cannot select local E2E fixture workspace: ${fixtureDir}`);
+  }
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForTimeout(3500);
+  await waitUntil(() => page.locator("#prompt").count(), "composer after fixture workspace switch");
+  const onboardingSkip = page.locator("[data-onboarding-skip]");
+  if (await onboardingSkip.isVisible().catch(() => false)) {
+    await onboardingSkip.click();
+    await page.waitForTimeout(300);
+  }
+  const selected = await readWorkspace();
+  if (normalizeWindowsPath(selected) !== normalizeWindowsPath(fixtureDir)) {
+    throw new Error(`fixture workspace not selected: expected ${fixtureDir}, got ${selected}`);
+  }
+}
+
 (async () => {
   if (!distro || !wslPath) {
     throw new Error("FCODE_E2E_WSL_DISTRO and FCODE_E2E_WSL_PATH are required");
@@ -74,6 +144,10 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
     await onboardingSkip.click();
     await page.waitForTimeout(300);
   }
+
+  // 0a. Ensure the isolated local fixture workspace exists and is selected.
+  const fixturePath = process.env.FCODE_E2E_LOCAL_FIXTURE || "C:/fcode-runtime/e2e-fixture";
+  await ensureFixtureWorkspace(page, fixturePath);
 
   // 0. Brand wordmark reveal: formal fcode, playful f*ckcode, zero shift/typo.
   const wordmark = page.locator("#wordmark");

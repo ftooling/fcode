@@ -153,7 +153,7 @@ impl WorkspaceDispatcher {
             .map_err(tools_error)
     }
 
-    fn resolve_active_repo(
+    async fn resolve_active_repo(
         env_id: &str,
         workspace: &Path,
         selected: &str,
@@ -174,12 +174,43 @@ impl WorkspaceDispatcher {
             }
             return Ok(selected);
         }
-        let root = remote_posix_cwd(env_id, workspace);
-        let resolved = resolve_remote_under_root(&root, selected, env_id)?;
-        Ok(PathBuf::from(resolved))
+        let env_owned = env_id.to_string();
+        Self::resolve_remote_active_repo_with(env_id, workspace, selected, |path| {
+            let env_owned = env_owned.clone();
+            let path = path.to_string();
+            async move { canonicalize_remote_path(&env_owned, &path).await }
+        })
+        .await
     }
 
-    fn authorize(policy: &Policy, path: &str, access: Access) -> Result<PathBuf, CoreError> {
+    async fn resolve_remote_active_repo_with<F, Fut>(
+        env_id: &str,
+        workspace: &Path,
+        selected: &str,
+        canonicalize: F,
+    ) -> Result<PathBuf, CoreError>
+    where
+        F: Fn(&str) -> Fut,
+        Fut: std::future::Future<Output = Result<String, CoreError>>,
+    {
+        let root = remote_posix_cwd(env_id, workspace);
+        let resolved = resolve_remote_under_root(&root, selected, env_id)?;
+        let canonical_root = canonicalize(&root).await?;
+        let canonical_selected = canonicalize(&resolved).await?;
+        if !remote_active_repo_contained(&canonical_root, &canonical_selected) {
+            return Err(CoreError::Workspace(format!(
+                "active repository `{canonical_selected}` escapes workspace root `{canonical_root}`"
+            )));
+        }
+        Ok(PathBuf::from(canonical_selected))
+    }
+
+    fn authorize(
+        policy: &Policy,
+        path: &str,
+        access: Access,
+        tool: &str,
+    ) -> Result<PathBuf, CoreError> {
         let candidate = Path::new(path);
         let candidate = if candidate.is_absolute() {
             candidate.to_path_buf()
@@ -188,7 +219,7 @@ impl WorkspaceDispatcher {
         };
         policy
             .authorize_path(candidate, access)
-            .map_err(tools_error)
+            .map_err(|error| tools_error_for(error, tool, None, None))
     }
 
     async fn read_file(
@@ -239,7 +270,7 @@ impl WorkspaceDispatcher {
             }
             return Ok(bounded(out.join("\n")));
         }
-        let path = Self::authorize(policy, &args.path, Access::Read)?;
+        let path = Self::authorize(policy, &args.path, Access::Read, "read_file")?;
         let file = read_anchored(&path).map_err(tools_error)?;
         if args.start_line.is_none() && args.end_line.is_none() {
             return Ok(bounded(file.render()));
@@ -326,7 +357,7 @@ impl WorkspaceDispatcher {
             edits: Vec<EditArg>,
         }
         let args: Args = parse(arguments)?;
-        let path = Self::authorize(policy, &args.path, Access::Write)?;
+        let path = Self::authorize(policy, &args.path, Access::Write, "edit_file")?;
         let before = read_anchored(&path).map_err(tools_error)?;
         if let Some(store) = &self.checkpoints {
             let old = std::fs::read(&path)
@@ -414,7 +445,7 @@ impl WorkspaceDispatcher {
             content: String,
         }
         let args: Args = parse(arguments)?;
-        let path = Self::authorize(policy, &args.path, Access::Write)?;
+        let path = Self::authorize(policy, &args.path, Access::Write, "write_file")?;
         let previous = std::fs::read(&path).unwrap_or_default();
         if let Some(store) = &self.checkpoints {
             let existed = path.exists();
@@ -525,7 +556,7 @@ impl WorkspaceDispatcher {
             return Ok(bounded(entries.join("\n")));
         }
         let root = match args.path {
-            Some(path) => Self::authorize(policy, &path, Access::Read)?,
+            Some(path) => Self::authorize(policy, &path, Access::Read, "list_dir")?,
             None => policy.root().to_path_buf(),
         };
         let mut entries = std::fs::read_dir(&root)
@@ -614,7 +645,7 @@ impl WorkspaceDispatcher {
             path: String,
         }
         let args: Args = parse(arguments)?;
-        let path = Self::authorize(policy, &args.path, Access::Write)?;
+        let path = Self::authorize(policy, &args.path, Access::Write, "delete_file")?;
         if !path.is_file() {
             return Err(CoreError::InvalidRequest(format!(
                 "{} is not a file",
@@ -782,7 +813,7 @@ impl WorkspaceDispatcher {
                     let root = remote_posix_cwd(&env_id, cwd);
                     PathBuf::from(resolve_remote_under_root(&root, path, &env_id)?)
                 } else {
-                    Self::authorize(policy, path, Access::Read)?
+                    Self::authorize(policy, path, Access::Read, "project_diagnostics")?
                 }
             }
             None => policy.root().to_path_buf(),
@@ -804,10 +835,7 @@ impl WorkspaceDispatcher {
                 } else {
                     resolve_remote_under_root(&root, &target_text, &env_id)?
                 };
-                let script = format!(
-                    "cd {} || exit 1; for f in Cargo.toml package.json pyproject.toml pytest.ini go.mod; do [ -f \"$f\" ] && echo \"$f\" && exit 0; done; find . -maxdepth 2 -type d \\( -name .git -o -name node_modules -o -name target \\) -prune -o -type f \\( -name Cargo.toml -o -name package.json -o -name pyproject.toml -o -name pytest.ini -o -name go.mod \\) -print 2>/dev/null | sort | head -17",
-                    environments::shell_quote(&target_remote)
-                );
+                let script = remote_manifest_scan_script(&target_remote);
                 let output = remote_stdout(&env_id, &PathBuf::from(&root), &script)
                     .await
                     .map_err(remote_output_error)?;
@@ -933,6 +961,7 @@ impl WorkspaceDispatcher {
                 "kind: {kind}\ncommand: {program} {}\nstatus: passed\nduration_ms: {elapsed_ms}\n\n{output}",
                 command_args.join(" ")
             ))),
+            Err(error @ CoreError::ToolPolicyDenied(_)) => Err(error),
             Err(error) => Ok(bounded(format!(
                 "kind: {kind}\ncommand: {program} {}\nstatus: failed\nduration_ms: {elapsed_ms}\n\n{error}",
                 command_args.join(" ")
@@ -965,16 +994,17 @@ impl WorkspaceDispatcher {
             cwd: Option<String>,
         }
         let args: Args = parse(arguments)?;
+        let env_id = self.environment_for(session);
+        let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
         if !self.allow_shell {
-            return Err(policy_denial(
+            return Err(policy_denial_with_approval(
                 "run_command",
                 Some(&args.program),
                 mode,
                 "shell execution is disabled by FCODE_DENY_SHELL",
+                !is_remote,
             ));
         }
-        let env_id = self.environment_for(session);
-        let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
         // Human approval may only admit the Python interpreter exception in
         // ask mode on the local OS-sandboxed executor. Remote WSL/SSH sessions
         // use remote_command without that sandbox, so deny the exception there.
@@ -982,7 +1012,15 @@ impl WorkspaceDispatcher {
         let borrowed = args.args.iter().map(String::as_str).collect::<Vec<_>>();
         policy
             .authorize_command_with_approval(&args.program, &borrowed, approved)
-            .map_err(|error| tools_error_for(error, "run_command", Some(&args.program), mode))?;
+            .map_err(|error| {
+                tools_error_for_with_approval(
+                    error,
+                    "run_command",
+                    Some(&args.program),
+                    mode,
+                    !is_remote,
+                )
+            })?;
         let cwd = if is_remote {
             let root = remote_posix_cwd(&env_id, session_cwd);
             match args.cwd {
@@ -991,7 +1029,7 @@ impl WorkspaceDispatcher {
             }
         } else {
             match args.cwd {
-                Some(cwd) => Self::authorize(policy, &cwd, Access::Read)?,
+                Some(cwd) => Self::authorize(policy, &cwd, Access::Read, "run_command")?,
                 None => policy.root().to_path_buf(),
             }
         };
@@ -1037,6 +1075,24 @@ impl WorkspaceDispatcher {
 
 #[async_trait]
 impl ToolDispatcher for WorkspaceDispatcher {
+    async fn bind_invocation_cwd(
+        &self,
+        session_id: SessionId,
+        cwd: &Path,
+    ) -> Result<PathBuf, CoreError> {
+        let selected = self
+            .active_repos
+            .as_ref()
+            .and_then(|repos| repos.get(session_id));
+        match selected {
+            Some(selected) => {
+                let env_id = self.environment_for(session_id);
+                Self::resolve_active_repo(&env_id, cwd, &selected).await
+            }
+            None => Ok(cwd.to_path_buf()),
+        }
+    }
+
     async fn dispatch(&self, invocation: ToolInvocation) -> Result<String, CoreError> {
         if self.read_only.is_read_only(invocation.session_id)
             && !matches!(
@@ -1136,14 +1192,29 @@ impl ToolDispatcher for WorkspaceDispatcher {
         let env_id = self.environment_for(invocation.session_id);
         // Multi-repo workspaces keep one session identity but route tool
         // execution to the active selected child repository when present.
-        // Revalidate the stored selection against the session workspace on
-        // every dispatch so a symlink swap cannot escape the original root.
-        let effective_cwd = match self
-            .active_repos
-            .as_ref()
-            .and_then(|repos| repos.get(invocation.session_id))
-        {
-            Some(selected) => Self::resolve_active_repo(&env_id, &invocation.cwd, &selected)?,
+        // Revalidate the selection bound at claim time (or the legacy registry
+        // lookup for direct callers) against the session workspace on every
+        // dispatch so a symlink swap cannot escape the original root.
+        let selected = match invocation.bound_cwd.as_deref() {
+            Some(bound) => Some(
+                bound
+                    .to_str()
+                    .ok_or_else(|| {
+                        CoreError::Workspace(
+                            "bound active repository path is not valid UTF-8".to_string(),
+                        )
+                    })?
+                    .to_string(),
+            ),
+            None => self
+                .active_repos
+                .as_ref()
+                .and_then(|repos| repos.get(invocation.session_id)),
+        };
+        let effective_cwd = match selected {
+            Some(selected) => {
+                Self::resolve_active_repo(&env_id, &invocation.cwd, &selected).await?
+            }
             None => invocation.cwd.clone(),
         };
         let policy = if env_id == DEFAULT_ENVIRONMENT_ID {
@@ -1461,6 +1532,41 @@ fn sanitize_remote_environment(command: &mut tokio::process::Command) {
 fn wsl_posix_cwd(cwd: &Path) -> String {
     let raw = cwd.to_string_lossy();
     environments::normalize_remote_posix_path("wsl:", &raw)
+}
+
+/// Whether a canonical remote path stays inside a canonical remote root with
+/// a strict directory boundary.
+fn remote_active_repo_contained(root: &str, selected: &str) -> bool {
+    let root = environments::normalize_remote_base(root);
+    let selected = environments::normalize_remote_base(selected);
+    if !selected.starts_with('/') {
+        return false;
+    }
+    if root == "/" {
+        return true;
+    }
+    selected == root || selected.starts_with(&format!("{root}/"))
+}
+
+/// Resolve a POSIX path on the target WSL/SSH host so symlink escapes are
+/// visible before policy construction or tool dispatch.
+async fn canonicalize_remote_path(env_id: &str, path: &str) -> Result<String, CoreError> {
+    let script = format!("cd -P -- {} && pwd -P", environments::shell_quote(path));
+    let output = remote_stdout(env_id, Path::new("/"), &script)
+        .await
+        .map_err(|error| {
+            CoreError::Workspace(format!(
+                "remote path canonicalize `{path}`: {}",
+                remote_output_message(error)
+            ))
+        })?;
+    let canonical = output.trim_end_matches(['\r', '\n']);
+    if canonical.is_empty() || !canonical.starts_with('/') {
+        return Err(CoreError::Workspace(format!(
+            "remote path canonicalize `{path}` returned `{canonical}`"
+        )));
+    }
+    Ok(environments::normalize_remote_base(canonical))
 }
 
 pub(crate) fn remote_posix_cwd(env_id: &str, cwd: &Path) -> String {
@@ -1942,6 +2048,15 @@ fn manifest_kind_name(manifest: &str) -> Option<&'static str> {
     }
 }
 
+/// Remote POSIX manifest scan. Emits one manifest path per child directory
+/// using the same precedence as [`local_manifest`], bounded to 17 entries.
+fn remote_manifest_scan_script(target: &str) -> String {
+    format!(
+        "cd {} || exit 1; for f in Cargo.toml package.json pyproject.toml pytest.ini go.mod; do [ -f \"$f\" ] && echo \"$f\" && exit 0; done; find . -maxdepth 2 -type d \\( -name .git -o -name node_modules -o -name target \\) -prune -o -type f \\( -name Cargo.toml -o -name package.json -o -name pyproject.toml -o -name pytest.ini -o -name go.mod \\) -print 2>/dev/null | while IFS= read -r f; do dirname \"$f\"; done | sort -u | while IFS= read -r d; do for m in Cargo.toml package.json pyproject.toml pytest.ini go.mod; do if [ -f \"$d/$m\" ]; then printf '%s\\n' \"$d/$m\"; break; fi; done; done | head -17",
+        environments::shell_quote(target)
+    )
+}
+
 fn local_manifest(dir: &Path) -> String {
     for manifest in [
         "Cargo.toml",
@@ -2053,6 +2168,16 @@ fn policy_denial(
     mode: Option<&str>,
     reason: impl Into<String>,
 ) -> CoreError {
+    policy_denial_with_approval(tool, command, mode, reason, true)
+}
+
+fn policy_denial_with_approval(
+    tool: &str,
+    command: Option<&str>,
+    mode: Option<&str>,
+    reason: impl Into<String>,
+    approval_supported: bool,
+) -> CoreError {
     let mut denial = fcode_core::ToolPolicyDenied::new(tool, reason);
     if let Some(command) = command {
         denial = denial.with_command(command);
@@ -2064,8 +2189,11 @@ fn policy_denial(
         Some("plan") | Some("auto-edit") => {
             "Switch to ask or swarm-auto mode to allow shell execution."
         }
-        Some("ask") => {
+        Some("ask") if approval_supported => {
             "Approve the request in ask mode; approved python/python3 commands run inside the OS sandbox, or set FCODE_SHELL_ALLOWLIST to allowlist the command explicitly."
+        }
+        Some("ask") => {
+            "This remote environment has no OS sandbox for approved interpreters; add the command to FCODE_SHELL_ALLOWLIST to allowlist it explicitly, or use a local sandboxed session."
         }
         Some("swarm-auto") => {
             "Add the command to FCODE_SHELL_ALLOWLIST to extend the shell allowlist explicitly, or switch to ask mode for one-time approved execution where supported."
@@ -2093,8 +2221,20 @@ fn tools_error_for(
     command: Option<&str>,
     mode: Option<&str>,
 ) -> CoreError {
+    tools_error_for_with_approval(error, tool, command, mode, true)
+}
+
+fn tools_error_for_with_approval(
+    error: fcode_tools::ToolsError,
+    tool: &str,
+    command: Option<&str>,
+    mode: Option<&str>,
+    approval_supported: bool,
+) -> CoreError {
     match error {
-        fcode_tools::ToolsError::PolicyDenied(reason) => policy_denial(tool, command, mode, reason),
+        fcode_tools::ToolsError::PolicyDenied(reason) => {
+            policy_denial_with_approval(tool, command, mode, reason, approval_supported)
+        }
         other => CoreError::Backend(other.to_string()),
     }
 }
@@ -2178,6 +2318,7 @@ message = "post reviewed"
         let invocation = ToolInvocation {
             session_id: SessionId::new(),
             cwd: dir.path().to_path_buf(),
+            bound_cwd: None,
             turn_id: TurnId::new(),
             call_id: fcode_protocol::ToolCallId::new(),
             tool: "read_file".to_string(),
@@ -2207,6 +2348,7 @@ message = "post reviewed"
         let invocation = ToolInvocation {
             session_id: session,
             cwd: dir.path().to_path_buf(),
+            bound_cwd: None,
             turn_id: TurnId::new(),
             call_id: fcode_protocol::ToolCallId::new(),
             tool: "write_file".to_string(),
@@ -2236,6 +2378,7 @@ message = "post reviewed"
             let invocation = ToolInvocation {
                 session_id: session,
                 cwd: dir.path().to_path_buf(),
+                bound_cwd: None,
                 turn_id: TurnId::new(),
                 call_id: fcode_protocol::ToolCallId::new(),
                 tool: tool.to_string(),
@@ -2257,6 +2400,7 @@ mod permission_tests {
         ToolInvocation {
             session_id: session,
             cwd: std::env::temp_dir(),
+            bound_cwd: None,
             turn_id: TurnId::new(),
             call_id: fcode_protocol::ToolCallId::new(),
             tool: tool.to_string(),
@@ -2465,6 +2609,7 @@ mod phase4_tests {
         ToolInvocation {
             session_id: session,
             cwd: cwd.to_path_buf(),
+            bound_cwd: None,
             turn_id: TurnId::new(),
             call_id: fcode_protocol::ToolCallId::new(),
             tool: tool.to_string(),
@@ -2696,24 +2841,214 @@ mod phase4_tests {
         let text = error.to_string();
         assert!(text.contains("python"), "{text}");
         assert!(text.contains("allowlist"), "{text}");
+        assert!(!text.contains("Approve the request"), "{text}");
+        assert!(!text.contains("approved python"), "{text}");
     }
 
-    #[test]
-    fn remote_active_repo_selection_is_contained_under_remote_root() {
-        let resolved = WorkspaceDispatcher::resolve_active_repo(
+    #[tokio::test]
+    async fn filesystem_policy_denials_preserve_the_tool_name() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(outside.path().join("secret.txt"), "secret\n").expect("secret");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+        let cases: Vec<(&str, Value)> = vec![
+            ("read_file", serde_json::json!({"path": "../escape.txt"})),
+            (
+                "edit_file",
+                serde_json::json!({"path": "../escape.txt", "edits": []}),
+            ),
+            (
+                "write_file",
+                serde_json::json!({"path": "../escape.txt", "content": "x"}),
+            ),
+            ("list_dir", serde_json::json!({"path": "../escape"})),
+            ("delete_file", serde_json::json!({"path": "../escape.txt"})),
+            (
+                "project_diagnostics",
+                serde_json::json!({"kind": "auto", "path": "../escape"}),
+            ),
+        ];
+        for (tool, arguments) in cases {
+            let error = dispatcher
+                .dispatch(invocation(workspace.path(), session, tool, arguments))
+                .await
+                .expect_err("outside path denied");
+            match error {
+                CoreError::ToolPolicyDenied(denial) => {
+                    assert_eq!(denial.tool, tool, "{tool}: {denial:?}");
+                }
+                other => panic!("{tool}: expected policy denial, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn project_diagnostics_propagates_tool_policy_denied() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace.path().join("Cargo.toml"), "[package]\nname='x'\n")
+            .expect("manifest");
+        let permissions = Arc::new(PermissionRegistry::new());
+        let session = SessionId::new();
+        permissions.set(session, PermissionMode::SwarmAuto);
+        let dispatcher = WorkspaceDispatcher::new()
+            .with_permissions(permissions)
+            .without_shell();
+        let error = dispatcher
+            .dispatch(invocation(
+                workspace.path(),
+                session,
+                "project_diagnostics",
+                serde_json::json!({"kind": "auto"}),
+            ))
+            .await
+            .expect_err("policy denial must propagate");
+        match error {
+            CoreError::ToolPolicyDenied(denial) => assert_eq!(denial.tool, "run_command"),
+            other => panic!("expected ToolPolicyDenied, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_manifest_scan_counts_unique_child_directories() {
+        let root = tempfile::tempdir().expect("root");
+        let child_a = root.path().join("child-a");
+        let child_b = root.path().join("child-b");
+        std::fs::create_dir_all(&child_a).expect("child a");
+        std::fs::create_dir_all(&child_b).expect("child b");
+        std::fs::write(child_a.join("pyproject.toml"), "[project]\nname='a'\n").expect("pyproject");
+        std::fs::write(child_a.join("pytest.ini"), "[pytest]\n").expect("pytest ini");
+        std::fs::write(child_b.join("Cargo.toml"), "[package]\nname='b'\n").expect("cargo");
+        let script = remote_manifest_scan_script(&root.path().display().to_string());
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .expect("sh");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.ends_with("/child-a/pyproject.toml")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.ends_with("/child-b/Cargo.toml")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.ends_with("pytest.ini")),
+            "{lines:?}"
+        );
+
+        let permissions = Arc::new(PermissionRegistry::new());
+        let session = SessionId::new();
+        permissions.set(session, PermissionMode::SwarmAuto);
+        let dispatcher = WorkspaceDispatcher::new()
+            .with_permissions(permissions)
+            .without_shell();
+        let summary = dispatcher
+            .dispatch(invocation(
+                root.path(),
+                session,
+                "project_diagnostics",
+                serde_json::json!({"kind": "auto"}),
+            ))
+            .await
+            .expect("multi-repo summary");
+        assert!(summary.contains("kind: multi-repo"), "{summary}");
+        assert!(summary.contains("repos: 2"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn remote_active_repo_selection_is_contained_under_remote_root() {
+        let identity = |path: &str| {
+            let path = path.to_string();
+            async move { Ok(path) }
+        };
+        let resolved = WorkspaceDispatcher::resolve_remote_active_repo_with(
             "ssh:prod",
             Path::new("/srv/app"),
             "/srv/app/repo-b",
+            identity,
         )
+        .await
         .expect("contained remote child");
         assert_eq!(resolved, PathBuf::from("/srv/app/repo-b"));
-        let error = WorkspaceDispatcher::resolve_active_repo(
+        let error = WorkspaceDispatcher::resolve_remote_active_repo_with(
             "ssh:prod",
             Path::new("/srv/app"),
             "/srv/other",
+            identity,
         )
+        .await
         .expect_err("remote escape must be rejected");
         assert!(matches!(error, CoreError::Workspace(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn remote_active_repo_symlink_escape_is_rejected_before_policy_construction() {
+        let canonical_mapping = |path: &str| {
+            let canonical = match path {
+                "/srv/app" => "/srv/app",
+                "/srv/app/repo-b" => "/srv/private",
+                "/srv/app/repo-c" => "/srv/app2",
+                other => other,
+            };
+            let canonical = canonical.to_string();
+            async move { Ok(canonical) }
+        };
+        let symlink = WorkspaceDispatcher::resolve_remote_active_repo_with(
+            "ssh:prod",
+            Path::new("/srv/app"),
+            "/srv/app/repo-b",
+            canonical_mapping,
+        )
+        .await
+        .expect_err("remote symlink escape must be rejected");
+        assert!(matches!(symlink, CoreError::Workspace(_)), "{symlink:?}");
+        assert!(symlink.to_string().contains("/srv/private"), "{symlink}");
+
+        let boundary = WorkspaceDispatcher::resolve_remote_active_repo_with(
+            "ssh:prod",
+            Path::new("/srv/app"),
+            "/srv/app/repo-c",
+            canonical_mapping,
+        )
+        .await
+        .expect_err("sibling prefix must not match root");
+        assert!(matches!(boundary, CoreError::Workspace(_)), "{boundary:?}");
+
+        let valid = WorkspaceDispatcher::resolve_remote_active_repo_with(
+            "ssh:prod",
+            Path::new("/srv/app"),
+            "/srv/app/repo-b",
+            |path| {
+                let canonical = match path {
+                    "/srv/app" => "/srv/app",
+                    _ => "/srv/app/repo-b",
+                };
+                let canonical = canonical.to_string();
+                async move { Ok(canonical) }
+            },
+        )
+        .await
+        .expect("contained canonical child passes");
+        assert_eq!(valid, PathBuf::from("/srv/app/repo-b"));
     }
 
     #[cfg(unix)]

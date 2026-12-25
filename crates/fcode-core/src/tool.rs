@@ -31,6 +31,10 @@ pub struct ToolInvocation {
     pub session_id: SessionId,
     /// Canonical workspace authorized for this invocation.
     pub cwd: std::path::PathBuf,
+    /// Effective repository bound when the invocation was claimed, before any
+    /// approval wait. `None` keeps the legacy registry lookup for direct
+    /// dispatcher callers.
+    pub bound_cwd: Option<std::path::PathBuf>,
     /// Turn that requested the call.
     pub turn_id: TurnId,
     /// Claim identifier.
@@ -97,6 +101,21 @@ pub trait ApprovalGate: Send + Sync + 'static {
 /// Executes a claimed tool.
 #[async_trait]
 pub trait ToolDispatcher: Send + Sync + 'static {
+    /// Resolve the effective repository for a claimed invocation before any
+    /// approval wait. The engine stores this in [`ToolInvocation::bound_cwd`]
+    /// so repository switches during approval cannot redirect the call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the selected repository cannot be validated.
+    async fn bind_invocation_cwd(
+        &self,
+        _session_id: SessionId,
+        cwd: &std::path::Path,
+    ) -> Result<std::path::PathBuf, CoreError> {
+        Ok(cwd.to_path_buf())
+    }
+
     /// Run one tool and return its bounded output.
     ///
     /// # Errors

@@ -20,6 +20,10 @@ struct Meta {
     path: String,
     existed: bool,
     bytes: u64,
+    /// Canonical repository root captured when this checkpoint was written.
+    /// Legacy records omit it and fall back to the revert workspace argument.
+    #[serde(default)]
+    root: Option<String>,
 }
 
 /// One checkpointed turn.
@@ -112,10 +116,15 @@ impl CheckpointStore {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
+        let root_identity = dunce::canonicalize(workspace)
+            .unwrap_or_else(|_| workspace.to_path_buf())
+            .display()
+            .to_string();
         let meta = Meta {
             path: relative.display().to_string(),
             existed,
             bytes: old.len() as u64,
+            root: Some(root_identity),
         };
         std::fs::write(
             dir.join("meta.json"),
@@ -219,6 +228,22 @@ impl CheckpointStore {
                 continue;
             };
             let meta: Meta = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+            if let Some(recorded_root) = meta.root.as_deref() {
+                let recorded_root = Path::new(recorded_root);
+                let recorded_canonical = dunce::canonicalize(recorded_root).map_err(|error| {
+                    format!(
+                        "checkpoint root `{}` is unavailable: {error}",
+                        recorded_root.display()
+                    )
+                })?;
+                if recorded_canonical != workspace {
+                    return Err(format!(
+                        "checkpoint root `{}` does not match workspace `{}`",
+                        recorded_canonical.display(),
+                        workspace.display()
+                    ));
+                }
+            }
             let target = workspace.join(&meta.path);
             let relative = target
                 .strip_prefix(&workspace)
@@ -359,6 +384,83 @@ mod tests {
     }
 
     #[test]
+    fn legacy_checkpoint_without_root_falls_back_to_current_workspace() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("repo");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::write(workspace.join("legacy.txt"), "after\n").expect("after");
+        let store = CheckpointStore::new(temp.path().join("checkpoints"));
+        let session = SessionId::new();
+        let turn = TurnId::new();
+        let call = ToolCallId::new();
+        let dir = store.call_dir(session, turn, call);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join("meta.json"),
+            br#"{"path":"legacy.txt","existed":true,"bytes":7}"#,
+        )
+        .expect("meta");
+        std::fs::write(dir.join("old.bin"), "before\n").expect("old");
+        let reverted = store
+            .revert(session, Some(turn), None, &workspace)
+            .expect("legacy revert");
+        assert_eq!(reverted, vec!["legacy.txt".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("legacy.txt")).expect("read"),
+            "before\n"
+        );
+    }
+
+    #[test]
+    fn revert_refuses_mismatched_captured_root_without_touching_sibling_repo() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_a = temp.path().join("repo-a");
+        let repo_b = temp.path().join("repo-b");
+        std::fs::create_dir_all(&repo_a).expect("repo a");
+        std::fs::create_dir_all(&repo_b).expect("repo b");
+        std::fs::write(repo_a.join("target.txt"), "after\n").expect("a after");
+        std::fs::write(repo_b.join("target.txt"), "baseline b\n").expect("b baseline");
+        let store = CheckpointStore::new(temp.path().join("checkpoints"));
+        let (session, turn, call) = ids();
+        store
+            .save(
+                session,
+                turn,
+                call,
+                &repo_a,
+                &repo_a.join("target.txt"),
+                true,
+                b"baseline a\n",
+            )
+            .expect("save repo a");
+
+        let error = store
+            .revert(session, Some(turn), None, &repo_b)
+            .expect_err("switching repos must not redirect undo");
+        assert!(error.contains("does not match workspace"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(repo_b.join("target.txt")).expect("b read"),
+            "baseline b\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_a.join("target.txt")).expect("a read"),
+            "after\n"
+        );
+
+        store
+            .revert(session, Some(turn), None, &repo_a)
+            .expect("revert original repo");
+        assert_eq!(
+            std::fs::read_to_string(repo_a.join("target.txt")).expect("a restored"),
+            "baseline a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_b.join("target.txt")).expect("b unchanged"),
+            "baseline b\n"
+        );
+    }
+
+    #[test]
     fn reverting_a_single_call_keeps_sibling_edits() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("repo");
@@ -430,6 +532,7 @@ mod symlink_tests {
                 path: "link/outside.txt".to_string(),
                 existed: true,
                 bytes: 8,
+                root: None,
             })
             .expect("meta"),
         )

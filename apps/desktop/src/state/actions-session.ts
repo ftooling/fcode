@@ -448,7 +448,7 @@ export async function syncSelectedRepoToDaemon(sessionId = state.session): Promi
         activeRepoBySession.set(targetSession, desired);
       }
     } catch (error) {
-      if (epoch !== repoConfirmationEpoch) return;
+      if (epoch !== repoConfirmationEpoch || state.session !== targetSession) return;
       hooks.toast(
         t("repos.selectFailed", { error: describeError(error).message }),
       );
@@ -497,6 +497,7 @@ export async function createSession(): Promise<void> {
   state.session = sessionId;
   persistActiveSession(sessionId);
   await syncSelectedRepoToDaemon(sessionId);
+  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
   state.events = [];
   state.messages = [];
   state.lastSeq = 0;
@@ -592,12 +593,16 @@ function queueFollowUp(trimmed: string, sessionId?: string | null): void {
   hooks.toast(t("status.queued"));
 }
 
-/** Dequeue the head only when it is not bound to a different origin session. */
+/** Dequeue the first entry eligible for the current session, preserving per-session FIFO. */
 function dequeuePromptForCurrentSession() {
-  const next = state.queuedPrompts[0];
-  if (!next) return null;
-  if (next.sessionId && next.sessionId !== state.session) return null;
-  return dequeuePrompt();
+  const index = state.queuedPrompts.findIndex(
+    (item) => !item.sessionId || item.sessionId === state.session,
+  );
+  if (index < 0) return null;
+  if (index === 0) return dequeuePrompt();
+  const [next] = state.queuedPrompts.splice(index, 1);
+  state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+  return next ?? null;
 }
 
 /** Retry draining the queue after a daemon busy race settles. */
@@ -797,8 +802,9 @@ async function submitPromptText(
     void loadVerticalPanels("turn_end");
     submitInFlight = false;
     if (busyRace) {
+      const stopped = stopRequested;
       stopRequested = false;
-      scheduleQueueDrain();
+      if (!stopped) scheduleQueueDrain();
       return;
     }
     const eventsDuringTurn = state.events.filter(
