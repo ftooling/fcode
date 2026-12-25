@@ -331,7 +331,7 @@ async function boot(): Promise<void> {
     state.branch = String(info.branch ?? "main");
     state.daemon = String(info.daemon ?? "");
     if (state.daemon) window.__FCODE_DAEMON_URL__ = state.daemon;
-    state.version = String(info.version ?? "1.0.6");
+    state.version = String(info.version ?? "1.0.7-rc.4");
     $("#workspace-name").textContent = workspaceName(state.cwd) || t("sidebar.chooseFolder");
     $("#workspace-path").textContent = state.cwd ? displayWorkspacePath(state.cwd) : "";
     $("#branch").textContent = state.branch;

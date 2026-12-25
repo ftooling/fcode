@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
 PackageIdentifier: ftooling.fcode
-PackageVersion: 1.0.6
+PackageVersion: 1.0.7-rc.4
 InstallerType: nullsoft
 Scope: user
 InstallModes:
@@ -12,7 +12,7 @@ UpgradeBehavior: install
 InstallLocation: "%LOCALAPPDATA%\fcode"
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/ftooling/fcode/releases/download/v1.0.6/fcode_1.0.6_x64-setup.exe
+    InstallerUrl: https://github.com/ftooling/fcode/releases/download/v1.0.7-rc.4/fcode_1.0.7-rc.4_x64-setup.exe
     InstallerSha256: REPLACE_WITH_RELEASE_SHA256
     ProductCode: fcode
 ManifestType: installer
