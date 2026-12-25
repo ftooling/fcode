@@ -493,3 +493,64 @@ test("busy-409 retry stays bound to its originating session after a switch", asy
     ["rejected from A"],
   );
 });
+
+test("native Tauri status 0 SessionBusy triggers queue recovery and backoff", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-1";
+  const promptTimes = [];
+  harness.setApiPost(async (path) => {
+    if (path.endsWith("/prompt")) {
+      promptTimes.push(Date.now());
+      if (promptTimes.length === 1) {
+        throw {
+          status: 0,
+          code: "SessionBusy",
+          message: "daemon HTTP 409 SessionBusy: session already has an active turn",
+        };
+      }
+      return { stop: "completed" };
+    }
+    return {};
+  });
+  await harness.actions.sendPrompt("native busy prompt");
+  assert.equal(promptTimes.length, 1);
+  assert.equal(harness.state.queuedPrompts.length, 1);
+  assert.equal(
+    harness.state.events.some((event) => event.kind?.type === "error"),
+    false,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(promptTimes.length, 2);
+  assert.ok(promptTimes[1] - promptTimes[0] >= 120);
+  assert.equal(harness.state.queuedPrompts.length, 0);
+});
+
+test("syncSelectedRepoToDaemon aborts if state.session changes during in-flight wait", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-A";
+  harness.state.selectedRepoPath = "/tmp/project/child-x";
+  let releaseFirst;
+  const cwdBodies = [];
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/cwd")) {
+      cwdBodies.push({ path, cwd: body.cwd });
+      if (cwdBodies.length === 1) {
+        await new Promise((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+    }
+    return {};
+  });
+  const first = harness.actions.syncSelectedRepoToDaemon("session-A");
+  for (let attempt = 0; attempt < 20 && !releaseFirst; attempt += 1) await tick();
+  assert.ok(releaseFirst, "first cwd request should be in flight");
+  const waitingForA = harness.actions.syncSelectedRepoToDaemon("session-A");
+  harness.state.session = "session-B";
+  harness.state.selectedRepoPath = "/tmp/project/child-z";
+  releaseFirst();
+  await Promise.all([first, waitingForA]);
+  assert.deepEqual(cwdBodies, [
+    { path: "/api/v1/sessions/session-A/cwd", cwd: "/tmp/project/child-x" },
+  ]);
+});

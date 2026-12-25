@@ -432,6 +432,7 @@ export async function syncSelectedRepoToDaemon(sessionId = state.session): Promi
       // The owner handles and surfaces the request failure.
     }
   }
+  if (state.session !== targetSession) return;
   const selected = `${state.selectedRepoPath ?? ""}`.trim();
   const parentSelected = !selected || selected === state.cwd;
   const desired = parentSelected ? "" : selected;
@@ -754,10 +755,13 @@ async function submitPromptText(
     pendingUserPromptText = "";
     const described = describeError(error);
     const status = Number((error as { status?: unknown } | null)?.status ?? 0);
+    const isStructuredBusy =
+      /^session_?busy$/i.test(described.code) ||
+      /\b(?:daemon\s+http\s+409|sessionbusy|session_busy)\b/i.test(described.message);
     busyRace =
-      status === 409 &&
-      (/session_busy/i.test(described.code) ||
-        /sessionbusy|active turn|session is busy/i.test(described.message));
+      (status === 409 &&
+        (isStructuredBusy || /active turn|session is busy/i.test(described.message))) ||
+      (status === 0 && isStructuredBusy);
     if (busyRace) {
       // The client queue normally prevents this; a rare daemon race must keep
       // the user's text by enqueueing it bound to its originating session.
