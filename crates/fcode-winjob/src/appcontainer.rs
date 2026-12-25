@@ -84,8 +84,8 @@ mod imp {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_EXECUTE,
-        FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
-        WRITE_DAC,
+        FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+        OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
     };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -335,6 +335,28 @@ mod imp {
         }
     }
 
+    /// Grant minimal traverse and metadata rights on every ancestor directory.
+    ///
+    /// Git for Windows and other MSYS2 tools resolve the current directory
+    /// through the parent chain. Granting `FILE_TRAVERSE` and
+    /// `FILE_READ_ATTRIBUTES` without inheritance or list/data rights lets the
+    /// AppContainer reach the granted workspace without exposing sibling
+    /// contents. Failures on ancestors the user cannot modify are ignored.
+    fn grant_ancestor_traverse(workspace: &Path, sid: PSID) {
+        for ancestor in workspace.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            let _ = grant_access(
+                ancestor,
+                sid,
+                FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+                0,
+                false,
+            );
+        }
+    }
+
     fn profile_name_for_workspace(workspace: &Path) -> String {
         let normalized = clean_path(workspace).replace('\\', "/");
         #[cfg(windows)]
@@ -471,6 +493,7 @@ mod imp {
         let profile_name = profile_name_for_workspace(&workspace);
         let sid = create_or_derive_profile(&profile_name)?;
         ensure_null_device_access(sid.0);
+        grant_ancestor_traverse(&workspace, sid.0);
         grant_access(
             &workspace,
             sid.0,
