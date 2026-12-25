@@ -2,17 +2,18 @@
 layout: home
 homeShowcase: true
 title: fcode
-titleTemplate: yerel kodlama ajanı düzeneği
-description: Tek olay kaynaklı daemon, Ratatui TUI, Tauri v2 masaüstü uygulaması, yerleşik swarm ve sıkı model izin listesi sunan Rust ile yazılmış yerel kodlama ajanı düzeneği.
+titleTemplate: yerel kodlama ajanı harness'ı
+description: Tek olay kaynaklı daemon, Ratatui TUI, Tauri v2 masaüstü uygulaması, yerleşik swarm ve sıkı model izin listesi sunan Rust ile yazılmış yerel kodlama ajanı harness'ı.
 ---
 
 # fcode
 
-Yerel kodlama ajanı düzeneği. İnsan niyeti girer, doğrulanmış yazılım değişikliği çıkar. Ratatui terminal, Tauri v2 masaüstü uygulaması, headless CLI, MCP, ACP ve yerleşik `/swarm` orkestrasyonunun arkasında tek bir olay kaynaklı Rust daemon bulunur. Sürüm v1.0.6.
+Yerel kodlama ajanı harness'ı. İnsan niyeti girer, doğrulanmış yazılım değişikliği çıkar. Ratatui terminal, Tauri v2 masaüstü uygulaması, headless CLI, MCP, ACP ve yerleşik `/swarm` orkestrasyonunun arkasında tek bir olay kaynaklı Rust daemon bulunur. Sürüm v1.0.6.
 
 ## Tek motor, her ön yüz
 
 - **Olay kaynaklı daemon:** SQLite WAL journal'ı, tek yazıcı; CLI, TUI, Masaüstü, ACP ve MCP istemcileri tarafından paylaşılır.
+- **İşletim sistemine özgü sandbox:** yerel shell komutları için fail-closed bir yardımcının arkasında Linux Landlock, macOS Seatbelt ve Windows AppContainer.
 - **Sıfır yapılandırmayla başlatma, 330 sağlayıcı:** mevcut ortam anahtarları ve yerel loopback sunucuları ilk başlatmada kaydolur; `/connect` kataloğu arar. Her rota açıkça belirtilir ve listede olmayan bir model `ModelNotAllowed` hatasıyla başarısız olur.
 - **Yerleşik swarm:** orkestratör, planlayıcı, eleştirmen ve dosya kilidi çakışma veriyolu ile eleştirmen vetosuna sahip worktree çalışanları.
 - **Yalnızca Rust çalışma zamanı:** Python, LiteLLM, Node veya Electron yok. `jiff`, `rmcp`, `gix`, `ratatui 0.30`, SQLite ve Tauri v2 tek bir Cargo çalışma alanında.
