@@ -67,8 +67,12 @@ mod imp {
 
     use crate::JobObject;
     use sha2::{Digest, Sha256};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        NtOpenDirectoryObject, NtOpenSymbolicLinkObject, NtSetSecurityObject,
+    };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+        CloseHandle, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, UNICODE_STRING, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
         EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
@@ -255,6 +259,198 @@ mod imp {
             }
         }
         result
+    }
+
+    /// Set one ACE on an already-open kernel/device handle without Win32
+    /// inheritance propagation.
+    fn set_handle_dacl(handle: HANDLE, object_type: i32, sid: PSID, permissions: u32) -> bool {
+        let mut old_dacl: *mut ACL = std::ptr::null_mut();
+        let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: valid handle and out pointers; descriptor freed below.
+        let error = unsafe {
+            GetSecurityInfo(
+                handle,
+                object_type,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old_dacl,
+                std::ptr::null_mut(),
+                &mut security_descriptor,
+            )
+        };
+        if error != 0 {
+            return false;
+        }
+        let mut applied = false;
+        // SAFETY: EXPLICIT_ACCESS_W is a plain-old-data Win32 struct.
+        let mut entry: EXPLICIT_ACCESS_W = unsafe { std::mem::zeroed() };
+        entry.grfAccessPermissions = permissions;
+        entry.grfAccessMode = GRANT_ACCESS;
+        entry.grfInheritance = 0;
+        entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+        entry.Trustee.ptstrName = sid.cast::<u16>();
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: one valid entry and valid old DACL/out pointer.
+        let merge = unsafe { SetEntriesInAclW(1, &entry, old_dacl, &mut new_dacl) };
+        if merge == 0 && !new_dacl.is_null() {
+            // SAFETY: absolute security descriptor backed by stack storage.
+            let mut absolute: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+            let initialized = unsafe {
+                InitializeSecurityDescriptor((&raw mut absolute).cast::<std::ffi::c_void>(), 1)
+            };
+            let dacl_set = initialized != 0
+                && unsafe {
+                    SetSecurityDescriptorDacl(
+                        (&raw mut absolute).cast::<std::ffi::c_void>(),
+                        1,
+                        new_dacl,
+                        0,
+                    )
+                } != 0;
+            if dacl_set {
+                let mut relative_len = 0u32;
+                // SAFETY: sizing call with null pointer is expected to fail with size.
+                unsafe {
+                    MakeSelfRelativeSD(
+                        (&raw mut absolute).cast::<std::ffi::c_void>(),
+                        std::ptr::null_mut(),
+                        &mut relative_len,
+                    );
+                }
+                let mut relative = vec![0u8; relative_len as usize];
+                let converted = unsafe {
+                    MakeSelfRelativeSD(
+                        (&raw mut absolute).cast::<std::ffi::c_void>(),
+                        relative.as_mut_ptr().cast::<std::ffi::c_void>(),
+                        &mut relative_len,
+                    )
+                };
+                if converted != 0 {
+                    // SAFETY: valid handle and self-relative security descriptor.
+                    let status = unsafe {
+                        NtSetSecurityObject(
+                            handle,
+                            DACL_SECURITY_INFORMATION,
+                            relative.as_mut_ptr().cast::<std::ffi::c_void>(),
+                        )
+                    };
+                    applied = status >= 0;
+                }
+            }
+            // SAFETY: pointer allocated by SetEntriesInAclW.
+            unsafe {
+                LocalFree(new_dacl as HLOCAL);
+            }
+        }
+        // SAFETY: descriptor allocated by GetSecurityInfo.
+        unsafe {
+            if !security_descriptor.is_null() {
+                LocalFree(security_descriptor as HLOCAL);
+            }
+        }
+        applied
+    }
+
+    fn open_object_for_dacl(path: &str, symbolic_link: bool) -> Option<HANDLE> {
+        let mut name: Vec<u16> = path.encode_utf16().collect();
+        let unicode = UNICODE_STRING {
+            Length: u16::try_from(name.len() * 2).ok()?,
+            MaximumLength: u16::try_from((name.len() + 1) * 2).ok()?,
+            Buffer: name.as_mut_ptr(),
+        };
+        let mut attributes: OBJECT_ATTRIBUTES = unsafe { std::mem::zeroed() };
+        attributes.Length = u32::try_from(std::mem::size_of::<OBJECT_ATTRIBUTES>()).ok()?;
+        attributes.ObjectName = &raw const unicode;
+        let mut handle: HANDLE = std::ptr::null_mut();
+        let desired = 0x0002_0000 | 0x0004_0000; // READ_CONTROL | WRITE_DAC
+        // SAFETY: valid object attributes/name buffers stay alive across call.
+        let status = unsafe {
+            if symbolic_link {
+                NtOpenSymbolicLinkObject(&mut handle, desired, &raw const attributes)
+            } else {
+                NtOpenDirectoryObject(&mut handle, desired, &raw const attributes)
+            }
+        };
+        if status >= 0 && !handle.is_null() {
+            Some(handle)
+        } else {
+            None
+        }
+    }
+
+    /// Best-effort AppContainer grants for the NT object namespace so
+    /// `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)` can resolve DOS paths.
+    ///
+    /// Some Windows builds omit AppContainer package SID access from the mount
+    /// manager objects, which makes Git for Windows and other MSYS2 tools fail
+    /// to read their current working directory. Grant only read/query rights
+    /// for this workspace's AppContainer SID.
+    fn grant_mount_manager_access(sid: PSID, workspace: &Path) {
+        if let Some(handle) = open_object_for_dacl(r"\GLOBAL??", false) {
+            let _ = set_handle_dacl(
+                handle,
+                SE_KERNEL_OBJECT,
+                sid,
+                0x0000_0001 | 0x0000_0002 | 0x0002_0000,
+            );
+            // SAFETY: handle opened above.
+            unsafe { CloseHandle(handle) };
+        }
+        let mut links = vec![r"\GLOBAL??\MountPointManager".to_string()];
+        // Cover the system drive and the workspace drive letter.
+        if let Some(drive) = workspace.drive_letter() {
+            links.push(format!(r"\GLOBAL??\{drive}:"));
+        }
+        if let Ok(system_drive) = std::env::var("SystemDrive") {
+            let trimmed = system_drive.trim();
+            if !trimmed.is_empty()
+                && !links
+                    .iter()
+                    .any(|link| link.ends_with(&format!("{trimmed}")))
+            {
+                links.push(format!(r"\GLOBAL??\{trimmed}"));
+            }
+        }
+        for link in links {
+            if let Some(handle) = open_object_for_dacl(&link, true) {
+                let _ = set_handle_dacl(handle, SE_KERNEL_OBJECT, sid, 0x0000_0001 | 0x0002_0000);
+                // SAFETY: handle opened above.
+                unsafe { CloseHandle(handle) };
+            }
+        }
+        let device = wide(r"\\.\MountPointManager");
+        // SAFETY: path is NUL-terminated and outputs are valid handles.
+        let handle = unsafe {
+            CreateFileW(
+                device.as_ptr(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+            let _ = set_handle_dacl(handle, SE_KERNEL_OBJECT, sid, FILE_GENERIC_READ);
+            // SAFETY: handle opened above.
+            unsafe { CloseHandle(handle) };
+        }
+    }
+
+    trait WorkspaceDrive {
+        fn drive_letter(&self) -> Option<char>;
+    }
+
+    impl WorkspaceDrive for Path {
+        fn drive_letter(&self) -> Option<char> {
+            let text = clean_path(self);
+            let mut chars = text.chars();
+            let letter = chars.next()?;
+            (letter.is_ascii_alphabetic() && chars.next() == Some(':')).then_some(letter)
+        }
     }
 
     /// Best-effort grant of NUL device access for this AppContainer SID.
@@ -603,6 +799,7 @@ mod imp {
         let profile_name = profile_name_for_workspace(&workspace);
         let sid = create_or_derive_profile(&profile_name)?;
         ensure_null_device_access(sid.0);
+        grant_mount_manager_access(sid.0, &workspace);
         grant_ancestor_traverse(&workspace, sid.0);
         grant_access(
             &workspace,

@@ -128,8 +128,9 @@ Regression tests cover:
     SID from the device DACL; without that permission the host DACL is left
     untouched. It also best-effort grants the AppContainer SID only
     `FILE_TRAVERSE` and `FILE_READ_ATTRIBUTES` on ancestor directories
-    (non-inheriting, without list or data rights) so MSYS2 tools such as Git
-    for Windows can resolve the granted workspace path. The child also keeps
+    (non-inheriting, without list or data rights) and minimal read/query
+    access on the mount-manager NT objects so MSYS2 tools such as Git for
+    Windows can resolve the granted workspace path. The child also keeps
     standard AppContainer access (its own
     profile storage and locations that grant `ALL APPLICATION PACKAGES`); the
     escape test verifies ordinary user temp locations outside the granted
