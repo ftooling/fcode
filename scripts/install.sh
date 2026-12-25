@@ -97,7 +97,7 @@ if [ "$version" = "latest" ]; then
       fi
       ;;
   esac
-  version="$(curl -fsSL --proto '=https' --tlsv1.2 "${headers[@]}" "$api" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1)"
+  version="$(curl -fsSL --proto '=https' --tlsv1.2 ${headers[@]+"${headers[@]}"} "$api" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1)"
   [ -n "$version" ] || fail "cannot resolve the latest release; set FCODE_VERSION"
 fi
 
@@ -115,9 +115,9 @@ case "$base" in
     fi
     ;;
 esac
-curl -fL --proto '=https' --tlsv1.2 "${headers[@]}" -o "$tmp/$asset" "$url" || fail "download failed: $url"
+curl -fL --proto '=https' --tlsv1.2 ${headers[@]+"${headers[@]}"} -o "$tmp/$asset" "$url" || fail "download failed: $url"
 
-if curl -fL --proto '=https' --tlsv1.2 "${headers[@]}" -o "$tmp/SHA256SUMS.txt" "${base}/v${version}/SHA256SUMS.txt" 2>/dev/null; then
+if curl -fL --proto '=https' --tlsv1.2 ${headers[@]+"${headers[@]}"} -o "$tmp/SHA256SUMS.txt" "${base}/v${version}/SHA256SUMS.txt" 2>/dev/null; then
   if command -v sha256sum >/dev/null 2>&1; then
     hash_cmd=(sha256sum)
   elif command -v shasum >/dev/null 2>&1; then
