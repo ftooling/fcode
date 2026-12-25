@@ -652,6 +652,119 @@ test("session B follow-up drains past session A paused queue head", async () => 
   );
 });
 
+test("completed turn in session A does not drain session B paused queue", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-A";
+  harness.state.selectionEpoch = 1;
+  let releaseTurn;
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/prompt") && body.text === "A turn") {
+      return new Promise((resolve) => {
+        releaseTurn = () => resolve({ stop: "completed" });
+      });
+    }
+    return { stop: "completed" };
+  });
+  const active = harness.actions.sendPrompt("A turn");
+  for (let attempt = 0; attempt < 20 && !releaseTurn; attempt += 1) await tick();
+  assert.ok(releaseTurn, "session A turn should be in flight");
+  harness.state.session = "session-B";
+  harness.state.selectionEpoch = 2;
+  harness.state.queuedPrompts = [
+    { id: "b", text: "B paused", kind: "follow-up", sessionId: "session-B" },
+  ];
+  harness.state.queuedPrompt = "B paused";
+  releaseTurn();
+  await active;
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.deepEqual(
+    prompts.map((call) => call.body.text),
+    ["A turn"],
+  );
+  assert.deepEqual(
+    harness.state.queuedPrompts.map((item) => item.text),
+    ["B paused"],
+  );
+});
+
+test("busy-409 drain timer is bound to its originating session", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-A";
+  harness.state.selectionEpoch = 1;
+  harness.setApiPost(async (path) => {
+    if (path.endsWith("/prompt")) {
+      throw {
+        status: 409,
+        code: "SessionBusy",
+        message: "session session-A already has an active turn",
+      };
+    }
+    return {};
+  });
+  await harness.actions.sendPrompt("A busy");
+  harness.state.session = "session-B";
+  harness.state.selectionEpoch = 2;
+  harness.state.queuedPrompts.push({
+    id: "b",
+    text: "B queued",
+    kind: "follow-up",
+    sessionId: "session-B",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].body.text, "A busy");
+  assert.deepEqual(
+    harness.state.queuedPrompts.map((item) => item.text),
+    ["A busy", "B queued"],
+  );
+});
+
+test("Send now steers reliably across a busy-409 race", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-1";
+  let rejectBusy;
+  let promptAttempts = 0;
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/prompt")) {
+      promptAttempts += 1;
+      if (body.text === "busy base" && promptAttempts === 1) {
+        return new Promise((_, reject) => {
+          rejectBusy = () =>
+            reject({
+              status: 409,
+              code: "SessionBusy",
+              message: "session already has an active turn",
+            });
+        });
+      }
+      return { stop: "completed" };
+    }
+    return {};
+  });
+  const active = harness.actions.sendPrompt("busy base");
+  for (let attempt = 0; attempt < 20 && !rejectBusy; attempt += 1) await tick();
+  assert.ok(rejectBusy, "busy prompt should be in flight");
+  await harness.actions.sendPrompt("queued steer");
+  const queuedId = harness.state.queuedPrompts[0]?.id;
+  assert.ok(queuedId, "queued steer should have an id");
+  await harness.actions.sendQueuedNow(queuedId);
+  rejectBusy();
+  await active;
+  const promptTexts = () =>
+    harness.calls
+      .filter((call) => call.path.endsWith("/prompt"))
+      .map((call) => call.body.text);
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    if (promptTexts().includes("queued steer")) break;
+    await tick();
+  }
+  const texts = promptTexts();
+  assert.equal(texts[0], "busy base");
+  assert.equal(texts[1], "queued steer");
+});
+
 test("repo sync failure does not roll back another session selection", async () => {
   const harness = createActionsModule();
   harness.state.session = "session-A";

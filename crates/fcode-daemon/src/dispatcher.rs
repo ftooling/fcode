@@ -159,20 +159,11 @@ impl WorkspaceDispatcher {
         selected: &str,
     ) -> Result<PathBuf, CoreError> {
         if env_id == DEFAULT_ENVIRONMENT_ID {
-            let root = dunce::canonicalize(workspace).map_err(|error| {
-                CoreError::Workspace(format!("workspace canonicalize: {error}"))
-            })?;
-            let selected = dunce::canonicalize(selected).map_err(|error| {
-                CoreError::Workspace(format!("active repository canonicalize: {error}"))
-            })?;
-            if selected != root && !selected.starts_with(&root) {
-                return Err(CoreError::Workspace(format!(
-                    "active repository `{}` escapes workspace root `{}`",
-                    selected.display(),
-                    root.display()
-                )));
-            }
-            return Ok(selected);
+            return crate::checkpoints::canonicalize_workspace_selection(
+                workspace,
+                Path::new(selected),
+            )
+            .map_err(CoreError::Workspace);
         }
         let env_owned = env_id.to_string();
         Self::resolve_remote_active_repo_with(env_id, workspace, selected, |path| {
@@ -196,6 +187,46 @@ impl WorkspaceDispatcher {
         let root = remote_posix_cwd(env_id, workspace);
         let resolved = resolve_remote_under_root(&root, selected, env_id)?;
         let canonical_root = canonicalize(&root).await?;
+        let canonical_selected = canonicalize(&resolved).await?;
+        if !remote_active_repo_contained(&canonical_root, &canonical_selected) {
+            return Err(CoreError::Workspace(format!(
+                "active repository `{canonical_selected}` escapes workspace root `{canonical_root}`"
+            )));
+        }
+        Ok(PathBuf::from(canonical_selected))
+    }
+
+    /// Validate an already-bound remote repository against the canonical
+    /// remote workspace root. The bound path was canonicalized when claimed,
+    /// so the raw workspace path (which may itself be a symlink) must be
+    /// canonicalized before the lexical containment check.
+    async fn resolve_bound_remote_active_repo(
+        env_id: &str,
+        workspace: &Path,
+        bound: &str,
+    ) -> Result<PathBuf, CoreError> {
+        let env_owned = env_id.to_string();
+        Self::resolve_bound_remote_active_repo_with(env_id, workspace, bound, |path| {
+            let env_owned = env_owned.clone();
+            let path = path.to_string();
+            async move { canonicalize_remote_path(&env_owned, &path).await }
+        })
+        .await
+    }
+
+    async fn resolve_bound_remote_active_repo_with<F, Fut>(
+        env_id: &str,
+        workspace: &Path,
+        bound: &str,
+        canonicalize: F,
+    ) -> Result<PathBuf, CoreError>
+    where
+        F: Fn(&str) -> Fut,
+        Fut: std::future::Future<Output = Result<String, CoreError>>,
+    {
+        let raw_root = remote_posix_cwd(env_id, workspace);
+        let canonical_root = canonicalize(&raw_root).await?;
+        let resolved = resolve_remote_under_root(&canonical_root, bound, env_id)?;
         let canonical_selected = canonicalize(&resolved).await?;
         if !remote_active_repo_contained(&canonical_root, &canonical_selected) {
             return Err(CoreError::Workspace(format!(
@@ -1211,7 +1242,11 @@ impl ToolDispatcher for WorkspaceDispatcher {
                 .as_ref()
                 .and_then(|repos| repos.get(invocation.session_id)),
         };
+        let bound_remote = invocation.bound_cwd.is_some() && env_id != DEFAULT_ENVIRONMENT_ID;
         let effective_cwd = match selected {
+            Some(selected) if bound_remote => {
+                Self::resolve_bound_remote_active_repo(&env_id, &invocation.cwd, &selected).await?
+            }
             Some(selected) => {
                 Self::resolve_active_repo(&env_id, &invocation.cwd, &selected).await?
             }
@@ -2998,6 +3033,38 @@ mod phase4_tests {
         .await
         .expect_err("remote escape must be rejected");
         assert!(matches!(error, CoreError::Workspace(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn bound_remote_path_is_validated_against_canonical_symlinked_root() {
+        let canonical_mapping = |path: &str| {
+            let canonical = match path {
+                "/srv/link/repo" => "/srv/real/repo",
+                "/srv/real/repo/repo-a" => "/srv/real/repo/repo-a",
+                other => other,
+            };
+            let canonical = canonical.to_string();
+            async move { Ok(canonical) }
+        };
+        let resolved = WorkspaceDispatcher::resolve_bound_remote_active_repo_with(
+            "ssh:prod",
+            Path::new("/srv/link/repo"),
+            "/srv/real/repo/repo-a",
+            canonical_mapping,
+        )
+        .await
+        .expect("canonical root accepts bound child");
+        assert_eq!(resolved, PathBuf::from("/srv/real/repo/repo-a"));
+
+        let escaped = WorkspaceDispatcher::resolve_bound_remote_active_repo_with(
+            "ssh:prod",
+            Path::new("/srv/link/repo"),
+            "/srv/outside",
+            canonical_mapping,
+        )
+        .await
+        .expect_err("bound path outside canonical root must be rejected");
+        assert!(matches!(escaped, CoreError::Workspace(_)), "{escaped:?}");
     }
 
     #[tokio::test]

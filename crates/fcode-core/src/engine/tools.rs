@@ -191,11 +191,27 @@ impl SessionEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             PathBuf::from(store.session(session_id)?.cwd)
         };
-        let (bound_cwd, binding_error) =
-            match dispatcher.bind_invocation_cwd(session_id, &cwd).await {
-                Ok(path) => (path, None),
-                Err(error) => (cwd.clone(), Some(error)),
-            };
+        let binding = if let Some(gate) = cancel.as_ref() {
+            let bind = dispatcher.bind_invocation_cwd(session_id, &cwd);
+            tokio::pin!(bind);
+            tokio::select! {
+                biased;
+                result = &mut bind => Some(result),
+                () = gate.cancelled() => None,
+            }
+        } else {
+            Some(dispatcher.bind_invocation_cwd(session_id, &cwd).await)
+        };
+        let (bound_cwd, binding_error) = match binding {
+            Some(Ok(path)) => (path, None),
+            Some(Err(error)) => (cwd.clone(), Some(error)),
+            None => (
+                cwd.clone(),
+                Some(CoreError::Backend(
+                    "tool cancelled before dispatch: session is ending".into(),
+                )),
+            ),
+        };
         let mut approved_by_user = self
             .inner
             .approvals

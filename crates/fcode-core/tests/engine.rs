@@ -1492,6 +1492,111 @@ impl ModelBackend for OneToolStepBackend {
     }
 }
 
+struct BlockingBindDispatcher {
+    started: Arc<Notify>,
+}
+
+#[async_trait]
+impl fcode_core::ToolDispatcher for BlockingBindDispatcher {
+    async fn bind_invocation_cwd(
+        &self,
+        _session_id: SessionId,
+        _cwd: &std::path::Path,
+    ) -> Result<std::path::PathBuf, CoreError> {
+        self.started.notify_waiters();
+        std::future::pending::<()>().await;
+        unreachable!("pending bind never resolves")
+    }
+
+    async fn dispatch(&self, _invocation: fcode_core::ToolInvocation) -> Result<String, CoreError> {
+        Ok("never".to_string())
+    }
+}
+
+#[tokio::test]
+async fn cancelled_turn_closes_its_claimed_tool_during_stalled_bind() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started = Arc::new(Notify::new());
+    let backend = Arc::new(OneToolStepBackend {
+        step: Mutex::new(Some(fcode_core::ModelStep {
+            text: String::new(),
+            reasoning: None,
+            usage: None,
+            calls: vec![fcode_core::ModelToolCall {
+                provider_call_id: "call_bind_cancel".to_string(),
+                tool: "read_file".to_string(),
+                arguments: serde_json::json!({"path": "README.md"}),
+                thought_signature: None,
+            }],
+        })),
+    });
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("bind-cancel.sqlite3"),
+        backend,
+        Some(Arc::new(BlockingBindDispatcher {
+            started: Arc::clone(&started),
+        })),
+    )
+    .expect("engine");
+    let started_session = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let ticket = engine
+        .begin_prompt(started_session.summary.id, TurnId::new(), "cancel bind")
+        .expect("ticket");
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.run_ticket(ticket, "cancel bind".into()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("bind starts");
+    let turn_id = {
+        let snapshot = engine
+            .snapshot(started_session.summary.id)
+            .expect("snapshot");
+        snapshot
+            .events
+            .iter()
+            .find_map(|event| match &event.kind {
+                SessionEventKind::ToolCallRequested { turn_id, .. } => Some(*turn_id),
+                _ => None,
+            })
+            .expect("tool turn")
+    };
+    assert!(engine.cancel_turn(started_session.summary.id, turn_id));
+    let _ = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("cancelled turn ends despite stalled bind");
+    let snapshot = engine
+        .snapshot(started_session.summary.id)
+        .expect("snapshot");
+    assert_eq!(
+        snapshot
+            .events
+            .iter()
+            .filter(|event| matches!(event.kind, SessionEventKind::ToolCallRequested { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        snapshot
+            .events
+            .iter()
+            .filter(|event| matches!(event.kind, SessionEventKind::ToolCallCompleted { .. }))
+            .count(),
+        1
+    );
+    assert!(
+        engine
+            .pending_tool_calls(started_session.summary.id)
+            .expect("pending")
+            .is_empty()
+    );
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+}
+
 #[tokio::test]
 async fn cancelled_turn_closes_its_claimed_tool_exactly_once() {
     let dir = tempfile::tempdir().expect("tempdir");

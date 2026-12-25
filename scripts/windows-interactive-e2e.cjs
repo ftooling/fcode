@@ -79,19 +79,21 @@ function ensureLocalFixture(dir) {
 }
 
 async function ensureFixtureWorkspace(page, fixtureDir) {
-  ensureLocalFixture(fixtureDir);
+  const resolvedFixture = path.resolve(fixtureDir);
+  ensureLocalFixture(resolvedFixture);
+  const canonicalFixture = fs.realpathSync(resolvedFixture);
   const readWorkspace = () =>
     page.evaluate(() => document.querySelector("#workspace-path")?.textContent?.trim() ?? "");
   const current = await readWorkspace();
-  if (normalizeWindowsPath(current) === normalizeWindowsPath(fixtureDir)) return;
+  if (normalizeWindowsPath(current) === normalizeWindowsPath(canonicalFixture)) return;
   const switched = await page.evaluate(async (target) => {
     const internals = window.__TAURI_INTERNALS__;
     if (!internals || typeof internals.invoke !== "function") return false;
     await internals.invoke("set_workspace", { path: target });
     return true;
-  }, fixtureDir);
+  }, canonicalFixture);
   if (!switched) {
-    throw new Error(`cannot select local E2E fixture workspace: ${fixtureDir}`);
+    throw new Error(`cannot select local E2E fixture workspace: ${canonicalFixture}`);
   }
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.waitForTimeout(3500);
@@ -102,8 +104,8 @@ async function ensureFixtureWorkspace(page, fixtureDir) {
     await page.waitForTimeout(300);
   }
   const selected = await readWorkspace();
-  if (normalizeWindowsPath(selected) !== normalizeWindowsPath(fixtureDir)) {
-    throw new Error(`fixture workspace not selected: expected ${fixtureDir}, got ${selected}`);
+  if (normalizeWindowsPath(selected) !== normalizeWindowsPath(canonicalFixture)) {
+    throw new Error(`fixture workspace not selected: expected ${canonicalFixture}, got ${selected}`);
   }
 }
 

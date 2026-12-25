@@ -242,3 +242,98 @@ async fn undo_refuses_sibling_repo_mismatch_and_restores_original_repo() {
         "baseline b\n"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn undo_rejects_symlink_swapped_child_repo_without_touching_outside() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let parent = temp.path().join("parent");
+    let repo_a = parent.join("repo-a");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&repo_a).expect("repo a");
+    std::fs::create_dir_all(&outside).expect("outside");
+    std::fs::write(repo_a.join("target.txt"), "baseline a\n").expect("a baseline");
+    std::fs::write(outside.join("target.txt"), "outside safe\n").expect("outside target");
+    let canonical_a = dunce::canonicalize(&repo_a).expect("canonical a");
+
+    let checkpoints = Arc::new(CheckpointStore::new(temp.path().join("checkpoints")));
+    let permissions = Arc::new(PermissionRegistry::new());
+    let active = Arc::new(ActiveRepoRegistry::new());
+    let engine = SessionEngine::open(
+        temp.path().join("undo-symlink.sqlite3"),
+        Arc::new(NoopBackend),
+    )
+    .expect("engine");
+    let state = Arc::new(
+        DaemonState::new(engine)
+            .with_checkpoints(Arc::clone(&checkpoints))
+            .with_permissions(Arc::clone(&permissions))
+            .with_active_repos(Arc::clone(&active)),
+    );
+    let app = http::router(state);
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "cwd": parent.display().to_string(),
+                        "model": "mock/model",
+                        "title": "undo symlink",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("create session");
+    assert_eq!(created.status(), StatusCode::OK);
+    let created = body_json(created).await;
+    let session = SessionId::from_str(created["session"]["id"].as_str().expect("session id"))
+        .expect("session id");
+    permissions.set(session, PermissionMode::AutoEdit);
+    active.set(session, canonical_a.display().to_string());
+
+    let turn = TurnId::new();
+    let call = ToolCallId::new();
+    checkpoints
+        .save(
+            session,
+            turn,
+            call,
+            &repo_a,
+            &repo_a.join("target.txt"),
+            true,
+            b"baseline a\n",
+        )
+        .expect("save checkpoint");
+    std::fs::write(repo_a.join("target.txt"), "edited a\n").expect("edit a");
+
+    std::fs::remove_dir_all(&repo_a).expect("remove repo a");
+    std::os::unix::fs::symlink(&outside, &repo_a).expect("swap repo a symlink");
+
+    let refused = app
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session}/undo"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("undo symlink swap");
+    assert!(
+        matches!(
+            refused.status(),
+            StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+        ),
+        "unexpected status {}",
+        refused.status()
+    );
+    let refused = body_json(refused).await;
+    assert_eq!(refused["code"], "checkpoint_revert_failed");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("target.txt")).expect("outside read"),
+        "outside safe\n"
+    );
+}
