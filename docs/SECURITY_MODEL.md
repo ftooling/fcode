@@ -97,6 +97,14 @@ Regression tests cover:
   `perl`, `ruby`, `php`) and network fetchers (`curl`, `wget`) are denied by
   default;
 - `FCODE_SHELL_ALLOWLIST` can extend the list explicitly;
+- in interactive approval mode (`ask`), an explicit human approval for a
+  `run_command` call permits the `python` and `python3` interpreters to run
+  inside the same OS sandbox; the default raw allowlist still denies them,
+  shell wrappers and network fetchers remain denied, and `swarm-auto` requires
+  an explicit `FCODE_SHELL_ALLOWLIST` entry;
+- policy denials are reported as structured `ToolPolicyDenied` errors with the
+  blocked command, active mode, reason, and remediation hint, never as
+  `model backend failed:`;
 - destructive patterns are rejected;
 - a hard 180-second timeout and `kill_on_drop`;
 - the child environment is sanitized;

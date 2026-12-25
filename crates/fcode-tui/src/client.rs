@@ -1167,4 +1167,16 @@ mod v105_tests {
         );
         assert_eq!(message.matches("model backend failed:").count(), 1);
     }
+
+    #[test]
+    fn policy_denied_error_body_is_not_wrapped_as_backend_failure() {
+        let body = r#"{"code":"ToolPolicyDenied","message":"tool policy denied: command `python` is not on the shell allowlist; approve in ask mode or add FCODE_SHELL_ALLOWLIST"}"#;
+        let message = decode_error_message(403, body);
+        assert!(
+            message.contains("daemon HTTP 403: tool policy denied:"),
+            "{message}"
+        );
+        assert!(message.contains("python"), "{message}");
+        assert!(!message.contains("model backend failed:"), "{message}");
+    }
 }

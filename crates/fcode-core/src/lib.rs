@@ -24,7 +24,7 @@ pub use engine::{
     PromptTicket, SessionEngine, SessionOptions, StartSessionRequest, StartedSession, TurnOutcome,
     TurnStop, clamp_agent_steps,
 };
-pub use error::CoreError;
+pub use error::{CoreError, ToolPolicyDenied};
 pub use tool::{ApprovalGate, ApprovalPrompt, ToolClaim, ToolDispatcher, ToolInvocation};
 
 /// Package identifier for this crate.

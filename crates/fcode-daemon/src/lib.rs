@@ -4,6 +4,7 @@
 //! fcode daemon: real provider agent runtime, IPC listener, and HTTP API.
 
 pub mod acp_executor;
+pub mod active_repo;
 pub mod api_extra;
 pub mod approval;
 pub mod automations_api;

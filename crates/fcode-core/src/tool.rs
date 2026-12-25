@@ -39,6 +39,10 @@ pub struct ToolInvocation {
     pub tool: String,
     /// Validated JSON arguments.
     pub arguments: Value,
+    /// Whether the user explicitly approved this invocation in the current
+    /// session (one-time or for the session). Policy-gated interactive
+    /// interpreters require this signal; it never widens the default allowlist.
+    pub approved_by_user: bool,
 }
 
 /// One capability that needs a human decision before dispatch.
@@ -79,6 +83,15 @@ pub trait ApprovalGate: Send + Sync + 'static {
     /// Implementations must not treat this as an approval or denial; the
     /// engine journals the denial itself.
     fn withdraw(&self, _session_id: SessionId, _approval_id: ApprovalId) {}
+
+    /// Whether the user granted blanket session approval to this session.
+    ///
+    /// Used only to propagate the existing approval decision into the
+    /// dispatcher. Defaults to false so test gates and read-only clients never
+    /// approve implicitly.
+    fn approved_for_session(&self, _session_id: SessionId) -> bool {
+        false
+    }
 }
 
 /// Executes a claimed tool.

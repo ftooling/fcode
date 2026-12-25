@@ -51,11 +51,28 @@ async function audit(page, label) {
   console.log(`AUDIT_OK ${label}`);
 }
 
+function selectAppPage(context) {
+  const pages = context.pages();
+  return (
+    pages.find((candidate) => {
+      const url = candidate.url();
+      return url.includes("tauri.localhost") || url.startsWith("http://localhost") || url.startsWith("http://127.0.0.1");
+    }) ?? pages[0]
+  );
+}
+
 (async () => {
   const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
   const context = browser.contexts()[0];
-  const page = context.pages()[0];
+  const page = selectAppPage(context);
   const errors = [];
+  const unexpectedResponses = [];
+  page.on("response", (response) => {
+    const status = response.status();
+    if (status === 409 || status >= 500) {
+      unexpectedResponses.push(`${status} ${response.request().method()} ${response.url()}`);
+    }
+  });
   page.on("console", (message) => { if (message.type() === "error") errors.push(message.text()); });
   page.on("pageerror", (error) => errors.push(String(error)));
   await page.waitForTimeout(6000);
@@ -135,6 +152,7 @@ async function audit(page, label) {
   await page.screenshot({ path: `${shots}/desktop-v12-approved-${stamp}.png` });
 
   if (errors.length) throw new Error(`webview console errors: ${errors.slice(0, 5).join(" | ")}`);
+  if (unexpectedResponses.length) throw new Error(`unexpected 409/5xx responses: ${unexpectedResponses.slice(0, 5).join(" | ")}`);
   console.log(JSON.stringify({ ok: true, stamp, approval: approval.slice(0, 200), errors }));
   await browser.close();
 })().catch((error) => {

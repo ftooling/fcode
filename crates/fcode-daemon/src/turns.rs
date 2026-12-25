@@ -34,11 +34,22 @@ struct ActiveTurnHandle {
 /// Per-session registry of daemon-owned background turns.
 const MAX_COMPLETED_TURNS: usize = 256;
 
+#[derive(Clone)]
+struct QueuedPrompt {
+    text: String,
+    images: Vec<PromptImage>,
+    options: PromptOptions,
+    policy: SessionPolicy,
+    permission: PermissionMode,
+    provider: Option<String>,
+}
+
 #[derive(Default)]
 pub struct TurnRuntime {
     active: Mutex<HashMap<SessionId, ActiveTurnHandle>>,
     completed: Mutex<HashMap<(SessionId, TurnId), TurnCompletion>>,
     completed_order: Mutex<VecDeque<(SessionId, TurnId)>>,
+    queued: Mutex<HashMap<SessionId, VecDeque<QueuedPrompt>>>,
 }
 
 impl std::fmt::Debug for TurnRuntime {
@@ -148,6 +159,98 @@ impl TurnRuntime {
         }
     }
 
+    /// Queue one prompt behind the active turn for this session.
+    ///
+    /// Returns the 1-based queue position. The queue drains FIFO after the
+    /// active turn releases its engine slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_prompt(
+        &self,
+        session_id: SessionId,
+        text: String,
+        images: Vec<PromptImage>,
+        options: PromptOptions,
+        policy: SessionPolicy,
+        permission: PermissionMode,
+        provider: Option<String>,
+    ) -> usize {
+        let mut queued = self
+            .queued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let queue = queued.entry(session_id).or_default();
+        queue.push_back(QueuedPrompt {
+            text,
+            images,
+            options,
+            policy,
+            permission,
+            provider,
+        });
+        queue.len()
+    }
+
+    /// Number of queued prompts for a session.
+    #[must_use]
+    pub fn queued_len(&self, session_id: SessionId) -> usize {
+        self.queued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&session_id)
+            .map_or(0, VecDeque::len)
+    }
+
+    /// Start the next queued prompt for a session when the engine is free.
+    ///
+    /// If the engine is still releasing its slot, the head stays queued and the
+    /// turn finish guard retries once the active slot is removed.
+    pub fn drain_queue(self: &Arc<Self>, state: &Arc<DaemonState>, session_id: SessionId) {
+        loop {
+            let next = {
+                let mut queued = self
+                    .queued
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(queue) = queued.get_mut(&session_id) else {
+                    return;
+                };
+                let item = queue.pop_front();
+                if queue.is_empty() {
+                    queued.remove(&session_id);
+                }
+                item
+            };
+            let Some(item) = next else {
+                return;
+            };
+            let retry = item.clone();
+            match self.spawn_turn(
+                state,
+                session_id,
+                TurnId::new(),
+                item.text,
+                item.images,
+                item.options,
+                item.policy,
+                item.permission,
+                item.provider,
+            ) {
+                Ok(_) => return,
+                Err(CoreError::SessionBusy(_)) => {
+                    let mut queued = self
+                        .queued
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queued.entry(session_id).or_default().push_front(retry);
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %session_id, "queued prompt could not start");
+                }
+            }
+        }
+    }
+
     fn remove_active(&self, session_id: SessionId, turn_id: TurnId) {
         let mut active = self
             .active
@@ -203,6 +306,7 @@ impl TurnRuntime {
         }
         let engine = state.engine.clone();
         let turns = Arc::clone(self);
+        let drain_state = Arc::clone(state);
         let task = tokio::spawn(async move {
             let guard = TurnFinishGuard {
                 turns,
@@ -210,6 +314,7 @@ impl TurnRuntime {
                 turn_id,
                 tx,
                 finished: false,
+                state: Some(drain_state),
             };
             let started = Instant::now();
             let outcome = engine.run_ticket_with_images(ticket, text, images).await;
@@ -270,6 +375,7 @@ struct TurnFinishGuard {
     turn_id: TurnId,
     tx: watch::Sender<Option<TurnCompletion>>,
     finished: bool,
+    state: Option<Arc<DaemonState>>,
 }
 
 impl TurnFinishGuard {
@@ -278,6 +384,9 @@ impl TurnFinishGuard {
             .record_completion(self.session_id, self.turn_id, &completion);
         let _ = self.tx.send(Some(completion));
         self.turns.remove_active(self.session_id, self.turn_id);
+        if let Some(state) = self.state.take() {
+            self.turns.drain_queue(&state, self.session_id);
+        }
         self.finished = true;
     }
 }
@@ -292,6 +401,9 @@ impl Drop for TurnFinishGuard {
             .record_completion(self.session_id, self.turn_id, &completion);
         let _ = self.tx.send(Some(completion));
         self.turns.remove_active(self.session_id, self.turn_id);
+        if let Some(state) = self.state.take() {
+            self.turns.drain_queue(&state, self.session_id);
+        }
     }
 }
 
@@ -360,6 +472,7 @@ pub async fn run_or_accept(
     images: Vec<PromptImage>,
     options: PromptOptions,
     async_requested: bool,
+    enqueue: bool,
 ) -> Result<Value, CoreError> {
     let turn_id = TurnId::new();
     let policy = state.policies.get(session_id);
@@ -369,9 +482,32 @@ pub async fn run_or_accept(
         .snapshot(session_id)
         .ok()
         .and_then(|snapshot| snapshot.summary.model.split('/').next().map(str::to_string));
-    let waiter = state.turns.spawn_turn(
-        state, session_id, turn_id, text, images, options, policy, permission, provider,
-    )?;
+    let waiter = match state.turns.spawn_turn(
+        state,
+        session_id,
+        turn_id,
+        text.clone(),
+        images.clone(),
+        options.clone(),
+        policy.clone(),
+        permission,
+        provider.clone(),
+    ) {
+        Ok(waiter) => waiter,
+        Err(CoreError::SessionBusy(session)) if enqueue => {
+            let position = state
+                .turns
+                .queue_prompt(session, text, images, options, policy, permission, provider);
+            state.turns.drain_queue(state, session);
+            return Ok(json!({
+                "accepted": true,
+                "queued": true,
+                "status": "queued",
+                "queuePosition": position,
+            }));
+        }
+        Err(error) => return Err(error),
+    };
     if async_requested {
         return Ok(json!({
             "accepted": true,
@@ -439,6 +575,7 @@ mod tests {
                 turn_id,
                 tx,
                 finished: false,
+                state: None,
             };
         }
         assert!(!turns.is_running(session_id));

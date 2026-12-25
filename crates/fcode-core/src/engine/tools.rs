@@ -191,20 +191,18 @@ impl SessionEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             PathBuf::from(store.session(session_id)?.cwd)
         };
-        let invocation = ToolInvocation {
-            session_id,
-            cwd,
-            turn_id,
-            call_id,
-            tool,
-            arguments,
-        };
+        let mut approved_by_user = self
+            .inner
+            .approvals
+            .as_ref()
+            .is_some_and(|gate| gate.approved_for_session(session_id));
         let mut denied = None;
         if let (Some(gate), Some(prompt)) = (
             self.inner.approvals.clone(),
-            self.inner.approvals.as_ref().and_then(|gate| {
-                gate.classify(session_id, &invocation.tool, &invocation.arguments)
-            }),
+            self.inner
+                .approvals
+                .as_ref()
+                .and_then(|gate| gate.classify(session_id, &tool, &arguments)),
         ) {
             let approval_id = ApprovalId::new();
             self.append_approval_transition(
@@ -215,7 +213,7 @@ impl SessionEngine {
                     approval_id,
                     kind: prompt.kind,
                     summary: prompt.summary.clone(),
-                    arguments: Some(invocation.arguments.clone()),
+                    arguments: Some(arguments.clone()),
                 },
             )?;
             let decision = if let Some(gate_cancel) = cancel.as_ref() {
@@ -244,10 +242,21 @@ impl SessionEngine {
             if decision == ApprovalDecision::Deny {
                 denied = Some(format!(
                     "tool `{}` was denied by the user after approval request",
-                    invocation.tool
+                    tool
                 ));
+            } else {
+                approved_by_user = true;
             }
         }
+        let invocation = ToolInvocation {
+            session_id,
+            cwd,
+            turn_id,
+            call_id,
+            tool,
+            arguments,
+            approved_by_user,
+        };
         let started = Instant::now();
         let result = if let Some(reason) = denied {
             Err(CoreError::InvalidRequest(reason))

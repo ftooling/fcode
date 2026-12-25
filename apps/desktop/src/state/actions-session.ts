@@ -39,6 +39,9 @@ function persistActiveSession(id: string | null): void {
 
 let closeSse: (() => void) | null = null;
 let createInFlight: Promise<void> | null = null;
+/** Serializes prompt submission so rapid double-submit cannot race the daemon. */
+let submitInFlight = false;
+let queueDrainTimer: ReturnType<typeof setTimeout> | null = null;
 /** Images captured for the in-flight prompt; attached to the matching user event. */
 let pendingUserImages: MessageImageView[] = [];
 let pendingUserPromptText = "";
@@ -392,6 +395,20 @@ export function newDraft(): void {
   el<HTMLTextAreaElement>("#prompt")?.focus();
 }
 
+/** Bind the selected multi-repo child cwd to the active session. */
+export async function syncSelectedRepoToDaemon(sessionId = state.session): Promise<void> {
+  const targetSession = `${sessionId ?? ""}`.trim();
+  const selected = `${state.selectedRepoPath ?? ""}`.trim();
+  if (!targetSession || !selected || selected === state.cwd) return;
+  try {
+    await apiPost(`/api/v1/sessions/${encodeURIComponent(targetSession)}/cwd`, {
+      cwd: selected,
+    });
+  } catch {
+    // Selection sync is best effort; the parent workspace remains authorized.
+  }
+}
+
 export async function createSession(): Promise<void> {
   const created = await apiPost<Json>("/api/v1/sessions", {
     cwd: state.cwd,
@@ -415,6 +432,7 @@ export async function createSession(): Promise<void> {
   const epoch = ++state.selectionEpoch;
   state.session = sessionId;
   persistActiveSession(sessionId);
+  await syncSelectedRepoToDaemon(sessionId);
   state.events = [];
   state.messages = [];
   state.lastSeq = 0;
@@ -490,6 +508,7 @@ export async function switchSession(id: string): Promise<void> {
   if (state.selectionEpoch !== epoch || state.session !== id) return;
   await loadSessionSummary();
   if (state.selectionEpoch !== epoch || state.session !== id) return;
+  await syncSelectedRepoToDaemon(id);
   await refreshSessionMcp(id);
   if (state.selectionEpoch !== epoch || state.session !== id) return;
   await loadSessionNotes(id);
@@ -501,18 +520,34 @@ export async function switchSession(id: string): Promise<void> {
   hooks.renderInspector();
 }
 
+function queueFollowUp(trimmed: string): void {
+  if (trimmed) {
+    enqueuePrompt(trimmed, "follow-up");
+    hooks.renderChat();
+  }
+  hooks.toast(t("status.queued"));
+}
+
+/** Retry draining the queue after a daemon busy race settles. */
+function scheduleQueueDrain(delay = 200): void {
+  if (queueDrainTimer) return;
+  queueDrainTimer = setTimeout(() => {
+    queueDrainTimer = null;
+    if (state.pending || submitInFlight || state.creating) {
+      scheduleQueueDrain(delay);
+      return;
+    }
+    const next = dequeuePrompt();
+    if (next) void sendPrompt(next.text);
+  }, delay);
+}
+
 export async function sendPrompt(text: string): Promise<void> {
   const trimmed = text.trim();
   const hasImages = state.attachments.some((a) => a.kind === "image");
   if (!trimmed && !hasImages) return;
-  if (state.pending) {
-    if (trimmed) {
-      enqueuePrompt(trimmed, "follow-up");
-      hooks.renderChat();
-      hooks.toast(t("status.queued"));
-    } else {
-      hooks.toast(t("status.queued"));
-    }
+  if (state.pending || submitInFlight) {
+    queueFollowUp(trimmed);
     return;
   }
   if (trimmed.startsWith("/")) {
@@ -520,13 +555,7 @@ export async function sendPrompt(text: string): Promise<void> {
     return;
   }
   if (state.creating) {
-    if (trimmed) {
-      enqueuePrompt(trimmed, "follow-up");
-      hooks.renderChat();
-      hooks.toast(t("status.queued"));
-    } else {
-      hooks.toast(t("status.queued"));
-    }
+    queueFollowUp(trimmed);
     return;
   }
   if (!state.session) {
@@ -538,7 +567,13 @@ export async function sendPrompt(text: string): Promise<void> {
     }
   }
   if (!state.session) return;
-  await submitPromptText(trimmed);
+  submitInFlight = true;
+  try {
+    await syncSelectedRepoToDaemon();
+    await submitPromptText(trimmed);
+  } finally {
+    submitInFlight = false;
+  }
 }
 
 /** Resolve `@path` mentions into a bounded attached-file context block. */
@@ -614,6 +649,7 @@ async function submitPromptText(trimmed: string): Promise<void> {
   state.pending = true;
   const beforeSeq = state.lastSeq;
   let fallbackError: { message: string; details: string; code: string } | null = null;
+  let busyRace = false;
   hooks.renderChat();
   try {
     const body: Record<string, unknown> = {
@@ -628,7 +664,19 @@ async function submitPromptText(trimmed: string): Promise<void> {
   } catch (error) {
     pendingUserImages = [];
     pendingUserPromptText = "";
-    fallbackError = describeError(error);
+    const described = describeError(error);
+    const status = Number((error as { status?: unknown } | null)?.status ?? 0);
+    const busyRace =
+      status === 409 &&
+      (/session_busy/i.test(described.code) ||
+        /sessionbusy|active turn|session is busy/i.test(described.message));
+    if (busyRace) {
+      // The client queue normally prevents this; a rare daemon race must keep
+      // the user's text by enqueueing it instead of rendering a crash card.
+      queueFollowUp(trimmed);
+    } else {
+      fallbackError = described;
+    }
   } finally {
     state.pending = false;
     try {
@@ -654,6 +702,11 @@ async function submitPromptText(trimmed: string): Promise<void> {
     hooks.renderChat();
     hooks.renderInspector();
     void loadVerticalPanels("turn_end");
+    submitInFlight = false;
+    if (busyRace) {
+      scheduleQueueDrain();
+      return;
+    }
     const next = dequeuePrompt();
     if (next) void sendPrompt(next.text);
   }

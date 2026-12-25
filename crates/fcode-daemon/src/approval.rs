@@ -243,6 +243,10 @@ impl ApprovalGate for DaemonApprovalGate {
     fn withdraw(&self, session_id: SessionId, approval_id: ApprovalId) {
         self.broker.withdraw(session_id, approval_id);
     }
+
+    fn approved_for_session(&self, session_id: SessionId) -> bool {
+        self.broker.session_allowed(session_id)
+    }
 }
 
 /// Parse a wire decision string.

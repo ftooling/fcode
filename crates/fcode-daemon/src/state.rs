@@ -12,6 +12,7 @@ use fcode_plugin::CordisRuntime;
 use fcode_provider::config_store::ProvidersDocument;
 use fcode_swarm::SwarmHub;
 
+use crate::active_repo::ActiveRepoRegistry;
 use crate::approval::ApprovalBroker;
 use crate::checkpoints::CheckpointStore;
 use crate::environments::EnvironmentRegistry;
@@ -56,6 +57,8 @@ pub struct DaemonState {
     pub approvals: Arc<ApprovalBroker>,
     /// Active and per-session execution environment selection.
     pub environments: Arc<EnvironmentRegistry>,
+    /// Per-session active sub-repository selection in multi-repo workspaces.
+    pub active_repos: Arc<ActiveRepoRegistry>,
     /// Per-session external MCP client registry.
     pub mcp: Arc<McpSessionRegistry>,
     /// Static `mcp.json` file loaded for new sessions.
@@ -100,6 +103,7 @@ impl DaemonState {
             )),
             approvals: ApprovalBroker::new(),
             environments: Arc::new(EnvironmentRegistry::new()),
+            active_repos: Arc::new(ActiveRepoRegistry::new()),
             mcp: McpSessionRegistry::new(),
             mcp_config_file: crate::schedule::data_dir().join("mcp.json"),
             policies: Arc::new(SessionPolicyRegistry::new()),
@@ -240,6 +244,13 @@ impl DaemonState {
     #[must_use]
     pub fn with_environments(mut self, environments: Arc<EnvironmentRegistry>) -> Self {
         self.environments = environments;
+        self
+    }
+
+    /// Attach the shared active repository registry.
+    #[must_use]
+    pub fn with_active_repos(mut self, repos: Arc<ActiveRepoRegistry>) -> Self {
+        self.active_repos = repos;
         self
     }
 

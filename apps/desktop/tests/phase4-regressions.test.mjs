@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+// Phase 4 regressions: rapid double-submit serialization and graceful
+// HTTP 409 SessionBusy queueing in the Desktop session actions.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+
+const desktopRoot = new URL("..", import.meta.url);
+const readSrc = (rel) => readFileSync(new URL(rel, desktopRoot), "utf8");
+const require = createRequire(new URL("package.json", desktopRoot).href);
+const ts = require("typescript");
+
+function createStorage() {
+  const values = new Map();
+  return {
+    getItem: (key) => (values.has(key) ? values.get(key) : null),
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: (key) => values.delete(key),
+    clear: () => values.clear(),
+  };
+}
+
+function loadTsModule(rel, stubs = {}) {
+  const source = readSrc(rel);
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+    },
+    fileName: rel,
+  });
+  const exportNames = new Set();
+  for (const match of outputText.matchAll(
+    /export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g,
+  )) {
+    exportNames.add(match[1]);
+  }
+  for (const match of outputText.matchAll(/export\s*\{([^}]+)\}/g)) {
+    for (const part of match[1].split(",")) {
+      const name = part.trim().split(/\s+as\s+/).pop()?.trim();
+      if (name) exportNames.add(name);
+    }
+  }
+  const transformed = outputText
+    .replace(/import\s[^;\n]*?from\s+["']([^"']+)["'];?/g, (statement, spec) => {
+      if (!(spec in stubs)) return "";
+      const names = /\{([^}]+)\}/.exec(statement)?.[1] ?? "";
+      const bound = names
+        .split(",")
+        .map((part) => part.trim().split(/\s+as\s+/).pop()?.trim())
+        .filter(Boolean)
+        .join(", ");
+      return `const { ${bound} } = globalThis.__phase4Stubs[${JSON.stringify(spec)}];`;
+    })
+    .replace(/export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\s)/g, "")
+    .replace(/export\s*\{[^}]*\};?/g, "");
+  const body = `"use strict";\n${transformed}\nreturn { ${[...exportNames].join(", ")} };`;
+  const factory = new Function(body);
+  const previous = globalThis.__phase4Stubs;
+  globalThis.__phase4Stubs = stubs;
+  try {
+    return factory();
+  } finally {
+    globalThis.__phase4Stubs = previous;
+  }
+}
+
+function createActionsModule() {
+  const state = {
+    session: "session-1",
+    sessionSummary: null,
+    sessionStatus: "idle",
+    selectionEpoch: 0,
+    pending: false,
+    creating: false,
+    attachments: [],
+    messages: [],
+    events: [],
+    lastSeq: 0,
+    title: "test",
+    cwd: "/tmp/project",
+    queuedPrompts: [],
+    queuedPrompt: null,
+    workspaceFiles: [],
+    activeEnvironmentId: "local",
+    model: "mock/model",
+    reasoning: "high",
+    turnMaxSteps: null,
+    turnMaxTokens: null,
+    turnModel: "",
+    diff: [],
+    diffCall: null,
+    diffPath: null,
+    approval: null,
+    swarm: null,
+    swarmRuns: [],
+    sessionMcp: null,
+    activeVertical: null,
+    verticalPanelData: {},
+    sessionNotes: [],
+    inspector: "swarm",
+    sideTab: "sessions",
+    pendingUserImages: [],
+  };
+  const toasts = [];
+  const calls = [];
+  globalThis.localStorage = createStorage();
+  const hooks = {
+    renderChat: () => {},
+    renderInspector: () => {},
+    renderSidePanel: () => {},
+    renderWorkspaceTabs: () => {},
+    toast: (message) => toasts.push(message),
+    showShellView: () => {},
+    setInspector: () => {},
+  };
+  let apiPostImpl = async () => ({});
+  const stubs = {
+    "../api/client": {
+      apiGet: async (path) => (path.includes("/events") ? { events: [] } : {}),
+      apiPost: async (path, body) => {
+        calls.push({ path, body });
+        return apiPostImpl(path, body);
+      },
+      apiDelete: async () => ({}),
+      describeError: (error) => ({
+        message: String(error?.message ?? error),
+        details: JSON.stringify(error ?? {}),
+        code: String(error?.code ?? ""),
+      }),
+      isTauri: () => false,
+      openSseStream: () => () => {},
+    },
+    "../components/chat": { parseDiff: () => [] },
+    "../i18n": { t: (key) => key },
+    "../lib/format": {
+      formatId: (value) => String(value),
+      humanStatus: (value) => String(value),
+      modelWithEffort: (model) => model,
+      statusClass: () => "",
+      workspaceName: (path) => String(path).split("/").filter(Boolean).pop() ?? "",
+    },
+    "../lib/mentions": { parseMentionPaths: () => [] },
+    "../lib/session-transcript": { buildTranscriptMarkdown: () => "" },
+    "./actions-vertical": {
+      activateVertical: async () => false,
+      addSessionNote: async () => false,
+      applyVerticalAccent: () => {},
+      loadSessionNotes: async () => {},
+      loadSessionVertical: async () => {},
+      loadVerticalPanels: async () => {},
+      loadVerticals: async () => {},
+    },
+    "./store": {
+      dequeuePrompt: () => {
+        const next = state.queuedPrompts.shift() ?? null;
+        state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+        return next;
+      },
+      enqueuePrompt: (text, kind = "follow-up") => {
+        const clean = String(text).trim();
+        if (!clean) return;
+        const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        if (kind === "steer") state.queuedPrompts.unshift({ id, text: clean, kind });
+        else state.queuedPrompts.push({ id, text: clean, kind });
+        state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+      },
+      removeQueuedPrompt: (id) => {
+        state.queuedPrompts = state.queuedPrompts.filter((item) => item.id !== id);
+      },
+      setBaseModel: (model) => {
+        state.model = model;
+      },
+      state,
+    },
+    "./actions-context": {
+      el: () => null,
+      hooks,
+      pushSystemNote: () => {},
+      syncWindowTitle: () => {},
+    },
+    "./actions-settings": {
+      handleSettingsSlash: async () => false,
+      patchSettings: async () => {},
+      refreshCatalog: async () => {},
+    },
+    "./actions-workspace": { handleWorkspaceSlash: async () => false },
+  };
+  const actions = loadTsModule("src/state/actions-session.ts", stubs);
+  return {
+    actions,
+    state,
+    toasts,
+    calls,
+    setApiPost: (fn) => {
+      apiPostImpl = fn;
+    },
+  };
+}
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+test("rapid double-submit queues the second prompt instead of racing the daemon", async () => {
+  const harness = createActionsModule();
+  let releaseFirst;
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/prompt") && body.text === "first prompt") {
+      return new Promise((resolve) => {
+        releaseFirst = () => resolve({ stop: "completed" });
+      });
+    }
+    return { stop: "completed" };
+  });
+  const first = harness.actions.sendPrompt("first prompt");
+  const second = harness.actions.sendPrompt("second prompt");
+  await tick();
+  assert.equal(harness.calls.filter((call) => call.path.endsWith("/prompt")).length, 1);
+  assert.deepEqual(harness.state.queuedPrompts.map((item) => item.text), ["second prompt"]);
+  releaseFirst();
+  await Promise.all([first, second]);
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (harness.calls.filter((call) => call.path.endsWith("/prompt")).length >= 2) break;
+    await tick();
+  }
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.deepEqual(
+    prompts.map((call) => call.body.text),
+    ["first prompt", "second prompt"],
+  );
+});
+
+test("HTTP 409 SessionBusy race enqueues text without rendering an error card", async () => {
+  const harness = createActionsModule();
+  let firstAttempt = true;
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/prompt")) {
+      if (firstAttempt) {
+        firstAttempt = false;
+        const error = {
+          status: 409,
+          code: "SessionBusy",
+          message: "session session-1 already has an active turn",
+        };
+        throw error;
+      }
+      return { stop: "completed" };
+    }
+    return {};
+  });
+  await harness.actions.sendPrompt("keep this text");
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    if (harness.calls.filter((call) => call.path.endsWith("/prompt")).length >= 2) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const errors = harness.state.messages.filter((message) => message.role === "error");
+  assert.deepEqual(errors, []);
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0].body.text, "keep this text");
+  assert.equal(prompts[1].body.text, "keep this text");
+  assert.ok(harness.toasts.includes("status.queued"));
+  assert.deepEqual(harness.state.queuedPrompts, []);
+});
