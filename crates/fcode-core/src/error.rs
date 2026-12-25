@@ -45,6 +45,27 @@ pub enum CoreError {
 }
 
 impl CoreError {
+    /// Build a backend failure with at most one `model backend failed:` prefix.
+    ///
+    /// Callers sometimes receive an already formatted backend message from a
+    /// detached task or HTTP boundary. Collapsing repeated prefixes keeps the
+    /// user-facing error single-wrapped.
+    #[must_use]
+    pub fn backend(message: impl Into<String>) -> Self {
+        const PREFIX: &str = "model backend failed: ";
+        let mut text = message.into();
+        loop {
+            let trimmed = text.trim();
+            if let Some(rest) = trimmed.strip_prefix(PREFIX) {
+                text = rest.to_string();
+            } else {
+                text = trimmed.to_string();
+                break;
+            }
+        }
+        Self::Backend(text)
+    }
+
     /// Map a core failure to a stable protocol error code and message.
     ///
     /// Controlled conditions (rate limits, timeouts, busy sessions) never map
@@ -130,5 +151,14 @@ mod tests {
         let message = CoreError::Backend("provider unavailable".into()).to_string();
         assert_eq!(message, "model backend failed: provider unavailable");
         assert_eq!(message.matches("model backend failed:").count(), 1);
+        let collapsed = CoreError::backend(
+            "model backend failed: model backend failed: provider returned HTTP 404",
+        )
+        .to_string();
+        assert_eq!(
+            collapsed,
+            "model backend failed: provider returned HTTP 404"
+        );
+        assert_eq!(collapsed.matches("model backend failed:").count(), 1);
     }
 }

@@ -82,14 +82,20 @@ Once registered, a provider is addressed like any other route:
 
 ## Local servers
 
-Ollama, LM Studio, llama.cpp, and vLLM need no key and no entry to start. The
-zero-key loopback presets register without a credential (`ollama` on
+Ollama, LM Studio, llama.cpp, and vLLM need no key and no manual entry when a
+verified server is running. The zero-key loopback presets (`ollama` on
 `127.0.0.1:11434`, `lmstudio` on `1234`, `llamacpp` on `8080`, `vllm` on
-`8000`), and loopback detection is strict: `127.0.0.1`, `localhost`, and
-`[::1]` only: a private-network address never counts as local. Model lists
-for a running local server are discovered from its own
-OpenAI-compatible endpoint (`POST /api/v1/providers/{id}/discover`), so a model
-you pulled this morning is routable without touching a config file.
+`8000`) register only after a strict HTTP 200 JSON response from the OpenAI
+`/v1/models` endpoint with a `data` array of model objects carrying non-empty
+`id` values. The daemon auto-selects the real served model id instead of the
+placeholder `local-model`, and unrelated services on the same port (HTML, plain
+text, 404, or JSON without the OpenAI model schema) are never registered.
+Loopback detection is strict: `127.0.0.1`, `localhost`, and `[::1]` only; a
+private-network address never counts as local. Model lists for a running local
+server can also be refreshed with `POST /api/v1/providers/{id}/discover`, so a
+model you pulled this morning is routable without touching a config file. If no
+cloud key and no verified local server are available, run `/connect` in the TUI
+or check `fcode doctor`.
 
 ## Key pools
 

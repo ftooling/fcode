@@ -302,15 +302,39 @@ impl Api {
     }
 }
 
+fn collapse_backend_prefix(message: &str) -> String {
+    const PREFIX: &str = "model backend failed: ";
+    let mut text = message.trim();
+    let had_prefix = text.starts_with(PREFIX);
+    while let Some(rest) = text.strip_prefix(PREFIX) {
+        text = rest.trim_start();
+    }
+    if had_prefix {
+        format!("{PREFIX}{text}")
+    } else {
+        text.to_string()
+    }
+}
+
+fn decode_error_message(status: u16, body: &str) -> String {
+    let parsed = serde_json::from_str::<Value>(body).ok().and_then(|value| {
+        value
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let message = parsed.unwrap_or_else(|| truncate(body.trim(), 400));
+    format!(
+        "daemon HTTP {status}: {}",
+        collapse_backend_prefix(&message)
+    )
+}
+
 async fn decode(response: reqwest::Response) -> Result<Value, String> {
     let status = response.status();
     let body = response.text().await.map_err(|error| error.to_string())?;
     if !status.is_success() {
-        return Err(format!(
-            "daemon HTTP {}: {}",
-            status.as_u16(),
-            truncate(&body, 400)
-        ));
+        return Err(decode_error_message(status.as_u16(), &body));
     }
     if body.trim().is_empty() {
         return Ok(Value::Null);
@@ -412,7 +436,7 @@ pub(super) async fn resolve_model(api: &Api, model: &str) -> Result<String, Stri
     }
     let catalog = api.get("/api/v1/models").await?;
     first_ready_route(&catalog).ok_or_else(|| {
-        "no model configured: set FCODE_MODEL, pass --model, or run `fcode providers connect <id>`"
+        "no model configured: set FCODE_MODEL, pass --model, run `/connect` in the TUI, run `fcode providers connect <id>`, or check `fcode doctor`"
             .to_string()
     })
 }
@@ -425,6 +449,19 @@ mod tests {
     fn default_model_carries_no_vendor_bias() {
         assert!(DEFAULT_MODEL.is_empty());
         assert_eq!(model_defaults()["model"], "");
+    }
+
+    #[test]
+    fn daemon_error_body_never_double_wraps_the_backend_prefix() {
+        let body = r#"{"code":"Backend","message":"model backend failed: model backend failed: provider returned HTTP 404"}"#;
+        let message = decode_error_message(502, body);
+        assert_eq!(
+            message,
+            "daemon HTTP 502: model backend failed: provider returned HTTP 404"
+        );
+        assert_eq!(message.matches("model backend failed:").count(), 1);
+        let raw = decode_error_message(502, "plain upstream error");
+        assert_eq!(raw, "daemon HTTP 502: plain upstream error");
     }
 
     #[test]

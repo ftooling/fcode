@@ -55,10 +55,14 @@ tables in [Providers and Models](Providers-and-Models).
 
 ## Do I need an API key?
 
-Not for local servers: `ollama`, `lmstudio`, `llamacpp`, and `vllm` register
-with no credential and discover their models from the running server. For
-everything else, yes: the daemon starts without a key, but requests for that
-provider fail closed with `missing credential: environment variable …`.
+Not for verified local servers: `ollama`, `lmstudio`, `llamacpp`, and `vllm`
+register with no credential only after their OpenAI `/v1/models` endpoint
+returns a valid HTTP 200 JSON model list, and the real served model id is
+selected automatically. Unrelated services on the same loopback port are
+ignored. If no provider is verified, run `/connect` in the TUI or check
+`fcode doctor`. For everything else, yes: the daemon starts without a key, but
+requests for that provider fail closed with `missing credential: environment
+variable …`.
 
 ## What is the swarm, exactly?
 

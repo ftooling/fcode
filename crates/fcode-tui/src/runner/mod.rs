@@ -191,12 +191,10 @@ fn run() -> Result<(), String> {
                 Some(route) => state.model = route,
                 None => {
                     state.push_system(
-                        "no provider is ready · run `fcode providers connect <id>` or `/connect` \
-to connect one, or start with `--model <provider/model>`",
+                        "no provider is ready · run `/connect` or `fcode providers connect <id>` \
+to connect one, then run `fcode doctor` if checks still fail (or pass `--model <provider/model>`)",
                     );
-                    state.set_status(
-                        "no model configured · /connect · fcode providers connect <id>",
-                    );
+                    state.set_status("no model configured · /connect · fcode doctor");
                 }
             },
             Err(error) => state.set_status(format!("model lookup failed: {error}")),
@@ -591,7 +589,7 @@ pub(super) fn ensure_live_session(
         }
         if state.model.trim().is_empty() {
             return Err(
-                "no model configured · run `fcode providers connect <id>` or /connect, or set FCODE_MODEL"
+                "no model configured · run `/connect` or `fcode providers connect <id>`, check `fcode doctor`, or set FCODE_MODEL"
                     .to_string(),
             );
         }

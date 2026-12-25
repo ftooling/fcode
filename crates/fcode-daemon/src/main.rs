@@ -122,6 +122,9 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
     let mcp = fcode_daemon::McpSessionRegistry::new();
     let backend =
         std::sync::Arc::new(ProviderBackend::from_env()?.with_mcp(std::sync::Arc::clone(&mcp)));
+    if let Err(error) = backend.refresh_local_providers().await {
+        tracing::warn!(%error, "local provider discovery failed");
+    }
     let provider_catalog = (*backend).clone();
     let pools = std::sync::Arc::new(provider_catalog.pools());
     let plugins = std::sync::Arc::new(std::sync::RwLock::new(

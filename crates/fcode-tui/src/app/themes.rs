@@ -108,7 +108,7 @@ impl ThemePalette {
     #[must_use]
     pub fn dark() -> Self {
         Self {
-            canvas: Color::Rgb(8, 12, 16),
+            canvas: Color::Rgb(9, 13, 18),
             panel: Color::Rgb(24, 34, 46),
             border: Color::Rgb(111, 129, 153),
             text: Color::Rgb(215, 224, 234),
@@ -266,5 +266,7 @@ mod tests {
         assert_eq!(ThemeId::from_name("unknown"), ThemeId::Dark);
         assert!(ThemePalette::is_light("light"));
         assert!(!ThemePalette::is_light("dark"));
+        assert_eq!(ThemePalette::dark().canvas, Color::Rgb(9, 13, 18));
+        assert_eq!(ThemeId::from_name("Obsidian Dark"), ThemeId::Dark);
     }
 }

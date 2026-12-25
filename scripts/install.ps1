@@ -23,9 +23,49 @@ $base = if ($env:FCODE_RELEASE_BASE) { $env:FCODE_RELEASE_BASE } else { "https:/
 if ($base -notmatch "^https://") { Write-Error "fcode: FCODE_RELEASE_BASE must be https"; exit 1 }
 
 function Fail([string]$Message) {
-  Write-Error "fcode: $Message"
-  exit 1
+  Write-Error -Message "fcode: $Message" -ErrorAction Stop
 }
+
+function Get-ChecksumAssetName([string]$Value) {
+  $name = $Value.Trim()
+  if ($name.StartsWith("*")) { $name = $name.Substring(1) }
+  if ($name.StartsWith("./")) { $name = $name.Substring(2) }
+  return $name
+}
+
+function Assert-Checksum([string]$SumsPath, [string]$Asset, [string]$ArchivePath) {
+  $digests = @()
+  foreach ($line in (Get-Content -Path $SumsPath)) {
+    $trimmed = $line.Trim()
+    if (-not $trimmed) { continue }
+    $parts = $trimmed -split "\s+"
+    if ($parts.Count -lt 2) { continue }
+    $name = Get-ChecksumAssetName $parts[1]
+    if ($name -ceq $Asset) {
+      $digests += $parts[0].ToLowerInvariant()
+    }
+  }
+  if ($digests.Count -eq 0) {
+    Fail "checksum for $Asset is missing from SHA256SUMS.txt (checked filename, ./filename, *filename, and *./filename formats)"
+  }
+  foreach ($candidate in $digests) {
+    if ($candidate -notmatch "^[0-9a-f]{64}$") {
+      Fail "checksum entry for $Asset is malformed in SHA256SUMS.txt (expected 64 hex digits)"
+    }
+  }
+  $unique = @($digests | Select-Object -Unique)
+  if ($unique.Count -gt 1) {
+    Fail "conflicting checksum entries for $Asset in SHA256SUMS.txt (multiple digests found); refusing an ambiguous install"
+  }
+  $expected = $unique[0]
+  $actual = (Get-FileHash -Algorithm SHA256 -Path $ArchivePath).Hash.ToLowerInvariant()
+  if ($expected -ne $actual) {
+    Fail "checksum mismatch for ${Asset}: expected $expected, got $actual (the download may be truncated, corrupted, or tampered with; retry or verify the release)"
+  }
+  Write-Host "fcode: checksum verified"
+}
+
+if ($env:FCODE_INSTALL_PS1_LIBRARY_ONLY -eq "1") { return }
 
 if (-not $InstallDir) {
   $localRoot = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath("LocalApplicationData") }
@@ -68,12 +108,7 @@ try {
     }
   }
   if ($haveSums) {
-    $line = Get-Content $sums | Where-Object { $_ -match [regex]::Escape($asset) } | Select-Object -First 1
-    if (-not $line) { Fail "checksum for $asset is missing" }
-    $expected = ($line -split "\s+")[0].ToLowerInvariant()
-    $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
-    if ($expected -ne $actual) { Fail "checksum mismatch for $asset" }
-    Write-Host "fcode: checksum verified"
+    Assert-Checksum -SumsPath $sums -Asset $asset -ArchivePath $archive
   }
 
   $out = Join-Path $tmp "out"

@@ -976,10 +976,6 @@ async fn discover(
     }
 }
 
-fn good_status_text(status: u16) -> bool {
-    (200..300).contains(&status)
-}
-
 async fn local_probe(State(state): State<Arc<DaemonState>>) -> ApiResult {
     let backend = state.provider.as_ref().ok_or_else(|| {
         err(
@@ -990,40 +986,19 @@ async fn local_probe(State(state): State<Arc<DaemonState>>) -> ApiResult {
     let transport = backend.transport();
     let mut servers = Vec::new();
     for preset in PRESETS.iter().filter(|preset| preset.local) {
-        let url = format!("{}/models", preset.base_url.trim_end_matches('/'));
-        let request = fcode_provider::HttpRequest::get(url);
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(900),
-            transport.send(request),
+        let Some(models) = fcode_provider::probe_local_preset(
+            &*transport,
+            preset.id,
+            preset.base_url,
+            fcode_provider::LOCAL_PROBE_TIMEOUT,
         )
-        .await;
-        let Ok(Ok(response)) = result else {
+        .await
+        else {
             continue;
         };
-        if !good_status_text(response.status) {
+        if models.is_empty() {
             continue;
         }
-        let models = response
-            .body_text()
-            .parse::<Value>()
-            .ok()
-            .and_then(|value| {
-                value["data"]
-                    .as_array()
-                    .or_else(|| value["models"].as_array())
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(|item| {
-                                item["id"]
-                                    .as_str()
-                                    .or_else(|| item["name"].as_str())
-                                    .map(str::to_string)
-                            })
-                            .collect::<Vec<_>>()
-                    })
-            })
-            .unwrap_or_default();
         servers.push(json!({
             "id": preset.id,
             "name": preset.name,
@@ -1438,7 +1413,7 @@ async fn test_provider(
 async fn reload(State(state): State<Arc<DaemonState>>) -> ApiResult {
     let mut ready = Vec::new();
     if let Some(backend) = &state.provider {
-        if let Err(e) = backend.reload_from_disk() {
+        if let Err(e) = backend.refresh_local_providers().await {
             return Err(err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
         }
         ready = backend.ready_providers();

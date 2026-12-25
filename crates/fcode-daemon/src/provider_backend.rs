@@ -263,6 +263,7 @@ pub struct ProviderBackend {
     transport: SharedTransport,
     keys: BTreeMap<String, String>,
     custom: Arc<RwLock<BTreeMap<String, CustomProvider>>>,
+    local_models: Arc<RwLock<BTreeMap<String, Vec<String>>>>,
     pools: ProviderPoolRegistry,
     governors: Arc<RwLock<BTreeMap<String, Arc<fcode_provider::Governor>>>>,
     max_tokens: Option<u32>,
@@ -276,6 +277,7 @@ impl Clone for ProviderBackend {
             transport: self.transport.clone(),
             keys: self.keys.clone(),
             custom: Arc::clone(&self.custom),
+            local_models: Arc::clone(&self.local_models),
             pools: self.pools.clone(),
             governors: Arc::clone(&self.governors),
             max_tokens: self.max_tokens,
@@ -310,6 +312,7 @@ impl ProviderBackend {
             transport: SharedTransport(transport),
             keys: BTreeMap::new(),
             custom: Arc::new(RwLock::new(BTreeMap::new())),
+            local_models: Arc::new(RwLock::new(BTreeMap::new())),
             pools: ProviderPoolRegistry::from_document_and_env(
                 &ProvidersDocument::default(),
                 &BTreeMap::new(),
@@ -413,6 +416,16 @@ impl ProviderBackend {
     /// Returns a configuration/validation error if `providers.toml` cannot be parsed.
     pub fn reload_from_disk(&self) -> Result<(), CoreError> {
         let doc = load_providers_doc()?;
+        let env_keys = self.collect_env_keys(&doc);
+        let local_models = self
+            .local_models
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.apply_document(&doc, &env_keys, &local_models)
+    }
+
+    fn collect_env_keys(&self, doc: &ProvidersDocument) -> BTreeMap<String, String> {
         let mut env_keys = load_secrets_env();
         // Process environment wins over secrets.env; explicit in-memory keys
         // (`self.keys`, e.g. constructor overrides) win over both.
@@ -437,14 +450,65 @@ impl ProviderBackend {
         for (name, value) in &self.keys {
             env_keys.insert(name.clone(), value.clone());
         }
-        let mut custom = custom_providers_from_doc(&doc)?;
-        register_presets_into(&mut custom, &env_keys, &doc, self.vertex_ready());
+        env_keys
+    }
+
+    fn apply_document(
+        &self,
+        doc: &ProvidersDocument,
+        env_keys: &BTreeMap<String, String>,
+        local_models: &BTreeMap<String, Vec<String>>,
+    ) -> Result<(), CoreError> {
+        let mut custom = custom_providers_from_doc(doc)?;
+        register_presets_into(
+            &mut custom,
+            env_keys,
+            doc,
+            self.vertex_ready(),
+            local_models,
+        );
         {
             let mut guard = self.custom.write().unwrap_or_else(|e| e.into_inner());
             *guard = custom;
         }
-        self.pools.reload_from(&doc, &env_keys);
+        self.pools.reload_from(doc, env_keys);
         Ok(())
+    }
+
+    /// Probe loopback local presets and reload the live backend so only
+    /// verified OpenAI-compatible servers are registered as zero-key providers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error when `providers.toml` cannot be parsed.
+    pub async fn refresh_local_providers(&self) -> Result<(), CoreError> {
+        let doc = load_providers_doc()?;
+        let env_keys = self.collect_env_keys(&doc);
+        let discovered = self.probe_local_presets().await;
+        {
+            let mut guard = self.local_models.write().unwrap_or_else(|e| e.into_inner());
+            *guard = discovered.clone();
+        }
+        self.apply_document(&doc, &env_keys, &discovered)
+    }
+
+    async fn probe_local_presets(&self) -> BTreeMap<String, Vec<String>> {
+        let mut discovered = BTreeMap::new();
+        let transport = self.transport();
+        for preset in PRESETS.iter().filter(|preset| preset.local) {
+            if let Some(models) = fcode_provider::probe_local_preset(
+                &*transport,
+                preset.id,
+                preset.base_url,
+                fcode_provider::LOCAL_PROBE_TIMEOUT,
+            )
+            .await
+                && !models.is_empty()
+            {
+                discovered.insert(preset.id.to_string(), models);
+            }
+        }
+        discovered
     }
 
     /// Apply one already-parsed [`ProvidersDocument`] to the live backend.
@@ -457,14 +521,12 @@ impl ProviderBackend {
     ///
     /// Returns only structural errors; individual invalid entries are skipped.
     pub fn reload_from_document(&self, doc: &ProvidersDocument) -> Result<(), CoreError> {
-        let mut custom = custom_providers_from_doc(doc)?;
-        register_presets_into(&mut custom, &self.keys, doc, self.vertex_ready());
-        {
-            let mut guard = self.custom.write().unwrap_or_else(|e| e.into_inner());
-            *guard = custom;
-        }
-        self.pools.reload_from(doc, &self.keys);
-        Ok(())
+        let local_models = self
+            .local_models
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.apply_document(doc, &self.keys, &local_models)
     }
 
     /// Add or replace a credential by environment-variable name.
@@ -1479,7 +1541,7 @@ fn provider_error(error: ProviderError) -> CoreError {
         {
             CoreError::TimedOut(message)
         }
-        _ => CoreError::Backend(message),
+        _ => CoreError::backend(message),
     }
 }
 
@@ -1611,6 +1673,7 @@ fn register_presets_into(
     env_keys: &BTreeMap<String, String>,
     doc: &ProvidersDocument,
     vertex_ready: bool,
+    local_models: &BTreeMap<String, Vec<String>>,
 ) {
     if std::env::var("FCODE_DISABLE_PRESETS").is_ok_and(|value| value == "1") {
         return;
@@ -1619,6 +1682,14 @@ fn register_presets_into(
         if preset.base_url.is_empty() || custom.contains_key(preset.id) {
             continue;
         }
+        let verified_local = if preset.local {
+            match local_models.get(preset.id) {
+                Some(models) if !models.is_empty() => Some(models.clone()),
+                _ => continue,
+            }
+        } else {
+            None
+        };
         let has_pool_keys = doc
             .providers
             .get(preset.id)
@@ -1635,11 +1706,13 @@ fn register_presets_into(
             continue;
         }
         let env = (!preset.api_key_env.is_empty()).then(|| preset.api_key_env.to_string());
-        let models = preset
-            .models
-            .iter()
-            .map(|model| (*model).to_string())
-            .collect::<Vec<_>>();
+        let models = verified_local.unwrap_or_else(|| {
+            preset
+                .models
+                .iter()
+                .map(|model| (*model).to_string())
+                .collect::<Vec<_>>()
+        });
         let id = ProviderId::Custom(preset.id.to_string());
         if let Ok(policy) =
             fcode_provider::ProviderConfig::new(id, preset.base_url.to_string(), models, Vec::new())
@@ -2360,6 +2433,99 @@ mod tests {
         });
         assert!(server.reportable);
         assert_eq!(server.category, "provider_server_error");
+    }
+
+    struct LocalRouteTransport {
+        llamacpp_html: bool,
+    }
+
+    #[async_trait]
+    impl HttpTransport for LocalRouteTransport {
+        async fn send(&self, request: HttpRequest) -> Result<HttpResponse, ProviderError> {
+            if request.url == "http://127.0.0.1:8080/v1/models" {
+                if self.llamacpp_html {
+                    return Ok(HttpResponse::new(
+                        200,
+                        [("content-type".to_string(), "text/html".to_string())],
+                        b"<html><body>unrelated service</body></html>".to_vec(),
+                    ));
+                }
+                return Ok(HttpResponse::new(
+                    200,
+                    [("content-type".to_string(), "application/json".to_string())],
+                    br#"{"data":[{"id":"qwen2.5-coder-7b-instruct"}]}"#.to_vec(),
+                ));
+            }
+            if request.url == "http://127.0.0.1:8080/props" {
+                return Ok(HttpResponse::new(
+                    200,
+                    [("content-type".to_string(), "text/html".to_string())],
+                    b"<html>not llama.cpp</html>".to_vec(),
+                ));
+            }
+            if request.url == "http://127.0.0.1:11434/v1/models" {
+                return Ok(HttpResponse::new(
+                    200,
+                    [("content-type".to_string(), "application/json".to_string())],
+                    br#"{"ok":true}"#.to_vec(),
+                ));
+            }
+            if request.url == "http://127.0.0.1:1234/v1/models" {
+                return Ok(HttpResponse::new(
+                    404,
+                    [("content-type".to_string(), "application/json".to_string())],
+                    br#"{"error":"not found"}"#.to_vec(),
+                ));
+            }
+            Err(ProviderError::Transport("offline".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_port_8080_service_is_never_registered_as_llamacpp() {
+        let transport = Arc::new(LocalRouteTransport {
+            llamacpp_html: true,
+        });
+        let backend = ProviderBackend::new(transport);
+        let discovered = backend.probe_local_presets().await;
+        assert!(
+            !discovered.contains_key("llamacpp"),
+            "HTML service must not be detected: {discovered:?}"
+        );
+        let doc = ProvidersDocument::default();
+        backend
+            .apply_document(&doc, &BTreeMap::new(), &discovered)
+            .expect("apply document");
+        assert!(
+            !backend
+                .custom_routes()
+                .iter()
+                .any(|route| route.starts_with("llamacpp/"))
+        );
+        assert!(!backend.ready_providers().contains(&"llamacpp".to_string()));
+    }
+
+    #[tokio::test]
+    async fn verified_local_server_auto_selects_the_real_model_id() {
+        let transport = Arc::new(LocalRouteTransport {
+            llamacpp_html: false,
+        });
+        let backend = ProviderBackend::new(transport);
+        let discovered = backend.probe_local_presets().await;
+        assert_eq!(
+            discovered.get("llamacpp"),
+            Some(&vec!["qwen2.5-coder-7b-instruct".to_string()])
+        );
+        assert!(!discovered.contains_key("ollama"));
+        let doc = ProvidersDocument::default();
+        backend
+            .apply_document(&doc, &BTreeMap::new(), &discovered)
+            .expect("apply document");
+        assert_eq!(
+            backend.custom_routes(),
+            vec!["llamacpp/qwen2.5-coder-7b-instruct"]
+        );
+        assert!(backend.ready_providers().contains(&"llamacpp".to_string()));
     }
 
     struct FlakyTransport {

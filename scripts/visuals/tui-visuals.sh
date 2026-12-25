@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
 #
-# Deterministic TUI screenshot capture with Charm VHS on a neutral `acme-api`
-# fixture. Runs on GitHub Actions ubuntu runners; writes tui-welcome.png and
-# an optional short demo GIF into the requested output directory.
+# Deterministic TUI screenshot and concise interactive demo capture with Charm
+# VHS on a neutral `acme-api` fixture. Runs on GitHub Actions ubuntu runners;
+# writes tui-welcome.png and tui-welcome.gif into the requested output
+# directory. The recording stays hidden until the welcome screen is ready so
+# the GIF never opens on blank or shell frames.
 
 set -euo pipefail
 
@@ -32,20 +34,20 @@ trap cleanup EXIT
 
 workspace="$work/acme-api"
 mkdir -p "$workspace/src" "$work/config" "$work/data" "$work/state"
-cat >"$workspace/README.md" <<'EOF'
+cat >"$workspace/README.md" <<'FIXTURE'
 # acme-api
 
 Neutral fixture service used to render deterministic screenshots.
-EOF
-cat >"$workspace/package.json" <<'EOF'
+FIXTURE
+cat >"$workspace/package.json" <<'FIXTURE'
 {
   "name": "acme-api",
   "private": true,
   "version": "1.0.4",
   "scripts": { "test": "node --test" }
 }
-EOF
-cat >"$workspace/src/rateLimit.ts" <<'EOF'
+FIXTURE
+cat >"$workspace/src/rateLimit.ts" <<'FIXTURE'
 export interface LimitOptions {
   capacity: number;
   refillPerSecond: number;
@@ -54,7 +56,7 @@ export interface LimitOptions {
 export function rateLimit({ capacity, refillPerSecond }: LimitOptions) {
   return (key: string) => ({ key, capacity, refillPerSecond });
 }
-EOF
+FIXTURE
 git -C "$workspace" init -q -b main
 git -C "$workspace" config user.name "Fixture"
 git -C "$workspace" config user.email "fixture@example.invalid"
@@ -78,29 +80,43 @@ done
 [ "$ready" -eq 1 ] || { echo "visual daemon did not become healthy" >&2; cat "$work/daemon.err" >&2; exit 1; }
 
 tape="$work/tui.tape"
-cat >"$tape" <<EOF
+cat >"$tape" <<TAPE
 Output "$work/tui-demo.gif"
 Set Shell "bash"
-Set FontSize 20
+Set FontSize 16
 Set Width 1200
 Set Height 720
 Set Padding 16
-Set Theme "Dracula"
-Set WindowBar Colorful
+Set Framerate 15
+Set TypingSpeed 40ms
+Set Theme { "name": "Obsidian Dark", "black": "#090D12", "red": "#E5484D", "green": "#7DD3A8", "yellow": "#F5C451", "blue": "#58C4DC", "magenta": "#B48EAD", "cyan": "#7DD3A8", "white": "#D7E0EA", "brightBlack": "#7C8FA5", "brightRed": "#FF6B6B", "brightGreen": "#7DD3A8", "brightYellow": "#F5C451", "brightBlue": "#58C4DC", "brightMagenta": "#B48EAD", "brightCyan": "#7DD3A8", "brightWhite": "#F4F5F7", "background": "#090D12", "foreground": "#D7E0EA", "selection": "#243040", "cursor": "#E5484D" }
+Env TERM "xterm-256color"
+Env COLORTERM "truecolor"
+Env FCODE_NO_UPDATE_CHECK "1"
+Env DO_NOT_TRACK "1"
+Env FCODE_TELEMETRY "0"
 Hide
 Type "cd '$workspace' && clear"
 Enter
 Sleep 300ms
-Show
 Type "FCODE_HOME='$work/data' FCODE_CONFIG_DIR='$work/config' $tui_bin --daemon http://127.0.0.1:$port --cwd '$workspace' --model mock/acme-model"
 Enter
-Sleep 3s
 Wait+Screen /Conversation|Sohbet/
+Sleep 600ms
+Show
 Screenshot "$out_dir/tui-welcome.png"
+Sleep 350ms
+Type "/help"
+Enter
+Sleep 900ms
+Escape
+Sleep 300ms
+Type "Plan a rate-limit test"
+Sleep 900ms
 Hide
 Ctrl+C
-EOF
-vhs "$tape" >"$work/vhs.out" 2>"$work/vhs.err" || {
+TAPE
+env -u NO_COLOR vhs "$tape" >"$work/vhs.out" 2>"$work/vhs.err" || {
   echo "vhs failed" >&2
   cat "$work/vhs.out" >&2
   cat "$work/vhs.err" >&2

@@ -1076,11 +1076,39 @@ pub async fn cancel_turn(
     .await;
 }
 
+fn collapse_backend_prefix(message: &str) -> String {
+    const PREFIX: &str = "model backend failed: ";
+    let mut text = message.trim();
+    let had_prefix = text.starts_with(PREFIX);
+    while let Some(rest) = text.strip_prefix(PREFIX) {
+        text = rest.trim_start();
+    }
+    if had_prefix {
+        format!("{PREFIX}{text}")
+    } else {
+        text.to_string()
+    }
+}
+
+fn decode_error_message(status: u16, body: &str) -> String {
+    let parsed = serde_json::from_str::<Value>(body).ok().and_then(|value| {
+        value
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let message = parsed.unwrap_or_else(|| body.trim().chars().take(400).collect());
+    format!(
+        "daemon HTTP {status}: {}",
+        collapse_backend_prefix(&message)
+    )
+}
+
 async fn decode(response: reqwest::Response) -> Result<Value, String> {
     let status = response.status();
     let body = response.text().await.map_err(|error| error.to_string())?;
     if !status.is_success() {
-        return Err(format!("daemon HTTP {}: {}", status.as_u16(), body));
+        return Err(decode_error_message(status.as_u16(), &body));
     }
     if body.trim().is_empty() {
         return Ok(Value::Null);
@@ -1127,5 +1155,16 @@ mod v105_tests {
             "openai/gpt-5.5#max"
         );
         assert_eq!(model_with_effort("openai/gpt-5.5", ""), "openai/gpt-5.5");
+    }
+
+    #[test]
+    fn daemon_error_body_is_parsed_and_single_wrapped() {
+        let body = r#"{"code":"Backend","message":"model backend failed: model backend failed: provider returned HTTP 404"}"#;
+        let message = decode_error_message(502, body);
+        assert_eq!(
+            message,
+            "daemon HTTP 502: model backend failed: provider returned HTTP 404"
+        );
+        assert_eq!(message.matches("model backend failed:").count(), 1);
     }
 }

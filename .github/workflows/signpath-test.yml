@@ -65,7 +65,7 @@ jobs:
     steps:
       - name: Submit SignPath test signing request
         id: signpath
-        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
         with:
           organization-id: e1febdeb-ea30-4d78-837d-edd62a665458
           project-slug: fcode

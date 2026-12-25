@@ -392,7 +392,7 @@ impl AppState {
                     format!(
                         "  {}",
                         truncate(
-                            &clean_remote_path(&self.workspace),
+                            &display_workspace_path(&self.workspace),
                             width.saturating_sub(48)
                         )
                     ),
@@ -1049,6 +1049,70 @@ pub fn clean_remote_path(value: &str) -> String {
         .to_string()
 }
 
+/// Privacy-preserving workspace label for headers and session cards.
+///
+/// Temp directories render as a neutral `/workspace/<name>` and personal home
+/// directories as `~/<relative>` so screenshots and shared terminal output
+/// never expose local usernames or random scratch paths.
+#[must_use]
+pub fn display_workspace_path(value: &str) -> String {
+    let normalized = clean_remote_path(value);
+    if normalized.is_empty() {
+        return normalized;
+    }
+    if normalized.contains("://")
+        || normalized.starts_with("wsl:")
+        || normalized.starts_with("ssh:")
+    {
+        return normalized;
+    }
+    let slash = normalized.replace('\\', "/");
+    let temp_prefixes = ["/tmp/", "/private/tmp/", "/var/tmp/"];
+    if let Some(prefix) = temp_prefixes
+        .iter()
+        .find(|prefix| slash.starts_with(**prefix))
+    {
+        let tail = slash[prefix.len()..]
+            .split('/')
+            .rfind(|part| !part.is_empty())
+            .unwrap_or("workspace");
+        return format!("/workspace/{tail}");
+    }
+    if let Some(idx) = slash.find("/fcode-tui-visual.") {
+        let rest = &slash[idx + 1..];
+        let tail = rest
+            .split('/')
+            .rfind(|part| !part.is_empty())
+            .unwrap_or("workspace");
+        return format!("/workspace/{tail}");
+    }
+    for prefix in ["/home/", "/Users/"] {
+        if let Some(rest) = slash.strip_prefix(prefix) {
+            return match rest.split_once('/') {
+                Some((_, tail)) if !tail.is_empty() => format!("~/{tail}"),
+                _ => "~".to_string(),
+            };
+        }
+    }
+    if let Some(rest) = slash.strip_prefix("/root/") {
+        return if rest.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{rest}")
+        };
+    }
+    let lower = slash.to_ascii_lowercase();
+    if lower.len() > 8 && lower.as_bytes().get(1) == Some(&b':') && lower[3..].starts_with("users/")
+    {
+        let rest = &slash[9..];
+        return match rest.split_once('/') {
+            Some((_, tail)) if !tail.is_empty() => format!("~/{tail}"),
+            _ => "~".to_string(),
+        };
+    }
+    normalized
+}
+
 /// Category used to collapse a run of consecutive tool calls into one line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolCategory {
@@ -1684,6 +1748,67 @@ mod tests {
         }
         assert_eq!(ansi_color(Color::Rgb(255, 59, 48)), Color::Red);
         assert_eq!(ansi_color(Color::Rgb(245, 196, 81)), Color::Yellow);
+    }
+
+    #[test]
+    fn welcome_render_has_no_ellipsis_or_path_leak_at_1200x720_terminal_size() {
+        let mut state = AppState {
+            workspace: "/tmp/fcode-tui-visual.abcd/acme-api".to_string(),
+            branch: "main".to_string(),
+            model: "mock/acme-model".to_string(),
+            session_status: "draft".to_string(),
+            status: "draft workspace · a session is created on the first message".to_string(),
+            ..AppState::default()
+        };
+        state.locale = crate::Locale::En;
+        let area = Rect::new(0, 0, 114, 35);
+        let mut buffer = Buffer::empty(area);
+        state.render(area, &mut buffer);
+        let mut text = String::new();
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    text.push_str(cell.symbol());
+                }
+            }
+            text.push('\n');
+        }
+        assert!(text.contains("/workspace/acme-api"), "{text}");
+        assert!(
+            text.contains("Native Rust coding harness. Search, plan, edit with anchored hashes, and run tools locally."),
+            "{text}"
+        );
+        assert!(
+            text.contains("draft workspace · a session is created on the first message"),
+            "{text}"
+        );
+        // The prompt placeholder intentionally ends with an ellipsis; any
+        // additional ellipsis would indicate a truncated welcome/footer line.
+        assert_eq!(
+            text.matches('…').count(),
+            1,
+            "welcome frame truncated text: {text}"
+        );
+    }
+
+    #[test]
+    fn workspace_display_redacts_temp_and_home_paths() {
+        assert_eq!(
+            display_workspace_path("/tmp/fcode-tui-visual.abcd/acme-api"),
+            "/workspace/acme-api"
+        );
+        assert_eq!(
+            display_workspace_path("/home/example/acme-api"),
+            "~/acme-api"
+        );
+        assert_eq!(
+            display_workspace_path(r"C:\Users\example\acme-api"),
+            "~/acme-api"
+        );
+        assert_eq!(
+            display_workspace_path("/workspace/acme-api"),
+            "/workspace/acme-api"
+        );
     }
 
     #[test]
