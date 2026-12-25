@@ -71,8 +71,9 @@ mod imp {
         CloseHandle, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
-        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetEntriesInAclW,
-        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
+        SE_KERNEL_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID,
+        TRUSTEE_IS_UNKNOWN,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
@@ -82,7 +83,9 @@ mod imp {
         SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+        CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_EXECUTE,
+        FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+        WRITE_DAC,
     };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -250,6 +253,88 @@ mod imp {
         result
     }
 
+    /// Best-effort grant of NUL device access for this AppContainer SID.
+    ///
+    /// Some Windows builds ship a `\Device\Null` DACL without entries for
+    /// AppContainer package SIDs, which makes Git for Windows and compiler
+    /// subprocesses fail with `Permission denied` when they open NUL or
+    /// `/dev/null`. Granting only this workspace's SID access to the data-less
+    /// NUL device is safe; when the caller lacks WRITE_DAC the helper leaves
+    /// host configuration untouched and the sandbox keeps its default policy.
+    fn ensure_null_device_access(sid: PSID) {
+        let path = wide(r"\\.\NUL");
+        // SAFETY: path is NUL-terminated and outputs are valid handles.
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return;
+        }
+        let mut old_dacl: *mut ACL = std::ptr::null_mut();
+        let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: valid device handle and out pointers; descriptor freed below.
+        let error = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old_dacl,
+                std::ptr::null_mut(),
+                &mut security_descriptor,
+            )
+        };
+        if error == 0 {
+            // SAFETY: EXPLICIT_ACCESS_W is a plain-old-data Win32 struct.
+            let mut entry: EXPLICIT_ACCESS_W = unsafe { std::mem::zeroed() };
+            entry.grfAccessPermissions = 0x0012_01bf;
+            entry.grfAccessMode = GRANT_ACCESS;
+            entry.grfInheritance = 0;
+            entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+            entry.Trustee.ptstrName = sid.cast::<u16>();
+            let mut new_dacl: *mut ACL = std::ptr::null_mut();
+            // SAFETY: one valid entry and valid old DACL/out pointer.
+            let merge = unsafe { SetEntriesInAclW(1, &entry, old_dacl, &mut new_dacl) };
+            if merge == 0 && !new_dacl.is_null() {
+                // SAFETY: valid handle and new DACL.
+                unsafe {
+                    SetSecurityInfo(
+                        handle,
+                        SE_KERNEL_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        new_dacl,
+                        std::ptr::null(),
+                    );
+                }
+            }
+            // SAFETY: pointer allocated by SetEntriesInAclW.
+            unsafe {
+                if !new_dacl.is_null() {
+                    LocalFree(new_dacl as HLOCAL);
+                }
+            }
+        }
+        // SAFETY: both pointers were allocated by the Win32 ACL APIs, handle is owned.
+        unsafe {
+            if !security_descriptor.is_null() {
+                LocalFree(security_descriptor as HLOCAL);
+            }
+            CloseHandle(handle);
+        }
+    }
+
     fn profile_name_for_workspace(workspace: &Path) -> String {
         let normalized = clean_path(workspace).replace('\\', "/");
         #[cfg(windows)]
@@ -385,6 +470,7 @@ mod imp {
 
         let profile_name = profile_name_for_workspace(&workspace);
         let sid = create_or_derive_profile(&profile_name)?;
+        ensure_null_device_access(sid.0);
         grant_access(
             &workspace,
             sid.0,
