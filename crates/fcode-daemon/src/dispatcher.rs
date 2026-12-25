@@ -1353,8 +1353,19 @@ fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path)
     command.env("TEMP", &tmp);
     command.env("FCODE_SANDBOXED", "1");
     // A sandboxed command must not be able to read a credential-bearing global
-    // git config; repository-local config still applies.
-    command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    // git config; repository-local config still applies. Windows AppContainer
+    // children cannot open the POSIX `/dev/null` path, so use an empty file
+    // inside the sandbox temp directory instead.
+    let git_config_global = if cfg!(windows) {
+        let empty = tmp.join("gitconfig-empty");
+        if !empty.exists() {
+            let _ = std::fs::write(&empty, "");
+        }
+        empty.display().to_string()
+    } else {
+        "/dev/null".to_string()
+    };
+    command.env("GIT_CONFIG_GLOBAL", git_config_global);
     command.env("GIT_CONFIG_NOSYSTEM", "1");
 }
 
