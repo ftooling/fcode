@@ -1494,6 +1494,10 @@ async fn cancel_pauses_queued_prompt_and_delete_clears_it() {
     assert_eq!(cancel.status(), StatusCode::OK);
     wait_for_event_type(&app, &session, "turn_cancelled").await;
     tokio::time::sleep(Duration::from_millis(350)).await;
+    // An enqueue-triggered drain after cancellation must honor the same pause
+    // gate as the finish guard and leave the queued prompt untouched.
+    state.turns.drain_queue(&state, session_id);
+    tokio::time::sleep(Duration::from_millis(250)).await;
 
     assert_eq!(state.turns.queued_len(session_id), 1);
     let events = events_for_test(&app, &session).await;

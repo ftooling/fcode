@@ -44,12 +44,20 @@ struct QueuedPrompt {
     provider: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct QueueGate {
+    generation: u64,
+    paused: bool,
+}
+
 #[derive(Default)]
 pub struct TurnRuntime {
     active: Mutex<HashMap<SessionId, ActiveTurnHandle>>,
     completed: Mutex<HashMap<(SessionId, TurnId), TurnCompletion>>,
     completed_order: Mutex<VecDeque<(SessionId, TurnId)>>,
     queued: Mutex<HashMap<SessionId, VecDeque<QueuedPrompt>>>,
+    drain_lock: Mutex<()>,
+    queue_gates: Mutex<HashMap<SessionId, QueueGate>>,
 }
 
 impl std::fmt::Debug for TurnRuntime {
@@ -206,20 +214,81 @@ impl TurnRuntime {
     /// Called when a session is deleted or ended so paused queue entries never
     /// leak into a later session lifecycle.
     pub fn clear_queue(&self, session_id: SessionId) -> usize {
-        self.queued
+        let _drain = self
+            .drain_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = self
+            .queued
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&session_id)
-            .map_or(0, |queue| queue.len())
+            .map_or(0, |queue| queue.len());
+        self.queue_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&session_id);
+        count
+    }
+
+    fn begin_turn_generation(&self, session_id: SessionId) -> u64 {
+        let mut gates = self
+            .queue_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gate = gates.entry(session_id).or_default();
+        gate.generation = gate.generation.wrapping_add(1);
+        if gate.generation == 0 {
+            gate.generation = 1;
+        }
+        gate.paused = false;
+        gate.generation
     }
 
     /// Start the next queued prompt for a session when the engine is free.
     ///
-    /// Callers invoke this only after a clean normal turn completion or from
-    /// opt-in enqueue admission. If the engine is still releasing its slot, the
-    /// head stays queued and the turn finish guard retries once the active slot
-    /// is removed.
+    /// Enqueue-triggered drains are admitted only while the session queue is
+    /// not paused and no turn handle is still releasing. Completion-triggered
+    /// drains additionally verify that the finishing turn generation is still
+    /// current so a stale completed turn cannot drain after a newer cancel.
     pub fn drain_queue(self: &Arc<Self>, state: &Arc<DaemonState>, session_id: SessionId) {
+        let _drain = self
+            .drain_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.drain_queue_locked(state, session_id, None);
+    }
+
+    fn drain_queue_locked(
+        self: &Arc<Self>,
+        state: &Arc<DaemonState>,
+        session_id: SessionId,
+        expected_generation: Option<u64>,
+    ) {
+        {
+            let gates = self
+                .queue_gates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match expected_generation {
+                Some(generation) => {
+                    let current = gates
+                        .get(&session_id)
+                        .is_some_and(|gate| gate.generation == generation && !gate.paused);
+                    if !current {
+                        return;
+                    }
+                }
+                None => {
+                    if gates.get(&session_id).is_some_and(|gate| gate.paused) {
+                        return;
+                    }
+                }
+            }
+        }
+        if self.is_running(session_id) {
+            return;
+        }
         loop {
             let next = {
                 let mut queued = self
@@ -266,6 +335,40 @@ impl TurnRuntime {
         }
     }
 
+    fn finish_turn_gate(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        turn_id: TurnId,
+        generation: u64,
+        completed: bool,
+        state: Option<&Arc<DaemonState>>,
+    ) {
+        let _drain = self
+            .drain_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = {
+            let mut gates = self
+                .queue_gates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match gates.get_mut(&session_id) {
+                Some(gate) if gate.generation == generation => {
+                    gate.paused = !completed;
+                    true
+                }
+                _ => false,
+            }
+        };
+        self.remove_active(session_id, turn_id);
+        if completed
+            && current
+            && let Some(state) = state
+        {
+            self.drain_queue_locked(state, session_id, Some(generation));
+        }
+    }
+
     fn remove_active(&self, session_id: SessionId, turn_id: TurnId) {
         let mut active = self
             .active
@@ -302,6 +405,7 @@ impl TurnRuntime {
             .engine
             .begin_prompt_with_images(session_id, turn_id, &text, &images)?;
         apply_prompt_options(&mut ticket, &options)?;
+        let generation = self.begin_turn_generation(session_id);
 
         let (tx, rx) = watch::channel(None);
         let started_at = Instant::now();
@@ -327,6 +431,7 @@ impl TurnRuntime {
                 turns,
                 session_id,
                 turn_id,
+                generation,
                 tx,
                 finished: false,
                 state: Some(drain_state),
@@ -410,6 +515,7 @@ struct TurnFinishGuard {
     turns: Arc<TurnRuntime>,
     session_id: SessionId,
     turn_id: TurnId,
+    generation: u64,
     tx: watch::Sender<Option<TurnCompletion>>,
     finished: bool,
     state: Option<Arc<DaemonState>>,
@@ -421,12 +527,15 @@ impl TurnFinishGuard {
         self.turns
             .record_completion(self.session_id, self.turn_id, &completion);
         let _ = self.tx.send(Some(completion));
-        self.turns.remove_active(self.session_id, self.turn_id);
-        if finish_outcome.drains_queue()
-            && let Some(state) = self.state.take()
-        {
-            self.turns.drain_queue(&state, self.session_id);
-        }
+        let drains = finish_outcome.drains_queue();
+        let state = self.state.take();
+        self.turns.finish_turn_gate(
+            self.session_id,
+            self.turn_id,
+            self.generation,
+            drains,
+            state.as_ref(),
+        );
         self.finished = true;
     }
 }
@@ -441,12 +550,14 @@ impl Drop for TurnFinishGuard {
         self.turns
             .record_completion(self.session_id, self.turn_id, &completion);
         let _ = self.tx.send(Some(completion));
-        self.turns.remove_active(self.session_id, self.turn_id);
-        if finish_outcome.drains_queue()
-            && let Some(state) = self.state.take()
-        {
-            self.turns.drain_queue(&state, self.session_id);
-        }
+        let state = self.state.take();
+        self.turns.finish_turn_gate(
+            self.session_id,
+            self.turn_id,
+            self.generation,
+            finish_outcome.drains_queue(),
+            state.as_ref(),
+        );
     }
 }
 
@@ -592,6 +703,33 @@ mod tests {
     }
 
     #[test]
+    fn queue_gate_ignores_stale_completion_and_keeps_cancel_pause() {
+        let runtime = TurnRuntime::new();
+        let session_id = SessionId::new();
+        let first = runtime.begin_turn_generation(session_id);
+        let second = runtime.begin_turn_generation(session_id);
+        assert_ne!(first, second);
+        {
+            let mut gates = runtime
+                .queue_gates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(gate) = gates.get_mut(&session_id) {
+                gate.paused = true;
+            }
+        }
+        // A stale completed generation must not clear the newer cancel pause.
+        runtime.finish_turn_gate(session_id, TurnId::new(), first, true, None);
+        let paused = runtime
+            .queue_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&session_id)
+            .is_some_and(|gate| gate.paused);
+        assert!(paused);
+    }
+
+    #[test]
     fn finish_guard_drop_clears_active_state_after_task_panic() {
         let turns = TurnRuntime::new();
         let session_id = SessionId::new();
@@ -616,6 +754,7 @@ mod tests {
                 turns: Arc::clone(&turns),
                 session_id,
                 turn_id,
+                generation: 0,
                 tx,
                 finished: false,
                 state: None,

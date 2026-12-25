@@ -1393,7 +1393,78 @@ async fn scenario_swarm_dedup(harness: &Harness) -> Result<String, String> {
         return Err(format!("unexpected terminal swarm status `{status}`"));
     }
     let events = final_view["events"].as_array().cloned().unwrap_or_default();
-    let mut saw_failure = false;
+    let mut worker_ids = Vec::new();
+    for event in &events {
+        if event["kind"]["type"].as_str() == Some("agent_spawned")
+            && event["kind"]["data"]["role"].as_str() == Some("coder")
+            && let Some(agent_id) = event["kind"]["data"]["agent_id"].as_str()
+        {
+            worker_ids.push(agent_id.to_string());
+        }
+    }
+    if worker_ids.len() < 2 {
+        return Err(format!(
+            "expected both swarm workers to spawn, got workers={worker_ids:?} events={events:?}"
+        ));
+    }
+    let mut healthy = None;
+    let mut failing = None;
+    for event in &events {
+        if event["kind"]["type"].as_str() != Some("agent_state_changed") {
+            continue;
+        }
+        let data = &event["kind"]["data"];
+        let Some(agent_id) = data["agent_id"].as_str() else {
+            continue;
+        };
+        if !worker_ids.iter().any(|id| id.as_str() == agent_id) {
+            continue;
+        }
+        let detail = data["detail"].as_str().unwrap_or("");
+        if detail.contains("HEALTHY_WORKER") {
+            healthy = Some(agent_id.to_string());
+        }
+        if detail.contains("FAIL_WORKER") {
+            failing = Some(agent_id.to_string());
+        }
+    }
+    let healthy = healthy.ok_or_else(|| {
+        format!("healthy worker did not run; worker_ids={worker_ids:?} events={events:?}")
+    })?;
+    let failing = failing.ok_or_else(|| {
+        format!("failing worker did not run; worker_ids={worker_ids:?} events={events:?}")
+    })?;
+    if healthy == failing {
+        return Err(format!(
+            "healthy and failing worker identities collapsed: {healthy}"
+        ));
+    }
+    let healthy_ok = events.iter().any(|event| {
+        event["kind"]["type"].as_str() == Some("agent_completed")
+            && event["kind"]["data"]["agent_id"].as_str() == Some(healthy.as_str())
+            && event["kind"]["data"]["ok"].as_bool() == Some(true)
+            && event["kind"]["data"]["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains("HEALTHY_WORKER_DONE"))
+    });
+    if !healthy_ok {
+        return Err(format!(
+            "healthy worker `{healthy}` did not complete successfully: {events:?}"
+        ));
+    }
+    let failing_error = events.iter().any(|event| {
+        event["kind"]["type"].as_str() == Some("agent_completed")
+            && event["kind"]["data"]["agent_id"].as_str() == Some(failing.as_str())
+            && event["kind"]["data"]["ok"].as_bool() == Some(false)
+            && event["kind"]["data"]["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.matches("model backend failed:").count() == 1)
+    });
+    if !failing_error {
+        return Err(format!(
+            "failing worker `{failing}` missing the single-prefix backend error: {events:?}"
+        ));
+    }
     for event in &events {
         let mut strings = Vec::new();
         fn collect_strings(value: &Value, out: &mut Vec<String>) {
@@ -1414,19 +1485,10 @@ async fn scenario_swarm_dedup(harness: &Harness) -> Result<String, String> {
         }
         collect_strings(&event["kind"]["data"], &mut strings);
         for text in strings {
-            let count = text.matches("model backend failed:").count();
-            if count > 1 {
+            if text.matches("model backend failed:").count() > 1 {
                 return Err(format!("duplicate backend prefix in swarm event: {text}"));
             }
-            if count == 1 {
-                saw_failure = true;
-            }
         }
-    }
-    if !saw_failure {
-        return Err(format!(
-            "expected one failing worker backend error, got events: {events:?}"
-        ));
     }
     if !events.iter().any(|event| {
         matches!(

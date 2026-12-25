@@ -357,7 +357,12 @@ mod imp {
                 Ok(())
             };
         }
-        let result = if let Some(control) = DaclControl::read(security_descriptor) {
+        let result = if old_dacl.is_null() {
+            // A NULL DACL grants full access (a present NULL DACL is distinct
+            // from an allocated empty ACL). Never merge against null: doing so
+            // would replace full access with a restrictive single-SID ACL.
+            Ok(())
+        } else if let Some(control) = DaclControl::read(security_descriptor) {
             // SAFETY: EXPLICIT_ACCESS_W is a plain-old-data Win32 struct.
             let mut entry: EXPLICIT_ACCESS_W = unsafe { std::mem::zeroed() };
             entry.grfAccessPermissions = permissions;
@@ -452,7 +457,8 @@ mod imp {
             }
             return false;
         };
-        let applied = if dacl_has_grant(old_dacl, sid, permissions) {
+        let applied = if old_dacl.is_null() || dacl_has_grant(old_dacl, sid, permissions) {
+            // NULL DACLs already grant full access; preserve them intact.
             true
         } else {
             // SAFETY: EXPLICIT_ACCESS_W is a plain-old-data Win32 struct.
@@ -677,7 +683,9 @@ mod imp {
             )));
         };
         let result = (|| {
-            if dacl_has_grant(old_dacl, sid, permissions) {
+            if old_dacl.is_null() || dacl_has_grant(old_dacl, sid, permissions) {
+                // A NULL DACL allows full access; leave it untouched instead of
+                // replacing it with a restrictive single-SID ACL.
                 return Ok(());
             }
             // SAFETY: EXPLICIT_ACCESS_W is a plain-old-data Win32 struct.

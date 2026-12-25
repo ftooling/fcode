@@ -136,8 +136,22 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
     if (chat.includes("model backend failed")) {
       throw new Error("POLICY_DENY_TEST rendered a backend failure prefix");
     }
-    if (!chat.includes("tool policy denied")) {
-      throw new Error("POLICY_DENY_TEST missing structured policy denial");
+    const cards = await page.locator(".tool-card").evaluateAll((nodes) =>
+      nodes.map((card) => ({
+        target: card.querySelector(".tool-target")?.textContent ?? "",
+        output: card.querySelector(".tool-output")?.textContent ?? "",
+      })),
+    );
+    const pythonDenied = cards.some(
+      (card) => card.target.includes("python") && card.output.includes("tool policy denied"),
+    );
+    const resetDenied = cards.some(
+      (card) => card.target.includes("git") && card.output.includes("tool policy denied"),
+    );
+    if (!pythonDenied || !resetDenied) {
+      throw new Error(
+        `POLICY_DENY_TEST missing structured policy denial for python/git reset: ${JSON.stringify(cards)}`,
+      );
     }
   }
 

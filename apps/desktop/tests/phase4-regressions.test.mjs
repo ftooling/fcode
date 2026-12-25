@@ -163,12 +163,16 @@ function createActionsModule() {
         state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
         return next;
       },
-      enqueuePrompt: (text, kind = "follow-up") => {
+      enqueuePrompt: (text, kind = "follow-up", sessionId) => {
         const clean = String(text).trim();
         if (!clean) return;
         const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        if (kind === "steer") state.queuedPrompts.unshift({ id, text: clean, kind });
-        else state.queuedPrompts.push({ id, text: clean, kind });
+        const origin = `${sessionId ?? ""}`.trim();
+        const entry = origin
+          ? { id, text: clean, kind, sessionId: origin }
+          : { id, text: clean, kind };
+        if (kind === "steer") state.queuedPrompts.unshift(entry);
+        else state.queuedPrompts.push(entry);
         state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
       },
       removeQueuedPrompt: (id) => {
@@ -376,4 +380,116 @@ test("failed child repo cwd POST surfaces toast and rolls UI selection back", as
   await harness.actions.syncSelectedRepoToDaemon();
   assert.ok(harness.toasts.includes("repos.selectFailed"));
   assert.equal(harness.state.selectedRepoPath, "/tmp/project");
+});
+
+test("repo sync serializes in-flight requests and posts the latest selection in order", async () => {
+  const harness = createActionsModule();
+  harness.state.discoveredRepos = [
+    { path: "/tmp/project", name: "project", is_root: true },
+    { path: "/tmp/project/child", name: "child", is_root: false },
+  ];
+  harness.state.selectedRepoPath = "/tmp/project/child";
+  let releaseFirst;
+  const cwdBodies = [];
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/cwd")) {
+      cwdBodies.push(body.cwd);
+      if (cwdBodies.length === 1) {
+        await new Promise((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+    }
+    return {};
+  });
+  const first = harness.actions.syncSelectedRepoToDaemon("session-1");
+  for (let attempt = 0; attempt < 20 && !releaseFirst; attempt += 1) await tick();
+  assert.ok(releaseFirst, "first cwd request should be in flight");
+  const duplicate = harness.actions.syncSelectedRepoToDaemon("session-1");
+  harness.state.selectedRepoPath = "/tmp/project";
+  const latest = harness.actions.syncSelectedRepoToDaemon("session-1");
+  await tick();
+  assert.equal(cwdBodies.length, 1, "later syncs must wait for the in-flight request");
+  releaseFirst();
+  await Promise.all([first, duplicate, latest]);
+  assert.deepEqual(cwdBodies, ["/tmp/project/child", ""]);
+});
+
+test("daemon reconnect invalidates cached repository confirmations", async () => {
+  const harness = createActionsModule();
+  harness.state.selectedRepoPath = "/tmp/project/child";
+  await harness.actions.syncSelectedRepoToDaemon("session-1");
+  harness.actions.invalidateActiveRepoConfirmations();
+  await harness.actions.syncSelectedRepoToDaemon("session-1");
+  const cwdCalls = harness.calls.filter((call) => call.path.endsWith("/cwd"));
+  assert.equal(cwdCalls.length, 2);
+  assert.equal(cwdCalls[0].body.cwd, "/tmp/project/child");
+  assert.equal(cwdCalls[1].body.cwd, "/tmp/project/child");
+});
+
+test("sendPrompt keeps the captured session when a switch happens during repo sync", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-A";
+  harness.state.selectionEpoch = 1;
+  harness.state.selectedRepoPath = "/tmp/project/child";
+  let releaseCwd;
+  harness.setApiPost(async (path) => {
+    if (path.endsWith("/cwd")) {
+      return new Promise((resolve) => {
+        releaseCwd = () => resolve({});
+      });
+    }
+    if (path.endsWith("/prompt")) return { stop: "completed" };
+    return {};
+  });
+  const pending = harness.actions.sendPrompt("session A prompt");
+  for (let attempt = 0; attempt < 20 && !releaseCwd; attempt += 1) await tick();
+  assert.ok(releaseCwd, "repo sync should be in flight");
+  harness.state.session = "session-B";
+  harness.state.selectionEpoch = 2;
+  releaseCwd();
+  await pending;
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(
+    prompts.some((call) => call.path.includes("/sessions/session-B/prompt")),
+    false,
+  );
+  assert.equal(
+    prompts.some((call) => call.path.includes("/sessions/session-A/prompt")),
+    false,
+  );
+  assert.ok(
+    harness.state.queuedPrompts.some(
+      (item) => item.text === "session A prompt" && item.sessionId === "session-A",
+    ),
+  );
+});
+
+test("busy-409 retry stays bound to its originating session after a switch", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-A";
+  harness.state.selectionEpoch = 1;
+  harness.setApiPost(async (path) => {
+    if (path.endsWith("/prompt")) {
+      throw {
+        status: 409,
+        code: "SessionBusy",
+        message: "session session-A already has an active turn",
+      };
+    }
+    return {};
+  });
+  await harness.actions.sendPrompt("rejected from A");
+  assert.equal(harness.state.queuedPrompts.length, 1);
+  assert.equal(harness.state.queuedPrompts[0].sessionId, "session-A");
+  harness.state.session = "session-B";
+  harness.state.selectionEpoch = 2;
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts.every((call) => call.path.includes("/sessions/session-A/prompt")));
+  assert.deepEqual(
+    harness.state.queuedPrompts.map((item) => item.text),
+    ["rejected from A"],
+  );
 });

@@ -29,7 +29,7 @@ use crate::active_repo::ActiveRepoRegistry;
 use crate::checkpoints::CheckpointStore;
 use crate::environments::{self, DEFAULT_ENVIRONMENT_ID, EnvironmentRegistry};
 use crate::mcp_session::McpSessionRegistry;
-use crate::permission::PermissionRegistry;
+use crate::permission::{PermissionMode, PermissionRegistry};
 use crate::read_only::ReadOnlyRegistry;
 use crate::workspace_lock::WorkspaceLockRegistry;
 
@@ -151,6 +151,32 @@ impl WorkspaceDispatcher {
         Policy::new(workspace)
             .map(|policy| policy.with_shell(self.allow_shell))
             .map_err(tools_error)
+    }
+
+    fn resolve_active_repo(
+        env_id: &str,
+        workspace: &Path,
+        selected: &str,
+    ) -> Result<PathBuf, CoreError> {
+        if env_id == DEFAULT_ENVIRONMENT_ID {
+            let root = dunce::canonicalize(workspace).map_err(|error| {
+                CoreError::Workspace(format!("workspace canonicalize: {error}"))
+            })?;
+            let selected = dunce::canonicalize(selected).map_err(|error| {
+                CoreError::Workspace(format!("active repository canonicalize: {error}"))
+            })?;
+            if selected != root && !selected.starts_with(&root) {
+                return Err(CoreError::Workspace(format!(
+                    "active repository `{}` escapes workspace root `{}`",
+                    selected.display(),
+                    root.display()
+                )));
+            }
+            return Ok(selected);
+        }
+        let root = remote_posix_cwd(env_id, workspace);
+        let resolved = resolve_remote_under_root(&root, selected, env_id)?;
+        Ok(PathBuf::from(resolved))
     }
 
     fn authorize(policy: &Policy, path: &str, access: Access) -> Result<PathBuf, CoreError> {
@@ -947,12 +973,16 @@ impl WorkspaceDispatcher {
                 "shell execution is disabled by FCODE_DENY_SHELL",
             ));
         }
+        let env_id = self.environment_for(session);
+        let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
+        // Human approval may only admit the Python interpreter exception in
+        // ask mode on the local OS-sandboxed executor. Remote WSL/SSH sessions
+        // use remote_command without that sandbox, so deny the exception there.
+        let approved = approved && mode == Some("ask") && !is_remote;
         let borrowed = args.args.iter().map(String::as_str).collect::<Vec<_>>();
         policy
             .authorize_command_with_approval(&args.program, &borrowed, approved)
             .map_err(|error| tools_error_for(error, "run_command", Some(&args.program), mode))?;
-        let env_id = self.environment_for(session);
-        let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
         let cwd = if is_remote {
             let root = remote_posix_cwd(&env_id, session_cwd);
             match args.cwd {
@@ -1106,14 +1136,15 @@ impl ToolDispatcher for WorkspaceDispatcher {
         let env_id = self.environment_for(invocation.session_id);
         // Multi-repo workspaces keep one session identity but route tool
         // execution to the active selected child repository when present.
-        let effective_cwd = if env_id == DEFAULT_ENVIRONMENT_ID {
-            self.active_repos
-                .as_ref()
-                .and_then(|repos| repos.get(invocation.session_id))
-                .map(PathBuf::from)
-                .unwrap_or_else(|| invocation.cwd.clone())
-        } else {
-            invocation.cwd.clone()
+        // Revalidate the stored selection against the session workspace on
+        // every dispatch so a symlink swap cannot escape the original root.
+        let effective_cwd = match self
+            .active_repos
+            .as_ref()
+            .and_then(|repos| repos.get(invocation.session_id))
+        {
+            Some(selected) => Self::resolve_active_repo(&env_id, &invocation.cwd, &selected)?,
+            None => invocation.cwd.clone(),
         };
         let policy = if env_id == DEFAULT_ENVIRONMENT_ID {
             self.policy(&effective_cwd)?
@@ -1138,7 +1169,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
         } else {
             None
         };
-        let approved = invocation.approved_by_user;
+        let approved = invocation.approved_by_user && mode == Some(PermissionMode::Ask);
         let mode_label = mode.map(|mode| mode.as_str());
         let result = match invocation.tool.as_str() {
             "read_file" => {
@@ -2575,6 +2606,148 @@ mod phase4_tests {
         assert!(summary.contains("repo-a"), "{summary}");
         assert!(summary.contains("repo-b"), "{summary}");
         assert!(!summary.contains("cannot detect a project"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn session_approval_does_not_allow_python_after_switching_to_swarm_auto() {
+        use crate::approval::{ApprovalBroker, DaemonApprovalGate};
+        use fcode_core::ApprovalGate;
+        use fcode_protocol::{ApprovalDecision, ApprovalId};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let permissions = Arc::new(PermissionRegistry::new());
+        let session = SessionId::new();
+        permissions.set(session, PermissionMode::Ask);
+        let broker = ApprovalBroker::new();
+        let gate = Arc::new(DaemonApprovalGate::new(
+            Arc::clone(&broker),
+            Arc::clone(&permissions),
+        ));
+        let approval = ApprovalId::new();
+        let prompt = fcode_core::ApprovalPrompt {
+            kind: fcode_protocol::ApprovalKind::FileEdit,
+            summary: "test approval".to_string(),
+        };
+        let wait = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.request(session, approval, &prompt).await }
+        });
+        for _ in 0..100 {
+            if broker.pending_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        broker
+            .resolve(session, approval, ApprovalDecision::ApproveForSession)
+            .expect("real pending approval");
+        assert_eq!(
+            wait.await.expect("join"),
+            ApprovalDecision::ApproveForSession
+        );
+        assert!(gate.approved_for_session(session));
+
+        permissions.set(session, PermissionMode::SwarmAuto);
+        assert!(!gate.approved_for_session(session));
+
+        let dispatcher = WorkspaceDispatcher::new().with_permissions(Arc::clone(&permissions));
+        let mut request = invocation(
+            dir.path(),
+            session,
+            "run_command",
+            serde_json::json!({"program": "python", "args": ["-c", "print(1)"]}),
+        );
+        // Simulate a stale approval bit reaching the dispatcher after the mode
+        // switch; the Python exception must still be denied.
+        request.approved_by_user = true;
+        let error = dispatcher
+            .dispatch(request)
+            .await
+            .expect_err("python must be denied after switching to swarm-auto");
+        assert!(matches!(error, CoreError::ToolPolicyDenied(_)), "{error:?}");
+        let text = error.to_string();
+        assert!(text.contains("python"), "{text}");
+        assert!(text.contains("allowlist"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn approved_python_exception_is_denied_on_remote_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let permissions = Arc::new(PermissionRegistry::new());
+        let session = SessionId::new();
+        permissions.set(session, PermissionMode::Ask);
+        let environments = Arc::new(EnvironmentRegistry::new());
+        environments.bind_session(session, "ssh:prod");
+        let dispatcher = WorkspaceDispatcher::new()
+            .with_permissions(permissions)
+            .with_environments(environments);
+        let mut request = invocation(
+            dir.path(),
+            session,
+            "run_command",
+            serde_json::json!({"program": "python", "args": ["-c", "print(1)"]}),
+        );
+        request.approved_by_user = true;
+        let error = dispatcher
+            .dispatch(request)
+            .await
+            .expect_err("remote python exception must be denied");
+        assert!(matches!(error, CoreError::ToolPolicyDenied(_)), "{error:?}");
+        let text = error.to_string();
+        assert!(text.contains("python"), "{text}");
+        assert!(text.contains("allowlist"), "{text}");
+    }
+
+    #[test]
+    fn remote_active_repo_selection_is_contained_under_remote_root() {
+        let resolved = WorkspaceDispatcher::resolve_active_repo(
+            "ssh:prod",
+            Path::new("/srv/app"),
+            "/srv/app/repo-b",
+        )
+        .expect("contained remote child");
+        assert_eq!(resolved, PathBuf::from("/srv/app/repo-b"));
+        let error = WorkspaceDispatcher::resolve_active_repo(
+            "ssh:prod",
+            Path::new("/srv/app"),
+            "/srv/other",
+        )
+        .expect_err("remote escape must be rejected");
+        assert!(matches!(error, CoreError::Workspace(_)), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_swapped_active_repo_is_rejected_before_policy_construction() {
+        use std::os::unix::fs::symlink;
+
+        let parent = tempfile::tempdir().expect("parent");
+        let child = parent.path().join("child");
+        std::fs::create_dir_all(&child).expect("child");
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(outside.path().join("secret.txt"), "outside secret\n")
+            .expect("outside file");
+
+        let active = Arc::new(ActiveRepoRegistry::new());
+        let session = SessionId::new();
+        let canonical_child = dunce::canonicalize(&child).expect("canonical child");
+        active.set(session, canonical_child.display().to_string());
+
+        std::fs::remove_dir_all(&child).expect("remove child");
+        symlink(outside.path(), &child).expect("swap child symlink");
+
+        let dispatcher = WorkspaceDispatcher::new().with_active_repos(active);
+        let error = dispatcher
+            .dispatch(invocation(
+                parent.path(),
+                session,
+                "read_file",
+                serde_json::json!({"path": "secret.txt"}),
+            ))
+            .await
+            .expect_err("symlink swap must be rejected");
+        assert!(matches!(error, CoreError::Workspace(_)), "{error:?}");
+        assert!(!error.to_string().contains("outside secret"), "{error}");
     }
 
     #[test]

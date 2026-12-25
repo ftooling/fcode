@@ -276,6 +276,8 @@ export interface QueuedPrompt {
   id: string;
   text: string;
   kind: "follow-up" | "steer";
+  /** Originating session for busy-retry entries; other sessions must not drain it. */
+  sessionId?: string;
 }
 
 export interface UiState {

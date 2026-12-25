@@ -107,7 +107,7 @@ function planResponse(parsed) {
       return { toolCalls: [{ id: "call_edit_read_1", name: "read_file", arguments: JSON.stringify({ path: "target.txt" }) }] };
     }
     if (toolMessages.length === 1) {
-      const anchor = parseAnchor(toolMessages[0]);
+      const anchor = parseAnchor(textOf(toolMessages[0]));
       return {
         toolCalls: [{
           id: "call_edit_replace",

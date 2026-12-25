@@ -245,7 +245,11 @@ impl ApprovalGate for DaemonApprovalGate {
     }
 
     fn approved_for_session(&self, session_id: SessionId) -> bool {
-        self.broker.session_allowed(session_id)
+        // Interactive session approval only applies while the session is still
+        // in ask mode. Switching to swarm-auto must not inherit the Python
+        // interpreter exception or bypass the operator allowlist.
+        self.permissions.mode(session_id) == PermissionMode::Ask
+            && self.broker.session_allowed(session_id)
     }
 }
 

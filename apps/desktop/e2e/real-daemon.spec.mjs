@@ -1127,9 +1127,23 @@ test("ToolPolicyDenied UX never renders model backend failed and keeps canary in
 
   await sendPromptText(page, "POLICY_DENY_TEST");
   await expect(page.locator("#chat")).toContainText("POLICY_DENY_TEST_DONE", { timeout: 20_000 });
-  const toolOutputs = await page.locator(".tool-card .tool-output").allTextContents();
-  expect(toolOutputs.some((text) => text.includes("tool policy denied"))).toBe(true);
-  expect(toolOutputs.some((text) => text.includes("model backend failed"))).toBe(false);
+  const toolCards = await page.locator(".tool-card").evaluateAll((cards) =>
+    cards.map((card) => ({
+      target: card.querySelector(".tool-target")?.textContent ?? "",
+      output: card.querySelector(".tool-output")?.textContent ?? "",
+    })),
+  );
+  expect(
+    toolCards.some(
+      (card) => card.target.includes("python") && card.output.includes("tool policy denied"),
+    ),
+  ).toBe(true);
+  expect(
+    toolCards.some(
+      (card) => card.target.includes("git") && card.output.includes("tool policy denied"),
+    ),
+  ).toBe(true);
+  expect(toolCards.some((card) => card.output.includes("model backend failed"))).toBe(false);
   const chatText = await page.locator("#chat").innerText();
   expect(chatText).not.toContain("model backend failed");
   expect(fs.readFileSync(path.join(repo, "canary.txt"), "utf8")).toBe("original\n");
