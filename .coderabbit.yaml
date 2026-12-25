@@ -1,0 +1,35 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Furkan Köykıran
+inheritance: true
+
+reviews:
+  auto_review:
+    base_branches:
+      - "main"
+  tools:
+    clippy:
+      enabled: false
+    oxc:
+      enabled: true
+    psscriptanalyzer:
+      enabled: true
+    osvScanner:
+      enabled: true
+  path_instructions:
+    - path: "crates/**/*.rs"
+      instructions: |
+        Use `jiff` for all date/time work (`chrono` is banned). Keep `rmcp` pinned at `=3.14.0` unless explicitly upgraded with schema locks and SSRF/private-IP validation.
+        Enforce strict path-jail, shell allowlist, and sandbox boundaries; never widen allowlists or read-only roles without tests and security review.
+        Require single-wrapped actionable errors (never wrap tool policy denials as `model backend failed:`) and restrict interactive Python exceptions strictly to live `ask` mode on local OS-sandboxed sessions.
+    - path: "apps/desktop/src/**"
+      instructions: |
+        Preserve session/selection-epoch guards across async calls, bind queued and busy-409/Tauri-status-0 retries to their originating session, and invalidate cached repo confirmations on daemon reconnect.
+        Never introduce third-party runtime requests or purple/violet/indigo gradients. Keep EN and TR i18n keys in parity.
+    - path: "scripts/**/*.ps1"
+      instructions: |
+        Avoid PowerShell variable name collisions with automatic variables (e.g., `$Matches`), use exact filename matching for `SHA256SUMS.txt` (stripping optional `*` and `./`), and quote interpolated variable names before colons (`${Asset}:`).
+    - path: "website/**"
+      instructions: |
+        Never apply CSS `text-transform: uppercase` to English brand, product, OS, or technical identifiers on Turkish pages (prevents Turkish dotted-I rendering bugs).
+        Keep zero third-party runtime requests, self-hosted fonts only, `target="_self"` on internal cross-site links, truthful release badges, and natural senior engineering Turkish copy under `website/tr/`.
