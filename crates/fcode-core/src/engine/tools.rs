@@ -191,19 +191,42 @@ impl SessionEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             PathBuf::from(store.session(session_id)?.cwd)
         };
+        let binding = if let Some(gate) = cancel.as_ref() {
+            let bind = dispatcher.bind_invocation_cwd(session_id, &cwd);
+            tokio::pin!(bind);
+            tokio::select! {
+                biased;
+                result = &mut bind => Some(result),
+                () = gate.cancelled() => None,
+            }
+        } else {
+            Some(dispatcher.bind_invocation_cwd(session_id, &cwd).await)
+        };
+        let (bound_cwd, binding_error) = match binding {
+            Some(Ok(path)) => (path, None),
+            Some(Err(error)) => (cwd.clone(), Some(error)),
+            None => (
+                cwd.clone(),
+                Some(CoreError::Backend(
+                    "tool cancelled before dispatch: session is ending".into(),
+                )),
+            ),
+        };
         let mut approved_by_user = self
             .inner
             .approvals
             .as_ref()
             .is_some_and(|gate| gate.approved_for_session(session_id));
         let mut denied = None;
-        if let (Some(gate), Some(prompt)) = (
-            self.inner.approvals.clone(),
-            self.inner
-                .approvals
-                .as_ref()
-                .and_then(|gate| gate.classify(session_id, &tool, &arguments)),
-        ) {
+        if binding_error.is_none()
+            && let (Some(gate), Some(prompt)) = (
+                self.inner.approvals.clone(),
+                self.inner
+                    .approvals
+                    .as_ref()
+                    .and_then(|gate| gate.classify(session_id, &tool, &arguments)),
+            )
+        {
             let approval_id = ApprovalId::new();
             self.append_approval_transition(
                 session_id,
@@ -251,6 +274,7 @@ impl SessionEngine {
         let invocation = ToolInvocation {
             session_id,
             cwd,
+            bound_cwd: Some(bound_cwd),
             turn_id,
             call_id,
             tool,
@@ -258,7 +282,9 @@ impl SessionEngine {
             approved_by_user,
         };
         let started = Instant::now();
-        let result = if let Some(reason) = denied {
+        let result = if let Some(error) = binding_error {
+            Err(error)
+        } else if let Some(reason) = denied {
             Err(CoreError::InvalidRequest(reason))
         } else if cancel.as_ref().is_some_and(|gate| gate.is_cancelled()) {
             // The claim is already durable. Fall through to the normal

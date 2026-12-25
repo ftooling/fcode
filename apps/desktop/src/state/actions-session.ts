@@ -42,6 +42,9 @@ let createInFlight: Promise<void> | null = null;
 /** Serializes prompt submission so rapid double-submit cannot race the daemon. */
 let submitInFlight = false;
 let queueDrainTimer: ReturnType<typeof setTimeout> | null = null;
+let queueDrainSession: string | null = null;
+/** Sessions whose busy-retry timer fired while another session was selected. */
+const deferredBusyRetrySessions = new Set<string>();
 /** Set when the user requests Stop; the current turn must not auto-drain the queue. */
 let stopRequested = false;
 /** One explicit Send-now steer may dispatch after its own cancellation settles. */
@@ -448,7 +451,7 @@ export async function syncSelectedRepoToDaemon(sessionId = state.session): Promi
         activeRepoBySession.set(targetSession, desired);
       }
     } catch (error) {
-      if (epoch !== repoConfirmationEpoch) return;
+      if (epoch !== repoConfirmationEpoch || state.session !== targetSession) return;
       hooks.toast(
         t("repos.selectFailed", { error: describeError(error).message }),
       );
@@ -497,6 +500,7 @@ export async function createSession(): Promise<void> {
   state.session = sessionId;
   persistActiveSession(sessionId);
   await syncSelectedRepoToDaemon(sessionId);
+  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
   state.events = [];
   state.messages = [];
   state.lastSeq = 0;
@@ -580,6 +584,14 @@ export async function switchSession(id: string): Promise<void> {
   if (state.selectionEpoch !== epoch || state.session !== id) return;
   syncWindowTitle();
   attachSessionStream(id);
+  if (deferredBusyRetrySessions.has(id)) {
+    const hasQueued = state.queuedPrompts.some((item) => !item.sessionId || item.sessionId === id);
+    if (hasQueued) {
+      scheduleQueueDrain(id);
+    } else {
+      deferredBusyRetrySessions.delete(id);
+    }
+  }
   hooks.renderSidePanel();
   hooks.renderInspector();
 }
@@ -592,24 +604,48 @@ function queueFollowUp(trimmed: string, sessionId?: string | null): void {
   hooks.toast(t("status.queued"));
 }
 
-/** Dequeue the head only when it is not bound to a different origin session. */
-function dequeuePromptForCurrentSession() {
-  const next = state.queuedPrompts[0];
-  if (!next) return null;
-  if (next.sessionId && next.sessionId !== state.session) return null;
-  return dequeuePrompt();
+/** Dequeue the first entry eligible for the target session, preserving per-session FIFO. */
+function dequeuePromptForCurrentSession(sessionId: string | null = state.session) {
+  const index = state.queuedPrompts.findIndex(
+    (item) => !item.sessionId || item.sessionId === sessionId,
+  );
+  if (index < 0) return null;
+  if (index === 0) return dequeuePrompt();
+  const [next] = state.queuedPrompts.splice(index, 1);
+  state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+  return next ?? null;
 }
 
-/** Retry draining the queue after a daemon busy race settles. */
-function scheduleQueueDrain(delay = 200): void {
-  if (queueDrainTimer) return;
+function clearQueueDrainForSession(sessionId: string | null): void {
+  if (!sessionId) return;
+  deferredBusyRetrySessions.delete(sessionId);
+  if (queueDrainTimer && queueDrainSession === sessionId) {
+    clearTimeout(queueDrainTimer);
+    queueDrainTimer = null;
+    queueDrainSession = null;
+  }
+}
+
+/** Retry draining a queue after a daemon busy race settles, bound to its originating session. */
+function scheduleQueueDrain(sessionId: string | null, delay = 200): void {
+  if (!sessionId) return;
+  deferredBusyRetrySessions.add(sessionId);
+  if (queueDrainTimer) {
+    if (queueDrainSession === sessionId) return;
+    clearTimeout(queueDrainTimer);
+    queueDrainTimer = null;
+  }
+  queueDrainSession = sessionId;
   queueDrainTimer = setTimeout(() => {
     queueDrainTimer = null;
+    queueDrainSession = null;
+    if (state.session !== sessionId) return;
     if (state.pending || submitInFlight || state.creating) {
-      scheduleQueueDrain(delay);
+      scheduleQueueDrain(sessionId, delay);
       return;
     }
-    const next = dequeuePromptForCurrentSession();
+    deferredBusyRetrySessions.delete(sessionId);
+    const next = dequeuePromptForCurrentSession(sessionId);
     if (next) void sendPrompt(next.text);
   }, delay);
 }
@@ -639,6 +675,7 @@ export async function sendPrompt(text: string): Promise<void> {
     }
   }
   if (!state.session) return;
+  clearQueueDrainForSession(state.session);
   // Capture the target session before any synchronization await so a mid-await
   // session switch cannot redirect this prompt into another conversation.
   const targetSession = state.session;
@@ -796,9 +833,12 @@ async function submitPromptText(
     hooks.renderInspector();
     void loadVerticalPanels("turn_end");
     submitInFlight = false;
+    const explicitSteer = pendingSteerDispatch;
     if (busyRace) {
+      const stopped = stopRequested && !explicitSteer;
       stopRequested = false;
-      scheduleQueueDrain();
+      pendingSteerDispatch = false;
+      if (!stopped) scheduleQueueDrain(session);
       return;
     }
     const eventsDuringTurn = state.events.filter(
@@ -808,8 +848,7 @@ async function submitPromptText(
       (event) => event.kind?.type === "turn_cancelled",
     );
     const journalError = eventsDuringTurn.some((event) => event.kind?.type === "error");
-    const stopped = stopRequested;
-    const explicitSteer = pendingSteerDispatch;
+    const stopped = stopRequested && !explicitSteer;
     stopRequested = false;
     pendingSteerDispatch = false;
     // Only a clean normal completion may auto-drain the queue. Stop, cancel,
@@ -822,15 +861,18 @@ async function submitPromptText(
         explicitSteer &&
         !fallbackError &&
         !journalError &&
-        outcomeStop === "cancelled" &&
-        state.queuedPrompts[0]?.kind === "steer"
+        !stopped &&
+        state.session === session &&
+        state.queuedPrompts[0]?.kind === "steer" &&
+        (!state.queuedPrompts[0].sessionId || state.queuedPrompts[0].sessionId === session)
       ) {
-        const steer = dequeuePromptForCurrentSession();
+        const steer = dequeuePromptForCurrentSession(session);
         if (steer) void sendPrompt(steer.text);
       }
       return;
     }
-    const next = dequeuePromptForCurrentSession();
+    if (state.session !== session) return;
+    const next = dequeuePromptForCurrentSession(session);
     if (next) void sendPrompt(next.text);
   }
 }
@@ -862,9 +904,17 @@ export async function sendQueuedNow(id: string): Promise<void> {
   const found = state.queuedPrompts.find((item) => item.id === id);
   if (!found) return;
   if (found.sessionId && found.sessionId !== state.session) return;
-  // Already promoted to a steer while the active turn is cancelling; avoid a
-  // second cancel/send from a double-click.
-  if (state.pending && found.kind === "steer" && state.queuedPrompts[0]?.id === id) return;
+  // Already promoted to a steer with an active dispatch intent while the turn
+  // is cancelling; avoid a second cancel/send from a double-click, while still
+  // allowing an explicit Send now after Stop cleared pendingSteerDispatch.
+  if (
+    state.pending &&
+    pendingSteerDispatch &&
+    found.kind === "steer" &&
+    state.queuedPrompts[0]?.id === id
+  ) {
+    return;
+  }
   sendingQueuedIds.add(id);
   try {
     const steer = { ...found, kind: "steer" as const };
@@ -874,9 +924,10 @@ export async function sendQueuedNow(id: string): Promise<void> {
     ];
     state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
     hooks.renderChat();
+    clearQueueDrainForSession(state.session);
     if (state.pending) {
       pendingSteerDispatch = true;
-      await stopTurn();
+      await requestTurnCancel();
       // The in-flight turn's finally dispatches this explicitly promoted steer
       // once its own cancellation settles; ordinary queued prompts stay paused.
       return;
@@ -1303,14 +1354,22 @@ export async function startSwarm(goal: string): Promise<void> {
   }
 }
 
-export async function stopTurn(): Promise<void> {
+async function requestTurnCancel(): Promise<void> {
   if (!state.session) return;
-  // Cancellation pauses automatic queue draining for the in-flight turn.
-  stopRequested = true;
   try {
     await apiPost(`/api/v1/sessions/${state.session}/cancel`, {});
     hooks.toast("stop requested");
   } catch (error) {
     hooks.toast(`stop failed: ${String(error)}`);
   }
+}
+
+export async function stopTurn(): Promise<void> {
+  if (!state.session) return;
+  // Explicit Stop pauses automatic queue draining for the in-flight turn and
+  // overrides any pending Send-now steer or drain timer.
+  stopRequested = true;
+  pendingSteerDispatch = false;
+  clearQueueDrainForSession(state.session);
+  await requestTurnCancel();
 }
