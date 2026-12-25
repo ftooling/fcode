@@ -1364,8 +1364,11 @@ impl fcode_core::ModelBackend for SlowBackend {
         &self,
         request: fcode_core::ModelRequest,
     ) -> Result<fcode_core::ModelStep, fcode_core::CoreError> {
-        if request.prompt.contains("SLOW_EVAL_TURN") {
+        if request.prompt.contains("SLOW_EVAL_TURN") || request.prompt.contains("FAIL_EVAL_TURN") {
             tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if request.prompt.contains("FAIL_EVAL_TURN") {
+            return Err(fcode_core::CoreError::Backend("fatal backend".into()));
         }
         Ok(fcode_core::ModelStep {
             text: format!("slow reply: {}", request.prompt),
@@ -1374,6 +1377,264 @@ impl fcode_core::ModelBackend for SlowBackend {
             calls: Vec::new(),
         })
     }
+}
+
+async fn create_session_for_test(app: &axum::Router, dir: &std::path::Path, title: &str) -> String {
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "cwd": dir,
+                        "model": "mock-provider/mock-model-fast",
+                        "title": title,
+                        "permission": "swarm-auto"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("create");
+    assert_eq!(created.status(), StatusCode::OK);
+    body_json(created).await["session"]["id"]
+        .as_str()
+        .expect("session")
+        .to_string()
+}
+
+async fn events_for_test(app: &axum::Router, session: &str) -> Vec<Value> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/sessions/{session}/events?after_seq=0&limit=100"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .expect("events");
+    assert_eq!(response.status(), StatusCode::OK);
+    body_json(response).await["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+async fn wait_for_event_type(app: &axum::Router, session: &str, kind: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if events_for_test(app, session)
+            .await
+            .iter()
+            .any(|event| event["kind"]["type"] == kind)
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {kind}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_pauses_queued_prompt_and_delete_clears_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = SessionEngine::open(dir.path().join("queue.sqlite3"), Arc::new(SlowBackend))
+        .expect("engine");
+    let state = Arc::new(DaemonState::new(engine));
+    let app = http::router(Arc::clone(&state));
+    let session = create_session_for_test(&app, dir.path(), "cancel queue").await;
+    let session_id = session.parse::<fcode_protocol::SessionId>().expect("id");
+
+    let first = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session}/prompt"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"text": "SLOW_EVAL_TURN cancel me", "async": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("first prompt");
+    assert_eq!(first.status(), StatusCode::OK);
+    let queued = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session}/prompt"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"text": "QUEUED_AFTER_CANCEL", "async": true, "enqueue": true})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("queued prompt");
+    assert_eq!(queued.status(), StatusCode::OK);
+    assert_eq!(state.turns.queued_len(session_id), 1);
+
+    let cancel = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session}/cancel"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("cancel");
+    assert_eq!(cancel.status(), StatusCode::OK);
+    wait_for_event_type(&app, &session, "turn_cancelled").await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    assert_eq!(state.turns.queued_len(session_id), 1);
+    let events = events_for_test(&app, &session).await;
+    assert!(!events.iter().any(|event| {
+        event["kind"]["type"] == "user_message"
+            && event["kind"]["data"]["text"] == "QUEUED_AFTER_CANCEL"
+    }));
+
+    let deleted = app
+        .clone()
+        .oneshot(
+            Request::delete(format!("/api/v1/sessions/{session}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("delete");
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(state.turns.queued_len(session_id), 0);
+}
+
+#[tokio::test]
+async fn fatal_backend_error_does_not_auto_fire_queued_prompt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = SessionEngine::open(dir.path().join("queue.sqlite3"), Arc::new(SlowBackend))
+        .expect("engine");
+    let state = Arc::new(DaemonState::new(engine));
+    let app = http::router(Arc::clone(&state));
+    let session = create_session_for_test(&app, dir.path(), "fatal queue").await;
+    let session_id = session.parse::<fcode_protocol::SessionId>().expect("id");
+
+    let first = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session}/prompt"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"text": "FAIL_EVAL_TURN first", "async": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("first prompt");
+    assert_eq!(first.status(), StatusCode::OK);
+    let queued = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session}/prompt"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"text": "QUEUED_AFTER_FATAL", "async": true, "enqueue": true})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("queued prompt");
+    assert_eq!(queued.status(), StatusCode::OK);
+    assert_eq!(state.turns.queued_len(session_id), 1);
+
+    wait_for_event_type(&app, &session, "error").await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    assert_eq!(state.turns.queued_len(session_id), 1);
+    let events = events_for_test(&app, &session).await;
+    assert!(!events.iter().any(|event| {
+        event["kind"]["type"] == "user_message"
+            && event["kind"]["data"]["text"] == "QUEUED_AFTER_FATAL"
+    }));
+
+    let ended = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session}/end"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"reason": "failed"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("end");
+    assert_eq!(ended.status(), StatusCode::OK);
+    assert_eq!(state.turns.queued_len(session_id), 0);
+}
+
+#[tokio::test]
+async fn end_session_clears_queued_prompts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = SessionEngine::open(dir.path().join("queue.sqlite3"), Arc::new(SlowBackend))
+        .expect("engine");
+    let state = Arc::new(DaemonState::new(engine));
+    let app = http::router(Arc::clone(&state));
+    let session = create_session_for_test(&app, dir.path(), "end queue").await;
+    let session_id = session.parse::<fcode_protocol::SessionId>().expect("id");
+
+    let first = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session}/prompt"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"text": "SLOW_EVAL_TURN end me", "async": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("first prompt");
+    assert_eq!(first.status(), StatusCode::OK);
+    let queued = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session}/prompt"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"text": "QUEUED_BEFORE_END", "async": true, "enqueue": true})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("queued prompt");
+    assert_eq!(queued.status(), StatusCode::OK);
+    assert_eq!(state.turns.queued_len(session_id), 1);
+
+    let ended = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session}/end"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"reason": "cancelled"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("end");
+    assert_eq!(ended.status(), StatusCode::OK);
+    assert_eq!(state.turns.queued_len(session_id), 0);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let events = events_for_test(&app, &session).await;
+    assert!(!events.iter().any(|event| {
+        event["kind"]["type"] == "user_message"
+            && event["kind"]["data"]["text"] == "QUEUED_BEFORE_END"
+    }));
 }
 
 #[tokio::test]

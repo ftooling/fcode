@@ -161,8 +161,9 @@ impl TurnRuntime {
 
     /// Queue one prompt behind the active turn for this session.
     ///
-    /// Returns the 1-based queue position. The queue drains FIFO after the
-    /// active turn releases its engine slot.
+    /// Returns the 1-based queue position. The queue drains FIFO only after
+    /// the active turn reaches a clean normal completion; cancellation,
+    /// paused turns, failures, and aborted tasks leave queued prompts paused.
     #[allow(clippy::too_many_arguments)]
     pub fn queue_prompt(
         &self,
@@ -200,10 +201,24 @@ impl TurnRuntime {
             .map_or(0, VecDeque::len)
     }
 
+    /// Remove every queued prompt for a session.
+    ///
+    /// Called when a session is deleted or ended so paused queue entries never
+    /// leak into a later session lifecycle.
+    pub fn clear_queue(&self, session_id: SessionId) -> usize {
+        self.queued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&session_id)
+            .map_or(0, |queue| queue.len())
+    }
+
     /// Start the next queued prompt for a session when the engine is free.
     ///
-    /// If the engine is still releasing its slot, the head stays queued and the
-    /// turn finish guard retries once the active slot is removed.
+    /// Callers invoke this only after a clean normal turn completion or from
+    /// opt-in enqueue admission. If the engine is still releasing its slot, the
+    /// head stays queued and the turn finish guard retries once the active slot
+    /// is removed.
     pub fn drain_queue(self: &Arc<Self>, state: &Arc<DaemonState>, session_id: SessionId) {
         loop {
             let next = {
@@ -369,6 +384,28 @@ impl TurnRuntime {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnFinishOutcome {
+    Completed,
+    Cancelled,
+    Failed,
+    Aborted,
+}
+
+impl TurnFinishOutcome {
+    fn from_completion(completion: &TurnCompletion) -> Self {
+        match completion {
+            Ok(outcome) if matches!(outcome.stop, TurnStop::Completed) => Self::Completed,
+            Ok(_) => Self::Cancelled,
+            Err(_) => Self::Failed,
+        }
+    }
+
+    fn drains_queue(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+}
+
 struct TurnFinishGuard {
     turns: Arc<TurnRuntime>,
     session_id: SessionId,
@@ -380,11 +417,14 @@ struct TurnFinishGuard {
 
 impl TurnFinishGuard {
     fn finish(mut self, completion: TurnCompletion) {
+        let finish_outcome = TurnFinishOutcome::from_completion(&completion);
         self.turns
             .record_completion(self.session_id, self.turn_id, &completion);
         let _ = self.tx.send(Some(completion));
         self.turns.remove_active(self.session_id, self.turn_id);
-        if let Some(state) = self.state.take() {
+        if finish_outcome.drains_queue()
+            && let Some(state) = self.state.take()
+        {
             self.turns.drain_queue(&state, self.session_id);
         }
         self.finished = true;
@@ -397,11 +437,14 @@ impl Drop for TurnFinishGuard {
             return;
         }
         let completion: TurnCompletion = Err("turn task panicked before completion".to_string());
+        let finish_outcome = TurnFinishOutcome::Aborted;
         self.turns
             .record_completion(self.session_id, self.turn_id, &completion);
         let _ = self.tx.send(Some(completion));
         self.turns.remove_active(self.session_id, self.turn_id);
-        if let Some(state) = self.state.take() {
+        if finish_outcome.drains_queue()
+            && let Some(state) = self.state.take()
+        {
             self.turns.drain_queue(&state, self.session_id);
         }
     }

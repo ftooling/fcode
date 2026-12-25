@@ -1205,5 +1205,6 @@
   "whatsnew.v107.report.title": "Contextual Report on GitHub",
   "whatsnew.v107.report.body": "Core errors offer a scrubbed bug report preview and pre-filled GitHub issue link; API key, rate limit, and offline errors stay clean.",
   "whatsnew.v107.sandbox.title": "OS-native sandboxes",
-  "whatsnew.v107.sandbox.body": "Shell commands use Landlock on Linux, Seatbelt on macOS, and AppContainer on Windows with real escape tests in CI."
+  "whatsnew.v107.sandbox.body": "Shell commands use Landlock on Linux, Seatbelt on macOS, and AppContainer on Windows with real escape tests in CI.",
+  "repos.selectFailed": "Could not switch repository: {error}"
 }

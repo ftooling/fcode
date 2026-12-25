@@ -1302,11 +1302,36 @@ fn sandboxed_command(
                 }
                 // Production binaries sit next to the helper; Cargo test
                 // binaries live one directory deeper under target/<profile>/deps.
-                exe.ancestors()
-                    .skip(1)
-                    .take(8)
-                    .map(|parent| parent.join(helper_name))
-                    .find(|candidate| candidate.is_file())
+                let parent = exe.parent()?;
+                let sibling = parent.join(helper_name);
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+                if parent.file_name().is_some_and(|name| name == "deps")
+                    && let Some(grandparent) = parent.parent()
+                {
+                    let candidate = grandparent.join(helper_name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+                #[cfg(test)]
+                if parent.file_name().is_some_and(|name| name == "out")
+                    && let Some(hash_dir) = parent.parent()
+                    && let Some(package_dir) = hash_dir.parent()
+                    && let Some(build_dir) = package_dir.parent()
+                    && build_dir.file_name().is_some_and(|name| name == "build")
+                    && let Some(profile_dir) = build_dir.parent()
+                {
+                    // Cargo 1.100+ places unit-test executables under
+                    // target/<profile>/build/<crate>/<hash>/out. Derive only
+                    // that exact profile sibling, never a general ancestor scan.
+                    let candidate = profile_dir.join(helper_name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+                None
             })
         })
         .ok_or_else(|| {
@@ -1325,6 +1350,14 @@ fn sandboxed_command(
         .arg(program)
         .args(args);
     Ok(command)
+}
+
+fn windows_plain_path(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+    }
 }
 
 fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path) {
@@ -1362,7 +1395,7 @@ fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path)
         // interactive user SID. Trust only the authorized workspace root so
         // git does not reject it as dubious ownership inside the sandbox.
         let raw = workspace.display().to_string();
-        let plain = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let plain = windows_plain_path(&raw);
         command.env("GIT_CONFIG_COUNT", "2");
         command.env("GIT_CONFIG_KEY_0", "safe.directory");
         command.env("GIT_CONFIG_VALUE_0", plain.replace('\\', "/"));
@@ -1897,17 +1930,47 @@ fn local_manifest(dir: &Path) -> String {
 /// following symlinks. Results are deterministic, canonicalized under `root`,
 /// and capped so a hostile directory tree cannot exhaust the daemon.
 fn discover_child_projects(root: &Path, max_depth: usize, max_repos: usize) -> Vec<ChildProject> {
-    fn visit(root: &Path, dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<ChildProject>) {
-        if out.len() >= 16 || depth > max_depth {
+    const MAX_ENTRIES_PER_DIRECTORY: usize = 512;
+
+    fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if names.len() < MAX_ENTRIES_PER_DIRECTORY {
+                names.push(path);
+                if names.len() == MAX_ENTRIES_PER_DIRECTORY {
+                    names.sort();
+                }
+            } else if let Some(last) = names.last()
+                && path < *last
+            {
+                names.pop();
+                let position = names.partition_point(|existing| existing < &path);
+                names.insert(position, path);
+            }
+        }
+        if names.len() < MAX_ENTRIES_PER_DIRECTORY {
+            names.sort();
+        }
+        names
+    }
+
+    fn visit(
+        root: &Path,
+        dir: &Path,
+        depth: usize,
+        max_depth: usize,
+        max_repos: usize,
+        out: &mut Vec<ChildProject>,
+    ) {
+        if out.len() >= max_repos || depth > max_depth {
             return;
         }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut names: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
-        names.sort();
-        for path in names {
-            if out.len() >= 16 {
+        for path in sorted_entries(dir) {
+            if out.len() >= max_repos {
                 break;
             }
             let Ok(metadata) = std::fs::symlink_metadata(&path) else {
@@ -1943,12 +2006,12 @@ fn discover_child_projects(root: &Path, max_depth: usize, max_repos: usize) -> V
                 continue;
             }
             if depth < max_depth {
-                visit(root, &path, depth + 1, max_depth, out);
+                visit(root, &path, depth + 1, max_depth, max_repos, out);
             }
         }
     }
     let mut out = Vec::new();
-    visit(root, root, 1, max_depth, &mut out);
+    visit(root, root, 1, max_depth, max_repos, &mut out);
     out.truncate(max_repos);
     out
 }
@@ -2512,5 +2575,39 @@ mod phase4_tests {
         assert!(summary.contains("repo-a"), "{summary}");
         assert!(summary.contains("repo-b"), "{summary}");
         assert!(!summary.contains("cannot detect a project"), "{summary}");
+    }
+
+    #[test]
+    fn windows_plain_path_unwraps_unc_canonical_prefix() {
+        assert_eq!(
+            windows_plain_path(r"\\?\UNC\server\share\repo"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(windows_plain_path(r"\\?\C:\work\repo"), r"C:\work\repo");
+        assert_eq!(windows_plain_path(r"C:\work\repo"), r"C:\work\repo");
+    }
+
+    #[test]
+    fn discover_child_projects_is_sorted_and_bounded() {
+        let root = tempfile::tempdir().expect("tempdir");
+        for name in ["alpha", "beta", "gamma", "delta"] {
+            let repo = root.path().join(name);
+            std::fs::create_dir_all(&repo).expect("repo dir");
+            std::fs::write(repo.join("Cargo.toml"), "[package]\nname='x'\n").expect("manifest");
+        }
+        std::fs::create_dir_all(root.path().join("node_modules")).expect("skip dir");
+        std::fs::write(
+            root.path().join("node_modules/Cargo.toml"),
+            "[package]\nname='skip'\n",
+        )
+        .expect("skip manifest");
+        let root = dunce::canonicalize(root.path()).expect("canonical root");
+        let projects = discover_child_projects(&root, 2, 2);
+        assert_eq!(projects.len(), 2);
+        let names: Vec<&str> = projects
+            .iter()
+            .map(|project| project.relative.as_str())
+            .collect();
+        assert_eq!(names, ["alpha", "beta"]);
     }
 }

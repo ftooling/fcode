@@ -848,6 +848,7 @@ async fn delete_session(
     state.approvals.clear_session(id);
     state.policies.clear(id);
     state.active_repos.clear(id);
+    state.turns.clear_queue(id);
     state.verticals.remove(id);
     state.mcp.disconnect_session(id).await;
     Ok(Json(json!({ "deleted": true, "id": id })))
@@ -944,6 +945,8 @@ async fn cancel_turn(
     Json(body): Json<CancelBody>,
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
+    // Cancellation deliberately leaves any queued prompts paused: the cancelled
+    // turn finishes as Cancelled and the finish guard does not auto-drain.
     if let Some(turn) = body.turn_id {
         let turn = TurnId::from_str(&turn).map_err(|error| {
             (
@@ -1277,6 +1280,7 @@ async fn end_session(
     state.approvals.clear_session(id);
     state.policies.clear(id);
     state.active_repos.clear(id);
+    state.turns.clear_queue(id);
     state.mcp.disconnect_session(id).await;
     Ok(Json(json!({ "ended": true })))
 }

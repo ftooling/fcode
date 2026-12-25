@@ -83,6 +83,8 @@ function createActionsModule() {
     lastSeq: 0,
     title: "test",
     cwd: "/tmp/project",
+    discoveredRepos: [],
+    selectedRepoPath: null,
     queuedPrompts: [],
     queuedPrompt: null,
     workspaceFiles: [],
@@ -233,35 +235,145 @@ test("rapid double-submit queues the second prompt instead of racing the daemon"
   );
 });
 
-test("HTTP 409 SessionBusy race enqueues text without rendering an error card", async () => {
+test("HTTP 409 SessionBusy race backs off across repeated attempts without tight retry", async () => {
   const harness = createActionsModule();
-  let firstAttempt = true;
+  let attempts = 0;
+  const attemptTimes = [];
   harness.setApiPost(async (path, body) => {
     if (path.endsWith("/prompt")) {
-      if (firstAttempt) {
-        firstAttempt = false;
-        const error = {
+      attempts += 1;
+      attemptTimes.push(Date.now());
+      if (attempts <= 2) {
+        throw {
           status: 409,
           code: "SessionBusy",
           message: "session session-1 already has an active turn",
         };
-        throw error;
       }
       return { stop: "completed" };
     }
     return {};
   });
   await harness.actions.sendPrompt("keep this text");
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    if (harness.calls.filter((call) => call.path.endsWith("/prompt")).length >= 2) break;
+  const promptCalls = () => harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(promptCalls().length, 1, "409 race must not retry synchronously");
+  assert.deepEqual(
+    harness.state.queuedPrompts.map((item) => item.text),
+    ["keep this text"],
+  );
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(promptCalls().length, 1, "queue drain must wait for backoff timer");
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    if (promptCalls().length >= 3 && harness.state.queuedPrompts.length === 0) break;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   const errors = harness.state.messages.filter((message) => message.role === "error");
   assert.deepEqual(errors, []);
-  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
-  assert.equal(prompts.length, 2);
-  assert.equal(prompts[0].body.text, "keep this text");
-  assert.equal(prompts[1].body.text, "keep this text");
+  const prompts = promptCalls();
+  assert.equal(prompts.length, 3);
+  for (const prompt of prompts) assert.equal(prompt.body.text, "keep this text");
+  assert.ok(attemptTimes[1] - attemptTimes[0] >= 120, "first retry must back off");
+  assert.ok(attemptTimes[2] - attemptTimes[1] >= 120, "second retry must back off");
   assert.ok(harness.toasts.includes("status.queued"));
   assert.deepEqual(harness.state.queuedPrompts, []);
+});
+
+test("cancelled turn leaves the queued prompt intact and undispatched", async () => {
+  const harness = createActionsModule();
+  let releaseTurn;
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/prompt") && body.text === "active turn") {
+      return new Promise((resolve) => {
+        releaseTurn = () => resolve({ stop: "cancelled" });
+      });
+    }
+    return {};
+  });
+  const active = harness.actions.sendPrompt("active turn");
+  for (let attempt = 0; attempt < 20 && !releaseTurn; attempt += 1) {
+    await tick();
+  }
+  assert.ok(releaseTurn, "active prompt should be in flight");
+  await harness.actions.sendPrompt("queued after cancel");
+  await harness.actions.stopTurn();
+  releaseTurn();
+  await active;
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(
+    harness.state.queuedPrompts.map((item) => item.text),
+    ["queued after cancel"],
+  );
+});
+
+test("fatal backend error leaves the queued prompt intact and undispatched", async () => {
+  const harness = createActionsModule();
+  let failTurn;
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/prompt") && body.text === "fatal turn") {
+      return new Promise((_, reject) => {
+        failTurn = () =>
+          reject({
+            status: 502,
+            code: "Backend",
+            message: "model backend failed: boom",
+          });
+      });
+    }
+    return {};
+  });
+  const active = harness.actions.sendPrompt("fatal turn");
+  for (let attempt = 0; attempt < 20 && !failTurn; attempt += 1) {
+    await tick();
+  }
+  assert.ok(failTurn, "active prompt should be in flight");
+  await harness.actions.sendPrompt("queued after fatal");
+  failTurn();
+  await active;
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(
+    harness.state.queuedPrompts.map((item) => item.text),
+    ["queued after fatal"],
+  );
+});
+
+test("repo selection can return to the parent workspace by clearing cwd", async () => {
+  const harness = createActionsModule();
+  harness.state.discoveredRepos = [
+    { path: "/tmp/project", name: "project", is_root: true },
+    { path: "/tmp/project/child", name: "child", is_root: false },
+  ];
+  harness.state.selectedRepoPath = "/tmp/project/child";
+  await harness.actions.syncSelectedRepoToDaemon();
+  harness.state.selectedRepoPath = harness.state.cwd;
+  await harness.actions.syncSelectedRepoToDaemon();
+  const cwdCalls = harness.calls.filter((call) => call.path.endsWith("/cwd"));
+  assert.equal(cwdCalls.length, 2);
+  assert.equal(cwdCalls[0].body.cwd, "/tmp/project/child");
+  assert.equal(cwdCalls[1].body.cwd, "");
+});
+
+test("failed child repo cwd POST surfaces toast and rolls UI selection back", async () => {
+  const harness = createActionsModule();
+  harness.state.discoveredRepos = [
+    { path: "/tmp/project", name: "project", is_root: true },
+    { path: "/tmp/project/deleted-child", name: "deleted-child", is_root: false },
+  ];
+  harness.state.selectedRepoPath = "/tmp/project/deleted-child";
+  harness.setApiPost(async (path) => {
+    if (path.endsWith("/cwd")) {
+      throw {
+        status: 400,
+        code: "InvalidRequest",
+        message: "cwd canonicalize: deleted child repo",
+      };
+    }
+    return {};
+  });
+  await harness.actions.syncSelectedRepoToDaemon();
+  assert.ok(harness.toasts.includes("repos.selectFailed"));
+  assert.equal(harness.state.selectedRepoPath, "/tmp/project");
 });
