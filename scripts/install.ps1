@@ -60,7 +60,7 @@ function Assert-Checksum([string]$SumsPath, [string]$Asset, [string]$ArchivePath
   $expected = $unique[0]
   $actual = (Get-FileHash -Algorithm SHA256 -Path $ArchivePath).Hash.ToLowerInvariant()
   if ($expected -ne $actual) {
-    Fail "checksum mismatch for $Asset: expected $expected, got $actual (the download may be truncated, corrupted, or tampered with; retry or verify the release)"
+    Fail "checksum mismatch for ${Asset}: expected $expected, got $actual (the download may be truncated, corrupted, or tampered with; retry or verify the release)"
   }
   Write-Host "fcode: checksum verified"
 }
