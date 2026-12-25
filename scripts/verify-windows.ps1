@@ -16,6 +16,8 @@ New-Item -ItemType Directory -Force -Path $visual, $shot, $logs, $temp | Out-Nul
 $origFcodeHome = $env:FCODE_HOME
 $origFcodeData = $env:FCODE_DATA_DIR
 $origFcodeConfig = $env:FCODE_CONFIG_DIR
+$origFcodeWorkspace = $env:FCODE_WORKSPACE
+$origLocalFixture = $env:FCODE_E2E_LOCAL_FIXTURE
 $origWebViewProfile = $env:WEBVIEW2_USER_DATA_FOLDER
 $origWebViewArgs = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
 $origCdpUrl = $env:FCODE_E2E_CDP_URL
@@ -315,6 +317,25 @@ default_model = "win-stub/win-model"
   $env:FCODE_E2E_SHOT = "C:/fcode-runtime/screenshots/desktop-v1.0.5-live.png"
   Write-Output "WSL fixture: $wslDistro :: $wslFixture"
 
+  Write-Output "== local E2E fixture setup =="
+  $localFixture = Join-Path $runtime "e2e-fixture"
+  if (Test-Path $localFixture) { Remove-Item -Recurse -Force $localFixture -ErrorAction SilentlyContinue }
+  New-Item -ItemType Directory -Force -Path (Join-Path $localFixture "src") | Out-Null
+  $fixtureCargo = "[package]`nname = `"e2e-fixture`"`nversion = `"0.1.0`"`nedition = `"2024`"`n"
+  [System.IO.File]::WriteAllText((Join-Path $localFixture "Cargo.toml"), $fixtureCargo)
+  [System.IO.File]::WriteAllText((Join-Path $localFixture "src\lib.rs"), "pub fn ok() -> bool { true }`n")
+  [System.IO.File]::WriteAllText((Join-Path $localFixture "target.txt"), "baseline line`n")
+  & git -C $localFixture init -q
+  if ($LASTEXITCODE -ne 0) { Fail "failed to initialize local E2E fixture repository" }
+  & git -C $localFixture config user.name "E2E Fixture"
+  & git -C $localFixture config user.email "fixture@example.invalid"
+  & git -C $localFixture add -A
+  & git -C $localFixture -c commit.gpgsign=false commit -q -m "e2e fixture" 2>$null
+  if ($LASTEXITCODE -ne 0) { Fail "failed to commit local E2E fixture repository" }
+  $env:FCODE_WORKSPACE = $localFixture
+  $env:FCODE_E2E_LOCAL_FIXTURE = $localFixture
+  Write-Output "local fixture: $localFixture"
+
   Write-Output "== desktop launch =="
   $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
   $probe.Start()
@@ -395,6 +416,8 @@ default_model = "win-stub/win-model"
   $env:FCODE_HOME = $origFcodeHome
   $env:FCODE_DATA_DIR = $origFcodeData
   $env:FCODE_CONFIG_DIR = $origFcodeConfig
+  $env:FCODE_WORKSPACE = $origFcodeWorkspace
+  $env:FCODE_E2E_LOCAL_FIXTURE = $origLocalFixture
   $env:WEBVIEW2_USER_DATA_FOLDER = $origWebViewProfile
   Stop-AllFcodeProcesses
 }

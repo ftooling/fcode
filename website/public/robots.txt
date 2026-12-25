@@ -1,5 +1,50 @@
+# ftooling.dev/fcode/ robots.txt
+# Search engines and AI citation agents are welcome. Content is public and citation-friendly.
+
 User-agent: *
 Allow: /
+
+User-agent: Googlebot
+Allow: /
+
+User-agent: Bingbot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ChatGPT-User
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Perplexity-User
+Allow: /
+
+User-agent: Claude-SearchBot
+Allow: /
+
+User-agent: Claude-User
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: Applebot
+Allow: /
+
+User-agent: Yandex
+Allow: /
+
+# Machine-readable index: https://ftooling.dev/fcode/llms.txt
+# Full reference: https://ftooling.dev/fcode/llms-full.txt
 
 Sitemap: https://ftooling.dev/fcode/sitemap.xml
 

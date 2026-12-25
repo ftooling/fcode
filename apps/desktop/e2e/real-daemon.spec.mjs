@@ -12,6 +12,7 @@
 import { test, expect } from "playwright/test";
 import { createServer } from "node:http";
 import { spawn, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -1045,6 +1046,10 @@ test("declarative vertical panels and session notes render end-to-end", async ({
   expect(errors).toEqual([]);
 });
 
+function sha256OfFile(filePath) {
+  return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
 function makeFixtureRepo(dir, files) {
   fs.mkdirSync(dir, { recursive: true });
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
@@ -1107,11 +1112,24 @@ test("multi-repo parent selection routes git status and diagnostics to selected 
 
   await sendPromptText(page, "MULTI_REPO_TEST");
   await expect(page.locator("#chat")).toContainText("MULTI_REPO_TEST_DONE", { timeout: 30_000 });
-  const outputs = await page.locator(".tool-card .tool-output").allTextContents();
+  const cards = await page.locator(".tool-card").evaluateAll((nodes) =>
+    nodes.map((card) => ({
+      tool: card.querySelector(".tool-name")?.textContent ?? "",
+      target: card.querySelector(".tool-target")?.textContent ?? "",
+      output: card.querySelector(".tool-output")?.textContent ?? "",
+    })),
+  );
+  const outputs = cards.map((card) => card.output);
   expect(outputs.some((text) => text.toLowerCase().includes("not a git repository"))).toBe(false);
-  expect(outputs.some((text) => text.includes("kind: cargo"))).toBe(true);
-  expect(outputs.some((text) => text.includes("status: passed"))).toBe(true);
-  expect(outputs.some((text) => text.includes("exit=0"))).toBe(true);
+  const gitCard = cards.find(
+    (card) => card.tool === "run_command" && card.target.includes("git"),
+  );
+  expect(gitCard, "git status tool card").toBeTruthy();
+  expect(gitCard.output).toContain("exit=0");
+  expect(gitCard.output.toLowerCase()).not.toContain("not a git repository");
+  const diagnosticsCards = cards.filter((card) => card.tool === "project_diagnostics");
+  expect(diagnosticsCards.some((card) => card.output.includes("kind: cargo"))).toBe(true);
+  expect(diagnosticsCards.some((card) => card.output.includes("status: passed"))).toBe(true);
   expect(errors).toEqual([]);
 });
 
@@ -1246,7 +1264,7 @@ test("concurrent active-turn stress handles double-Enter, direct enqueue fetch, 
 test("EDIT_UNDO_TEST restores exact bytes through /undo and leaves git clean", async ({ page }) => {
   const repo = path.join(tmpDir, "edit-undo-repo");
   makeFixtureRepo(repo, { "target.txt": "baseline line\n" });
-  const baselineSha = execFileSync("sha256sum", [path.join(repo, "target.txt")]).toString().split(/\s+/)[0];
+  const baselineSha = sha256OfFile(path.join(repo, "target.txt"));
   const errors = attachDiagnostics(page);
   await openApp(page, repo);
   await ensureEchoProvider(page, "local-p4-edit");
@@ -1264,7 +1282,7 @@ test("EDIT_UNDO_TEST restores exact bytes through /undo and leaves git clean", a
   await expect
     .poll(() => fs.readFileSync(path.join(repo, "target.txt"), "utf8"), { timeout: 10_000 })
     .toBe("baseline line\n");
-  const restoredSha = execFileSync("sha256sum", [path.join(repo, "target.txt")]).toString().split(/\s+/)[0];
+  const restoredSha = sha256OfFile(path.join(repo, "target.txt"));
   expect(restoredSha).toBe(baselineSha);
   const porcelain = execFileSync("git", ["-C", repo, "status", "--porcelain"]).toString();
   expect(porcelain.trim()).toBe("");

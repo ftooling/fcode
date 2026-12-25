@@ -1134,8 +1134,26 @@ async fn undo(
         .active_repos
         .get(id)
         .unwrap_or_else(|| summary.cwd.clone());
+    // Re-validate the bound active repo against the canonical session
+    // workspace before revert so a symlink swap cannot redirect `/undo` to an
+    // outside directory.
+    let validated_cwd = crate::checkpoints::canonicalize_workspace_selection(
+        std::path::Path::new(&summary.cwd),
+        std::path::Path::new(&active_cwd),
+    )
+    .map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                code: "checkpoint_revert_failed".into(),
+                message: error,
+                retryable: false,
+                details: None,
+            }),
+        )
+    })?;
     let reverted = store
-        .revert(id, turn, call, std::path::Path::new(&active_cwd))
+        .revert(id, turn, call, &validated_cwd)
         .map_err(|error| {
             (
                 StatusCode::BAD_REQUEST,

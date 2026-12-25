@@ -20,6 +20,10 @@ struct Meta {
     path: String,
     existed: bool,
     bytes: u64,
+    /// Canonical repository root captured when this checkpoint was written.
+    /// Legacy records omit it and fall back to the revert workspace argument.
+    #[serde(default)]
+    root: Option<String>,
 }
 
 /// One checkpointed turn.
@@ -31,6 +35,28 @@ pub struct CheckpointTurn {
     pub calls: usize,
     /// Workspace-relative paths touched by this turn.
     pub files: Vec<String>,
+}
+
+/// Canonicalize a locally selected workspace path and verify it stays inside
+/// the canonical session workspace root.
+///
+/// # Errors
+///
+/// Returns a message when either path cannot be canonicalized or when the
+/// selection escapes the workspace root.
+pub fn canonicalize_workspace_selection(root: &Path, selected: &Path) -> Result<PathBuf, String> {
+    let root =
+        dunce::canonicalize(root).map_err(|error| format!("workspace canonicalize: {error}"))?;
+    let selected = dunce::canonicalize(selected)
+        .map_err(|error| format!("active repository canonicalize: {error}"))?;
+    if selected != root && !selected.starts_with(&root) {
+        return Err(format!(
+            "active repository `{}` escapes workspace root `{}`",
+            selected.display(),
+            root.display()
+        ));
+    }
+    Ok(selected)
 }
 
 /// Checkpoint root scoped to one data directory.
@@ -105,6 +131,10 @@ impl CheckpointStore {
         }) {
             return Err("checkpoint path contains a forbidden component".to_string());
         }
+        let root_identity = dunce::canonicalize(workspace)
+            .map_err(|error| format!("workspace canonicalize: {error}"))?
+            .display()
+            .to_string();
         let dir = self.call_dir(session, turn, call);
         std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
         #[cfg(unix)]
@@ -116,6 +146,7 @@ impl CheckpointStore {
             path: relative.display().to_string(),
             existed,
             bytes: old.len() as u64,
+            root: Some(root_identity),
         };
         std::fs::write(
             dir.join("meta.json"),
@@ -172,10 +203,15 @@ impl CheckpointStore {
 
     /// Restore the selected turn: every call in the reverse of its write order.
     ///
+    /// All selected checkpoints are validated before any file on disk is
+    /// mutated, so a multi-call turn fails atomically when one checkpoint does
+    /// not belong to the canonical workspace.
+    ///
     /// # Errors
     ///
     /// Returns a message when the turn is unknown, the workspace cannot be
-    /// canonicalized, or a restore write fails.
+    /// canonicalized, a checkpoint root or path is unsafe, or a restore write
+    /// fails.
     pub fn revert(
         &self,
         session: SessionId,
@@ -212,26 +248,58 @@ impl CheckpointStore {
                 calls
             }
         };
-        let mut reverted = Vec::new();
+        let mut pending = Vec::new();
         for dir in calls {
             let meta_path = dir.join("meta.json");
             let Ok(text) = std::fs::read_to_string(&meta_path) else {
                 continue;
             };
             let meta: Meta = serde_json::from_str(&text).map_err(|error| error.to_string())?;
-            let target = workspace.join(&meta.path);
-            let relative = target
-                .strip_prefix(&workspace)
-                .map_err(|_| format!("checkpoint path `{}` is unsafe", meta.path))?;
-            if relative.components().any(|component| {
-                matches!(
-                    component,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            }) {
-                return Err(format!("checkpoint path `{}` is unsafe", meta.path));
+            if let Some(recorded_root) = meta.root.as_deref() {
+                let recorded_root = Path::new(recorded_root);
+                if recorded_root != workspace {
+                    return Err(format!(
+                        "checkpoint root `{}` does not match workspace `{}`",
+                        recorded_root.display(),
+                        workspace.display()
+                    ));
+                }
+                let recorded_canonical = dunce::canonicalize(recorded_root).map_err(|error| {
+                    format!(
+                        "checkpoint root `{}` is unavailable: {error}",
+                        recorded_root.display()
+                    )
+                })?;
+                if recorded_canonical != recorded_root {
+                    return Err(format!(
+                        "checkpoint root `{}` now resolves to `{}`",
+                        recorded_root.display(),
+                        recorded_canonical.display()
+                    ));
+                }
             }
-            if let Some(parent) = target.parent() {
+            let target = validate_revert_target(&workspace, &meta)?;
+            let old = if meta.existed {
+                Some(
+                    std::fs::read(dir.join("old.bin"))
+                        .map_err(|error| format!("read checkpoint: {error}"))?,
+                )
+            } else {
+                None
+            };
+            pending.push(PendingRevert {
+                target,
+                relative: meta.path,
+                existed: meta.existed,
+                old,
+            });
+        }
+        if pending.is_empty() {
+            return Err("the selected turn has no file checkpoints".to_string());
+        }
+        let mut reverted = Vec::with_capacity(pending.len());
+        for item in pending {
+            if let Some(parent) = item.target.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
                 let canonical_parent = dunce::canonicalize(parent)
                     .map_err(|error| format!("checkpoint parent: {error}"))?;
@@ -242,35 +310,15 @@ impl CheckpointStore {
                     ));
                 }
             }
-            if let Ok(metadata) = std::fs::symlink_metadata(&target) {
-                if metadata.file_type().is_symlink() {
-                    return Err(format!(
-                        "checkpoint target `{}` is a symlink",
-                        target.display()
-                    ));
-                }
-                if target.exists() {
-                    let canonical_target = dunce::canonicalize(&target)
-                        .map_err(|error| format!("checkpoint target: {error}"))?;
-                    if !canonical_target.starts_with(&workspace) {
-                        return Err(format!(
-                            "checkpoint target `{}` escapes the workspace",
-                            target.display()
-                        ));
-                    }
-                }
+            if item.existed {
+                let old = item
+                    .old
+                    .ok_or_else(|| "checkpoint bytes were not validated".to_string())?;
+                std::fs::write(&item.target, old).map_err(|error| error.to_string())?;
+            } else if item.target.exists() {
+                std::fs::remove_file(&item.target).map_err(|error| error.to_string())?;
             }
-            if meta.existed {
-                let old = std::fs::read(dir.join("old.bin"))
-                    .map_err(|error| format!("read checkpoint: {error}"))?;
-                std::fs::write(&target, old).map_err(|error| error.to_string())?;
-            } else if target.exists() {
-                std::fs::remove_file(&target).map_err(|error| error.to_string())?;
-            }
-            reverted.push(meta.path);
-        }
-        if reverted.is_empty() {
-            return Err("the selected turn has no file checkpoints".to_string());
+            reverted.push(item.relative);
         }
         Ok(reverted)
     }
@@ -287,6 +335,73 @@ impl CheckpointStore {
         }
         Ok(())
     }
+}
+
+struct PendingRevert {
+    target: PathBuf,
+    relative: String,
+    existed: bool,
+    old: Option<Vec<u8>>,
+}
+
+fn validate_revert_target(workspace: &Path, meta: &Meta) -> Result<PathBuf, String> {
+    let target = workspace.join(&meta.path);
+    let relative = target
+        .strip_prefix(workspace)
+        .map_err(|_| format!("checkpoint path `{}` is unsafe", meta.path))?;
+    if relative.components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err(format!("checkpoint path `{}` is unsafe", meta.path));
+    }
+    if let Some(parent) = target.parent() {
+        // Pre-validation must not create directories. Walk up to the nearest
+        // existing ancestor and require it to canonicalize inside the root so
+        // an existing symlink component cannot redirect the restore.
+        let mut ancestor = Some(parent);
+        while let Some(path) = ancestor {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => {
+                    let canonical_ancestor = dunce::canonicalize(path).map_err(|error| {
+                        format!("checkpoint parent `{}`: {error}", path.display())
+                    })?;
+                    if !canonical_ancestor.starts_with(workspace) {
+                        return Err(format!(
+                            "checkpoint parent `{}` escapes the workspace",
+                            parent.display()
+                        ));
+                    }
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    ancestor = path.parent();
+                }
+                Err(error) => {
+                    return Err(format!("checkpoint parent `{}`: {error}", path.display()));
+                }
+            }
+        }
+    }
+    if let Ok(metadata) = std::fs::symlink_metadata(&target) {
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "checkpoint target `{}` is a symlink",
+                target.display()
+            ));
+        }
+        let canonical_target =
+            dunce::canonicalize(&target).map_err(|error| format!("checkpoint target: {error}"))?;
+        if !canonical_target.starts_with(workspace) {
+            return Err(format!(
+                "checkpoint target `{}` escapes the workspace",
+                target.display()
+            ));
+        }
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -356,6 +471,153 @@ mod tests {
             .save(session, turn, call, &workspace, &outside, true, b"x")
             .expect_err("outside");
         assert!(error.contains("outside the workspace"));
+    }
+
+    #[test]
+    fn legacy_checkpoint_without_root_falls_back_to_current_workspace() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("repo");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::write(workspace.join("legacy.txt"), "after\n").expect("after");
+        let store = CheckpointStore::new(temp.path().join("checkpoints"));
+        let session = SessionId::new();
+        let turn = TurnId::new();
+        let call = ToolCallId::new();
+        let dir = store.call_dir(session, turn, call);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join("meta.json"),
+            br#"{"path":"legacy.txt","existed":true,"bytes":7}"#,
+        )
+        .expect("meta");
+        std::fs::write(dir.join("old.bin"), "before\n").expect("old");
+        let reverted = store
+            .revert(session, Some(turn), None, &workspace)
+            .expect("legacy revert");
+        assert_eq!(reverted, vec!["legacy.txt".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("legacy.txt")).expect("read"),
+            "before\n"
+        );
+    }
+
+    #[test]
+    fn revert_refuses_mismatched_captured_root_without_touching_sibling_repo() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_a = temp.path().join("repo-a");
+        let repo_b = temp.path().join("repo-b");
+        std::fs::create_dir_all(&repo_a).expect("repo a");
+        std::fs::create_dir_all(&repo_b).expect("repo b");
+        std::fs::write(repo_a.join("target.txt"), "after\n").expect("a after");
+        std::fs::write(repo_b.join("target.txt"), "baseline b\n").expect("b baseline");
+        let store = CheckpointStore::new(temp.path().join("checkpoints"));
+        let (session, turn, call) = ids();
+        store
+            .save(
+                session,
+                turn,
+                call,
+                &repo_a,
+                &repo_a.join("target.txt"),
+                true,
+                b"baseline a\n",
+            )
+            .expect("save repo a");
+
+        let error = store
+            .revert(session, Some(turn), None, &repo_b)
+            .expect_err("switching repos must not redirect undo");
+        assert!(error.contains("does not match workspace"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(repo_b.join("target.txt")).expect("b read"),
+            "baseline b\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_a.join("target.txt")).expect("a read"),
+            "after\n"
+        );
+
+        store
+            .revert(session, Some(turn), None, &repo_a)
+            .expect("revert original repo");
+        assert_eq!(
+            std::fs::read_to_string(repo_a.join("target.txt")).expect("a restored"),
+            "baseline a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_b.join("target.txt")).expect("b unchanged"),
+            "baseline b\n"
+        );
+    }
+
+    #[test]
+    fn save_rejects_a_workspace_that_cannot_be_canonicalized() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let missing = temp.path().join("missing-workspace");
+        let store = CheckpointStore::new(temp.path().join("checkpoints"));
+        let (session, turn, call) = ids();
+        let error = store
+            .save(
+                session,
+                turn,
+                call,
+                &missing,
+                &missing.join("target.txt"),
+                true,
+                b"old\n",
+            )
+            .expect_err("canonicalize failure must fail closed");
+        assert!(error.contains("workspace canonicalize"), "{error}");
+        assert!(!store.call_dir(session, turn, call).exists());
+    }
+
+    #[test]
+    fn multi_call_turn_with_mixed_roots_is_reverted_atomically() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_a = temp.path().join("repo-a");
+        let repo_b = temp.path().join("repo-b");
+        std::fs::create_dir_all(&repo_a).expect("repo a");
+        std::fs::create_dir_all(&repo_b).expect("repo b");
+        std::fs::write(repo_a.join("a.txt"), "a-after\n").expect("a after");
+        std::fs::write(repo_b.join("b.txt"), "b-after\n").expect("b after");
+        let store = CheckpointStore::new(temp.path().join("checkpoints"));
+        let (session, turn, call_a) = ids();
+        let call_b = ToolCallId::new();
+        store
+            .save(
+                session,
+                turn,
+                call_a,
+                &repo_a,
+                &repo_a.join("a.txt"),
+                true,
+                b"a-before\n",
+            )
+            .expect("save a");
+        store
+            .save(
+                session,
+                turn,
+                call_b,
+                &repo_b,
+                &repo_b.join("b.txt"),
+                true,
+                b"b-before\n",
+            )
+            .expect("save b");
+
+        let error = store
+            .revert(session, Some(turn), None, &repo_a)
+            .expect_err("mixed roots must fail the whole turn");
+        assert!(error.contains("does not match workspace"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(repo_a.join("a.txt")).expect("a read"),
+            "a-after\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_b.join("b.txt")).expect("b read"),
+            "b-after\n"
+        );
     }
 
     #[test]
@@ -430,6 +692,7 @@ mod symlink_tests {
                 path: "link/outside.txt".to_string(),
                 existed: true,
                 bytes: 8,
+                root: None,
             })
             .expect("meta"),
         )

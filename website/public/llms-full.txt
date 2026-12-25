@@ -1,7 +1,7 @@
 # fcode full documentation summary
 
 > Machine-readable summary of https://ftooling.dev/fcode/ for release v1.0.6.
-> License: AGPL-3.0-or-later. Publisher: ftooling (https://ftooling.dev).
+> License: AGPL-3.0-or-later. Publisher: ftooling (https://ftooling.dev/).
 > Source: https://github.com/ftooling/fcode
 > Site: https://ftooling.dev/fcode/
 

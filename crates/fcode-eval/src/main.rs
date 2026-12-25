@@ -922,7 +922,17 @@ fn init_repo(path: &Path, files: &[(&str, &str)]) -> Result<(), String> {
         std::fs::write(&file, content).map_err(|error| error.to_string())?;
     }
     git(&["add", "."], path)?;
-    git(&["commit", "-q", "-m", "fixture baseline"], path)?;
+    git(
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "fixture baseline",
+        ],
+        path,
+    )?;
     Ok(())
 }
 
@@ -1574,11 +1584,7 @@ async fn scenario_live_provider(harness: &Harness) -> Result<String, String> {
     Ok("live provider turn completed under bounded steps/tokens".to_string())
 }
 
-fn render_ctrf(mode: &str, outcomes: &[CaseOutcome]) -> Value {
-    let start = jiff::Timestamp::now().as_millisecond();
-    let stop = start
-        + i64::try_from(outcomes.iter().map(|item| item.duration_ms).sum::<u64>())
-            .unwrap_or(i64::MAX);
+fn render_ctrf(mode: &str, outcomes: &[CaseOutcome], start: i64, stop: i64) -> Value {
     let tests: Vec<Value> = outcomes
         .iter()
         .map(|item| {
@@ -1655,6 +1661,7 @@ async fn run() -> Result<(), String> {
         }),
         ("swarm_dedup", |h| Box::pin(scenario_swarm_dedup(h))),
     ];
+    let run_start = jiff::Timestamp::now().as_millisecond();
     let mut outcomes = Vec::new();
     for (name, runner) in scenarios {
         if options
@@ -1705,7 +1712,8 @@ async fn run() -> Result<(), String> {
             println!("SKIP live_provider: FCODE_EVAL_LIVE_* environment not configured");
         }
     }
-    let report = render_ctrf(&options.mode, &outcomes);
+    let run_stop = jiff::Timestamp::now().as_millisecond();
+    let report = render_ctrf(&options.mode, &outcomes, run_start, run_stop);
     if let Some(path) = &options.json_out {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
