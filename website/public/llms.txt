@@ -30,7 +30,9 @@ closed.
 
 - Runtime: Native Rust (edition 2024, Rust 1.90+); no Python, LiteLLM, or Electron
 - Clients: `fcode` CLI, `fcode-tui` (Ratatui), `fcode-desktop` (Tauri v2), `fcode-mcp`, `fcode acp`
+- Sandbox: Linux Landlock, macOS Seatbelt, Windows AppContainer (fail-closed)
 - Storage: SQLite WAL mode with FTS5 and sqlite-vec
+- Full reference: https://ftooling.dev/fcode/llms-full.txt
 - Source: https://github.com/ftooling/fcode
 - Website: https://ftooling.dev/fcode/
 - Security: security@ftooling.dev

@@ -16,6 +16,8 @@ headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.6.
 
 - **Event-sourced daemon:** SQLite WAL journal, sole writer, shared by CLI, TUI,
   Desktop, ACP, and MCP clients.
+- **OS-native sandboxing:** Linux Landlock, macOS Seatbelt, and Windows
+  AppContainer behind a fail-closed helper for local shell commands.
 - **Zero-config launch, 330 providers:** existing environment keys and local
   loopback servers register on first launch; `/connect` searches the catalog.
   Every route is explicit and an unlisted model fails with `ModelNotAllowed`.
