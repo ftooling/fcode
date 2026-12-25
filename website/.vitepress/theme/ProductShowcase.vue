@@ -15,7 +15,7 @@ const locale = computed<Locale>(
 const copy = computed(() => SHOWCASE_COPY[locale.value])
 const tabs = computed(() => copy.value.tabs)
 
-const activeId = ref<ShowcaseTabId>('desktop')
+const activeId = ref<ShowcaseTabId>('fcode')
 const activeTab = computed(() => tabs.value.find((tab) => tab.id === activeId.value) ?? tabs.value[0])
 const visibleCount = ref(activeTab.value.steps.length)
 const replaying = ref(false)
@@ -133,7 +133,7 @@ onBeforeUnmount(() => {
 
 <template>
   <figure class="showcase" data-showcase :data-product="activeTab.product" :aria-label="copy.ariaLabel">
-    <div class="showcase-head">
+    <div class="showcase-rail">
       <div class="showcase-tabs" role="tablist" :aria-label="copy.tabsAriaLabel">
         <button
           v-for="(tab, index) in tabs"
@@ -155,28 +155,55 @@ onBeforeUnmount(() => {
           <span>{{ tab.label }}</span>
         </button>
       </div>
-      <div class="showcase-controls">
-        <button
-          type="button"
-          class="showcase-action showcase-replay"
-          :aria-label="replaying ? copy.replaying : copy.replay"
-          :aria-busy="replaying ? 'true' : 'false'"
-          @click="replay"
-        >
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8a5.5 5.5 0 1 0 1.7-4l-1.7-1.6V6h3.6L4.5 4.5A4 4 0 1 1 3.6 8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>
-          <span>{{ replaying ? copy.replaying : copy.replay }}</span>
-        </button>
-        <button
-          type="button"
-          class="showcase-action showcase-copy"
-          :class="{ 'is-copied': copiedKey === 'all' }"
-          :aria-label="`${copiedKey === 'all' ? copy.copied : copy.copy} ${activeTab.label}`"
-          @click="copyActiveCommands"
-        >
-          <svg v-if="copiedKey === 'all'" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
-          <svg v-else viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
-          <span>{{ copiedKey === 'all' ? copy.copied : copy.copy }}</span>
-        </button>
+
+      <div class="showcase-context">
+        <div class="showcase-meta">
+          <div class="showcase-id">
+            <img class="showcase-mark" :src="withBase('/fcode-mascot.svg')" width="36" height="36" alt="" decoding="async" />
+            <strong class="showcase-name">{{ activeTab.label }}</strong>
+          </div>
+          <span class="showcase-status mono-label">{{ activeTab.status }}</span>
+        </div>
+        <p class="showcase-role">{{ activeTab.role }}</p>
+        <p class="showcase-summary">{{ activeTab.summary }}</p>
+
+        <div class="showcase-controls">
+          <button
+            type="button"
+            class="showcase-action showcase-replay"
+            :aria-label="replaying ? copy.replaying : copy.replay"
+            :aria-busy="replaying ? 'true' : 'false'"
+            @click="replay"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8a5.5 5.5 0 1 0 1.7-4l-1.7-1.6V6h3.6L4.5 4.5A4 4 0 1 1 3.6 8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            <span>{{ replaying ? copy.replaying : copy.replay }}</span>
+          </button>
+          <button
+            type="button"
+            class="showcase-action showcase-copy"
+            :class="{ 'is-copied': copiedKey === 'all' }"
+            :aria-label="`${copiedKey === 'all' ? copy.copied : copy.copy} ${activeTab.label}`"
+            @click="copyActiveCommands"
+          >
+            <svg v-if="copiedKey === 'all'" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            <svg v-else viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
+            <span>{{ copiedKey === 'all' ? copy.copied : copy.copy }}</span>
+          </button>
+        </div>
+
+        <div class="showcase-links">
+          <a
+            v-for="link in activeTab.links"
+            :key="(link.href ?? link.path ?? '') + link.label"
+            class="text-link"
+            :href="linkHref(link)"
+            :target="link.external ? '_blank' : '_self'"
+            :rel="link.external ? 'noopener noreferrer' : undefined"
+          >
+            {{ link.label }}
+            <span v-if="link.external" class="sr-only">({{ copy.externalNewTab }})</span>
+          </a>
+        </div>
       </div>
     </div>
 
@@ -188,16 +215,6 @@ onBeforeUnmount(() => {
       :data-showcase-panel="activeTab.id"
       tabindex="0"
     >
-      <div class="showcase-meta">
-        <div class="showcase-id">
-          <img class="showcase-mark" :src="withBase('/fcode-mascot.svg')" width="40" height="40" alt="" decoding="async" />
-          <strong class="showcase-name">{{ activeTab.label }}</strong>
-          <span class="showcase-role">{{ activeTab.role }}</span>
-        </div>
-        <span class="showcase-status mono-label">{{ activeTab.status }}</span>
-      </div>
-      <p class="showcase-summary">{{ activeTab.summary }}</p>
-
       <div class="showcase-terminal">
         <div class="showcase-term-bar">
           <span class="terminal-title">{{ activeTab.title }}</span>
@@ -234,33 +251,7 @@ onBeforeUnmount(() => {
           <span>{{ activeTab.accentName }} <code>{{ activeTab.accentHex }}</code></span>
         </div>
       </div>
-
-      <div v-if="activeTab.shots.length" class="showcase-shots">
-        <p class="mono-label">{{ activeTab.shotsLabel }}</p>
-        <div class="showcase-shot-grid" :class="{ 'is-single': activeTab.shots.length === 1 }">
-          <figure v-for="shot in activeTab.shots" :key="shot.src" class="showcase-shot">
-            <img :src="shotSrc(shot.src)" :alt="shot.alt" :width="shot.width" :height="shot.height" decoding="async" />
-            <figcaption>{{ shot.caption }}</figcaption>
-          </figure>
-        </div>
-      </div>
-
-      <div class="showcase-foot">
-        <p class="showcase-source">{{ copy.sourceNote }}</p>
-        <div class="showcase-links">
-          <a
-            v-for="link in activeTab.links"
-            :key="(link.href ?? link.path ?? '') + link.label"
-            class="text-link"
-            :href="linkHref(link)"
-            :target="link.external ? '_blank' : '_self'"
-            :rel="link.external ? 'noopener noreferrer' : undefined"
-          >
-            {{ link.label }}
-            <span v-if="link.external" class="sr-only">({{ copy.externalNewTab }})</span>
-          </a>
-        </div>
-      </div>
+      <p class="showcase-source">{{ copy.sourceNote }}</p>
     </div>
 
     <span class="sr-only" role="status" aria-live="polite">
