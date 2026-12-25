@@ -1356,6 +1356,19 @@ fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path)
     // git config; repository-local config still applies.
     command.env("GIT_CONFIG_GLOBAL", "/dev/null");
     command.env("GIT_CONFIG_NOSYSTEM", "1");
+    if cfg!(windows) {
+        // Elevated Windows parents can create the workspace with the
+        // Administrators group as owner while the AppContainer token sees the
+        // interactive user SID. Trust only the authorized workspace root so
+        // git does not reject it as dubious ownership inside the sandbox.
+        let raw = workspace.display().to_string();
+        let plain = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        command.env("GIT_CONFIG_COUNT", "2");
+        command.env("GIT_CONFIG_KEY_0", "safe.directory");
+        command.env("GIT_CONFIG_VALUE_0", plain.replace('\\', "/"));
+        command.env("GIT_CONFIG_KEY_1", "safe.directory");
+        command.env("GIT_CONFIG_VALUE_1", plain);
+    }
 }
 
 fn sanitize_remote_environment(command: &mut tokio::process::Command) {
