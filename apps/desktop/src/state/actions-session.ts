@@ -39,6 +39,25 @@ function persistActiveSession(id: string | null): void {
 
 let closeSse: (() => void) | null = null;
 let createInFlight: Promise<void> | null = null;
+/** Serializes prompt submission so rapid double-submit cannot race the daemon. */
+let submitInFlight = false;
+let queueDrainTimer: ReturnType<typeof setTimeout> | null = null;
+/** Set when the user requests Stop; the current turn must not auto-drain the queue. */
+let stopRequested = false;
+/** One explicit Send-now steer may dispatch after its own cancellation settles. */
+let pendingSteerDispatch = false;
+/** Last repository cwd successfully bound in the daemon per session. */
+const activeRepoBySession = new Map<string, string>();
+/** Serializes repository cwd synchronization per session. */
+const repoSyncInFlight = new Map<string, Promise<void>>();
+/** Bumped when daemon restart/reconnect invalidates cached confirmations. */
+let repoConfirmationEpoch = 0;
+
+/** Clear cached repository confirmations after daemon restart or reconnect. */
+export function invalidateActiveRepoConfirmations(): void {
+  repoConfirmationEpoch += 1;
+  activeRepoBySession.clear();
+}
 /** Images captured for the in-flight prompt; attached to the matching user event. */
 let pendingUserImages: MessageImageView[] = [];
 let pendingUserPromptText = "";
@@ -392,6 +411,68 @@ export function newDraft(): void {
   el<HTMLTextAreaElement>("#prompt")?.focus();
 }
 
+/**
+ * Bind the selected multi-repo child cwd to the active session.
+ *
+ * An empty cwd clears the daemon's active_repos entry so selecting the parent
+ * workspace root works after a child repo was active. Failures surface a
+ * toast and roll the UI selection back to the last daemon-confirmed value.
+ */
+export async function syncSelectedRepoToDaemon(sessionId = state.session): Promise<void> {
+  const targetSession = `${sessionId ?? ""}`.trim();
+  if (!targetSession) return;
+  // Wait for any in-flight synchronization before trusting the cached binding
+  // so a later selection is posted in order after the earlier request settles.
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const pending = repoSyncInFlight.get(targetSession);
+    if (!pending) break;
+    try {
+      await pending;
+    } catch {
+      // The owner handles and surfaces the request failure.
+    }
+  }
+  if (state.session !== targetSession) return;
+  const selected = `${state.selectedRepoPath ?? ""}`.trim();
+  const parentSelected = !selected || selected === state.cwd;
+  const desired = parentSelected ? "" : selected;
+  const previous = activeRepoBySession.get(targetSession);
+  if (previous === desired) return;
+  const epoch = repoConfirmationEpoch;
+  const request = (async () => {
+    try {
+      await apiPost(`/api/v1/sessions/${encodeURIComponent(targetSession)}/cwd`, {
+        cwd: desired,
+      });
+      if (epoch === repoConfirmationEpoch) {
+        activeRepoBySession.set(targetSession, desired);
+      }
+    } catch (error) {
+      if (epoch !== repoConfirmationEpoch) return;
+      hooks.toast(
+        t("repos.selectFailed", { error: describeError(error).message }),
+      );
+      if (previous) {
+        state.selectedRepoPath = previous;
+      } else {
+        const root = state.discoveredRepos.find((repo) => repo.is_root);
+        state.selectedRepoPath = root ? String(root.path) : null;
+      }
+      hooks.renderWorkspaceTabs();
+      hooks.renderSidePanel();
+      hooks.renderChat();
+    }
+  })();
+  repoSyncInFlight.set(targetSession, request);
+  try {
+    await request;
+  } finally {
+    if (repoSyncInFlight.get(targetSession) === request) {
+      repoSyncInFlight.delete(targetSession);
+    }
+  }
+}
+
 export async function createSession(): Promise<void> {
   const created = await apiPost<Json>("/api/v1/sessions", {
     cwd: state.cwd,
@@ -415,6 +496,7 @@ export async function createSession(): Promise<void> {
   const epoch = ++state.selectionEpoch;
   state.session = sessionId;
   persistActiveSession(sessionId);
+  await syncSelectedRepoToDaemon(sessionId);
   state.events = [];
   state.messages = [];
   state.lastSeq = 0;
@@ -490,6 +572,7 @@ export async function switchSession(id: string): Promise<void> {
   if (state.selectionEpoch !== epoch || state.session !== id) return;
   await loadSessionSummary();
   if (state.selectionEpoch !== epoch || state.session !== id) return;
+  await syncSelectedRepoToDaemon(id);
   await refreshSessionMcp(id);
   if (state.selectionEpoch !== epoch || state.session !== id) return;
   await loadSessionNotes(id);
@@ -501,18 +584,42 @@ export async function switchSession(id: string): Promise<void> {
   hooks.renderInspector();
 }
 
+function queueFollowUp(trimmed: string, sessionId?: string | null): void {
+  if (trimmed) {
+    enqueuePrompt(trimmed, "follow-up", sessionId ?? undefined);
+    hooks.renderChat();
+  }
+  hooks.toast(t("status.queued"));
+}
+
+/** Dequeue the head only when it is not bound to a different origin session. */
+function dequeuePromptForCurrentSession() {
+  const next = state.queuedPrompts[0];
+  if (!next) return null;
+  if (next.sessionId && next.sessionId !== state.session) return null;
+  return dequeuePrompt();
+}
+
+/** Retry draining the queue after a daemon busy race settles. */
+function scheduleQueueDrain(delay = 200): void {
+  if (queueDrainTimer) return;
+  queueDrainTimer = setTimeout(() => {
+    queueDrainTimer = null;
+    if (state.pending || submitInFlight || state.creating) {
+      scheduleQueueDrain(delay);
+      return;
+    }
+    const next = dequeuePromptForCurrentSession();
+    if (next) void sendPrompt(next.text);
+  }, delay);
+}
+
 export async function sendPrompt(text: string): Promise<void> {
   const trimmed = text.trim();
   const hasImages = state.attachments.some((a) => a.kind === "image");
   if (!trimmed && !hasImages) return;
-  if (state.pending) {
-    if (trimmed) {
-      enqueuePrompt(trimmed, "follow-up");
-      hooks.renderChat();
-      hooks.toast(t("status.queued"));
-    } else {
-      hooks.toast(t("status.queued"));
-    }
+  if (state.pending || submitInFlight) {
+    queueFollowUp(trimmed, state.session);
     return;
   }
   if (trimmed.startsWith("/")) {
@@ -520,13 +627,7 @@ export async function sendPrompt(text: string): Promise<void> {
     return;
   }
   if (state.creating) {
-    if (trimmed) {
-      enqueuePrompt(trimmed, "follow-up");
-      hooks.renderChat();
-      hooks.toast(t("status.queued"));
-    } else {
-      hooks.toast(t("status.queued"));
-    }
+    queueFollowUp(trimmed, state.session);
     return;
   }
   if (!state.session) {
@@ -538,7 +639,21 @@ export async function sendPrompt(text: string): Promise<void> {
     }
   }
   if (!state.session) return;
-  await submitPromptText(trimmed);
+  // Capture the target session before any synchronization await so a mid-await
+  // session switch cannot redirect this prompt into another conversation.
+  const targetSession = state.session;
+  const selectionEpoch = state.selectionEpoch;
+  submitInFlight = true;
+  try {
+    await syncSelectedRepoToDaemon(targetSession);
+    if (state.session !== targetSession || state.selectionEpoch !== selectionEpoch) {
+      queueFollowUp(trimmed, targetSession);
+      return;
+    }
+    await submitPromptText(trimmed, targetSession);
+  } finally {
+    submitInFlight = false;
+  }
 }
 
 /** Resolve `@path` mentions into a bounded attached-file context block. */
@@ -583,8 +698,12 @@ async function buildMentionContext(text: string): Promise<string> {
 }
 
 /** Deliver a prompt to the active session; never re-routes slash input. */
-async function submitPromptText(trimmed: string): Promise<void> {
-  const session = state.session!;
+async function submitPromptText(
+  trimmed: string,
+  targetSession: string | null = state.session,
+): Promise<void> {
+  const session = targetSession;
+  if (!session) return;
   const imageAttachments = state.attachments.filter(
     (a) => a.kind === "image" && a.dataBase64,
   );
@@ -614,6 +733,10 @@ async function submitPromptText(trimmed: string): Promise<void> {
   state.pending = true;
   const beforeSeq = state.lastSeq;
   let fallbackError: { message: string; details: string; code: string } | null = null;
+  let busyRace = false;
+  let completedNormally = false;
+  let outcomeStop = "completed";
+  stopRequested = false;
   hooks.renderChat();
   try {
     const body: Record<string, unknown> = {
@@ -622,13 +745,31 @@ async function submitPromptText(trimmed: string): Promise<void> {
     };
     if (images.length > 0) body.images = images;
     const outcome = await apiPost<Json>(`/api/v1/sessions/${session}/prompt`, body);
+    outcomeStop = String(outcome.stop ?? "completed");
+    completedNormally = outcomeStop === "completed";
     if (outcome.stop && outcome.stop !== "completed" && outcome.stop !== "paused") {
       hooks.toast(t("chat.turnEnded", { stop: String(outcome.stop) }));
     }
   } catch (error) {
     pendingUserImages = [];
     pendingUserPromptText = "";
-    fallbackError = describeError(error);
+    const described = describeError(error);
+    const status = Number((error as { status?: unknown } | null)?.status ?? 0);
+    const isStructuredBusy =
+      /^session_?busy$/i.test(described.code) ||
+      /\b(?:daemon\s+http\s+409|sessionbusy|session_busy)\b/i.test(described.message);
+    busyRace =
+      (status === 409 &&
+        (isStructuredBusy || /active turn|session is busy/i.test(described.message))) ||
+      (status === 0 && isStructuredBusy);
+    if (busyRace) {
+      // The client queue normally prevents this; a rare daemon race must keep
+      // the user's text by enqueueing it bound to its originating session.
+      queueFollowUp(trimmed, session);
+    } else {
+      fallbackError = described;
+      outcomeStop = "error";
+    }
   } finally {
     state.pending = false;
     try {
@@ -654,7 +795,42 @@ async function submitPromptText(trimmed: string): Promise<void> {
     hooks.renderChat();
     hooks.renderInspector();
     void loadVerticalPanels("turn_end");
-    const next = dequeuePrompt();
+    submitInFlight = false;
+    if (busyRace) {
+      stopRequested = false;
+      scheduleQueueDrain();
+      return;
+    }
+    const eventsDuringTurn = state.events.filter(
+      (event) => Number(event.seq ?? 0) > beforeSeq,
+    );
+    const journalCancelled = eventsDuringTurn.some(
+      (event) => event.kind?.type === "turn_cancelled",
+    );
+    const journalError = eventsDuringTurn.some((event) => event.kind?.type === "error");
+    const stopped = stopRequested;
+    const explicitSteer = pendingSteerDispatch;
+    stopRequested = false;
+    pendingSteerDispatch = false;
+    // Only a clean normal completion may auto-drain the queue. Stop, cancel,
+    // paused turns, and fatal backend errors leave queued prompts paused until
+    // the user explicitly sends them.
+    const cleanCompletion =
+      completedNormally && !fallbackError && !stopped && !journalCancelled && !journalError;
+    if (!cleanCompletion) {
+      if (
+        explicitSteer &&
+        !fallbackError &&
+        !journalError &&
+        outcomeStop === "cancelled" &&
+        state.queuedPrompts[0]?.kind === "steer"
+      ) {
+        const steer = dequeuePromptForCurrentSession();
+        if (steer) void sendPrompt(steer.text);
+      }
+      return;
+    }
+    const next = dequeuePromptForCurrentSession();
     if (next) void sendPrompt(next.text);
   }
 }
@@ -685,6 +861,7 @@ export async function sendQueuedNow(id: string): Promise<void> {
   if (sendingQueuedIds.has(id)) return;
   const found = state.queuedPrompts.find((item) => item.id === id);
   if (!found) return;
+  if (found.sessionId && found.sessionId !== state.session) return;
   // Already promoted to a steer while the active turn is cancelling; avoid a
   // second cancel/send from a double-click.
   if (state.pending && found.kind === "steer" && state.queuedPrompts[0]?.id === id) return;
@@ -698,12 +875,13 @@ export async function sendQueuedNow(id: string): Promise<void> {
     state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
     hooks.renderChat();
     if (state.pending) {
+      pendingSteerDispatch = true;
       await stopTurn();
-      // The in-flight turn's finally drains the head of the queue (this steer)
-      // as soon as cancellation completes.
+      // The in-flight turn's finally dispatches this explicitly promoted steer
+      // once its own cancellation settles; ordinary queued prompts stay paused.
       return;
     }
-    const next = dequeuePrompt();
+    const next = dequeuePromptForCurrentSession();
     if (next) await sendPrompt(next.text);
   } finally {
     sendingQueuedIds.delete(id);
@@ -1127,6 +1305,8 @@ export async function startSwarm(goal: string): Promise<void> {
 
 export async function stopTurn(): Promise<void> {
   if (!state.session) return;
+  // Cancellation pauses automatic queue draining for the in-flight turn.
+  stopRequested = true;
   try {
     await apiPost(`/api/v1/sessions/${state.session}/cancel`, {});
     hooks.toast("stop requested");

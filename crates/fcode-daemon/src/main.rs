@@ -154,6 +154,7 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
     );
     let workspace_locks =
         std::sync::Arc::new(fcode_daemon::workspace_lock::WorkspaceLockRegistry::new());
+    let active_repos = std::sync::Arc::new(fcode_daemon::active_repo::ActiveRepoRegistry::new());
     let dispatcher = std::sync::Arc::new(
         WorkspaceDispatcher::new()
             .with_read_only(read_only.clone())
@@ -162,7 +163,8 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
             .with_plugins(std::sync::Arc::clone(&plugins))
             .with_environments(std::sync::Arc::clone(&environments))
             .with_mcp(std::sync::Arc::clone(&mcp))
-            .with_workspace_locks(std::sync::Arc::clone(&workspace_locks)),
+            .with_workspace_locks(std::sync::Arc::clone(&workspace_locks))
+            .with_active_repos(std::sync::Arc::clone(&active_repos)),
     );
     let engine = SessionEngine::open_with_parts(
         &options.db,
@@ -192,7 +194,8 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
         .with_approvals(approvals)
         .with_environments(environments)
         .with_mcp(mcp)
-        .with_workspace_locks(workspace_locks);
+        .with_workspace_locks(workspace_locks)
+        .with_active_repos(active_repos);
     let shutdown = CancellationToken::new();
     let updater_token = uuid::Uuid::new_v4().simple().to_string();
     let token_path = fcode_daemon::schedule::data_dir().join("updater.token");

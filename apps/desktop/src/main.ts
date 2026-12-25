@@ -70,6 +70,7 @@ import {
   loadTelemetrySummary,
   loadVerticals,
   loadWorkspaceFiles,
+  invalidateActiveRepoConfirmations,
   newDraft,
   openWorkspace,
   patchSettings,
@@ -229,6 +230,7 @@ async function boot(): Promise<void> {
     closeModal,
     openRenameSession: () => openRenameSessionDialog(),
     showShellView,
+    onDaemonConnectionChanged: () => invalidateActiveRepoConfirmations(),
   });
 
   registerPaletteActions(() => [

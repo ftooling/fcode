@@ -20,7 +20,7 @@ import { openRemoteBrowserModal } from "../ui/remote-browser";
 import { dismissWorkspace, rememberWorkspace, state } from "./store";
 import { el, hooks, syncWindowTitle } from "./actions-context";
 import { refreshCatalog } from "./actions-settings";
-import { newDraft, refreshSessionMcp, switchSession } from "./actions-session";
+import { newDraft, refreshSessionMcp, switchSession, syncSelectedRepoToDaemon } from "./actions-session";
 import {
   parseWorkspaceEnvironment,
   remoteWorkspacePath,
@@ -232,6 +232,7 @@ export function selectRepo(path: string): void {
     const branchEl = el("#branch");
     if (branchEl) branchEl.textContent = state.branch;
   }
+  void syncSelectedRepoToDaemon();
   hooks.renderWorkspaceTabs();
   hooks.toast(`repo · ${repo.name}`);
 }

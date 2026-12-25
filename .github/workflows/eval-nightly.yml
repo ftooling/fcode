@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Furkan Köykıran
+name: Eval nightly
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: 1
+  RUST_TOOLCHAIN: "stable"
+
+jobs:
+  live-eval:
+    name: Live provider eval · ${{ matrix.os }}
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build daemon and CLI binaries
+        run: cargo build -p fcode-cli
+
+      - name: Run deterministic stub scenarios
+        run: cargo run -p fcode-eval -- --mode stub --json eval-stub-report.json
+
+      - name: Run secret-guarded live provider scenario
+        shell: bash
+        env:
+          FCODE_EVAL_LIVE_API_KEY: ${{ secrets.FCODE_EVAL_LIVE_API_KEY }}
+          FCODE_EVAL_LIVE_BASE_URL: ${{ vars.FCODE_EVAL_LIVE_BASE_URL }}
+          FCODE_EVAL_LIVE_MODEL: ${{ vars.FCODE_EVAL_LIVE_MODEL }}
+        run: |
+          if [ -z "$FCODE_EVAL_LIVE_API_KEY" ] || [ -z "$FCODE_EVAL_LIVE_BASE_URL" ] || [ -z "$FCODE_EVAL_LIVE_MODEL" ]; then
+            echo "Live provider eval skipped: FCODE_EVAL_LIVE_API_KEY, FCODE_EVAL_LIVE_BASE_URL, and FCODE_EVAL_LIVE_MODEL are required"
+            exit 0
+          fi
+          cargo run -p fcode-eval -- --mode live --filter live_provider --json eval-live-report.json
+
+  # Optional external heavy suites stay outside the PR gate:
+  # - Terminal-Bench / Harbor and SWE-bench Lite require Docker, Python, and
+  #   large disk/network budgets; track them as manual release capability gates.
+  # - Promptfoo OWASP red-team probes can be added as an optional Node-only
+  #   workflow_dispatch step against the loopback daemon.
+  # - Shipped Windows WebView2 CDP E2E remains in the Windows release workflow.

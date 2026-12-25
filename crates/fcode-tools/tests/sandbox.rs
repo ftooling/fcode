@@ -221,6 +221,12 @@ fn child_appcontainer_probe() {
     let temp_dir = workspace.join(".fcode-tmp");
     std::fs::create_dir_all(&temp_dir).expect("temp dir");
     std::fs::write(temp_dir.join("tmp.txt"), "temp").expect("temp write");
+    let mut nul = std::fs::OpenOptions::new()
+        .write(true)
+        .open("NUL")
+        .expect("AppContainer NUL device open");
+    use std::io::Write as _;
+    nul.write_all(b"probe").expect("AppContainer NUL write");
     match std::fs::write(&outside, "escape") {
         Ok(()) => panic!(
             "AppContainer allowed an outside write to {}",

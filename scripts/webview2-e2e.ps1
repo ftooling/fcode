@@ -20,9 +20,34 @@ if (-not $ready) {
   }
   if (-not $ready) { throw "daemon did not become healthy" }
 }
+$stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
+$profile = Join-Path $logs "webview2-profile-$stamp"
+New-Item -ItemType Directory -Force -Path $profile | Out-Null
+$env:WEBVIEW2_USER_DATA_FOLDER = $profile
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
 $env:FCODE_E2E_CDP_PORT = "9222"
-$desktop = Start-Process -FilePath "$bin\fcode-desktop.exe" -WorkingDirectory "C:\fcode-runtime\demo-repo" -PassThru
+
+# Deterministic local fixture for the Phase 4 Windows E2E triggers.
+$demo = "C:\fcode-runtime\demo-repo"
+New-Item -ItemType Directory -Force -Path "$demo\src" | Out-Null
+if (-not (Test-Path "$demo\Cargo.toml")) {
+  $cargo = "[package]`nname = `"demo-repo`"`nversion = `"0.1.0`"`nedition = `"2024`"`n"
+  [System.IO.File]::WriteAllText("$demo\Cargo.toml", $cargo)
+  [System.IO.File]::WriteAllText("$demo\src\lib.rs", "pub fn ok() -> bool { true }`n")
+}
+if (-not (Test-Path "$demo\target.txt")) {
+  [System.IO.File]::WriteAllText("$demo\target.txt", "baseline line`n")
+}
+if (-not (Test-Path "$demo\.git")) {
+  git -C $demo init -q
+}
+git -C $demo config user.name "E2E Fixture"
+git -C $demo config user.email "fixture@example.invalid"
+git -C $demo add -A
+git -C $demo commit -q -m "demo fixture" 2>$null
+
+$env:FCODE_WORKSPACE = $demo
+$desktop = Start-Process -FilePath "$bin\fcode-desktop.exe" -WorkingDirectory "$demo" -PassThru
 $cdp = $false
 for ($i = 0; $i -lt 120 -and -not $cdp; $i++) {
   try { $null = Invoke-WebRequest -UseBasicParsing http://127.0.0.1:9222/json/version -TimeoutSec 1; $cdp = $true } catch { Start-Sleep -Milliseconds 250 }

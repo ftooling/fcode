@@ -281,14 +281,22 @@ export function togglePinnedWorkspace(path: string): void {
   saveWorkspaces();
 }
 
-export function enqueuePrompt(text: string, kind: QueuedPrompt["kind"] = "follow-up"): void {
+export function enqueuePrompt(
+  text: string,
+  kind: QueuedPrompt["kind"] = "follow-up",
+  sessionId?: string,
+): void {
   const clean = text.trim();
   if (!clean) return;
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const origin = `${sessionId ?? ""}`.trim();
+  const entry: QueuedPrompt = origin
+    ? { id, text: clean, kind, sessionId: origin }
+    : { id, text: clean, kind };
   if (kind === "steer") {
-    state.queuedPrompts.unshift({ id, text: clean, kind });
+    state.queuedPrompts.unshift(entry);
   } else {
-    state.queuedPrompts.push({ id, text: clean, kind });
+    state.queuedPrompts.push(entry);
   }
   state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
 }

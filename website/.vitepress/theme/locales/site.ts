@@ -274,7 +274,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         frames: [
           {
             src: '/demo/card/swarm-mission.webp',
-            label: 'Kontrol Paneli',
+            label: 'Mission Control',
             alt: 'fcode desktop showing a native /swarm run with planner, critic, and worker status in Mission Control.',
           },
           {
@@ -352,7 +352,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
             alt: 'fcode masaüstü Automations sayfası etkin rutinleri ve başlangıç planlarını gösteriyor.',
           },
         ],
-        linkLabel: 'fcode dokümanlarını aç',
+        linkLabel: 'fcode dokümanları',
         linkPath: 'desktop',
       },
       {
@@ -376,10 +376,10 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
           webm: '/demo/tui-welcome.webm',
           mp4: '/demo/tui-welcome.mp4',
           still: '/demo/card/tui-welcome.webp',
-          label: 'fcode Ratatui TUI karşılama kaydı (v1.0.7-rc.2)',
+          label: 'Ratatui TUI (v1.0.7-rc.2)',
           alt: 'fcode Ratatui terminal arayüzü karşılama ekranının v1.0.7-rc.2 kaydı.',
         },
-        linkLabel: 'fcode dokümanlarını aç',
+        linkLabel: 'fcode dokümanları',
         linkPath: 'cli-tui',
       },
       {
@@ -404,7 +404,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
             alt: 'fcode Görev Kontrolü panelinin ajanları, etkin çalışanları ve dosya kilitlerini gösteren yakın plan.',
           },
         ],
-        linkLabel: 'fcode dokümanlarını aç',
+        linkLabel: 'fcode dokümanları',
         linkPath: 'swarm',
       },
       {
@@ -429,7 +429,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
             alt: 'fcode Release Status durum defteri panelinin testler, inceleme dizileri ve çalışma alanı kilitleriyle yakın planı.',
           },
         ],
-        linkLabel: 'fcode dokümanlarını aç',
+        linkLabel: 'fcode dokümanları',
         linkPath: 'extensions',
       },
     ],

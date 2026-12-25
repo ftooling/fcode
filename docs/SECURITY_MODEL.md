@@ -97,6 +97,14 @@ Regression tests cover:
   `perl`, `ruby`, `php`) and network fetchers (`curl`, `wget`) are denied by
   default;
 - `FCODE_SHELL_ALLOWLIST` can extend the list explicitly;
+- in interactive approval mode (`ask`), an explicit human approval for a
+  `run_command` call permits the `python` and `python3` interpreters to run
+  inside the same OS sandbox; the default raw allowlist still denies them,
+  shell wrappers and network fetchers remain denied, and `swarm-auto` requires
+  an explicit `FCODE_SHELL_ALLOWLIST` entry;
+- policy denials are reported as structured `ToolPolicyDenied` errors with the
+  blocked command, active mode, reason, and remediation hint, never as
+  `model backend failed:`;
 - destructive patterns are rejected;
 - a hard 180-second timeout and `kill_on_drop`;
 - the child environment is sanitized;
@@ -113,10 +121,20 @@ Regression tests cover:
     scoped temp directory plus read/execute access and an optional
     `internetClient` capability, launches the child with
     `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, and assigns it to a
-    kill-on-close Job Object. The child also keeps standard AppContainer
-    access (its own profile storage and locations that grant
-    `ALL APPLICATION PACKAGES`); the escape test verifies ordinary user temp
-    locations outside the granted workspace are denied;
+    kill-on-close Job Object. When the daemon has `WRITE_DAC` access, it
+    best-effort grants only its per-workspace AppContainer SID read/write
+    access to the data-less `NUL` device so Git for Windows and compiler
+    subprocesses can open `/dev/null` on Windows builds that omit the package
+    SID from the device DACL; without that permission the host DACL is left
+    untouched. It also best-effort grants the AppContainer SID only
+    `FILE_TRAVERSE` and `FILE_READ_ATTRIBUTES` on ancestor directories
+    (non-inheriting, without list or data rights) and minimal read/query
+    access on the mount-manager NT objects so MSYS2 tools such as Git for
+    Windows can resolve the granted workspace path. The child also keeps
+    standard AppContainer access (its own
+    profile storage and locations that grant `ALL APPLICATION PACKAGES`); the
+    escape test verifies ordinary user temp locations outside the granted
+    workspace are denied;
   - if the helper or native sandbox setup fails, the command exits 126 and
     never runs unsandboxed.
 

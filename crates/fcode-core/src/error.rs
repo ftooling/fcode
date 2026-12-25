@@ -3,6 +3,8 @@
 
 //! Core session-loop errors.
 
+use std::fmt;
+
 use fcode_protocol::{ErrorCode, ProtocolError, SessionId};
 use thiserror::Error;
 
@@ -30,6 +32,9 @@ pub enum CoreError {
     /// The encoded event would exceed the IPC frame limit.
     #[error("journal event is too large: {0}")]
     EventTooLarge(String),
+    /// A tool call was denied by the daemon policy boundary.
+    #[error(transparent)]
+    ToolPolicyDenied(#[from] ToolPolicyDenied),
     /// The model backend failed.
     #[error("model backend failed: {0}")]
     Backend(String),
@@ -43,6 +48,94 @@ pub enum CoreError {
     #[error("workspace error: {0}")]
     Workspace(String),
 }
+
+/// Structured, actionable policy denial metadata.
+///
+/// Policy denials are intentionally distinct from backend failures: they never
+/// use the `model backend failed:` prefix and do not increment backend error
+/// telemetry. Clients can render the command, mode, reason, and remediation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPolicyDenied {
+    /// Tool name that was blocked.
+    pub tool: String,
+    /// Command name for shell-backed denials, when applicable.
+    pub command: Option<String>,
+    /// Session permission mode active at denial time, when known.
+    pub mode: Option<String>,
+    /// Human-readable policy reason.
+    pub reason: String,
+    /// Actionable remediation hint.
+    pub hint: String,
+}
+
+impl ToolPolicyDenied {
+    /// Build a policy denial for one tool and reason.
+    #[must_use]
+    pub fn new(tool: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            tool: tool.into(),
+            command: None,
+            mode: None,
+            reason: reason.into(),
+            hint: "Review docs/SECURITY_MODEL.md for the shell allowlist and permission modes."
+                .to_string(),
+        }
+    }
+
+    /// Attach the blocked command name.
+    #[must_use]
+    pub fn with_command(mut self, command: impl Into<String>) -> Self {
+        self.command = Some(command.into());
+        self
+    }
+
+    /// Attach the active permission mode.
+    #[must_use]
+    pub fn with_mode(mut self, mode: impl Into<String>) -> Self {
+        self.mode = Some(mode.into());
+        self
+    }
+
+    /// Replace the remediation hint.
+    #[must_use]
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = hint.into();
+        self
+    }
+
+    /// Structured JSON metadata safe to attach to protocol errors.
+    #[must_use]
+    pub fn details(&self) -> serde_json::Value {
+        let mut value = serde_json::json!({
+            "tool": self.tool,
+            "reason": self.reason,
+            "hint": self.hint,
+        });
+        if let Some(command) = &self.command {
+            value["command"] = serde_json::Value::String(command.clone());
+        }
+        if let Some(mode) = &self.mode {
+            value["mode"] = serde_json::Value::String(mode.clone());
+        }
+        value
+    }
+}
+
+impl fmt::Display for ToolPolicyDenied {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.hint.trim().is_empty() {
+            write!(formatter, "tool policy denied: {}", self.reason)
+        } else {
+            write!(
+                formatter,
+                "tool policy denied: {}; {}",
+                self.reason, self.hint
+            )
+        }
+    }
+}
+
+impl std::error::Error for ToolPolicyDenied {}
 
 impl CoreError {
     /// Build a backend failure with at most one `model backend failed:` prefix.
@@ -72,13 +165,20 @@ impl CoreError {
     /// to `Internal`, so clients can render and retry them truthfully.
     #[must_use]
     pub fn protocol_error(&self) -> ProtocolError {
+        let mut details = None;
         let code = match self {
             Self::Store(fcode_memory::MemoryError::SessionNotFound(_)) => ErrorCode::NotFound,
             Self::Store(fcode_memory::MemoryError::EventConflict(_)) => ErrorCode::Conflict,
             Self::Store(_) => ErrorCode::Internal,
             Self::SessionNotFound(_) => ErrorCode::NotFound,
-            Self::SessionBusy(_) | Self::SessionClosed(_) | Self::DuplicateTurn(_) => {
-                ErrorCode::Conflict
+            Self::SessionBusy(session) => {
+                details = Some(serde_json::json!({ "session_id": session.to_string() }));
+                ErrorCode::SessionBusy
+            }
+            Self::SessionClosed(_) | Self::DuplicateTurn(_) => ErrorCode::Conflict,
+            Self::ToolPolicyDenied(denial) => {
+                details = Some(denial.details());
+                ErrorCode::ToolPolicyDenied
             }
             Self::InvalidRequest(_) | Self::Workspace(_) | Self::EventTooLarge(_) => {
                 ErrorCode::InvalidRequest
@@ -87,7 +187,12 @@ impl CoreError {
             Self::RateLimited(_) => ErrorCode::RateLimited,
             Self::TimedOut(_) => ErrorCode::Unavailable,
         };
-        ProtocolError::new(code, truncate_message(&self.to_string(), 4000))
+        let error = ProtocolError::new(code, truncate_message(&self.to_string(), 4000));
+        if let Some(details) = details {
+            error.with_details(details)
+        } else {
+            error
+        }
     }
 }
 
@@ -132,6 +237,24 @@ mod tests {
                 .code,
             ErrorCode::InvalidRequest
         );
+        assert_eq!(
+            CoreError::SessionBusy(SessionId::new())
+                .protocol_error()
+                .code,
+            ErrorCode::SessionBusy
+        );
+        let busy = CoreError::SessionBusy(SessionId::new()).protocol_error();
+        assert!(busy.retryable);
+        assert!(busy.details.is_some());
+        let denied = CoreError::ToolPolicyDenied(ToolPolicyDenied::new(
+            "run_command",
+            "command `python` is not on the shell allowlist",
+        ))
+        .protocol_error();
+        assert_eq!(denied.code, ErrorCode::ToolPolicyDenied);
+        assert!(!denied.retryable);
+        assert!(!denied.message.contains("model backend failed:"));
+        assert_eq!(denied.details.as_ref().unwrap()["tool"], "run_command");
         assert_eq!(
             CoreError::Store(fcode_memory::MemoryError::SessionNotFound("missing".into()))
                 .protocol_error()

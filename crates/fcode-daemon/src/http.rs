@@ -135,6 +135,11 @@ pub struct PromptBody {
     #[serde(default, rename = "async")]
     #[schema(nullable)]
     pub r#async: Option<bool>,
+    /// Queue the prompt behind the active turn when the session is busy
+    /// instead of returning HTTP 409.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub enqueue: Option<bool>,
 }
 
 /// Cancel request body.
@@ -219,6 +224,13 @@ pub struct ApiError {
     pub code: String,
     /// Human-readable message.
     pub message: String,
+    /// Whether retrying the same request later can succeed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retryable: bool,
+    /// Optional structured details safe for clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<serde_json::Value>)]
+    pub details: Option<Box<Value>>,
 }
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
@@ -229,15 +241,24 @@ fn api_error(error: &CoreError) -> (StatusCode, Json<ApiError>) {
         | CoreError::SessionNotFound(_) => StatusCode::NOT_FOUND,
         CoreError::Store(fcode_memory::MemoryError::InvalidNote(_)) => StatusCode::BAD_REQUEST,
         CoreError::Store(fcode_memory::MemoryError::EventConflict(_))
-        | CoreError::SessionBusy(_)
         | CoreError::SessionClosed(_)
         | CoreError::DuplicateTurn(_) => StatusCode::CONFLICT,
+        CoreError::SessionBusy(_) => StatusCode::CONFLICT,
+        CoreError::ToolPolicyDenied(_) => StatusCode::FORBIDDEN,
         CoreError::InvalidRequest(_) | CoreError::Workspace(_) => StatusCode::BAD_REQUEST,
         CoreError::EventTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
         CoreError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
         CoreError::TimedOut(_) => StatusCode::GATEWAY_TIMEOUT,
         CoreError::Backend(_) => StatusCode::BAD_GATEWAY,
         CoreError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let retryable = matches!(error, CoreError::SessionBusy(_));
+    let details = match error {
+        CoreError::SessionBusy(session) => {
+            Some(Box::new(json!({ "sessionId": session.to_string() })))
+        }
+        CoreError::ToolPolicyDenied(denial) => Some(Box::new(denial.details())),
+        _ => None,
     };
     (
         status,
@@ -248,6 +269,8 @@ fn api_error(error: &CoreError) -> (StatusCode, Json<ApiError>) {
                 .unwrap_or("error")
                 .to_string(),
             message: error.to_string(),
+            retryable,
+            details,
         }),
     )
 }
@@ -259,6 +282,8 @@ fn parse_session(value: &str) -> Result<SessionId, (StatusCode, Json<ApiError>)>
             Json(ApiError {
                 code: "invalid_session_id".into(),
                 message: error.to_string(),
+                retryable: false,
+                details: None,
             }),
         )
     })
@@ -520,6 +545,8 @@ async fn shutdown_daemon(
             Json(ApiError {
                 code: "unauthorized".into(),
                 message: "shutdown requires the per-process updater token".into(),
+                retryable: false,
+                details: None,
             }),
         ));
     }
@@ -529,6 +556,8 @@ async fn shutdown_daemon(
             Json(ApiError {
                 code: "daemon_busy".into(),
                 message: "active turns are running; retry when the daemon is idle".into(),
+                retryable: false,
+                details: None,
             }),
         ));
     }
@@ -577,6 +606,8 @@ async fn create_session(
                 Json(ApiError {
                     code: "invalid_runtime_mode".into(),
                     message,
+                    retryable: false,
+                    details: None,
                 }),
             )
         })?;
@@ -593,6 +624,8 @@ async fn create_session(
                     Json(ApiError {
                         code: "invalid_permission".into(),
                         message,
+                        retryable: false,
+                        details: None,
                     }),
                 )
             })?,
@@ -611,6 +644,8 @@ async fn create_session(
             Json(ApiError {
                 code: "invalid_system_prompt_append".into(),
                 message: "system_prompt_append exceeds 32768 bytes".into(),
+                retryable: false,
+                details: None,
             }),
         ));
     }
@@ -642,7 +677,9 @@ async fn create_session(
                     Json(ApiError {
                         code: "mcp_trust_required".into(),
                         message: "stdio MCP servers require trust_mcp=true or trusted=true in approval-required runtime mode".into(),
-                    }),
+            retryable: false,
+            details: None,
+        }),
                 ));
             }
         }
@@ -716,6 +753,8 @@ async fn create_session(
             Json(ApiError {
                 code: "mcp_connect_failed".into(),
                 message: error,
+                retryable: false,
+                details: None,
             }),
         ));
     }
@@ -736,6 +775,8 @@ async fn create_session(
                     Json(ApiError {
                         code: error.code.to_string(),
                         message: error.message,
+                        retryable: false,
+                        details: None,
                     }),
                 ));
             }
@@ -753,6 +794,7 @@ async fn create_session(
                 model: None,
             },
             body.r#async.unwrap_or(false),
+            false,
         )
         .await
         .map_err(|e| api_error(&e))?;
@@ -805,6 +847,8 @@ async fn delete_session(
     state.read_only.clear(id);
     state.approvals.clear_session(id);
     state.policies.clear(id);
+    state.active_repos.clear(id);
+    state.turns.clear_queue(id);
     state.verticals.remove(id);
     state.mcp.disconnect_session(id).await;
     Ok(Json(json!({ "deleted": true, "id": id })))
@@ -847,6 +891,7 @@ async fn submit_prompt(
             model: body.model,
         },
         body.r#async.unwrap_or(false),
+        body.enqueue.unwrap_or(false),
     )
     .await
     .map_err(|error| api_error(&error))?;
@@ -900,6 +945,8 @@ async fn cancel_turn(
     Json(body): Json<CancelBody>,
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
+    // Cancellation deliberately leaves any queued prompts paused: the cancelled
+    // turn finishes as Cancelled and the finish guard does not auto-drain.
     if let Some(turn) = body.turn_id {
         let turn = TurnId::from_str(&turn).map_err(|error| {
             (
@@ -907,6 +954,8 @@ async fn cancel_turn(
                 Json(ApiError {
                     code: "invalid_turn_id".into(),
                     message: error.to_string(),
+                    retryable: false,
+                    details: None,
                 }),
             )
         })?;
@@ -931,6 +980,8 @@ async fn resolve_approval(
             Json(ApiError {
                 code: "invalid_approval_id".into(),
                 message: error.to_string(),
+                retryable: false,
+                details: None,
             }),
         )
     })?;
@@ -940,6 +991,8 @@ async fn resolve_approval(
             Json(ApiError {
                 code: "invalid_decision".into(),
                 message,
+                retryable: false,
+                details: None,
             }),
         )
     })?;
@@ -952,6 +1005,8 @@ async fn resolve_approval(
                 Json(ApiError {
                     code: "approval_not_pending".into(),
                     message,
+                    retryable: false,
+                    details: None,
                 }),
             )
         })?;
@@ -1022,6 +1077,8 @@ async fn undo(
             Json(ApiError {
                 code: "permission_denied".into(),
                 message: "undo is denied in a read-only permission mode".into(),
+                retryable: false,
+                details: None,
             }),
         ));
     }
@@ -1031,6 +1088,8 @@ async fn undo(
             Json(ApiError {
                 code: "checkpoints_disabled".into(),
                 message: "this daemon was started without checkpoint storage".into(),
+                retryable: false,
+                details: None,
             }),
         )
     })?;
@@ -1050,6 +1109,8 @@ async fn undo(
                 Json(ApiError {
                     code: "invalid_turn_id".into(),
                     message: error.to_string(),
+                    retryable: false,
+                    details: None,
                 }),
             )
         })?;
@@ -1064,17 +1125,25 @@ async fn undo(
                 Json(ApiError {
                     code: "invalid_call_id".into(),
                     message: error.to_string(),
+                    retryable: false,
+                    details: None,
                 }),
             )
         })?;
+    let active_cwd = state
+        .active_repos
+        .get(id)
+        .unwrap_or_else(|| summary.cwd.clone());
     let reverted = store
-        .revert(id, turn, call, std::path::Path::new(&summary.cwd))
+        .revert(id, turn, call, std::path::Path::new(&active_cwd))
         .map_err(|error| {
             (
                 StatusCode::BAD_REQUEST,
                 Json(ApiError {
                     code: "checkpoint_revert_failed".into(),
                     message: error,
+                    retryable: false,
+                    details: None,
                 }),
             )
         })?;
@@ -1112,6 +1181,8 @@ async fn checkpoints(
             Json(ApiError {
                 code: "checkpoints_disabled".into(),
                 message: "this daemon was started without checkpoint storage".into(),
+                retryable: false,
+                details: None,
             }),
         )
     })?;
@@ -1144,6 +1215,8 @@ async fn set_permission(
                 Json(ApiError {
                     code: "invalid_permission".into(),
                     message,
+                    retryable: false,
+                    details: None,
                 }),
             )
         })?;
@@ -1164,6 +1237,8 @@ async fn set_permission(
                         mode.as_str(),
                         runtime_mode.as_str()
                     ),
+                    retryable: false,
+                    details: None,
                 }),
             ));
         }
@@ -1190,6 +1265,8 @@ async fn end_session(
                 Json(ApiError {
                     code: "invalid_end_reason".into(),
                     message: format!("unknown end reason `{other}`"),
+                    retryable: false,
+                    details: None,
                 }),
             ));
         }
@@ -1202,6 +1279,8 @@ async fn end_session(
     state.read_only.clear(id);
     state.approvals.clear_session(id);
     state.policies.clear(id);
+    state.active_repos.clear(id);
+    state.turns.clear_queue(id);
     state.mcp.disconnect_session(id).await;
     Ok(Json(json!({ "ended": true })))
 }
@@ -1382,6 +1461,23 @@ mod tests {
 
         let (status, _) = api_error(&CoreError::InvalidRequest("bad".into()));
         assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, Json(busy)) = api_error(&CoreError::SessionBusy(SessionId::new()));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(busy.code, "SessionBusy");
+        assert!(busy.retryable);
+        assert!(busy.details.is_some());
+
+        let denial = CoreError::ToolPolicyDenied(fcode_core::ToolPolicyDenied::new(
+            "run_command",
+            "command `python` is not on the shell allowlist",
+        ));
+        let (status, Json(policy)) = api_error(&denial);
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(policy.code, "ToolPolicyDenied");
+        assert!(!policy.retryable);
+        assert!(!policy.message.contains("model backend failed:"));
+        assert_eq!(policy.details.as_deref().unwrap()["tool"], "run_command");
 
         let (status, _) = api_error(&CoreError::Store(
             fcode_memory::MemoryError::SessionNotFound("missing".into()),

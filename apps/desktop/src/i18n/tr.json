@@ -1205,5 +1205,6 @@
   "whatsnew.v107.report.title": "Bağlamsal GitHub'da Sorun Bildir",
   "whatsnew.v107.report.body": "Çekirdek hatalar temizlenmiş hata raporu önizlemesi ve ön doldurulmuş GitHub issue bağlantısı sunar; API anahtarı, hız limiti ve çevrimdışı hatalar temiz kalır.",
   "whatsnew.v107.sandbox.title": "İşletim sistemi yerel korumalı alanları",
-  "whatsnew.v107.sandbox.body": "Kabuk komutları Linux'ta Landlock, macOS'ta Seatbelt, Windows'ta AppContainer kullanır ve CI'da gerçek kaçış testleri çalışır."
+  "whatsnew.v107.sandbox.body": "Kabuk komutları Linux'ta Landlock, macOS'ta Seatbelt, Windows'ta AppContainer kullanır ve CI'da gerçek kaçış testleri çalışır.",
+  "repos.selectFailed": "Depoya geçilemedi: {error}"
 }

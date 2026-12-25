@@ -7,6 +7,10 @@
 // (steer), tool group persistence, scroll anchoring, and no fake model switch.
 
 const { chromium } = require("playwright-core");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 
 const PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
@@ -40,8 +44,19 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
   const cdpUrl = process.env.FCODE_E2E_CDP_URL || `http://127.0.0.1:${process.env.FCODE_E2E_CDP_PORT || 9222}`;
   const browser = await chromium.connectOverCDP(cdpUrl);
   const context = browser.contexts()[0];
-  const page = context.pages()[0];
+  const pages = context.pages();
+  const page = pages.find((candidate) => {
+    const url = candidate.url();
+    return url.includes("tauri.localhost") || url.startsWith("http://localhost") || url.startsWith("http://127.0.0.1");
+  }) ?? pages[0];
   const errors = [];
+  const unexpectedResponses = [];
+  page.on("response", (response) => {
+    const status = response.status();
+    if (status === 409 || status >= 500) {
+      unexpectedResponses.push(`${status} ${response.request().method()} ${response.url()}`);
+    }
+  });
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
   });
@@ -87,6 +102,123 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
   }
   await page.mouse.move(4, 4);
   await page.waitForTimeout(200);
+
+  // 0b. Phase 4 deterministic triggers on the local workspace fixture.
+  const prompt = page.locator("#prompt");
+  const localWorkspace = await page.evaluate(() =>
+    document.querySelector("#workspace-path")?.textContent?.trim() ?? "",
+  );
+  await page.locator("#permission-pill").click();
+  await page.locator("#mode-menu [data-mode-option='swarm-auto']").click();
+  await page.waitForFunction(() => document.querySelector("#permission-pill")?.textContent?.trim() === "swarm-auto", null, { timeout: 5000 });
+
+  await prompt.fill("MULTI_REPO_TEST");
+  await prompt.press("Enter");
+  await waitUntil(async () => (await page.locator("#chat").innerText()).includes("MULTI_REPO_TEST_DONE"), "MULTI_REPO_TEST", 30_000);
+  {
+    const outputs = await page.locator(".tool-card .tool-output").allTextContents();
+    if (outputs.some((text) => text.toLowerCase().includes("not a git repository"))) {
+      throw new Error(`MULTI_REPO_TEST git failed: ${JSON.stringify(outputs.slice(-4))}`);
+    }
+    if (!outputs.some((text) => text.includes("status: passed") || text.includes("kind: cargo") || text.includes("kind: multi-repo"))) {
+      throw new Error(`MULTI_REPO_TEST diagnostics missing: ${JSON.stringify(outputs.slice(-4))}`);
+    }
+    if (!outputs.some((text) => text.includes("exit=0"))) {
+      throw new Error(`MULTI_REPO_TEST git status did not exit 0: ${JSON.stringify(outputs.slice(-4))}`);
+    }
+  }
+
+  await prompt.fill("POLICY_DENY_TEST");
+  await prompt.press("Enter");
+  await waitUntil(async () => (await page.locator("#chat").innerText()).includes("POLICY_DENY_TEST_DONE"), "POLICY_DENY_TEST", 20_000);
+  {
+    const chat = await page.locator("#chat").innerText();
+    if (chat.includes("model backend failed")) {
+      throw new Error("POLICY_DENY_TEST rendered a backend failure prefix");
+    }
+    const cards = await page.locator(".tool-card").evaluateAll((nodes) =>
+      nodes.map((card) => ({
+        target: card.querySelector(".tool-target")?.textContent ?? "",
+        output: card.querySelector(".tool-output")?.textContent ?? "",
+      })),
+    );
+    const pythonDenied = cards.some(
+      (card) => card.target.includes("python") && card.output.includes("tool policy denied"),
+    );
+    const resetDenied = cards.some(
+      (card) => card.target.includes("git") && card.output.includes("tool policy denied"),
+    );
+    if (!pythonDenied || !resetDenied) {
+      throw new Error(
+        `POLICY_DENY_TEST missing structured policy denial for python/git reset: ${JSON.stringify(cards)}`,
+      );
+    }
+  }
+
+  const targetFile = path.join(localWorkspace, "target.txt");
+  const baselineBytes = fs.readFileSync(targetFile);
+  const baselineSha = crypto.createHash("sha256").update(baselineBytes).digest("hex");
+  await prompt.fill("EDIT_UNDO_TEST");
+  await prompt.press("Enter");
+  await waitUntil(async () => (await page.locator("#chat").innerText()).includes("EDIT_UNDO_TEST_DONE"), "EDIT_UNDO_TEST", 20_000);
+  if (fs.readFileSync(targetFile, "utf8") !== "edited line\n") {
+    throw new Error("EDIT_UNDO_TEST did not apply the edit");
+  }
+  await prompt.fill("/undo");
+  await page.click("#send");
+  await waitUntil(() => {
+    try {
+      return fs.readFileSync(targetFile, "utf8") === "baseline line\n";
+    } catch {
+      return false;
+    }
+  }, "EDIT_UNDO_TEST undo restore", 15_000);
+  const restoredSha = crypto.createHash("sha256").update(fs.readFileSync(targetFile)).digest("hex");
+  if (restoredSha !== baselineSha) {
+    throw new Error(`EDIT_UNDO_TEST byte mismatch: ${restoredSha} != ${baselineSha}`);
+  }
+  const porcelain = execFileSync("git", ["-C", localWorkspace, "status", "--porcelain", "--", "target.txt"]).toString();
+  if (porcelain.trim()) {
+    throw new Error(`EDIT_UNDO_TEST left target.txt dirty: ${porcelain}`);
+  }
+
+  await prompt.fill("/swarm SWARM_DEDUP_TEST");
+  await page.click("#send");
+  let swarmView = null;
+  await waitUntil(async () => {
+    const response = await fetch("http://127.0.0.1:8899/api/v1/swarms");
+    if (!response.ok) return false;
+    const body = await response.json();
+    const run = (body.runs ?? [])[0];
+    if (!run || run.status === "running") return false;
+    const viewResponse = await fetch(`http://127.0.0.1:8899/api/v1/swarms/${run.id}`);
+    if (!viewResponse.ok) return false;
+    swarmView = await viewResponse.json();
+    return true;
+  }, "SWARM_DEDUP_TEST terminal state", 30_000);
+  {
+    const serialized = JSON.stringify(swarmView?.events ?? []);
+    if (!serialized.includes("model backend failed:")) {
+      throw new Error("SWARM_DEDUP_TEST missing expected worker backend error");
+    }
+    const visit = (value) => {
+      if (typeof value === "string") {
+        if ((value.match(/model backend failed:/g) ?? []).length > 1) {
+          throw new Error(`SWARM_DEDUP_TEST doubled backend prefix: ${value}`);
+        }
+      } else if (Array.isArray(value)) {
+        value.forEach(visit);
+      } else if (value && typeof value === "object") {
+        Object.values(value).forEach(visit);
+      }
+    };
+    visit(swarmView?.events ?? []);
+    const lockResponse = await fetch("http://127.0.0.1:8899/api/v1/workspace-locks");
+    const locks = await lockResponse.json();
+    if ((locks.locks ?? []).some((lock) => lock.locked === true)) {
+      throw new Error("SWARM_DEDUP_TEST leaked a workspace lock");
+    }
+  }
 
   // 1. Switch to the WSL environment via the clickable sidebar badge, browse
   // to the neutral fixture folder, and open it as the workspace.
@@ -143,7 +275,6 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
   }
 
   // 3. WSL run_command ls must succeed and include README.md from the fixture.
-  const prompt = page.locator("#prompt");
   await prompt.fill("WSL_LS_TEST");
   await prompt.press("Enter");
   await waitUntil(async () => (await page.locator("#chat").innerText()).includes("WSL_LS_TEST_DONE"), "WSL ls turn", 30_000);
@@ -326,6 +457,9 @@ async function waitUntil(fn, label, timeoutMs = 20_000) {
   await page.screenshot({ path: shot, fullPage: true });
   if (errors.length > 0) {
     throw new Error(`webview console errors: ${errors.slice(0, 8).join(" | ")}`);
+  }
+  if (unexpectedResponses.length > 0) {
+    throw new Error(`unexpected 409/5xx responses: ${unexpectedResponses.slice(0, 8).join(" | ")}`);
   }
   console.log(JSON.stringify({ ok: true, distro, wslPath, errors, screenshot: shot }));
   await browser.close();

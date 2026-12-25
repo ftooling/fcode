@@ -890,6 +890,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fcode-eval"
+version = "1.0.6"
+dependencies = [
+ "axum",
+ "jiff 1.1.1",
+ "reqwest",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "fcode-mcp"
 version = "1.0.6"
 dependencies = [

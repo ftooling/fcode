@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+// Phase 4 regressions: rapid double-submit serialization and graceful
+// HTTP 409 SessionBusy queueing in the Desktop session actions.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+
+const desktopRoot = new URL("..", import.meta.url);
+const readSrc = (rel) => readFileSync(new URL(rel, desktopRoot), "utf8");
+const require = createRequire(new URL("package.json", desktopRoot).href);
+const ts = require("typescript");
+
+function createStorage() {
+  const values = new Map();
+  return {
+    getItem: (key) => (values.has(key) ? values.get(key) : null),
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: (key) => values.delete(key),
+    clear: () => values.clear(),
+  };
+}
+
+function loadTsModule(rel, stubs = {}) {
+  const source = readSrc(rel);
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+    },
+    fileName: rel,
+  });
+  const exportNames = new Set();
+  for (const match of outputText.matchAll(
+    /export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g,
+  )) {
+    exportNames.add(match[1]);
+  }
+  for (const match of outputText.matchAll(/export\s*\{([^}]+)\}/g)) {
+    for (const part of match[1].split(",")) {
+      const name = part.trim().split(/\s+as\s+/).pop()?.trim();
+      if (name) exportNames.add(name);
+    }
+  }
+  const transformed = outputText
+    .replace(/import\s[^;\n]*?from\s+["']([^"']+)["'];?/g, (statement, spec) => {
+      if (!(spec in stubs)) return "";
+      const names = /\{([^}]+)\}/.exec(statement)?.[1] ?? "";
+      const bound = names
+        .split(",")
+        .map((part) => part.trim().split(/\s+as\s+/).pop()?.trim())
+        .filter(Boolean)
+        .join(", ");
+      return `const { ${bound} } = globalThis.__phase4Stubs[${JSON.stringify(spec)}];`;
+    })
+    .replace(/export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\s)/g, "")
+    .replace(/export\s*\{[^}]*\};?/g, "");
+  const body = `"use strict";\n${transformed}\nreturn { ${[...exportNames].join(", ")} };`;
+  const factory = new Function(body);
+  const previous = globalThis.__phase4Stubs;
+  globalThis.__phase4Stubs = stubs;
+  try {
+    return factory();
+  } finally {
+    globalThis.__phase4Stubs = previous;
+  }
+}
+
+function createActionsModule() {
+  const state = {
+    session: "session-1",
+    sessionSummary: null,
+    sessionStatus: "idle",
+    selectionEpoch: 0,
+    pending: false,
+    creating: false,
+    attachments: [],
+    messages: [],
+    events: [],
+    lastSeq: 0,
+    title: "test",
+    cwd: "/tmp/project",
+    discoveredRepos: [],
+    selectedRepoPath: null,
+    queuedPrompts: [],
+    queuedPrompt: null,
+    workspaceFiles: [],
+    activeEnvironmentId: "local",
+    model: "mock/model",
+    reasoning: "high",
+    turnMaxSteps: null,
+    turnMaxTokens: null,
+    turnModel: "",
+    diff: [],
+    diffCall: null,
+    diffPath: null,
+    approval: null,
+    swarm: null,
+    swarmRuns: [],
+    sessionMcp: null,
+    activeVertical: null,
+    verticalPanelData: {},
+    sessionNotes: [],
+    inspector: "swarm",
+    sideTab: "sessions",
+    pendingUserImages: [],
+  };
+  const toasts = [];
+  const calls = [];
+  globalThis.localStorage = createStorage();
+  const hooks = {
+    renderChat: () => {},
+    renderInspector: () => {},
+    renderSidePanel: () => {},
+    renderWorkspaceTabs: () => {},
+    toast: (message) => toasts.push(message),
+    showShellView: () => {},
+    setInspector: () => {},
+  };
+  let apiPostImpl = async () => ({});
+  const stubs = {
+    "../api/client": {
+      apiGet: async (path) => (path.includes("/events") ? { events: [] } : {}),
+      apiPost: async (path, body) => {
+        calls.push({ path, body });
+        return apiPostImpl(path, body);
+      },
+      apiDelete: async () => ({}),
+      describeError: (error) => ({
+        message: String(error?.message ?? error),
+        details: JSON.stringify(error ?? {}),
+        code: String(error?.code ?? ""),
+      }),
+      isTauri: () => false,
+      openSseStream: () => () => {},
+    },
+    "../components/chat": { parseDiff: () => [] },
+    "../i18n": { t: (key) => key },
+    "../lib/format": {
+      formatId: (value) => String(value),
+      humanStatus: (value) => String(value),
+      modelWithEffort: (model) => model,
+      statusClass: () => "",
+      workspaceName: (path) => String(path).split("/").filter(Boolean).pop() ?? "",
+    },
+    "../lib/mentions": { parseMentionPaths: () => [] },
+    "../lib/session-transcript": { buildTranscriptMarkdown: () => "" },
+    "./actions-vertical": {
+      activateVertical: async () => false,
+      addSessionNote: async () => false,
+      applyVerticalAccent: () => {},
+      loadSessionNotes: async () => {},
+      loadSessionVertical: async () => {},
+      loadVerticalPanels: async () => {},
+      loadVerticals: async () => {},
+    },
+    "./store": {
+      dequeuePrompt: () => {
+        const next = state.queuedPrompts.shift() ?? null;
+        state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+        return next;
+      },
+      enqueuePrompt: (text, kind = "follow-up", sessionId) => {
+        const clean = String(text).trim();
+        if (!clean) return;
+        const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const origin = `${sessionId ?? ""}`.trim();
+        const entry = origin
+          ? { id, text: clean, kind, sessionId: origin }
+          : { id, text: clean, kind };
+        if (kind === "steer") state.queuedPrompts.unshift(entry);
+        else state.queuedPrompts.push(entry);
+        state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+      },
+      removeQueuedPrompt: (id) => {
+        state.queuedPrompts = state.queuedPrompts.filter((item) => item.id !== id);
+      },
+      setBaseModel: (model) => {
+        state.model = model;
+      },
+      state,
+    },
+    "./actions-context": {
+      el: () => null,
+      hooks,
+      pushSystemNote: () => {},
+      syncWindowTitle: () => {},
+    },
+    "./actions-settings": {
+      handleSettingsSlash: async () => false,
+      patchSettings: async () => {},
+      refreshCatalog: async () => {},
+    },
+    "./actions-workspace": { handleWorkspaceSlash: async () => false },
+  };
+  const actions = loadTsModule("src/state/actions-session.ts", stubs);
+  return {
+    actions,
+    state,
+    toasts,
+    calls,
+    setApiPost: (fn) => {
+      apiPostImpl = fn;
+    },
+  };
+}
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+test("rapid double-submit queues the second prompt instead of racing the daemon", async () => {
+  const harness = createActionsModule();
+  let releaseFirst;
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/prompt") && body.text === "first prompt") {
+      return new Promise((resolve) => {
+        releaseFirst = () => resolve({ stop: "completed" });
+      });
+    }
+    return { stop: "completed" };
+  });
+  const first = harness.actions.sendPrompt("first prompt");
+  const second = harness.actions.sendPrompt("second prompt");
+  await tick();
+  assert.equal(harness.calls.filter((call) => call.path.endsWith("/prompt")).length, 1);
+  assert.deepEqual(harness.state.queuedPrompts.map((item) => item.text), ["second prompt"]);
+  releaseFirst();
+  await Promise.all([first, second]);
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (harness.calls.filter((call) => call.path.endsWith("/prompt")).length >= 2) break;
+    await tick();
+  }
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.deepEqual(
+    prompts.map((call) => call.body.text),
+    ["first prompt", "second prompt"],
+  );
+});
+
+test("HTTP 409 SessionBusy race backs off across repeated attempts without tight retry", async () => {
+  const harness = createActionsModule();
+  let attempts = 0;
+  const attemptTimes = [];
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/prompt")) {
+      attempts += 1;
+      attemptTimes.push(Date.now());
+      if (attempts <= 2) {
+        throw {
+          status: 409,
+          code: "SessionBusy",
+          message: "session session-1 already has an active turn",
+        };
+      }
+      return { stop: "completed" };
+    }
+    return {};
+  });
+  await harness.actions.sendPrompt("keep this text");
+  const promptCalls = () => harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(promptCalls().length, 1, "409 race must not retry synchronously");
+  assert.deepEqual(
+    harness.state.queuedPrompts.map((item) => item.text),
+    ["keep this text"],
+  );
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(promptCalls().length, 1, "queue drain must wait for backoff timer");
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    if (promptCalls().length >= 3 && harness.state.queuedPrompts.length === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const errors = harness.state.messages.filter((message) => message.role === "error");
+  assert.deepEqual(errors, []);
+  const prompts = promptCalls();
+  assert.equal(prompts.length, 3);
+  for (const prompt of prompts) assert.equal(prompt.body.text, "keep this text");
+  assert.ok(attemptTimes[1] - attemptTimes[0] >= 120, "first retry must back off");
+  assert.ok(attemptTimes[2] - attemptTimes[1] >= 120, "second retry must back off");
+  assert.ok(harness.toasts.includes("status.queued"));
+  assert.deepEqual(harness.state.queuedPrompts, []);
+});
+
+test("cancelled turn leaves the queued prompt intact and undispatched", async () => {
+  const harness = createActionsModule();
+  let releaseTurn;
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/prompt") && body.text === "active turn") {
+      return new Promise((resolve) => {
+        releaseTurn = () => resolve({ stop: "cancelled" });
+      });
+    }
+    return {};
+  });
+  const active = harness.actions.sendPrompt("active turn");
+  for (let attempt = 0; attempt < 20 && !releaseTurn; attempt += 1) {
+    await tick();
+  }
+  assert.ok(releaseTurn, "active prompt should be in flight");
+  await harness.actions.sendPrompt("queued after cancel");
+  await harness.actions.stopTurn();
+  releaseTurn();
+  await active;
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(
+    harness.state.queuedPrompts.map((item) => item.text),
+    ["queued after cancel"],
+  );
+});
+
+test("fatal backend error leaves the queued prompt intact and undispatched", async () => {
+  const harness = createActionsModule();
+  let failTurn;
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/prompt") && body.text === "fatal turn") {
+      return new Promise((_, reject) => {
+        failTurn = () =>
+          reject({
+            status: 502,
+            code: "Backend",
+            message: "model backend failed: boom",
+          });
+      });
+    }
+    return {};
+  });
+  const active = harness.actions.sendPrompt("fatal turn");
+  for (let attempt = 0; attempt < 20 && !failTurn; attempt += 1) {
+    await tick();
+  }
+  assert.ok(failTurn, "active prompt should be in flight");
+  await harness.actions.sendPrompt("queued after fatal");
+  failTurn();
+  await active;
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(
+    harness.state.queuedPrompts.map((item) => item.text),
+    ["queued after fatal"],
+  );
+});
+
+test("repo selection can return to the parent workspace by clearing cwd", async () => {
+  const harness = createActionsModule();
+  harness.state.discoveredRepos = [
+    { path: "/tmp/project", name: "project", is_root: true },
+    { path: "/tmp/project/child", name: "child", is_root: false },
+  ];
+  harness.state.selectedRepoPath = "/tmp/project/child";
+  await harness.actions.syncSelectedRepoToDaemon();
+  harness.state.selectedRepoPath = harness.state.cwd;
+  await harness.actions.syncSelectedRepoToDaemon();
+  const cwdCalls = harness.calls.filter((call) => call.path.endsWith("/cwd"));
+  assert.equal(cwdCalls.length, 2);
+  assert.equal(cwdCalls[0].body.cwd, "/tmp/project/child");
+  assert.equal(cwdCalls[1].body.cwd, "");
+});
+
+test("failed child repo cwd POST surfaces toast and rolls UI selection back", async () => {
+  const harness = createActionsModule();
+  harness.state.discoveredRepos = [
+    { path: "/tmp/project", name: "project", is_root: true },
+    { path: "/tmp/project/deleted-child", name: "deleted-child", is_root: false },
+  ];
+  harness.state.selectedRepoPath = "/tmp/project/deleted-child";
+  harness.setApiPost(async (path) => {
+    if (path.endsWith("/cwd")) {
+      throw {
+        status: 400,
+        code: "InvalidRequest",
+        message: "cwd canonicalize: deleted child repo",
+      };
+    }
+    return {};
+  });
+  await harness.actions.syncSelectedRepoToDaemon();
+  assert.ok(harness.toasts.includes("repos.selectFailed"));
+  assert.equal(harness.state.selectedRepoPath, "/tmp/project");
+});
+
+test("repo sync serializes in-flight requests and posts the latest selection in order", async () => {
+  const harness = createActionsModule();
+  harness.state.discoveredRepos = [
+    { path: "/tmp/project", name: "project", is_root: true },
+    { path: "/tmp/project/child", name: "child", is_root: false },
+  ];
+  harness.state.selectedRepoPath = "/tmp/project/child";
+  let releaseFirst;
+  const cwdBodies = [];
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/cwd")) {
+      cwdBodies.push(body.cwd);
+      if (cwdBodies.length === 1) {
+        await new Promise((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+    }
+    return {};
+  });
+  const first = harness.actions.syncSelectedRepoToDaemon("session-1");
+  for (let attempt = 0; attempt < 20 && !releaseFirst; attempt += 1) await tick();
+  assert.ok(releaseFirst, "first cwd request should be in flight");
+  const duplicate = harness.actions.syncSelectedRepoToDaemon("session-1");
+  harness.state.selectedRepoPath = "/tmp/project";
+  const latest = harness.actions.syncSelectedRepoToDaemon("session-1");
+  await tick();
+  assert.equal(cwdBodies.length, 1, "later syncs must wait for the in-flight request");
+  releaseFirst();
+  await Promise.all([first, duplicate, latest]);
+  assert.deepEqual(cwdBodies, ["/tmp/project/child", ""]);
+});
+
+test("daemon reconnect invalidates cached repository confirmations", async () => {
+  const harness = createActionsModule();
+  harness.state.selectedRepoPath = "/tmp/project/child";
+  await harness.actions.syncSelectedRepoToDaemon("session-1");
+  harness.actions.invalidateActiveRepoConfirmations();
+  await harness.actions.syncSelectedRepoToDaemon("session-1");
+  const cwdCalls = harness.calls.filter((call) => call.path.endsWith("/cwd"));
+  assert.equal(cwdCalls.length, 2);
+  assert.equal(cwdCalls[0].body.cwd, "/tmp/project/child");
+  assert.equal(cwdCalls[1].body.cwd, "/tmp/project/child");
+});
+
+test("sendPrompt keeps the captured session when a switch happens during repo sync", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-A";
+  harness.state.selectionEpoch = 1;
+  harness.state.selectedRepoPath = "/tmp/project/child";
+  let releaseCwd;
+  harness.setApiPost(async (path) => {
+    if (path.endsWith("/cwd")) {
+      return new Promise((resolve) => {
+        releaseCwd = () => resolve({});
+      });
+    }
+    if (path.endsWith("/prompt")) return { stop: "completed" };
+    return {};
+  });
+  const pending = harness.actions.sendPrompt("session A prompt");
+  for (let attempt = 0; attempt < 20 && !releaseCwd; attempt += 1) await tick();
+  assert.ok(releaseCwd, "repo sync should be in flight");
+  harness.state.session = "session-B";
+  harness.state.selectionEpoch = 2;
+  releaseCwd();
+  await pending;
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(
+    prompts.some((call) => call.path.includes("/sessions/session-B/prompt")),
+    false,
+  );
+  assert.equal(
+    prompts.some((call) => call.path.includes("/sessions/session-A/prompt")),
+    false,
+  );
+  assert.ok(
+    harness.state.queuedPrompts.some(
+      (item) => item.text === "session A prompt" && item.sessionId === "session-A",
+    ),
+  );
+});
+
+test("busy-409 retry stays bound to its originating session after a switch", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-A";
+  harness.state.selectionEpoch = 1;
+  harness.setApiPost(async (path) => {
+    if (path.endsWith("/prompt")) {
+      throw {
+        status: 409,
+        code: "SessionBusy",
+        message: "session session-A already has an active turn",
+      };
+    }
+    return {};
+  });
+  await harness.actions.sendPrompt("rejected from A");
+  assert.equal(harness.state.queuedPrompts.length, 1);
+  assert.equal(harness.state.queuedPrompts[0].sessionId, "session-A");
+  harness.state.session = "session-B";
+  harness.state.selectionEpoch = 2;
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts.every((call) => call.path.includes("/sessions/session-A/prompt")));
+  assert.deepEqual(
+    harness.state.queuedPrompts.map((item) => item.text),
+    ["rejected from A"],
+  );
+});
+
+test("native Tauri status 0 SessionBusy triggers queue recovery and backoff", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-1";
+  const promptTimes = [];
+  harness.setApiPost(async (path) => {
+    if (path.endsWith("/prompt")) {
+      promptTimes.push(Date.now());
+      if (promptTimes.length === 1) {
+        throw {
+          status: 0,
+          code: "SessionBusy",
+          message: "daemon HTTP 409 SessionBusy: session already has an active turn",
+        };
+      }
+      return { stop: "completed" };
+    }
+    return {};
+  });
+  await harness.actions.sendPrompt("native busy prompt");
+  assert.equal(promptTimes.length, 1);
+  assert.equal(harness.state.queuedPrompts.length, 1);
+  assert.equal(
+    harness.state.events.some((event) => event.kind?.type === "error"),
+    false,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(promptTimes.length, 2);
+  assert.ok(promptTimes[1] - promptTimes[0] >= 120);
+  assert.equal(harness.state.queuedPrompts.length, 0);
+});
+
+test("syncSelectedRepoToDaemon aborts if state.session changes during in-flight wait", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-A";
+  harness.state.selectedRepoPath = "/tmp/project/child-x";
+  let releaseFirst;
+  const cwdBodies = [];
+  harness.setApiPost(async (path, body) => {
+    if (path.endsWith("/cwd")) {
+      cwdBodies.push({ path, cwd: body.cwd });
+      if (cwdBodies.length === 1) {
+        await new Promise((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+    }
+    return {};
+  });
+  const first = harness.actions.syncSelectedRepoToDaemon("session-A");
+  for (let attempt = 0; attempt < 20 && !releaseFirst; attempt += 1) await tick();
+  assert.ok(releaseFirst, "first cwd request should be in flight");
+  const waitingForA = harness.actions.syncSelectedRepoToDaemon("session-A");
+  harness.state.session = "session-B";
+  harness.state.selectedRepoPath = "/tmp/project/child-z";
+  releaseFirst();
+  await Promise.all([first, waitingForA]);
+  assert.deepEqual(cwdBodies, [
+    { path: "/api/v1/sessions/session-A/cwd", cwd: "/tmp/project/child-x" },
+  ]);
+});

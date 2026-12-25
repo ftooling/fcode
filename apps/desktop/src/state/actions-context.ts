@@ -31,6 +31,8 @@ export interface UiRenderHooks {
   renderUpdatePill?: () => void;
   /** Open or close the inspector with shared focus/scrim/aria management. */
   setInspector?: (open: boolean) => void;
+  /** Invalidate daemon-scoped caches after an offline transition or reconnect. */
+  onDaemonConnectionChanged?: (online: boolean) => void;
 }
 
 /** Live binding: reassigned once by `registerActionHooks` during boot. */

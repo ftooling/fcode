@@ -1432,7 +1432,8 @@ fn tool_definitions() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["auto", "cargo", "npm", "pytest", "go"]}
+                    "kind": {"type": "string", "enum": ["auto", "cargo", "npm", "pytest", "go"]},
+                    "path": {"type": "string", "description": "Optional workspace-relative directory to diagnose"}
                 },
                 "additionalProperties": false
             }),

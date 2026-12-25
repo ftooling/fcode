@@ -94,6 +94,28 @@ impl Policy {
     /// Returns [`ToolsError::PolicyDenied`] when shell is disabled or a
     /// dangerous command is requested.
     pub fn authorize_command(&self, program: &str, args: &[&str]) -> Result<(), ToolsError> {
+        self.authorize_command_with_approval(program, args, false)
+    }
+
+    /// Authorize shell execution with the interactive approval signal.
+    ///
+    /// `approved` is true only after a human approved this exact invocation
+    /// through the engine approval gate (or granted session approval). It
+    /// permits the interactive Python interpreters to run inside the existing
+    /// OS sandbox without widening the default raw allowlist. Shell wrappers,
+    /// network fetchers, destructive patterns, and the operator allowlist
+    /// boundary remain unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolsError::PolicyDenied`] when shell is disabled or a
+    /// command is outside the allowlist.
+    pub fn authorize_command_with_approval(
+        &self,
+        program: &str,
+        args: &[&str],
+        approved: bool,
+    ) -> Result<(), ToolsError> {
         if !self.allow_shell {
             return Err(ToolsError::PolicyDenied("shell is disabled".to_string()));
         }
@@ -155,11 +177,13 @@ impl Policy {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        if !default_allowed
+        let explicitly_allowlisted = extra.iter().any(|name| name == program);
+        let default_allowed_name = default_allowed
             .iter()
-            .any(|name| program.eq_ignore_ascii_case(name))
-            && !extra.iter().any(|name| name == program)
-        {
+            .any(|name| program.eq_ignore_ascii_case(name));
+        let interactive_approved =
+            approved && matches!(program.to_ascii_lowercase().as_str(), "python" | "python3");
+        if !default_allowed_name && !explicitly_allowlisted && !interactive_approved {
             return Err(ToolsError::PolicyDenied(format!(
                 "command `{program}` is not on the shell allowlist"
             )));
@@ -189,6 +213,8 @@ impl Policy {
         if dangerous
             .iter()
             .any(|name| program.eq_ignore_ascii_case(name))
+            && !interactive_approved
+            && !explicitly_allowlisted
         {
             return Err(ToolsError::PolicyDenied(format!(
                 "command `{program}` is denied"
@@ -355,6 +381,27 @@ mod tests {
         ));
         assert!(matches!(
             shell.authorize_command("curl", &["https://example.com"]),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+        // Interactive approval permits only the Python dev interpreters; the
+        // default unapproved policy still denies them.
+        assert!(matches!(
+            shell.authorize_command("python3", &["-V"]),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+        shell
+            .authorize_command_with_approval("python3", &["-V"], true)
+            .expect("approved python3 runs inside the sandbox");
+        assert!(matches!(
+            shell.authorize_command_with_approval("bash", &["-c", "id"], true),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+        assert!(matches!(
+            shell.authorize_command_with_approval("curl", &["https://example.com"], true),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+        assert!(matches!(
+            shell.authorize_command_with_approval("git", &["reset", "--hard"], true),
             Err(ToolsError::PolicyDenied(_))
         ));
     }

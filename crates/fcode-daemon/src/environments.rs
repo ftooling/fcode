@@ -909,6 +909,11 @@ struct SessionEnvironmentBody {
 }
 
 #[derive(Debug, Deserialize)]
+struct SessionCwdBody {
+    cwd: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct BrowseQuery {
     env: Option<String>,
     path: Option<String>,
@@ -945,6 +950,95 @@ async fn bind_session_environment(
     Ok(Json(json!({
         "session_id": id,
         "environment_id": environment.id,
+    })))
+}
+
+/// Select the active sub-repository cwd for one session.
+///
+/// Local paths are canonicalized with `dunce` and must stay inside the
+/// session's canonical workspace root; canonicalization failures fail closed
+/// instead of falling back to unnormalized lexical paths. Remote paths are
+/// normalized and contained under the session workspace root by the same
+/// dispatcher rules.
+async fn bind_session_cwd(
+    State(state): State<Arc<DaemonState>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<SessionCwdBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let session = SessionId::from_str(&id)
+        .map_err(|error| bad_request(format!("invalid session id: {error}")))?;
+    let snapshot = state
+        .engine
+        .snapshot(session)
+        .map_err(|error| bad_request(format!("session: {error}")))?;
+    let requested = body.cwd.trim();
+    if requested.is_empty() {
+        state.active_repos.clear(session);
+        return Ok(Json(json!({
+            "session_id": id,
+            "cwd": snapshot.summary.cwd,
+            "cleared": true,
+        })));
+    }
+    let env_id = state.environments.for_session(session);
+    let resolved = if env_id == DEFAULT_ENVIRONMENT_ID {
+        let root = dunce::canonicalize(&snapshot.summary.cwd)
+            .map_err(|error| bad_request(format!("workspace canonicalize: {error}")))?;
+        let requested_path = Path::new(requested);
+        let candidate_input = if requested_path.is_absolute() {
+            requested_path.to_path_buf()
+        } else {
+            root.join(requested_path)
+        };
+        let candidate = dunce::canonicalize(&candidate_input)
+            .map_err(|error| bad_request(format!("cwd canonicalize: {error}")))?;
+        if !candidate.is_dir() {
+            return Err(bad_request(format!(
+                "cwd is not a directory: {}",
+                candidate.display()
+            )));
+        }
+        if candidate != root && !candidate.starts_with(&root) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": format!(
+                        "cwd `{}` escapes workspace root `{}`",
+                        candidate.display(),
+                        root.display()
+                    )
+                })),
+            ));
+        }
+        candidate.display().to_string()
+    } else {
+        let root = crate::dispatcher::remote_posix_cwd(&env_id, Path::new(&snapshot.summary.cwd));
+        let normalized = crate::dispatcher::resolve_remote_under_root(&root, requested, &env_id)
+            .map_err(|error| bad_request(error.to_string()))?;
+        if env_id.starts_with("wsl") {
+            let distro = env_id.trim_start_matches("wsl:").to_string();
+            let remote_path = normalized.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                Command::new("wsl.exe")
+                    .args(["-d", &distro, "--", "test", "-d", &remote_path])
+                    .output()
+            })
+            .await
+            .map_err(|error| server_error(format!("wsl check task failed: {error}")))?
+            .map_err(|error| bad_request(format!("wsl check failed: {error}")))?;
+            if !output.status.success() {
+                return Err(bad_request(format!(
+                    "remote cwd is not a directory: {normalized}"
+                )));
+            }
+        }
+        normalized
+    };
+    state.active_repos.set(session, resolved.clone());
+    Ok(Json(json!({
+        "session_id": id,
+        "cwd": resolved,
+        "environment_id": env_id,
     })))
 }
 
@@ -1263,6 +1357,7 @@ pub fn router() -> Router<Arc<DaemonState>> {
             "/api/v1/sessions/{id}/environment",
             post(bind_session_environment),
         )
+        .route("/api/v1/sessions/{id}/cwd", post(bind_session_cwd))
 }
 
 #[cfg(test)]

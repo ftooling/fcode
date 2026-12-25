@@ -462,6 +462,14 @@ mod tests {
         assert_eq!(message.matches("model backend failed:").count(), 1);
         let raw = decode_error_message(502, "plain upstream error");
         assert_eq!(raw, "daemon HTTP 502: plain upstream error");
+
+        let denied = r#"{"code":"ToolPolicyDenied","message":"tool policy denied: command `python` is not on the shell allowlist; approve in ask mode or add FCODE_SHELL_ALLOWLIST"}"#;
+        let denied = decode_error_message(403, denied);
+        assert!(
+            denied.contains("daemon HTTP 403: tool policy denied:"),
+            "{denied}"
+        );
+        assert!(!denied.contains("model backend failed:"), "{denied}");
     }
 
     #[test]

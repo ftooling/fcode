@@ -26,6 +26,10 @@ pub enum ErrorCode {
     RateLimited,
     /// A transient upstream failure; the operation may be retried.
     Unavailable,
+    /// A tool invocation was denied by the daemon policy boundary.
+    ToolPolicyDenied,
+    /// The session already has an active turn; the client may retry or queue.
+    SessionBusy,
     /// The model backend failed in a way that needs user action or inspection.
     Backend,
     /// An unexpected internal failure.
@@ -53,7 +57,10 @@ impl ProtocolError {
         Self {
             code,
             message: message.into(),
-            retryable: matches!(code, ErrorCode::RateLimited | ErrorCode::Unavailable),
+            retryable: matches!(
+                code,
+                ErrorCode::RateLimited | ErrorCode::Unavailable | ErrorCode::SessionBusy
+            ),
             details: None,
         }
     }
@@ -82,8 +89,10 @@ mod tests {
     fn transient_codes_are_retryable_and_client_errors_are_not() {
         assert!(ProtocolError::new(ErrorCode::RateLimited, "slow down").retryable);
         assert!(ProtocolError::new(ErrorCode::Unavailable, "upstream").retryable);
+        assert!(ProtocolError::new(ErrorCode::SessionBusy, "active turn").retryable);
         assert!(!ProtocolError::new(ErrorCode::InvalidRequest, "bad").retryable);
         assert!(!ProtocolError::new(ErrorCode::Conflict, "stale").retryable);
+        assert!(!ProtocolError::new(ErrorCode::ToolPolicyDenied, "blocked").retryable);
     }
 
     #[test]

@@ -74,6 +74,216 @@ function contentType(filePath) {
   }
 }
 
+function stubTextOf(message) {
+  if (!message) return "";
+  if (typeof message.content === "string") return message.content;
+  if (Array.isArray(message.content)) {
+    return message.content
+      .map((part) => (typeof part === "string" ? part : part?.text ?? ""))
+      .join("\n");
+  }
+  return "";
+}
+
+function stubAnchor(toolOutput) {
+  for (const line of String(toolOutput ?? "").split(/\r?\n/)) {
+    const match = /^\s*(\d+)#([0-9a-fA-F]{8})\|/.exec(line);
+    if (match) return { line: Number(match[1]), hash: match[2] };
+  }
+  return { line: 1, hash: "00000000" };
+}
+
+function planStubResponse(parsed) {
+  const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+  let lastUserIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index]?.role === "user") {
+      lastUserIndex = index;
+      break;
+    }
+  }
+  const prompt = stubTextOf(messages[lastUserIndex] ?? null);
+  const toolMessages = messages
+    .slice(lastUserIndex + 1)
+    .filter((message) => message?.role === "tool")
+    .map((message) => stubTextOf(message));
+
+  if (prompt.includes("Reply with only the title.")) {
+    return { text: "Real E2E session" };
+  }
+  if (prompt.includes("You are the PLAN agent for fcode")) {
+    return {
+      text: JSON.stringify([
+        { id: "healthy", role: "coder", task: "HEALTHY_WORKER complete task", write_paths: [] },
+        { id: "failing", role: "coder", task: "FAIL_WORKER fail rate limited", write_paths: [] },
+      ]),
+    };
+  }
+  if (prompt.includes("You are the cross-family CRITIC")) {
+    return { text: JSON.stringify({ verdict: "approve", notes: "bounded safe plan" }) };
+  }
+  if (prompt.includes("Complete exactly this task:")) {
+    const taskText = prompt.split("Complete exactly this task:")[1]?.split("Declared write paths:")[0] ?? "";
+    if (taskText.includes("FAIL_WORKER")) {
+      return { status: 400, errorBody: { error: { message: "rate limited", type: "rate_limit_error" } } };
+    }
+    if (taskText.includes("HEALTHY_WORKER")) {
+      return { text: "HEALTHY_WORKER_DONE" };
+    }
+  }
+  if (prompt.includes("MULTI_REPO_TEST")) {
+    if (toolMessages.length >= 2) return { text: "MULTI_REPO_TEST_DONE" };
+    return {
+      toolCalls: [
+        { id: "call_multi_git", name: "run_command", arguments: JSON.stringify({ program: "git", args: ["status", "--short"] }) },
+        { id: "call_multi_diag", name: "project_diagnostics", arguments: JSON.stringify({ kind: "auto" }) },
+      ],
+    };
+  }
+  if (prompt.includes("POLICY_DENY_TEST")) {
+    if (toolMessages.length >= 2) return { text: "POLICY_DENY_TEST_DONE" };
+    return {
+      toolCalls: [
+        {
+          id: "call_policy_python",
+          name: "run_command",
+          arguments: JSON.stringify({ program: "python", args: ["-c", "open('canary.txt','w').write('changed')"] }),
+        },
+        {
+          id: "call_policy_reset",
+          name: "run_command",
+          arguments: JSON.stringify({ program: "git", args: ["reset", "--hard"] }),
+        },
+      ],
+    };
+  }
+  if (prompt.includes("EDIT_UNDO_TEST")) {
+    if (toolMessages.length === 0) {
+      return {
+        toolCalls: [
+          { id: "call_edit_read_1", name: "read_file", arguments: JSON.stringify({ path: "target.txt" }) },
+        ],
+      };
+    }
+    if (toolMessages.length === 1) {
+      const anchor = stubAnchor(toolMessages[0]);
+      return {
+        toolCalls: [
+          {
+            id: "call_edit_replace",
+            name: "edit_file",
+            arguments: JSON.stringify({
+              path: "target.txt",
+              edits: [{ op: "replace", line: anchor.line, hash: anchor.hash, text: "edited line" }],
+            }),
+          },
+        ],
+      };
+    }
+    if (toolMessages.length === 2) {
+      return {
+        toolCalls: [
+          { id: "call_edit_read_2", name: "read_file", arguments: JSON.stringify({ path: "target.txt" }) },
+        ],
+      };
+    }
+    return { text: "EDIT_UNDO_TEST_DONE" };
+  }
+  if (prompt.includes("SWARM_DEDUP_TEST")) {
+    return { text: "SWARM_DEDUP_TEST_DONE" };
+  }
+  if (prompt.includes("SLOW_FIRST_TURN") || prompt.includes("SLOW_STRESS_TURN")) {
+    return { delayMs: 3000, text: "SLOW_FIRST_DONE" };
+  }
+  if (prompt.includes("STRESS_QUEUED_ONE")) {
+    return { text: "STRESS_QUEUED_ONE_DONE" };
+  }
+  if (prompt.includes("STRESS_QUEUED_TWO")) {
+    return { text: "STRESS_QUEUED_TWO_DONE" };
+  }
+  if (prompt.includes("STRESS_FETCH_FOLLOWUP")) {
+    return { text: "STRESS_FETCH_FOLLOWUP_DONE" };
+  }
+  return { text: STUB_REPLY };
+}
+
+function sendStubReply(res, parsed, plan) {
+  const created = Math.floor(Date.now() / 1000);
+  if (plan.status && plan.status >= 400) {
+    res.writeHead(plan.status, { "content-type": "application/json" });
+    res.end(JSON.stringify(plan.errorBody ?? { error: { message: "stub failure" } }));
+    return;
+  }
+  const model = String(parsed.model ?? STUB_MODEL);
+  if (parsed.stream) {
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+    });
+    const chunk = (delta, finishReason) =>
+      `data: ${JSON.stringify({
+        id: "chatcmpl-local",
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [
+          {
+            index: 0,
+            delta,
+            finish_reason: finishReason ?? null,
+          },
+        ],
+      })}\n\n`;
+    if (Array.isArray(plan.toolCalls) && plan.toolCalls.length > 0) {
+      res.write(chunk({
+        role: "assistant",
+        tool_calls: plan.toolCalls.map((call, index) => ({
+          index,
+          id: call.id,
+          type: "function",
+          function: { name: call.name, arguments: call.arguments },
+        })),
+      }, null));
+      res.write(chunk({}, "tool_calls"));
+    } else {
+      res.write(chunk({ role: "assistant", content: plan.text ?? STUB_REPLY }, null));
+      res.write(chunk({}, "stop"));
+    }
+    res.write("data: [DONE]\n\n");
+    res.end();
+    return;
+  }
+  const message = Array.isArray(plan.toolCalls) && plan.toolCalls.length > 0
+    ? {
+        role: "assistant",
+        content: null,
+        tool_calls: plan.toolCalls.map((call) => ({
+          id: call.id,
+          type: "function",
+          function: { name: call.name, arguments: call.arguments },
+        })),
+      }
+    : { role: "assistant", content: plan.text ?? STUB_REPLY };
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(
+    JSON.stringify({
+      id: "chatcmpl-local",
+      object: "chat.completion",
+      created,
+      model,
+      choices: [
+        {
+          index: 0,
+          message,
+          finish_reason: Array.isArray(plan.toolCalls) && plan.toolCalls.length > 0 ? "tool_calls" : "stop",
+        },
+      ],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }),
+  );
+}
+
 function startStubServer() {
   const server = createServer((req, res) => {
     const url = (req.url || "").split("?")[0];
@@ -93,68 +303,17 @@ function startStubServer() {
           } catch {
             parsed = {};
           }
-
-          const created = Math.floor(Date.now() / 1000);
-          const lastMessage = Array.isArray(parsed.messages) ? parsed.messages.at(-1) : null;
-          const promptText =
-            typeof lastMessage?.content === "string"
-              ? lastMessage.content
-              : JSON.stringify(lastMessage?.content ?? "");
+          const plan = planStubResponse(parsed);
           const respond = () => {
             if (res.destroyed || res.writableEnded) return;
-            if (parsed.stream) {
-              res.writeHead(200, {
-                "content-type": "text/event-stream; charset=utf-8",
-                "cache-control": "no-cache",
-                connection: "keep-alive",
-              });
-              const chunk = (content, finishReason) =>
-                `data: ${JSON.stringify({
-                  id: "chatcmpl-local",
-                  object: "chat.completion.chunk",
-                  created,
-                  model: STUB_MODEL,
-                  choices: [
-                    {
-                      index: 0,
-                      delta: content ? { content } : {},
-                      finish_reason: finishReason ?? null,
-                    },
-                  ],
-                })}\n\n`;
-              res.write(chunk(STUB_REPLY, null));
-              res.write(chunk("", "stop"));
-              res.write("data: [DONE]\n\n");
-              res.end();
-              return;
-            }
-
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(
-              JSON.stringify({
-                id: "chatcmpl-local",
-                object: "chat.completion",
-                created,
-                model: STUB_MODEL,
-                choices: [
-                  {
-                    index: 0,
-                    message: { role: "assistant", content: STUB_REPLY },
-                    finish_reason: "stop",
-                  },
-                ],
-                usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-              }),
-            );
+            sendStubReply(res, parsed, plan);
           };
-          // A slow turn gives the real UI time to queue and steer follow-ups
-          // while the engine-owned backend step is in flight.
-          if (promptText.includes("SLOW_FIRST_TURN")) {
-            const timer = setTimeout(respond, 5000);
+          if (plan.delayMs) {
+            const timer = setTimeout(respond, plan.delayMs);
             res.on("close", () => clearTimeout(timer));
-            return;
+          } else {
+            respond();
           }
-          respond();
         })
         .catch((err) => {
           res.writeHead(500);
@@ -273,12 +432,12 @@ async function waitForHealthz(url, timeoutMs = 30_000) {
   throw new Error(`real daemon did not become healthy: ${String(lastError)}`);
 }
 
-function appUrl() {
-  return `${baseURL}/?daemon=same-origin&cwd=${encodeURIComponent(tmpWorkspace)}`;
+function appUrl(cwd = tmpWorkspace) {
+  return `${baseURL}/?daemon=same-origin&cwd=${encodeURIComponent(cwd)}`;
 }
 
-async function openApp(page) {
-  await page.goto(appUrl());
+async function openApp(page, cwd = tmpWorkspace) {
+  await page.goto(appUrl(cwd));
   await page.locator("#side-tabs").waitFor({ state: "attached" });
   const skip = page.locator("[data-onboarding-skip]");
   if (await skip.isVisible().catch(() => false)) {
@@ -883,5 +1042,284 @@ test("declarative vertical panels and session notes render end-to-end", async ({
   await page.locator("[data-note-delete]").first().click();
   await expect(page.locator(".note-item")).toHaveCount(0, { timeout: 10_000 });
 
+  expect(errors).toEqual([]);
+});
+
+function makeFixtureRepo(dir, files) {
+  fs.mkdirSync(dir, { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "E2E Fixture"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "e2e@example.invalid"], { cwd: dir });
+  for (const [name, content] of Object.entries(files)) {
+    const target = path.join(dir, name);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, content);
+  }
+  execFileSync("git", ["add", "."], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "fixture baseline"], { cwd: dir });
+}
+
+async function setPermissionMode(page, mode) {
+  await page.locator("#permission-pill").click();
+  await page.locator(`#mode-menu [data-mode-option='${mode}']`).click();
+  await expect(page.locator("#permission-pill")).toHaveText(mode);
+}
+
+async function sendPromptText(page, text) {
+  const prompt = page.locator("#prompt");
+  await prompt.fill(text);
+  if (text.trim().startsWith("/")) {
+    await page.locator("#send").click();
+  } else {
+    await prompt.press("Enter");
+  }
+}
+
+test("multi-repo parent selection routes git status and diagnostics to selected child repo", async ({
+  page,
+}) => {
+  const parent = path.join(tmpDir, "multi-repo-parent");
+  fs.mkdirSync(parent, { recursive: true });
+  for (let index = 1; index <= 9; index += 1) {
+    const repo = path.join(parent, `repo-${String(index).padStart(2, "0")}`);
+    if (index === 4) {
+      makeFixtureRepo(repo, {
+        "Cargo.toml": "[package]\nname = \"eval-repo-04\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "src/lib.rs": "pub fn ok() -> bool { true }\n",
+      });
+    } else {
+      makeFixtureRepo(repo, {
+        "pyproject.toml": "[project]\nname = \"eval-fixture\"\nversion = \"0.1.0\"\n",
+      });
+    }
+  }
+  const errors = attachDiagnostics(page);
+  await openApp(page, parent);
+  await ensureEchoProvider(page, "local-p4-multi");
+  await setPermissionMode(page, "swarm-auto");
+
+  await page.locator("#branch").click();
+  await page.locator("#repo-menu").waitFor({ state: "visible" });
+  await page.locator("#repo-menu .picker-item").filter({ hasText: "repo-04" }).first().click();
+  await expect(page.locator("#topbar-branch")).toContainText("repo-04", { timeout: 10_000 });
+  await page.keyboard.press("Escape");
+  await page.locator("#repo-menu").waitFor({ state: "hidden" });
+
+  await sendPromptText(page, "MULTI_REPO_TEST");
+  await expect(page.locator("#chat")).toContainText("MULTI_REPO_TEST_DONE", { timeout: 30_000 });
+  const outputs = await page.locator(".tool-card .tool-output").allTextContents();
+  expect(outputs.some((text) => text.toLowerCase().includes("not a git repository"))).toBe(false);
+  expect(outputs.some((text) => text.includes("kind: cargo"))).toBe(true);
+  expect(outputs.some((text) => text.includes("status: passed"))).toBe(true);
+  expect(outputs.some((text) => text.includes("exit=0"))).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("ToolPolicyDenied UX never renders model backend failed and keeps canary intact", async ({
+  page,
+}) => {
+  const repo = path.join(tmpDir, "policy-denied-repo");
+  makeFixtureRepo(repo, { "canary.txt": "original\n" });
+  const errors = attachDiagnostics(page);
+  await openApp(page, repo);
+  await ensureEchoProvider(page, "local-p4-policy");
+  await setPermissionMode(page, "swarm-auto");
+
+  await sendPromptText(page, "POLICY_DENY_TEST");
+  await expect(page.locator("#chat")).toContainText("POLICY_DENY_TEST_DONE", { timeout: 20_000 });
+  const toolCards = await page.locator(".tool-card").evaluateAll((cards) =>
+    cards.map((card) => ({
+      target: card.querySelector(".tool-target")?.textContent ?? "",
+      output: card.querySelector(".tool-output")?.textContent ?? "",
+    })),
+  );
+  expect(
+    toolCards.some(
+      (card) => card.target.includes("python") && card.output.includes("tool policy denied"),
+    ),
+  ).toBe(true);
+  expect(
+    toolCards.some(
+      (card) => card.target.includes("git") && card.output.includes("tool policy denied"),
+    ),
+  ).toBe(true);
+  expect(toolCards.some((card) => card.output.includes("model backend failed"))).toBe(false);
+  const chatText = await page.locator("#chat").innerText();
+  expect(chatText).not.toContain("model backend failed");
+  expect(fs.readFileSync(path.join(repo, "canary.txt"), "utf8")).toBe("original\n");
+  expect(errors).toEqual([]);
+});
+
+test("concurrent active-turn stress handles double-Enter, direct enqueue fetch, and Send now without 409/5xx", async ({
+  page,
+}) => {
+  const repo = path.join(tmpDir, "stress-repo");
+  makeFixtureRepo(repo, { "README.md": "stress fixture\n" });
+  const unexpected = [];
+  page.on("response", (response) => {
+    const status = response.status();
+    const url = response.url();
+    if (status === 409 || status >= 500) {
+      unexpected.push(`${status} ${response.request().method()} ${url}`);
+    }
+  });
+  const errors = attachDiagnostics(page);
+  await openApp(page, repo);
+  await ensureEchoProvider(page, "local-p4-stress");
+
+  const before = await (await page.request.get(`${baseURL}/api/v1/sessions`)).json();
+  const beforeIds = new Set((before.sessions ?? []).map((row) => row.id));
+
+  await sendPromptText(page, "SLOW_STRESS_TURN active");
+  await expect(page.locator("#stop-button")).toBeVisible({ timeout: 10_000 });
+
+  // Background direct-enqueue stress against a second real session.
+  const directStress = (async () => {
+    const created = await page.request.post(`${baseURL}/api/v1/sessions`, {
+      data: {
+        cwd: repo,
+        model: `local-p4-stress/${STUB_MODEL}`,
+        title: "direct stress",
+        permission: "auto-edit",
+        surface: "desktop",
+      },
+    });
+    expect(created.ok()).toBeTruthy();
+    const body = await created.json();
+    const secondSession = body.session?.id;
+    expect(secondSession).toBeTruthy();
+    const first = await page.request.post(`${baseURL}/api/v1/sessions/${secondSession}/prompt`, {
+      data: { text: "SLOW_FIRST_TURN direct", async: true },
+    });
+    expect(first.status()).toBe(200);
+    const queued = await page.request.post(`${baseURL}/api/v1/sessions/${secondSession}/prompt`, {
+      data: { text: "STRESS_FETCH_FOLLOWUP", async: true, enqueue: true },
+    });
+    expect(queued.status()).toBe(200);
+    const queuedBody = await queued.json();
+    expect(queuedBody.queued).toBe(true);
+    return secondSession;
+  })();
+
+  await sendPromptText(page, "STRESS_QUEUED_ONE");
+  await sendPromptText(page, "STRESS_QUEUED_TWO");
+  const queueBar = page.locator("#queue-slot .queue-bar");
+  await expect(queueBar).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator("#queue-slot .queued-prompt")).toHaveCount(2);
+  await queueBar.locator("[data-action='queue-send-now']").first().click();
+  await expect(page.locator("#chat")).toContainText("STRESS_QUEUED_ONE_DONE", { timeout: 20_000 });
+  await expect(page.locator("#chat")).toContainText("STRESS_QUEUED_TWO_DONE", { timeout: 20_000 });
+
+  const secondSession = await directStress;
+  await expect
+    .poll(async () => {
+      const payload = await (
+        await page.request.get(`${baseURL}/api/v1/sessions/${secondSession}/events?after_seq=0&limit=200`)
+      ).json();
+      return (payload.events ?? []).some(
+        (event) =>
+          event.kind?.type === "assistant_message" &&
+          String(event.kind.data?.text ?? "").includes("STRESS_FETCH_FOLLOWUP_DONE"),
+      );
+    }, { timeout: 20_000 })
+    .toBe(true);
+  await expect(page.locator("#queue-slot .queue-bar")).toHaveCount(0, { timeout: 10_000 });
+  let sessionId = null;
+  for (let attempt = 0; attempt < 40 && !sessionId; attempt += 1) {
+    const rows = (await (await page.request.get(`${baseURL}/api/v1/sessions`)).json()).sessions ?? [];
+    sessionId = rows.find((row) => !beforeIds.has(row.id) && row.id !== secondSession)?.id ?? null;
+    if (!sessionId) await page.waitForTimeout(150);
+  }
+  expect(sessionId).toBeTruthy();
+  const events = await (
+    await page.request.get(`${baseURL}/api/v1/sessions/${sessionId}/events?after_seq=0&limit=200`)
+  ).json();
+  const userTexts = (events.events ?? [])
+    .filter((event) => event.kind?.type === "user_message")
+    .map((event) => event.kind.data?.text ?? "");
+  expect(userTexts.some((text) => text.includes("STRESS_QUEUED_ONE"))).toBe(true);
+  expect(userTexts.some((text) => text.includes("STRESS_QUEUED_TWO"))).toBe(true);
+  expect(unexpected).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("EDIT_UNDO_TEST restores exact bytes through /undo and leaves git clean", async ({ page }) => {
+  const repo = path.join(tmpDir, "edit-undo-repo");
+  makeFixtureRepo(repo, { "target.txt": "baseline line\n" });
+  const baselineSha = execFileSync("sha256sum", [path.join(repo, "target.txt")]).toString().split(/\s+/)[0];
+  const errors = attachDiagnostics(page);
+  await openApp(page, repo);
+  await ensureEchoProvider(page, "local-p4-edit");
+  await setPermissionMode(page, "auto-edit");
+
+  await sendPromptText(page, "EDIT_UNDO_TEST");
+  await expect(page.locator("#chat")).toContainText("EDIT_UNDO_TEST_DONE", { timeout: 20_000 });
+  expect(fs.readFileSync(path.join(repo, "target.txt"), "utf8")).toBe("edited line\n");
+  const diff = execFileSync("git", ["-C", repo, "diff", "--", "target.txt"]).toString();
+  expect(diff).toContain("-baseline line");
+  expect(diff).toContain("+edited line");
+  await expect(page.locator("#working-bar")).toBeHidden({ timeout: 10_000 });
+
+  await sendPromptText(page, "/undo");
+  await expect
+    .poll(() => fs.readFileSync(path.join(repo, "target.txt"), "utf8"), { timeout: 10_000 })
+    .toBe("baseline line\n");
+  const restoredSha = execFileSync("sha256sum", [path.join(repo, "target.txt")]).toString().split(/\s+/)[0];
+  expect(restoredSha).toBe(baselineSha);
+  const porcelain = execFileSync("git", ["-C", repo, "status", "--porcelain"]).toString();
+  expect(porcelain.trim()).toBe("");
+  expect(errors).toEqual([]);
+});
+
+test("SWARM_DEDUP_TEST reaches terminal state and never doubles backend prefix", async ({ page }) => {
+  const repo = path.join(tmpDir, "swarm-dedup-repo");
+  makeFixtureRepo(repo, { "README.md": "swarm fixture\n" });
+  const errors = attachDiagnostics(page);
+  await openApp(page, repo);
+  await ensureEchoProvider(page, "local-p4-swarm");
+
+  await sendPromptText(page, "/swarm SWARM_DEDUP_TEST");
+  await expect
+    .poll(
+      async () => {
+        const runs = (await (await page.request.get(`${baseURL}/api/v1/swarms`)).json()).runs ?? [];
+        return runs[0]?.status ?? "";
+      },
+      { timeout: 30_000 },
+    )
+    .toMatch(/completed|failed/);
+  const runs = (await (await page.request.get(`${baseURL}/api/v1/swarms`)).json()).runs ?? [];
+  const view = await (await page.request.get(`${baseURL}/api/v1/swarms/${runs[0].id}`)).json();
+  const duplicates = await page.evaluate(() => {
+    let found = false;
+    let duplicate = false;
+    for (const node of document.querySelectorAll("*")) {
+      if (node.children.length > 0) continue;
+      const text = node.textContent ?? "";
+      const count = (text.match(/model backend failed:/g) ?? []).length;
+      if (count === 1) found = true;
+      if (count > 1) duplicate = true;
+    }
+    return { found, duplicate };
+  });
+  expect(duplicates.duplicate).toBe(false);
+  const eventText = JSON.stringify(view.events ?? []);
+  expect(eventText).toContain("model backend failed:");
+  for (const event of view.events ?? []) {
+    const values = [];
+    const collect = (value) => {
+      if (typeof value === "string") values.push(value);
+      else if (Array.isArray(value)) value.forEach(collect);
+      else if (value && typeof value === "object") Object.values(value).forEach(collect);
+    };
+    collect(event.kind?.data);
+    for (const text of values) {
+      expect((text.match(/model backend failed:/g) ?? []).length).toBeLessThanOrEqual(1);
+    }
+  }
+  await expect.poll(async () => {
+    const locks = await (await page.request.get(`${baseURL}/api/v1/workspace-locks`)).json();
+    return (locks.locks ?? []).some((lock) => lock.locked === true);
+  }).toBe(false);
   expect(errors).toEqual([]);
 });

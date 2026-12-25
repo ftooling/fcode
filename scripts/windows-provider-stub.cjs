@@ -38,6 +38,14 @@ function imageCount(message) {
   ).length;
 }
 
+function parseAnchor(toolOutput) {
+  for (const line of String(toolOutput ?? "").split(/\r?\n/)) {
+    const match = /^\s*(\d+)#([0-9a-fA-F]{8})\|/.exec(line);
+    if (match) return { line: Number(match[1]), hash: match[2] };
+  }
+  return { line: 1, hash: "00000000" };
+}
+
 function planResponse(parsed) {
   const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
   let lastUserIndex = -1;
@@ -55,6 +63,69 @@ function planResponse(parsed) {
 
   if (prompt.includes("Reply with only the title.")) {
     return { text: "WSL fixture verification" };
+  }
+  if (prompt.includes("You are the PLAN agent for fcode")) {
+    return {
+      text: JSON.stringify([
+        { id: "healthy", role: "coder", task: "HEALTHY_WORKER complete task", write_paths: [] },
+        { id: "failing", role: "coder", task: "FAIL_WORKER fail rate limited", write_paths: [] },
+      ]),
+    };
+  }
+  if (prompt.includes("You are the cross-family CRITIC")) {
+    return { text: JSON.stringify({ verdict: "approve", notes: "bounded safe plan" }) };
+  }
+  if (prompt.includes("Complete exactly this task:")) {
+    const taskText = prompt.split("Complete exactly this task:")[1]?.split("Declared write paths:")[0] ?? "";
+    if (taskText.includes("FAIL_WORKER")) {
+      return { failStatus: 400, errorBody: { error: { message: "rate limited", type: "rate_limit_error" } } };
+    }
+    if (taskText.includes("HEALTHY_WORKER")) {
+      return { text: "HEALTHY_WORKER_DONE" };
+    }
+  }
+  if (prompt.includes("MULTI_REPO_TEST")) {
+    if (toolMessages.length >= 2) return { text: "MULTI_REPO_TEST_DONE" };
+    return {
+      toolCalls: [
+        { id: "call_multi_git", name: "run_command", arguments: JSON.stringify({ program: "git", args: ["status", "--short"] }) },
+        { id: "call_multi_diag", name: "project_diagnostics", arguments: JSON.stringify({ kind: "auto" }) },
+      ],
+    };
+  }
+  if (prompt.includes("POLICY_DENY_TEST")) {
+    if (toolMessages.length >= 2) return { text: "POLICY_DENY_TEST_DONE" };
+    return {
+      toolCalls: [
+        { id: "call_policy_python", name: "run_command", arguments: JSON.stringify({ program: "python", args: ["-c", "print('denied')"] }) },
+        { id: "call_policy_reset", name: "run_command", arguments: JSON.stringify({ program: "git", args: ["reset", "--hard"] }) },
+      ],
+    };
+  }
+  if (prompt.includes("EDIT_UNDO_TEST")) {
+    if (toolMessages.length === 0) {
+      return { toolCalls: [{ id: "call_edit_read_1", name: "read_file", arguments: JSON.stringify({ path: "target.txt" }) }] };
+    }
+    if (toolMessages.length === 1) {
+      const anchor = parseAnchor(textOf(toolMessages[0]));
+      return {
+        toolCalls: [{
+          id: "call_edit_replace",
+          name: "edit_file",
+          arguments: JSON.stringify({
+            path: "target.txt",
+            edits: [{ op: "replace", line: anchor.line, hash: anchor.hash, text: "edited line" }],
+          }),
+        }],
+      };
+    }
+    if (toolMessages.length === 2) {
+      return { toolCalls: [{ id: "call_edit_read_2", name: "read_file", arguments: JSON.stringify({ path: "target.txt" }) }] };
+    }
+    return { text: "EDIT_UNDO_TEST_DONE" };
+  }
+  if (prompt.includes("SWARM_DEDUP_TEST")) {
+    return { text: "SWARM_DEDUP_TEST_DONE" };
   }
   if (prompt.includes("SLOW_FIRST_TURN")) {
     return { delayMs: 3500, text: "SLOW_FIRST_DONE" };
@@ -188,6 +259,11 @@ const server = createServer((req, res) => {
           parsed = {};
         }
         const plan = planResponse(parsed);
+        if (plan.failStatus) {
+          res.writeHead(plan.failStatus, { "content-type": "application/json" });
+          res.end(JSON.stringify(plan.errorBody ?? { error: { message: "stub failure" } }));
+          return;
+        }
         const respond = () => {
           if (parsed.stream) sendSse(res, plan);
           else sendJson(res, plan);

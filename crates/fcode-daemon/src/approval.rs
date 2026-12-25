@@ -243,6 +243,14 @@ impl ApprovalGate for DaemonApprovalGate {
     fn withdraw(&self, session_id: SessionId, approval_id: ApprovalId) {
         self.broker.withdraw(session_id, approval_id);
     }
+
+    fn approved_for_session(&self, session_id: SessionId) -> bool {
+        // Interactive session approval only applies while the session is still
+        // in ask mode. Switching to swarm-auto must not inherit the Python
+        // interpreter exception or bypass the operator allowlist.
+        self.permissions.mode(session_id) == PermissionMode::Ask
+            && self.broker.session_allowed(session_id)
+    }
 }
 
 /// Parse a wire decision string.

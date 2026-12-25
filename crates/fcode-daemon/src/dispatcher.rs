@@ -25,10 +25,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
+use crate::active_repo::ActiveRepoRegistry;
 use crate::checkpoints::CheckpointStore;
 use crate::environments::{self, DEFAULT_ENVIRONMENT_ID, EnvironmentRegistry};
 use crate::mcp_session::McpSessionRegistry;
-use crate::permission::PermissionRegistry;
+use crate::permission::{PermissionMode, PermissionRegistry};
 use crate::read_only::ReadOnlyRegistry;
 use crate::workspace_lock::WorkspaceLockRegistry;
 
@@ -48,6 +49,7 @@ pub struct WorkspaceDispatcher {
     environments: Option<Arc<EnvironmentRegistry>>,
     mcp: Option<Arc<McpSessionRegistry>>,
     workspace_locks: Option<Arc<WorkspaceLockRegistry>>,
+    active_repos: Option<Arc<ActiveRepoRegistry>>,
 }
 
 impl Default for WorkspaceDispatcher {
@@ -77,6 +79,7 @@ impl WorkspaceDispatcher {
             environments: None,
             mcp: None,
             workspace_locks: None,
+            active_repos: None,
         }
     }
 
@@ -106,6 +109,13 @@ impl WorkspaceDispatcher {
     #[must_use]
     pub fn with_workspace_locks(mut self, locks: Arc<WorkspaceLockRegistry>) -> Self {
         self.workspace_locks = Some(locks);
+        self
+    }
+
+    /// Attach the per-session active repository registry.
+    #[must_use]
+    pub fn with_active_repos(mut self, repos: Arc<ActiveRepoRegistry>) -> Self {
+        self.active_repos = Some(repos);
         self
     }
 
@@ -141,6 +151,32 @@ impl WorkspaceDispatcher {
         Policy::new(workspace)
             .map(|policy| policy.with_shell(self.allow_shell))
             .map_err(tools_error)
+    }
+
+    fn resolve_active_repo(
+        env_id: &str,
+        workspace: &Path,
+        selected: &str,
+    ) -> Result<PathBuf, CoreError> {
+        if env_id == DEFAULT_ENVIRONMENT_ID {
+            let root = dunce::canonicalize(workspace).map_err(|error| {
+                CoreError::Workspace(format!("workspace canonicalize: {error}"))
+            })?;
+            let selected = dunce::canonicalize(selected).map_err(|error| {
+                CoreError::Workspace(format!("active repository canonicalize: {error}"))
+            })?;
+            if selected != root && !selected.starts_with(&root) {
+                return Err(CoreError::Workspace(format!(
+                    "active repository `{}` escapes workspace root `{}`",
+                    selected.display(),
+                    root.display()
+                )));
+            }
+            return Ok(selected);
+        }
+        let root = remote_posix_cwd(env_id, workspace);
+        let resolved = resolve_remote_under_root(&root, selected, env_id)?;
+        Ok(PathBuf::from(resolved))
     }
 
     fn authorize(policy: &Policy, path: &str, access: Access) -> Result<PathBuf, CoreError> {
@@ -644,7 +680,7 @@ impl WorkspaceDispatcher {
         let borrowed = command_args.iter().map(String::as_str).collect::<Vec<_>>();
         checked
             .authorize_command("git", &borrowed)
-            .map_err(tools_error)?;
+            .map_err(|error| tools_error_for(error, "git_read", Some("git"), None))?;
         let mut argv = vec![
             "-c".to_string(),
             "core.fsmonitor=false".to_string(),
@@ -719,11 +755,15 @@ impl WorkspaceDispatcher {
         arguments: &Value,
         session: SessionId,
         cwd: &Path,
+        approved: bool,
+        mode: Option<&str>,
     ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
         struct Args {
             #[serde(default = "auto_kind")]
             kind: String,
+            #[serde(default)]
+            path: Option<String>,
         }
         fn auto_kind() -> String {
             "auto".to_string()
@@ -731,49 +771,128 @@ impl WorkspaceDispatcher {
         let args: Args = parse(arguments)?;
         let env_id = self.environment_for(session);
         let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
-        let kind = if args.kind == "auto" {
+        let explicit_path = args
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        let target = match explicit_path {
+            Some(path) => {
+                if is_remote {
+                    let root = remote_posix_cwd(&env_id, cwd);
+                    PathBuf::from(resolve_remote_under_root(&root, path, &env_id)?)
+                } else {
+                    Self::authorize(policy, path, Access::Read)?
+                }
+            }
+            None => policy.root().to_path_buf(),
+        };
+        if !is_remote && !target.is_dir() {
+            return Err(CoreError::InvalidRequest(format!(
+                "diagnostics path is not a directory: {}",
+                target.display()
+            )));
+        }
+        let (kind, effective_target) = if args.kind == "auto" {
             if is_remote {
-                let root = PathBuf::from(remote_posix_cwd(&env_id, cwd));
-                let output = remote_stdout(
-                    &env_id,
-                    &root,
-                    "for f in Cargo.toml package.json pyproject.toml pytest.ini go.mod; do [ -f \"$f\" ] && echo \"$f\" && break; done",
-                )
-                .await
-                .map_err(remote_output_error)?;
-                match output.trim() {
-                    "Cargo.toml" => "cargo".to_string(),
-                    "package.json" => "npm".to_string(),
-                    "pyproject.toml" | "pytest.ini" => "pytest".to_string(),
-                    "go.mod" => "go".to_string(),
-                    _ => {
+                let root = remote_posix_cwd(&env_id, cwd);
+                let target_text = target.display().to_string();
+                let target_remote = if target_text.trim().is_empty() {
+                    root.clone()
+                } else if target_text.starts_with('/') {
+                    target_text
+                } else {
+                    resolve_remote_under_root(&root, &target_text, &env_id)?
+                };
+                let script = format!(
+                    "cd {} || exit 1; for f in Cargo.toml package.json pyproject.toml pytest.ini go.mod; do [ -f \"$f\" ] && echo \"$f\" && exit 0; done; find . -maxdepth 2 -type d \\( -name .git -o -name node_modules -o -name target \\) -prune -o -type f \\( -name Cargo.toml -o -name package.json -o -name pyproject.toml -o -name pytest.ini -o -name go.mod \\) -print 2>/dev/null | sort | head -17",
+                    environments::shell_quote(&target_remote)
+                );
+                let output = remote_stdout(&env_id, &PathBuf::from(&root), &script)
+                    .await
+                    .map_err(remote_output_error)?;
+                let lines: Vec<&str> = output
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                match lines.as_slice() {
+                    [] => {
                         return Err(CoreError::InvalidRequest(
-                            "cannot detect a project: no Cargo.toml, package.json, pyproject.toml, \
-                             pytest.ini, or go.mod in the workspace root"
-                                .to_string(),
+                            "cannot detect a project: no Cargo.toml, package.json, pyproject.toml, pytest.ini, or go.mod in the workspace root or bounded child repos".to_string(),
                         ));
+                    }
+                    [single] if manifest_kind_name(single).is_some() => {
+                        let kind = manifest_kind_name(single).unwrap_or("cargo").to_string();
+                        (kind, PathBuf::from(target_remote))
+                    }
+                    many => {
+                        if let [single] = many
+                            && let Some(manifest) = single.rsplit('/').next()
+                            && let Some(kind) = manifest_kind_name(manifest)
+                        {
+                            let dir = single.rsplit_once('/').map_or(".", |(dir, _)| dir);
+                            let joined = resolve_remote_under_root(&target_remote, dir, &env_id)?;
+                            (kind.to_string(), PathBuf::from(joined))
+                        } else {
+                            let mut summary = format!("kind: multi-repo\nrepos: {}\n", many.len());
+                            for entry in many {
+                                let manifest = entry.rsplit('/').next().unwrap_or(entry);
+                                let kind = manifest_kind_name(manifest).unwrap_or("unknown");
+                                summary.push_str(&format!("- {entry}: {kind} ({manifest})\n"));
+                            }
+                            summary.push_str("status: detected");
+                            return Ok(bounded(summary));
+                        }
                     }
                 }
             } else {
-                let root = policy.root();
-                if root.join("Cargo.toml").exists() {
-                    "cargo".to_string()
-                } else if root.join("package.json").exists() {
-                    "npm".to_string()
-                } else if root.join("pyproject.toml").exists() || root.join("pytest.ini").exists() {
-                    "pytest".to_string()
-                } else if root.join("go.mod").exists() {
-                    "go".to_string()
+                let root = target.clone();
+                if let Some(kind) = manifest_kind_name(&local_manifest(&root)) {
+                    (kind.to_string(), root)
                 } else {
-                    return Err(CoreError::InvalidRequest(
-                        "cannot detect a project: no Cargo.toml, package.json, pyproject.toml, \
-                         pytest.ini, or go.mod in the workspace root"
-                            .to_string(),
-                    ));
+                    let projects = discover_child_projects(&root, 2, 16);
+                    match projects.as_slice() {
+                        [] => {
+                            return Err(CoreError::InvalidRequest(
+                                "cannot detect a project: no Cargo.toml, package.json, pyproject.toml, pytest.ini, or go.mod in the workspace root or bounded child repos"
+                                    .to_string(),
+                            ));
+                        }
+                        [single] => {
+                            let _ = single;
+                            (single.kind.clone(), single.path.clone())
+                        }
+                        many => {
+                            let mut summary = format!("kind: multi-repo\nrepos: {}\n", many.len());
+                            for project in many {
+                                summary.push_str(&format!(
+                                    "- {}: {} ({})\n",
+                                    project.relative, project.kind, project.manifest
+                                ));
+                            }
+                            summary.push_str("status: detected");
+                            return Ok(bounded(summary));
+                        }
+                    }
                 }
             }
         } else {
-            args.kind
+            (args.kind.clone(), target.clone())
+        };
+        let command_cwd = if is_remote {
+            let root = PathBuf::from(remote_posix_cwd(&env_id, cwd));
+            effective_target
+                .strip_prefix(&root)
+                .ok()
+                .filter(|relative| !relative.as_os_str().is_empty())
+                .map(|relative| relative.display().to_string())
+        } else {
+            effective_target
+                .strip_prefix(policy.root())
+                .ok()
+                .filter(|relative| !relative.as_os_str().is_empty())
+                .map(|relative| relative.display().to_string())
         };
         let (program, command_args) = match kind.as_str() {
             "cargo" => (
@@ -795,16 +914,18 @@ impl WorkspaceDispatcher {
             }
         };
         let started = std::time::Instant::now();
+        let mut command_json = serde_json::json!({
+            "program": program,
+            "args": &command_args,
+        });
+        if let Some(relative) = command_cwd.as_deref()
+            && relative != "."
+            && !relative.is_empty()
+        {
+            command_json["cwd"] = serde_json::Value::String(relative.replace('\\', "/"));
+        }
         let result = self
-            .run_command(
-                policy,
-                &serde_json::json!({
-                    "program": program,
-                    "args": &command_args,
-                }),
-                session,
-                cwd,
-            )
+            .run_command(policy, &command_json, session, cwd, approved, mode)
             .await;
         let elapsed_ms = started.elapsed().as_millis();
         match result {
@@ -832,6 +953,8 @@ impl WorkspaceDispatcher {
         arguments: &Value,
         session: SessionId,
         session_cwd: &Path,
+        approved: bool,
+        mode: Option<&str>,
     ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
         struct Args {
@@ -843,16 +966,23 @@ impl WorkspaceDispatcher {
         }
         let args: Args = parse(arguments)?;
         if !self.allow_shell {
-            return Err(CoreError::InvalidRequest(
-                "shell execution is disabled by policy".to_string(),
+            return Err(policy_denial(
+                "run_command",
+                Some(&args.program),
+                mode,
+                "shell execution is disabled by FCODE_DENY_SHELL",
             ));
         }
-        let borrowed = args.args.iter().map(String::as_str).collect::<Vec<_>>();
-        policy
-            .authorize_command(&args.program, &borrowed)
-            .map_err(tools_error)?;
         let env_id = self.environment_for(session);
         let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
+        // Human approval may only admit the Python interpreter exception in
+        // ask mode on the local OS-sandboxed executor. Remote WSL/SSH sessions
+        // use remote_command without that sandbox, so deny the exception there.
+        let approved = approved && mode == Some("ask") && !is_remote;
+        let borrowed = args.args.iter().map(String::as_str).collect::<Vec<_>>();
+        policy
+            .authorize_command_with_approval(&args.program, &borrowed, approved)
+            .map_err(|error| tools_error_for(error, "run_command", Some(&args.program), mode))?;
         let cwd = if is_remote {
             let root = remote_posix_cwd(&env_id, session_cwd);
             match args.cwd {
@@ -922,13 +1052,21 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     | "git_log"
             )
         {
-            return Err(CoreError::InvalidRequest(format!(
-                "tool `{}` is denied: this swarm role is read-only",
-                invocation.tool
-            )));
+            return Err(policy_denial(
+                &invocation.tool,
+                invocation.arguments.get("program").and_then(Value::as_str),
+                None,
+                format!(
+                    "tool `{}` is denied: this swarm role is read-only",
+                    invocation.tool
+                ),
+            ));
         }
-        if let Some(registry) = &self.permission {
-            let mode = registry.mode(invocation.session_id);
+        let mode = self
+            .permission
+            .as_ref()
+            .map(|registry| registry.mode(invocation.session_id));
+        if let Some(mode) = mode {
             let read_tool = matches!(
                 invocation.tool.as_str(),
                 "read_file"
@@ -942,11 +1080,16 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     | "git_log"
             );
             if mode.is_read_only() && !read_tool {
-                return Err(CoreError::InvalidRequest(format!(
-                    "tool `{}` is denied in {} mode; switch to auto-edit to allow mutations",
-                    invocation.tool,
-                    mode.as_str()
-                )));
+                return Err(policy_denial(
+                    &invocation.tool,
+                    invocation.arguments.get("program").and_then(Value::as_str),
+                    Some(mode.as_str()),
+                    format!(
+                        "tool `{}` is denied in {} mode; switch to auto-edit to allow mutations",
+                        invocation.tool,
+                        mode.as_str()
+                    ),
+                ));
             }
             if !mode.allows_shell()
                 && matches!(
@@ -954,11 +1097,16 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     "run_command" | "project_diagnostics"
                 )
             {
-                return Err(CoreError::InvalidRequest(format!(
-                    "tool `{}` is denied in {} mode; switch to swarm-auto to allow shell execution",
-                    invocation.tool,
-                    mode.as_str()
-                )));
+                return Err(policy_denial(
+                    &invocation.tool,
+                    invocation.arguments.get("program").and_then(Value::as_str),
+                    Some(mode.as_str()),
+                    format!(
+                        "tool `{}` is denied in {} mode; switch to swarm-auto to allow shell execution or ask for approved execution",
+                        invocation.tool,
+                        mode.as_str()
+                    ),
+                ));
             }
         }
         let mut plugin_note: Option<String> = None;
@@ -970,10 +1118,15 @@ impl ToolDispatcher for WorkspaceDispatcher {
             match decision {
                 MiddlewareDecision::Allow => {}
                 MiddlewareDecision::Deny { plugin, reason } => {
-                    return Err(CoreError::InvalidRequest(format!(
-                        "tool `{}` blocked by plugin `{plugin}`: {reason}",
-                        invocation.tool
-                    )));
+                    return Err(policy_denial(
+                        &invocation.tool,
+                        invocation.arguments.get("program").and_then(Value::as_str),
+                        mode.map(|mode| mode.as_str()),
+                        format!(
+                            "tool `{}` blocked by plugin `{plugin}`: {reason}",
+                            invocation.tool
+                        ),
+                    ));
                 }
                 MiddlewareDecision::Annotate { plugin, note } => {
                     plugin_note = Some(format!("[plugin:{plugin}] {note}"));
@@ -981,8 +1134,20 @@ impl ToolDispatcher for WorkspaceDispatcher {
             }
         }
         let env_id = self.environment_for(invocation.session_id);
+        // Multi-repo workspaces keep one session identity but route tool
+        // execution to the active selected child repository when present.
+        // Revalidate the stored selection against the session workspace on
+        // every dispatch so a symlink swap cannot escape the original root.
+        let effective_cwd = match self
+            .active_repos
+            .as_ref()
+            .and_then(|repos| repos.get(invocation.session_id))
+        {
+            Some(selected) => Self::resolve_active_repo(&env_id, &invocation.cwd, &selected)?,
+            None => invocation.cwd.clone(),
+        };
         let policy = if env_id == DEFAULT_ENVIRONMENT_ID {
-            self.policy(&invocation.cwd)?
+            self.policy(&effective_cwd)?
         } else {
             self.policy(&invocation.cwd).unwrap_or_else(|_| {
                 let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -997,20 +1162,22 @@ impl ToolDispatcher for WorkspaceDispatcher {
         {
             Some(
                 locks
-                    .acquire(invocation.session_id, &invocation.cwd)
+                    .acquire(invocation.session_id, &effective_cwd)
                     .await
                     .map_err(|error| CoreError::InvalidRequest(error.to_string()))?,
             )
         } else {
             None
         };
+        let approved = invocation.approved_by_user && mode == Some(PermissionMode::Ask);
+        let mode_label = mode.map(|mode| mode.as_str());
         let result = match invocation.tool.as_str() {
             "read_file" => {
                 self.read_file(
                     &policy,
                     &invocation.arguments,
                     invocation.session_id,
-                    &invocation.cwd,
+                    &effective_cwd,
                 )
                 .await
             }
@@ -1019,7 +1186,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     &policy,
                     &invocation.arguments,
                     invocation.session_id,
-                    &invocation.cwd,
+                    &effective_cwd,
                 )
                 .await
             }
@@ -1030,7 +1197,9 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     &policy,
                     &invocation.arguments,
                     invocation.session_id,
-                    &invocation.cwd,
+                    &effective_cwd,
+                    approved,
+                    mode_label,
                 )
                 .await
             }
@@ -1041,7 +1210,9 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     &policy,
                     &invocation.arguments,
                     invocation.session_id,
-                    &invocation.cwd,
+                    &effective_cwd,
+                    approved,
+                    mode_label,
                 )
                 .await
             }
@@ -1050,7 +1221,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     &policy,
                     &invocation.arguments,
                     invocation.session_id,
-                    &invocation.cwd,
+                    &effective_cwd,
                 )
                 .await
             }
@@ -1059,7 +1230,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     &policy,
                     &invocation.arguments,
                     invocation.session_id,
-                    &invocation.cwd,
+                    &effective_cwd,
                 )
                 .await
             }
@@ -1070,7 +1241,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     &invocation.arguments,
                     "status",
                     invocation.session_id,
-                    &invocation.cwd,
+                    &effective_cwd,
                 )
                 .await
             }
@@ -1080,7 +1251,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     &invocation.arguments,
                     "diff",
                     invocation.session_id,
-                    &invocation.cwd,
+                    &effective_cwd,
                 )
                 .await
             }
@@ -1090,7 +1261,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     &invocation.arguments,
                     "log",
                     invocation.session_id,
-                    &invocation.cwd,
+                    &effective_cwd,
                 )
                 .await
             }
@@ -1158,10 +1329,40 @@ fn sandboxed_command(
         .or_else(|| {
             std::env::current_exe().ok().and_then(|exe| {
                 if exe.file_name().is_some_and(|name| name == helper_name) {
-                    Some(exe)
-                } else {
-                    exe.parent().map(|parent| parent.join(helper_name))
+                    return Some(exe);
                 }
+                // Production binaries sit next to the helper; Cargo test
+                // binaries live one directory deeper under target/<profile>/deps.
+                let parent = exe.parent()?;
+                let sibling = parent.join(helper_name);
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+                if parent.file_name().is_some_and(|name| name == "deps")
+                    && let Some(grandparent) = parent.parent()
+                {
+                    let candidate = grandparent.join(helper_name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+                #[cfg(test)]
+                if parent.file_name().is_some_and(|name| name == "out")
+                    && let Some(hash_dir) = parent.parent()
+                    && let Some(package_dir) = hash_dir.parent()
+                    && let Some(build_dir) = package_dir.parent()
+                    && build_dir.file_name().is_some_and(|name| name == "build")
+                    && let Some(profile_dir) = build_dir.parent()
+                {
+                    // Cargo 1.100+ places unit-test executables under
+                    // target/<profile>/build/<crate>/<hash>/out. Derive only
+                    // that exact profile sibling, never a general ancestor scan.
+                    let candidate = profile_dir.join(helper_name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+                None
             })
         })
         .ok_or_else(|| {
@@ -1180,6 +1381,14 @@ fn sandboxed_command(
         .arg(program)
         .args(args);
     Ok(command)
+}
+
+fn windows_plain_path(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+    }
 }
 
 fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path) {
@@ -1211,6 +1420,19 @@ fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path)
     // git config; repository-local config still applies.
     command.env("GIT_CONFIG_GLOBAL", "/dev/null");
     command.env("GIT_CONFIG_NOSYSTEM", "1");
+    if cfg!(windows) {
+        // Elevated Windows parents can create the workspace with the
+        // Administrators group as owner while the AppContainer token sees the
+        // interactive user SID. Trust only the authorized workspace root so
+        // git does not reject it as dubious ownership inside the sandbox.
+        let raw = workspace.display().to_string();
+        let plain = windows_plain_path(&raw);
+        command.env("GIT_CONFIG_COUNT", "2");
+        command.env("GIT_CONFIG_KEY_0", "safe.directory");
+        command.env("GIT_CONFIG_VALUE_0", plain.replace('\\', "/"));
+        command.env("GIT_CONFIG_KEY_1", "safe.directory");
+        command.env("GIT_CONFIG_VALUE_1", plain);
+    }
 }
 
 fn sanitize_remote_environment(command: &mut tokio::process::Command) {
@@ -1279,7 +1501,11 @@ fn is_relative_remote_path(raw: &str) -> bool {
 /// anchor at `root` instead of `/`, so the workspace root itself always
 /// resolves cleanly. Absolute paths (POSIX, `wsl://`, `ssh://`, WSL UNC, and
 /// Windows drive paths mapped to `/mnt/<drive>`) must remain inside `root`.
-fn resolve_remote_under_root(root: &str, raw: &str, env_id: &str) -> Result<String, CoreError> {
+pub(crate) fn resolve_remote_under_root(
+    root: &str,
+    raw: &str,
+    env_id: &str,
+) -> Result<String, CoreError> {
     let root_clean = if root.trim().is_empty() {
         "/".to_string()
     } else {
@@ -1699,8 +1925,178 @@ fn parse<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, CoreError> 
         .map_err(|error| CoreError::InvalidRequest(format!("invalid tool arguments: {error}")))
 }
 
+struct ChildProject {
+    path: PathBuf,
+    relative: String,
+    kind: String,
+    manifest: String,
+}
+
+fn manifest_kind_name(manifest: &str) -> Option<&'static str> {
+    match manifest.trim() {
+        "Cargo.toml" => Some("cargo"),
+        "package.json" => Some("npm"),
+        "pyproject.toml" | "pytest.ini" => Some("pytest"),
+        "go.mod" => Some("go"),
+        _ => None,
+    }
+}
+
+fn local_manifest(dir: &Path) -> String {
+    for manifest in [
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "pytest.ini",
+        "go.mod",
+    ] {
+        if dir.join(manifest).is_file() {
+            return manifest.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Discover manifests under direct and depth-2 child directories without
+/// following symlinks. Results are deterministic, canonicalized under `root`,
+/// and capped so a hostile directory tree cannot exhaust the daemon.
+fn discover_child_projects(root: &Path, max_depth: usize, max_repos: usize) -> Vec<ChildProject> {
+    const MAX_ENTRIES_PER_DIRECTORY: usize = 512;
+
+    fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if names.len() < MAX_ENTRIES_PER_DIRECTORY {
+                names.push(path);
+                if names.len() == MAX_ENTRIES_PER_DIRECTORY {
+                    names.sort();
+                }
+            } else if let Some(last) = names.last()
+                && path < *last
+            {
+                names.pop();
+                let position = names.partition_point(|existing| existing < &path);
+                names.insert(position, path);
+            }
+        }
+        if names.len() < MAX_ENTRIES_PER_DIRECTORY {
+            names.sort();
+        }
+        names
+    }
+
+    fn visit(
+        root: &Path,
+        dir: &Path,
+        depth: usize,
+        max_depth: usize,
+        max_repos: usize,
+        out: &mut Vec<ChildProject>,
+    ) {
+        if out.len() >= max_repos || depth > max_depth {
+            return;
+        }
+        for path in sorted_entries(dir) {
+            if out.len() >= max_repos {
+                break;
+            }
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if matches!(
+                name,
+                ".git" | "node_modules" | "target" | ".venv" | "dist" | "build"
+            ) {
+                continue;
+            }
+            let manifest = local_manifest(&path);
+            if !manifest.is_empty()
+                && let Some(kind) = manifest_kind_name(&manifest)
+                && let Ok(canonical) = fcode_tools::resolve_path(&path)
+                && canonical.starts_with(root)
+                && let Ok(relative) = canonical.strip_prefix(root)
+            {
+                let relative = relative.display().to_string();
+                out.push(ChildProject {
+                    path: canonical,
+                    relative,
+                    kind: kind.to_string(),
+                    manifest,
+                });
+                continue;
+            }
+            if depth < max_depth {
+                visit(root, &path, depth + 1, max_depth, max_repos, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(root, root, 1, max_depth, max_repos, &mut out);
+    out.truncate(max_repos);
+    out
+}
+
+fn policy_denial(
+    tool: &str,
+    command: Option<&str>,
+    mode: Option<&str>,
+    reason: impl Into<String>,
+) -> CoreError {
+    let mut denial = fcode_core::ToolPolicyDenied::new(tool, reason);
+    if let Some(command) = command {
+        denial = denial.with_command(command);
+    }
+    if let Some(mode) = mode {
+        denial = denial.with_mode(mode);
+    }
+    let hint = match mode {
+        Some("plan") | Some("auto-edit") => {
+            "Switch to ask or swarm-auto mode to allow shell execution."
+        }
+        Some("ask") => {
+            "Approve the request in ask mode; approved python/python3 commands run inside the OS sandbox, or set FCODE_SHELL_ALLOWLIST to allowlist the command explicitly."
+        }
+        Some("swarm-auto") => {
+            "Add the command to FCODE_SHELL_ALLOWLIST to extend the shell allowlist explicitly, or switch to ask mode for one-time approved execution where supported."
+        }
+        _ if command.is_some() => {
+            "Approve the request in ask mode or add the command to FCODE_SHELL_ALLOWLIST."
+        }
+        _ => {
+            "Review the policy boundary in docs/SECURITY_MODEL.md and adjust the permission mode or explicit allowlist."
+        }
+    };
+    CoreError::ToolPolicyDenied(denial.with_hint(hint))
+}
+
 fn tools_error(error: fcode_tools::ToolsError) -> CoreError {
-    CoreError::Backend(error.to_string())
+    match error {
+        fcode_tools::ToolsError::PolicyDenied(reason) => policy_denial("tool", None, None, reason),
+        other => CoreError::Backend(other.to_string()),
+    }
+}
+
+fn tools_error_for(
+    error: fcode_tools::ToolsError,
+    tool: &str,
+    command: Option<&str>,
+    mode: Option<&str>,
+) -> CoreError {
+    match error {
+        fcode_tools::ToolsError::PolicyDenied(reason) => policy_denial(tool, command, mode, reason),
+        other => CoreError::Backend(other.to_string()),
+    }
 }
 
 fn bounded(mut text: String) -> String {
@@ -1786,6 +2182,7 @@ message = "post reviewed"
             call_id: fcode_protocol::ToolCallId::new(),
             tool: "read_file".to_string(),
             arguments: serde_json::json!({"path": "file.txt"}),
+            approved_by_user: false,
         };
         let output = dispatcher.dispatch(invocation).await.expect("read");
         assert!(
@@ -1814,6 +2211,7 @@ message = "post reviewed"
             call_id: fcode_protocol::ToolCallId::new(),
             tool: "write_file".to_string(),
             arguments: serde_json::json!({"path": "file.txt", "content": "new"}),
+            approved_by_user: false,
         };
         let error = dispatcher.dispatch(invocation).await.expect_err("denied");
         assert!(error.to_string().contains("read-only"));
@@ -1842,6 +2240,7 @@ message = "post reviewed"
                 call_id: fcode_protocol::ToolCallId::new(),
                 tool: tool.to_string(),
                 arguments,
+                approved_by_user: false,
             };
             dispatcher.dispatch(invocation).await.expect("allowed");
         }
@@ -1862,6 +2261,7 @@ mod permission_tests {
             call_id: fcode_protocol::ToolCallId::new(),
             tool: tool.to_string(),
             arguments: serde_json::json!({"path": "file.txt", "content": "x"}),
+            approved_by_user: false,
         }
     }
 
@@ -2050,5 +2450,337 @@ mod permission_tests {
             "{}",
             ssh_args[6]
         );
+    }
+}
+
+#[cfg(test)]
+mod phase4_tests {
+    use super::*;
+    use crate::active_repo::ActiveRepoRegistry;
+    use crate::permission::{PermissionMode, PermissionRegistry};
+    use fcode_protocol::{SessionId, TurnId};
+    use std::sync::Arc;
+
+    fn invocation(cwd: &Path, session: SessionId, tool: &str, arguments: Value) -> ToolInvocation {
+        ToolInvocation {
+            session_id: session,
+            cwd: cwd.to_path_buf(),
+            turn_id: TurnId::new(),
+            call_id: fcode_protocol::ToolCallId::new(),
+            tool: tool.to_string(),
+            arguments,
+            approved_by_user: false,
+        }
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-C"])
+            .arg(dir)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    fn init_repo(dir: &Path, files: &[(&str, &str)]) {
+        std::fs::create_dir_all(dir).expect("repo dir");
+        run_git(dir, &["init", "-q"]);
+        run_git(dir, &["config", "user.name", "Fixture"]);
+        run_git(dir, &["config", "user.email", "fixture@example.invalid"]);
+        for (name, content) in files {
+            std::fs::write(dir.join(name), content).expect("fixture file");
+        }
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "baseline"]);
+    }
+
+    #[tokio::test]
+    async fn policy_denied_is_structured_and_never_backend_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = Arc::new(PermissionRegistry::new());
+        let session = SessionId::new();
+        registry.set(session, PermissionMode::SwarmAuto);
+        let dispatcher = WorkspaceDispatcher::new().with_permissions(registry);
+        let error = dispatcher
+            .dispatch(invocation(
+                dir.path(),
+                session,
+                "run_command",
+                serde_json::json!({"program": "python", "args": ["-c", "print(1)"]}),
+            ))
+            .await
+            .expect_err("python must be policy denied");
+        assert!(matches!(error, CoreError::ToolPolicyDenied(_)), "{error:?}");
+        let text = error.to_string();
+        assert!(!text.contains("model backend failed:"), "{text}");
+        assert!(text.contains("tool policy denied:"), "{text}");
+        assert!(text.contains("python"), "{text}");
+        if let CoreError::ToolPolicyDenied(denial) = error {
+            assert_eq!(denial.command.as_deref(), Some("python"));
+            assert_eq!(denial.mode.as_deref(), Some("swarm-auto"));
+            assert!(!denial.hint.is_empty());
+            assert!(denial.reason.contains("allowlist"));
+        }
+
+        let plan = Arc::new(PermissionRegistry::new());
+        let plan_session = SessionId::new();
+        plan.set(plan_session, PermissionMode::Plan);
+        let dispatcher = WorkspaceDispatcher::new().with_permissions(plan);
+        let error = dispatcher
+            .dispatch(invocation(
+                dir.path(),
+                plan_session,
+                "run_command",
+                serde_json::json!({"program": "git", "args": ["status"]}),
+            ))
+            .await
+            .expect_err("plan denies shell");
+        assert!(matches!(error, CoreError::ToolPolicyDenied(_)));
+        assert!(!error.to_string().contains("model backend failed:"));
+        assert!(error.to_string().contains("denied in plan"));
+    }
+
+    #[tokio::test]
+    async fn multi_repo_active_repo_and_parent_diagnostics_are_bounded() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let repo_a = parent.path().join("repo-a");
+        let repo_b = parent.path().join("repo-b");
+        init_repo(&repo_a, &[("pyproject.toml", "[project]\nname='a'\n")]);
+        init_repo(&repo_b, &[("pyproject.toml", "[project]\nname='b'\n")]);
+        std::fs::write(repo_a.join("only-repo-a.txt"), "a\n").expect("write");
+        std::fs::write(repo_b.join("only-repo-b.txt"), "b\n").expect("write");
+
+        let active = Arc::new(ActiveRepoRegistry::new());
+        let registry = Arc::new(PermissionRegistry::new());
+        let session = SessionId::new();
+        registry.set(session, PermissionMode::SwarmAuto);
+        let canonical_b = dunce::canonicalize(&repo_b).expect("canonical");
+        active.set(session, canonical_b.display().to_string());
+        let dispatcher = WorkspaceDispatcher::new()
+            .with_permissions(Arc::clone(&registry))
+            .with_active_repos(Arc::clone(&active));
+
+        let status = dispatcher
+            .dispatch(invocation(
+                parent.path(),
+                session,
+                "git_status",
+                serde_json::json!({}),
+            ))
+            .await
+            .expect("git status in active repo");
+        assert!(status.contains("only-repo-b.txt"), "{status}");
+        assert!(!status.contains("only-repo-a.txt"), "{status}");
+
+        // Shell command also inherits the active child repo cwd.
+        let shell = dispatcher
+            .dispatch(invocation(
+                parent.path(),
+                session,
+                "run_command",
+                serde_json::json!({"program": "git", "args": ["status", "--short"]}),
+            ))
+            .await
+            .expect("run_command git status in active repo");
+        assert!(shell.contains("exit=0"), "{shell}");
+        assert!(shell.contains("only-repo-b.txt"), "{shell}");
+        assert!(!shell.contains("only-repo-a.txt"), "{shell}");
+        assert!(!shell.contains("not a git repository"), "{shell}");
+
+        // Without a selected repo the parent reports a structured multi-repo
+        // summary instead of failing auto-detection.
+        let parent_session = SessionId::new();
+        registry.set(parent_session, PermissionMode::SwarmAuto);
+        let summary = dispatcher
+            .dispatch(invocation(
+                parent.path(),
+                parent_session,
+                "project_diagnostics",
+                serde_json::json!({"kind": "auto"}),
+            ))
+            .await
+            .expect("multi-repo summary");
+        assert!(summary.contains("kind: multi-repo"), "{summary}");
+        assert!(summary.contains("repos: 2"), "{summary}");
+        assert!(summary.contains("repo-a"), "{summary}");
+        assert!(summary.contains("repo-b"), "{summary}");
+        assert!(!summary.contains("cannot detect a project"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn session_approval_does_not_allow_python_after_switching_to_swarm_auto() {
+        use crate::approval::{ApprovalBroker, DaemonApprovalGate};
+        use fcode_core::ApprovalGate;
+        use fcode_protocol::{ApprovalDecision, ApprovalId};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let permissions = Arc::new(PermissionRegistry::new());
+        let session = SessionId::new();
+        permissions.set(session, PermissionMode::Ask);
+        let broker = ApprovalBroker::new();
+        let gate = Arc::new(DaemonApprovalGate::new(
+            Arc::clone(&broker),
+            Arc::clone(&permissions),
+        ));
+        let approval = ApprovalId::new();
+        let prompt = fcode_core::ApprovalPrompt {
+            kind: fcode_protocol::ApprovalKind::FileEdit,
+            summary: "test approval".to_string(),
+        };
+        let wait = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.request(session, approval, &prompt).await }
+        });
+        for _ in 0..100 {
+            if broker.pending_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        broker
+            .resolve(session, approval, ApprovalDecision::ApproveForSession)
+            .expect("real pending approval");
+        assert_eq!(
+            wait.await.expect("join"),
+            ApprovalDecision::ApproveForSession
+        );
+        assert!(gate.approved_for_session(session));
+
+        permissions.set(session, PermissionMode::SwarmAuto);
+        assert!(!gate.approved_for_session(session));
+
+        let dispatcher = WorkspaceDispatcher::new().with_permissions(Arc::clone(&permissions));
+        let mut request = invocation(
+            dir.path(),
+            session,
+            "run_command",
+            serde_json::json!({"program": "python", "args": ["-c", "print(1)"]}),
+        );
+        // Simulate a stale approval bit reaching the dispatcher after the mode
+        // switch; the Python exception must still be denied.
+        request.approved_by_user = true;
+        let error = dispatcher
+            .dispatch(request)
+            .await
+            .expect_err("python must be denied after switching to swarm-auto");
+        assert!(matches!(error, CoreError::ToolPolicyDenied(_)), "{error:?}");
+        let text = error.to_string();
+        assert!(text.contains("python"), "{text}");
+        assert!(text.contains("allowlist"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn approved_python_exception_is_denied_on_remote_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let permissions = Arc::new(PermissionRegistry::new());
+        let session = SessionId::new();
+        permissions.set(session, PermissionMode::Ask);
+        let environments = Arc::new(EnvironmentRegistry::new());
+        environments.bind_session(session, "ssh:prod");
+        let dispatcher = WorkspaceDispatcher::new()
+            .with_permissions(permissions)
+            .with_environments(environments);
+        let mut request = invocation(
+            dir.path(),
+            session,
+            "run_command",
+            serde_json::json!({"program": "python", "args": ["-c", "print(1)"]}),
+        );
+        request.approved_by_user = true;
+        let error = dispatcher
+            .dispatch(request)
+            .await
+            .expect_err("remote python exception must be denied");
+        assert!(matches!(error, CoreError::ToolPolicyDenied(_)), "{error:?}");
+        let text = error.to_string();
+        assert!(text.contains("python"), "{text}");
+        assert!(text.contains("allowlist"), "{text}");
+    }
+
+    #[test]
+    fn remote_active_repo_selection_is_contained_under_remote_root() {
+        let resolved = WorkspaceDispatcher::resolve_active_repo(
+            "ssh:prod",
+            Path::new("/srv/app"),
+            "/srv/app/repo-b",
+        )
+        .expect("contained remote child");
+        assert_eq!(resolved, PathBuf::from("/srv/app/repo-b"));
+        let error = WorkspaceDispatcher::resolve_active_repo(
+            "ssh:prod",
+            Path::new("/srv/app"),
+            "/srv/other",
+        )
+        .expect_err("remote escape must be rejected");
+        assert!(matches!(error, CoreError::Workspace(_)), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_swapped_active_repo_is_rejected_before_policy_construction() {
+        use std::os::unix::fs::symlink;
+
+        let parent = tempfile::tempdir().expect("parent");
+        let child = parent.path().join("child");
+        std::fs::create_dir_all(&child).expect("child");
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(outside.path().join("secret.txt"), "outside secret\n")
+            .expect("outside file");
+
+        let active = Arc::new(ActiveRepoRegistry::new());
+        let session = SessionId::new();
+        let canonical_child = dunce::canonicalize(&child).expect("canonical child");
+        active.set(session, canonical_child.display().to_string());
+
+        std::fs::remove_dir_all(&child).expect("remove child");
+        symlink(outside.path(), &child).expect("swap child symlink");
+
+        let dispatcher = WorkspaceDispatcher::new().with_active_repos(active);
+        let error = dispatcher
+            .dispatch(invocation(
+                parent.path(),
+                session,
+                "read_file",
+                serde_json::json!({"path": "secret.txt"}),
+            ))
+            .await
+            .expect_err("symlink swap must be rejected");
+        assert!(matches!(error, CoreError::Workspace(_)), "{error:?}");
+        assert!(!error.to_string().contains("outside secret"), "{error}");
+    }
+
+    #[test]
+    fn windows_plain_path_unwraps_unc_canonical_prefix() {
+        assert_eq!(
+            windows_plain_path(r"\\?\UNC\server\share\repo"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(windows_plain_path(r"\\?\C:\work\repo"), r"C:\work\repo");
+        assert_eq!(windows_plain_path(r"C:\work\repo"), r"C:\work\repo");
+    }
+
+    #[test]
+    fn discover_child_projects_is_sorted_and_bounded() {
+        let root = tempfile::tempdir().expect("tempdir");
+        for name in ["alpha", "beta", "gamma", "delta"] {
+            let repo = root.path().join(name);
+            std::fs::create_dir_all(&repo).expect("repo dir");
+            std::fs::write(repo.join("Cargo.toml"), "[package]\nname='x'\n").expect("manifest");
+        }
+        std::fs::create_dir_all(root.path().join("node_modules")).expect("skip dir");
+        std::fs::write(
+            root.path().join("node_modules/Cargo.toml"),
+            "[package]\nname='skip'\n",
+        )
+        .expect("skip manifest");
+        let root = fcode_tools::resolve_path(root.path()).expect("canonical root");
+        let projects = discover_child_projects(&root, 2, 2);
+        assert_eq!(projects.len(), 2);
+        let names: Vec<&str> = projects
+            .iter()
+            .map(|project| project.relative.as_str())
+            .collect();
+        assert_eq!(names, ["alpha", "beta"]);
     }
 }

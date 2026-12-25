@@ -34,13 +34,17 @@ export async function refreshCatalog(): Promise<void> {
     state.presets = providers.presets ?? [];
     state.models = models.models ?? [];
     state.sessions = sessions.sessions ?? [];
+    const reconnected = !state.daemonOnline;
     state.daemonOnline = true;
+    if (reconnected) hooks.onDaemonConnectionChanged?.(true);
     pickReadyChatModel();
     hooks.renderChat();
     if (state.sideTab === "sessions" || state.sideTab === "settings") hooks.renderSidePanel();
     el("#daemon-dot")?.classList.add("ready");
   } catch {
+    const wasOnline = state.daemonOnline;
     state.daemonOnline = false;
+    if (wasOnline) hooks.onDaemonConnectionChanged?.(false);
     el("#daemon-dot")?.classList.remove("ready");
     const envEl = el("#environment");
     if (envEl) envEl.textContent = t("sidebar.daemonOffline");
@@ -346,6 +350,7 @@ export async function restartToUpdate(): Promise<void> {
   } as unknown as Json;
   try {
     const result = await applyUpdateAndRestart(staged, restore);
+    if (result.ok) hooks.onDaemonConnectionChanged?.(true);
     if (result.ok && result.restarted) {
       hooks.toast(t("updater.restarting"));
       return;

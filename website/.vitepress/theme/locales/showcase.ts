@@ -277,7 +277,7 @@ export const SHOWCASE_COPY: Record<Locale, ShowcaseCopy> = {
         title: 'fcode / cli + günlük',
         meta: 'CLI / TUI / Masaüstü',
         summary:
-          'CLI, Ratatui TUI ve Tauri v2 masaüstü uygulamasının arkasında tek olay kaynaklı daemon. v1.0.6; Vertical Pack v2 panelleri, oturum notları, arka plan turları ve MCP köprü oturum cwd değeri ekler.',
+          'CLI, Ratatui TUI ve Tauri v2 masaüstü uygulamasının arkasında tek olay kaynaklı daemon. v1.0.6; Vertical Pack v2 panelleri, oturum notları, arka plan turları ve MCP köprü oturumu çalışma dizini (cwd) ekler.',
         steps: [
           {
             command: 'fcode --version',

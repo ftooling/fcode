@@ -93,6 +93,7 @@ fn default_read_only_roots() -> Vec<PathBuf> {
             ".cargo/registry",
             ".cargo/git/db",
             ".cargo/git/checkouts",
+            ".rustup",
             ".rustup/settings.toml",
             ".rustup/toolchains",
             ".rustup/update-hashes",
