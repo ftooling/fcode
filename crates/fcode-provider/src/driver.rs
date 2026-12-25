@@ -147,11 +147,16 @@ impl<T: HttpTransport> OpenAiChatDriver<T> {
             let hint = classify_http_error_body(&response.body)
                 .map(|category| format!(" ({category})"))
                 .unwrap_or_default();
+            let status_hint = if response.status == 404 {
+                "; verify the base URL, model route, or local server port (possible port conflict or unsupported endpoint), and run `/connect` or `fcode doctor`"
+            } else {
+                ""
+            };
             return Err(ProviderError::Http {
                 provider: self.provider.clone(),
                 status: response.status,
                 message: format!(
-                    "non-success response{hint}; body withheld to avoid echoing credentials"
+                    "non-success response{hint}{status_hint}; body withheld to avoid echoing credentials"
                 ),
                 retry_after_secs,
             });
@@ -546,6 +551,26 @@ mod tests {
         assert!(display.contains("body withheld"));
         assert!(!display.contains("test-key"));
         assert!(!display.contains("Unsupported image format"));
+    }
+
+    #[test]
+    fn http_404_includes_actionable_hint_without_echoing_body() {
+        let response = HttpResponse::new(
+            404,
+            [("content-type".to_string(), "application/json".to_string())],
+            br#"{"error":{"message":"model local-model not found for Bearer test-key","type":"model_error"}}"#.to_vec(),
+        );
+        let (driver, _transport) = chat_driver(response);
+        let error = block_on(driver.chat(&request("mock-model-fast"))).expect_err("http 404");
+        let display = format!("{error}");
+        assert!(matches!(error, ProviderError::Http { status: 404, .. }));
+        assert!(display.contains("model_error"));
+        assert!(display.contains("port conflict"));
+        assert!(display.contains("`/connect`"));
+        assert!(display.contains("fcode doctor"));
+        assert!(display.contains("body withheld"));
+        assert!(!display.contains("test-key"));
+        assert!(!display.contains("local-model not found"));
     }
 
     #[test]

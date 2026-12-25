@@ -20,6 +20,7 @@ pub mod error;
 pub mod full_catalog;
 pub mod governor;
 pub mod key_pool;
+pub mod local_probe;
 pub mod policy;
 pub mod presets;
 pub mod router;
@@ -50,6 +51,7 @@ pub use governor::{
 pub use key_pool::{
     KeyHealth, KeyPool, KeySource, KeySummary, PoolKeyEntry, RotationStrategy, SelectedKey,
 };
+pub use local_probe::{LOCAL_PROBE_TIMEOUT, parse_openai_models_json, probe_local_preset};
 pub use policy::{ModelCapability, ModelPolicy, ProviderId, VULTR_CHAT_MODELS, VULTR_IMAGE_MODELS};
 pub use presets::{PRESETS, ProviderPreset, WireKind, preset};
 pub use router::{ModelRole, Route, fallback, route};

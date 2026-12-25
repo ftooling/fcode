@@ -136,12 +136,16 @@ pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
     }
     match ProviderBackend::from_env() {
         Ok(provider) => {
+            if let Err(error) = provider.refresh_local_providers().await {
+                failures += 1;
+                println!("  ✗ local provider probe: {}", clean(&error.to_string()));
+            }
             let ready = provider.ready_providers();
             println!(
                 "  {} credentials: {}",
                 if ready.is_empty() { "!" } else { "✓" },
                 if ready.is_empty() {
-                    "none (run `fcode providers connect <id>` or set an API key env var)"
+                    "none (run `/connect` in the TUI, `fcode providers connect <id>`, or set an API key env var)"
                         .to_string()
                 } else {
                     ready.join(", ")
@@ -187,13 +191,18 @@ pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
     let data = data_dir();
     std::fs::create_dir_all(&data).map_err(|error| error.to_string())?;
     let backend = ProviderBackend::from_env().map_err(|error| error.to_string())?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    runtime
+        .block_on(backend.refresh_local_providers())
+        .map_err(|error| error.to_string())?;
     let model = std::env::var("FCODE_MODEL")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| (!DEFAULT_MODEL.trim().is_empty()).then(|| DEFAULT_MODEL.to_string()))
         .or_else(|| local_first_ready_route(&backend))
         .ok_or_else(|| {
-            "no model configured: set FCODE_MODEL or run `fcode providers connect <id>`".to_string()
+            "no model configured: set FCODE_MODEL, run `/connect` in the TUI, or run `fcode providers connect <id>`"
+                .to_string()
         })?;
     let mcp = crate::McpSessionRegistry::new();
     let backend = backend.with_mcp(std::sync::Arc::clone(&mcp));
@@ -217,7 +226,6 @@ pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
         Some(approval_gate),
     )
     .map_err(|error| error.to_string())?;
-    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     let executor = runtime.block_on(async {
         std::sync::Arc::new(
             EngineAcpExecutor::new(engine, model)

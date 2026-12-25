@@ -40,8 +40,9 @@ failing silently. Vertex AI catalog models are filtered to Gemini-native models.
 
 All surfaces share the same daemon APIs:
 
-1. Pick a provider from local detected servers on top (Ollama, LM Studio,
-   llama.cpp, vLLM probed over loopback) plus popular and searchable full catalog.
+1. Pick a provider from verified local servers on top (Ollama, LM Studio,
+   llama.cpp, vLLM probed over loopback with a strict OpenAI `/v1/models` JSON
+   check) plus the popular and searchable full catalog.
 2. Paste an API key (or one-click connect for local servers and Vertex ADC),
    then `Connect & Test`.
 

@@ -31,6 +31,47 @@ need() { command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1";
 need curl
 need tar
 need uname
+need awk
+
+# Resolve one archive's SHA-256 from SHA256SUMS.txt.
+#
+# Accepted second-column forms are the bare filename, `./filename`, the
+# binary-mode `*filename`, and `*./filename`. The parser never fails silently
+# under `set -euo pipefail`; callers receive a non-zero status that separates a
+# missing entry (1), a malformed digest (2), or conflicting entries (3).
+checksum_for_asset() {
+  local sums_file="$1" wanted="$2"
+  FCODE_TARGET="$wanted" awk '
+    BEGIN { target = ENVIRON["FCODE_TARGET"] }
+    {
+      sub(/\r$/, "")
+    }
+    NF >= 2 {
+      digest = tolower($1)
+      name = $2
+      sub(/^\*/, "", name)
+      sub(/^\.\//, "", name)
+      if (name == target) {
+        if (digest !~ /^[0-9a-f]{64}$/) {
+          malformed = 1
+          next
+        }
+        if (!seen) {
+          expected = digest
+          seen = 1
+        } else if (digest != expected) {
+          conflict = 1
+        }
+      }
+    }
+    END {
+      if (malformed) exit 2
+      if (conflict) exit 3
+      if (!seen) exit 1
+      print expected
+    }
+  ' "$sums_file"
+}
 
 os="$(uname -s | tr '[:upper:]' '[:lower:]')"
 case "$os" in
@@ -56,7 +97,7 @@ if [ "$version" = "latest" ]; then
       fi
       ;;
   esac
-  version="$(curl -fsSL "${headers[@]}" "$api" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1)"
+  version="$(curl -fsSL --proto '=https' --tlsv1.2 "${headers[@]}" "$api" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1)"
   [ -n "$version" ] || fail "cannot resolve the latest release; set FCODE_VERSION"
 fi
 
@@ -74,9 +115,9 @@ case "$base" in
     fi
     ;;
 esac
-curl -fL "${headers[@]}" -o "$tmp/$asset" "$url" || fail "download failed: $url"
+curl -fL --proto '=https' --tlsv1.2 "${headers[@]}" -o "$tmp/$asset" "$url" || fail "download failed: $url"
 
-if curl -fL "${headers[@]}" -o "$tmp/SHA256SUMS.txt" "${base}/v${version}/SHA256SUMS.txt" 2>/dev/null; then
+if curl -fL --proto '=https' --tlsv1.2 "${headers[@]}" -o "$tmp/SHA256SUMS.txt" "${base}/v${version}/SHA256SUMS.txt" 2>/dev/null; then
   if command -v sha256sum >/dev/null 2>&1; then
     hash_cmd=(sha256sum)
   elif command -v shasum >/dev/null 2>&1; then
@@ -84,10 +125,23 @@ if curl -fL "${headers[@]}" -o "$tmp/SHA256SUMS.txt" "${base}/v${version}/SHA256
   else
     fail "missing required command: sha256sum or shasum"
   fi
-  expected="$(grep " ${asset}\$" "$tmp/SHA256SUMS.txt" | awk '{print $1}' | head -n1)"
-  [ -n "$expected" ] || fail "checksum for ${asset} is missing"
-  actual="$("${hash_cmd[@]}" "$tmp/$asset" | awk '{print $1}')"
-  [ "$expected" = "$actual" ] || fail "checksum mismatch for ${asset}"
+  expected=""
+  checksum_status=0
+  expected="$(checksum_for_asset "$tmp/SHA256SUMS.txt" "$asset")" || checksum_status=$?
+  if [ "$checksum_status" -eq 2 ]; then
+    fail "checksum entry for ${asset} is malformed in SHA256SUMS.txt (expected 64 hex digits)"
+  fi
+  if [ "$checksum_status" -eq 3 ]; then
+    fail "conflicting checksum entries for ${asset} in SHA256SUMS.txt (multiple digests found); refusing an ambiguous install"
+  fi
+  if [ "$checksum_status" -ne 0 ] || [ -z "$expected" ]; then
+    sums_lines="$(wc -l <"$tmp/SHA256SUMS.txt" 2>/dev/null || printf '0')"
+    fail "checksum for ${asset} is missing from SHA256SUMS.txt (${sums_lines} lines; checked filename, ./filename, *filename, and *./filename formats)"
+  fi
+  actual="$("${hash_cmd[@]}" "$tmp/$asset" | awk '{print tolower($1)}')"
+  if [ "$expected" != "$actual" ]; then
+    fail "checksum mismatch for ${asset}: expected ${expected}, got ${actual} (the download may be truncated, corrupted, or tampered with; retry or verify the release)"
+  fi
   say "checksum verified"
 else
   if [ "${FCODE_ALLOW_UNVERIFIED:-0}" = "1" ]; then

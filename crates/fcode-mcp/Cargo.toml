@@ -11,7 +11,7 @@ rust-version.workspace = true
 fcode-protocol.workspace = true
 fcode-tools.workspace = true
 jiff.workspace = true
-rmcp = { version = "3.14", default-features = false, features = [
+rmcp = { version = "=3.14.0", default-features = false, features = [
   "base64",
   "client",
   "macros",

@@ -382,7 +382,7 @@ pub async fn run_or_accept(
     }
     match waiter.wait().await {
         Ok(outcome) => Ok(outcome_json(&outcome)),
-        Err(message) => Err(CoreError::Backend(message)),
+        Err(message) => Err(CoreError::backend(message)),
     }
 }
 

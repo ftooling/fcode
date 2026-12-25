@@ -56,6 +56,16 @@ jobs:
       - name: Tests
         run: cargo test --workspace --all-targets
 
+      - name: Installer checksum tests (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: bash scripts/test-installers.sh
+
+      - name: Installer checksum tests (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: pwsh -NoProfile -File ./scripts/test-install-ps1.ps1
+
       - name: Cross-check x86_64 Apple Silicon build (macOS)
         if: matrix.os == 'macos-15'
         shell: bash
