@@ -2601,7 +2601,7 @@ mod phase4_tests {
             "[package]\nname='skip'\n",
         )
         .expect("skip manifest");
-        let root = dunce::canonicalize(root.path()).expect("canonical root");
+        let root = fcode_tools::resolve_path(root.path()).expect("canonical root");
         let projects = discover_child_projects(&root, 2, 2);
         assert_eq!(projects.len(), 2);
         let names: Vec<&str> = projects
