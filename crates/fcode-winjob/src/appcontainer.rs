@@ -82,6 +82,10 @@ mod imp {
         ACL, DACL_SECURITY_INFORMATION, FreeSid, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
         SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
+    use windows_sys::Win32::Security::{
+        InitializeSecurityDescriptor, MakeSelfRelativeSD, SECURITY_DESCRIPTOR, SetFileSecurityW,
+        SetSecurityDescriptorDacl,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_EXECUTE,
         FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
@@ -335,6 +339,118 @@ mod imp {
         }
     }
 
+    /// Add a non-inheriting ACE using the low-level `SetFileSecurityW` path so
+    /// the system does not propagate unrelated inheritable ACEs across the
+    /// entire ancestor subtree (which would stall on system directories).
+    fn grant_access_no_propagate(path: &Path, sid: PSID, permissions: u32) -> io::Result<()> {
+        let path_w = wide(&clean_path(path));
+        let mut old_dacl: *mut ACL = std::ptr::null_mut();
+        let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: valid path and out pointers; descriptor freed below.
+        let error = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old_dacl,
+                std::ptr::null_mut(),
+                &mut security_descriptor,
+            )
+        };
+        if error != 0 {
+            return Err(io::Error::other(format!(
+                "GetNamedSecurityInfoW {} failed: {error}",
+                path.display()
+            )));
+        }
+        let result = (|| {
+            // SAFETY: EXPLICIT_ACCESS_W is a plain-old-data Win32 struct.
+            let mut entry: EXPLICIT_ACCESS_W = unsafe { std::mem::zeroed() };
+            entry.grfAccessPermissions = permissions;
+            entry.grfAccessMode = GRANT_ACCESS;
+            entry.grfInheritance = 0;
+            entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+            entry.Trustee.ptstrName = sid.cast::<u16>();
+            let mut new_dacl: *mut ACL = std::ptr::null_mut();
+            // SAFETY: one valid entry and valid old DACL/out pointer.
+            let merge = unsafe { SetEntriesInAclW(1, &entry, old_dacl, &mut new_dacl) };
+            if merge != 0 || new_dacl.is_null() {
+                return Err(io::Error::other(format!(
+                    "SetEntriesInAclW {} failed: {merge}",
+                    path.display()
+                )));
+            }
+            // SAFETY: absolute security descriptor backed by stack storage.
+            let mut absolute: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+            let initialized = unsafe {
+                InitializeSecurityDescriptor((&raw mut absolute).cast::<std::ffi::c_void>(), 1)
+            };
+            let dacl_set = initialized != 0
+                && unsafe {
+                    SetSecurityDescriptorDacl(
+                        (&raw mut absolute).cast::<std::ffi::c_void>(),
+                        1,
+                        new_dacl,
+                        0,
+                    )
+                } != 0;
+            if !dacl_set {
+                // SAFETY: pointer allocated by SetEntriesInAclW.
+                unsafe {
+                    LocalFree(new_dacl as HLOCAL);
+                }
+                return Err(io::Error::other(format!(
+                    "security descriptor init failed for {}",
+                    path.display()
+                )));
+            }
+            let mut relative_len = 0u32;
+            // SAFETY: sizing call with null pointer is expected to fail with size.
+            unsafe {
+                MakeSelfRelativeSD(
+                    (&raw mut absolute).cast::<std::ffi::c_void>(),
+                    std::ptr::null_mut(),
+                    &mut relative_len,
+                );
+            }
+            let mut relative = vec![0u8; relative_len as usize];
+            let converted = unsafe {
+                MakeSelfRelativeSD(
+                    (&raw mut absolute).cast::<std::ffi::c_void>(),
+                    relative.as_mut_ptr().cast::<std::ffi::c_void>(),
+                    &mut relative_len,
+                )
+            };
+            let applied = converted != 0
+                && unsafe {
+                    SetFileSecurityW(
+                        path_w.as_ptr(),
+                        DACL_SECURITY_INFORMATION,
+                        relative.as_mut_ptr().cast::<std::ffi::c_void>(),
+                    )
+                } != 0;
+            // SAFETY: pointer allocated by SetEntriesInAclW.
+            unsafe {
+                LocalFree(new_dacl as HLOCAL);
+            }
+            if applied {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        })();
+        // SAFETY: descriptor allocated by GetNamedSecurityInfoW.
+        unsafe {
+            if !security_descriptor.is_null() {
+                LocalFree(security_descriptor as HLOCAL);
+            }
+        }
+        result
+    }
+
     /// Grant minimal traverse and metadata rights on every ancestor directory.
     ///
     /// Git for Windows and other MSYS2 tools resolve the current directory
@@ -347,13 +463,7 @@ mod imp {
             if ancestor.as_os_str().is_empty() {
                 continue;
             }
-            let _ = grant_access(
-                ancestor,
-                sid,
-                FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
-                0,
-                false,
-            );
+            let _ = grant_access_no_propagate(ancestor, sid, FILE_TRAVERSE | FILE_READ_ATTRIBUTES);
         }
     }
 
