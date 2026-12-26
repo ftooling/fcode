@@ -27,6 +27,7 @@ use fcode_protocol::{
 use fs2::FileExt;
 use futures::FutureExt;
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast};
 use tracing::Instrument;
@@ -105,7 +106,7 @@ struct TurnRequest {
 }
 
 /// Per-session runtime options applied to every prompt in the session.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionOptions {
     /// Optional per-session step budget override (clamped to 4..=512).
     pub max_steps: Option<usize>,
@@ -148,18 +149,39 @@ pub fn check_spend_cap(
     max_turn_cost_usd: Option<f64>,
     max_session_cost_usd: Option<f64>,
 ) -> Option<String> {
-    if let Some(cap) = max_turn_cost_usd.filter(|v| v.is_finite() && *v > 0.0)
-        && turn_cost_usd >= cap
+    check_spend_cap_micro_usd(
+        cost_usd_to_micro_usd(turn_cost_usd),
+        cost_usd_to_micro_usd(session_cost_usd),
+        max_turn_cost_usd.and_then(cap_usd_to_micro_usd),
+        max_session_cost_usd.and_then(cap_usd_to_micro_usd),
+    )
+}
+
+/// Integer-unit spend-cap check shared by the turn loop and journal
+/// reconstruction. Costs are exact micro-USD integers so repeated additions
+/// cannot drift below an exact cap.
+pub(super) fn check_spend_cap_micro_usd(
+    turn_cost_micro_usd: u128,
+    session_cost_micro_usd: u128,
+    max_turn_cost_micro_usd: Option<u128>,
+    max_session_cost_micro_usd: Option<u128>,
+) -> Option<String> {
+    if let Some(cap) = max_turn_cost_micro_usd
+        && turn_cost_micro_usd >= cap
     {
+        let turn_cost_usd = micro_usd_to_usd(turn_cost_micro_usd);
+        let cap_usd = micro_usd_to_usd(cap);
         return Some(format!(
-            "turn spend cap reached (${turn_cost_usd:.4} >= ${cap:.4}); raise max_turn_cost_usd or start a new turn"
+            "turn spend cap reached (${turn_cost_usd:.4} >= ${cap_usd:.4}); raise max_turn_cost_usd or start a new turn"
         ));
     }
-    if let Some(cap) = max_session_cost_usd.filter(|v| v.is_finite() && *v > 0.0)
-        && session_cost_usd >= cap
+    if let Some(cap) = max_session_cost_micro_usd
+        && session_cost_micro_usd >= cap
     {
+        let session_cost_usd = micro_usd_to_usd(session_cost_micro_usd);
+        let cap_usd = micro_usd_to_usd(cap);
         return Some(format!(
-            "session spend cap reached (${session_cost_usd:.4} >= ${cap:.4}); raise max_session_cost_usd or start a new session"
+            "session spend cap reached (${session_cost_usd:.4} >= ${cap_usd:.4}); raise max_session_cost_usd or start a new session"
         ));
     }
     None
@@ -516,6 +538,9 @@ impl SessionEngine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             store.session(session_id)?;
+            let encoded =
+                serde_json::to_string(&options).map_err(fcode_memory::MemoryError::Json)?;
+            store.set_session_options(session_id, &encoded)?;
         }
         self.inner
             .session_options
@@ -525,16 +550,56 @@ impl SessionEngine {
         Ok(())
     }
 
-    /// Read the configured per-session runtime options.
+    /// Read the configured per-session runtime options, loading durable
+    /// options from the store when they are not cached in memory yet.
     #[must_use]
     pub fn session_options(&self, session_id: SessionId) -> SessionOptions {
-        self.inner
+        {
+            let cache = self
+                .inner
+                .session_options
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(options) = cache.get(&session_id) {
+                return options.clone();
+            }
+        }
+        let loaded = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match store.session_options_json(session_id) {
+                Ok(Some(encoded)) => match serde_json::from_str::<SessionOptions>(&encoded) {
+                    Ok(options) => Some(options),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            %session_id,
+                            "stored session options could not be decoded"
+                        );
+                        None
+                    }
+                },
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(%error, %session_id, "stored session options could not be loaded");
+                    None
+                }
+            }
+        };
+        let mut cache = self
+            .inner
             .session_options
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&session_id)
-            .cloned()
-            .unwrap_or_default()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = cache.get(&session_id) {
+            return existing.clone();
+        }
+        let options = loaded.unwrap_or_default();
+        cache.insert(session_id, options.clone());
+        options
     }
 
     /// Create a session and optionally submit its first prompt.
@@ -1685,7 +1750,7 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         store.session(session_id)?;
-        session_spend_from_journal(&store, session_id)
+        Ok(session_spend_from_journal(&store, session_id)?.spend)
     }
 }
 
@@ -1862,16 +1927,86 @@ mod session_spend_tests {
             ))
             .expect("free step");
 
-        let spend = session_spend_from_journal(&store, session).expect("spend");
+        let reconstructed = session_spend_from_journal(&store, session).expect("spend");
+        let spend = reconstructed.spend;
         assert!(
             (spend.estimated_cost_usd - 1.2).abs() < 1e-9,
             "{}",
             spend.estimated_cost_usd
         );
+        assert_eq!(reconstructed.cost_micro_usd, 1_200_000);
         // Tokens are counted for every model; only the cost of free/local
         // models collapses to zero.
         assert_eq!(spend.input_tokens, 220_500);
         assert_eq!(spend.output_tokens, 36_500);
+    }
+
+    #[test]
+    fn partial_step_journal_failure_uses_the_higher_assistant_usage() {
+        let store = MemoryStore::open_in_memory().expect("store");
+        let summary = new_summary("partial", "/workspace/fcode", "mock-alpha/model-fast");
+        let session = summary.id;
+        store.upsert_session(&summary).expect("session");
+
+        let turn = TurnId::new();
+        // Two steps were attempted, but only one StepCompleted write landed.
+        store
+            .append_event(&step_event(
+                session,
+                1,
+                turn,
+                "mock-alpha/model-fast",
+                60_000,
+                8_000,
+            ))
+            .expect("step 1");
+        // The assistant message still records the final step; taking the max
+        // keeps the recorded turn from undercounting the failed step telemetry.
+        store
+            .append_event(&assistant_event(
+                session,
+                2,
+                turn,
+                "mock-alpha/model-fast",
+                100_000,
+                20_000,
+            ))
+            .expect("assistant");
+
+        let reconstructed = session_spend_from_journal(&store, session).expect("spend");
+        assert_eq!(reconstructed.cost_micro_usd, 600_000);
+        assert_eq!(reconstructed.spend.estimated_cost_usd, 0.6);
+        assert_eq!(reconstructed.spend.input_tokens, 100_000);
+        assert_eq!(reconstructed.spend.output_tokens, 20_000);
+    }
+
+    #[test]
+    fn ten_exact_steps_reach_the_exact_session_cap() {
+        let usage = TokenUsage {
+            input_tokens: 60_000,
+            output_tokens: 8_000,
+            reasoning_tokens: None,
+            cached_input_tokens: None,
+        };
+        let step = estimate_conservative_cost_micro_usd("mock-alpha/model-fast", usage);
+        assert_eq!(step, 300_000);
+        let total = (0..10).fold(0_u128, |sum, _| sum.saturating_add(step));
+        assert_eq!(total, 3_000_000);
+        let cap = cap_usd_to_micro_usd(3.0).expect("positive cap");
+        assert_eq!(cap, 3_000_000);
+        let reason =
+            check_spend_cap_micro_usd(0, total, None, Some(cap)).expect("exact cap must trip");
+        assert!(reason.contains("session spend cap reached"), "{reason}");
+        assert!(reason.contains("$3.0000 >= $3.0000"), "{reason}");
+        // The public f64 helper also rounds conservatively to integer micro-USD.
+        let reason = check_spend_cap(
+            2.999_999_999_999_999_6,
+            2.999_999_999_999_999_6,
+            None,
+            Some(3.0),
+        )
+        .expect("rounded public sum must trip at the exact cap");
+        assert!(reason.contains("$3.0000 >= $3.0000"), "{reason}");
     }
 
     #[test]
@@ -1880,7 +2015,9 @@ mod session_spend_tests {
         let summary = new_summary("empty", "/workspace/fcode", "mock-alpha/model-fast");
         let session = summary.id;
         store.upsert_session(&summary).expect("session");
-        let spend = session_spend_from_journal(&store, session).expect("spend");
+        let spend = session_spend_from_journal(&store, session)
+            .expect("spend")
+            .spend;
         assert_eq!(spend, SessionSpend::default());
     }
 }

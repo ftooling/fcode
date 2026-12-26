@@ -2112,7 +2112,10 @@ async fn session_spend_survives_restart_and_blocks_the_next_turn() {
         let started = engine
             .start_session(priced_request(
                 dir.path(),
-                fcode_core::SessionOptions::default(),
+                fcode_core::SessionOptions {
+                    max_session_cost_usd: Some(0.5),
+                    ..fcode_core::SessionOptions::default()
+                },
             ))
             .await
             .expect("start");
@@ -2124,10 +2127,13 @@ async fn session_spend_survives_restart_and_blocks_the_next_turn() {
         started.summary.id
     };
 
-    // Reopen the same journal: the prior turn's spend is reconstructed from
-    // SQLite, not from any in-memory state of the first engine.
+    // Reopen the same journal: both the prior turn's spend and the configured
+    // cap are reconstructed from SQLite, not from any in-memory state of the
+    // first engine. Deliberately do not call configure_session() again.
     let backend = ScriptedBackend::new(Vec::new());
     let engine = SessionEngine::open(db, backend.clone()).expect("reopen");
+    let restored_options = engine.session_options(session_id);
+    assert_eq!(restored_options.max_session_cost_usd, Some(0.5));
     let spend = engine
         .session_spend(session_id)
         .expect("spend after restart");
@@ -2139,19 +2145,10 @@ async fn session_spend_survives_restart_and_blocks_the_next_turn() {
         spend.estimated_cost_usd
     );
 
-    engine
-        .configure_session(
-            session_id,
-            fcode_core::SessionOptions {
-                max_session_cost_usd: Some(0.5),
-                ..fcode_core::SessionOptions::default()
-            },
-        )
-        .expect("configure");
     let error = engine
         .submit_prompt(session_id, "blocked after restart".into())
         .await
-        .expect_err("the reconstructed spend must enforce the cap");
+        .expect_err("the reconstructed spend must enforce the persisted cap");
     let message = error.to_string();
     assert!(
         message.contains("session spend cap reached"),

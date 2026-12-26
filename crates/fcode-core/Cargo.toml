@@ -20,6 +20,7 @@ fcode-protocol.workspace = true
 fs2 = "0.4"
 futures = "0.3"
 jiff.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

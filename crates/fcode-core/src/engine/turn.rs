@@ -146,26 +146,30 @@ impl SessionEngine {
             self.spawn_title_refinement(session_id, turn_model.clone(), text.clone(), title);
         }
 
-        let effective_turn_cap = max_turn_cost_usd.or(session_options.max_turn_cost_usd);
-        let effective_session_cap = max_session_cost_usd.or(session_options.max_session_cost_usd);
+        let effective_turn_cap = max_turn_cost_usd
+            .or(session_options.max_turn_cost_usd)
+            .and_then(cap_usd_to_micro_usd);
+        let effective_session_cap = max_session_cost_usd
+            .or(session_options.max_session_cost_usd)
+            .and_then(cap_usd_to_micro_usd);
         // Reconstruct what every prior turn already spent from the durable
         // journal. The journal is written before this point, so the total is
         // stable for the whole turn and survives daemon/process restarts.
-        let prior_session_spend_usd = if effective_session_cap.is_some() {
+        let prior_session_spend_micro_usd = if effective_session_cap.is_some() {
             let store = self
                 .inner
                 .store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            session_spend_from_journal(&store, session_id)?.estimated_cost_usd
+            session_spend_from_journal(&store, session_id)?.cost_micro_usd
         } else {
-            0.0
+            0
         };
         // Reject a turn before the first provider call when prior turns have
         // already consumed the session budget.
-        if let Some(reason) = check_spend_cap(
-            0.0,
-            prior_session_spend_usd,
+        if let Some(reason) = check_spend_cap_micro_usd(
+            0,
+            prior_session_spend_micro_usd,
             effective_turn_cap,
             effective_session_cap,
         ) {
@@ -297,12 +301,15 @@ impl SessionEngine {
             // the session cost adds every prior turn reconstructed from the
             // journal.
             if !step.is_final() {
-                let estimated_turn_cost =
-                    estimate_conservative_cost_usd(&turn_model, usage_total.unwrap_or_default());
-                let cumulative_session_cost = prior_session_spend_usd + estimated_turn_cost;
-                if let Some(reason) = check_spend_cap(
-                    estimated_turn_cost,
-                    cumulative_session_cost,
+                let estimated_turn_cost_micro_usd = estimate_conservative_cost_micro_usd(
+                    &turn_model,
+                    usage_total.unwrap_or_default(),
+                );
+                let cumulative_session_cost_micro_usd =
+                    prior_session_spend_micro_usd.saturating_add(estimated_turn_cost_micro_usd);
+                if let Some(reason) = check_spend_cap_micro_usd(
+                    estimated_turn_cost_micro_usd,
+                    cumulative_session_cost_micro_usd,
                     effective_turn_cap,
                     effective_session_cap,
                 ) {
