@@ -102,6 +102,9 @@ pub struct McpServerConfig {
     /// Host-injected trust flag for headless auto-approval policy.
     #[serde(default)]
     pub trusted: Option<bool>,
+    /// Tool names (original or namespaced) explicitly disabled for this server.
+    #[serde(default)]
+    pub disabled_tools: Vec<String>,
 }
 
 impl std::fmt::Debug for McpServerConfig {
@@ -120,6 +123,7 @@ impl std::fmt::Debug for McpServerConfig {
             .field("timeout_ms", &self.timeout_ms)
             .field("enabled", &self.enabled)
             .field("trusted", &self.trusted)
+            .field("disabled_tools_count", &self.disabled_tools.len())
             .finish()
     }
 }
@@ -1523,6 +1527,7 @@ mod tests {
             timeout_ms: Some(5_000),
             enabled: true,
             trusted: None,
+            disabled_tools: Vec::new(),
         }
     }
 

@@ -227,6 +227,7 @@ fn mcp_server_config(url: &str) -> McpServerConfig {
         timeout_ms: Some(5_000),
         enabled: true,
         trusted: Some(true),
+        disabled_tools: Vec::new(),
     }
 }
 

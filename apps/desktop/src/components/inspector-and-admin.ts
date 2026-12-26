@@ -383,6 +383,17 @@ function renderSessionMcpInspector(): string {
     ? `<div class="empty">${escapeHtml(t("mcp.noConnectedTools"))}</div>`
     : servers.map((server) => {
         const name = String((server as any)?.name ?? "");
+        const status = String((server as any)?.status ?? "connected");
+        const errorText = String((server as any)?.error ?? "");
+        if (status === "error") {
+          return `<div class="session-mcp-server session-mcp-server-error" data-session-mcp-server="${escapeHtml(name)}" data-status="error">
+            <div class="session-mcp-server-head">
+              <strong>${escapeHtml(name)}</strong>
+              <span class="hint error">${escapeHtml(t("status.error") || "error")}</span>
+            </div>
+            ${errorText ? `<div class="hint">${escapeHtml(errorText)}</div>` : ""}
+          </div>`;
+        }
         const transport = String((server as any)?.transport ?? "stdio");
         const trusted = Boolean((server as any)?.trusted);
         const names = Array.isArray((server as any)?.namespaced_tools)

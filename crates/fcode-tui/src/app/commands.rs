@@ -27,6 +27,14 @@ pub const COMMANDS: &[Command] = &[
         help: "Session tree, branches, and resume",
     },
     Command {
+        name: "/attach",
+        help: "Attach live to another daemon session: /attach <session_id>",
+    },
+    Command {
+        name: "/handoff",
+        help: "Fork a clean child session with a structured handoff summary: /handoff [title]",
+    },
+    Command {
         name: "/clear",
         help: "Clear the local transcript (journal is kept)",
     },

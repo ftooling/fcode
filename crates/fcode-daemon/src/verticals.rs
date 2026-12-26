@@ -595,6 +595,7 @@ fn bridge_configs(
             timeout_ms: None,
             enabled: true,
             trusted: Some(default_trusted),
+            disabled_tools: Vec::new(),
         })
         .collect()
 }

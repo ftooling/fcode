@@ -53,6 +53,7 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/mcp/runtime", get(mcp_runtime))
         .route("/api/v1/mcp/{name}", delete(mcp_remove))
         .route("/api/v1/mcp/{name}/toggle", post(mcp_toggle))
+        .route("/api/v1/mcp/{name}/tools/toggle", post(mcp_tool_toggle))
         .route("/api/v1/extensions", get(extensions_list))
         .route("/api/v1/workspaces/authorize", post(authorize_workspace))
         .route("/api/v1/files", get(workspace_files))
@@ -921,6 +922,59 @@ async fn mcp_toggle(
         ));
     }
     Err(api_error(StatusCode::NOT_FOUND, "mcp", "unknown server"))
+}
+
+#[derive(Debug, Deserialize)]
+struct McpToolToggleBody {
+    tool: String,
+    enabled: bool,
+}
+
+async fn mcp_tool_toggle(
+    roots: Option<Extension<ConfigRoots>>,
+    Path(name): Path<String>,
+    Json(body): Json<McpToolToggleBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let tool = body.tool.trim();
+    if tool.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "mcp",
+            "tool name must not be empty",
+        ));
+    }
+    let roots = ConfigRoots::resolve(roots);
+    let mut stored = load_mcp_servers_raw(&roots)
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, "mcp", error))?;
+    let Some(target) = stored
+        .iter_mut()
+        .find(|server| server["name"].as_str() == Some(name.as_str()))
+    else {
+        return Err(api_error(StatusCode::NOT_FOUND, "mcp", "unknown server"));
+    };
+    let mut disabled: Vec<String> = target
+        .get("disabled_tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(ToString::to_string)
+        .collect();
+    if body.enabled {
+        disabled.retain(|entry| entry != tool);
+    } else if !disabled.iter().any(|entry| entry == tool) {
+        disabled.push(tool.to_string());
+    }
+    target["disabled_tools"] = json!(disabled);
+    save_mcp_servers(&roots, &stored)
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, "mcp", error))?;
+    Ok(Json(json!({
+        "server": name,
+        "tool": tool,
+        "enabled": body.enabled,
+        "disabled_tools": disabled,
+        "servers": public_mcp_servers(&roots)?,
+    })))
 }
 
 fn api_error(
