@@ -21,7 +21,7 @@ need_version() {
     return
   fi
   local found
-  found="$(grep -oE "$pattern" "$file" | head -n 1 | sed -E 's/[^0-9.]+//g' || true)"
+  found="$(grep -oE "$pattern" "$file" | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1 || true)"
   if [ "$found" != "$version" ]; then
     echo "RELEASE_FIDELITY_FAIL: $label version '$found' != workspace '$version' in $file" >&2
     fail=1
@@ -48,8 +48,8 @@ need_version packaging/winget/ftooling.fcode.locale.en-US.yaml 'PackageVersion:[
 need_version apps/desktop/src/brand/mascot-sprites.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "mascot sprites"
 
 # Version-coupled build paths must derive from the same field.
-if grep -qE 'fcode_[0-9]+\.[0-9]+\.[0-9]+_x64-setup\.exe' justfile; then
-  coupled="$(grep -oE 'fcode_[0-9]+\.[0-9]+\.[0-9]+_x64-setup\.exe' justfile | head -n 1)"
+if grep -qE 'fcode_[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?_x64-setup\.exe' justfile; then
+  coupled="$(grep -oE 'fcode_[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?_x64-setup\.exe' justfile | head -n 1)"
   if [ "$coupled" != "fcode_${version}_x64-setup.exe" ]; then
     echo "RELEASE_FIDELITY_FAIL: justfile installer path '$coupled' != fcode_${version}_x64-setup.exe" >&2
     fail=1

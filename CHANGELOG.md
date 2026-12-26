@@ -4,6 +4,26 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ## [Unreleased]
 
+## [1.0.7] - 2026-12-26
+
+### New Features
+
+- Cross-platform OS-native shell sandboxing behind `fcode-daemon sandbox-exec`: Linux Landlock `HardRequirement` (filesystem confinement without socket filtering), macOS Seatbelt SBPL via `/usr/bin/sandbox-exec`, and Windows per-workspace AppContainer with ACL grants and a kill-on-close Job Object. Helper or setup failure exits 126 and never runs unsandboxed.
+- Native zero-Python black-box evaluation suite (`crates/fcode-eval`) running `multi_repo`, `policy_denied`, `active_turn_queue`, `edit_verify_undo`, and `swarm_dedup` against real daemon and CLI binaries with CTRF JSON output.
+- Multi-repo-aware active repository `cwd` routing, bounded multi-repo `project_diagnostics`, structured `ToolPolicyDenied` error taxonomy, and HTTP 409 `SessionBusy` prompt queueing with backoff and native Tauri `status: 0` handling.
+- Bilingual `/fcode/` GEO updates (`robots.txt` AI crawler policy, `llms.txt` and `llms-full.txt` sandbox parity) and wider TR `.hero-install` layout.
+
+### Fixes & Security Hardening
+
+- Hardened `scripts/install.sh` and `scripts/install.ps1` checksum parsing to accept both bare and `./`-prefixed `SHA256SUMS.txt` filenames; normalized `release.yml` to emit bare filenames with deterministic Unix and Windows installer tests.
+- Hardened `llamacpp` loopback probing to require HTTP 200 with a valid OpenAI `/v1/models` JSON `data` array and removed duplicate `model backend failed:` wrapping.
+- Closed CWE-863 (`ask`-mode Python approval scoped strictly to live `ask` mode), CWE-693 (remote SSH/WSL Python approval exception denied), and CWE-61 (canonical active-repo containment revalidated before policy construction and `/undo`, including sibling symlink swaps).
+- Preserved `SE_DACL_PROTECTED`, `SE_DACL_AUTO_INHERITED`, and present NULL DACLs in Windows AppContainer ACL grants and removed the execute bit from `\\.\NUL`.
+- Added atomic multi-call checkpoint root pre-validation, remote default cwd canonicalization, `CancelGate`-wrapped `bind_invocation_cwd`, session-bound queue drains, Stop vs Send-now separation, and manual-send retry timer retirement.
+- Fixed TUI welcome visuals (clean neutral path, no clipping, Obsidian Dark + Signal Red palette, non-blank opening frames) and upgraded `scripts/visuals/check-visuals.sh` anomaly gates.
+
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.6...v1.0.7
+
 ## [1.0.6] - 2026-12-23
 
 ### New Features
