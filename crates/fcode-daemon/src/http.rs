@@ -43,6 +43,10 @@ pub struct CreateSessionBody {
     /// Optional first prompt.
     #[schema(nullable)]
     pub prompt: Option<String>,
+    /// Optional single-session worktree isolation (`true`, name, or config).
+    #[serde(default)]
+    #[schema(value_type = Option<serde_json::Value>)]
+    pub worktree: Option<crate::worktree_api::WorktreeSelection>,
     /// Initial permission mode; defaults to `auto-edit` for API clients.
     #[schema(nullable)]
     pub permission: Option<String>,
@@ -714,19 +718,75 @@ async fn create_session(
     let cwd_text = body.cwd.trim().to_string();
     let remote_cwd = environment_id.as_deref().is_some_and(|id| id != "local")
         && (cwd_text.starts_with('/') || cwd_text.contains("://"));
+    let mut effective_cwd = body.cwd.clone();
+    let mut created_worktree = None;
+    let mut worktree_manager = None;
+    let mut worktree_lock = None;
+    if let Some(selection) = body.worktree.as_ref().filter(|selection| selection.enabled) {
+        if environment_id.as_deref().is_some_and(|id| id != "local") {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ApiError {
+                    code: "worktree_requires_local".into(),
+                    message: "worktree isolation requires the local environment".into(),
+                    retryable: false,
+                    details: None,
+                }),
+            ));
+        }
+        let cwd_path = dunce::canonicalize(body.cwd.trim()).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError {
+                    code: "invalid_cwd".into(),
+                    message: format!("cannot resolve workspace `{}`: {error}", body.cwd),
+                    retryable: false,
+                    details: None,
+                }),
+            )
+        })?;
+        let manager = fcode_tools::WorktreeManager::open(&cwd_path)
+            .map_err(|error| crate::worktree_api::tools_error(&error))?;
+        let lock = state
+            .workspace_locks
+            .acquire(SessionId::new(), manager.root())
+            .await
+            .map_err(|error| crate::worktree_api::lock_error(&error))?;
+        let name = selection
+            .name
+            .clone()
+            .unwrap_or_else(crate::worktree_api::auto_worktree_name);
+        let base = selection.base.as_deref().unwrap_or("HEAD");
+        let worktree = manager
+            .create(&name, base)
+            .map_err(|error| crate::worktree_api::tools_error(&error))?;
+        effective_cwd = worktree.path.display().to_string();
+        created_worktree = Some(worktree);
+        worktree_manager = Some(manager);
+        worktree_lock = Some(lock);
+    }
     let request = StartSessionRequest {
-        cwd: body.cwd,
+        cwd: effective_cwd,
         model: body.model,
         title: body.title,
         prompt: None,
         options: session_options.clone(),
     };
-    let started = if remote_cwd {
+    let started = match if remote_cwd {
         state.engine.start_session_remote(request).await
     } else {
         state.engine.start_session(request).await
-    }
-    .map_err(|e| api_error(&e))?;
+    } {
+        Ok(started) => started,
+        Err(error) => {
+            crate::worktree_api::cleanup_created(
+                worktree_manager.as_ref(),
+                created_worktree.as_ref(),
+            );
+            return Err(api_error(&error));
+        }
+    };
+    drop(worktree_lock);
     let session_id = started.summary.id;
     state.permissions.set(session_id, mode);
     let surface = crate::session_policy::normalize_surface(body.surface.as_deref());
@@ -769,6 +829,7 @@ async fn create_session(
         state.permissions.clear(session_id);
         state.policies.clear(session_id);
         state.mcp.disconnect_session(session_id).await;
+        crate::worktree_api::cleanup_created(worktree_manager.as_ref(), created_worktree.as_ref());
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ApiError {
@@ -791,6 +852,10 @@ async fn create_session(
                 state.policies.clear(session_id);
                 state.verticals.remove(session_id);
                 state.mcp.disconnect_session(session_id).await;
+                crate::worktree_api::cleanup_created(
+                    worktree_manager.as_ref(),
+                    created_worktree.as_ref(),
+                );
                 return Err((
                     error.status,
                     Json(ApiError {
@@ -846,6 +911,9 @@ async fn create_session(
         "turnId": turn_id,
         "mcp": state.mcp.session_view(session_id),
         "vertical": vertical_activation,
+        "worktree": created_worktree
+            .as_ref()
+            .map(crate::worktree_api::worktree_json),
     })))
 }
 

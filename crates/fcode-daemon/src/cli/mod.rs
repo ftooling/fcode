@@ -11,6 +11,7 @@ mod providers;
 mod session;
 mod statusline;
 mod usage;
+mod worktree;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -58,6 +59,7 @@ USAGE:
     fcode connectors <COMMAND>   Show one-click connector templates
     fcode workspaces <COMMAND>   Recent, pinned, and remembered workspaces
     fcode tree                   List fcode git worktrees
+    fcode worktree <COMMAND>     create, list, inspect, diff, patch, apply, remove
     fcode bench [--json]         Run reproducible local micro-benchmarks
     fcode doctor [--redact]      Diagnose credentials, daemon, and data dir
     fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
@@ -70,6 +72,7 @@ RUN OPTIONS:
     --model <ROUTE>    Provider/model (default: FCODE_MODEL or first ready model)
     --max-steps <N>    Agent step budget per turn (4..512, default 64)
     --runtime-mode <mode>  approval-required, auto-accept-edits, auto, or full-access
+    --worktree [name]  Isolate this session in a git worktree
     --json             Machine-readable final object
     --output-format <fmt>  text, json, or stream-json (NDJSON events)
 
@@ -119,6 +122,12 @@ pub fn main_entry() -> std::process::ExitCode {
         "update" | "upgrade" => exit(run_async(crate::updater::run_cli_update(&args))),
         "bug-report" => exit(ops::cmd_bug_report(args)),
         "tree" => exit(ops::cmd_tree(args)),
+        "worktree" | "worktrees" => exit(run_async(worktree::cmd_worktree(args))),
+        other if other == "--worktree" || other.starts_with("--worktree=") => {
+            let mut tui_args = vec![other.to_string()];
+            tui_args.extend(args);
+            exit(run_tui(tui_args))
+        }
         "tui" => exit(run_tui(args)),
         "attach" => exit(cmd_attach(args)),
         "doctor" => exit(run_async(ops::cmd_doctor(args))),
@@ -265,17 +274,96 @@ fn strip_daemon_args(args: Vec<String>) -> Vec<String> {
     out
 }
 
+fn extract_worktree_arg(args: &[String]) -> (Option<Option<String>>, Vec<String>) {
+    let mut found = None;
+    let mut out = Vec::with_capacity(args.len());
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--worktree" {
+            let name = args
+                .get(index + 1)
+                .filter(|next| !next.starts_with('-'))
+                .cloned();
+            if name.is_some() {
+                index += 1;
+            }
+            found = Some(name);
+        } else if let Some(value) = arg.strip_prefix("--worktree=") {
+            let trimmed = value.trim();
+            found = Some((!trimmed.is_empty()).then(|| trimmed.to_string()));
+        } else {
+            out.push(arg.clone());
+        }
+        index += 1;
+    }
+    (found, out)
+}
+
+fn extract_cwd_arg(args: &[String]) -> Option<PathBuf> {
+    let mut found = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--cwd" {
+            found = iter.next().map(PathBuf::from);
+        } else if let Some(value) = arg.strip_prefix("--cwd=") {
+            found = Some(PathBuf::from(value));
+        }
+    }
+    found
+}
+
+fn strip_cwd_args(args: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--cwd" {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.starts_with("--cwd=") {
+            continue;
+        }
+        out.push(arg);
+    }
+    out
+}
+
 fn run_tui(args: Vec<String>) -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let (worktree_request, args) = extract_worktree_arg(&args);
     let explicit_daemon = extract_daemon_arg(&args);
-    let url = if let Some(explicit) = explicit_daemon {
+    let api = if let Some(explicit) = explicit_daemon {
         let api = Api::with_base(explicit.trim_end_matches('/').to_string())?;
         if !runtime.block_on(api.health()) {
             return Err(format!("daemon at `{}` is not reachable", api.base));
         }
-        api.base
+        api
     } else {
-        runtime.block_on(async { ensure_daemon().await.map(|api| api.base) })?
+        runtime.block_on(ensure_daemon())?
+    };
+    let url = api.base.clone();
+    let args = if let Some(name) = worktree_request {
+        let cwd = extract_cwd_arg(&args)
+            .unwrap_or(std::env::current_dir().map_err(|error| error.to_string())?);
+        let mut body = json!({"cwd": cwd.display().to_string()});
+        if let Some(name) = name {
+            body["name"] = json!(name);
+        }
+        let created = runtime.block_on(api.post("/api/v1/worktrees", body))?;
+        let path = created["worktree"]["path"]
+            .as_str()
+            .ok_or("daemon did not return a worktree path")?
+            .to_string();
+        let name = created["worktree"]["name"].as_str().unwrap_or("worktree");
+        let branch = created["worktree"]["branch"].as_str().unwrap_or("");
+        eprintln!("fcode: worktree {name} ({branch}) at {path}");
+        let mut forwarded = strip_cwd_args(args);
+        forwarded.push("--cwd".to_string());
+        forwarded.push(path);
+        forwarded
+    } else {
+        args
     };
     if let Some(session_id) = extract_session_arg(&args) {
         let api = Api::with_base(url.clone())?;
@@ -628,6 +716,26 @@ mod tests {
             vec!["--session", "old-sess", "--session=new-sess", "--inline"]
         );
         assert!(parse_attach_args(vec![]).is_err());
+    }
+
+    #[test]
+    fn worktree_arg_extraction_keeps_optional_name_and_other_flags() {
+        let (request, rest) = extract_worktree_arg(&[
+            "--worktree".to_string(),
+            "review-lane".to_string(),
+            "--cwd".to_string(),
+            "repo".to_string(),
+        ]);
+        assert_eq!(request, Some(Some("review-lane".to_string())));
+        assert_eq!(rest, vec!["--cwd", "repo"]);
+        let (request, rest) =
+            extract_worktree_arg(&["--worktree=auto".to_string(), "--json".to_string()]);
+        assert_eq!(request, Some(Some("auto".to_string())));
+        assert_eq!(rest, vec!["--json"]);
+        let (request, rest) =
+            extract_worktree_arg(&["--worktree".to_string(), "--cwd".to_string()]);
+        assert_eq!(request, Some(None));
+        assert_eq!(rest, vec!["--cwd"]);
     }
 
     #[test]

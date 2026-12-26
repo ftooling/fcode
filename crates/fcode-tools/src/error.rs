@@ -65,9 +65,20 @@ pub enum ToolsError {
     /// The worktree name is invalid.
     #[error("invalid worktree name: {0}")]
     InvalidWorktreeName(String),
+    /// A git revision argument is unsafe or malformed.
+    #[error("invalid git revision: {0}")]
+    InvalidRevision(String),
     /// The worktree does not exist.
     #[error("worktree not found: {0}")]
     WorktreeNotFound(String),
+    /// The worktree has uncommitted changes and requires explicit force.
+    #[error(
+        "worktree `{0}` has uncommitted changes: {1}; review, commit, or pass force to discard them"
+    )]
+    WorktreeDirty(String, String),
+    /// A worktree patch needs explicit human approval before it may be applied.
+    #[error("worktree `{0}` patch requires explicit human approval after diff review")]
+    WorktreeApprovalRequired(String),
     /// The operating-system sandbox is unavailable on this host.
     #[error("sandbox unavailable: {0}")]
     SandboxUnavailable(String),

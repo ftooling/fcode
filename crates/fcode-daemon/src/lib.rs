@@ -36,6 +36,7 @@ pub mod turns;
 pub mod updater;
 pub mod verticals;
 pub mod workspace_lock;
+pub mod worktree_api;
 
 pub use acp_executor::EngineAcpExecutor;
 pub use dispatcher::WorkspaceDispatcher;

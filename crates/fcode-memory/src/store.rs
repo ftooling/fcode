@@ -1017,6 +1017,21 @@ impl MemoryStore {
             .ok_or_else(|| MemoryError::InvalidData(format!("event not found: {event_id}")))
     }
 
+    /// Run SQLite's full integrity check.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error or a vector of integrity failures.
+    pub fn integrity_check(&self) -> Result<Vec<String>, MemoryError> {
+        let mut statement = self.conn.prepare("PRAGMA integrity_check")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut findings = Vec::new();
+        for row in rows {
+            findings.push(row?);
+        }
+        Ok(findings)
+    }
+
     /// Force a WAL checkpoint.
     ///
     /// # Errors
@@ -1383,6 +1398,7 @@ mod tests {
     fn migrations_enable_wal_and_fts5() {
         let (_dir, store) = temp_store();
         assert_eq!(store.journal_mode().expect("journal mode"), "wal");
+        assert_eq!(store.integrity_check().expect("integrity"), vec!["ok"]);
         assert_eq!(
             store.schema_version().expect("schema version"),
             SCHEMA_VERSION

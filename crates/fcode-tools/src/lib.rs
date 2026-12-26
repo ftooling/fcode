@@ -22,7 +22,9 @@ pub use search::{
     DEFAULT_SEARCH_LIMIT, MAX_SEARCH_FILE_BYTES, MAX_SEARCH_LIMIT, SearchEngine, SearchHit,
     SearchKind,
 };
-pub use worktree::{Worktree, WorktreeManager};
+pub use worktree::{
+    Worktree, WorktreeApplication, WorktreeDiff, WorktreeInspection, WorktreeManager,
+};
 
 /// Package identifier for this crate.
 pub const CRATE_NAME: &str = "fcode-tools";
