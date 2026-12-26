@@ -10,7 +10,7 @@ Use the interface that fits your workflow. The command line and terminal interfa
 
 ## Why does fcode use sandboxes?
 
-Sandboxes limit what an agent process can access while it works. This helps reduce the effect of mistakes or untrusted instructions when commands run on your machine. Review the sandbox settings for your platform before granting broader access.
+Daemon shell commands run through the platform sandbox: Landlock on Linux, Seatbelt on macOS and AppContainer on Windows. Sandboxes limit filesystem and network reach while an agent works, which helps reduce the effect of mistakes or untrusted instructions when commands run on your machine. Allowlisted build tools can still run project defined build scripts, so treat untrusted repositories as untrusted input and use a VM or container for adversarial code. See [SECURITY_MODEL.md](SECURITY_MODEL.md) for the full boundary, and review the sandbox settings for your platform before granting broader access.
 
 ## What are MCP and ACP used for?
 
@@ -18,7 +18,7 @@ They are integration protocols that let fcode connect with external tools and ag
 
 ## Where should I report a problem?
 
-Search the existing GitHub issues first. If the problem is new, open an issue with your fcode version, operating system, interface, steps to reproduce the problem and the relevant error output. Remove tokens and other secrets from anything you share.
+Search the existing GitHub issues first. If the problem is new, open an issue with your fcode version, operating system, interface, steps to reproduce the problem and the relevant error output. Remove tokens and other secrets from anything you share. For a security vulnerability, do not open a public issue. Report it privately through GitHub Private Vulnerability Reporting or by email to security@ftooling.dev, as described in [SECURITY.md](../SECURITY.md).
 
 ## How can I contribute?
 
