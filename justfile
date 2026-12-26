@@ -109,7 +109,7 @@ stage-win: win-binaries desktop-win
     cp target/x86_64-pc-windows-msvc/release/fcode.exe /mnt/c/fcode-runtime/bin/
     cp target/x86_64-pc-windows-msvc/release/fcode-mcp.exe /mnt/c/fcode-runtime/bin/
     cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/fcode-desktop.exe /mnt/c/fcode-runtime/bin/
-    cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/fcode_1.0.8_x64-setup.exe /mnt/c/fcode-runtime/bin/
+    cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/fcode_1.0.9_x64-setup.exe /mnt/c/fcode-runtime/bin/
 
 visual-verify:
     #!/usr/bin/env bash

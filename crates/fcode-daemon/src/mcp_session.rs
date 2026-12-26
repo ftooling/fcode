@@ -44,8 +44,94 @@ struct ServerEntry {
     trusted: AtomicBool,
     ephemeral: bool,
     client: Mutex<McpClient>,
-    tools: Vec<NamespacedTool>,
+    tools: std::sync::RwLock<Vec<NamespacedTool>>,
     reconnect_error: std::sync::RwLock<Option<String>>,
+}
+
+fn is_tool_disabled(config: &McpServerConfig, tool: &NamespacedTool) -> bool {
+    config
+        .disabled_tools
+        .iter()
+        .any(|name| name == &tool.original || name == &tool.namespaced)
+}
+
+/// Cached manifest record for one MCP server persisted between daemon restarts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CachedMcpManifest {
+    /// Server name.
+    pub server: String,
+    /// RFC3339 update timestamp.
+    pub updated_at: String,
+    /// Tool descriptors (`name`, `description`, `schema_sha256`).
+    pub tools: Vec<CachedMcpTool>,
+}
+
+/// One cached MCP tool descriptor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CachedMcpTool {
+    /// Original server-local tool name.
+    pub name: String,
+    /// Tool description.
+    pub description: String,
+    /// SHA-256 hex digest of the canonicalized JSON input schema.
+    pub schema_sha256: String,
+}
+
+fn schema_digest(value: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let encoded = serde_json::to_vec(value).unwrap_or_default();
+    let digest = Sha256::digest(&encoded);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Persist discovered MCP tool metadata under `cache_path` atomically.
+///
+/// # Errors
+///
+/// Returns an error if reading, serializing, or atomically writing fails.
+pub fn persist_manifest_cache(
+    cache_path: &Path,
+    server: &str,
+    tools: &[McpToolDescriptor],
+) -> Result<(), String> {
+    let mut entries = load_manifest_cache(cache_path);
+    entries.insert(
+        server.to_string(),
+        CachedMcpManifest {
+            server: server.to_string(),
+            updated_at: jiff::Timestamp::now().to_string(),
+            tools: tools
+                .iter()
+                .map(|tool| CachedMcpTool {
+                    name: tool.name.clone(),
+                    description: tool.description.clone(),
+                    schema_sha256: schema_digest(&tool.parameters),
+                })
+                .collect(),
+        },
+    );
+    if let Some(parent) = cache_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let tmp = cache_path.with_extension("json.tmp");
+    let body = serde_json::to_vec_pretty(&entries).map_err(|error| error.to_string())?;
+    std::fs::write(&tmp, body).map_err(|error| error.to_string())?;
+    std::fs::rename(&tmp, cache_path).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Load persisted MCP tool manifests (returns empty map on missing or corrupt file).
+#[must_use]
+pub fn load_manifest_cache(cache_path: &Path) -> BTreeMap<String, CachedMcpManifest> {
+    let Ok(raw) = std::fs::read_to_string(cache_path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -187,7 +273,7 @@ impl McpSessionRegistry {
                 trusted: AtomicBool::new(trusted),
                 ephemeral: fail_fast,
                 client: Mutex::new(client),
-                tools,
+                tools: std::sync::RwLock::new(tools),
                 reconnect_error: std::sync::RwLock::new(None),
             });
             cleanup.entries.push(Arc::clone(&entry));
@@ -256,13 +342,15 @@ impl McpSessionRegistry {
             && let Some(entry) = sessions.get(&session_id)
         {
             for server in &entry.servers {
-                for tool in &server.tools {
+                let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
+                for tool in guard.iter() {
                     names.insert(tool.namespaced.clone());
                 }
             }
         }
         for server in pending {
-            for tool in &server.tools {
+            let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
+            for tool in guard.iter() {
                 names.insert(tool.namespaced.clone());
             }
         }
@@ -333,7 +421,11 @@ impl McpSessionRegistry {
         };
         let mut tools = Vec::new();
         for server in &entry.servers {
-            for tool in &server.tools {
+            let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
+            for tool in guard.iter() {
+                if is_tool_disabled(&server.config, tool) {
+                    continue;
+                }
                 tools.push(McpToolDescriptor {
                     name: tool.namespaced.clone(),
                     description: format!("[mcp:{}] {}", server.config.name, tool.description),
@@ -357,8 +449,13 @@ impl McpSessionRegistry {
                 server.trusted.load(Ordering::SeqCst)
                     && server
                         .tools
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
                         .iter()
-                        .any(|tool| tool.namespaced == namespaced_tool)
+                        .any(|tool| {
+                            !is_tool_disabled(&server.config, tool)
+                                && tool.namespaced == namespaced_tool
+                        })
             })
         })
     }
@@ -403,11 +500,14 @@ impl McpSessionRegistry {
             };
             let mut found = None;
             for server in &entry.servers {
-                if let Some(tool) = server
-                    .tools
-                    .iter()
-                    .find(|tool| tool.namespaced == namespaced)
-                {
+                let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
+                if let Some(tool) = guard.iter().find(|tool| tool.namespaced == namespaced) {
+                    if is_tool_disabled(&server.config, tool) {
+                        return Err(format!(
+                            "MCP tool `{namespaced}` is disabled for server `{}`",
+                            server.config.name
+                        ));
+                    }
                     found = Some((Arc::clone(server), tool.original.clone()));
                     break;
                 }
@@ -486,6 +586,21 @@ impl McpSessionRegistry {
                             .any(|current| Arc::ptr_eq(current, &server))
                     });
                     if still_live {
+                        let mut other_names = HashSet::new();
+                        if let Some(entry) = sessions.get(&session_id) {
+                            for other in &entry.servers {
+                                if Arc::ptr_eq(other, &server) {
+                                    continue;
+                                }
+                                let guard = other.tools.read().unwrap_or_else(|p| p.into_inner());
+                                for tool in guard.iter() {
+                                    other_names.insert(tool.namespaced.clone());
+                                }
+                            }
+                        }
+                        let refreshed =
+                            namespace_tools(&server.config.name, fresh.tools(), &other_names);
+                        *server.tools.write().unwrap_or_else(|p| p.into_inner()) = refreshed;
                         *client = fresh;
                         if let Ok(mut err_slot) = server.reconnect_error.write() {
                             *err_slot = None;
@@ -532,12 +647,21 @@ impl McpSessionRegistry {
         let mut servers = Vec::new();
         let mut tool_count = 0usize;
         for server in &entry.servers {
-            let names: Vec<&str> = server
-                .tools
+            let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
+            let active_tools: Vec<&NamespacedTool> = guard
+                .iter()
+                .filter(|tool| !is_tool_disabled(&server.config, tool))
+                .collect();
+            let names: Vec<&str> = active_tools
                 .iter()
                 .map(|tool| tool.original.as_str())
                 .collect();
-            tool_count += server.tools.len();
+            let namespaced_names: Vec<String> = active_tools
+                .iter()
+                .map(|tool| tool.namespaced.clone())
+                .collect();
+            let disabled_count = guard.len().saturating_sub(active_tools.len());
+            tool_count += active_tools.len();
             let reconnect_error = server
                 .reconnect_error
                 .read()
@@ -553,7 +677,9 @@ impl McpSessionRegistry {
                 "trusted": server.trusted.load(Ordering::SeqCst),
                 "status": status,
                 "tools": names,
-                "namespaced_tools": server.tools.iter().map(|tool| tool.namespaced.clone()).collect::<Vec<_>>(),
+                "namespaced_tools": namespaced_names,
+                "disabled_tools": server.config.disabled_tools,
+                "disabled_count": disabled_count,
             });
             if !error_field.is_null() {
                 row["error"] = error_field;
@@ -588,15 +714,20 @@ impl McpSessionRegistry {
                 .servers
                 .iter()
                 .flat_map(|server| {
-                    server.tools.iter().map(move |tool| {
-                        json!({
-                            "name": tool.namespaced,
-                            "server": server.config.name,
-                            "tool": tool.original,
-                            "description": tool.description,
-                            "trusted": server.trusted.load(Ordering::SeqCst),
+                    let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
+                    guard
+                        .iter()
+                        .filter(|tool| !is_tool_disabled(&server.config, tool))
+                        .map(|tool| {
+                            json!({
+                                "name": tool.namespaced,
+                                "server": server.config.name,
+                                "tool": tool.original,
+                                "description": tool.description,
+                                "trusted": server.trusted.load(Ordering::SeqCst),
+                            })
                         })
-                    })
+                        .collect::<Vec<_>>()
                 })
                 .collect();
             rows.push(json!({
@@ -759,6 +890,13 @@ pub fn load_static_mcp_configs(path: &Path) -> Vec<McpServerConfig> {
             trusted: entry["trusted"]
                 .as_bool()
                 .or_else(|| entry["auto_approve"].as_bool()),
+            disabled_tools: entry["disabled_tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect(),
         });
     }
     configs
@@ -858,6 +996,7 @@ mod tests {
             timeout_ms: Some(2000),
             trusted: Some(false),
             enabled: true,
+            disabled_tools: Vec::new(),
         };
         let view = registry
             .connect_servers(session, &[bad], false, false)
@@ -891,6 +1030,7 @@ mod tests {
             timeout_ms: Some(1500),
             trusted: Some(false),
             enabled: true,
+            disabled_tools: Vec::new(),
         };
         let mut bad_b = bad_a.clone();
         bad_b.name = "offline-b".to_string();
@@ -928,5 +1068,64 @@ mod tests {
             McpClientError::SessionExpired,
             McpClientError::Transport(_) | McpClientError::SessionExpired
         ));
+    }
+
+    #[test]
+    fn manifest_cache_persists_and_reloads_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = dir.path().join("mcp_manifest_cache.json");
+        let tools = vec![McpToolDescriptor {
+            name: "read_item".to_string(),
+            description: "Read one item".to_string(),
+            parameters: json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+        }];
+        persist_manifest_cache(&cache, "demo-srv", &tools).expect("persist");
+        let loaded = load_manifest_cache(&cache);
+        let entry = loaded.get("demo-srv").expect("demo-srv cached");
+        assert_eq!(entry.tools.len(), 1);
+        assert_eq!(entry.tools[0].name, "read_item");
+        assert_eq!(entry.tools[0].schema_sha256.len(), 64);
+    }
+
+    #[test]
+    fn disabled_tools_filter_matches_original_and_namespaced() {
+        let mut cfg = McpServerConfig {
+            name: "srv".to_string(),
+            transport: "stdio".to_string(),
+            command: "demo".to_string(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            bearer_token: None,
+            timeout_ms: None,
+            enabled: true,
+            trusted: None,
+            disabled_tools: vec!["danger".to_string(), "mcp__srv__noisy".to_string()],
+        };
+        let t_danger = NamespacedTool {
+            namespaced: "mcp__srv__danger".to_string(),
+            original: "danger".to_string(),
+            description: String::new(),
+            parameters: json!({}),
+        };
+        let t_noisy = NamespacedTool {
+            namespaced: "mcp__srv__noisy".to_string(),
+            original: "noisy".to_string(),
+            description: String::new(),
+            parameters: json!({}),
+        };
+        let t_ok = NamespacedTool {
+            namespaced: "mcp__srv__ok".to_string(),
+            original: "ok".to_string(),
+            description: String::new(),
+            parameters: json!({}),
+        };
+        assert!(is_tool_disabled(&cfg, &t_danger));
+        assert!(is_tool_disabled(&cfg, &t_noisy));
+        assert!(!is_tool_disabled(&cfg, &t_ok));
+        cfg.disabled_tools.clear();
+        assert!(!is_tool_disabled(&cfg, &t_danger));
     }
 }

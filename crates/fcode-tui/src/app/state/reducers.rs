@@ -305,12 +305,12 @@ impl AppState {
                             }
                         }
                     }
+                    let raw = data["error"]["message"].as_str().unwrap_or("agent error");
+                    let text = crate::i18n::localize_spend_cap(self.locale, raw)
+                        .unwrap_or_else(|| raw.to_string());
                     self.messages.push(Message {
                         role: Role::Error,
-                        text: data["error"]["message"]
-                            .as_str()
-                            .unwrap_or("agent error")
-                            .to_string(),
+                        text,
                         reasoning: None,
                         reasoning_open: false,
                         tools: Vec::new(),

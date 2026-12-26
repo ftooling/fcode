@@ -1,11 +1,12 @@
 # Privacy Policy
 
-Last updated: 2026-12-22
+Last updated: 2026-12-26
 
-`fcode` is a local-first native coding-agent harness maintained by `ftooling`. This policy covers v1.0.8 and explains what diagnostics can leave your machine, why they exist, and the controls you have.
+`fcode` is a local-first native coding-agent harness maintained by `ftooling`. This policy covers v1.0.9 and explains what diagnostics can leave your machine, why they exist, and the controls you have.
 
 ## Summary
 
+- **Local fcode binaries are 100% tracker-free; this documentation website uses privacy-configured Microsoft Clarity analytics.**
 - Telemetry is **opt-in** and disabled by default.
 - There is **no session replay**, no prompt collection, no source-code collection, and no personal profile or email identification.
 - Optional anonymous diagnostics are processed in the **EU Cloud** at `eu.i.posthog.com` with **IP anonymization** (`$ip: null`), `$geoip_disable: true`, `$process_person_profile: false`, and a stable pseudonymous installation identifier (a one-way SHA-256 of the host name and config path, truncated to 24 hex characters).
@@ -36,6 +37,12 @@ Unknown event names and non-allowlisted properties are dropped before any networ
 - Email addresses, names, usernames, or other personal data
 - Session replay, screen recording, keystrokes, or clipboard contents
 - Device fingerprints or hardware serial numbers
+
+## Local binaries and this website
+
+- **Local fcode binaries are 100% tracker-free.** They embed no analytics SDK, no advertising tracker, and no session replay, and they never load anything from this documentation site. The only optional network diagnostics are the opt-in anonymous PostHog events documented above, which are disabled by default and can be blocked globally with `DO_NOT_TRACK=1` or `FCODE_TELEMETRY=0`.
+- **This documentation website uses privacy-configured Microsoft Clarity analytics** (project `zyxkvr3xge`) on `ftooling.dev/fcode` only. It measures anonymous page views and demo engagement in your browser and never runs inside a local binary.
+- The Clarity loader is privacy-configured: it sends no request at all when Do Not Track (`navigator.doNotTrack`) or Global Privacy Control (`navigator.globalPrivacyControl`) is enabled, and it never sees prompts, source code, workspace paths, or account data. Website analytics stay separate from the optional product diagnostics described above.
 
 ## Your controls
 

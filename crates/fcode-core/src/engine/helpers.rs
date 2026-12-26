@@ -246,6 +246,166 @@ pub(super) fn load_history(
     Ok(turns.split_off(keep))
 }
 
+/// Number of micro-USD in one USD.
+pub(super) const MICRO_USD_PER_USD: u128 = 1_000_000;
+
+/// Conservative micro-USD estimate for one model step, shared by the spend-cap
+/// checks and the journal spend reconstruction.
+///
+/// The blended rate is $3/M input and $15/M output, which is exactly 3 and 15
+/// micro-USD per token respectively. Integer arithmetic keeps repeated step
+/// sums exact (for example `10 * $0.30 == $3.00`).
+pub(super) fn estimate_conservative_cost_micro_usd(model: &str, usage: TokenUsage) -> u128 {
+    let lower = model.to_ascii_lowercase();
+    if lower.ends_with(":free")
+        || lower.contains("ollama/")
+        || lower.contains("lmstudio/")
+        || lower.contains("llamacpp/")
+        || lower.contains("local/")
+    {
+        return 0;
+    }
+    let input = u128::from(usage.input_tokens);
+    let output = u128::from(usage.output_tokens);
+    input
+        .saturating_mul(3)
+        .saturating_add(output.saturating_mul(15))
+}
+
+/// Convert a finite USD amount to rounded micro-USD, clamping invalid or huge
+/// values to a safe endpoint. Used for costs reconstructed through the public
+/// floating-point API.
+pub(super) fn cost_usd_to_micro_usd(value: f64) -> u128 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    let scaled = (value * MICRO_USD_PER_USD as f64).round();
+    if !scaled.is_finite() {
+        return u128::MAX;
+    }
+    scaled as u128
+}
+
+/// Convert a configured USD cap to rounded micro-USD. Non-finite and
+/// non-positive caps are invalid, matching the previous filter semantics.
+pub(super) fn cap_usd_to_micro_usd(value: f64) -> Option<u128> {
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    Some(cost_usd_to_micro_usd(value).max(1))
+}
+
+/// Convert exact micro-USD back to USD for display and public readouts.
+pub(super) fn micro_usd_to_usd(value: u128) -> f64 {
+    value as f64 / MICRO_USD_PER_USD as f64
+}
+
+/// Exact journal spend reconstruction plus its integer micro-USD cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct JournalSpend {
+    pub(super) spend: SessionSpend,
+    pub(super) cost_micro_usd: u128,
+}
+
+/// Reconstruct the cumulative token usage and estimated spend of a session
+/// from its durable journal.
+///
+/// The journal is the single source of truth, so the totals survive daemon and
+/// process restarts without a separate running-balance column that could drift
+/// from the events it summarizes.
+///
+/// Each turn takes the per-metric maximum of its summed `StepCompleted` events
+/// and its `AssistantMessage` usage. A normal turn's step events dominate, a
+/// legacy journal with no step telemetry still uses the assistant message, and
+/// a partial `StepCompleted` journal failure can never undercount the recorded
+/// turn. Costs are summed as exact integer micro-USD so iteration order and
+/// floating-point drift cannot move a total below an exact cap.
+///
+/// # Errors
+///
+/// Returns a store error when a journal page cannot be read.
+pub(super) fn session_spend_from_journal(
+    store: &MemoryStore,
+    session_id: SessionId,
+) -> Result<JournalSpend, CoreError> {
+    let mut step_cost: HashMap<TurnId, u128> = HashMap::new();
+    let mut step_tokens: HashMap<TurnId, (u64, u64, u64)> = HashMap::new();
+    let mut assistant_usage: HashMap<TurnId, (String, TokenUsage)> = HashMap::new();
+    let mut after = 0_u64;
+    loop {
+        let page = store.load_events(session_id, after, fcode_protocol::MAX_EVENT_PAGE)?;
+        if page.is_empty() {
+            break;
+        }
+        after = page.last().map_or(after, |event| event.seq);
+        for event in page {
+            match event.kind {
+                SessionEventKind::StepCompleted {
+                    turn_id,
+                    model,
+                    usage,
+                    ..
+                } => {
+                    let cost = step_cost.entry(turn_id).or_insert(0);
+                    *cost =
+                        cost.saturating_add(estimate_conservative_cost_micro_usd(&model, usage));
+                    let tokens = step_tokens.entry(turn_id).or_insert((0, 0, 0));
+                    tokens.0 = tokens.0.saturating_add(usage.input_tokens);
+                    tokens.1 = tokens.1.saturating_add(usage.output_tokens);
+                    tokens.2 = tokens
+                        .2
+                        .saturating_add(usage.cached_input_tokens.unwrap_or(0));
+                }
+                SessionEventKind::AssistantMessage {
+                    turn_id,
+                    model,
+                    usage: Some(usage),
+                    ..
+                } => {
+                    assistant_usage.entry(turn_id).or_insert((model, usage));
+                }
+                SessionEventKind::AssistantMessage { .. } => {}
+                _ => {}
+            }
+        }
+    }
+    let mut spend = SessionSpend::default();
+    let mut total_cost_micro_usd = 0_u128;
+    let mut turns: std::collections::BTreeSet<TurnId> = step_cost.keys().copied().collect();
+    turns.extend(assistant_usage.keys().copied());
+    for turn_id in turns {
+        let step_cost_micro_usd = step_cost.get(&turn_id).copied().unwrap_or(0);
+        let (step_input, step_output, step_cached) =
+            step_tokens.get(&turn_id).copied().unwrap_or((0, 0, 0));
+        let (assistant_cost_micro_usd, assistant_input, assistant_output, assistant_cached) =
+            match assistant_usage.get(&turn_id) {
+                Some((model, usage)) => (
+                    estimate_conservative_cost_micro_usd(model, *usage),
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_input_tokens.unwrap_or(0),
+                ),
+                None => (0, 0, 0, 0),
+            };
+        total_cost_micro_usd =
+            total_cost_micro_usd.saturating_add(step_cost_micro_usd.max(assistant_cost_micro_usd));
+        spend.input_tokens = spend
+            .input_tokens
+            .saturating_add(step_input.max(assistant_input));
+        spend.output_tokens = spend
+            .output_tokens
+            .saturating_add(step_output.max(assistant_output));
+        spend.cached_input_tokens = spend
+            .cached_input_tokens
+            .saturating_add(step_cached.max(assistant_cached));
+    }
+    spend.estimated_cost_usd = micro_usd_to_usd(total_cost_micro_usd);
+    Ok(JournalSpend {
+        spend,
+        cost_micro_usd: total_cost_micro_usd,
+    })
+}
+
 pub(super) fn truncate(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
         return value.to_string();

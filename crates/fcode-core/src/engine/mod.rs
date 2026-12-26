@@ -27,6 +27,7 @@ use fcode_protocol::{
 use fs2::FileExt;
 use futures::FutureExt;
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast};
 use tracing::Instrument;
@@ -100,10 +101,12 @@ struct TurnRequest {
     max_steps: Option<usize>,
     max_tokens: Option<u32>,
     model_override: Option<String>,
+    max_turn_cost_usd: Option<f64>,
+    max_session_cost_usd: Option<f64>,
 }
 
 /// Per-session runtime options applied to every prompt in the session.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionOptions {
     /// Optional per-session step budget override (clamped to 4..=512).
     pub max_steps: Option<usize>,
@@ -111,10 +114,14 @@ pub struct SessionOptions {
     pub max_tokens: Option<u32>,
     /// Optional instructions appended to the system prompt for this session.
     pub system_prompt_append: Option<String>,
+    /// Optional per-turn estimated USD spend cap.
+    pub max_turn_cost_usd: Option<f64>,
+    /// Optional per-session cumulative estimated USD spend cap.
+    pub max_session_cost_usd: Option<f64>,
 }
 
 /// Per-prompt overrides layered on top of [`SessionOptions`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PromptOptions {
     /// Per-turn step budget override.
     pub max_steps: Option<usize>,
@@ -122,6 +129,79 @@ pub struct PromptOptions {
     pub max_tokens: Option<u32>,
     /// Per-turn provider/model route switch.
     pub model: Option<String>,
+    /// Per-turn estimated USD spend cap override.
+    pub max_turn_cost_usd: Option<f64>,
+    /// Per-session cumulative estimated USD spend cap override.
+    pub max_session_cost_usd: Option<f64>,
+}
+
+/// Evaluate whether accumulated turn or session spend has reached a configured
+/// cap. Returns `Some(reason)` when the turn should pause before making another
+/// provider call, or `None` when within budget.
+///
+/// `session_cost_usd` must be the cumulative session spend: every prior turn
+/// plus the current turn. Passing only the current turn here silently disables
+/// `max_session_cost_usd` after the first turn.
+#[must_use]
+pub fn check_spend_cap(
+    turn_cost_usd: f64,
+    session_cost_usd: f64,
+    max_turn_cost_usd: Option<f64>,
+    max_session_cost_usd: Option<f64>,
+) -> Option<String> {
+    check_spend_cap_micro_usd(
+        cost_usd_to_micro_usd(turn_cost_usd),
+        cost_usd_to_micro_usd(session_cost_usd),
+        max_turn_cost_usd.and_then(cap_usd_to_micro_usd),
+        max_session_cost_usd.and_then(cap_usd_to_micro_usd),
+    )
+}
+
+/// Integer-unit spend-cap check shared by the turn loop and journal
+/// reconstruction. Costs are exact micro-USD integers so repeated additions
+/// cannot drift below an exact cap.
+pub(super) fn check_spend_cap_micro_usd(
+    turn_cost_micro_usd: u128,
+    session_cost_micro_usd: u128,
+    max_turn_cost_micro_usd: Option<u128>,
+    max_session_cost_micro_usd: Option<u128>,
+) -> Option<String> {
+    if let Some(cap) = max_turn_cost_micro_usd
+        && turn_cost_micro_usd >= cap
+    {
+        let turn_cost_usd = micro_usd_to_usd(turn_cost_micro_usd);
+        let cap_usd = micro_usd_to_usd(cap);
+        return Some(format!(
+            "turn spend cap reached (${turn_cost_usd:.4} >= ${cap_usd:.4}); raise max_turn_cost_usd or start a new turn"
+        ));
+    }
+    if let Some(cap) = max_session_cost_micro_usd
+        && session_cost_micro_usd >= cap
+    {
+        let session_cost_usd = micro_usd_to_usd(session_cost_micro_usd);
+        let cap_usd = micro_usd_to_usd(cap);
+        return Some(format!(
+            "session spend cap reached (${session_cost_usd:.4} >= ${cap_usd:.4}); raise max_session_cost_usd or start a new session"
+        ));
+    }
+    None
+}
+
+/// Cumulative token usage and estimated spend of one session.
+///
+/// Reconstructed from the durable journal by
+/// [`SessionEngine::session_spend`], so the values survive daemon and process
+/// restarts and always match what the spend caps enforce.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SessionSpend {
+    /// Input tokens across every journaled provider call.
+    pub input_tokens: u64,
+    /// Output tokens across every journaled provider call.
+    pub output_tokens: u64,
+    /// Cached input tokens across every journaled provider call.
+    pub cached_input_tokens: u64,
+    /// Conservative estimated spend in USD across the whole session.
+    pub estimated_cost_usd: f64,
 }
 
 /// Request to create a session.
@@ -188,6 +268,8 @@ pub struct PromptTicket {
     max_steps: Option<usize>,
     max_tokens: Option<u32>,
     model: Option<String>,
+    max_turn_cost_usd: Option<f64>,
+    max_session_cost_usd: Option<f64>,
 }
 
 impl PromptTicket {
@@ -212,6 +294,14 @@ impl PromptTicket {
     /// Select a provider/model route for this turn.
     pub fn set_model(&mut self, model: impl Into<String>) {
         self.model = Some(model.into());
+    }
+    /// Override the per-turn estimated USD spend cap for this turn.
+    pub fn set_max_turn_cost_usd(&mut self, value: f64) {
+        self.max_turn_cost_usd = Some(value);
+    }
+    /// Override the per-session estimated USD spend cap for this turn.
+    pub fn set_max_session_cost_usd(&mut self, value: f64) {
+        self.max_session_cost_usd = Some(value);
     }
 }
 
@@ -448,6 +538,9 @@ impl SessionEngine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             store.session(session_id)?;
+            let encoded =
+                serde_json::to_string(&options).map_err(fcode_memory::MemoryError::Json)?;
+            store.set_session_options(session_id, &encoded)?;
         }
         self.inner
             .session_options
@@ -457,16 +550,56 @@ impl SessionEngine {
         Ok(())
     }
 
-    /// Read the configured per-session runtime options.
+    /// Read the configured per-session runtime options, loading durable
+    /// options from the store when they are not cached in memory yet.
     #[must_use]
     pub fn session_options(&self, session_id: SessionId) -> SessionOptions {
-        self.inner
+        {
+            let cache = self
+                .inner
+                .session_options
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(options) = cache.get(&session_id) {
+                return options.clone();
+            }
+        }
+        let loaded = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match store.session_options_json(session_id) {
+                Ok(Some(encoded)) => match serde_json::from_str::<SessionOptions>(&encoded) {
+                    Ok(options) => Some(options),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            %session_id,
+                            "stored session options could not be decoded"
+                        );
+                        None
+                    }
+                },
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(%error, %session_id, "stored session options could not be loaded");
+                    None
+                }
+            }
+        };
+        let mut cache = self
+            .inner
             .session_options
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&session_id)
-            .cloned()
-            .unwrap_or_default()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = cache.get(&session_id) {
+            return existing.clone();
+        }
+        let options = loaded.unwrap_or_default();
+        cache.insert(session_id, options.clone());
+        options
     }
 
     /// Create a session and optionally submit its first prompt.
@@ -575,6 +708,8 @@ impl SessionEngine {
             let options = PromptOptions {
                 max_steps: request.options.max_steps,
                 max_tokens: request.options.max_tokens,
+                max_turn_cost_usd: request.options.max_turn_cost_usd,
+                max_session_cost_usd: request.options.max_session_cost_usd,
                 model: None,
             };
             Some(
@@ -676,6 +811,7 @@ impl SessionEngine {
                 max_steps,
                 max_tokens: None,
                 model: None,
+                ..PromptOptions::default()
             },
         )
         .await
@@ -720,6 +856,12 @@ impl SessionEngine {
         }
         if let Some(value) = options.max_tokens {
             ticket.set_max_tokens(value);
+        }
+        if let Some(value) = options.max_turn_cost_usd {
+            ticket.set_max_turn_cost_usd(value);
+        }
+        if let Some(value) = options.max_session_cost_usd {
+            ticket.set_max_session_cost_usd(value);
         }
         if let Some(model) = options.model {
             if model.trim().is_empty() || model.len() > 512 {
@@ -895,6 +1037,8 @@ impl SessionEngine {
             max_steps: None,
             max_tokens: None,
             model: None,
+            max_turn_cost_usd: None,
+            max_session_cost_usd: None,
         })
     }
 
@@ -933,6 +1077,8 @@ impl SessionEngine {
         let max_steps = ticket.max_steps;
         let max_tokens = ticket.max_tokens;
         let model_override = ticket.model;
+        let max_turn_cost_usd = ticket.max_turn_cost_usd;
+        let max_session_cost_usd = ticket.max_session_cost_usd;
         let task = tokio::spawn(async move {
             let _guard = guard;
             engine
@@ -946,6 +1092,8 @@ impl SessionEngine {
                     max_steps,
                     max_tokens,
                     model_override,
+                    max_turn_cost_usd,
+                    max_session_cost_usd,
                 })
                 .await
         });
@@ -1584,6 +1732,26 @@ impl SessionEngine {
         let events = store.load_events(session_id, 0, fcode_protocol::DEFAULT_EVENT_PAGE)?;
         Ok(SessionSnapshot { summary, events })
     }
+
+    /// Cumulative token usage and estimated spend of a session, reconstructed
+    /// from the durable journal.
+    ///
+    /// This is the same total the `max_session_cost_usd` cap enforces, so a
+    /// client readout can never disagree with the cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::SessionNotFound`] for an unknown session or a
+    /// store error when a journal page cannot be read.
+    pub fn session_spend(&self, session_id: SessionId) -> Result<SessionSpend, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.session(session_id)?;
+        Ok(session_spend_from_journal(&store, session_id)?.spend)
+    }
 }
 
 mod helpers;
@@ -1592,3 +1760,264 @@ mod tools;
 mod turn;
 
 use helpers::*;
+
+#[cfg(test)]
+mod spend_cap_tests {
+    use super::check_spend_cap;
+
+    #[test]
+    fn spend_cap_enforces_turn_and_session_limits_and_ignores_invalid() {
+        assert_eq!(check_spend_cap(0.05, 0.20, Some(0.10), Some(0.50)), None);
+        assert!(
+            check_spend_cap(0.10, 0.10, Some(0.10), Some(0.50))
+                .expect("turn cap")
+                .contains("turn spend cap")
+        );
+        assert!(
+            check_spend_cap(0.05, 0.50, Some(0.10), Some(0.50))
+                .expect("session cap")
+                .contains("session spend cap")
+        );
+        assert_eq!(check_spend_cap(1.0, 2.0, Some(0.0), Some(f64::NAN)), None);
+    }
+
+    #[test]
+    fn session_cap_compares_cumulative_spend_and_reports_both_amounts() {
+        // A cheap current turn must still trip when prior turns already used
+        // the session budget: the session argument is cumulative by contract.
+        let reason = check_spend_cap(0.01, 0.60, Some(1.0), Some(0.50))
+            .expect("cumulative session spend must trip the cap");
+        assert!(reason.contains("session spend cap reached"), "{reason}");
+        assert!(reason.contains("$0.6000 >= $0.5000"), "{reason}");
+        // Structured hints stay in the English core message; clients localize
+        // by matching the stable `spend cap reached` marker.
+        assert!(reason.contains("max_session_cost_usd"), "{reason}");
+
+        let turn_reason = check_spend_cap(0.60, 1.80, Some(0.50), Some(5.0))
+            .expect("turn cap must win before the session cap");
+        assert!(
+            turn_reason.contains("turn spend cap reached"),
+            "{turn_reason}"
+        );
+        assert!(turn_reason.contains("$0.6000 >= $0.5000"), "{turn_reason}");
+        assert!(turn_reason.contains("max_turn_cost_usd"), "{turn_reason}");
+    }
+}
+
+#[cfg(test)]
+mod session_spend_tests {
+    use super::*;
+
+    fn step_event(
+        session: SessionId,
+        seq: u64,
+        turn: TurnId,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> SessionEvent {
+        SessionEvent::new(
+            session,
+            seq,
+            SessionEventKind::StepCompleted {
+                turn_id: turn,
+                step: u32::try_from(seq).unwrap_or(u32::MAX),
+                model: model.to_string(),
+                usage: TokenUsage {
+                    input_tokens,
+                    output_tokens,
+                    reasoning_tokens: None,
+                    cached_input_tokens: None,
+                },
+                tool_calls: 0,
+                duration_ms: 1,
+            },
+        )
+    }
+
+    fn assistant_event(
+        session: SessionId,
+        seq: u64,
+        turn: TurnId,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> SessionEvent {
+        SessionEvent::new(
+            session,
+            seq,
+            SessionEventKind::AssistantMessage {
+                turn_id: turn,
+                text: "answer".to_string(),
+                reasoning: None,
+                model: model.to_string(),
+                usage: Some(TokenUsage {
+                    input_tokens,
+                    output_tokens,
+                    reasoning_tokens: None,
+                    cached_input_tokens: None,
+                }),
+            },
+        )
+    }
+
+    #[test]
+    fn journal_reconstruction_counts_every_turn_exactly_once() {
+        let store = MemoryStore::open_in_memory().expect("store");
+        let summary = new_summary("spend", "/workspace/fcode", "mock-alpha/model-fast");
+        let session = summary.id;
+        store.upsert_session(&summary).expect("session");
+
+        let journaled = TurnId::new();
+        let legacy = TurnId::new();
+        let free = TurnId::new();
+        // Turn with step telemetry: two $0.30 steps plus the duplicate usage
+        // on the assistant message that must not be counted twice.
+        store
+            .append_event(&step_event(
+                session,
+                1,
+                journaled,
+                "mock-alpha/model-fast",
+                60_000,
+                8_000,
+            ))
+            .expect("step 1");
+        store
+            .append_event(&step_event(
+                session,
+                2,
+                journaled,
+                "mock-alpha/model-fast",
+                60_000,
+                8_000,
+            ))
+            .expect("step 2");
+        store
+            .append_event(&assistant_event(
+                session,
+                3,
+                journaled,
+                "mock-alpha/model-fast",
+                60_000,
+                8_000,
+            ))
+            .expect("assistant");
+        // Turn from a journal written before step telemetry existed: only the
+        // assistant message carries usage, so it is the fallback.
+        store
+            .append_event(&assistant_event(
+                session,
+                4,
+                legacy,
+                "mock-alpha/model-fast",
+                100_000,
+                20_000,
+            ))
+            .expect("legacy assistant");
+        // Free and local models never contribute spend.
+        store
+            .append_event(&step_event(
+                session,
+                5,
+                free,
+                "openrouter/demo:free",
+                500,
+                500,
+            ))
+            .expect("free step");
+
+        let reconstructed = session_spend_from_journal(&store, session).expect("spend");
+        let spend = reconstructed.spend;
+        assert!(
+            (spend.estimated_cost_usd - 1.2).abs() < 1e-9,
+            "{}",
+            spend.estimated_cost_usd
+        );
+        assert_eq!(reconstructed.cost_micro_usd, 1_200_000);
+        // Tokens are counted for every model; only the cost of free/local
+        // models collapses to zero.
+        assert_eq!(spend.input_tokens, 220_500);
+        assert_eq!(spend.output_tokens, 36_500);
+    }
+
+    #[test]
+    fn partial_step_journal_failure_uses_the_higher_assistant_usage() {
+        let store = MemoryStore::open_in_memory().expect("store");
+        let summary = new_summary("partial", "/workspace/fcode", "mock-alpha/model-fast");
+        let session = summary.id;
+        store.upsert_session(&summary).expect("session");
+
+        let turn = TurnId::new();
+        // Two steps were attempted, but only one StepCompleted write landed.
+        store
+            .append_event(&step_event(
+                session,
+                1,
+                turn,
+                "mock-alpha/model-fast",
+                60_000,
+                8_000,
+            ))
+            .expect("step 1");
+        // The assistant message still records the final step; taking the max
+        // keeps the recorded turn from undercounting the failed step telemetry.
+        store
+            .append_event(&assistant_event(
+                session,
+                2,
+                turn,
+                "mock-alpha/model-fast",
+                100_000,
+                20_000,
+            ))
+            .expect("assistant");
+
+        let reconstructed = session_spend_from_journal(&store, session).expect("spend");
+        assert_eq!(reconstructed.cost_micro_usd, 600_000);
+        assert_eq!(reconstructed.spend.estimated_cost_usd, 0.6);
+        assert_eq!(reconstructed.spend.input_tokens, 100_000);
+        assert_eq!(reconstructed.spend.output_tokens, 20_000);
+    }
+
+    #[test]
+    fn ten_exact_steps_reach_the_exact_session_cap() {
+        let usage = TokenUsage {
+            input_tokens: 60_000,
+            output_tokens: 8_000,
+            reasoning_tokens: None,
+            cached_input_tokens: None,
+        };
+        let step = estimate_conservative_cost_micro_usd("mock-alpha/model-fast", usage);
+        assert_eq!(step, 300_000);
+        let total = (0..10).fold(0_u128, |sum, _| sum.saturating_add(step));
+        assert_eq!(total, 3_000_000);
+        let cap = cap_usd_to_micro_usd(3.0).expect("positive cap");
+        assert_eq!(cap, 3_000_000);
+        let reason =
+            check_spend_cap_micro_usd(0, total, None, Some(cap)).expect("exact cap must trip");
+        assert!(reason.contains("session spend cap reached"), "{reason}");
+        assert!(reason.contains("$3.0000 >= $3.0000"), "{reason}");
+        // The public f64 helper also rounds conservatively to integer micro-USD.
+        let reason = check_spend_cap(
+            2.999_999_999_999_999_6,
+            2.999_999_999_999_999_6,
+            None,
+            Some(3.0),
+        )
+        .expect("rounded public sum must trip at the exact cap");
+        assert!(reason.contains("$3.0000 >= $3.0000"), "{reason}");
+    }
+
+    #[test]
+    fn reconstruction_for_an_empty_session_is_zero() {
+        let store = MemoryStore::open_in_memory().expect("store");
+        let summary = new_summary("empty", "/workspace/fcode", "mock-alpha/model-fast");
+        let session = summary.id;
+        store.upsert_session(&summary).expect("session");
+        let spend = session_spend_from_journal(&store, session)
+            .expect("spend")
+            .spend;
+        assert_eq!(spend, SessionSpend::default());
+    }
+}

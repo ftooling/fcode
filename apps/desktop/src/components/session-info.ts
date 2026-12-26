@@ -109,9 +109,18 @@ export function collectSessionInfo(
     summaryUsage.cached_tokens,
     summary.tokens?.cached,
   );
-  const totals = summaryInput + summaryOutput + summaryCached > 0
-    ? { input: summaryInput, output: summaryOutput, cached: summaryCached }
-    : usageTotals(source);
+  const totals = source.sessionSpend &&
+    (source.sessionSpend.input_tokens > 0 ||
+      source.sessionSpend.output_tokens > 0 ||
+      source.sessionSpend.cached_input_tokens > 0)
+    ? {
+        input: source.sessionSpend.input_tokens,
+        output: source.sessionSpend.output_tokens,
+        cached: source.sessionSpend.cached_input_tokens,
+      }
+    : summaryInput + summaryOutput + summaryCached > 0
+      ? { input: summaryInput, output: summaryOutput, cached: summaryCached }
+      : usageTotals(source);
 
   const model = source.model || String(summary.model ?? "") || "-";
   const provider = String(
@@ -141,6 +150,7 @@ export function collectSessionInfo(
     outputTokens: totals.output,
     cachedTokens: totals.cached,
     estimatedCost: firstPositive(
+      source.sessionSpend?.estimated_cost_usd,
       summary.estimated_cost_usd,
       summary.total_estimated_cost_usd,
       summary.cost_usd,

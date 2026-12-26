@@ -1,12 +1,22 @@
 # CLI & TUI
 
+## Recorded demos
+
+Three short VHS terminal recordings of the CLI surfaces documented on this
+page. The GIFs ship with the documentation site, so they stay local to your
+browser and are never fetched by a local `fcode` binary.
+
+![Terminal recording running fcode --version, fcode --help, and fcode attach --help](/demo/fcode-install-tui.gif)
+![Terminal recording running fcode daemon status, fcode session list, and fcode attach --help](/demo/fcode-attach.gif)
+![Terminal recording running fcode-mcp --version, fcode mcp --help, fcode plugin --help, and fcode swarm --help](/demo/fcode-swarm-mcp.gif)
+
 `fcode` is one binary: it starts the TUI, runs headless turns, orchestrates swarms,
 and manages the daemon. The TUI (`fcode-tui`) is a Ratatui client that speaks HTTP
 and SSE to the daemon: it never owns a second history.
 
 ## `fcode --help`
 
-Output of `fcode --help` on v1.0.8:
+Output of `fcode --help` on v1.0.9:
 
 ```text
 fcode: native coding-agent harness
@@ -58,7 +68,7 @@ SWARM OPTIONS:
 
 The default route comes from `FCODE_MODEL`, falling back to the first ready
 provider. `fcode --version` prints the version and baked short git commit SHA
-(`fcode 1.0.8 (commit abc1234)`).
+(`fcode 1.0.9 (commit abc1234)`).
 
 ## Headless runs
 

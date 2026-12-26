@@ -25,6 +25,59 @@ pub(super) fn dispatch_slash(
             start_draft_session(state, runtime, client, tx, active_session);
         }
         "/sessions" => state.open_mode(Mode::SessionTree),
+        "/attach" => {
+            if rest.is_empty() {
+                state.set_status("usage: /attach <session_id>");
+            } else {
+                let target = rest.to_string();
+                let check = runtime.block_on(client.get(&format!("/api/v1/sessions/{target}")));
+                match check {
+                    Ok(_) => {
+                        state.switch_session(target.clone());
+                        if let Ok(mut active) = active_session.lock() {
+                            *active = Some(target.clone());
+                        }
+                        state.set_status(format!("attached · {target}"));
+                    }
+                    Err(error) => {
+                        state.set_status(format!("attach failed: {error}"));
+                    }
+                }
+            }
+        }
+        "/handoff" => {
+            if let Some(session) = state.session.clone() {
+                let title = if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.to_string())
+                };
+                let body = json!({ "title": title });
+                match runtime.block_on(
+                    client.post(&format!("/api/v1/sessions/{session}/handoff"), body),
+                ) {
+                    Ok(resp) => {
+                        if let Some(child_id) = resp["session"]["id"].as_str() {
+                            let child = child_id.to_string();
+                            state.switch_session(child.clone());
+                            if let Ok(mut active) = active_session.lock() {
+                                *active = Some(child.clone());
+                            }
+                            state.set_status(format!(
+                                "handoff created · {child} (parent journal kept)"
+                            ));
+                        } else {
+                            state.set_status("handoff failed: daemon returned no child session id");
+                        }
+                    }
+                    Err(error) => {
+                        state.set_status(format!("handoff failed: {error}"));
+                    }
+                }
+            } else {
+                state.set_status("handoff requires an active session");
+            }
+        }
         "/models" => state.open_mode(Mode::ModelPicker),
         "/mode" => {
             if rest.is_empty() {
@@ -740,10 +793,46 @@ pub(super) fn dispatch_slash(
         }
         "/cost" => {
             let tokens = state.animation.tokens;
-            state.set_status(format!(
-                "cost · {tokens} tokens this session · {} elapsed",
-                state.animation.elapsed_label()
-            ));
+            let elapsed = state.animation.elapsed_label();
+            let locale = state.locale;
+            match state.session.clone() {
+                Some(session_id) => {
+                    let client = client.clone();
+                    let tx = tx.clone();
+                    runtime.spawn(async move {
+                        let line = |tokens: u64, usd: &str| {
+                            fcode_tui::i18n::strings(locale)
+                                .cost_line
+                                .replace("{tokens}", &tokens.to_string())
+                                .replace("{usd}", usd)
+                                .replace("{elapsed}", &elapsed)
+                        };
+                        let message = match client.session_spend(&session_id).await {
+                            Ok(spend) => {
+                                let total = spend["input_tokens"].as_u64().unwrap_or(0)
+                                    + spend["output_tokens"].as_u64().unwrap_or(0)
+                                    + spend["cached_input_tokens"].as_u64().unwrap_or(0);
+                                let usd = spend["estimated_cost_usd"].as_f64().unwrap_or(0.0);
+                                line(total, &format!("${usd:.4}"))
+                            }
+                            Err(_) => line(tokens, "-"),
+                        };
+                        let _ = tx.send(UiEvent::ActionDone {
+                            message,
+                            session: None,
+                        });
+                    });
+                }
+                None => {
+                    state.set_status(
+                        fcode_tui::i18n::strings(locale)
+                            .cost_line
+                            .replace("{tokens}", &tokens.to_string())
+                            .replace("{usd}", "-")
+                            .replace("{elapsed}", &elapsed),
+                    );
+                }
+            }
         }
         "/status" => {
             state.set_status(format!(

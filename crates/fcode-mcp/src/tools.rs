@@ -980,10 +980,8 @@ fn memory_search_handler(context: &ToolContext, arguments: Value) -> Result<Valu
     Ok(serde_json::json!({"hits": hits, "count": hits.len()}))
 }
 
-fn web_fetch_handler(context: &ToolContext, arguments: Value) -> Result<Value, McpServerError> {
-    let _ = context;
-    let input: WebFetchInput = parse(WEB_FETCH_TOOL, arguments)?;
-    let url = url::Url::parse(&input.url)
+fn validate_fetch_url(raw: &str) -> Result<(url::Url, String, u16), McpServerError> {
+    let url = url::Url::parse(raw)
         .map_err(|error| McpServerError::Handler(format!("invalid URL: {error}")))?;
     if url.scheme() != "https" {
         return Err(McpServerError::Handler(
@@ -1011,39 +1009,103 @@ fn web_fetch_handler(context: &ToolContext, arguments: Value) -> Result<Value, M
         )));
     }
     let port = url.port_or_known_default().unwrap_or(443);
-    let addresses = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|error| McpServerError::Handler(format!("DNS resolution failed: {error}")))?
-        .map(|address| address.ip())
-        .collect::<Vec<_>>();
-    if addresses.is_empty() {
-        return Err(McpServerError::Handler(
-            "DNS returned no addresses".to_string(),
-        ));
-    }
-    crate::ssrf::guard_resolved_addresses(&addresses)
-        .map_err(|error| McpServerError::Handler(error.to_string()))?;
-    let pinned = addresses[0];
-    let client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        // Pin the validated DNS answer so reqwest cannot re-resolve to a
-        // loopback/private address between the guard and the connection.
-        .resolve(&host, SocketAddr::new(pinned, port))
-        .build()
-        .map_err(|error| McpServerError::Handler(format!("HTTP client: {error}")))?;
-    let response = client
-        .get(url)
-        .header("accept", "text/html,application/json,text/plain;q=0.9")
-        .send()
-        .map_err(|error| McpServerError::Handler(format!("fetch failed: {error}")))?;
+    Ok((url, host, port))
+}
+
+fn fetch_redirect_key(url: &url::Url) -> String {
+    let mut normalized = url.clone();
+    normalized.set_fragment(None);
+    normalized.to_string()
+}
+
+fn web_fetch_handler(context: &ToolContext, arguments: Value) -> Result<Value, McpServerError> {
+    const MAX_REDIRECTS: usize = 5;
+    const OVERALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    let _ = context;
+    let input: WebFetchInput = parse(WEB_FETCH_TOOL, arguments)?;
+    let (mut current_url, _, _) = validate_fetch_url(&input.url)?;
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(fetch_redirect_key(&current_url));
+    let deadline = std::time::Instant::now() + OVERALL_TIMEOUT;
+    let mut redirects = 0usize;
+
+    let (response, final_url) = loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(McpServerError::Handler(format!(
+                "fetch timed out after {}s",
+                OVERALL_TIMEOUT.as_secs()
+            )));
+        }
+        let (url, host, port) = validate_fetch_url(current_url.as_str())?;
+        let addresses = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|error| McpServerError::Handler(format!("DNS resolution failed: {error}")))?
+            .map(|address| address.ip())
+            .collect::<Vec<_>>();
+        if addresses.is_empty() {
+            return Err(McpServerError::Handler(
+                "DNS returned no addresses".to_string(),
+            ));
+        }
+        crate::ssrf::guard_resolved_addresses(&addresses)
+            .map_err(|error| McpServerError::Handler(error.to_string()))?;
+        let pinned = addresses[0];
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(remaining)
+            // Pin the validated DNS answer so reqwest cannot re-resolve to a
+            // loopback/private address between the guard and the connection.
+            .resolve(&host, SocketAddr::new(pinned, port))
+            .build()
+            .map_err(|error| McpServerError::Handler(format!("HTTP client: {error}")))?;
+        let response = client
+            .get(url.clone())
+            .header("accept", "text/html,application/json,text/plain;q=0.9")
+            .send()
+            .map_err(|error| McpServerError::Handler(format!("fetch failed: {error}")))?;
+        let status = response.status();
+        if status.is_redirection() {
+            if redirects >= MAX_REDIRECTS {
+                return Err(McpServerError::Handler(format!(
+                    "fetch exceeded {MAX_REDIRECTS} redirects from {}",
+                    input.url
+                )));
+            }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| {
+                    McpServerError::Handler(format!(
+                        "fetch returned redirect HTTP {} without Location header",
+                        status.as_u16()
+                    ))
+                })?;
+            let next_url = url.join(location).map_err(|error| {
+                McpServerError::Handler(format!("invalid redirect Location `{location}`: {error}"))
+            })?;
+            let (validated, _, _) = validate_fetch_url(next_url.as_str())?;
+            let key = fetch_redirect_key(&validated);
+            if !visited.insert(key) {
+                return Err(McpServerError::Handler(format!(
+                    "fetch detected redirect loop at {validated}"
+                )));
+            }
+            current_url = validated;
+            redirects += 1;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(McpServerError::Handler(format!(
+                "fetch returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        break (response, url);
+    };
     let status = response.status();
-    if !status.is_success() {
-        return Err(McpServerError::Handler(format!(
-            "fetch returned HTTP {}",
-            status.as_u16()
-        )));
-    }
     use std::io::Read as _;
     let mut body = String::new();
     response
@@ -1052,6 +1114,7 @@ fn web_fetch_handler(context: &ToolContext, arguments: Value) -> Result<Value, M
         .map_err(|error| McpServerError::Handler(format!("read body: {error}")))?;
     Ok(serde_json::json!({
         "status": status.as_u16(),
+        "url": final_url.to_string(),
         "body": body,
         "truncated": body.len() >= 256 * 1024,
     }))
@@ -1653,5 +1716,17 @@ mod tests {
         .expect("policy");
         let denied: PolicyOutput = serde_json::from_value(denied).expect("decode");
         assert!(!denied.allowed);
+    }
+
+    #[test]
+    fn web_fetch_url_validation_and_redirect_key_strip_fragments() {
+        assert!(validate_fetch_url("http://example.com").is_err());
+        assert!(validate_fetch_url("https://user:pass@example.com").is_err());
+        assert!(validate_fetch_url("https://localhost/secret").is_err());
+        assert!(validate_fetch_url("https://metadata.google.internal/x").is_err());
+        assert!(validate_fetch_url("https://printer.local/status").is_err());
+        let ok_a = validate_fetch_url("https://ftooling.dev/fcode#section-1").expect("valid");
+        let ok_b = validate_fetch_url("https://ftooling.dev/fcode#section-2").expect("valid");
+        assert_eq!(fetch_redirect_key(&ok_a.0), fetch_redirect_key(&ok_b.0));
     }
 }

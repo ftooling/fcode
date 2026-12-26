@@ -80,6 +80,15 @@ fcode run "..."      # single-shot headless run
 |---|---|---|
 | ![Desktop dark](assets/demo/desktop-dark.png) | ![Desktop light](assets/demo/desktop-light.png) | ![Ratatui TUI](assets/demo/tui-welcome.png) |
 
+## Demonstration
+
+Short VHS terminal recordings of the CLI (tape sources live next to the GIFs in
+[`website/public/demo`](website/public/demo)):
+
+| Install and CLI tour | Daemon attach continuity | MCP, plugins, and swarm |
+|---|---|---|
+| ![Terminal recording running fcode --version, fcode --help, and fcode attach --help](website/public/demo/fcode-install-tui.gif) | ![Terminal recording running fcode daemon status, fcode session list, and fcode attach --help](website/public/demo/fcode-attach.gif) | ![Terminal recording running fcode-mcp --version, fcode mcp --help, fcode plugin --help, and fcode swarm --help](website/public/demo/fcode-swarm-mcp.gif) |
+
 ## Benchmarks (`v1.0.6` evidence)
 
 Benchmark evidence was recorded on v1.0.6. Measured on GitHub-hosted standard CI runners (`ubuntu-latest` and

@@ -77,6 +77,14 @@ pub struct CreateSessionBody {
     #[serde(default)]
     #[schema(nullable)]
     pub max_tokens: Option<u32>,
+    /// Optional per-turn estimated USD spend cap.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub max_turn_cost_usd: Option<f64>,
+    /// Optional per-session cumulative estimated USD spend cap.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub max_session_cost_usd: Option<f64>,
     /// Ephemeral per-session external MCP servers.
     #[serde(default)]
     #[schema(value_type = Vec<serde_json::Value>)]
@@ -126,6 +134,14 @@ pub struct PromptBody {
     #[serde(default)]
     #[schema(nullable)]
     pub max_tokens: Option<u32>,
+    /// Optional per-turn estimated USD spend cap override.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub max_turn_cost_usd: Option<f64>,
+    /// Optional per-session cumulative estimated USD spend cap override.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub max_session_cost_usd: Option<f64>,
     /// Optional per-turn provider/model route (`provider/model#variant`).
     #[serde(default)]
     #[schema(nullable)]
@@ -299,6 +315,7 @@ pub fn router(state: Arc<DaemonState>) -> Router {
             get(snapshot_session).delete(delete_session),
         )
         .route("/api/v1/sessions/{id}/events", get(session_events))
+        .route("/api/v1/sessions/{id}/spend", get(session_spend))
         .route("/api/v1/sessions/{id}/prompt", post(submit_prompt))
         .route("/api/v1/sessions/{id}/turn", get(session_turn_status))
         .route("/api/v1/sessions/{id}/cancel", post(cancel_turn))
@@ -307,6 +324,7 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/sessions/{id}/model", post(set_model))
         .route("/api/v1/sessions/{id}/rename", post(rename_session))
         .route("/api/v1/sessions/{id}/branch", post(branch_session))
+        .route("/api/v1/sessions/{id}/handoff", post(handoff_session))
         .route("/api/v1/sessions/{id}/undo", post(undo))
         .route("/api/v1/sessions/{id}/checkpoints", get(checkpoints))
         .route("/api/v1/sessions/{id}/mcp", get(session_mcp))
@@ -440,6 +458,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         create_session,
         snapshot_session,
         session_events,
+        session_spend,
         submit_prompt,
         session_turn_status,
         cancel_turn,
@@ -653,6 +672,8 @@ async fn create_session(
         max_steps: body.max_steps.map(|value| value as usize),
         max_tokens: body.max_tokens,
         system_prompt_append: system_prompt_append.clone(),
+        max_turn_cost_usd: body.max_turn_cost_usd,
+        max_session_cost_usd: body.max_session_cost_usd,
     };
     let headless_trust = body.trust_mcp.unwrap_or_else(|| {
         runtime_mode.is_some_and(crate::session_policy::RuntimeMode::is_non_interactive)
@@ -792,6 +813,8 @@ async fn create_session(
                 max_steps: body.max_steps.map(|value| value as usize),
                 max_tokens: body.max_tokens,
                 model: None,
+                max_turn_cost_usd: body.max_turn_cost_usd,
+                max_session_cost_usd: body.max_session_cost_usd,
             },
             body.r#async.unwrap_or(false),
             false,
@@ -868,6 +891,22 @@ async fn session_events(
     Ok(Json(json!({ "events": events })))
 }
 
+#[utoipa::path(get, path = "/api/v1/sessions/{id}/spend", responses((status = 200, description = "Session spend")))]
+async fn session_spend(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    let spend = state.engine.session_spend(id).map_err(|e| api_error(&e))?;
+    Ok(Json(json!({
+        "session_id": id,
+        "input_tokens": spend.input_tokens,
+        "output_tokens": spend.output_tokens,
+        "cached_input_tokens": spend.cached_input_tokens,
+        "estimated_cost_usd": spend.estimated_cost_usd,
+    })))
+}
+
 #[utoipa::path(post, path = "/api/v1/sessions/{id}/prompt", request_body = PromptBody, responses((status = 200, description = "Turn outcome")))]
 async fn submit_prompt(
     State(state): State<Arc<DaemonState>>,
@@ -889,6 +928,8 @@ async fn submit_prompt(
             max_steps: body.max_steps.map(|value| value as usize),
             max_tokens: body.max_tokens,
             model: body.model,
+            max_turn_cost_usd: body.max_turn_cost_usd,
+            max_session_cost_usd: body.max_session_cost_usd,
         },
         body.r#async.unwrap_or(false),
         body.enqueue.unwrap_or(false),
@@ -1058,6 +1099,132 @@ async fn branch_session(
         .branch_session(id, body.title)
         .map_err(|e| api_error(&e))?;
     Ok(Json(json!({ "session": summary })))
+}
+
+/// Request body for creating a clean handoff child session (#62).
+#[derive(Debug, Deserialize, Default, ToSchema)]
+pub struct HandoffBody {
+    /// Optional title for the new child session.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub title: Option<String>,
+    /// Optional operator-edited handoff summary overriding auto-extraction.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub summary_override: Option<String>,
+    /// Optional model override for the child session.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub model: Option<String>,
+}
+
+fn build_handoff_summary(snapshot: &fcode_protocol::SessionSnapshot) -> String {
+    let mut user_goals = Vec::new();
+    let mut touched_paths = std::collections::BTreeSet::new();
+    for event in &snapshot.events {
+        match &event.kind {
+            fcode_protocol::SessionEventKind::UserMessage { text, .. } => {
+                let snippet: String = text.trim().chars().take(160).collect();
+                if !snippet.is_empty() {
+                    user_goals.push(snippet);
+                }
+            }
+            fcode_protocol::SessionEventKind::ToolCallRequested { arguments, .. } => {
+                if let Some(path) = arguments.get("path").and_then(Value::as_str) {
+                    touched_paths.insert(path.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let recent_goals = user_goals.into_iter().rev().take(5).collect::<Vec<_>>();
+    let mut lines = vec![
+        format!(
+            "Handoff from session `{}` ({})",
+            snapshot.summary.id, snapshot.summary.title
+        ),
+        format!("Workspace: `{}`", snapshot.summary.cwd),
+        format!("Model: `{}`", snapshot.summary.model),
+    ];
+    if !recent_goals.is_empty() {
+        lines.push("Recent goals:".to_string());
+        for goal in recent_goals.into_iter().rev() {
+            lines.push(format!("- {goal}"));
+        }
+    }
+    if !touched_paths.is_empty() {
+        lines.push("Touched paths:".to_string());
+        for path in touched_paths.into_iter().take(20) {
+            lines.push(format!("- `{path}`"));
+        }
+    }
+    lines.push("Parent session SQLite journal remains intact and unmodified.".to_string());
+    lines.join("\n")
+}
+
+#[utoipa::path(post, path = "/api/v1/sessions/{id}/handoff", request_body = HandoffBody, responses((status = 200, description = "Handoff child session created")))]
+async fn handoff_session(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<HandoffBody>,
+) -> ApiResult<Value> {
+    let parent_id = parse_session(&id)?;
+    let snapshot = state
+        .engine
+        .snapshot(parent_id)
+        .map_err(|error| api_error(&error))?;
+    let summary = body
+        .summary_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| build_handoff_summary(&snapshot));
+    let child_title = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("handoff: {}", snapshot.summary.title));
+    let model = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| snapshot.summary.model.clone());
+    let base_options = state.engine.session_options(parent_id);
+    let append = match base_options.system_prompt_append {
+        Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{summary}"),
+        _ => summary.clone(),
+    };
+    let started = state
+        .engine
+        .start_session(StartSessionRequest {
+            cwd: snapshot.summary.cwd.clone(),
+            model,
+            title: Some(child_title),
+            prompt: None,
+            options: SessionOptions {
+                system_prompt_append: Some(append),
+                ..base_options
+            },
+        })
+        .await
+        .map_err(|error| api_error(&error))?;
+    let child_id = started.summary.id;
+    let mode = state.permissions.mode(parent_id);
+    state.permissions.set(child_id, mode);
+    let policy = state.policies.get(parent_id);
+    state.policies.set(child_id, policy);
+    let env_id = state.environments.for_session(parent_id);
+    state.environments.bind_session(child_id, &env_id);
+    Ok(Json(json!({
+        "parent_session_id": parent_id,
+        "session": started.summary,
+        "handoff_summary": summary,
+    })))
 }
 
 #[utoipa::path(post, path = "/api/v1/sessions/{id}/undo", request_body = UndoBody, responses((status = 200, description = "Reverted")))]
@@ -1395,6 +1562,25 @@ mod tests {
 
     struct DummyBackend;
 
+    /// Backend that reports a priced token usage so `/spend` can be verified.
+    struct PricedBackend;
+
+    #[async_trait]
+    impl ModelBackend for PricedBackend {
+        async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+            Ok(ModelReply {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: Some(fcode_protocol::TokenUsage {
+                    input_tokens: 60_000,
+                    output_tokens: 8_000,
+                    reasoning_tokens: None,
+                    cached_input_tokens: None,
+                }),
+            })
+        }
+    }
+
     async fn call_json(app: Router, method: &str, uri: &str, body: Option<Value>) -> Value {
         let mut builder = Request::builder().method(method).uri(uri);
         if body.is_some() {
@@ -1463,6 +1649,59 @@ mod tests {
         assert_eq!(deleted["deleted"], json!(true));
         let listed = call_json(app, "GET", "/api/v1/sessions", None).await;
         assert!(listed["sessions"].as_array().expect("sessions").is_empty());
+    }
+
+    /// `GET /spend` reconstructs cumulative usage from the journal: a fresh
+    /// session is free, and a prompted session reports the priced turn spend
+    /// that the `max_session_cost_usd` cap enforces.
+    #[tokio::test]
+    async fn session_spend_endpoint_reports_journal_totals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine =
+            SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(PricedBackend))
+                .expect("open engine");
+        let app = router(Arc::new(DaemonState::new(engine)));
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "Spend",
+            })),
+        )
+        .await;
+        let id = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+
+        let fresh = call_json(
+            app.clone(),
+            "GET",
+            &format!("/api/v1/sessions/{id}/spend"),
+            None,
+        )
+        .await;
+        assert_eq!(fresh["input_tokens"], json!(0));
+        assert_eq!(fresh["estimated_cost_usd"], json!(0.0));
+
+        let prompted = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{id}/prompt"),
+            Some(json!({ "text": "hello" })),
+        )
+        .await;
+        assert_eq!(prompted["stop"], json!("completed"));
+
+        let spend = call_json(app, "GET", &format!("/api/v1/sessions/{id}/spend"), None).await;
+        assert_eq!(spend["input_tokens"], json!(60_000));
+        assert_eq!(spend["output_tokens"], json!(8_000));
+        assert_eq!(spend["estimated_cost_usd"], json!(0.3));
     }
 
     #[test]

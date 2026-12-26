@@ -271,6 +271,8 @@
   "error.network": "Network error. Check your connection.",
   "error.unauthorized": "Your API key is invalid or expired.",
   "error.rateLimit": "Rate limit reached. Please wait a moment.",
+  "error.sessionCapReached": "Session spend cap reached: {spent} of {cap}. Raise max_session_cost_usd or start a new session.",
+  "error.turnCapReached": "Turn spend cap reached: {spent} of {cap}. Raise max_turn_cost_usd or start a new turn.",
   "error.notFound": "{name} not found.",
   "error.saveFailed": "Could not save {name}.",
   "error.loadFailed": "Could not load {name}.",

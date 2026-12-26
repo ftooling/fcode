@@ -16,7 +16,7 @@ const site = 'https://ftooling.dev/fcode'
 const rootSite = 'https://ftooling.dev'
 const ogImage = `${site}/og-image.png`
 const ogImageTr = `${site}/og-image-tr.png`
-const softwareVersion = '1.0.8'
+const softwareVersion = '1.0.9'
 
 const LOCALE_META: Record<
   SiteLocale,
@@ -100,7 +100,7 @@ function themeConfigFor(locale: SiteLocale) {
           { text: 'ftooling.dev', link: `${rootSite}/tr/`, target: '_self' },
           { text: 'Blog', link: `${rootSite}/tr/blog/`, target: '_self' },
           {
-            text: 'v1.0.8',
+            text: 'v1.0.9',
             link: 'https://github.com/ftooling/fcode/releases',
             target: '_blank',
             rel: 'noopener noreferrer',
@@ -114,7 +114,7 @@ function themeConfigFor(locale: SiteLocale) {
           { text: 'ftooling.dev', link: `${rootSite}/`, target: '_self' },
           { text: 'Blog', link: `${rootSite}/blog/`, target: '_self' },
           {
-            text: 'v1.0.8',
+            text: 'v1.0.9',
             link: 'https://github.com/ftooling/fcode/releases',
             target: '_blank',
             rel: 'noopener noreferrer',
@@ -370,6 +370,25 @@ export default defineConfig({
     ['meta', { name: 'application-name', content: 'fcode' }],
     ['meta', { name: 'author', content: 'ftooling' }],
     ['script', {}, LOCALE_MEMORY_SCRIPT],
+    // Documentation-site analytics only. Local fcode binaries never load this
+    // script. It also never runs on localhost/127.0.0.1, and the loader honors
+    // Do Not Track / Global Privacy Control by skipping the request entirely
+    // when either signal is enabled.
+    [
+      'script',
+      {},
+      `(function (e) {
+  var host = e.location && e.location.hostname;
+  if (host === 'localhost' || host === '127.0.0.1') return;
+  if (e.navigator && e.navigator.doNotTrack !== '1' && !e.navigator.globalPrivacyControl) {
+    (function (c, l, a, r, i, t, y) {
+      c[a] = c[a] || function () { (c[a].q = c[a].q || []).push(arguments); };
+      t = l.createElement(r); t.async = 1; t.src = 'https://www.clarity.ms/tag/' + i;
+      y = l.getElementsByTagName(r)[0]; y.parentNode.insertBefore(t, y);
+    })(e, document, 'clarity', 'script', 'zyxkvr3xge');
+  }
+})(window);`,
+    ],
   ],
   markdown: {
     lineNumbers: true,

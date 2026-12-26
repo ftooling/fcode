@@ -437,6 +437,7 @@ fn convert_mcp_servers(servers: Vec<McpServer>) -> Result<Vec<McpServerConfig>> 
                     timeout_ms,
                     enabled: true,
                     trusted,
+                    disabled_tools: Vec::new(),
                 }
             }
             McpServer::Http(http) => McpServerConfig {
@@ -456,6 +457,7 @@ fn convert_mcp_servers(servers: Vec<McpServer>) -> Result<Vec<McpServerConfig>> 
                 timeout_ms,
                 enabled: true,
                 trusted,
+                disabled_tools: Vec::new(),
             },
             McpServer::Sse(sse) => McpServerConfig {
                 name: sse.name,
@@ -474,6 +476,7 @@ fn convert_mcp_servers(servers: Vec<McpServer>) -> Result<Vec<McpServerConfig>> 
                 timeout_ms,
                 enabled: true,
                 trusted,
+                disabled_tools: Vec::new(),
             },
             other => {
                 return Err(Error::invalid_params()

@@ -238,6 +238,7 @@ impl PromptExecutor for EngineAcpExecutor {
                                         .map(|value| value as usize),
                                     max_tokens: options.session.max_tokens,
                                     system_prompt_append: merged_system_prompt(&options),
+                                    ..SessionOptions::default()
                                 },
                             })
                             .await
@@ -409,6 +410,7 @@ impl PromptExecutor for EngineAcpExecutor {
                     .map(|value| value as usize),
                 max_tokens: options.prompt.max_tokens.or(options.session.max_tokens),
                 system_prompt_append: merged_system_prompt(&options),
+                ..SessionOptions::default()
             };
             engine
                 .configure_session(state.engine_session, session_options)

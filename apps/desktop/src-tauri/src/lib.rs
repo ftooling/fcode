@@ -2349,8 +2349,15 @@ pub fn run() {
             let _ = tray::setup(app.handle());
             Ok(())
         })
-        .run(context)
-        .expect("run fcode desktop");
+        .build(context)
+        .expect("build fcode desktop")
+        .run(|_app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if tray::should_prevent_exit() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
 
 fn detect_branch(cwd: &Path) -> String {

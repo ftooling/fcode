@@ -1,12 +1,12 @@
 {
   "$schema": "https://raw.githubusercontent.com/ScoopInstaller/Scoop/master/schema.json",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "description": "Native Rust coding-agent harness with TUI, Desktop, swarm and MCP/ACP",
   "homepage": "https://github.com/ftooling/fcode",
   "license": "AGPL-3.0-or-later",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/ftooling/fcode/releases/download/v1.0.8/fcode-v1.0.8-x86_64-pc-windows-msvc.zip",
+      "url": "https://github.com/ftooling/fcode/releases/download/v1.0.9/fcode-v1.0.9-x86_64-pc-windows-msvc.zip",
       "hash": "REPLACE_WITH_RELEASE_SHA256"
     }
   },

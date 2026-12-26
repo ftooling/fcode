@@ -1972,3 +1972,314 @@ async fn concurrent_submit_prompt_and_end_session_never_deadlocks() {
         .expect("begin_prompt and end_session must not deadlock");
     }
 }
+
+/// Reply with an explicit token usage so a test can price a turn exactly.
+fn usage_reply(text: &str, input_tokens: u64, output_tokens: u64) -> ModelReply {
+    ModelReply {
+        text: text.to_string(),
+        reasoning: None,
+        usage: Some(TokenUsage {
+            input_tokens,
+            output_tokens,
+            reasoning_tokens: None,
+            cached_input_tokens: None,
+        }),
+    }
+}
+
+/// One scripted inference step with an explicit token usage.
+fn usage_step(
+    text: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    with_call: bool,
+) -> fcode_core::ModelStep {
+    fcode_core::ModelStep {
+        text: text.to_string(),
+        reasoning: None,
+        usage: Some(TokenUsage {
+            input_tokens,
+            output_tokens,
+            reasoning_tokens: None,
+            cached_input_tokens: None,
+        }),
+        calls: if with_call {
+            vec![fcode_core::ModelToolCall {
+                provider_call_id: "call_cap".to_string(),
+                tool: "read_file".to_string(),
+                arguments: serde_json::json!({"path": "README.md"}),
+                thought_signature: None,
+            }]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+fn priced_request(
+    dir: &std::path::Path,
+    options: fcode_core::SessionOptions,
+) -> StartSessionRequest {
+    StartSessionRequest {
+        cwd: dir.display().to_string(),
+        model: "mock-alpha/model-fast".to_string(),
+        title: Some("test".to_string()),
+        prompt: None,
+        options,
+    }
+}
+
+/// `$0.60` per reply for `mock-alpha/model-fast`: (100k * $3 + 20k * $15) / 1M.
+const REPLY_TOKENS: (u64, u64) = (100_000, 20_000);
+
+#[tokio::test]
+async fn cumulative_session_cap_passes_early_turns_and_blocks_later_turns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = ScriptedBackend::new(vec![
+        usage_reply("first answer", REPLY_TOKENS.0, REPLY_TOKENS.1),
+        usage_reply("second answer", REPLY_TOKENS.0, REPLY_TOKENS.1),
+        usage_reply("third answer", REPLY_TOKENS.0, REPLY_TOKENS.1),
+    ]);
+    let engine = SessionEngine::open(dir.path().join("cumulative-cap.sqlite3"), backend.clone())
+        .expect("engine");
+    let started = engine
+        .start_session(priced_request(
+            dir.path(),
+            fcode_core::SessionOptions {
+                max_session_cost_usd: Some(1.0),
+                ..fcode_core::SessionOptions::default()
+            },
+        ))
+        .await
+        .expect("start");
+    let id = started.summary.id;
+
+    // Turn 1 spends $0.60, still under the $1.00 session cap.
+    let outcome1 = engine
+        .submit_prompt(id, "first prompt".into())
+        .await
+        .expect("turn 1");
+    assert_eq!(outcome1.stop, TurnStop::Completed);
+
+    // Turn 2 starts at $0.60 < $1.00, so it is allowed to run and completes.
+    let outcome2 = engine
+        .submit_prompt(id, "second prompt".into())
+        .await
+        .expect("turn 2");
+    assert_eq!(outcome2.stop, TurnStop::Completed);
+
+    let spend = engine.session_spend(id).expect("spend");
+    assert_eq!(spend.input_tokens, 200_000);
+    assert_eq!(spend.output_tokens, 40_000);
+    assert!(
+        (spend.estimated_cost_usd - 1.2).abs() < 1e-9,
+        "cumulative spend must be $1.20, got {}",
+        spend.estimated_cost_usd
+    );
+
+    // Turn 3 is rejected before any provider call: $1.20 >= $1.00.
+    let error = engine
+        .submit_prompt(id, "third prompt".into())
+        .await
+        .expect_err("turn 3 must be capped");
+    let message = error.to_string();
+    assert!(
+        message.contains("session spend cap reached"),
+        "cap-exceeded status must be explicit, got: {message}"
+    );
+    assert!(
+        message.contains("$1.2000 >= $1.0000"),
+        "the message must show cumulative spend and cap, got: {message}"
+    );
+    assert_eq!(
+        backend.requests().len(),
+        2,
+        "no provider call may run past the session cap"
+    );
+}
+
+#[tokio::test]
+async fn session_spend_survives_restart_and_blocks_the_next_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("restart.sqlite3");
+    let session_id = {
+        let backend = ScriptedBackend::new(vec![usage_reply(
+            "first answer",
+            REPLY_TOKENS.0,
+            REPLY_TOKENS.1,
+        )]);
+        let engine = SessionEngine::open(db.clone(), backend).expect("engine");
+        let started = engine
+            .start_session(priced_request(
+                dir.path(),
+                fcode_core::SessionOptions {
+                    max_session_cost_usd: Some(0.5),
+                    ..fcode_core::SessionOptions::default()
+                },
+            ))
+            .await
+            .expect("start");
+        let outcome = engine
+            .submit_prompt(started.summary.id, "first prompt".into())
+            .await
+            .expect("turn 1");
+        assert_eq!(outcome.stop, TurnStop::Completed);
+        started.summary.id
+    };
+
+    // Reopen the same journal: both the prior turn's spend and the configured
+    // cap are reconstructed from SQLite, not from any in-memory state of the
+    // first engine. Deliberately do not call configure_session() again.
+    let backend = ScriptedBackend::new(Vec::new());
+    let engine = SessionEngine::open(db, backend.clone()).expect("reopen");
+    let restored_options = engine.session_options(session_id);
+    assert_eq!(restored_options.max_session_cost_usd, Some(0.5));
+    let spend = engine
+        .session_spend(session_id)
+        .expect("spend after restart");
+    assert_eq!(spend.input_tokens, 100_000);
+    assert_eq!(spend.output_tokens, 20_000);
+    assert!(
+        (spend.estimated_cost_usd - 0.6).abs() < 1e-9,
+        "restart must reconstruct $0.60, got {}",
+        spend.estimated_cost_usd
+    );
+
+    let error = engine
+        .submit_prompt(session_id, "blocked after restart".into())
+        .await
+        .expect_err("the reconstructed spend must enforce the persisted cap");
+    let message = error.to_string();
+    assert!(
+        message.contains("session spend cap reached"),
+        "got: {message}"
+    );
+    assert!(
+        backend.requests().is_empty(),
+        "the reopened engine must not call the provider once the cap is reached"
+    );
+}
+
+#[tokio::test]
+async fn turn_cap_stops_a_multi_step_turn_before_the_next_call() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(ToolStepBackend {
+        steps: Mutex::new(
+            vec![
+                usage_step("reading", REPLY_TOKENS.0, REPLY_TOKENS.1, true),
+                usage_step("final answer", REPLY_TOKENS.0, REPLY_TOKENS.1, false),
+            ]
+            .into(),
+        ),
+        requests: Mutex::new(Vec::new()),
+    });
+    let dispatcher = Arc::new(EchoDispatcher {
+        calls: Mutex::new(Vec::new()),
+    });
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("turn-cap.sqlite3"),
+        backend.clone(),
+        Some(dispatcher.clone()),
+    )
+    .expect("engine");
+    let started = engine
+        .start_session(priced_request(
+            dir.path(),
+            fcode_core::SessionOptions {
+                max_turn_cost_usd: Some(0.5),
+                ..fcode_core::SessionOptions::default()
+            },
+        ))
+        .await
+        .expect("start");
+    let error = engine
+        .submit_prompt(started.summary.id, "read then answer".into())
+        .await
+        .expect_err("the turn cap must stop the loop");
+    let message = error.to_string();
+    assert!(
+        message.contains("turn spend cap reached"),
+        "cap-exceeded status must be explicit, got: {message}"
+    );
+    assert!(
+        message.contains("$0.6000 >= $0.5000"),
+        "the message must show turn spend and cap, got: {message}"
+    );
+    assert_eq!(
+        backend.requests.lock().expect("requests").len(),
+        1,
+        "no second provider call may run past the turn cap"
+    );
+    assert_eq!(
+        dispatcher.calls.lock().expect("calls").len(),
+        0,
+        "the capped step must not dispatch its tool call"
+    );
+}
+
+#[tokio::test]
+async fn session_cap_adds_prior_turn_spend_before_the_next_call() {
+    // Turn 1 spends $0.60 ($0.30 tool step + $0.30 final step). Turn 2 must
+    // see that prior $0.60 and stop at the $0.80 session cap after its first
+    // step ($0.90 >= $0.80), before dispatching a tool or calling again.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(ToolStepBackend {
+        steps: Mutex::new(
+            vec![
+                usage_step("reading", 60_000, 8_000, true),
+                usage_step("final answer", 60_000, 8_000, false),
+                usage_step("reading again", 60_000, 8_000, true),
+            ]
+            .into(),
+        ),
+        requests: Mutex::new(Vec::new()),
+    });
+    let dispatcher = Arc::new(EchoDispatcher {
+        calls: Mutex::new(Vec::new()),
+    });
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("cumulative-step-cap.sqlite3"),
+        backend.clone(),
+        Some(dispatcher.clone()),
+    )
+    .expect("engine");
+    let started = engine
+        .start_session(priced_request(
+            dir.path(),
+            fcode_core::SessionOptions {
+                max_session_cost_usd: Some(0.8),
+                ..fcode_core::SessionOptions::default()
+            },
+        ))
+        .await
+        .expect("start");
+    let outcome1 = engine
+        .submit_prompt(started.summary.id, "first prompt".into())
+        .await
+        .expect("turn 1");
+    assert_eq!(outcome1.stop, TurnStop::Completed);
+
+    let error = engine
+        .submit_prompt(started.summary.id, "second prompt".into())
+        .await
+        .expect_err("prior turn spend must count toward the session cap");
+    let message = error.to_string();
+    assert!(
+        message.contains("session spend cap reached"),
+        "cap-exceeded status must be explicit, got: {message}"
+    );
+    assert!(
+        message.contains("$0.9000 >= $0.8000"),
+        "prior turns plus current turn must be compared, got: {message}"
+    );
+    assert_eq!(
+        backend.requests.lock().expect("requests").len(),
+        3,
+        "only the three scripted steps may run: two for turn 1 and one for turn 2"
+    );
+    assert_eq!(
+        dispatcher.calls.lock().expect("calls").len(),
+        1,
+        "turn 2 must not dispatch its tool call after the cap is hit"
+    );
+}

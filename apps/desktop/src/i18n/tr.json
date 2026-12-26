@@ -271,6 +271,8 @@
   "error.network": "Ağ hatası. Bağlantınızı kontrol edin.",
   "error.unauthorized": "API anahtarınız geçersiz veya süresi dolmuş.",
   "error.rateLimit": "Hız sınırına ulaşıldı. Lütfen biraz bekleyin.",
+  "error.sessionCapReached": "Oturum harcama sınırına ulaşıldı: {spent} / {cap}. max_session_cost_usd değerini artırın veya yeni bir oturum başlatın.",
+  "error.turnCapReached": "Tur harcama sınırına ulaşıldı: {spent} / {cap}. max_turn_cost_usd değerini artırın veya yeni bir tur başlatın.",
   "error.notFound": "{name} bulunamadı.",
   "error.saveFailed": "{name} kaydedilemedi.",
   "error.loadFailed": "{name} yüklenemedi.",

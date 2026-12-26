@@ -1,11 +1,12 @@
 # Gizlilik Politikası
 
-Son güncelleme: 2026-12-22
+Son güncelleme: 2026-12-26
 
-`fcode`, `ftooling` tarafından bakımı yapılan yerel öncelikli, native bir kodlama ajanı harness'ıdır. Bu sayfa v1.0.8 sürümünü anlatır. Hangi tanılamaların makinenizden ayrılabileceğini, neden var olduklarını ve sahip olduğunuz kontrolleri açıklar.
+`fcode`, `ftooling` tarafından bakımı yapılan yerel öncelikli, native bir kodlama ajanı harness'ıdır. Bu sayfa v1.0.9 sürümünü anlatır. Hangi tanılamaların makinenizden ayrılabileceğini, neden var olduklarını ve sahip olduğunuz kontrolleri açıklar.
 
 ## Özet
 
+- **Yerel fcode binarıları tamamen takip dışıdır; bu dokümantasyon sitesi Microsoft Clarity ile gizliliğe konfigüre edilmiş analiz kullanır.**
 - Telemetri **isteğe bağlıdır** ve varsayılan olarak devre dışıdır.
 - **Oturum yeniden oynatma yok**, istem toplama yok, kaynak kodu toplama yok ve kişisel profil veya e-posta kimliği belirleme yoktur.
 - İsteğe bağlı anonim tanılamalar, **IP anonimleştirmesi** (`$ip: null`), `$geoip_disable: true`, `$process_person_profile: false` ve kararlı bir sözde anonim kurulum tanımlayıcısı (host adı ve yapılandırma yolunun 24 onaltılık karaktere kısaltılmış tek yönlü SHA-256'sı) ile `eu.i.posthog.com` adresindeki **EU Cloud** üzerinde işlenir.
@@ -36,6 +37,12 @@ Bilinmeyen olay adları ve izin listesinde olmayan özellikler, herhangi bir ağ
 - E-posta adresleri, adlar, kullanıcı adları veya diğer kişisel veriler
 - Oturum yeniden oynatma, ekran kaydı, tuş vuruşları veya pano içerikleri
 - Aygıt parmak izleri veya donanım seri numaraları
+
+## Yerel ikili dosyalar ve bu web sitesi
+
+- **Yerel fcode ikili dosyaları %100 takip dışıdır.** Bu ikili dosyalara analiz SDK'sı, reklam izleyicisi veya oturum yeniden oynatma yerleştirilmemiştir ve bu dokümantasyon sitesinden hiçbir şey yüklemezler. Tek isteğe bağlı ağ tanılaması, yukarıda belgelenen anonim PostHog olaylarıdır; bunlar varsayılan olarak kapalıdır ve `DO_NOT_TRACK=1` veya `FCODE_TELEMETRY=0` ile genel olarak engellenebilir.
+- **Bu dokümantasyon sitesi, gizliliğe göre yapılandırılmış Microsoft Clarity analizini** (proje `zyxkvr3xge`) yalnızca `ftooling.dev/fcode` üzerinde kullanır. Bu analiz tarayıcınızda anonim sayfa görüntülemelerini ve demo etkileşimini ölçer ve hiçbir zaman yerel bir ikili dosyanın içinde çalışmaz.
+- Clarity yükleyicisi gizliliğe göre yapılandırılmıştır: Do Not Track (`navigator.doNotTrack`) veya Global Privacy Control (`navigator.globalPrivacyControl`) etkinse hiçbir istek göndermez ve istemleri, kaynak kodunu, çalışma alanı yollarını veya hesap verilerini asla görmez. Web sitesi analizleri, yukarıda açıklanan isteğe bağlı ürün tanılamalarından ayrı kalır.
 
 ## Kontrolleriniz
 

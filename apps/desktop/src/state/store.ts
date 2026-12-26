@@ -123,6 +123,7 @@ export const state: UiState = {
   locale: loadStoredLocale(),
   session: null,
   sessionSummary: null,
+  sessionSpend: null,
   sessionStatus: "idle",
   title: "new session",
   model: DEFAULT_MODEL,

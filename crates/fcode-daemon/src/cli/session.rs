@@ -45,6 +45,48 @@ fn run_error(error: String) -> RunFailure {
     RunFailure::new(error, code)
 }
 
+/// Localize a spend-cap failure through the shared brand-copy table using the
+/// stored locale. Returns `None` for every other failure so callers keep the
+/// original message.
+fn spend_cap_message(locale: &str, message: &str) -> Option<String> {
+    let key = if message.contains("session spend cap reached") {
+        "error.sessionCapReached"
+    } else if message.contains("turn spend cap reached") {
+        "error.turnCapReached"
+    } else {
+        return None;
+    };
+    let template = fcode_brand::copy::copy_for(locale, key)
+        .or_else(|| fcode_brand::copy::copy_for("en", key))?;
+    let rest = message.get(message.find("($")? + 1..)?;
+    let close = rest.find(" >= ")?;
+    let spent = rest.get(1..close)?;
+    let after = rest.get(close + 4..)?;
+    let cap = after.get(..after.find(')')?)?;
+    if spent.is_empty() || cap.is_empty() {
+        return None;
+    }
+    Some(
+        template
+            .replace("{spent}", &format!("${spent}"))
+            .replace("{cap}", &format!("${cap}")),
+    )
+}
+
+/// The stored UI locale (`"en"`, `"tr"`), defaulting to the core message when
+/// settings cannot be read.
+fn stored_locale() -> String {
+    fcode_provider::config_store::load_settings()
+        .map(|settings| settings.locale)
+        .unwrap_or_default()
+}
+
+/// Localize a spend-cap run failure for display; every other message is
+/// returned unchanged.
+pub(super) fn localized_failure(message: &str) -> String {
+    spend_cap_message(&stored_locale(), message).unwrap_or_else(|| message.to_string())
+}
+
 fn exit_code_for_stop(stop: &str) -> u8 {
     match stop {
         "completed" => 0,
@@ -187,22 +229,31 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
     if let Some(max_steps) = options.max_steps {
         prompt_body["max_steps"] = json!(max_steps);
     }
+    let locale = stored_locale();
     let mut submit = Box::pin(api.post(&prompt_path, prompt_body));
     let outcome = loop {
         tokio::select! {
             result = &mut submit => break result.map_err(run_error)?,
             _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                print_events(&api, &session, &mut after, options.output).await.map_err(run_error)?;
+                print_events(&api, &session, &mut after, options.output, &locale)
+                    .await
+                    .map_err(run_error)?;
             }
         }
     };
-    print_events(&api, &session, &mut after, options.output)
+    print_events(&api, &session, &mut after, options.output, &locale)
         .await
         .map_err(run_error)?;
     let snapshot = api
         .get(&format!("/api/v1/sessions/{session}"))
         .await
         .map_err(run_error)?;
+    // Best-effort cumulative spend readout; the same total the session cap
+    // enforces, reconstructed by the daemon from the journal.
+    let spend = api
+        .get(&format!("/api/v1/sessions/{session}/spend"))
+        .await
+        .ok();
     let (reasoning, usage) = last_assistant(&snapshot);
     let stop = outcome["stop"].as_str().unwrap_or("completed").to_string();
     match options.output {
@@ -214,6 +265,7 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
                     "outcome": outcome,
                     "reasoning": reasoning,
                     "usage": usage,
+                    "spend": spend,
                 }))
                 .unwrap_or_default()
             );
@@ -227,6 +279,7 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
                     "outcome": outcome,
                     "reasoning": reasoning,
                     "usage": usage,
+                    "spend": spend,
                 })
             );
         }
@@ -238,6 +291,15 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
             }
             if let Some(text) = outcome["assistantText"].as_str() {
                 println!("\n{text}");
+            }
+            if let Some(spend) = &spend {
+                let tokens = spend["input_tokens"].as_u64().unwrap_or(0)
+                    + spend["output_tokens"].as_u64().unwrap_or(0)
+                    + spend["cached_input_tokens"].as_u64().unwrap_or(0);
+                println!(
+                    "\nsession spend · {tokens} tokens · ${:.4} estimated",
+                    spend["estimated_cost_usd"].as_f64().unwrap_or(0.0)
+                );
             }
         }
     }
@@ -253,8 +315,9 @@ async fn print_events(
     session: &str,
     after: &mut u64,
     output: RunOutput,
+    locale: &str,
 ) -> Result<(), String> {
-    print_events_to(api, session, after, output, &mut std::io::stdout()).await
+    print_events_to(api, session, after, output, &mut std::io::stdout(), locale).await
 }
 
 async fn print_events_to<W: std::io::Write>(
@@ -263,6 +326,7 @@ async fn print_events_to<W: std::io::Write>(
     after: &mut u64,
     output: RunOutput,
     out: &mut W,
+    locale: &str,
 ) -> Result<(), String> {
     const PAGE_SIZE: usize = 200;
     loop {
@@ -317,9 +381,10 @@ async fn print_events_to<W: std::io::Write>(
                     .map_err(|error| error.to_string())?;
                 }
                 Some("error") => {
+                    let message = data["error"]["message"].as_str().unwrap_or("agent error");
                     eprintln!(
                         "  ! {}",
-                        data["error"]["message"].as_str().unwrap_or("agent error")
+                        spend_cap_message(locale, message).unwrap_or_else(|| message.to_string())
                     );
                 }
                 _ => {}
@@ -731,6 +796,27 @@ mod tests {
         assert_eq!(run_error("cwd does not exist".into()).code, 1);
     }
 
+    #[test]
+    fn spend_cap_failures_localize_with_amounts_and_pass_through() {
+        let message = "session spend cap reached ($1.2000 >= $1.0000); raise max_session_cost_usd or start a new session";
+        let en = spend_cap_message("en", message).expect("en session cap");
+        assert!(en.contains("$1.2000"), "{en}");
+        assert!(en.contains("$1.0000"), "{en}");
+        let tr = spend_cap_message("tr", message).expect("tr session cap");
+        assert_ne!(en, tr, "cap status must be localized, not copied");
+        assert!(tr.contains("$1.2000"), "{tr}");
+
+        let turn = "turn spend cap reached ($0.6000 >= $0.5000); raise max_turn_cost_usd or start a new turn";
+        let en_turn = spend_cap_message("en", turn).expect("en turn cap");
+        assert!(en_turn.contains("Turn spend cap reached"), "{en_turn}");
+        assert!(en_turn.contains("$0.6000"), "{en_turn}");
+
+        assert!(
+            spend_cap_message("en", "provider unavailable").is_none(),
+            "unrelated errors keep their original message"
+        );
+    }
+
     #[tokio::test]
     async fn stream_json_drains_every_event_page_in_order() {
         use axum::extract::Query;
@@ -779,6 +865,7 @@ mod tests {
             &mut after,
             RunOutput::StreamJson,
             &mut buffer,
+            "en",
         )
         .await
         .expect("drain");

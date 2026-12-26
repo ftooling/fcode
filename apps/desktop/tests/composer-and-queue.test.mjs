@@ -415,6 +415,34 @@ test("same-model events never add a fake model switched system note", () => {
   assert.deepEqual(systemNotes, ["model switched · mock/model#ultra → mock/other#ultra"]);
 });
 
+test("spend cap failures render localized messages with both amounts", () => {
+  resetState();
+  const sessionCap =
+    "session spend cap reached ($1.2000 >= $1.0000); raise max_session_cost_usd or start a new session";
+  const localized = sessionActions.localizeSpendCapError(sessionCap);
+  assert.ok(localized, "session cap message must localize");
+  assert.match(localized, /\$1\.2000/);
+  assert.match(localized, /\$1\.0000/);
+  assert.notEqual(localized, sessionCap, "cap status must not stay raw English");
+  const turnCap =
+    "turn spend cap reached ($0.6000 >= $0.5000); raise max_turn_cost_usd or start a new turn";
+  const localizedTurn = sessionActions.localizeSpendCapError(turnCap);
+  assert.ok(localizedTurn, "turn cap message must localize");
+  assert.match(localizedTurn, /\$0\.6000/);
+  assert.equal(
+    sessionActions.localizeSpendCapError("provider unavailable"),
+    null,
+    "unrelated errors keep their original text",
+  );
+
+  sessionActions.applyEvents([
+    { seq: 1, kind: { type: "error", data: { error: { message: sessionCap } } } },
+  ]);
+  const last = store.state.messages.at(-1);
+  assert.equal(last.role, "error");
+  assert.equal(last.text, localized, "journal error events render localized");
+});
+
 test("addImageAttachment enforces caps, dimensions, mime and duplicates", () => {
   resetState();
   const imageState = loadTsModule("src/components/image-attachments.ts", {

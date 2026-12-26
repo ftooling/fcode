@@ -35,7 +35,7 @@ impl DaemonClient {
         })
     }
 
-    async fn get(&self, path: &str) -> Result<Value, String> {
+    pub async fn get(&self, path: &str) -> Result<Value, String> {
         let response = self
             .http
             .get(format!("{}{path}", self.base))
@@ -45,7 +45,7 @@ impl DaemonClient {
         decode(response).await
     }
 
-    async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
+    pub async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
         let response = self
             .http
             .post(format!("{}{path}", self.base))
@@ -506,6 +506,12 @@ impl DaemonClient {
     /// Fetch local telemetry summary.
     pub async fn telemetry_summary(&self) -> Result<Value, String> {
         self.get("/api/v1/telemetry/summary").await
+    }
+
+    /// Fetch the cumulative token usage and estimated spend of a session.
+    pub async fn session_spend(&self, session_id: &str) -> Result<Value, String> {
+        self.get(&format!("/api/v1/sessions/{session_id}/spend"))
+            .await
     }
 
     /// Persist active locale (`"en"` or `"tr"`).

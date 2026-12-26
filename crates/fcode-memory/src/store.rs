@@ -17,7 +17,7 @@ use crate::error::MemoryError;
 use crate::text::{fts_query, searchable_text};
 
 /// Current schema version.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Embedding dimension used by the sqlite-vec index.
 pub const EMBEDDING_DIM: usize = 384;
@@ -130,6 +130,15 @@ impl MemoryStore {
             transaction.pragma_update(None, "user_version", 5)?;
             transaction.commit()?;
         }
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 6 {
+            let transaction = self.conn.unchecked_transaction()?;
+            transaction.execute_batch(MIGRATION_006)?;
+            transaction.pragma_update(None, "user_version", 6)?;
+            transaction.commit()?;
+        }
         Ok(())
     }
 
@@ -231,6 +240,10 @@ impl MemoryStore {
             "DELETE FROM session_notes WHERE session_id = ?1",
             [session_id.to_string()],
         )?;
+        transaction.execute(
+            "DELETE FROM session_options WHERE session_id = ?1",
+            [session_id.to_string()],
+        )?;
         let event_ids: Vec<String> = {
             let mut statement =
                 transaction.prepare("SELECT id FROM events WHERE session_id = ?1")?;
@@ -254,6 +267,56 @@ impl MemoryStore {
         )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Insert or replace the durable runtime options JSON for one session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::SessionNotFound`] for an unknown session or a
+    /// SQLite error.
+    pub fn set_session_options(
+        &self,
+        session_id: SessionId,
+        options_json: &str,
+    ) -> Result<(), MemoryError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let exists: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+            [session_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            return Err(MemoryError::SessionNotFound(session_id.to_string()));
+        }
+        transaction.execute(
+            "INSERT INTO session_options (session_id, options_json)
+             VALUES (?1, ?2)
+             ON CONFLICT(session_id) DO UPDATE SET
+                options_json = excluded.options_json",
+            params![session_id.to_string(), options_json],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Load the durable runtime options JSON for one session, when present.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error.
+    pub fn session_options_json(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<String>, MemoryError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT options_json FROM session_options WHERE session_id = ?1",
+                [session_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Add a note to one session using compatibility normalization.
@@ -1264,6 +1327,13 @@ CREATE TABLE IF NOT EXISTS session_notes (
 CREATE INDEX IF NOT EXISTS session_notes_session ON session_notes(session_id, created_at ASC);
 ";
 
+const MIGRATION_006: &str = r"
+CREATE TABLE IF NOT EXISTS session_options (
+    session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    options_json TEXT NOT NULL
+);
+";
+
 /// Build a summary for tests and the daemon.
 #[must_use]
 pub fn new_summary(
@@ -1328,6 +1398,31 @@ mod tests {
                 .expect("sqlite-vec version")
                 .starts_with('v')
         );
+    }
+
+    #[test]
+    fn session_options_persist_across_reopen_and_delete_with_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("options.sqlite3");
+        let session = new_summary("options", "/workspace/fcode", "mock-provider/a");
+        {
+            let store = MemoryStore::open(&path).expect("store");
+            store.upsert_session(&session).expect("session");
+            assert_eq!(store.session_options_json(session.id).expect("load"), None);
+            store
+                .set_session_options(session.id, r#"{"max_session_cost_usd":0.5}"#)
+                .expect("set");
+            store
+                .set_session_options(session.id, r#"{"max_session_cost_usd":1.5}"#)
+                .expect("replace");
+        }
+        let store = MemoryStore::open(&path).expect("reopen");
+        assert_eq!(
+            store.session_options_json(session.id).expect("load"),
+            Some(r#"{"max_session_cost_usd":1.5}"#.to_string())
+        );
+        store.delete_session(session.id).expect("delete");
+        assert_eq!(store.session_options_json(session.id).expect("load"), None);
     }
 
     #[test]

@@ -280,6 +280,14 @@ export interface QueuedPrompt {
   sessionId?: string;
 }
 
+/** Cumulative token usage and estimated spend reconstructed from the journal. */
+export interface SessionSpendView {
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  estimated_cost_usd: number;
+}
+
 export interface UiState {
   cwd: string;
   branch: string;
@@ -289,6 +297,8 @@ export interface UiState {
   locale: Locale;
   session: string | null;
   sessionSummary: Json | null;
+  /** Cumulative journal-reconstructed spend of the active session, when known. */
+  sessionSpend: SessionSpendView | null;
   sessionStatus: string;
   title: string;
   model: string;
