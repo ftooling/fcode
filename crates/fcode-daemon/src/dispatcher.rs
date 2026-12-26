@@ -28,6 +28,7 @@ use tokio::io::AsyncReadExt;
 use crate::active_repo::ActiveRepoRegistry;
 use crate::checkpoints::CheckpointStore;
 use crate::environments::{self, DEFAULT_ENVIRONMENT_ID, EnvironmentRegistry};
+use crate::lsp::LspManager;
 use crate::mcp_session::McpSessionRegistry;
 use crate::permission::{PermissionMode, PermissionRegistry};
 use crate::read_only::ReadOnlyRegistry;
@@ -50,6 +51,7 @@ pub struct WorkspaceDispatcher {
     mcp: Option<Arc<McpSessionRegistry>>,
     workspace_locks: Option<Arc<WorkspaceLockRegistry>>,
     active_repos: Option<Arc<ActiveRepoRegistry>>,
+    lsp: Option<Arc<LspManager>>,
 }
 
 impl Default for WorkspaceDispatcher {
@@ -80,6 +82,7 @@ impl WorkspaceDispatcher {
             mcp: None,
             workspace_locks: None,
             active_repos: None,
+            lsp: LspManager::from_env().map(Arc::new),
         }
     }
 
@@ -116,6 +119,13 @@ impl WorkspaceDispatcher {
     #[must_use]
     pub fn with_active_repos(mut self, repos: Arc<ActiveRepoRegistry>) -> Self {
         self.active_repos = Some(repos);
+        self
+    }
+
+    /// Attach an optional LSP manager for post-edit diagnostics.
+    #[must_use]
+    pub fn with_lsp(mut self, lsp: Arc<LspManager>) -> Self {
+        self.lsp = Some(lsp);
         self
     }
 
@@ -1384,6 +1394,17 @@ impl ToolDispatcher for WorkspaceDispatcher {
             other => Err(CoreError::InvalidRequest(format!("unknown tool `{other}`"))),
         };
         let mut result = result;
+        if env_id == DEFAULT_ENVIRONMENT_ID
+            && matches!(invocation.tool.as_str(), "edit_file" | "write_file")
+            && result.is_ok()
+            && let Some(lsp) = &self.lsp
+            && let Some(raw_path) = invocation.arguments.get("path").and_then(Value::as_str)
+            && let Ok(path) = Self::authorize(&policy, raw_path, Access::Read, "lsp_diagnostics")
+            && let Some(diagnostics) = lsp.diagnostics_after_edit(policy.root(), &path).await
+            && let Ok(output) = &mut result
+        {
+            append_bounded(output, &diagnostics);
+        }
         let mut post_note: Option<String> = None;
         if let Some(plugins) = &self.plugins {
             let output_for_middleware = match &result {
@@ -2277,6 +2298,22 @@ fn tools_error_for_with_approval(
 fn bounded(mut text: String) -> String {
     truncate_utf8(&mut text, MAX_TOOL_OUTPUT);
     text
+}
+
+fn append_bounded(output: &mut String, block: &str) {
+    let addition = format!("\n{block}");
+    if addition.len() >= MAX_TOOL_OUTPUT {
+        return;
+    }
+    let max_base = MAX_TOOL_OUTPUT - addition.len();
+    if output.len() > max_base {
+        let mut end = max_base;
+        while end > 0 && !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.truncate(end);
+    }
+    output.push_str(&addition);
 }
 
 fn truncate_utf8(text: &mut String, max: usize) {
