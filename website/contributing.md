@@ -1,6 +1,6 @@
 # Contributing
 
-Status: v1.0.8. fcode is developed under AGPL-3.0-or-later. The contributor
+Status: v1.0.9. fcode is developed under AGPL-3.0-or-later. The contributor
 contract is the same one the product is held to: small changes, real evidence,
 and no claim without a runnable command behind it.
 

@@ -1,6 +1,6 @@
 # Güvenlik Modeli
 
-Bu sayfa v1.0.8 kodunda var olan sınırları anlatır: arzu edilen kontrolleri değil. Tam sözleşme [`docs/SECURITY_MODEL.md`](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md) dosyasında yaşar.
+Bu sayfa v1.0.9 kodunda var olan sınırları anlatır: arzu edilen kontrolleri değil. Tam sözleşme [`docs/SECURITY_MODEL.md`](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md) dosyasında yaşar.
 
 ## Kod imzalama politikası
 

@@ -16,7 +16,7 @@ and SSE to the daemon: it never owns a second history.
 
 ## `fcode --help`
 
-Output of `fcode --help` on v1.0.8:
+Output of `fcode --help` on v1.0.9:
 
 ```text
 fcode: native coding-agent harness
@@ -68,7 +68,7 @@ SWARM OPTIONS:
 
 The default route comes from `FCODE_MODEL`, falling back to the first ready
 provider. `fcode --version` prints the version and baked short git commit SHA
-(`fcode 1.0.8 (commit abc1234)`).
+(`fcode 1.0.9 (commit abc1234)`).
 
 ## Headless runs
 

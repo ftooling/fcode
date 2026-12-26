@@ -1,6 +1,6 @@
 # Swarm Orchestration
 
-Status: v1.0.8. A single agent loop handles one thread of work well. Larger tasks
+Status: v1.0.9. A single agent loop handles one thread of work well. Larger tasks
 need decomposition, an independent critic, and parallel exploration, and fcode
 ships those as the built-in `/swarm`: first-class engine sessions, not prompt
 tricks.

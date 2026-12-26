@@ -16,7 +16,7 @@ const site = 'https://ftooling.dev/fcode'
 const rootSite = 'https://ftooling.dev'
 const ogImage = `${site}/og-image.png`
 const ogImageTr = `${site}/og-image-tr.png`
-const softwareVersion = '1.0.8'
+const softwareVersion = '1.0.9'
 
 const LOCALE_META: Record<
   SiteLocale,
@@ -100,7 +100,7 @@ function themeConfigFor(locale: SiteLocale) {
           { text: 'ftooling.dev', link: `${rootSite}/tr/`, target: '_self' },
           { text: 'Blog', link: `${rootSite}/tr/blog/`, target: '_self' },
           {
-            text: 'v1.0.8',
+            text: 'v1.0.9',
             link: 'https://github.com/ftooling/fcode/releases',
             target: '_blank',
             rel: 'noopener noreferrer',
@@ -114,7 +114,7 @@ function themeConfigFor(locale: SiteLocale) {
           { text: 'ftooling.dev', link: `${rootSite}/`, target: '_self' },
           { text: 'Blog', link: `${rootSite}/blog/`, target: '_self' },
           {
-            text: 'v1.0.8',
+            text: 'v1.0.9',
             link: 'https://github.com/ftooling/fcode/releases',
             target: '_blank',
             rel: 'noopener noreferrer',

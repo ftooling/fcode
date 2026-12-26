@@ -1,6 +1,6 @@
 # fcode full documentation summary
 
-> Machine-readable summary of https://ftooling.dev/fcode/ for release v1.0.8.
+> Machine-readable summary of https://ftooling.dev/fcode/ for release v1.0.9.
 > License: AGPL-3.0-or-later. Publisher: ftooling (https://ftooling.dev/).
 > Source: https://github.com/ftooling/fcode
 > Site: https://ftooling.dev/fcode/
@@ -42,7 +42,7 @@ ModelNotAllowed before an HTTP request is built.
 
 ## Install and run
 
-Release installers and checksums for v1.0.8 are on
+Release installers and checksums for v1.0.9 are on
 https://github.com/ftooling/fcode/releases. Install scripts verify
 SHA256SUMS.txt before updating PATH. SignPath Foundation has approved fcode;
 test-signing CI is active, and production Authenticode signing turns on once the
@@ -475,7 +475,7 @@ SECURITY.md, not a public issue. License: AGPL-3.0-or-later.
 
 ## Türkçe özet
 
-fcode, tek bir olay kaynaklı SQLite WAL günlüğünü sahiplenen yerel Rust daemon arkasında Ratatui TUI, Tauri v2 masaüstü uygulaması, CLI, MCP, ACP ve yerleşik /swarm istemcilerini bir araya getiren bir kodlama ajanı iskeletidir. Daemon günlüğün tek yazarıdır; istemciler aynı oturum durumunu paylaşır. Çalışma zamanı Python, LiteLLM veya Electron gerektirmez. Sürüm v1.0.8, lisans AGPL-3.0-or-later, yayıncı ftooling.
+fcode, tek bir olay kaynaklı SQLite WAL günlüğünü sahiplenen yerel Rust daemon arkasında Ratatui TUI, Tauri v2 masaüstü uygulaması, CLI, MCP, ACP ve yerleşik /swarm istemcilerini bir araya getiren bir kodlama ajanı iskeletidir. Daemon günlüğün tek yazarıdır; istemciler aynı oturum durumunu paylaşır. Çalışma zamanı Python, LiteLLM veya Electron gerektirmez. Sürüm v1.0.9, lisans AGPL-3.0-or-later, yayıncı ftooling.
 
 İlk açılış yapılandırma dosyası gerektirmez. Sağlayıcı ön ayarları mevcut ortam kimlik bilgileriyle kaydolur, yerel OpenAI uyumlu sunucular otomatik yoklanır ve /connect 330 sağlayıcılık katalogda arama yapar. Her rota açıktır; listede olmayan model HTTP isteği kurulmadan ModelNotAllowed ile reddedilir.
 

@@ -62,7 +62,7 @@ SWARM OPTIONS:
     --json
 ```
 
-Varsayılan rota `FCODE_MODEL` değişkeninden gelir, yoksa ilk hazır sağlayıcıya düşer. `fcode --version` sürümü ve derlemeye gömülü kısa git commit SHA'sını yazar (`fcode 1.0.8 (commit abc1234)`).
+Varsayılan rota `FCODE_MODEL` değişkeninden gelir, yoksa ilk hazır sağlayıcıya düşer. `fcode --version` sürümü ve derlemeye gömülü kısa git commit SHA'sını yazar (`fcode 1.0.9 (commit abc1234)`).
 
 ## Headless çalıştırmalar
 
