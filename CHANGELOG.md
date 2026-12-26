@@ -4,6 +4,41 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ## [Unreleased]
 
+## [1.0.8] - 2026-12-26
+
+### New Features
+
+* feat(v1.0.6): unify web system, refresh benchmarks and visuals, consolidate deps by @furkankoykiran in https://github.com/ftooling/fcode/pull/52
+* feat(v1.0.7): provider crash fixes, profiles, VS Code-grade updater, multi-window, and contextual issue reporting by @furkankoykiran in https://github.com/ftooling/fcode/pull/53
+* feat(v1.0.7): macOS Seatbelt + Windows AppContainer sandboxes and CI/release speedups by @furkankoykiran in https://github.com/ftooling/fcode/pull/56
+* feat(v1.0.7): bilingual EN/TR docs site, hover surface cards, ecosystem strip, and SEO by @furkankoykiran in https://github.com/ftooling/fcode/pull/57
+* feat(website): Phase 3.5B redesign parity, TR copy, and rc.2 TUI media by @furkankoykiran in https://github.com/ftooling/fcode/pull/59
+* feat(v1.0.7): Phase 4 desktop fixes and native black-box eval suite by @furkankoykiran in https://github.com/ftooling/fcode/pull/68
+
+### UX & Parity
+
+* fix(v1.0.7-rc.2): harden installers, strict local probing, TUI visuals, and deps by @furkankoykiran in https://github.com/ftooling/fcode/pull/58
+* fix: issue #69 hardening pass by @furkankoykiran in https://github.com/ftooling/fcode/pull/72
+* chore(release): prepare v1.0.7 stable release by @furkankoykiran in https://github.com/ftooling/fcode/pull/76
+
+### Bug Fixes
+
+* fix(website): widen hero-install container to 880px for TR copy button by @furkankoykiran in https://github.com/ftooling/fcode/pull/71
+
+### Security & Hygiene
+
+* chore(ci): avoid cancelling in-progress CI runs on main by @furkankoykiran in https://github.com/ftooling/fcode/pull/75
+
+### Documentation
+
+* docs(website): align GEO robots.txt, llms.txt, and EN/TR sandbox parity by @furkankoykiran in https://github.com/ftooling/fcode/pull/74
+
+### Other Changes
+
+* chore: add CodeRabbit config inheriting from ftooling/coderabbit by @furkankoykiran in https://github.com/ftooling/fcode/pull/70
+
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.6...v1.0.8
+
 ## [1.0.7] - 2026-12-26
 
 ### New Features
