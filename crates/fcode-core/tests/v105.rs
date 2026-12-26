@@ -114,6 +114,7 @@ async fn session_options_prompt_overrides_and_step_usage_events_are_applied() {
                 max_steps: Some(12),
                 max_tokens: Some(2048),
                 system_prompt_append: Some("follow workspace rules".to_string()),
+                ..SessionOptions::default()
             },
         })
         .await
@@ -128,6 +129,7 @@ async fn session_options_prompt_overrides_and_step_usage_events_are_applied() {
                 max_steps: Some(20),
                 max_tokens: Some(4096),
                 model: Some("mock/model-b#high".to_string()),
+                ..PromptOptions::default()
             },
         )
         .await
@@ -219,6 +221,7 @@ async fn per_session_max_steps_applies_and_prompt_override_wins() {
                 max_steps: Some(4),
                 max_tokens: None,
                 system_prompt_append: None,
+                ..SessionOptions::default()
             },
         })
         .await
@@ -240,6 +243,7 @@ async fn per_session_max_steps_applies_and_prompt_override_wins() {
                 max_steps: Some(6),
                 max_tokens: None,
                 model: None,
+                ..PromptOptions::default()
             },
         )
         .await
@@ -258,6 +262,7 @@ async fn per_session_max_steps_applies_and_prompt_override_wins() {
                 max_steps: Some(9),
                 max_tokens: None,
                 system_prompt_append: None,
+                ..SessionOptions::default()
             },
         })
         .await

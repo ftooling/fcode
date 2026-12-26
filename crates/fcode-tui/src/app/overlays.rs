@@ -367,6 +367,26 @@ impl AppState {
         } else {
             for server in &live_servers {
                 let name = server["name"].as_str().unwrap_or("mcp");
+                let status = server["status"].as_str().unwrap_or("connected");
+                if status == "error" {
+                    let error_text = server["error"].as_str().unwrap_or("unavailable");
+                    lines.push(Line::from(vec![
+                        Span::styled("  × ", Style::default().fg(DANGER)),
+                        Span::styled(
+                            format!("{name} "),
+                            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            if is_tr { "hata" } else { "error" },
+                            Style::default().fg(DANGER),
+                        ),
+                    ]));
+                    lines.push(Line::from(Span::styled(
+                        format!("      {error_text}"),
+                        Style::default().fg(MUTED),
+                    )));
+                    continue;
+                }
                 let transport = server["transport"].as_str().unwrap_or("stdio");
                 let trusted = if server["trusted"].as_bool().unwrap_or(false) {
                     if is_tr { "güvenilir" } else { "trusted" }

@@ -35,7 +35,7 @@ impl DaemonClient {
         })
     }
 
-    async fn get(&self, path: &str) -> Result<Value, String> {
+    pub async fn get(&self, path: &str) -> Result<Value, String> {
         let response = self
             .http
             .get(format!("{}{path}", self.base))
@@ -45,7 +45,7 @@ impl DaemonClient {
         decode(response).await
     }
 
-    async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
+    pub async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
         let response = self
             .http
             .post(format!("{}{path}", self.base))

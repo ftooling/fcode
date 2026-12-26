@@ -100,10 +100,12 @@ struct TurnRequest {
     max_steps: Option<usize>,
     max_tokens: Option<u32>,
     model_override: Option<String>,
+    max_turn_cost_usd: Option<f64>,
+    max_session_cost_usd: Option<f64>,
 }
 
 /// Per-session runtime options applied to every prompt in the session.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionOptions {
     /// Optional per-session step budget override (clamped to 4..=512).
     pub max_steps: Option<usize>,
@@ -111,10 +113,14 @@ pub struct SessionOptions {
     pub max_tokens: Option<u32>,
     /// Optional instructions appended to the system prompt for this session.
     pub system_prompt_append: Option<String>,
+    /// Optional per-turn estimated USD spend cap.
+    pub max_turn_cost_usd: Option<f64>,
+    /// Optional per-session cumulative estimated USD spend cap.
+    pub max_session_cost_usd: Option<f64>,
 }
 
 /// Per-prompt overrides layered on top of [`SessionOptions`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PromptOptions {
     /// Per-turn step budget override.
     pub max_steps: Option<usize>,
@@ -122,6 +128,37 @@ pub struct PromptOptions {
     pub max_tokens: Option<u32>,
     /// Per-turn provider/model route switch.
     pub model: Option<String>,
+    /// Per-turn estimated USD spend cap override.
+    pub max_turn_cost_usd: Option<f64>,
+    /// Per-session cumulative estimated USD spend cap override.
+    pub max_session_cost_usd: Option<f64>,
+}
+
+/// Evaluate whether accumulated turn or session spend has reached a configured
+/// cap. Returns `Some(reason)` when the turn should pause before making another
+/// provider call, or `None` when within budget.
+#[must_use]
+pub fn check_spend_cap(
+    turn_cost_usd: f64,
+    session_cost_usd: f64,
+    max_turn_cost_usd: Option<f64>,
+    max_session_cost_usd: Option<f64>,
+) -> Option<String> {
+    if let Some(cap) = max_turn_cost_usd.filter(|v| v.is_finite() && *v > 0.0)
+        && turn_cost_usd >= cap
+    {
+        return Some(format!(
+            "turn spend cap reached (${turn_cost_usd:.4} >= ${cap:.4})"
+        ));
+    }
+    if let Some(cap) = max_session_cost_usd.filter(|v| v.is_finite() && *v > 0.0)
+        && session_cost_usd >= cap
+    {
+        return Some(format!(
+            "session spend cap reached (${session_cost_usd:.4} >= ${cap:.4})"
+        ));
+    }
+    None
 }
 
 /// Request to create a session.
@@ -188,6 +225,8 @@ pub struct PromptTicket {
     max_steps: Option<usize>,
     max_tokens: Option<u32>,
     model: Option<String>,
+    max_turn_cost_usd: Option<f64>,
+    max_session_cost_usd: Option<f64>,
 }
 
 impl PromptTicket {
@@ -212,6 +251,14 @@ impl PromptTicket {
     /// Select a provider/model route for this turn.
     pub fn set_model(&mut self, model: impl Into<String>) {
         self.model = Some(model.into());
+    }
+    /// Override the per-turn estimated USD spend cap for this turn.
+    pub fn set_max_turn_cost_usd(&mut self, value: f64) {
+        self.max_turn_cost_usd = Some(value);
+    }
+    /// Override the per-session estimated USD spend cap for this turn.
+    pub fn set_max_session_cost_usd(&mut self, value: f64) {
+        self.max_session_cost_usd = Some(value);
     }
 }
 
@@ -575,6 +622,8 @@ impl SessionEngine {
             let options = PromptOptions {
                 max_steps: request.options.max_steps,
                 max_tokens: request.options.max_tokens,
+                max_turn_cost_usd: request.options.max_turn_cost_usd,
+                max_session_cost_usd: request.options.max_session_cost_usd,
                 model: None,
             };
             Some(
@@ -676,6 +725,7 @@ impl SessionEngine {
                 max_steps,
                 max_tokens: None,
                 model: None,
+                ..PromptOptions::default()
             },
         )
         .await
@@ -720,6 +770,12 @@ impl SessionEngine {
         }
         if let Some(value) = options.max_tokens {
             ticket.set_max_tokens(value);
+        }
+        if let Some(value) = options.max_turn_cost_usd {
+            ticket.set_max_turn_cost_usd(value);
+        }
+        if let Some(value) = options.max_session_cost_usd {
+            ticket.set_max_session_cost_usd(value);
         }
         if let Some(model) = options.model {
             if model.trim().is_empty() || model.len() > 512 {
@@ -895,6 +951,8 @@ impl SessionEngine {
             max_steps: None,
             max_tokens: None,
             model: None,
+            max_turn_cost_usd: None,
+            max_session_cost_usd: None,
         })
     }
 
@@ -933,6 +991,8 @@ impl SessionEngine {
         let max_steps = ticket.max_steps;
         let max_tokens = ticket.max_tokens;
         let model_override = ticket.model;
+        let max_turn_cost_usd = ticket.max_turn_cost_usd;
+        let max_session_cost_usd = ticket.max_session_cost_usd;
         let task = tokio::spawn(async move {
             let _guard = guard;
             engine
@@ -946,6 +1006,8 @@ impl SessionEngine {
                     max_steps,
                     max_tokens,
                     model_override,
+                    max_turn_cost_usd,
+                    max_session_cost_usd,
                 })
                 .await
         });
@@ -1592,3 +1654,24 @@ mod tools;
 mod turn;
 
 use helpers::*;
+
+#[cfg(test)]
+mod spend_cap_tests {
+    use super::check_spend_cap;
+
+    #[test]
+    fn spend_cap_enforces_turn_and_session_limits_and_ignores_invalid() {
+        assert_eq!(check_spend_cap(0.05, 0.20, Some(0.10), Some(0.50)), None);
+        assert!(
+            check_spend_cap(0.10, 0.10, Some(0.10), Some(0.50))
+                .expect("turn cap")
+                .contains("turn spend cap")
+        );
+        assert!(
+            check_spend_cap(0.05, 0.50, Some(0.10), Some(0.50))
+                .expect("session cap")
+                .contains("session spend cap")
+        );
+        assert_eq!(check_spend_cap(1.0, 2.0, Some(0.0), Some(f64::NAN)), None);
+    }
+}
