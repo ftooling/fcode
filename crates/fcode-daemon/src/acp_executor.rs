@@ -464,6 +464,7 @@ impl PromptExecutor for EngineAcpExecutor {
                                 }
                             }
                             Ok(EngineNotification::Status(_)) => {}
+                            Ok(EngineNotification::Delta { .. }) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }

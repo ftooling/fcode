@@ -523,6 +523,34 @@ async fn end_session_is_terminal_and_oversized_prompts_are_rejected() {
 }
 
 #[tokio::test]
+async fn publish_delta_broadcasts_delta_notification() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), ScriptedBackend::new(Vec::new()));
+    let mut rx = engine.subscribe();
+    let session = SessionId::new();
+    let turn = TurnId::new();
+    engine.publish_delta(session, turn, "hello ", Some("thinking".to_string()));
+    let note = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timeout")
+        .expect("notification");
+    match note {
+        EngineNotification::Delta {
+            session_id,
+            turn_id,
+            text,
+            reasoning,
+        } => {
+            assert_eq!(session_id, session);
+            assert_eq!(turn_id, turn);
+            assert_eq!(text, "hello ");
+            assert_eq!(reasoning.as_deref(), Some("thinking"));
+        }
+        other => panic!("expected Delta notification, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn journal_has_one_exclusive_writer() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("fcode.sqlite3");
