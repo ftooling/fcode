@@ -406,16 +406,25 @@ fn append_fragment(target: &mut String, fragment: &str) {
     }
     if target.is_empty() {
         target.push_str(fragment);
-    } else if fragment == target {
-        // Some gateways repeat the complete value in every chunk.
-    } else if fragment.starts_with(target.as_str()) {
-        // A complete replay of a longer prefix replaces the partial value.
-        *target = fragment.to_string();
-    } else if target.ends_with(fragment) {
-        // A repeated tail fragment is a duplicate, not new content.
-    } else {
-        target.push_str(fragment);
+        return;
     }
+    let tlen = target.len();
+    let flen = fragment.len();
+    if flen == tlen && fragment == target.as_str() {
+        // Some gateways repeat the complete value in every chunk.
+        return;
+    }
+    if flen > tlen && fragment.starts_with(target.as_str()) {
+        // A complete replay of a longer prefix appends only the unseen tail
+        // instead of reallocating the full string.
+        target.push_str(&fragment[tlen..]);
+        return;
+    }
+    if flen <= tlen && target.ends_with(fragment) {
+        // A repeated tail fragment is a duplicate, not new content.
+        return;
+    }
+    target.push_str(fragment);
 }
 
 #[cfg(test)]
@@ -676,5 +685,22 @@ mod duplicate_fragment_tests {
         let message = response.assistant_message().expect("message");
         assert_eq!(message.tool_calls.len(), 1);
         assert_eq!(message.tool_calls[0].function.arguments, "{\"path\":\"a\"}");
+    }
+
+    #[test]
+    fn append_fragment_handles_large_incremental_and_cumulative_streams() {
+        let mut target = String::new();
+        for idx in 0..4_000usize {
+            append_fragment(&mut target, &format!("tok{idx} "));
+        }
+        assert!(target.starts_with("tok0 tok1 "));
+        assert!(target.ends_with("tok3999 "));
+
+        let mut cumulative = String::new();
+        append_fragment(&mut cumulative, "hello");
+        append_fragment(&mut cumulative, "hello");
+        append_fragment(&mut cumulative, "hello world");
+        append_fragment(&mut cumulative, "world");
+        assert_eq!(cumulative, "hello world");
     }
 }

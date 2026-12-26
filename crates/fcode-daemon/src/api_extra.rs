@@ -1529,6 +1529,24 @@ async fn session_stream(
                         }
                     }
                 }
+                Ok(EngineNotification::Delta {
+                    session_id: delta_session,
+                    turn_id,
+                    text,
+                    reasoning,
+                }) => {
+                    if delta_session == session_id {
+                        yield Ok(Event::default().event("delta").data(
+                            json!({
+                                "session_id": delta_session,
+                                "turn_id": turn_id,
+                                "text": text,
+                                "reasoning": reasoning,
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     yield Ok(Event::default()
