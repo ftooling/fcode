@@ -7,7 +7,7 @@
 class Fcode < Formula
   desc "Native Rust coding-agent harness with TUI, Desktop, swarm and MCP/ACP"
   homepage "https://github.com/ftooling/fcode"
-  version "1.0.8"
+  version "1.0.9"
   license "AGPL-3.0-or-later"
 
   on_macos do

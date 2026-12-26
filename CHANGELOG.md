@@ -2,6 +2,22 @@
 
 All notable changes to fcode are documented here. Release entries are generated from categorized GitHub release notes on every tag.
 
+## [1.0.9] - 2026-12-26
+
+### New Features
+- MCP manifest cache & toggles (#64)
+- spend caps (#63)
+- /handoff (#62)
+- /attach (#78)
+- Lightweight Tray Mode WebView unload & TUI resume
+- Microsoft Clarity zyxkvr3xge on docs website
+- VHS terminal demos
+
+### Fixes & Security Hardening
+- (to be filled during release preparation)
+
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.8...v1.0.9
+
 ## [Unreleased]
 
 ## [1.0.8] - 2026-12-26

@@ -1,6 +1,6 @@
 # Gizlilik Politikası
 
-Son güncelleme: 2026-12-22
+Son güncelleme: 2026-12-26
 
 `fcode`, `ftooling` tarafından bakımı yapılan yerel öncelikli, native bir kodlama ajanı harness'ıdır. Bu sayfa v1.0.8 sürümünü anlatır. Hangi tanılamaların makinenizden ayrılabileceğini, neden var olduklarını ve sahip olduğunuz kontrolleri açıklar.
 

@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Last updated: 2026-12-22
+Last updated: 2026-12-26
 
 `fcode` is a local-first native coding-agent harness maintained by `ftooling`. This policy covers v1.0.8 and explains what diagnostics can leave your machine, why they exist, and the controls you have.
 

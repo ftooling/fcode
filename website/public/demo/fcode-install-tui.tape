@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Furkan Köykıran
 # VHS demo 1: fcode v1.0.8 CLI + doctor + Ratatui TUI quick tour
 
-Output "/home/furkan/work/fcode/.antigravity-ops/vhs/fcode-install-tui.gif"
+Output "fcode-install-tui.gif"
 Set Shell "bash"
 Set FontSize 14
 Set Width 1120

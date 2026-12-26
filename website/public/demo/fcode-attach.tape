@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Furkan Köykıran
 # VHS demo 2: fcode daemon <-> TUI attach continuity
 
-Output "/home/furkan/work/fcode/.antigravity-ops/vhs/fcode-attach.gif"
+Output "fcode-attach.gif"
 Set Shell "bash"
 Set FontSize 14
 Set Width 1120
