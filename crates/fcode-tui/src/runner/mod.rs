@@ -441,14 +441,22 @@ pub(super) fn apply_ui_event(
                 } else if paused {
                     state.set_status("paused at step limit · /continue to resume");
                 } else {
+                    // Spend-cap failures cross the IPC boundary as the stable
+                    // English core message; render the localized status here.
+                    let shown = fcode_tui::i18n::localize_spend_cap(state.locale, &message)
+                        .unwrap_or_else(|| message.clone());
                     let already_shown = state
                         .messages
                         .last()
-                        .is_some_and(|last| last.role == Role::Error && last.text == message);
+                        .is_some_and(|last| last.role == Role::Error && last.text == shown);
                     if !already_shown {
-                        state.push_error(message);
+                        state.push_error(shown.clone());
                     }
-                    state.set_status("turn failed");
+                    if shown == message {
+                        state.set_status("turn failed");
+                    } else {
+                        state.set_status(shown);
+                    }
                 }
             }
         }

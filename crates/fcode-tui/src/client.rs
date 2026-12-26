@@ -508,6 +508,12 @@ impl DaemonClient {
         self.get("/api/v1/telemetry/summary").await
     }
 
+    /// Fetch the cumulative token usage and estimated spend of a session.
+    pub async fn session_spend(&self, session_id: &str) -> Result<Value, String> {
+        self.get(&format!("/api/v1/sessions/{session_id}/spend"))
+            .await
+    }
+
     /// Persist active locale (`"en"` or `"tr"`).
     pub async fn patch_locale(&self, locale: &str) -> Result<Value, String> {
         self.patch_settings(json!({ "locale": locale })).await

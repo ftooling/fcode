@@ -31,7 +31,9 @@
       "nav.models": "Models",
       "nav.memory": "Memory",
       "nav.settings": "Settings",
-      "chrome.appTitle": "fcode"
+      "chrome.appTitle": "fcode",
+      "error.sessionCapReached": "Session spend cap reached: {spent} of {cap}. Raise max_session_cost_usd or start a new session.",
+      "error.turnCapReached": "Turn spend cap reached: {spent} of {cap}. Raise max_turn_cost_usd or start a new turn."
     },
     "tr": {
       "brand.tagline": "Yerel Rust kodlama ajanı altyapısı",
@@ -57,7 +59,9 @@
       "nav.models": "Modeller",
       "nav.memory": "Bellek",
       "nav.settings": "Ayarlar",
-      "chrome.appTitle": "fcode"
+      "chrome.appTitle": "fcode",
+      "error.sessionCapReached": "Oturum harcama sınırına ulaşıldı: {spent} / {cap}. max_session_cost_usd değerini artırın veya yeni bir oturum başlatın.",
+      "error.turnCapReached": "Tur harcama sınırına ulaşıldı: {spent} / {cap}. max_turn_cost_usd değerini artırın veya yeni bir tur başlatın."
     }
   }
 }

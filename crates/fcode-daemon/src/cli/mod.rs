@@ -178,7 +178,7 @@ where
     match runtime.block_on(future) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(failure) => {
-            eprintln!("fcode: {}", failure.message);
+            eprintln!("fcode: {}", session::localized_failure(&failure.message));
             std::process::ExitCode::from(failure.code)
         }
     }

@@ -246,6 +246,107 @@ pub(super) fn load_history(
     Ok(turns.split_off(keep))
 }
 
+/// Conservative USD estimate for one model step, shared by the spend-cap
+/// checks and the journal spend reconstruction.
+pub(super) fn estimate_conservative_cost_usd(model: &str, usage: TokenUsage) -> f64 {
+    let lower = model.to_ascii_lowercase();
+    if lower.ends_with(":free")
+        || lower.contains("ollama/")
+        || lower.contains("lmstudio/")
+        || lower.contains("llamacpp/")
+        || lower.contains("local/")
+    {
+        return 0.0;
+    }
+    let input = usage.input_tokens as f64;
+    let output = usage.output_tokens as f64;
+    // Conservative blended estimate ($3/M input, $15/M output) when core has
+    // no provider price-table dependency.
+    (input * 3.0 + output * 15.0) / 1_000_000.0
+}
+
+/// Reconstruct the cumulative token usage and estimated spend of a session
+/// from its durable journal.
+///
+/// The journal is the single source of truth, so the totals survive daemon and
+/// process restarts without a separate running-balance column that could drift
+/// from the events it summarizes.
+///
+/// Each turn contributes its `StepCompleted` events, which are journaled once
+/// per provider call. Turns from journals written before step telemetry
+/// existed fall back to the `AssistantMessage` usage, and a turn that has step
+/// events never counts its duplicate assistant usage again.
+///
+/// # Errors
+///
+/// Returns a store error when a journal page cannot be read.
+pub(super) fn session_spend_from_journal(
+    store: &MemoryStore,
+    session_id: SessionId,
+) -> Result<SessionSpend, CoreError> {
+    let mut step_cost: HashMap<TurnId, f64> = HashMap::new();
+    let mut step_tokens: HashMap<TurnId, (u64, u64, u64)> = HashMap::new();
+    let mut assistant_usage: HashMap<TurnId, (String, TokenUsage)> = HashMap::new();
+    let mut after = 0_u64;
+    loop {
+        let page = store.load_events(session_id, after, fcode_protocol::MAX_EVENT_PAGE)?;
+        if page.is_empty() {
+            break;
+        }
+        after = page.last().map_or(after, |event| event.seq);
+        for event in page {
+            match event.kind {
+                SessionEventKind::StepCompleted {
+                    turn_id,
+                    model,
+                    usage,
+                    ..
+                } => {
+                    let cost = step_cost.entry(turn_id).or_insert(0.0);
+                    *cost += estimate_conservative_cost_usd(&model, usage);
+                    let tokens = step_tokens.entry(turn_id).or_insert((0, 0, 0));
+                    tokens.0 = tokens.0.saturating_add(usage.input_tokens);
+                    tokens.1 = tokens.1.saturating_add(usage.output_tokens);
+                    tokens.2 = tokens
+                        .2
+                        .saturating_add(usage.cached_input_tokens.unwrap_or(0));
+                }
+                SessionEventKind::AssistantMessage {
+                    turn_id,
+                    model,
+                    usage: Some(usage),
+                    ..
+                } => {
+                    assistant_usage.entry(turn_id).or_insert((model, usage));
+                }
+                SessionEventKind::AssistantMessage { .. } => {}
+                _ => {}
+            }
+        }
+    }
+    let mut spend = SessionSpend::default();
+    for turn_id in step_cost.keys() {
+        spend.estimated_cost_usd += step_cost[turn_id];
+        if let Some((input, output, cached)) = step_tokens.get(turn_id) {
+            spend.input_tokens = spend.input_tokens.saturating_add(*input);
+            spend.output_tokens = spend.output_tokens.saturating_add(*output);
+            spend.cached_input_tokens = spend.cached_input_tokens.saturating_add(*cached);
+        }
+    }
+    for (turn_id, (model, usage)) in assistant_usage {
+        if step_cost.contains_key(&turn_id) {
+            continue;
+        }
+        spend.estimated_cost_usd += estimate_conservative_cost_usd(&model, usage);
+        spend.input_tokens = spend.input_tokens.saturating_add(usage.input_tokens);
+        spend.output_tokens = spend.output_tokens.saturating_add(usage.output_tokens);
+        spend.cached_input_tokens = spend
+            .cached_input_tokens
+            .saturating_add(usage.cached_input_tokens.unwrap_or(0));
+    }
+    Ok(spend)
+}
+
 pub(super) fn truncate(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
         return value.to_string();

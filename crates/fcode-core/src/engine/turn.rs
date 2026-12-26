@@ -146,6 +146,40 @@ impl SessionEngine {
             self.spawn_title_refinement(session_id, turn_model.clone(), text.clone(), title);
         }
 
+        let effective_turn_cap = max_turn_cost_usd.or(session_options.max_turn_cost_usd);
+        let effective_session_cap = max_session_cost_usd.or(session_options.max_session_cost_usd);
+        // Reconstruct what every prior turn already spent from the durable
+        // journal. The journal is written before this point, so the total is
+        // stable for the whole turn and survives daemon/process restarts.
+        let prior_session_spend_usd = if effective_session_cap.is_some() {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            session_spend_from_journal(&store, session_id)?.estimated_cost_usd
+        } else {
+            0.0
+        };
+        // Reject a turn before the first provider call when prior turns have
+        // already consumed the session budget.
+        if let Some(reason) = check_spend_cap(
+            0.0,
+            prior_session_spend_usd,
+            effective_turn_cap,
+            effective_session_cap,
+        ) {
+            return self.finish_backend(
+                session_id,
+                turn_id,
+                &state,
+                &turn_model,
+                Err(CoreError::InvalidRequest(reason)),
+                0,
+                None,
+            );
+        }
+
         let backend = Arc::clone(&self.inner.backend);
         let dispatcher = self.inner.dispatcher.clone();
         let capture = telemetry::prompt_capture_enabled();
@@ -258,31 +292,29 @@ impl SessionEngine {
             ) {
                 tracing::warn!(%error, "step telemetry event could not be journaled");
             }
+            // Spend caps are checked before the next provider call so a turn
+            // never runs past its budget: the turn cost is this turn's usage,
+            // the session cost adds every prior turn reconstructed from the
+            // journal.
             if !step.is_final() {
-                let effective_turn_cap = max_turn_cost_usd.or(session_options.max_turn_cost_usd);
-                let effective_session_cap =
-                    max_session_cost_usd.or(session_options.max_session_cost_usd);
-                if effective_turn_cap.is_some() || effective_session_cap.is_some() {
-                    let estimated_turn_cost = estimate_conservative_cost_usd(
+                let estimated_turn_cost =
+                    estimate_conservative_cost_usd(&turn_model, usage_total.unwrap_or_default());
+                let cumulative_session_cost = prior_session_spend_usd + estimated_turn_cost;
+                if let Some(reason) = check_spend_cap(
+                    estimated_turn_cost,
+                    cumulative_session_cost,
+                    effective_turn_cap,
+                    effective_session_cap,
+                ) {
+                    return self.finish_backend(
+                        session_id,
+                        turn_id,
+                        &state,
                         &turn_model,
-                        usage_total.unwrap_or_default(),
+                        Err(CoreError::InvalidRequest(reason)),
+                        step_count,
+                        usage_total,
                     );
-                    if let Some(reason) = check_spend_cap(
-                        estimated_turn_cost,
-                        estimated_turn_cost,
-                        effective_turn_cap,
-                        effective_session_cap,
-                    ) {
-                        return self.finish_backend(
-                            session_id,
-                            turn_id,
-                            &state,
-                            &turn_model,
-                            Err(CoreError::InvalidRequest(reason)),
-                            step_count,
-                            usage_total,
-                        );
-                    }
                 }
             }
             if step.is_final() {
@@ -807,23 +839,6 @@ fn accumulate_usage(total: &mut Option<TokenUsage>, usage: Option<TokenUsage>) {
         (Some(a), Some(b)) => Some(a.saturating_add(b)),
         (a, b) => a.or(b),
     };
-}
-
-fn estimate_conservative_cost_usd(model: &str, usage: TokenUsage) -> f64 {
-    let lower = model.to_ascii_lowercase();
-    if lower.ends_with(":free")
-        || lower.contains("ollama/")
-        || lower.contains("lmstudio/")
-        || lower.contains("llamacpp/")
-        || lower.contains("local/")
-    {
-        return 0.0;
-    }
-    let input = usage.input_tokens as f64;
-    let output = usage.output_tokens as f64;
-    // Conservative blended estimate ($3/M input, $15/M output) when core has
-    // no provider price-table dependency.
-    (input * 3.0 + output * 15.0) / 1_000_000.0
 }
 
 fn cancelled_outcome(turn_id: TurnId, step_count: u32, usage: Option<TokenUsage>) -> TurnOutcome {

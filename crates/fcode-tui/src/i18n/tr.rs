@@ -48,4 +48,7 @@ pub static TR: Strings = Strings {
     artifacts_title: "Çıktılar",
     telemetry_title: "Telemetri",
     bug_report_title: "Hata raporu",
+    cap_session_exceeded: "oturum harcama sınırı · {spent} / {cap} kullanıldı · max_session_cost_usd değerini artırın veya yeni bir oturum başlatın",
+    cap_turn_exceeded: "tur harcama sınırı · {spent} / {cap} kullanıldı · max_turn_cost_usd değerini artırın veya yeni bir tur başlatın",
+    cost_line: "maliyet · bu oturumda {tokens} token · {usd} tahmini harcama · {elapsed} süre",
 };

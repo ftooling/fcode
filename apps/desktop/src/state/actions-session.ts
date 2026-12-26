@@ -68,6 +68,19 @@ let pendingUserPromptText = "";
 export const CONTINUE_PROMPT =
   "Continue from where you paused. Re-check the current state and continue the task without repeating completed work.";
 
+/**
+ * Localize the stable English spend-cap failure produced by the core engine
+ * (`session spend cap reached ($X.XXXX >= $Y.YYYY)`), which crosses the HTTP
+ * boundary as plain text. Returns `null` for every other failure so callers
+ * keep their existing message.
+ */
+export function localizeSpendCapError(message: string): string | null {
+  const match = /(session|turn) spend cap reached \(\$([\d.]+) >= \$([\d.]+)\)/.exec(message);
+  if (!match) return null;
+  const key = match[1] === "session" ? "error.sessionCapReached" : "error.turnCapReached";
+  return t(key, { spent: `$${match[2]}`, cap: `$${match[3]}` });
+}
+
 function markPendingToolsSettled(output: string): void {
   for (const message of state.messages) {
     for (const tool of message.tools) {
@@ -211,9 +224,10 @@ export function applyEvents(incoming: Json[]): void {
         markPendingToolsSettled("failed before completion");
         const error = data.error ?? {};
         const details = JSON.stringify(error, null, 2);
+        const raw = String(error.message ?? "agent error");
         state.messages.push({
           role: "error",
-          text: String(error.message ?? "agent error"),
+          text: localizeSpendCapError(raw) ?? raw,
           tools: [],
           errorCode: String(error.code ?? ""),
           details,
@@ -288,6 +302,23 @@ export async function loadSessionSummary(): Promise<void> {
     state.cwd = summary.cwd ?? state.cwd;
     if (state.sessionStatus === "idle" && !state.pending) {
       markPendingToolsSettled("interrupted");
+    }
+  }
+  // The journal-reconstructed spend is the same total the session cap
+  // enforces, so the card can never disagree with the cap.
+  try {
+    const spend = await apiGet<Json>(`/api/v1/sessions/${session}/spend`);
+    if (state.session === session && state.selectionEpoch === epoch) {
+      state.sessionSpend = {
+        input_tokens: Number(spend.input_tokens ?? 0),
+        output_tokens: Number(spend.output_tokens ?? 0),
+        cached_input_tokens: Number(spend.cached_input_tokens ?? 0),
+        estimated_cost_usd: Number(spend.estimated_cost_usd ?? 0),
+      };
+    }
+  } catch {
+    if (state.session === session && state.selectionEpoch === epoch) {
+      state.sessionSpend = null;
     }
   }
   const titleEl = el("#session-title");
@@ -388,6 +419,7 @@ export function newDraft(): void {
   state.session = null;
   persistActiveSession(null);
   state.sessionSummary = null;
+  state.sessionSpend = null;
   state.sessionMcp = null;
   state.sessionStatus = "idle";
   state.title = "new session";
@@ -506,6 +538,7 @@ export async function createSession(): Promise<void> {
   state.lastSeq = 0;
   state.approval = null;
   state.sessionMcp = null;
+  state.sessionSpend = null;
   if (state.model) {
     try {
       await apiPost(`/api/v1/sessions/${sessionId}/model`, {
@@ -569,6 +602,7 @@ export async function switchSession(id: string): Promise<void> {
   state.approval = null;
   state.approvalInspect = false;
   state.sessionMcp = null;
+  state.sessionSpend = null;
   pendingUserImages = [];
   pendingUserPromptText = "";
   hooks.renderChat();
@@ -822,7 +856,7 @@ async function submitPromptText(
       if (!journalLoggedError) {
         state.messages.push({
           role: "error",
-          text: fallbackError.message,
+          text: localizeSpendCapError(fallbackError.message) ?? fallbackError.message,
           tools: [],
           errorCode: fallbackError.code,
           details: fallbackError.details,

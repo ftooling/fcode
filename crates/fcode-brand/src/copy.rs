@@ -4,8 +4,8 @@
 //! Shared product copy embedded from `shared/brand-copy.json`.
 //!
 //! This is the single source of truth for product name, tagline, mode labels
-//! and descriptions, onboarding privacy copy, and navigation labels used across
-//! the TUI and desktop app.
+//! and descriptions, onboarding privacy copy, navigation labels, and spend-cap
+//! status messages used across the CLI, TUI, and desktop app.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;

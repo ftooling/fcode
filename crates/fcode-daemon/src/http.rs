@@ -315,6 +315,7 @@ pub fn router(state: Arc<DaemonState>) -> Router {
             get(snapshot_session).delete(delete_session),
         )
         .route("/api/v1/sessions/{id}/events", get(session_events))
+        .route("/api/v1/sessions/{id}/spend", get(session_spend))
         .route("/api/v1/sessions/{id}/prompt", post(submit_prompt))
         .route("/api/v1/sessions/{id}/turn", get(session_turn_status))
         .route("/api/v1/sessions/{id}/cancel", post(cancel_turn))
@@ -457,6 +458,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         create_session,
         snapshot_session,
         session_events,
+        session_spend,
         submit_prompt,
         session_turn_status,
         cancel_turn,
@@ -887,6 +889,22 @@ async fn session_events(
         .events(id, query.after_seq.unwrap_or(0), query.limit.unwrap_or(100))
         .map_err(|e| api_error(&e))?;
     Ok(Json(json!({ "events": events })))
+}
+
+#[utoipa::path(get, path = "/api/v1/sessions/{id}/spend", responses((status = 200, description = "Session spend")))]
+async fn session_spend(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    let spend = state.engine.session_spend(id).map_err(|e| api_error(&e))?;
+    Ok(Json(json!({
+        "session_id": id,
+        "input_tokens": spend.input_tokens,
+        "output_tokens": spend.output_tokens,
+        "cached_input_tokens": spend.cached_input_tokens,
+        "estimated_cost_usd": spend.estimated_cost_usd,
+    })))
 }
 
 #[utoipa::path(post, path = "/api/v1/sessions/{id}/prompt", request_body = PromptBody, responses((status = 200, description = "Turn outcome")))]
@@ -1544,6 +1562,25 @@ mod tests {
 
     struct DummyBackend;
 
+    /// Backend that reports a priced token usage so `/spend` can be verified.
+    struct PricedBackend;
+
+    #[async_trait]
+    impl ModelBackend for PricedBackend {
+        async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+            Ok(ModelReply {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: Some(fcode_protocol::TokenUsage {
+                    input_tokens: 60_000,
+                    output_tokens: 8_000,
+                    reasoning_tokens: None,
+                    cached_input_tokens: None,
+                }),
+            })
+        }
+    }
+
     async fn call_json(app: Router, method: &str, uri: &str, body: Option<Value>) -> Value {
         let mut builder = Request::builder().method(method).uri(uri);
         if body.is_some() {
@@ -1612,6 +1649,59 @@ mod tests {
         assert_eq!(deleted["deleted"], json!(true));
         let listed = call_json(app, "GET", "/api/v1/sessions", None).await;
         assert!(listed["sessions"].as_array().expect("sessions").is_empty());
+    }
+
+    /// `GET /spend` reconstructs cumulative usage from the journal: a fresh
+    /// session is free, and a prompted session reports the priced turn spend
+    /// that the `max_session_cost_usd` cap enforces.
+    #[tokio::test]
+    async fn session_spend_endpoint_reports_journal_totals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine =
+            SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(PricedBackend))
+                .expect("open engine");
+        let app = router(Arc::new(DaemonState::new(engine)));
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "Spend",
+            })),
+        )
+        .await;
+        let id = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+
+        let fresh = call_json(
+            app.clone(),
+            "GET",
+            &format!("/api/v1/sessions/{id}/spend"),
+            None,
+        )
+        .await;
+        assert_eq!(fresh["input_tokens"], json!(0));
+        assert_eq!(fresh["estimated_cost_usd"], json!(0.0));
+
+        let prompted = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{id}/prompt"),
+            Some(json!({ "text": "hello" })),
+        )
+        .await;
+        assert_eq!(prompted["stop"], json!("completed"));
+
+        let spend = call_json(app, "GET", &format!("/api/v1/sessions/{id}/spend"), None).await;
+        assert_eq!(spend["input_tokens"], json!(60_000));
+        assert_eq!(spend["output_tokens"], json!(8_000));
+        assert_eq!(spend["estimated_cost_usd"], json!(0.3));
     }
 
     #[test]

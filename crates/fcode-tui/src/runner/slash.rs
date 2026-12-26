@@ -793,10 +793,46 @@ pub(super) fn dispatch_slash(
         }
         "/cost" => {
             let tokens = state.animation.tokens;
-            state.set_status(format!(
-                "cost · {tokens} tokens this session · {} elapsed",
-                state.animation.elapsed_label()
-            ));
+            let elapsed = state.animation.elapsed_label();
+            let locale = state.locale;
+            match state.session.clone() {
+                Some(session_id) => {
+                    let client = client.clone();
+                    let tx = tx.clone();
+                    runtime.spawn(async move {
+                        let line = |tokens: u64, usd: &str| {
+                            fcode_tui::i18n::strings(locale)
+                                .cost_line
+                                .replace("{tokens}", &tokens.to_string())
+                                .replace("{usd}", usd)
+                                .replace("{elapsed}", &elapsed)
+                        };
+                        let message = match client.session_spend(&session_id).await {
+                            Ok(spend) => {
+                                let total = spend["input_tokens"].as_u64().unwrap_or(0)
+                                    + spend["output_tokens"].as_u64().unwrap_or(0)
+                                    + spend["cached_input_tokens"].as_u64().unwrap_or(0);
+                                let usd = spend["estimated_cost_usd"].as_f64().unwrap_or(0.0);
+                                line(total, &format!("${usd:.4}"))
+                            }
+                            Err(_) => line(tokens, "-"),
+                        };
+                        let _ = tx.send(UiEvent::ActionDone {
+                            message,
+                            session: None,
+                        });
+                    });
+                }
+                None => {
+                    state.set_status(
+                        fcode_tui::i18n::strings(locale)
+                            .cost_line
+                            .replace("{tokens}", &tokens.to_string())
+                            .replace("{usd}", "-")
+                            .replace("{elapsed}", &elapsed),
+                    );
+                }
+            }
         }
         "/status" => {
             state.set_status(format!(
