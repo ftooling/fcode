@@ -25,6 +25,8 @@ use specta::Type;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_specta::{collect_commands, collect_events, Builder};
 
+mod tray;
+
 /// Only the loopback daemon is ever contacted; the URL follows the active
 /// profile, and `FCODE_DAEMON_URL` is accepted only when it targets loopback.
 fn daemon_url() -> String {
@@ -2331,6 +2333,7 @@ pub fn run() {
                 restore_window_bounds(&window);
                 watch_window_bounds(&window);
             }
+            let _ = tray::setup(app.handle());
             Ok(())
         })
         .run(context)

@@ -6,11 +6,12 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.0.7"
+version = "1.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "Native Rust coding-agent harness with CLI, TUI, Desktop, swarm and MCP/ACP"
 repository = "https://github.com/ftooling/fcode"
+homepage = "https://ftooling.dev/fcode/"
 rust-version = "1.90"
 
 [workspace.dependencies]

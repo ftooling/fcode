@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
 PackageIdentifier: ftooling.fcode
-PackageVersion: 1.0.7
+PackageVersion: 1.1.0
 DefaultLocale: en-US
 ManifestType: version
 ManifestVersion: 1.10.0

@@ -8,6 +8,11 @@ edition.workspace = true
 license.workspace = true
 description.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/fcode-plugin"
+readme = "../../README.md"
+keywords = ["plugin","vertical-pack","sdk","fcode"]
+categories = ["development-tools"]
 rust-version.workspace = true
 
 [dependencies]

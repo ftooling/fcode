@@ -123,10 +123,21 @@ export function setMascotExpression(expression: MascotExpression): void {
 
 export function startMascotAnimation(formalCheck: () => boolean): void {
   isFormalCheck = formalCheck;
-  window.clearInterval(spriteTimer);
-  spriteTimer = window.setInterval(() => {
-    tickCounter += 1;
-    paintHeroMascot();
-  }, 360);
+  const schedule = () => {
+    window.clearInterval(spriteTimer);
+    spriteTimer = 0;
+    if (!document.hidden) {
+      spriteTimer = window.setInterval(() => {
+        if (document.hidden) return;
+        tickCounter += 1;
+        paintHeroMascot();
+      }, 360);
+    }
+  };
+  document.addEventListener("visibilitychange", () => {
+    schedule();
+    if (!document.hidden) paintHeroMascot();
+  });
+  schedule();
   paintHeroMascot();
 }

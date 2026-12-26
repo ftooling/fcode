@@ -18,15 +18,47 @@ use url::Url;
 pub const MAX_FETCH_BYTES: usize = 1024 * 1024;
 /// HTTP timeout.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// Maximum number of SSRF-validated redirects followed per request.
+pub const MAX_REDIRECTS: usize = 5;
+/// Maximum retry attempts for transient upstream errors (429/502/503/504/connect timeout).
+pub const MAX_RETRIES: usize = 2;
 
 /// A fetched page.
 pub struct Fetched {
-    /// Final URL (redirects are disabled, so this is the requested URL).
+    /// Final URL after SSRF-validated redirects.
     pub url: String,
     /// Content type header.
     pub content_type: String,
     /// Decoded body, bounded by [`MAX_FETCH_BYTES`].
     pub body: String,
+}
+
+fn is_transient_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
+}
+
+fn format_http_error(status: reqwest::StatusCode, host: &str, url: &Url) -> String {
+    let code = status.as_u16();
+    let hint = match code {
+        401 | 403 => " (access denied or bot protection; site may block automated HTTP clients)",
+        404 | 410 => " (page not found; check the URL path)",
+        429 => " (rate limited after retries; retry later)",
+        500..=599 => " (upstream server error)",
+        _ => "",
+    };
+    format!("HTTP {code} from {host} for {url}{hint}")
+}
+
+fn resolve_redirect_target(base: &Url, location: &str) -> Result<Url, String> {
+    let joined = base
+        .join(location.trim())
+        .map_err(|error| format!("invalid redirect target `{location}`: {error}"))?;
+    validate_url(joined.as_str())
+}
+
+fn decode_body_with_charset(body: &[u8], content_type: &str) -> String {
+    let _ = content_type;
+    String::from_utf8_lossy(body).to_string()
 }
 
 fn validate_url(raw: &str) -> Result<Url, String> {
@@ -86,36 +118,96 @@ async fn resolve_pinned(url: &Url) -> Result<SocketAddr, String> {
     Ok(addresses[0])
 }
 
-/// Fetch a public HTTPS resource with the SSRF guard and a bounded body.
+/// Fetch a public HTTPS resource with the SSRF guard, manual redirect
+/// validation, bounded retries for transient errors, and a bounded body.
 ///
 /// # Errors
 ///
-/// Returns a message for a non-HTTPS or blocked URL, DNS failure, HTTP failure,
-/// or a body over the limit.
+/// Returns an actionable message for a non-HTTPS or blocked URL, DNS failure,
+/// redirect limit/loop, HTTP failure, timeout, or a body over the limit.
 pub async fn fetch(raw_url: &str, accept: &str) -> Result<Fetched, String> {
-    let url = validate_url(raw_url)?;
-    let pinned = resolve_pinned(&url).await?;
-    let host = url
-        .host_str()
-        .unwrap_or_default()
-        .trim_matches(['[', ']'])
-        .to_string();
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(FETCH_TIMEOUT)
-        .user_agent(concat!("fcode/", env!("CARGO_PKG_VERSION")))
-        .resolve(&host, pinned)
-        .build()
-        .map_err(|error| format!("HTTP client: {error}"))?;
-    let response = client
-        .get(url.clone())
-        .header("accept", accept)
-        .send()
-        .await
-        .map_err(|error| format!("HTTP request failed: {error}"))?;
+    let mut current_url = validate_url(raw_url)?;
+    let mut redirects = 0usize;
+
+    let (final_url, response, host) = loop {
+        let pinned = resolve_pinned(&current_url).await?;
+        let host = current_url
+            .host_str()
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
+            .to_string();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(FETCH_TIMEOUT)
+            .user_agent(concat!("fcode/", env!("CARGO_PKG_VERSION")))
+            .resolve(&host, pinned)
+            .build()
+            .map_err(|error| format!("HTTP client: {error}"))?;
+
+        let mut attempt = 0usize;
+        let response = loop {
+            match client
+                .get(current_url.clone())
+                .header("accept", accept)
+                .send()
+                .await
+            {
+                Ok(resp) if is_transient_status(resp.status()) && attempt < MAX_RETRIES => {
+                    attempt += 1;
+                    let backoff = Duration::from_millis(250 * (1u64 << (attempt - 1)));
+                    tokio::time::sleep(backoff).await;
+                }
+                Ok(resp) => break resp,
+                Err(error)
+                    if (error.is_timeout() || error.is_connect()) && attempt < MAX_RETRIES =>
+                {
+                    attempt += 1;
+                    let backoff = Duration::from_millis(250 * (1u64 << (attempt - 1)));
+                    tokio::time::sleep(backoff).await;
+                }
+                Err(error) if error.is_timeout() => {
+                    return Err(format!(
+                        "HTTP request timed out after {}s for {current_url}: {error}",
+                        FETCH_TIMEOUT.as_secs()
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!("HTTP request failed for {current_url}: {error}"));
+                }
+            }
+        };
+
+        if response.status().is_redirection() {
+            if redirects >= MAX_REDIRECTS {
+                return Err(format!(
+                    "too many redirects (>{MAX_REDIRECTS}) while fetching {raw_url} (last: {current_url})"
+                ));
+            }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| {
+                    format!(
+                        "redirect HTTP {} from {host} missing Location header",
+                        response.status().as_u16()
+                    )
+                })?;
+            let next_url = resolve_redirect_target(&current_url, location)?;
+            if next_url == current_url {
+                return Err(format!("redirect loop detected at {current_url}"));
+            }
+            current_url = next_url;
+            redirects += 1;
+            continue;
+        }
+
+        break (current_url, response, host);
+    };
+
     if !response.status().is_success() {
-        return Err(format!("HTTP {} from {host}", response.status().as_u16()));
+        return Err(format_http_error(response.status(), &host, &final_url));
     }
     let content_type = response
         .headers()
@@ -135,7 +227,7 @@ pub async fn fetch(raw_url: &str, accept: &str) -> Result<Fetched, String> {
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| format!("read body: {error}"))?
+        .map_err(|error| format!("read body from {final_url}: {error}"))?
     {
         if body.len().saturating_add(chunk.len()) > MAX_FETCH_BYTES {
             return Err(format!("response exceeds {MAX_FETCH_BYTES} bytes"));
@@ -143,9 +235,9 @@ pub async fn fetch(raw_url: &str, accept: &str) -> Result<Fetched, String> {
         body.extend_from_slice(&chunk);
     }
     Ok(Fetched {
-        url: url.to_string(),
+        url: final_url.to_string(),
+        body: decode_body_with_charset(&body, &content_type),
         content_type,
-        body: String::from_utf8_lossy(&body).to_string(),
     })
 }
 
@@ -455,5 +547,29 @@ mod tests {
         assert!(safe_package_name("owner/repo/extra", true).is_ok());
         assert!(safe_package_name("..", false).is_err());
         assert!(safe_package_name("owner/../x", true).is_err());
+    }
+
+    #[test]
+    fn redirect_target_revalidates_ssrf_and_scheme() {
+        let base = Url::parse("https://example.com/docs/start").unwrap();
+        assert_eq!(
+            resolve_redirect_target(&base, "/docs/next")
+                .unwrap()
+                .as_str(),
+            "https://example.com/docs/next"
+        );
+        assert!(resolve_redirect_target(&base, "http://example.com/insecure").is_err());
+        assert!(resolve_redirect_target(&base, "https://127.0.0.1/admin").is_err());
+        assert!(resolve_redirect_target(&base, "https://metadata.google.internal/").is_err());
+    }
+
+    #[test]
+    fn http_error_message_includes_actionable_hint() {
+        let url = Url::parse("https://example.com/private").unwrap();
+        let err = format_http_error(reqwest::StatusCode::FORBIDDEN, "example.com", &url);
+        assert!(err.contains("403"), "{err}");
+        assert!(err.contains("bot protection"), "{err}");
+        let err404 = format_http_error(reqwest::StatusCode::NOT_FOUND, "example.com", &url);
+        assert!(err404.contains("not found"), "{err404}");
     }
 }

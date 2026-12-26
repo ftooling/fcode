@@ -284,7 +284,7 @@ impl WorkspaceDispatcher {
         &self,
         policy: &Policy,
         arguments: &Value,
-        session: SessionId,
+        env_id: &str,
         cwd: &Path,
     ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
@@ -296,12 +296,11 @@ impl WorkspaceDispatcher {
             end_line: Option<u32>,
         }
         let args: Args = parse(arguments)?;
-        let env_id = self.environment_for(session);
         if env_id != DEFAULT_ENVIRONMENT_ID {
-            let root = remote_posix_cwd(&env_id, cwd);
-            let path = resolve_remote_under_root(&root, &args.path, &env_id)?;
+            let root = remote_posix_cwd(env_id, cwd);
+            let path = resolve_remote_under_root(&root, &args.path, env_id)?;
             let script = format!("cat -- {}", environments::shell_quote(&path));
-            let output = remote_stdout(&env_id, &PathBuf::from(&root), &script)
+            let output = remote_stdout(env_id, &PathBuf::from(&root), &script)
                 .await
                 .map_err(remote_output_error)?;
             let lines: Vec<&str> = output
@@ -349,7 +348,7 @@ impl WorkspaceDispatcher {
         &self,
         policy: &Policy,
         arguments: &Value,
-        session: SessionId,
+        env_id: &str,
         cwd: &Path,
     ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
@@ -359,14 +358,13 @@ impl WorkspaceDispatcher {
             limit: Option<usize>,
         }
         let args: Args = parse(arguments)?;
-        let env_id = self.environment_for(session);
         if env_id != DEFAULT_ENVIRONMENT_ID {
-            let root = remote_posix_cwd(&env_id, cwd);
+            let root = remote_posix_cwd(env_id, cwd);
             let script = format!(
                 "grep -RIn -- {} . 2>/dev/null || true",
                 environments::shell_quote(&args.query)
             );
-            let output = remote_stdout(&env_id, &PathBuf::from(&root), &script)
+            let output = remote_stdout(env_id, &PathBuf::from(&root), &script)
                 .await
                 .map_err(remote_output_error)?;
             let limit = args.limit.unwrap_or(200).min(1000);
@@ -575,7 +573,7 @@ impl WorkspaceDispatcher {
         &self,
         policy: &Policy,
         arguments: &Value,
-        session: SessionId,
+        env_id: &str,
         cwd: &Path,
     ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
@@ -584,18 +582,17 @@ impl WorkspaceDispatcher {
             path: Option<String>,
         }
         let args: Args = parse(arguments)?;
-        let env_id = self.environment_for(session);
         if env_id != DEFAULT_ENVIRONMENT_ID {
-            let root = remote_posix_cwd(&env_id, cwd);
+            let root = remote_posix_cwd(env_id, cwd);
             let target = match args.path {
-                Some(path) => resolve_remote_under_root(&root, &path, &env_id)?,
+                Some(path) => resolve_remote_under_root(&root, &path, env_id)?,
                 None => root,
             };
             let script = format!(
                 "find {} -maxdepth 1 -mindepth 1 -printf '%y %s %f\\n' 2>/dev/null",
                 environments::shell_quote(&target)
             );
-            let output = remote_stdout(&env_id, &PathBuf::from(&target), &script)
+            let output = remote_stdout(env_id, &PathBuf::from(&target), &script)
                 .await
                 .map_err(remote_output_error)?;
             let mut entries = output
@@ -638,7 +635,7 @@ impl WorkspaceDispatcher {
         &self,
         policy: &Policy,
         arguments: &Value,
-        session: SessionId,
+        env_id: &str,
         cwd: &Path,
     ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
@@ -653,14 +650,12 @@ impl WorkspaceDispatcher {
                 "glob pattern must be non-empty and must not contain `..`".to_string(),
             ));
         }
-        let env_id = self.environment_for(session);
         let limit = args.limit.unwrap_or(200).min(1000);
         if env_id != DEFAULT_ENVIRONMENT_ID {
-            let root = remote_posix_cwd(&env_id, cwd);
-            let output =
-                remote_stdout(&env_id, &PathBuf::from(&root), "find . -type f 2>/dev/null")
-                    .await
-                    .map_err(remote_output_error)?;
+            let root = remote_posix_cwd(env_id, cwd);
+            let output = remote_stdout(env_id, &PathBuf::from(&root), "find . -type f 2>/dev/null")
+                .await
+                .map_err(remote_output_error)?;
             let pattern = glob::Pattern::new(&args.pattern)
                 .map_err(|error| CoreError::InvalidRequest(error.to_string()))?;
             let mut files = output
@@ -734,7 +729,7 @@ impl WorkspaceDispatcher {
         policy: &Policy,
         arguments: &Value,
         subcommand: &str,
-        session: SessionId,
+        env_id: &str,
         cwd: &Path,
     ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
@@ -776,15 +771,14 @@ impl WorkspaceDispatcher {
             "--no-pager".to_string(),
         ];
         argv.extend(command_args);
-        let env_id = self.environment_for(session);
         let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
         let remote_cwd = if is_remote {
-            Some(PathBuf::from(remote_posix_cwd(&env_id, cwd)))
+            Some(PathBuf::from(remote_posix_cwd(env_id, cwd)))
         } else {
             None
         };
         let mut command =
-            match remote_command(&env_id, remote_cwd.as_deref().unwrap_or(cwd), "git", &argv)? {
+            match remote_command(env_id, remote_cwd.as_deref().unwrap_or(cwd), "git", &argv)? {
                 Some(command) => command,
                 None => {
                     let mut command = tokio::process::Command::new("git");
@@ -842,7 +836,7 @@ impl WorkspaceDispatcher {
         &self,
         policy: &Policy,
         arguments: &Value,
-        session: SessionId,
+        env_id: &str,
         cwd: &Path,
         approved: bool,
         mode: Option<&str>,
@@ -858,7 +852,6 @@ impl WorkspaceDispatcher {
             "auto".to_string()
         }
         let args: Args = parse(arguments)?;
-        let env_id = self.environment_for(session);
         let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
         let explicit_path = args
             .path
@@ -868,8 +861,8 @@ impl WorkspaceDispatcher {
         let target = match explicit_path {
             Some(path) => {
                 if is_remote {
-                    let root = remote_posix_cwd(&env_id, cwd);
-                    PathBuf::from(resolve_remote_under_root(&root, path, &env_id)?)
+                    let root = remote_posix_cwd(env_id, cwd);
+                    PathBuf::from(resolve_remote_under_root(&root, path, env_id)?)
                 } else {
                     Self::authorize(policy, path, Access::Read, "project_diagnostics")?
                 }
@@ -884,17 +877,17 @@ impl WorkspaceDispatcher {
         }
         let (kind, effective_target) = if args.kind == "auto" {
             if is_remote {
-                let root = remote_posix_cwd(&env_id, cwd);
+                let root = remote_posix_cwd(env_id, cwd);
                 let target_text = target.display().to_string();
                 let target_remote = if target_text.trim().is_empty() {
                     root.clone()
                 } else if target_text.starts_with('/') {
                     target_text
                 } else {
-                    resolve_remote_under_root(&root, &target_text, &env_id)?
+                    resolve_remote_under_root(&root, &target_text, env_id)?
                 };
                 let script = remote_manifest_scan_script(&target_remote);
-                let output = remote_stdout(&env_id, &PathBuf::from(&root), &script)
+                let output = remote_stdout(env_id, &PathBuf::from(&root), &script)
                     .await
                     .map_err(remote_output_error)?;
                 let lines: Vec<&str> = output
@@ -918,7 +911,7 @@ impl WorkspaceDispatcher {
                             && let Some(kind) = manifest_kind_name(manifest)
                         {
                             let dir = single.rsplit_once('/').map_or(".", |(dir, _)| dir);
-                            let joined = resolve_remote_under_root(&target_remote, dir, &env_id)?;
+                            let joined = resolve_remote_under_root(&target_remote, dir, env_id)?;
                             (kind.to_string(), PathBuf::from(joined))
                         } else {
                             let mut summary = format!("kind: multi-repo\nrepos: {}\n", many.len());
@@ -967,7 +960,7 @@ impl WorkspaceDispatcher {
             (args.kind.clone(), target.clone())
         };
         let command_cwd = if is_remote {
-            let root = PathBuf::from(remote_posix_cwd(&env_id, cwd));
+            let root = PathBuf::from(remote_posix_cwd(env_id, cwd));
             effective_target
                 .strip_prefix(&root)
                 .ok()
@@ -1011,7 +1004,7 @@ impl WorkspaceDispatcher {
             command_json["cwd"] = serde_json::Value::String(relative.replace('\\', "/"));
         }
         let result = self
-            .run_command(policy, &command_json, session, cwd, approved, mode)
+            .run_command(policy, &command_json, env_id, cwd, approved, mode)
             .await;
         let elapsed_ms = started.elapsed().as_millis();
         match result {
@@ -1038,7 +1031,7 @@ impl WorkspaceDispatcher {
         &self,
         policy: &Policy,
         arguments: &Value,
-        session: SessionId,
+        env_id: &str,
         session_cwd: &Path,
         approved: bool,
         mode: Option<&str>,
@@ -1052,7 +1045,6 @@ impl WorkspaceDispatcher {
             cwd: Option<String>,
         }
         let args: Args = parse(arguments)?;
-        let env_id = self.environment_for(session);
         let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
         if !self.allow_shell {
             return Err(policy_denial_with_approval(
@@ -1080,9 +1072,9 @@ impl WorkspaceDispatcher {
                 )
             })?;
         let cwd = if is_remote {
-            let root = remote_posix_cwd(&env_id, session_cwd);
+            let root = remote_posix_cwd(env_id, session_cwd);
             match args.cwd {
-                Some(cwd) => PathBuf::from(resolve_remote_under_root(&root, &cwd, &env_id)?),
+                Some(cwd) => PathBuf::from(resolve_remote_under_root(&root, &cwd, env_id)?),
                 None => PathBuf::from(&root),
             }
         } else {
@@ -1091,7 +1083,7 @@ impl WorkspaceDispatcher {
                 None => policy.root().to_path_buf(),
             }
         };
-        let mut command = match remote_command(&env_id, &cwd, &args.program, &args.args)? {
+        let mut command = match remote_command(env_id, &cwd, &args.program, &args.args)? {
             Some(command) => command,
             None => sandboxed_command(&args.program, &args.args, policy.root())?,
         };
@@ -1307,22 +1299,12 @@ impl ToolDispatcher for WorkspaceDispatcher {
         let mode_label = mode.map(|mode| mode.as_str());
         let result = match invocation.tool.as_str() {
             "read_file" => {
-                self.read_file(
-                    &policy,
-                    &invocation.arguments,
-                    invocation.session_id,
-                    &effective_cwd,
-                )
-                .await
+                self.read_file(&policy, &invocation.arguments, &env_id, &effective_cwd)
+                    .await
             }
             "search" => {
-                self.search(
-                    &policy,
-                    &invocation.arguments,
-                    invocation.session_id,
-                    &effective_cwd,
-                )
-                .await
+                self.search(&policy, &invocation.arguments, &env_id, &effective_cwd)
+                    .await
             }
             "edit_file" => self.edit_file(&policy, &invocation.arguments, &invocation),
             "write_file" => self.write_file(&policy, &invocation.arguments, &invocation),
@@ -1330,7 +1312,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
                 self.run_command(
                     &policy,
                     &invocation.arguments,
-                    invocation.session_id,
+                    &env_id,
                     &effective_cwd,
                     approved,
                     mode_label,
@@ -1343,7 +1325,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
                 self.project_diagnostics(
                     &policy,
                     &invocation.arguments,
-                    invocation.session_id,
+                    &env_id,
                     &effective_cwd,
                     approved,
                     mode_label,
@@ -1351,22 +1333,12 @@ impl ToolDispatcher for WorkspaceDispatcher {
                 .await
             }
             "list_dir" => {
-                self.list_dir(
-                    &policy,
-                    &invocation.arguments,
-                    invocation.session_id,
-                    &effective_cwd,
-                )
-                .await
+                self.list_dir(&policy, &invocation.arguments, &env_id, &effective_cwd)
+                    .await
             }
             "glob_files" => {
-                self.glob_files(
-                    &policy,
-                    &invocation.arguments,
-                    invocation.session_id,
-                    &effective_cwd,
-                )
-                .await
+                self.glob_files(&policy, &invocation.arguments, &env_id, &effective_cwd)
+                    .await
             }
             "delete_file" => self.delete_file(&policy, &invocation.arguments, &invocation),
             "git_status" => {
@@ -1374,7 +1346,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     &policy,
                     &invocation.arguments,
                     "status",
-                    invocation.session_id,
+                    &env_id,
                     &effective_cwd,
                 )
                 .await
@@ -1384,7 +1356,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     &policy,
                     &invocation.arguments,
                     "diff",
-                    invocation.session_id,
+                    &env_id,
                     &effective_cwd,
                 )
                 .await
@@ -1394,7 +1366,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     &policy,
                     &invocation.arguments,
                     "log",
-                    invocation.session_id,
+                    &env_id,
                     &effective_cwd,
                 )
                 .await

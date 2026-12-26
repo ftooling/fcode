@@ -8,6 +8,11 @@ edition.workspace = true
 license.workspace = true
 description.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/fcode-brand"
+readme = "../../README.md"
+keywords = ["branding","design-tokens","fcode"]
+categories = ["development-tools"]
 rust-version.workspace = true
 
 [dependencies]

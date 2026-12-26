@@ -37,6 +37,7 @@ USAGE:
     fcode                        Start the interactive TUI
     fcode <directory>            Start the TUI in a workspace
     fcode tui                    Explicit TUI entry point
+    fcode attach <SESSION_ID>    Attach the TUI live to a running daemon session
     fcode run <prompt>           Run one real agent turn
     fcode swarm <goal>           Orchestrate a plan/critic/worker swarm
     fcode daemon [OPTIONS]       Start the daemon
@@ -119,6 +120,7 @@ pub fn main_entry() -> std::process::ExitCode {
         "bug-report" => exit(ops::cmd_bug_report(args)),
         "tree" => exit(ops::cmd_tree(args)),
         "tui" => exit(run_tui(args)),
+        "attach" => exit(cmd_attach(args)),
         "doctor" => exit(run_async(ops::cmd_doctor(args))),
         "--version" | "-V" => {
             println!(
@@ -232,6 +234,58 @@ fn run_tui(args: Vec<String>) -> Result<(), String> {
     } else {
         Err(format!("fcode-tui exited with {status}"))
     }
+}
+
+fn parse_attach_args(args: Vec<String>) -> Result<Vec<String>, String> {
+    let mut session_id: Option<String> = None;
+    let mut forwarded = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--daemon" => {
+                forwarded.push(arg);
+                forwarded.push(iter.next().ok_or("--daemon requires a URL")?);
+            }
+            "--cwd" => {
+                forwarded.push(arg);
+                forwarded.push(iter.next().ok_or("--cwd requires a path")?);
+            }
+            "--inline" => forwarded.push(arg),
+            "--session" | "--resume" => {
+                let id = iter
+                    .next()
+                    .ok_or("attach requires a session id")?
+                    .trim()
+                    .to_string();
+                if id.is_empty() {
+                    return Err("attach requires a non-empty session id".to_string());
+                }
+                session_id = Some(id);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown attach option `{other}`"));
+            }
+            other => {
+                if session_id.is_some() {
+                    return Err(format!("unexpected extra argument `{other}`"));
+                }
+                let id = other.trim().to_string();
+                if id.is_empty() {
+                    return Err("attach requires a non-empty session id".to_string());
+                }
+                session_id = Some(id);
+            }
+        }
+    }
+    let id = session_id.ok_or("usage: fcode attach <SESSION_ID> [--cwd <PATH>] [--inline]")?;
+    let mut tui_args = vec!["--session".to_string(), id];
+    tui_args.extend(forwarded);
+    Ok(tui_args)
+}
+
+fn cmd_attach(args: Vec<String>) -> Result<(), String> {
+    let tui_args = parse_attach_args(args)?;
+    run_tui(tui_args)
 }
 
 #[derive(Clone)]
@@ -488,5 +542,25 @@ mod tests {
             None,
             "no ready route resolves to nothing rather than a guessed vendor"
         );
+    }
+
+    #[test]
+    fn parse_attach_args_accepts_positional_and_flag_session_ids() {
+        assert_eq!(
+            parse_attach_args(vec!["sess-123".to_string(), "--inline".to_string()]).unwrap(),
+            vec!["--session", "sess-123", "--inline"]
+        );
+        assert_eq!(
+            parse_attach_args(vec![
+                "--resume".to_string(),
+                "sess-456".to_string(),
+                "--cwd".to_string(),
+                "/tmp".to_string()
+            ])
+            .unwrap(),
+            vec!["--session", "sess-456", "--cwd", "/tmp"]
+        );
+        assert!(parse_attach_args(vec![]).is_err());
+        assert!(parse_attach_args(vec!["a".to_string(), "b".to_string()]).is_err());
     }
 }
