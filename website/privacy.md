@@ -38,6 +38,12 @@ Unknown event names and non-allowlisted properties are dropped before any networ
 - Session replay, screen recording, keystrokes, or clipboard contents
 - Device fingerprints or hardware serial numbers
 
+## Local binaries and this website
+
+- **Local fcode binaries are 100% tracker-free.** They embed no analytics SDK, no advertising tracker, and no session replay, and they never load anything from this documentation site. The only optional network diagnostics are the opt-in anonymous PostHog events documented above, which are disabled by default and can be blocked globally with `DO_NOT_TRACK=1` or `FCODE_TELEMETRY=0`.
+- **This documentation website uses privacy-configured Microsoft Clarity analytics** (project `zyxkvr3xge`) on `ftooling.dev/fcode` only. It measures anonymous page views and demo engagement in your browser and never runs inside a local binary.
+- The Clarity loader is privacy-configured: it sends no request at all when Do Not Track (`navigator.doNotTrack`) or Global Privacy Control (`navigator.globalPrivacyControl`) is enabled, and it never sees prompts, source code, workspace paths, or account data. Website analytics stay separate from the optional product diagnostics described above.
+
 ## Your controls
 
 - **Settings -> Privacy & Telemetry**: separate opt-in toggles for anonymous usage diagnostics and anonymous crash reports. Both are off by default.

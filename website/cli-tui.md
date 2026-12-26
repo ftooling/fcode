@@ -1,8 +1,14 @@
 # CLI & TUI
 
-![fcode install TUI](/demo/fcode-install-tui.gif "fcode TUI installation demonstration")
-![fcode attach](/demo/fcode-attach.gif "fcode attach demonstration")
-![fcode swarm MCP](/demo/fcode-swarm-mcp.gif "fcode swarm MCP demonstration")
+## Recorded demos
+
+Three short VHS terminal recordings of the CLI surfaces documented on this
+page. The GIFs ship with the documentation site, so they stay local to your
+browser and are never fetched by a local `fcode` binary.
+
+![Terminal recording running fcode --version, fcode --help, and fcode attach --help](/demo/fcode-install-tui.gif)
+![Terminal recording running fcode daemon status, fcode session list, and fcode attach --help](/demo/fcode-attach.gif)
+![Terminal recording running fcode-mcp --version, fcode mcp --help, fcode plugin --help, and fcode swarm --help](/demo/fcode-swarm-mcp.gif)
 
 `fcode` is one binary: it starts the TUI, runs headless turns, orchestrates swarms,
 and manages the daemon. The TUI (`fcode-tui`) is a Ratatui client that speaks HTTP

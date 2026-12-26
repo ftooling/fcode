@@ -82,9 +82,12 @@ fcode run "..."      # single-shot headless run
 
 ## Demonstration
 
-![fcode install TUI](website/public/demo/fcode-install-tui.gif "fcode TUI installation demonstration")
-![fcode attach](website/public/demo/fcode-attach.gif "fcode attach demonstration")
-![fcode swarm MCP](website/public/demo/fcode-swarm-mcp.gif "fcode swarm MCP demonstration")
+Short VHS terminal recordings of the CLI (tape sources live next to the GIFs in
+[`website/public/demo`](website/public/demo)):
+
+| Install and CLI tour | Daemon attach continuity | MCP, plugins, and swarm |
+|---|---|---|
+| ![Terminal recording running fcode --version, fcode --help, and fcode attach --help](website/public/demo/fcode-install-tui.gif) | ![Terminal recording running fcode daemon status, fcode session list, and fcode attach --help](website/public/demo/fcode-attach.gif) | ![Terminal recording running fcode-mcp --version, fcode mcp --help, fcode plugin --help, and fcode swarm --help](website/public/demo/fcode-swarm-mcp.gif) |
 
 ## Benchmarks (`v1.0.6` evidence)
 

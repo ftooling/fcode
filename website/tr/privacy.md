@@ -38,6 +38,12 @@ Bilinmeyen olay adları ve izin listesinde olmayan özellikler, herhangi bir ağ
 - Oturum yeniden oynatma, ekran kaydı, tuş vuruşları veya pano içerikleri
 - Aygıt parmak izleri veya donanım seri numaraları
 
+## Yerel ikili dosyalar ve bu web sitesi
+
+- **Yerel fcode ikili dosyaları %100 takip dışıdır.** Bu ikili dosyalara analiz SDK'sı, reklam izleyicisi veya oturum yeniden oynatma yerleştirilmemiştir ve bu dokümantasyon sitesinden hiçbir şey yüklemezler. Tek isteğe bağlı ağ tanılaması, yukarıda belgelenen anonim PostHog olaylarıdır; bunlar varsayılan olarak kapalıdır ve `DO_NOT_TRACK=1` veya `FCODE_TELEMETRY=0` ile genel olarak engellenebilir.
+- **Bu dokümantasyon sitesi, gizliliğe göre yapılandırılmış Microsoft Clarity analizini** (proje `zyxkvr3xge`) yalnızca `ftooling.dev/fcode` üzerinde kullanır. Bu analiz tarayıcınızda anonim sayfa görüntülemelerini ve demo etkileşimini ölçer ve hiçbir zaman yerel bir ikili dosyanın içinde çalışmaz.
+- Clarity yükleyicisi gizliliğe göre yapılandırılmıştır: Do Not Track (`navigator.doNotTrack`) veya Global Privacy Control (`navigator.globalPrivacyControl`) etkinse hiçbir istek göndermez ve istemleri, kaynak kodunu, çalışma alanı yollarını veya hesap verilerini asla görmez. Web sitesi analizleri, yukarıda açıklanan isteğe bağlı ürün tanılamalarından ayrı kalır.
+
 ## Kontrolleriniz
 
 - **Settings -> Privacy & Telemetry**: anonim kullanım tanılamaları ve anonim çökme raporları için ayrı isteğe bağlı anahtarlar. İkisi de varsayılan olarak kapalıdır.

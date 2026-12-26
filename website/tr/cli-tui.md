@@ -1,8 +1,12 @@
 # CLI ve TUI
 
-![fcode install TUI](/demo/fcode-install-tui.gif "fcode TUI installation demonstration")
-![fcode attach](/demo/fcode-attach.gif "fcode attach demonstration")
-![fcode swarm MCP](/demo/fcode-swarm-mcp.gif "fcode swarm MCP demonstration")
+## Kayıtlı demolar
+
+Bu sayfada belgelenen CLI yüzeylerinin üç kısa VHS terminal kaydı. GIF'ler dokümantasyon sitesiyle birlikte geldiği için tarayıcınızda kalır ve yerel bir `fcode` ikili dosyası tarafından asla getirilmez.
+
+![fcode --version, fcode --help ve fcode attach --help komutlarını çalıştıran terminal kaydı](/demo/fcode-install-tui.gif)
+![fcode daemon status, fcode session list ve fcode attach --help komutlarını çalıştıran terminal kaydı](/demo/fcode-attach.gif)
+![fcode-mcp --version, fcode mcp --help, fcode plugin --help ve fcode swarm --help komutlarını çalıştıran terminal kaydı](/demo/fcode-swarm-mcp.gif)
 
 `fcode` tek bir ikili dosyadır: TUI'ı başlatır, headless turlar çalıştırır, swarm'ları orkestre eder ve daemon'u yönetir. TUI (`fcode-tui`), daemon ile HTTP ve SSE konuşan bir Ratatui istemcisidir: asla ikinci bir geçmiş tutmaz.
 
