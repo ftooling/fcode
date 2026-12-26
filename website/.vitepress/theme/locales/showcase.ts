@@ -81,17 +81,17 @@ export const SHOWCASE_COPY: Record<Locale, ShowcaseCopy> = {
         label: 'fcode',
         product: 'fcode',
         role: 'Native Rust coding agent',
-        status: 'Stable · v1.0.7',
+        status: 'Stable · v1.0.8',
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         title: 'fcode / cli + journal',
         meta: 'CLI / TUI / Desktop',
         summary:
-          'One event-sourced daemon behind the CLI, Ratatui TUI, and Tauri v2 desktop app. v1.0.6 adds Vertical Pack v2 panels, session notes, detached turns, and MCP bridge session cwd.',
+          'One event-sourced daemon behind the CLI, Ratatui TUI, and Tauri v2 desktop app. v1.0.8 adds daemon hardening, SSRF-safe redirects, EN/TR polish, fcode attach, and system tray panels, session notes, detached turns, and MCP bridge session cwd.',
         steps: [
           {
             command: 'fcode --version',
-            output: ['fcode 1.0.7'],
+            output: ['fcode 1.0.8'],
             note: 'Static Rust binary shipped for Linux, macOS, and Windows.',
           },
           {
@@ -271,17 +271,17 @@ export const SHOWCASE_COPY: Record<Locale, ShowcaseCopy> = {
         label: 'fcode',
         product: 'fcode',
         role: 'Yerel Rust kodlama ajanı',
-        status: 'Kararlı sürüm · v1.0.7',
+        status: 'Kararlı sürüm · v1.0.8',
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         title: 'fcode / cli + günlük',
         meta: 'CLI / TUI / Masaüstü',
         summary:
-          'CLI, Ratatui TUI ve Tauri v2 masaüstü uygulamasının arkasında tek olay kaynaklı daemon. v1.0.6; Vertical Pack v2 panelleri, oturum notları, arka plan turları ve MCP köprü oturumu çalışma dizini (cwd) ekler.',
+          'CLI, Ratatui TUI ve Tauri v2 masaüstü uygulamasının arkasında tek olay kaynaklı daemon. v1.0.8; daemon sertleştirme, SSRF korumalı yönlendirme, EN/TR düzeltmeleri, fcode attach ve sistem tepsisi panelleri, oturum notları, arka plan turları ve MCP köprü oturumu çalışma dizini (cwd) ekler.',
         steps: [
           {
             command: 'fcode --version',
-            output: ['fcode 1.0.7'],
+            output: ['fcode 1.0.8'],
             note: 'Linux, macOS ve Windows için yayınlanan statik Rust ikilisi.',
           },
           {

@@ -1,6 +1,6 @@
 # Bellek
 
-Durum: v1.0.7. fcode, yalnızca eklemeli **oturum journal'ını** (her tur için doğruluk kaynağı) ve onun üzerine **CoALA bellek** katmanlarını tek bir SQLite veritabanında, daemon'ın veri dizini altında WAL modunda tutar. Yerel bir SQLite **`TelemetryStore`** yapısı da yanlarında durur.
+Durum: v1.0.8. fcode, yalnızca eklemeli **oturum journal'ını** (her tur için doğruluk kaynağı) ve onun üzerine **CoALA bellek** katmanlarını tek bir SQLite veritabanında, daemon'ın veri dizini altında WAL modunda tutar. Yerel bir SQLite **`TelemetryStore`** yapısı da yanlarında durur.
 
 ## Dört katman
 

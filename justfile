@@ -71,6 +71,24 @@ website-e2e:
 ci: fmt-check lint test deny win-check desktop-check desktop-e2e docs-check brand-check hygiene-check language-check bindings-check release-fidelity-check website-check website-e2e ci-hardening
     @echo "ALL LOCAL CI GATES PASSED"
 
+verify-release-candidate: ci
+    cargo build --release --workspace --bins
+    bash scripts/check-release-fidelity.sh target/release/fcode target/release/fcode-daemon target/release/fcode-tui target/release/fcode-mcp
+    cargo run --release -p fcode-eval -- --mode stub --json /tmp/fcode-eval-ctrf.json
+    @echo "RELEASE CANDIDATE VERIFICATION PASSED"
+
+verify-verticals:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for rel in ../ftooling-fsecurity/vertical-template ../ftooling-fsecurity/fsecurity ../ftooling-fsecurity/freverse ../ftooling-fmath/fmath; do
+      if [ -d "$rel" ]; then
+        echo "=== VERIFYING $rel ==="
+        (cd "$rel" && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace)
+      else
+        echo "SKIP missing sibling repo: $rel"
+      fi
+    done
+
 win-binaries:
     cargo xwin build --release --target x86_64-pc-windows-msvc -p fcode-cli -p fcode-tui -p fcode-mcp
 
@@ -91,7 +109,7 @@ stage-win: win-binaries desktop-win
     cp target/x86_64-pc-windows-msvc/release/fcode.exe /mnt/c/fcode-runtime/bin/
     cp target/x86_64-pc-windows-msvc/release/fcode-mcp.exe /mnt/c/fcode-runtime/bin/
     cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/fcode-desktop.exe /mnt/c/fcode-runtime/bin/
-    cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/fcode_1.0.7_x64-setup.exe /mnt/c/fcode-runtime/bin/
+    cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/fcode_1.0.8_x64-setup.exe /mnt/c/fcode-runtime/bin/
 
 visual-verify:
     #!/usr/bin/env bash

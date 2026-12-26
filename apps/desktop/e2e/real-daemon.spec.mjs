@@ -890,7 +890,8 @@ test("real daemon queue: Edit, Send now/steer, and Cancel reach RPC + journal ev
   // Mode switching must never surface a fake `model switched · X → X` note.
   await page.locator("#permission-pill").click();
   await page.locator("#mode-menu [data-mode-option='plan']").click();
-  await expect(page.locator("#permission-pill")).toHaveText("plan");
+  await expect(page.locator("#permission-pill")).toHaveText("Plan");
+  await expect(page.locator("#permission-pill")).toHaveAttribute("data-mode", "plan");
   await expect(page.locator("#chat")).not.toContainText("model switched");
 
   expect(errors).toEqual([]);
@@ -1064,10 +1065,27 @@ function makeFixtureRepo(dir, files) {
   execFileSync("git", ["commit", "-q", "-m", "fixture baseline"], { cwd: dir });
 }
 
+const MODE_LABELS = {
+  en: {
+    ask: "Ask",
+    plan: "Plan",
+    "auto-edit": "Auto Edit",
+    "swarm-auto": "Swarm Auto",
+  },
+  tr: {
+    ask: "Sor",
+    plan: "Planla",
+    "auto-edit": "Otomatik Düzenle",
+    "swarm-auto": "Swarm Otomatik",
+  },
+};
+
 async function setPermissionMode(page, mode) {
   await page.locator("#permission-pill").click();
   await page.locator(`#mode-menu [data-mode-option='${mode}']`).click();
-  await expect(page.locator("#permission-pill")).toHaveText(mode);
+  await expect(page.locator("#permission-pill")).toHaveAttribute("data-mode", mode);
+  const lang = await page.evaluate(() => (document.documentElement.lang === "tr" ? "tr" : "en"));
+  await expect(page.locator("#permission-pill")).toHaveText(MODE_LABELS[lang][mode] ?? mode);
 }
 
 async function sendPromptText(page, text) {

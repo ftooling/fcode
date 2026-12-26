@@ -1,6 +1,6 @@
-# Başlangıç (v1.0.7)
+# Başlangıç (v1.0.8)
 
-fcode, Rust ile yazılmış yerel bir kodlama ajanı düzeneğidir. Journal'ın ve ajan döngüsünün sahibi tek bir daemon'dur; terminal, masaüstü uygulaması ve düzenleyici entegrasyonları bu daemon'un istemcileridir. Bu sayfa v1.0.7 sürümünü kapsar ve sizi bir klondan başlayıp doğrulanmış bir değişikliğe kadar götürür.
+fcode, Rust ile yazılmış yerel bir kodlama ajanı düzeneğidir. Journal'ın ve ajan döngüsünün sahibi tek bir daemon'dur; terminal, masaüstü uygulaması ve düzenleyici entegrasyonları bu daemon'un istemcileridir. Bu sayfa v1.0.8 sürümünü kapsar ve sizi bir klondan başlayıp doğrulanmış bir değişikliğe kadar götürür.
 
 ## Gereksinimler
 
@@ -29,11 +29,11 @@ pnpm --dir apps/desktop tauri build
 
 | İkili dosya | Amaç |
 |---|---|
-| `target/release/fcode` | birleşik CLI (v1.0.7) |
-| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm çalışma zamanı (v1.0.7) |
-| `target/release/fcode-tui` | Ratatui istemcisi (v1.0.7) |
-| `target/release/fcode-mcp` | stdio üzerinden MCP sunucusu (v1.0.7) |
-| `apps/desktop/src-tauri/target/release/fcode-desktop` | masaüstü uygulaması (v1.0.7) |
+| `target/release/fcode` | birleşik CLI (v1.0.8) |
+| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm çalışma zamanı (v1.0.8) |
+| `target/release/fcode-tui` | Ratatui istemcisi (v1.0.8) |
+| `target/release/fcode-mcp` | stdio üzerinden MCP sunucusu (v1.0.8) |
+| `apps/desktop/src-tauri/target/release/fcode-desktop` | masaüstü uygulaması (v1.0.8) |
 
 Bunun yerine CLI'ı ve daemon'u `PATH`'inize kurmak için:
 

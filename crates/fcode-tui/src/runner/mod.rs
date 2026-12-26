@@ -39,6 +39,7 @@ OPTIONS:
     --daemon <URL>    Daemon base URL (default: FCODE_DAEMON_URL or profile port)
     --profile <NAME>  Runtime profile: dev, rc, or stable
     --session <ID>    Resume a session
+    --resume <ID>     Alias for --session <ID>
     --model <ROUTE>   Model for a new session
     --cwd <PATH>      Workspace for a new session
     --inline          Use the compact inline viewport instead of the full screen
@@ -83,7 +84,9 @@ fn parse_options() -> Result<Option<Options>, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--daemon" => daemon = args.next().ok_or("--daemon requires a URL")?,
-            "--session" => session = Some(args.next().ok_or("--session requires an id")?),
+            "--session" | "--resume" => {
+                session = Some(args.next().ok_or("--session requires an id")?)
+            }
             "--model" => model = args.next().ok_or("--model requires a route")?,
             "--cwd" => cwd = PathBuf::from(args.next().ok_or("--cwd requires a path")?),
             "--inline" => inline = true,

@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/fcode-tools"
+readme = "../../README.md"
+keywords = ["sandbox","landlock","seatbelt","appcontainer"]
+categories = ["development-tools","os"]
 rust-version.workspace = true
 
 [dependencies]

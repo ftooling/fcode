@@ -10,7 +10,7 @@ description: Native Rust coding-agent harness with one event-sourced daemon, Rat
 
 Native coding-agent harness. Human intent in, verified software change out. One
 event-sourced Rust daemon behind a Ratatui terminal, a Tauri v2 desktop app, a
-headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.7.
+headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.8.
 
 ## One engine, every front end
 
@@ -26,7 +26,7 @@ headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.7.
 - **Rust-only runtime:** no Python, LiteLLM, Node, or Electron. `jiff`, `rmcp`,
   `gix`, `ratatui 0.30`, SQLite, and Tauri v2 in one Cargo workspace.
 
-## New in v1.0.7
+## New in v1.0.8
 
 - **Cross-platform OS sandboxing:** `fcode-daemon sandbox-exec` confines local shell commands with Linux Landlock `HardRequirement` (filesystem confinement without socket filtering), macOS Seatbelt SBPL, and Windows per-workspace AppContainer plus a kill-on-close Job Object. Setup failure exits 126 and never runs unsandboxed.
 - **Native black-box evals (`crates/fcode-eval`):** zero-Python Rust harness driving real daemon and CLI binaries across `multi_repo`, `policy_denied`, `active_turn_queue`, `edit_verify_undo`, and `swarm_dedup`, emitting CTRF JSON.
@@ -72,7 +72,7 @@ headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.7.
 
 ## Install
 
-Installers and checksums for v1.0.7 are published on the
+Installers and checksums for v1.0.8 are published on the
 [GitHub releases page](https://github.com/ftooling/fcode/releases). The install
 scripts fetch a release and verify `SHA256SUMS.txt` before touching your `PATH`.
 

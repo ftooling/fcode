@@ -1,7 +1,22 @@
 # fcode Roadmap
 
-Status: v1.0.6 shipped. The milestones below are future work; none of them exist
-today.
+Status: v1.0.7 shipped (`8ed4ba4`); `v1.0.8` hardening PR #81 in review. The milestones below after `v1.0.7` are upcoming work.
+
+---
+
+## v1.0.7: shipped
+
+- Native OS shell sandboxing across all three platforms (ADR-0019): Linux
+  Landlock (filesystem confinement), macOS Seatbelt SBPL, and Windows
+  per-workspace AppContainer with kill-on-close Job Objects and CI escape tests.
+- Isolated `dev` / `rc` / `stable` profiles (`FCODE_PROFILE`, `--profile`).
+- Background SHA-256 verified update download, restore state persistence, and
+  multi-window desktop sessions.
+- Zero-Python Rust black-box eval harness (`crates/fcode-eval`, CTRF JSON).
+- Hardened installers (`install.sh` / `install.ps1`) with bare `SHA256SUMS.txt`
+  verification and strict local loopback probing (`ollama`, `lmstudio`,
+  `llamacpp`, `vllm`).
+- Localized EN/TR What's New dialog and contextual scrubbed GitHub bug reports.
 
 ---
 

@@ -68,13 +68,20 @@ function loadTsModule(rel, stubs = {}) {
   const transformed = outputText
     .replace(/import\s[^;\n]*?from\s+["']([^"']+)["'];?/g, (statement, spec) => {
       if (!(spec in stubs)) return "";
-      const names = /\{([^}]+)\}/.exec(statement)?.[1] ?? "";
-      const bound = names
-        .split(",")
-        .map((part) => part.trim().split(/\s+as\s+/).pop()?.trim())
-        .filter(Boolean)
-        .join(", ");
-      return `const { ${bound} } = globalThis.__queueTestStubs[${JSON.stringify(spec)}];`;
+      const namedMatch = /\{([^}]+)\}/.exec(statement);
+      if (namedMatch) {
+        const bound = namedMatch[1]
+          .split(",")
+          .map((part) => part.trim().split(/\s+as\s+/).pop()?.trim())
+          .filter(Boolean)
+          .join(", ");
+        return `const { ${bound} } = globalThis.__queueTestStubs[${JSON.stringify(spec)}];`;
+      }
+      const defaultMatch = /^import\s+([A-Za-z_$][\w$]*)\s+from\s+/.exec(statement.trim());
+      if (defaultMatch) {
+        return `const ${defaultMatch[1]} = globalThis.__queueTestStubs[${JSON.stringify(spec)}];`;
+      }
+      return "";
     })
     .replace(/export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\s)/g, "")
     .replace(/export\s*\{[^}]*\};?/g, "");
@@ -219,6 +226,7 @@ test("renderAttachmentsMarkup never fabricates a thumbnail for a plain file path
 
 installGlobal("localStorage", createStorage());
 const store = loadTsModule("src/state/store.ts", {
+  "../../package.json": JSON.parse(readSrc("package.json")),
   "../i18n": { setLocale: () => {} },
   "../lib/format": {
     workspaceName: (path) => String(path).split(/[\\/]/).filter(Boolean).pop() ?? "",

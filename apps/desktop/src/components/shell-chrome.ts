@@ -272,12 +272,16 @@ export function renderModelButton(): void {
 
 const MODES: PermissionMode[] = ["ask", "plan", "auto-edit", "swarm-auto"];
 
+function modeLabel(mode: PermissionMode): string {
+  return t(`mode.${mode}.label`);
+}
+
 export function renderModeMenu(): void {
   const menu = q("#mode-menu");
   if (!menu) return;
   menu.innerHTML = `<div class="popover-title">${escapeHtml(t("chrome.permissionTitle"))}</div>${MODES.map((mode) => {
     const active = state.permissionMode === mode;
-    return `<button type="button" class="mode-option ${active ? "active" : ""}" data-mode-option="${mode}" data-mode="${mode}" role="menuitemradio" aria-checked="${active}"><span class="mode-option-copy"><strong>${escapeHtml(mode)}</strong><small>${escapeHtml(t(`mode.${mode}.desc`))}</small></span><span class="mode-option-mark" aria-hidden="true">${active ? "✓" : ""}</span></button>`;
+    return `<button type="button" class="mode-option ${active ? "active" : ""}" data-mode-option="${mode}" data-mode="${mode}" role="menuitemradio" aria-checked="${active}"><span class="mode-option-copy"><strong>${escapeHtml(modeLabel(mode))}</strong><small>${escapeHtml(t(`mode.${mode}.desc`))}</small></span><span class="mode-option-mark" aria-hidden="true">${active ? "✓" : ""}</span></button>`;
   }).join("")}`;
 }
 
@@ -303,11 +307,30 @@ export function renderArtifactsDrawer(): void {
 function branchSummary(): { sidebar: string; deck: string; topbar: string; topbarHidden: boolean } {
   const repos = state.discoveredRepos;
   if (repos.length > 1) {
-    const selected = repos.find((repo) => repo.path === state.selectedRepoPath) ?? repos.find((repo) => repo.is_root) ?? repos[0];
-    const branch = selected?.branch || state.branch || "main";
-    return { sidebar: `${repos.length} git repos ▾`, deck: `${repos.length} git repos ▾`, topbar: `${selected?.name ?? t("repos.multiple")} · ${branch}`, topbarHidden: false };
+    const countLabel = t("repos.count", { count: repos.length });
+    const selected = state.selectedRepoPath
+      ? repos.find((repo) => repo.path === state.selectedRepoPath)
+      : repos.find((repo) => repo.is_root);
+    if (selected) {
+      const branch = selected.branch || state.branch || "main";
+      return {
+        sidebar: `${countLabel} ▾`,
+        deck: `${countLabel} ▾`,
+        topbar: `${selected.name} · ${branch}`,
+        topbarHidden: false,
+      };
+    }
+    return {
+      sidebar: `${countLabel} ▾`,
+      deck: `${countLabel} ▾`,
+      topbar: countLabel,
+      topbarHidden: false,
+    };
   }
-  if (repos.length === 0 && state.branch === "not a git repo") return { sidebar: "no git repo", deck: "no git repo", topbar: "", topbarHidden: true };
+  if (repos.length === 0 && state.branch === "not a git repo") {
+    const noneLabel = t("repos.none");
+    return { sidebar: noneLabel, deck: noneLabel, topbar: "", topbarHidden: true };
+  }
   const branch = state.branch || "main";
   return { sidebar: branch, deck: branch, topbar: branch, topbarHidden: false };
 }
@@ -591,7 +614,7 @@ export function renderChat(): void {
   send.title = state.pending ? t("status.queued") : t("composer.send");
   ($("#stop-button") as HTMLButtonElement).hidden = !state.pending;
   const perm = $("#permission-pill") as HTMLButtonElement;
-  perm.textContent = state.permissionMode;
+  perm.textContent = modeLabel(state.permissionMode);
   perm.dataset.mode = state.permissionMode;
   const reasoning = $("#reasoning-pill") as HTMLButtonElement;
   reasoning.textContent = `${t("model.effort").toLowerCase()} · ${t(`model.effort.${state.reasoning}`).toLowerCase()}`;

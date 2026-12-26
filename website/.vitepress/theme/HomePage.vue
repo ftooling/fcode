@@ -128,8 +128,8 @@ onBeforeUnmount(() => {
                 <img :src="withBase('/fcode-mascot.svg')" width="44" height="44" :alt="copy.hero.mascotAlt" decoding="async" />
               </span>
               <span class="status-pill is-stable">{{ copy.hero.latestRelease }}</span>
-              <a class="mono-tag hero-version" href="https://github.com/ftooling/fcode/releases/tag/v1.0.7" target="_blank" rel="noopener noreferrer">
-                v1.0.7<span class="sr-only"> {{ copy.hero.releaseNotes }} ({{ copy.hero.externalNewTab }})</span>
+              <a class="mono-tag hero-version" href="https://github.com/ftooling/fcode/releases/tag/v1.0.8" target="_blank" rel="noopener noreferrer">
+                v1.0.8<span class="sr-only"> {{ copy.hero.releaseNotes }} ({{ copy.hero.externalNewTab }})</span>
               </a>
               <span class="hero-release-date">2026-12-23</span>
             </div>
@@ -138,7 +138,7 @@ onBeforeUnmount(() => {
               <span class="mono-tag">{{ copy.hero.prereleaseTag }}</span>
               <span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
             </a>
-            <a class="hero-release-link" href="https://github.com/ftooling/fcode/releases/tag/v1.0.7" target="_blank" rel="noopener noreferrer">
+            <a class="hero-release-link" href="https://github.com/ftooling/fcode/releases/tag/v1.0.8" target="_blank" rel="noopener noreferrer">
               {{ copy.hero.releaseNotes }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
             </a>
           </div>
@@ -214,7 +214,7 @@ onBeforeUnmount(() => {
             <h2 class="section-title">{{ copy.install.title }}</h2>
             <p class="section-lead">
               {{ copy.install.lead }}
-              <a class="text-link" href="https://github.com/ftooling/fcode/releases/tag/v1.0.7" target="_blank" rel="noopener noreferrer">
+              <a class="text-link" href="https://github.com/ftooling/fcode/releases/tag/v1.0.8" target="_blank" rel="noopener noreferrer">
                 {{ copy.install.openRelease }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
               </a>
             </p>

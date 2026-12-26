@@ -3,6 +3,7 @@
 
 //! Central reactive store and state helpers for the desktop shell.
 
+import desktopPkg from "../../package.json";
 import { setLocale, type Locale } from "../i18n";
 import { workspaceName } from "../lib/format";
 import { THEME_OPTIONS } from "../lib/themes";
@@ -117,7 +118,7 @@ export const state: UiState = {
   cwd: "",
   branch: "",
   daemon: "",
-  version: "1.0.7",
+  version: desktopPkg.version,
   daemonOnline: false,
   locale: loadStoredLocale(),
   session: null,
