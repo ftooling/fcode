@@ -8,6 +8,11 @@ edition.workspace = true
 license.workspace = true
 description.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/fcode-swarm"
+readme = "../../README.md"
+keywords = ["swarm","multi-agent","worktree","git"]
+categories = ["development-tools"]
 rust-version.workspace = true
 
 [dependencies]

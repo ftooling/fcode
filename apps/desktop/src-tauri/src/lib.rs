@@ -25,6 +25,21 @@ use specta::Type;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_specta::{collect_commands, collect_events, Builder};
 
+mod tray;
+
+#[cfg(windows)]
+fn windows_powershell_exe() -> PathBuf {
+    let sysroot = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    sysroot
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
 /// Only the loopback daemon is ever contacted; the URL follows the active
 /// profile, and `FCODE_DAEMON_URL` is accepted only when it targets loopback.
 fn daemon_url() -> String {
@@ -1727,7 +1742,7 @@ fn spawn_project_terminal(path: &Path) -> Result<(), String> {
             return Ok(());
         }
         let quoted = display.replace('\'', "''");
-        Command::new("powershell.exe")
+        Command::new(windows_powershell_exe())
             .args([
                 "-NoExit",
                 "-NoProfile",
@@ -2081,7 +2096,7 @@ try { Start-Process -FilePath $Installer -ArgumentList '/S' -Wait -PassThru | Ou
 if (Test-Path -LiteralPath $Exe) { Start-Process -FilePath $Exe | Out-Null }
 "#;
     std::fs::write(&script, contents).map_err(|error| error.to_string())?;
-    let mut command = std::process::Command::new("powershell.exe");
+    let mut command = std::process::Command::new(windows_powershell_exe());
     command
         .args([
             "-NoProfile",
@@ -2151,7 +2166,7 @@ async fn shutdown_daemon_for_update() {
             let script = format!(
                 "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction SilentlyContinue;                  if ($p -and $p.Name -eq 'fcode-daemon.exe') {{ Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue }}"
             );
-            let _ = std::process::Command::new("powershell.exe")
+            let _ = std::process::Command::new(windows_powershell_exe())
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -2331,6 +2346,7 @@ pub fn run() {
                 restore_window_bounds(&window);
                 watch_window_bounds(&window);
             }
+            let _ = tray::setup(app.handle());
             Ok(())
         })
         .run(context)

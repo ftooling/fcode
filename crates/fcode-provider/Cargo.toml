@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/fcode-provider"
+readme = "../../README.md"
+keywords = ["llm","provider","openai","anthropic","gemini"]
+categories = ["api-bindings","development-tools"]
 rust-version.workspace = true
 
 [dependencies]

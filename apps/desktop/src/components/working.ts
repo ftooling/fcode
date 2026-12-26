@@ -1,14 +1,47 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
-//! OpenCode-style bottom-left activity scanner.
+//! OpenCode-style bottom-left activity scanner with locale and visibility awareness.
+
+import { t } from "../i18n";
 
 const COLORS = ["#5cc8c2", "#b48ead", "#ff7a59", "#f5c451"];
 let timer = 0;
 let started = 0;
 let active = false;
-let label = "thinking";
+let label = "";
 let tokens = 0;
+let visibilityBound = false;
+
+function localizedPhase(raw: string): string {
+  const normalized = raw.trim();
+  if (!normalized || normalized.toLowerCase() === "thinking") {
+    return t("status.thinking").toLowerCase();
+  }
+  return normalized;
+}
+
+function scheduleTimer(): void {
+  window.clearInterval(timer);
+  timer = 0;
+  if (active && !document.hidden) {
+    timer = window.setInterval(paint, 100);
+  }
+}
+
+function ensureVisibilityListener(): void {
+  if (visibilityBound || typeof document === "undefined") return;
+  visibilityBound = true;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      window.clearInterval(timer);
+      timer = 0;
+    } else if (active) {
+      scheduleTimer();
+      paint();
+    }
+  });
+}
 
 function reduced(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches
@@ -37,7 +70,7 @@ function paint(): void {
       return span;
     }));
   }
-  labelNode.textContent = `Working · ${label}`;
+  labelNode.textContent = t("composer.working", { phase: localizedPhase(label) });
   const seconds = Math.max(0, (performance.now() - started) / 1000);
   timerNode.textContent = seconds >= 60
     ? `${Math.floor(seconds / 60)}m ${String(Math.floor(seconds % 60)).padStart(2, "0")}s`
@@ -47,20 +80,21 @@ function paint(): void {
 
 /** Begin or update the scanner. */
 export function startWorking(nextLabel: string, nextTokens = 0): void {
+  ensureVisibilityListener();
   if (!active) started = performance.now();
   active = true;
-  label = nextLabel.trim() || "thinking";
+  label = nextLabel.trim();
   tokens = nextTokens;
-  window.clearInterval(timer);
-  timer = window.setInterval(paint, 100);
+  scheduleTimer();
   paint();
 }
 
 /** Update the phase without resetting the timer. */
 export function updateWorking(nextLabel: string, nextTokens = 0): void {
+  ensureVisibilityListener();
   label = nextLabel.trim() || label;
   tokens = nextTokens;
-  paint();
+  if (active && !document.hidden) paint();
 }
 
 /** Stop the scanner and hide the bar. */

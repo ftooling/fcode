@@ -117,3 +117,25 @@ test("release notes classify real v1.0.4 bullets and keep contributor attributio
   assert.ok(notes.includes("### Other Changes"));
   assert.ok(notes.includes("@contributor"));
 });
+
+test("release notes skip duplicate changelog heading when date differs for same version", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fcode-notes-dup-"));
+  const artifacts = join(dir, "artifacts");
+  mkdirSync(artifacts);
+  const changelog = join(dir, "CHANGELOG.md");
+  writeFileSync(
+    changelog,
+    "# Changelog\n\n## [1.0.8] - 2026-12-26\n\n- existing entry\n",
+  );
+  execFileSync(process.execPath, [
+    script,
+    "--tag", "v1.0.8",
+    "--repo", "ftooling/fcode",
+    "--artifacts", artifacts,
+    "--date", "2026-12-28",
+    "--changelog", changelog,
+  ]);
+  const saved = readFileSync(changelog, "utf8");
+  assert.equal((saved.match(/## \[1\.0\.8\]/g) ?? []).length, 1);
+  assert.ok(saved.includes("## [1.0.8] - 2026-12-26"));
+});

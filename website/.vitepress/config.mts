@@ -15,7 +15,8 @@ const github = 'https://github.com/ftooling/fcode'
 const site = 'https://ftooling.dev/fcode'
 const rootSite = 'https://ftooling.dev'
 const ogImage = `${site}/og-image.png`
-const softwareVersion = '1.0.7'
+const ogImageTr = `${site}/og-image-tr.png`
+const softwareVersion = '1.0.8'
 
 const LOCALE_META: Record<
   SiteLocale,
@@ -99,7 +100,7 @@ function themeConfigFor(locale: SiteLocale) {
           { text: 'ftooling.dev', link: `${rootSite}/tr/`, target: '_self' },
           { text: 'Blog', link: `${rootSite}/tr/blog/`, target: '_self' },
           {
-            text: 'v1.0.7',
+            text: 'v1.0.8',
             link: 'https://github.com/ftooling/fcode/releases',
             target: '_blank',
             rel: 'noopener noreferrer',
@@ -113,7 +114,7 @@ function themeConfigFor(locale: SiteLocale) {
           { text: 'ftooling.dev', link: `${rootSite}/`, target: '_self' },
           { text: 'Blog', link: `${rootSite}/blog/`, target: '_self' },
           {
-            text: 'v1.0.7',
+            text: 'v1.0.8',
             link: 'https://github.com/ftooling/fcode/releases',
             target: '_blank',
             rel: 'noopener noreferrer',
@@ -244,6 +245,7 @@ function buildPageHead(relativePath: string, title: string | undefined, descript
       ? `${title} · fcode`
       : meta.homeTitle
   const pageDescription = description || meta.description
+  const pageOgImage = isTr ? ogImageTr : ogImage
   const head: HeadConfig[] = [
     ['meta', { name: 'robots', content: 'index, follow, max-image-preview:large' }],
     ['link', { rel: 'canonical', href: canonical }],
@@ -258,8 +260,8 @@ function buildPageHead(relativePath: string, title: string | undefined, descript
     ['meta', { property: 'og:url', content: canonical }],
     ['meta', { property: 'og:locale', content: meta.ogLocale }],
     ['meta', { property: 'og:locale:alternate', content: isTr ? 'en_US' : 'tr_TR' }],
-    ['meta', { property: 'og:image', content: ogImage }],
-    ['meta', { property: 'og:image:secure_url', content: ogImage }],
+    ['meta', { property: 'og:image', content: pageOgImage }],
+    ['meta', { property: 'og:image:secure_url', content: pageOgImage }],
     ['meta', { property: 'og:image:type', content: 'image/png' }],
     ['meta', { property: 'og:image:width', content: '1200' }],
     ['meta', { property: 'og:image:height', content: '630' }],
@@ -267,7 +269,7 @@ function buildPageHead(relativePath: string, title: string | undefined, descript
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:title', content: pageTitle }],
     ['meta', { name: 'twitter:description', content: pageDescription }],
-    ['meta', { name: 'twitter:image', content: ogImage }],
+    ['meta', { name: 'twitter:image', content: pageOgImage }],
     ['meta', { name: 'twitter:image:alt', content: meta.homeTitle }],
     ['script', { type: 'application/ld+json' }, JSON.stringify(structuredData(locale)).replace(/</g, '\\u003c')],
   ]

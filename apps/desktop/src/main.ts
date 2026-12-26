@@ -331,7 +331,7 @@ async function boot(): Promise<void> {
     state.branch = String(info.branch ?? "main");
     state.daemon = String(info.daemon ?? "");
     if (state.daemon) window.__FCODE_DAEMON_URL__ = state.daemon;
-    state.version = String(info.version ?? "1.0.7");
+    state.version = String(info.version ?? state.version);
     $("#workspace-name").textContent = workspaceName(state.cwd) || t("sidebar.chooseFolder");
     $("#workspace-path").textContent = state.cwd ? displayWorkspacePath(state.cwd) : "";
     $("#branch").textContent = state.branch;
@@ -344,15 +344,39 @@ async function boot(): Promise<void> {
     toast(`workspace info failed: ${String(error)}`);
   }
 
-  // Keep background pollers active even if the daemon is offline at initial launch.
-  setInterval(() => { void poll(); }, 900);
-  setInterval(() => { void refreshCatalog(); }, 3500);
+  let wasHidden = document.hidden;
+  const syncVisibility = () => {
+    const hidden = document.hidden;
+    document.body.classList.toggle("window-hidden", hidden);
+    if (wasHidden && !hidden) {
+      // Catalog health checks were suspended while hidden; clear cached child
+      // repository confirmations so a daemon restart forces reconfirmation.
+      invalidateActiveRepoConfirmations();
+      void refreshCatalog();
+    }
+    wasHidden = hidden;
+  };
+  document.addEventListener("visibilitychange", syncVisibility);
+  syncVisibility();
+
+  // Keep background pollers active even if the daemon is offline at initial launch,
+  // but skip non-essential UI churn while the window is hidden/minimized to tray.
   setInterval(() => {
+    if (document.hidden && !state.pending) return;
+    void poll();
+  }, 900);
+  setInterval(() => {
+    if (document.hidden) return;
+    void refreshCatalog();
+  }, 3500);
+  setInterval(() => {
+    if (document.hidden) return;
     if (state.sideTab === "schedules" || state.activeView === "automations") {
       void refreshSchedules();
     }
   }, 8000);
   setInterval(() => {
+    if (document.hidden) return;
     const phase = state.updateProgress?.phase;
     if (phase === "downloading" || phase === "checking") {
       const signature = `${phase}:${state.updateProgress?.percent ?? 0}`;

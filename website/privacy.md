@@ -2,7 +2,7 @@
 
 Last updated: 2026-12-22
 
-`fcode` is a local-first native coding-agent harness maintained by `ftooling`. This policy covers v1.0.7 and explains what diagnostics can leave your machine, why they exist, and the controls you have.
+`fcode` is a local-first native coding-agent harness maintained by `ftooling`. This policy covers v1.0.8 and explains what diagnostics can leave your machine, why they exist, and the controls you have.
 
 ## Summary
 

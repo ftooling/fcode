@@ -4,7 +4,7 @@ fcode, başka bir ajanın etrafındaki bir sarmalayıcı değil, yerel bir düze
 
 ## Durum
 
-Köprü manifest sözleşmesi ve kurulum yolu v1.0.7 içinde çalışır durumdadır. Üç eşlik eden köprü deposu planlanmıştır ve pakete dahil değildir; `fcode mcp bridges` güncel durumu yazdırır:
+Köprü manifest sözleşmesi ve kurulum yolu v1.0.8 içinde çalışır durumdadır. Üç eşlik eden köprü deposu planlanmıştır ve pakete dahil değildir; `fcode mcp bridges` güncel durumu yazdırır:
 
 | Köprü | Düzenek | Durum |
 |---|---|---|

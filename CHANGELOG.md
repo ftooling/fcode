@@ -4,6 +4,25 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ## [Unreleased]
 
+## [1.0.8] - 2026-12-26
+
+### New Features
+
+- Multi-platform system tray integration for Desktop using Tauri v2 `tray-icon` (Open fcode, Minimize to tray / Lightweight, Continue in Terminal TUI, Quit, graceful fallback when no tray watcher is available).
+- Live CLI-to-TUI session attach command (`fcode attach <SESSION_ID>`) and `fcode-tui --resume <ID>` alias.
+- WebView2 idle GPU/CPU optimizations: pause CSS animations (`body.window-hidden`), working scanner timer, mascot animation loop, and non-essential background pollers when `document.hidden` is true.
+- Complete crates.io ecosystem metadata (`homepage`, `documentation`, `readme`, `keywords`, `categories`) across all 15 workspace crates plus `docs/VERTICAL_PACK_QUICKSTART.md`.
+
+### Fixes & Security Hardening
+
+- Pinned execution environment (`env_id`) across remote active-repository validation and every remote dispatcher helper (`read_file`, `search`, `list_dir`, `glob_files`, `git_read`, `project_diagnostics`, `run_command`), closing issue #73.
+- Hardened `web_fetch` / `docs_lookup` with SSRF-safe manual redirect following (max 5 hops, re-validating URL and DNS pinning on every hop), bounded exponential backoff retries for 429/502/503/504/connect/timeout errors, and actionable HTTP error hints.
+- Recorded unavailable static MCP servers in session state (`status: "error"`) instead of silently dropping them, and added single lazy reconnect on dropped MCP transport errors (issue #64).
+- Fixed mixed EN/TR localization in Desktop (`working.ts`, `shell-chrome.ts`, `repos.count`, `repos.none`, `mode.*.label`) and replaced arbitrary multi-repo branch selection with a neutral count badge when unpinned.
+- Updated stale `v1.0.6` Ratatui welcome alt text in `website/.vitepress/theme/locales/site.ts`.
+
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.7...v1.0.8
+
 ## [1.0.7] - 2026-12-26
 
 ### New Features

@@ -37,6 +37,7 @@ USAGE:
     fcode                        Start the interactive TUI
     fcode <directory>            Start the TUI in a workspace
     fcode tui                    Explicit TUI entry point
+    fcode attach <SESSION_ID>    Attach the TUI live to a running daemon session
     fcode run <prompt>           Run one real agent turn
     fcode swarm <goal>           Orchestrate a plan/critic/worker swarm
     fcode daemon [OPTIONS]       Start the daemon
@@ -119,6 +120,7 @@ pub fn main_entry() -> std::process::ExitCode {
         "bug-report" => exit(ops::cmd_bug_report(args)),
         "tree" => exit(ops::cmd_tree(args)),
         "tui" => exit(run_tui(args)),
+        "attach" => exit(cmd_attach(args)),
         "doctor" => exit(run_async(ops::cmd_doctor(args))),
         "--version" | "-V" => {
             println!(
@@ -214,16 +216,81 @@ fn exec_sibling(name: &str, args: &[String]) -> Result<(), String> {
     }
 }
 
+fn extract_daemon_arg(args: &[String]) -> Option<String> {
+    let mut found = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--daemon" {
+            if let Some(value) = iter.next() {
+                found = Some(value.clone());
+            }
+        } else if let Some(value) = arg.strip_prefix("--daemon=") {
+            found = Some(value.to_string());
+        }
+    }
+    found
+}
+
+fn extract_session_arg(args: &[String]) -> Option<String> {
+    let mut found = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--session" || arg == "--resume" {
+            if let Some(value) = iter.next() {
+                found = Some(value.clone());
+            }
+        } else if let Some(value) = arg
+            .strip_prefix("--session=")
+            .or_else(|| arg.strip_prefix("--resume="))
+        {
+            found = Some(value.to_string());
+        }
+    }
+    found
+}
+
+fn strip_daemon_args(args: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--daemon" {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.starts_with("--daemon=") {
+            continue;
+        }
+        out.push(arg);
+    }
+    out
+}
+
 fn run_tui(args: Vec<String>) -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let url = runtime.block_on(async { ensure_daemon().await.map(|api| api.base) })?;
+    let explicit_daemon = extract_daemon_arg(&args);
+    let url = if let Some(explicit) = explicit_daemon {
+        let api = Api::with_base(explicit.trim_end_matches('/').to_string())?;
+        if !runtime.block_on(api.health()) {
+            return Err(format!("daemon at `{}` is not reachable", api.base));
+        }
+        api.base
+    } else {
+        runtime.block_on(async { ensure_daemon().await.map(|api| api.base) })?
+    };
+    if let Some(session_id) = extract_session_arg(&args) {
+        let api = Api::with_base(url.clone())?;
+        runtime
+            .block_on(api.get(&format!("/api/v1/sessions/{session_id}")))
+            .map_err(|error| format!("cannot attach to session `{session_id}`: {error}"))?;
+    }
+    let forwarded = strip_daemon_args(args);
     let mut command = Command::new(sibling("fcode-tui"));
     command.env("FCODE_DAEMON_URL", &url);
     command.env(
         "FCODE_PROFILE",
         fcode_protocol::profile::active_profile().as_str(),
     );
-    command.args(args);
+    command.args(forwarded);
     let status = command
         .status()
         .map_err(|error| format!("cannot start fcode-tui: {error}"))?;
@@ -232,6 +299,58 @@ fn run_tui(args: Vec<String>) -> Result<(), String> {
     } else {
         Err(format!("fcode-tui exited with {status}"))
     }
+}
+
+fn parse_attach_args(args: Vec<String>) -> Result<Vec<String>, String> {
+    let mut session_id: Option<String> = None;
+    let mut forwarded = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--daemon" => {
+                forwarded.push(arg);
+                forwarded.push(iter.next().ok_or("--daemon requires a URL")?);
+            }
+            "--cwd" => {
+                forwarded.push(arg);
+                forwarded.push(iter.next().ok_or("--cwd requires a path")?);
+            }
+            "--inline" => forwarded.push(arg),
+            "--session" | "--resume" => {
+                let id = iter
+                    .next()
+                    .ok_or("attach requires a session id")?
+                    .trim()
+                    .to_string();
+                if id.is_empty() {
+                    return Err("attach requires a non-empty session id".to_string());
+                }
+                session_id = Some(id);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown attach option `{other}`"));
+            }
+            other => {
+                if session_id.is_some() {
+                    return Err(format!("unexpected extra argument `{other}`"));
+                }
+                let id = other.trim().to_string();
+                if id.is_empty() {
+                    return Err("attach requires a non-empty session id".to_string());
+                }
+                session_id = Some(id);
+            }
+        }
+    }
+    let id = session_id.ok_or("usage: fcode attach <SESSION_ID> [--cwd <PATH>] [--inline]")?;
+    let mut tui_args = vec!["--session".to_string(), id];
+    tui_args.extend(forwarded);
+    Ok(tui_args)
+}
+
+fn cmd_attach(args: Vec<String>) -> Result<(), String> {
+    let tui_args = parse_attach_args(args)?;
+    run_tui(tui_args)
 }
 
 #[derive(Clone)]
@@ -473,6 +592,45 @@ mod tests {
     }
 
     #[test]
+    fn attach_arg_helpers_extract_daemon_and_session() {
+        let parsed = parse_attach_args(vec![
+            "sess-123".to_string(),
+            "--daemon".to_string(),
+            "http://127.0.0.1:9999/".to_string(),
+            "--inline".to_string(),
+        ])
+        .expect("parse attach args");
+        assert_eq!(extract_session_arg(&parsed).as_deref(), Some("sess-123"));
+        assert_eq!(
+            extract_daemon_arg(&parsed).as_deref(),
+            Some("http://127.0.0.1:9999/")
+        );
+        assert_eq!(
+            extract_daemon_arg(&["--daemon=http://127.0.0.1:7777".to_string()]).as_deref(),
+            Some("http://127.0.0.1:7777")
+        );
+        let repeated = vec![
+            "--session".to_string(),
+            "old-sess".to_string(),
+            "--session=new-sess".to_string(),
+            "--daemon".to_string(),
+            "http://127.0.0.1:1111/".to_string(),
+            "--daemon=http://127.0.0.1:2222/".to_string(),
+            "--inline".to_string(),
+        ];
+        assert_eq!(extract_session_arg(&repeated).as_deref(), Some("new-sess"));
+        assert_eq!(
+            extract_daemon_arg(&repeated).as_deref(),
+            Some("http://127.0.0.1:2222/")
+        );
+        assert_eq!(
+            strip_daemon_args(repeated),
+            vec!["--session", "old-sess", "--session=new-sess", "--inline"]
+        );
+        assert!(parse_attach_args(vec![]).is_err());
+    }
+
+    #[test]
     fn first_ready_route_skips_unready_and_image_models() {
         let value = json!({"models": [
             {"route": "acme/gpt-vision", "capability": "image", "ready": true},
@@ -488,5 +646,25 @@ mod tests {
             None,
             "no ready route resolves to nothing rather than a guessed vendor"
         );
+    }
+
+    #[test]
+    fn parse_attach_args_accepts_positional_and_flag_session_ids() {
+        assert_eq!(
+            parse_attach_args(vec!["sess-123".to_string(), "--inline".to_string()]).unwrap(),
+            vec!["--session", "sess-123", "--inline"]
+        );
+        assert_eq!(
+            parse_attach_args(vec![
+                "--resume".to_string(),
+                "sess-456".to_string(),
+                "--cwd".to_string(),
+                "/tmp".to_string()
+            ])
+            .unwrap(),
+            vec!["--session", "sess-456", "--cwd", "/tmp"]
+        );
+        assert!(parse_attach_args(vec![]).is_err());
+        assert!(parse_attach_args(vec!["a".to_string(), "b".to_string()]).is_err());
     }
 }

@@ -8,6 +8,11 @@ edition.workspace = true
 license.workspace = true
 description = "Safe Windows Job Object wrapper for terminating child process trees"
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/fcode-winjob"
+readme = "../../README.md"
+keywords = ["windows","job-object","process","sandbox"]
+categories = ["os::windows-apis"]
 rust-version.workspace = true
 
 [dependencies]

@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/fcode-core"
+readme = "../../README.md"
+keywords = ["coding-agent","engine","sqlite","wal"]
+categories = ["development-tools"]
 rust-version.workspace = true
 
 [dependencies]

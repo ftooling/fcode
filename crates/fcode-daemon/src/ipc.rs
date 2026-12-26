@@ -280,6 +280,7 @@ where
                         let frame = IpcFrame::Notification { notification: ServerNotification::SessionStatusChanged { session_id: summary.id, status: summary.status } };
                         if write_frame(&mut writer, &frame).await.is_err() { break; }
                     }
+                    Ok(EngineNotification::Delta { .. }) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }

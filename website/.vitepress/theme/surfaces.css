@@ -430,7 +430,13 @@
 
 @media (max-width: 960px) {
   .site-header .header-controls > .lang-switch {
-    display: none;
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .site-header .header-controls > .lang-switch a {
+    padding: 0 0.42rem;
+    font-size: 0.72rem;
   }
 }
 

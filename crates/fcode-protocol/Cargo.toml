@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/fcode-protocol"
+readme = "../../README.md"
+keywords = ["protocol","ipc","serde","coding-agent"]
+categories = ["development-tools"]
 rust-version.workspace = true
 
 [dependencies]

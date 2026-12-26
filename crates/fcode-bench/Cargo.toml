@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "Hermes-inspired native Harness-Bench evaluation suite for fcode"
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/fcode-bench"
+readme = "../../README.md"
+keywords = ["benchmark","coding-agent","eval"]
+categories = ["development-tools"]
 rust-version.workspace = true
 
 [dependencies]

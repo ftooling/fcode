@@ -32,6 +32,10 @@ body.activity-error .hero-mascot { animation: none; filter: saturate(1.35); }
 .scanner.char-wave { animation: wordmark-glow 1.4s ease-in-out infinite; }
 .wordmark-char { display: inline-block; transition: color 120ms linear; }
 .wordmark-char.inserted { font-weight: 700; }
+body.window-hidden *, body.window-hidden *::before, body.window-hidden *::after {
+  animation-play-state: paused !important;
+  transition-duration: 0.001ms !important;
+}
 body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after {
   animation-duration: 0.001ms !important;
   animation-iteration-count: 1 !important;

@@ -3,6 +3,7 @@
 
 //! Typed daemon & Tauri transport client with automatic loopback HTTP fallback.
 
+import desktopPkg from "../../package.json";
 import { commands } from "../bindings";
 import type { Json } from "../lib/format";
 import type { Result } from "../state/types";
@@ -272,7 +273,7 @@ export async function fetchWorkspaceInfo(): Promise<Json> {
     cwd,
     branch,
     daemon: daemonBaseUrl(),
-    version: "1.0.7",
+    version: desktopPkg.version,
   };
 }
 

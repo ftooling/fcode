@@ -248,7 +248,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
           {
             src: '/demo/card/tui-welcome.webp',
             label: 'Welcome capture',
-            alt: 'fcode Ratatui terminal UI welcome screen showing version 1.0.6 and a session prompt.',
+            alt: 'fcode Ratatui terminal UI welcome screen showing the current release and a session prompt.',
           },
         ],
         video: {
@@ -369,7 +369,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
           {
             src: '/demo/card/tui-welcome.webp',
             label: 'Karşılama kaydı',
-            alt: 'fcode Ratatui terminal arayüzü karşılama ekranı 1.0.6 sürümünü ve oturum istemini gösteriyor.',
+            alt: 'fcode Ratatui terminal arayüzü karşılama ekranı güncel sürümü ve oturum istemini gösteriyor.',
           },
         ],
         video: {

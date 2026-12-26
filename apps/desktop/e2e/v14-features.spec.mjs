@@ -57,7 +57,8 @@ test("permission pill opens a selectable four-mode dropdown", async ({ page }) =
   const pill = page.locator("#permission-pill");
   const menu = page.locator("#mode-menu");
 
-  await expect(pill).toHaveText("auto-edit");
+  await expect(pill).toHaveText("Auto Edit");
+  await expect(pill).toHaveAttribute("data-mode", "auto-edit");
   await page.click("#permission-pill");
   await expect(menu).toBeVisible();
   for (const mode of ["ask", "plan", "auto-edit", "swarm-auto"]) {
@@ -66,11 +67,13 @@ test("permission pill opens a selectable four-mode dropdown", async ({ page }) =
   const descriptions = await menu.locator(".mode-option small").allTextContents();
   expect(descriptions.filter((text) => text.trim().length > 0)).toHaveLength(4);
   // Opening the dropdown must never cycle the mode as the old pill did.
-  await expect(pill).toHaveText("auto-edit");
+  await expect(pill).toHaveText("Auto Edit");
+  await expect(pill).toHaveAttribute("data-mode", "auto-edit");
 
   await page.click("#mode-menu [data-mode-option='ask']");
   await expect(menu).toBeHidden();
-  await expect(pill).toHaveText("ask");
+  await expect(pill).toHaveText("Ask");
+  await expect(pill).toHaveAttribute("data-mode", "ask");
 
   await page.click("#permission-pill");
   await expect(menu.locator("[data-mode-option='ask']")).toHaveAttribute("aria-checked", "true");

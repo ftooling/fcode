@@ -7,7 +7,7 @@ boundary.
 
 ## Status
 
-The bridge manifest contract and install path are operational in v1.0.7. The
+The bridge manifest contract and install path are operational in v1.0.8. The
 three companion bridge repositories are planned and are not bundled; `fcode mcp
 bridges` prints the current status:
 
