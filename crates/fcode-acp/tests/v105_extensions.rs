@@ -31,6 +31,16 @@ impl PromptExecutor for RecordingExecutor {
             .expect("contexts")
             .push(context.clone());
         if let Some(sink) = &context.events {
+            sink(ExecutorEvent::AssistantDelta {
+                turn_id: "t1".to_string(),
+                text: "Hel".to_string(),
+                reasoning: Some("think ".to_string()),
+            });
+            sink(ExecutorEvent::AssistantDelta {
+                turn_id: "t1".to_string(),
+                text: "lo".to_string(),
+                reasoning: None,
+            });
             sink(ExecutorEvent::ToolCallStarted {
                 turn_id: "t1".to_string(),
                 call_id: "call-1".to_string(),
@@ -168,7 +178,7 @@ async fn v1_native_mcp_and_meta_options_reach_executor_and_events_stream() {
             );
 
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while updates.lock().expect("updates").len() < 4 {
+            while updates.lock().expect("updates").len() < 5 {
                 if tokio::time::Instant::now() > deadline {
                     panic!("missing ACP updates");
                 }
@@ -237,11 +247,23 @@ async fn v1_native_mcp_and_meta_options_reach_executor_and_events_stream() {
     assert_eq!(usage["update"]["_meta"]["reasoning_tokens"], json!(2));
     assert_eq!(usage["update"]["_meta"]["cached_input_tokens"], json!(3));
     assert_eq!(usage["update"]["_meta"]["step"], json!(1));
-    let message = updates
+    let chunks: Vec<&serde_json::Value> = updates
         .iter()
-        .find(|update| update["update"]["sessionUpdate"] == json!("agent_message_chunk"))
-        .expect("agent message");
-    assert_eq!(message["update"]["content"]["text"], json!("answer text"));
+        .filter(|update| update["update"]["sessionUpdate"] == json!("agent_message_chunk"))
+        .collect();
+    assert_eq!(chunks.len(), 2, "streamed deltas arrived as chunks");
+    assert_eq!(chunks[0]["update"]["content"]["text"], json!("Hel"));
+    assert_eq!(chunks[1]["update"]["content"]["text"], json!("lo"));
+    let first_id = chunks[0]["update"]["messageId"]
+        .as_str()
+        .expect("chunk message id");
+    assert_eq!(chunks[1]["update"]["messageId"], json!(first_id));
+    assert!(
+        !updates
+            .iter()
+            .any(|update| update["update"]["content"]["text"] == json!("answer text")),
+        "streamed turns must not repeat the full reply after deltas"
+    );
 }
 
 #[tokio::test]
@@ -405,4 +427,22 @@ async fn v2_meta_options_and_structured_updates_stream() {
         .expect("v2 usage");
     assert_eq!(usage["update"]["_meta"]["input_tokens"], json!(10));
     assert_eq!(usage["update"]["_meta"]["cached_input_tokens"], json!(3));
+    let chunks: Vec<&serde_json::Value> = json_updates
+        .iter()
+        .filter(|value| value["update"]["sessionUpdate"] == json!("agent_message_chunk"))
+        .collect();
+    assert_eq!(chunks.len(), 2, "v2 streamed deltas arrived as chunks");
+    assert_eq!(chunks[0]["update"]["content"]["text"], json!("Hel"));
+    assert_eq!(chunks[1]["update"]["content"]["text"], json!("lo"));
+    assert_eq!(
+        chunks[0]["update"]["messageId"],
+        chunks[1]["update"]["messageId"]
+    );
+    assert!(
+        !json_updates.iter().any(|value| {
+            value["update"]["sessionUpdate"] == json!("agent_message")
+                && value["update"]["content"][0]["text"] == json!("answer text")
+        }),
+        "v2 streamed turns must not send a duplicate full agent_message"
+    );
 }

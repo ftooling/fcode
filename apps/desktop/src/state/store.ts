@@ -11,6 +11,7 @@ import {
   isOrchestratorMode,
   isPermissionMode,
   isReasoningEffort,
+  type MessageView,
   type QueuedPrompt,
   type ThemeId,
   type UiState,
@@ -334,4 +335,90 @@ export function activityForState(): UiState["activity"] {
   if (last?.role === "error") return "error";
   if (last?.role === "assistant" && state.messages.length > 0) return "success";
   return "idle";
+}
+
+/** Coalesce token deltas into at most one DOM update per 50 ms. */
+export const STREAM_RENDER_DELAY_MS = 50;
+
+interface StreamingDeltaBuffer {
+  sessionId: string;
+  text: string;
+  reasoning: string;
+}
+
+let streamingDeltaBuffer: StreamingDeltaBuffer | null = null;
+let streamingRenderTimer: ReturnType<typeof setTimeout> | null = null;
+let streamingRenderFrame: number | null = null;
+let streamingRenderCallback: (() => void) | null = null;
+
+/** Register the DOM render callback used after coalesced delta flushes. */
+export function setStreamingRenderCallback(callback: (() => void) | null): void {
+  streamingRenderCallback = callback;
+}
+
+/** Cancel any pending coalesced delta flush. */
+export function cancelStreamingRender(): void {
+  if (streamingRenderTimer !== null) {
+    clearTimeout(streamingRenderTimer);
+    streamingRenderTimer = null;
+  }
+  if (streamingRenderFrame !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(streamingRenderFrame);
+  }
+  streamingRenderFrame = null;
+}
+
+/** Drop buffered deltas and cancel the pending flush (session switch/reset). */
+export function clearStreamingDeltas(): void {
+  cancelStreamingRender();
+  streamingDeltaBuffer = null;
+}
+
+/** Apply buffered deltas to the provisional assistant message and render once. */
+export function flushStreamingDeltas(): void {
+  cancelStreamingRender();
+  const buffer = streamingDeltaBuffer;
+  streamingDeltaBuffer = null;
+  if (!buffer || state.session !== buffer.sessionId) return;
+  if (!buffer.text && !buffer.reasoning) return;
+  const last = state.messages.at(-1);
+  let target: MessageView;
+  if (last?.role === "assistant" && last.streaming) {
+    target = last;
+  } else {
+    target = { role: "assistant", text: "", tools: [], streaming: true };
+    state.messages.push(target);
+  }
+  target.text += buffer.text;
+  if (buffer.reasoning) {
+    target.reasoning = (target.reasoning ?? "") + buffer.reasoning;
+  }
+  streamingRenderCallback?.();
+}
+
+function scheduleStreamingFlush(): void {
+  if (streamingRenderTimer !== null || streamingRenderFrame !== null) return;
+  if (typeof requestAnimationFrame === "function") {
+    streamingRenderFrame = requestAnimationFrame(() => {
+      streamingRenderFrame = null;
+      flushStreamingDeltas();
+    });
+    return;
+  }
+  streamingRenderTimer = setTimeout(() => {
+    streamingRenderTimer = null;
+    flushStreamingDeltas();
+  }, STREAM_RENDER_DELAY_MS);
+}
+
+/** Buffer one live assistant delta for the active session. */
+export function queueAssistantDelta(sessionId: string, text: string, reasoning = ""): void {
+  if (!sessionId || state.session !== sessionId) return;
+  if (!text && !reasoning) return;
+  if (!streamingDeltaBuffer || streamingDeltaBuffer.sessionId !== sessionId) {
+    streamingDeltaBuffer = { sessionId, text: "", reasoning: "" };
+  }
+  streamingDeltaBuffer.text += text;
+  streamingDeltaBuffer.reasoning += reasoning;
+  scheduleStreamingFlush();
 }

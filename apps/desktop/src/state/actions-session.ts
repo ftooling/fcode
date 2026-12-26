@@ -4,7 +4,7 @@
 //! Session lifecycle, event journal, prompting, slash dispatch, approvals,
 //! undo and swarm actions.
 
-import { apiDelete, apiGet, apiPost, describeError, isTauri, openSseStream } from "../api/client";
+import { apiDelete, apiGet, apiPost, describeError, openSseStream } from "../api/client";
 import type { ApprovalDecision } from "../components/approval";
 import { parseDiff } from "../components/chat";
 import { t } from "../i18n";
@@ -20,7 +20,16 @@ import {
   loadVerticalPanels,
   loadVerticals,
 } from "./actions-vertical";
-import { dequeuePrompt, enqueuePrompt, removeQueuedPrompt, setBaseModel, state } from "./store";
+import {
+  clearStreamingDeltas,
+  dequeuePrompt,
+  enqueuePrompt,
+  flushStreamingDeltas as flushStoreStreamingDeltas,
+  queueAssistantDelta,
+  removeQueuedPrompt,
+  setBaseModel,
+  state,
+} from "./store";
 import { el, hooks, pushSystemNote, syncWindowTitle } from "./actions-context";
 import { handleSettingsSlash, patchSettings, refreshCatalog } from "./actions-settings";
 import { handleWorkspaceSlash } from "./actions-workspace";
@@ -64,6 +73,42 @@ export function invalidateActiveRepoConfirmations(): void {
 /** Images captured for the in-flight prompt; attached to the matching user event. */
 let pendingUserImages: MessageImageView[] = [];
 let pendingUserPromptText = "";
+function clearProvisionalStreaming(removeMessage: boolean): void {
+  clearStreamingDeltas();
+  const last = state.messages.at(-1);
+  if (last?.streaming) {
+    if (removeMessage) state.messages.pop();
+    else delete last.streaming;
+  }
+}
+
+/** Flush buffered assistant deltas into the provisional assistant message. */
+export function flushStreamingDeltas(): void {
+  flushStoreStreamingDeltas();
+}
+
+/** Buffer one live assistant delta for the active session. */
+export function applyStreamDelta(payload: Json): void {
+  queueAssistantDelta(
+    String(payload?.session_id ?? ""),
+    String(payload?.text ?? ""),
+    String(payload?.reasoning ?? ""),
+  );
+}
+
+/** Route one SSE payload from the session stream to durable events or deltas. */
+export function applyStreamPayload(sessionId: string, payload: Json): void {
+  if (state.session !== sessionId) return;
+  if (!payload || typeof payload !== "object") return;
+  if (payload.kind && typeof payload.kind === "object" && "seq" in payload) {
+    applyEvents([payload]);
+    return;
+  }
+  if ("session_id" in payload && ("text" in payload || "reasoning" in payload)) {
+    applyStreamDelta(payload);
+  }
+}
+
 /** Prompt sent by the Continue action; resets the per-turn step budget. */
 export const CONTINUE_PROMPT =
   "Continue from where you paused. Re-check the current state and continue the task without repeating completed work.";
@@ -121,6 +166,9 @@ export function applyEvents(incoming: Json[]): void {
         break;
       }
       case "user_message": {
+        const lastStreaming = state.messages.at(-1);
+        if (lastStreaming?.streaming) delete lastStreaming.streaming;
+        clearStreamingDeltas();
         const text = String(data.text ?? "");
         const attachImages =
           pendingUserImages.length > 0 &&
@@ -134,6 +182,7 @@ export function applyEvents(incoming: Json[]): void {
         break;
       }
       case "assistant_message": {
+        clearStreamingDeltas();
         const usage = data.usage
           ? `${data.usage.input_tokens ?? 0} in · ${data.usage.output_tokens ?? 0} out`
           : undefined;
@@ -146,8 +195,9 @@ export function applyEvents(incoming: Json[]): void {
           usage,
         };
         const last = state.messages.at(-1);
-        if (last?.role === "assistant" && last.text === "") {
+        if (last?.role === "assistant" && (last.text === "" || last.streaming)) {
           Object.assign(last, message, { tools: last.tools });
+          delete last.streaming;
         } else {
           state.messages.push(message);
         }
@@ -201,6 +251,7 @@ export function applyEvents(incoming: Json[]): void {
         pushSystemNote(`branched from ${formatId(data.parent)}`);
         break;
       case "turn_cancelled":
+        clearProvisionalStreaming(true);
         markPendingToolsSettled("cancelled");
         state.sessionStatus = "idle";
         state.messages.push({
@@ -210,6 +261,7 @@ export function applyEvents(incoming: Json[]): void {
         });
         break;
       case "turn_paused":
+        clearProvisionalStreaming(false);
         markPendingToolsSettled("paused at step limit");
         state.sessionStatus = "idle";
         state.messages.push({
@@ -221,6 +273,7 @@ export function applyEvents(incoming: Json[]): void {
         });
         break;
       case "error": {
+        clearProvisionalStreaming(true);
         markPendingToolsSettled("failed before completion");
         const error = data.error ?? {};
         const details = JSON.stringify(error, null, 2);
@@ -259,6 +312,7 @@ export function applyEvents(incoming: Json[]): void {
         }
         break;
       case "session_ended":
+        clearProvisionalStreaming(false);
         state.sessionStatus = "ended";
         break;
     }
@@ -272,6 +326,7 @@ export async function loadEvents(reset = false): Promise<void> {
   const epoch = state.selectionEpoch;
   if (!session) return;
   if (reset) {
+    clearStreamingDeltas();
     state.events = [];
     state.messages = [];
     state.lastSeq = 0;
@@ -425,6 +480,7 @@ export function newDraft(): void {
   state.title = "new session";
   pendingUserImages = [];
   pendingUserPromptText = "";
+  clearStreamingDeltas();
   state.messages = [];
   state.events = [];
   state.lastSeq = 0;
@@ -533,6 +589,7 @@ export async function createSession(): Promise<void> {
   persistActiveSession(sessionId);
   await syncSelectedRepoToDaemon(sessionId);
   if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  clearStreamingDeltas();
   state.events = [];
   state.messages = [];
   state.lastSeq = 0;
@@ -580,9 +637,9 @@ export async function ensureSession(): Promise<void> {
 export function attachSessionStream(sessionId: string): void {
   closeSse?.();
   closeSse = null;
-  if (isTauri()) return;
+  clearStreamingDeltas();
   closeSse = openSseStream(`/api/v1/sessions/${sessionId}/stream`, (event) => {
-    if (state.session === sessionId) applyEvents([event]);
+    applyStreamPayload(sessionId, event);
   });
 }
 
@@ -593,6 +650,7 @@ export async function switchSession(id: string): Promise<void> {
   const epoch = ++state.selectionEpoch;
   state.session = id;
   persistActiveSession(id);
+  clearStreamingDeltas();
   state.events = [];
   state.messages = [];
   state.lastSeq = 0;
@@ -854,6 +912,7 @@ async function submitPromptText(
         (event) => Number(event.seq ?? 0) > beforeSeq && event.kind?.type === "error",
       );
       if (!journalLoggedError) {
+        clearProvisionalStreaming(true);
         state.messages.push({
           role: "error",
           text: localizeSpendCapError(fallbackError.message) ?? fallbackError.message,
@@ -1392,6 +1451,8 @@ async function requestTurnCancel(): Promise<void> {
   if (!state.session) return;
   try {
     await apiPost(`/api/v1/sessions/${state.session}/cancel`, {});
+    clearProvisionalStreaming(true);
+    hooks.renderChat();
     hooks.toast("stop requested");
   } catch (error) {
     hooks.toast(`stop failed: ${String(error)}`);

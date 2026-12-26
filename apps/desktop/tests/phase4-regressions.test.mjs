@@ -164,6 +164,9 @@ function createActionsModule() {
       loadVerticals: async () => {},
     },
     "./store": {
+      clearStreamingDeltas: () => {},
+      flushStreamingDeltas: () => {},
+      queueAssistantDelta: () => {},
       dequeuePrompt: () => {
         const next = state.queuedPrompts.shift() ?? null;
         state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;

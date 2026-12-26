@@ -20,6 +20,10 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ## [Unreleased]
 
+### New Features
+
+- Token-level assistant streaming: OpenAI-compatible and Ollama SSE deltas propagate through `EngineNotification::Delta` into daemon SSE `event: delta` frames, IPC `AssistantDelta` notifications, ACP `AgentMessageChunk` updates, TUI provisional bubbles, and batched Desktop rendering. Non-streaming providers degrade to a single final message without errors or duplicate text on retry.
+
 ## [1.0.8] - 2026-12-26
 
 ### New Features

@@ -157,6 +157,8 @@ pub struct AppState {
     pub mention_files: Vec<String>,
     /// Whether the mention file index is loading.
     pub mention_loading: bool,
+    /// Whether the trailing assistant message is a provisional stream target.
+    pub streaming_provisional: bool,
 }
 
 impl Default for AppState {
@@ -245,6 +247,7 @@ impl Default for AppState {
             remote_cd: false,
             mention_files: Vec::new(),
             mention_loading: false,
+            streaming_provisional: false,
         }
     }
 }

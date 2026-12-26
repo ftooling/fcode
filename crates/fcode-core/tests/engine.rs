@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fcode_core::{
-    CoreError, EngineNotification, ModelBackend, ModelReply, ModelRequest, ModelRole,
-    SessionEngine, StartSessionRequest, TurnStop,
+    CoreError, DeltaSink, EngineNotification, ModelBackend, ModelDelta, ModelReply, ModelRequest,
+    ModelRole, ModelStep, SessionEngine, StartSessionRequest, TurnStop,
 };
 use fcode_memory::{MemoryStore, new_summary};
 use fcode_protocol::{
@@ -519,6 +519,34 @@ async fn end_session_is_terminal_and_oversized_prompts_are_rejected() {
             ));
         }
         other => panic!("unexpected notification: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn publish_delta_broadcasts_delta_notification() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), ScriptedBackend::new(Vec::new()));
+    let mut rx = engine.subscribe();
+    let session = SessionId::new();
+    let turn = TurnId::new();
+    engine.publish_delta(session, turn, "hello ", Some("thinking".to_string()));
+    let note = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timeout")
+        .expect("notification");
+    match note {
+        EngineNotification::Delta {
+            session_id,
+            turn_id,
+            text,
+            reasoning,
+        } => {
+            assert_eq!(session_id, session);
+            assert_eq!(turn_id, turn);
+            assert_eq!(text, "hello ");
+            assert_eq!(reasoning.as_deref(), Some("thinking"));
+        }
+        other => panic!("expected Delta notification, got {other:?}"),
     }
 }
 
@@ -2281,5 +2309,186 @@ async fn session_cap_adds_prior_turn_spend_before_the_next_call() {
         dispatcher.calls.lock().expect("calls").len(),
         1,
         "turn 2 must not dispatch its tool call after the cap is hit"
+    );
+}
+
+struct StreamingBackend {
+    delay: Duration,
+    chunk_sent: Arc<Notify>,
+}
+
+#[async_trait]
+impl ModelBackend for StreamingBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Ok(ModelReply {
+            text: "Hello".to_string(),
+            reasoning: Some("think ".to_string()),
+            usage: None,
+        })
+    }
+
+    async fn step_streaming(
+        &self,
+        _request: ModelRequest,
+        delta: Option<DeltaSink>,
+    ) -> Result<ModelStep, CoreError> {
+        let sink = delta.expect("streaming delta sink");
+        sink(ModelDelta {
+            text: "Hel".to_string(),
+            reasoning: Some("think ".to_string()),
+        });
+        self.chunk_sent.notify_one();
+        tokio::time::sleep(self.delay).await;
+        sink(ModelDelta {
+            text: "lo".to_string(),
+            reasoning: None,
+        });
+        Ok(ModelStep {
+            text: "Hello".to_string(),
+            reasoning: Some("think ".to_string()),
+            usage: None,
+            calls: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn streaming_deltas_arrive_before_turn_completion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(StreamingBackend {
+        delay: Duration::from_millis(120),
+        chunk_sent: Arc::new(Notify::new()),
+    });
+    let engine = engine(dir.path(), backend.clone());
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let subscriber = engine.subscribe();
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(started.summary.id, "stream please".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), backend.chunk_sent.notified())
+        .await
+        .expect("chunk sent");
+    let mut subscriber = subscriber;
+    let mut delta_text = String::new();
+    let mut delta_reasoning = String::new();
+    let mut assistant_message_seen_before_completion = false;
+    let first_delta = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match subscriber.recv().await.expect("notification") {
+                EngineNotification::Delta {
+                    session_id,
+                    turn_id,
+                    text,
+                    reasoning,
+                } => {
+                    assert_eq!(session_id, started.summary.id);
+                    assert!(!turn_id.to_string().is_empty());
+                    return (text, reasoning);
+                }
+                EngineNotification::Event(update) => {
+                    if matches!(update.event.kind, SessionEventKind::AssistantMessage { .. }) {
+                        assistant_message_seen_before_completion = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("first delta timeout");
+    assert_eq!(first_delta.0, "Hel");
+    assert_eq!(first_delta.1.as_deref(), Some("think "));
+    assert!(
+        !running.is_finished(),
+        "first delta must arrive before the turn finishes"
+    );
+    delta_text.push_str(&first_delta.0);
+    delta_reasoning.push_str(first_delta.1.as_deref().unwrap_or_default());
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), subscriber.recv())
+            .await
+            .expect("notification timeout")
+            .expect("notification")
+        {
+            EngineNotification::Delta {
+                text, reasoning, ..
+            } => {
+                delta_text.push_str(&text);
+                delta_reasoning.push_str(reasoning.as_deref().unwrap_or_default());
+            }
+            EngineNotification::Event(update) => {
+                if let SessionEventKind::AssistantMessage { text, .. } = &update.event.kind {
+                    assert_eq!(text, "Hello");
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !assistant_message_seen_before_completion,
+        "assistant completion must not precede the first delta"
+    );
+    assert_eq!(delta_text, "Hello");
+    assert_eq!(delta_reasoning, "think ");
+    let outcome = running.await.expect("join").expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(outcome.assistant_text.as_deref(), Some("Hello"));
+}
+
+#[tokio::test]
+async fn non_streaming_backend_emits_no_deltas_and_one_final_message() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = ScriptedBackend::new(vec![reply("plain answer")]);
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let mut subscriber = engine.subscribe();
+    let outcome = engine
+        .submit_prompt(started.summary.id, "no stream".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    let mut deltas = 0usize;
+    let mut final_messages = 0usize;
+    while let Ok(notification) =
+        tokio::time::timeout(Duration::from_millis(120), subscriber.recv()).await
+    {
+        let notification = notification.expect("notification");
+        match notification {
+            EngineNotification::Delta { .. } => deltas += 1,
+            EngineNotification::Event(update)
+                if matches!(update.event.kind, SessionEventKind::AssistantMessage { .. }) =>
+            {
+                final_messages += 1;
+                let SessionEventKind::AssistantMessage { text, .. } = &update.event.kind else {
+                    unreachable!();
+                };
+                assert_eq!(text, "plain answer");
+            }
+            EngineNotification::EventBatch { events, .. } => {
+                for event in events {
+                    if let SessionEventKind::AssistantMessage { .. } = event.kind {
+                        final_messages += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(deltas, 0, "non-streaming backend must emit no deltas");
+    assert_eq!(
+        final_messages, 1,
+        "non-streaming backend must emit one final assistant message"
     );
 }

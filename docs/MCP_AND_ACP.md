@@ -169,6 +169,8 @@ fcode acp --protocol 2
 
 Structured notifications over ACP:
 
+- `AgentMessageChunk`: incremental assistant text with a per-turn message id as
+  provider deltas arrive; non-streaming providers emit one complete chunk;
 - `ToolCall` / `ToolCallUpdate`: name, raw input, status, `rawOutput`
   (`ok`, `output`, `duration_ms`) and `_meta`;
 - `UsageUpdate`: per-step input/output/reasoning/cached token counts in `_meta`
@@ -189,7 +191,8 @@ protocol test suite only.
 - Cancellation returns the user message id and a cancelled/idle terminal state.
 - Close releases the session; a later prompt is rejected.
 - Streamed agent text is emitted as chunks; tool execution stays inside the
-  engine.
+  engine. After any non-empty assistant chunk was streamed, the final
+  `AgentMessage` is not duplicated.
 
 ### Editor configuration
 

@@ -9,6 +9,20 @@ use super::*;
 const WRAP_UP_INSTRUCTION: &str = "The tool step budget for this turn is exhausted. Do not call any tools. Write a concise progress summary of what you found and did, the current state, and the next concrete steps so the user can continue in a new turn.";
 
 impl SessionEngine {
+    fn delta_sink(&self, session_id: SessionId, turn_id: TurnId) -> DeltaSink {
+        let engine = self.clone();
+        Arc::new(move |delta: ModelDelta| {
+            let has_reasoning = delta
+                .reasoning
+                .as_deref()
+                .is_some_and(|reasoning| !reasoning.is_empty());
+            if delta.text.is_empty() && !has_reasoning {
+                return;
+            }
+            engine.publish_delta(session_id, turn_id, delta.text, delta.reasoning);
+        })
+    }
+
     pub(super) async fn run_turn(&self, request: TurnRequest) -> Result<TurnOutcome, CoreError> {
         let TurnRequest {
             session_id,
@@ -229,11 +243,12 @@ impl SessionEngine {
             let backend = Arc::clone(&backend);
             let span_for_task = span.clone();
             let step_started = Instant::now();
+            let delta_sink = Some(self.delta_sink(session_id, turn_id));
             // Own the backend step in a task so cancellation can abort it
             // instead of leaving a stuck provider call wedged in the turn.
             let mut backend_task = tokio::spawn(
                 async move {
-                    AssertUnwindSafe(backend.step(request))
+                    AssertUnwindSafe(backend.step_streaming(request, delta_sink))
                         .catch_unwind()
                         .await
                         .unwrap_or_else(|_| {
@@ -399,9 +414,10 @@ impl SessionEngine {
             };
             let backend = Arc::clone(&backend);
             let span_for_task = span.clone();
+            let wrap_delta = Some(self.delta_sink(session_id, turn_id));
             let mut wrap_task = tokio::spawn(
                 async move {
-                    AssertUnwindSafe(backend.complete(wrap_request))
+                    AssertUnwindSafe(backend.complete_streaming(wrap_request, wrap_delta))
                         .catch_unwind()
                         .await
                         .unwrap_or_else(|_| {

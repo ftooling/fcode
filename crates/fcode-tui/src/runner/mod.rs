@@ -397,6 +397,18 @@ pub(super) fn apply_ui_event(
     active_session: &Arc<Mutex<Option<String>>>,
 ) {
     match event {
+        UiEvent::AssistantDelta {
+            session,
+            generation,
+            text,
+            reasoning,
+        } => {
+            if state.selection_generation == generation
+                && state.session.as_deref() == Some(session.as_str())
+            {
+                state.apply_assistant_delta(&text, reasoning.as_deref());
+            }
+        }
         UiEvent::Snapshot(snapshot) => {
             if snapshot.generation != state.selection_generation {
                 return;
@@ -435,6 +447,7 @@ pub(super) fn apply_ui_event(
             if state.session.as_deref() == Some(session.as_str()) {
                 state.pending = false;
                 state.local_pending = false;
+                state.streaming_provisional = false;
                 state.session_status = "idle".to_string();
                 if ok {
                     state.set_status("turn completed");
@@ -855,5 +868,49 @@ mod tests {
         let text = String::from_utf8(bytes).expect("utf8");
         assert!(text.starts_with("\x1b[?2026h"));
         assert!(text.ends_with("\x1b[?2026l"));
+    }
+
+    #[test]
+    fn assistant_delta_only_applies_to_matching_session_and_generation() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            selection_generation: 7,
+            ..Default::default()
+        };
+        let active = Arc::new(Mutex::new(Some("s1".to_string())));
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "s1".to_string(),
+                generation: 6,
+                text: "stale".to_string(),
+                reasoning: None,
+            },
+            &active,
+        );
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "other".to_string(),
+                generation: 7,
+                text: "wrong session".to_string(),
+                reasoning: None,
+            },
+            &active,
+        );
+        assert!(state.messages.is_empty());
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "s1".to_string(),
+                generation: 7,
+                text: "live".to_string(),
+                reasoning: Some("plan".to_string()),
+            },
+            &active,
+        );
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].text, "live");
+        assert_eq!(state.messages[0].reasoning.as_deref(), Some("plan"));
     }
 }

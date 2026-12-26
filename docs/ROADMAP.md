@@ -4,6 +4,16 @@ Status: v1.0.7 shipped (`8ed4ba4`); `v1.0.8` hardening PR #81 in review. The mil
 
 ---
 
+## v1.1.0: in progress
+
+- Token-level assistant streaming: OpenAI-compatible/Ollama SSE deltas flow
+  through `EngineNotification::Delta` into daemon SSE `delta` events, IPC
+  `AssistantDelta` notifications, ACP `AgentMessageChunk` updates, TUI
+  provisional bubbles, and batched Desktop rendering. Non-streaming providers
+  emit no deltas and still deliver the durable final message.
+
+---
+
 ## v1.0.7: shipped
 
 - Native OS shell sandboxing across all three platforms (ADR-0019): Linux
@@ -175,27 +185,22 @@ Status: v1.0.7 shipped (`8ed4ba4`); `v1.0.8` hardening PR #81 in review. The mil
 
 Still-future engine items:
 
-1. **Token-level streaming**
-   - incremental SSE deltas into `EngineNotification::Delta`;
-   - TUI/desktop append provisional text;
-   - durable final message replaces the provisional stream.
-
-2. **External MCP tool invocation** (shipped in v1.0.5 for stdio,
+1. **External MCP tool invocation** (shipped in v1.0.5 for stdio,
    Streamable HTTP, and SSE; schema lock verification applies to fcode's own
    MCP server, while user external servers are discovered at connect time).
 
-3. **Swarm synthesis and review**
+2. **Swarm synthesis and review**
    - orchestrator reads worker results and produces a synthesis;
    - optional patch extraction from worktrees;
    - human-approved apply/merge flow;
    - no automatic merge.
 
-4. **Durable multi-process swarm**
+3. **Durable multi-process swarm**
    - shared lock registry outside one daemon process;
    - cross-process conflict events;
    - recovery for interrupted swarm runs.
 
-5. **Harness bridge companions**
+4. **Harness bridge companions**
    - publish `agy-bridge`, `codex-bridge`, and `claude-bridge` repositories;
    - signed manifests and revocation;
    - no remote code execution without a reviewed manifest.

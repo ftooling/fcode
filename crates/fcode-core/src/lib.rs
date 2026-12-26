@@ -14,9 +14,9 @@ pub mod telemetry;
 pub mod tool;
 
 pub use backend::{
-    ALLOWED_IMAGE_MIME_TYPES, IMAGE_ONLY_PROMPT, MAX_IMAGE_BYTES, MAX_IMAGES_PER_TURN,
-    ModelBackend, ModelReply, ModelRequest, ModelRole, ModelStep, ModelToolCall, ModelTurn,
-    PromptImage, SharedBackend, validate_images,
+    ALLOWED_IMAGE_MIME_TYPES, DeltaSink, IMAGE_ONLY_PROMPT, MAX_IMAGE_BYTES, MAX_IMAGES_PER_TURN,
+    ModelBackend, ModelDelta, ModelReply, ModelRequest, ModelRole, ModelStep, ModelToolCall,
+    ModelTurn, PromptImage, SharedBackend, validate_images,
 };
 pub use engine::{
     DEFAULT_MAX_AGENT_STEPS, EVENT_BUS_CAPACITY, EngineNotification, JournalUpdate,

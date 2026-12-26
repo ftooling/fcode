@@ -500,6 +500,29 @@ test("renderMessageElement injects hover actions into the message head", () => {
   assert.match(headMarkup, /data-edit-resend="refactor this"/);
 });
 
+test("renderMessageElement marks streaming assistant bubbles", () => {
+  let streaming;
+  let settled;
+  try {
+    installGlobal("document", { createElement: (tag) => new FakeElement(tag) });
+    streaming = renderMessageElement({
+      role: "assistant",
+      text: "partial",
+      tools: [],
+      streaming: true,
+    });
+    settled = renderMessageElement({
+      role: "assistant",
+      text: "final",
+      tools: [],
+    });
+  } finally {
+    installGlobal("document", previousDocument);
+  }
+  assert.match(streaming.className, /\bmessage assistant streaming\b/);
+  assert.doesNotMatch(settled.className, /streaming/);
+});
+
 test("bindChatInteractions copies a raw message and loads edit-and-resend text", async () => {
   const container = new FakeElement("div");
   clipboardWrites.length = 0;

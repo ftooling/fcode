@@ -32,7 +32,9 @@ use serde_json::Value;
 use tokio::sync::{Notify, broadcast};
 use tracing::Instrument;
 
-use crate::backend::{ModelRequest, ModelTurn, PromptImage, SharedBackend, validate_images};
+use crate::backend::{
+    DeltaSink, ModelDelta, ModelRequest, ModelTurn, PromptImage, SharedBackend, validate_images,
+};
 use crate::error::CoreError;
 use crate::telemetry;
 use crate::tool::{ApprovalGate, ToolClaim, ToolDispatcher, ToolInvocation};
@@ -89,6 +91,17 @@ pub enum EngineNotification {
     },
     /// Session metadata changed without a new journal event.
     Status(SessionSummary),
+    /// Token-level streaming delta emitted before the final journaled event.
+    Delta {
+        /// Session producing the delta.
+        session_id: SessionId,
+        /// Turn producing the delta.
+        turn_id: TurnId,
+        /// Incremental assistant text chunk.
+        text: String,
+        /// Optional incremental reasoning chunk.
+        reasoning: Option<String>,
+    },
 }
 
 struct TurnRequest {
@@ -1099,6 +1112,25 @@ impl SessionEngine {
         });
         task.await
             .map_err(|error| CoreError::Backend(format!("turn task failed: {error}")))?
+    }
+
+    /// Publish an ephemeral token-level streaming delta to live subscribers.
+    ///
+    /// Deltas are best-effort push notifications and are never persisted to the
+    /// SQLite journal; the final `AssistantMessage` event remains authoritative.
+    pub fn publish_delta(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        text: impl Into<String>,
+        reasoning: Option<String>,
+    ) {
+        let _ = self.inner.bus.send(EngineNotification::Delta {
+            session_id,
+            turn_id,
+            text: text.into(),
+            reasoning,
+        });
     }
 
     /// Cancel the session's active turn and return its identifier.

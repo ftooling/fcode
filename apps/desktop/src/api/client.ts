@@ -4,7 +4,8 @@
 //! Typed daemon & Tauri transport client with automatic loopback HTTP fallback.
 
 import desktopPkg from "../../package.json";
-import { commands } from "../bindings";
+import { Channel } from "@tauri-apps/api/core";
+import { commands, type DaemonStreamEvent } from "../bindings";
 import type { Json } from "../lib/format";
 import type { Result } from "../state/types";
 
@@ -390,24 +391,61 @@ export async function fetchDaemonLogTail(lines = 200): Promise<string> {
   return JSON.stringify(telemetry, null, 2);
 }
 
+/** Named SSE frames emitted by the daemon session stream. */
+const NAMED_SSE_EVENTS = ["delta", "session", "lag", "error"] as const;
+
+let sseStreamCounter = 0;
+
 export function openSseStream(
   path: string,
   onEvent: (payload: Json) => void,
   onError?: () => void,
 ): () => void {
-  if (isTauri() && typeof EventSource === "undefined") {
-    return () => {};
-  }
-  const url = `${daemonBaseUrl()}${path.startsWith("/") ? path : `/${path}`}`;
-  try {
-    const source = new EventSource(url);
-    source.onmessage = (event) => {
+  if (isTauri()) {
+    // The webview CSP forbids direct daemon HTTP; stream through the typed
+    // Tauri channel bridge instead of EventSource.
+    const streamId = `sse-${Date.now()}-${++sseStreamCounter}`;
+    const channel = new Channel<DaemonStreamEvent>();
+    let closed = false;
+    channel.onmessage = (message) => {
+      if (closed) return;
       try {
-        onEvent(JSON.parse(event.data) as Json);
+        onEvent(JSON.parse(message.data) as Json);
       } catch {
         // Ignore keep-alive comments or malformed chunks.
       }
     };
+    void commands
+      .daemonStream(path, streamId, channel)
+      .then((result) => {
+        if (!closed && result.status === "error" && onError) onError();
+      })
+      .catch(() => {
+        if (!closed && onError) onError();
+      });
+    return () => {
+      if (closed) return;
+      closed = true;
+      channel.onmessage = () => {};
+      void commands.daemonStreamStop(streamId).catch(() => {});
+    };
+  }
+  const url = `${daemonBaseUrl()}${path.startsWith("/") ? path : `/${path}`}`;
+  try {
+    const source = new EventSource(url);
+    const forward = (event: Event) => {
+      const data = (event as MessageEvent).data;
+      if (typeof data !== "string" || !data.trim()) return;
+      try {
+        onEvent(JSON.parse(data) as Json);
+      } catch {
+        // Ignore keep-alive comments or malformed chunks.
+      }
+    };
+    source.onmessage = forward;
+    for (const name of NAMED_SSE_EVENTS) {
+      source.addEventListener(name, forward);
+    }
     source.onerror = () => {
       if (onError) onError();
     };

@@ -45,6 +45,22 @@ async daemonDelete(path: string) : Promise<Result<string, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async daemonStream(path: string, streamId: string, onEvent: TAURI_CHANNEL<DaemonStreamEvent>) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("daemon_stream", { path, streamId, onEvent }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async daemonStreamStop(streamId: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("daemon_stream_stop", { streamId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async workspaceInfo() : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("workspace_info") };
@@ -278,6 +294,10 @@ ptyOutput: "pty-output"
 /** user-defined types **/
 
 export type ClipboardImage = { name: string; mime_type: string; data_base64: string; width: number; height: number; size_bytes: number }
+/**
+ * One named SSE frame forwarded from the daemon session stream.
+ */
+export type DaemonStreamEvent = { event: string; data: string }
 export type PtyOutput = string
 
 /** tauri-specta globals **/

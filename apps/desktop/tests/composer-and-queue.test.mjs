@@ -323,6 +323,9 @@ const sessionActions = loadTsModule("src/state/actions-session.ts", {
     workspaceName: (path) => String(path).split(/[\\/]/).filter(Boolean).pop() ?? "",
   },
   "./store": {
+    clearStreamingDeltas: () => {},
+    flushStreamingDeltas: () => {},
+    queueAssistantDelta: () => {},
     dequeuePrompt: store.dequeuePrompt,
     enqueuePrompt: store.enqueuePrompt,
     removeQueuedPrompt: store.removeQueuedPrompt,

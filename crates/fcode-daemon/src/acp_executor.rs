@@ -464,6 +464,26 @@ impl PromptExecutor for EngineAcpExecutor {
                                 }
                             }
                             Ok(EngineNotification::Status(_)) => {}
+                            Ok(EngineNotification::Delta {
+                                session_id: delta_session,
+                                turn_id: delta_turn,
+                                text,
+                                reasoning,
+                            }) => {
+                                if delta_session == engine_session
+                                    && delta_turn == turn_id
+                                    && (!text.is_empty()
+                                        || reasoning
+                                            .as_deref()
+                                            .is_some_and(|value| !value.is_empty()))
+                                {
+                                    sink(ExecutorEvent::AssistantDelta {
+                                        turn_id: turn_id.to_string(),
+                                        text,
+                                        reasoning,
+                                    });
+                                }
+                            }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }

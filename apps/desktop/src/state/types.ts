@@ -42,6 +42,8 @@ export interface MessageView {
   pauseReason?: string;
   /** Step budget reached when a turn paused. */
   stepLimit?: number;
+  /** True while this assistant bubble is receiving live deltas. */
+  streaming?: boolean;
 }
 export interface DiffLineView {
   marker: string;
