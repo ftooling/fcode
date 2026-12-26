@@ -85,7 +85,7 @@ import {
   syncSettingsFromDaemon,
   syncWindowTitle,
 } from "./state/actions";
-import { persistLocale, rememberWorkspace, saveWorkspaces, state } from "./state/store";
+import { persistLocale, rememberWorkspace, saveWorkspaces, setStreamingRenderCallback, state } from "./state/store";
 
 async function poll(): Promise<void> {
   if (state.polling) return;
@@ -232,6 +232,7 @@ async function boot(): Promise<void> {
     showShellView,
     onDaemonConnectionChanged: () => invalidateActiveRepoConfirmations(),
   });
+  setStreamingRenderCallback(renderChat);
 
   registerPaletteActions(() => [
     { id: "new-session", title: t("chrome.newSession"), hint: "Ctrl+N", run: newDraft },

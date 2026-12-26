@@ -32,7 +32,9 @@ use serde_json::Value;
 use tokio::sync::{Notify, broadcast};
 use tracing::Instrument;
 
-use crate::backend::{ModelRequest, ModelTurn, PromptImage, SharedBackend, validate_images};
+use crate::backend::{
+    DeltaSink, ModelDelta, ModelRequest, ModelTurn, PromptImage, SharedBackend, validate_images,
+};
 use crate::error::CoreError;
 use crate::telemetry;
 use crate::tool::{ApprovalGate, ToolClaim, ToolDispatcher, ToolInvocation};

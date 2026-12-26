@@ -225,7 +225,7 @@ where
                                         protocol_version: fcode_protocol::PROTOCOL_VERSION.to_string(),
                                         daemon_version: fcode_protocol::PROTOCOL_VERSION.to_string(),
                                         capabilities: Capabilities {
-                                            streaming: false,
+                                            streaming: true,
                                             approvals: true,
                                             acp: false,
                                             mcp: false,
@@ -280,7 +280,25 @@ where
                         let frame = IpcFrame::Notification { notification: ServerNotification::SessionStatusChanged { session_id: summary.id, status: summary.status } };
                         if write_frame(&mut writer, &frame).await.is_err() { break; }
                     }
-                    Ok(EngineNotification::Delta { .. }) => {}
+                    Ok(EngineNotification::Delta {
+                        session_id,
+                        turn_id,
+                        text,
+                        ..
+                    }) => {
+                        if !text.is_empty() {
+                            let frame = IpcFrame::Notification {
+                                notification: ServerNotification::AssistantDelta {
+                                    session_id,
+                                    turn_id,
+                                    text,
+                                },
+                            };
+                            if write_frame(&mut writer, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }

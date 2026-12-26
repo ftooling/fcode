@@ -230,6 +230,30 @@ impl DaemonClient {
         .await
     }
 
+    /// Open the live session SSE stream starting after `after_seq`.
+    pub async fn open_session_stream(
+        &self,
+        session: &str,
+        after_seq: u64,
+    ) -> Result<reqwest::Response, String> {
+        let response = self
+            .http
+            .get(format!(
+                "{}/api/v1/sessions/{session}/stream?after_seq={after_seq}",
+                self.base
+            ))
+            .header("accept", "text/event-stream")
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(decode_error_message(status.as_u16(), &body));
+        }
+        Ok(response)
+    }
+
     /// Create a session.
     pub async fn create_session(
         &self,
@@ -658,6 +682,17 @@ pub struct PollSnapshot {
 pub enum UiEvent {
     /// Poller snapshot.
     Snapshot(Box<PollSnapshot>),
+    /// Live incremental assistant text from the session SSE stream.
+    AssistantDelta {
+        /// Session the delta belongs to.
+        session: String,
+        /// Selection generation that opened the stream.
+        generation: u64,
+        /// Incremental assistant text.
+        text: String,
+        /// Incremental reasoning text, when present.
+        reasoning: Option<String>,
+    },
     /// A prompt finished.
     PromptDone {
         /// Whether it completed.
@@ -717,21 +752,22 @@ pub enum UiEvent {
 /// The channel is bounded: snapshots are coalesced and, under extreme
 /// backpressure, a non-critical event is dropped rather than growing memory
 /// without bound. Terminal prompt results retry a few frames first.
-pub async fn push_event(tx: &std::sync::mpsc::SyncSender<UiEvent>, event: UiEvent) {
+pub async fn push_event(tx: &std::sync::mpsc::SyncSender<UiEvent>, event: UiEvent) -> bool {
     use std::sync::mpsc::TrySendError;
     match tx.try_send(event) {
-        Ok(()) => {}
+        Ok(()) => true,
         Err(TrySendError::Full(mut event)) => {
             for _ in 0..4 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 match tx.try_send(event) {
-                    Ok(()) => return,
+                    Ok(()) => return true,
                     Err(TrySendError::Full(returned)) => event = returned,
-                    Err(TrySendError::Disconnected(_)) => return,
+                    Err(TrySendError::Disconnected(_)) => return false,
                 }
             }
+            false
         }
-        Err(TrySendError::Disconnected(_)) => {}
+        Err(TrySendError::Disconnected(_)) => false,
     }
 }
 
@@ -745,6 +781,7 @@ pub async fn poll_loop(
     let mut last_session: Option<String> = None;
     let mut last_generation = 0u64;
     let mut last_seq = 0u64;
+    let mut stream_task: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         // Capture the selection once. Every cursor reset, event request, and
         // snapshot tag in this iteration belongs to this same session.
@@ -754,9 +791,21 @@ pub async fn poll_loop(
             .and_then(|session| session.clone());
         let selected_generation = generation.load(std::sync::atomic::Ordering::SeqCst);
         if selected != last_session || selected_generation != last_generation {
+            if let Some(task) = stream_task.take() {
+                task.abort();
+            }
             last_session = selected.clone();
             last_generation = selected_generation;
             last_seq = 0;
+            if let Some(session) = selected.clone() {
+                stream_task = Some(tokio::spawn(stream_session_deltas(
+                    client.clone(),
+                    session,
+                    selected_generation,
+                    u64::MAX,
+                    tx.clone(),
+                )));
+            }
         }
         let mut snapshot = PollSnapshot {
             generation: selected_generation,
@@ -813,6 +862,74 @@ pub async fn poll_loop(
             break;
         }
         tokio::time::sleep(Duration::from_millis(650)).await;
+    }
+}
+
+/// Follow live session SSE deltas and forward incremental assistant text.
+///
+/// Reconnects with a short backoff while the session stays selected. Durable
+/// events remain owned by the poller; this task only forwards ephemeral deltas.
+pub async fn stream_session_deltas(
+    client: DaemonClient,
+    session: String,
+    generation: u64,
+    mut after_seq: u64,
+    tx: std::sync::mpsc::SyncSender<UiEvent>,
+) {
+    loop {
+        if let Ok(mut response) = client.open_session_stream(&session, after_seq).await {
+            let mut decoder = fcode_provider::SseStreamDecoder::new();
+            while let Ok(Some(chunk)) = response.chunk().await {
+                let Ok(events) = decoder.feed(&chunk) else {
+                    break;
+                };
+                let mut disconnected = false;
+                for event in events {
+                    let Ok(payload) = serde_json::from_str::<Value>(&event.data) else {
+                        continue;
+                    };
+                    match event.event.as_deref() {
+                        Some("delta") => {
+                            if payload["session_id"].as_str() != Some(session.as_str()) {
+                                continue;
+                            }
+                            let text = payload["text"].as_str().unwrap_or("").to_string();
+                            let reasoning = payload["reasoning"]
+                                .as_str()
+                                .filter(|value| !value.is_empty())
+                                .map(str::to_string);
+                            if text.is_empty() && reasoning.is_none() {
+                                continue;
+                            }
+                            let sent = push_event(
+                                &tx,
+                                UiEvent::AssistantDelta {
+                                    session: session.clone(),
+                                    generation,
+                                    text,
+                                    reasoning,
+                                },
+                            )
+                            .await;
+                            if !sent {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                        Some("session") => {
+                            if let Some(seq) = payload["seq"].as_u64() {
+                                after_seq = after_seq.max(seq);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if disconnected {
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -1184,5 +1301,68 @@ mod v105_tests {
         );
         assert!(message.contains("python"), "{message}");
         assert!(!message.contains("model backend failed:"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn sse_delta_events_forward_to_ui_channel() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                let body = concat!(
+                    "event: delta\n",
+                    "data: {\"session_id\":\"s1\",\"turn_id\":\"t1\",\"text\":\"Hel\",\"reasoning\":\"think \"}\n\n",
+                    "event: delta\n",
+                    "data: {\"session_id\":\"s1\",\"turn_id\":\"t1\",\"text\":\"lo\",\"reasoning\":null}\n\n"
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let client = DaemonClient::new(format!("http://{addr}")).expect("client");
+        let (tx, rx) = std::sync::mpsc::sync_channel::<UiEvent>(8);
+        let task = tokio::spawn(stream_session_deltas(
+            client,
+            "s1".to_string(),
+            7,
+            u64::MAX,
+            tx,
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut deltas = Vec::new();
+        while deltas.len() < 2 && tokio::time::Instant::now() < deadline {
+            while let Ok(event) = rx.try_recv() {
+                if let UiEvent::AssistantDelta {
+                    session,
+                    generation,
+                    text,
+                    reasoning,
+                } = event
+                {
+                    assert_eq!(session, "s1");
+                    assert_eq!(generation, 7);
+                    deltas.push((text, reasoning));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        task.abort();
+        let _ = task.await;
+        server.join().expect("server thread");
+        assert_eq!(
+            deltas,
+            vec![
+                ("Hel".to_string(), Some("think ".to_string())),
+                ("lo".to_string(), None),
+            ]
+        );
     }
 }

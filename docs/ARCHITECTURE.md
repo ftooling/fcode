@@ -178,13 +178,27 @@ entry. All five wire dialects are supported: `openai_chat`, `openai_responses`,
 4. Select a credential from the provider `KeyPool` using the configured strategy
    (`round_robin`, `priority_failover`, or `least_used`) and skip keys in
    cooldown.
-5. Build a `ChatRequest` with the agent tools and `stream: true`, then encode it
-   through the route's dialect driver (`OpenAiChatDriver` or `DialectDriver` for
-   Responses, Anthropic Messages, and Gemini native).
+5. Build a `ChatRequest` with the agent tools and `stream: true` for
+   OpenAI-compatible/Ollama routes; native Responses, Anthropic Messages,
+   Gemini native, and Vertex drivers set `stream: false` and return complete
+   responses.
 6. Send through a rustls `reqwest` transport with redirects disabled.
-7. Decode JSON or merge SSE. Preserve `reasoning_content`, including
-   empty-but-present values, and assemble fragmented tool calls.
-8. Return one `ModelStep` to the engine. No tool executes in the provider layer.
+7. Decode JSON or merge SSE. When the engine supplies a delta sink,
+   OpenAI-compatible/Ollama streaming forwards each chunk's text and reasoning
+   delta through `HttpTransport::send_streaming` and `SseStreamDecoder` before
+   the merged response returns; a plain JSON fallback emits no deltas.
+   Preserve `reasoning_content`, including empty-but-present values, and
+   assemble fragmented tool calls.
+8. Return one `ModelStep` to the engine. No tool executes in the provider
+   layer, and the durable `AssistantMessage` is written only after the step
+   completes. If a retry follows an already-emitted visible delta, the turn
+   fails instead of replaying duplicate text.
+
+The engine exposes `EngineNotification::Delta` during steps and forwards
+deltas through daemon SSE (`event: delta`), IPC (`AssistantDelta`), and ACP
+(`AgentMessageChunk`). Non-streaming backends inherit the default
+`step_streaming`/`complete_streaming` methods, emit zero deltas, and degrade to
+a single final message.
 
 The OpenAI-compatible adapter tolerates `tool_calls: null`, usage-only
 `choices: []` frames, null `role`, repeated complete argument fragments, JSON
@@ -305,18 +319,23 @@ dirty worker worktree.
 - `GET /openapi.json`
 
 SSE streams subscribe before reading replay history, deduplicate by sequence,
-and emit a `lag` event if the broadcast buffer overflowed.
+emit a `lag` event if the broadcast buffer overflowed, and forward live
+assistant token deltas as named `delta` events before the durable
+`assistant_message` journal event.
 
 ### IPC
 
 UDS (Unix) or Named Pipe (Windows), newline-delimited JSON, a mandatory versioned
-hello, bounded frames, and the same engine notifications as HTTP.
+hello, bounded frames, and the same engine notifications as HTTP, including
+`AssistantDelta` notifications for live token streaming.
 
 ### Desktop bridge
 
 Tauri commands allowlist loopback `/api/v1` paths only. The webview never chooses
-a host or scheme. The PTY is a fixed shell (`powershell.exe` on Windows, `bash`
-elsewhere) launched in the selected workspace.
+a host or scheme. Live daemon SSE streams are bridged through the typed Tauri
+channel commands `daemon_stream`/`daemon_stream_stop` instead of direct webview
+HTTP, keeping the CSP IPC-only. The PTY is a fixed shell (`powershell.exe` on
+Windows, `bash` elsewhere) launched in the selected workspace.
 
 ---
 
@@ -420,8 +439,6 @@ closed instead of guessing.
 - A hosted control plane.
 - Python/LiteLLM runtime paths.
 - Silent fallback between providers.
-- Token-level streaming in the engine (structured step, tool, and usage events
-  are shipped; token-by-token deltas are not).
 
 The next milestones are in [`ROADMAP.md`](ROADMAP.md).
 

@@ -85,6 +85,32 @@ impl AppState {
             .collect();
     }
 
+    /// Append one live assistant delta to the provisional assistant message.
+    pub fn apply_assistant_delta(&mut self, text: &str, reasoning: Option<&str>) {
+        let has_reasoning = reasoning.is_some_and(|value| !value.is_empty());
+        if text.is_empty() && !has_reasoning {
+            return;
+        }
+        let append_to_last = self.streaming_provisional
+            && self
+                .messages
+                .last()
+                .is_some_and(|message| message.role == Role::Assistant);
+        if !append_to_last {
+            self.messages.push(Message::assistant());
+            self.streaming_provisional = true;
+        }
+        if let Some(last) = self.messages.last_mut() {
+            last.text.push_str(text);
+            if let Some(reasoning) = reasoning.filter(|value| !value.is_empty()) {
+                last.reasoning
+                    .get_or_insert_with(String::new)
+                    .push_str(reasoning);
+            }
+        }
+        self.follow = true;
+    }
+
     /// Apply durable session events in sequence order.
     pub fn apply_session_events(&mut self, events: &[Value]) {
         for event in events {
@@ -121,6 +147,7 @@ impl AppState {
                     }
                 }
                 Some("user_message") => {
+                    self.streaming_provisional = false;
                     self.messages.push(Message {
                         role: Role::User,
                         text: data["text"].as_str().unwrap_or("").to_string(),
@@ -153,9 +180,10 @@ impl AppState {
                     }
                     let reasoning = data["reasoning"].as_str().map(str::to_string);
                     let text = data["text"].as_str().unwrap_or("").to_string();
+                    let provisional = self.streaming_provisional;
                     if let Some(last) = self.messages.last_mut()
                         && last.role == Role::Assistant
-                        && last.text.is_empty()
+                        && (last.text.is_empty() || provisional)
                     {
                         last.text = text;
                         last.reasoning = reasoning;
@@ -172,6 +200,7 @@ impl AppState {
                             usage,
                         });
                     }
+                    self.streaming_provisional = false;
                     self.follow = true;
                 }
                 Some("tool_call_requested") => {
@@ -385,6 +414,7 @@ impl AppState {
         self.pending = false;
         self.local_pending = false;
         self.workspace_confirmed = false;
+        self.streaming_provisional = false;
         self.tokens_in = 0;
         self.tokens_out = 0;
         self.session_status = "loading".to_string();
@@ -405,6 +435,7 @@ impl AppState {
         self.pending = false;
         self.local_pending = false;
         self.workspace_confirmed = false;
+        self.streaming_provisional = false;
         self.tokens_in = 0;
         self.tokens_out = 0;
         self.title = "new session".to_string();
@@ -825,5 +856,39 @@ mod tests {
         })]);
         assert_eq!(state.title, "Renamed elsewhere");
         assert_eq!(state.sessions[0].title, "Renamed elsewhere");
+    }
+
+    #[test]
+    fn streaming_deltas_are_replaced_by_final_assistant_message() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            selection_generation: 7,
+            ..AppState::default()
+        };
+        state.apply_assistant_delta("Hel", None);
+        state.apply_assistant_delta("lo", Some("think "));
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].text, "Hello");
+        assert_eq!(state.messages[0].reasoning.as_deref(), Some("think "));
+        assert!(state.streaming_provisional);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "assistant_message",
+                "data": {
+                    "text": "Hello",
+                    "reasoning": "think ",
+                    "model": "mock/model"
+                }
+            }
+        })]);
+        assert_eq!(
+            state.messages.len(),
+            1,
+            "final message replaces provisional"
+        );
+        assert_eq!(state.messages[0].text, "Hello");
+        assert_eq!(state.messages[0].model.as_deref(), Some("mock/model"));
+        assert!(!state.streaming_provisional);
     }
 }

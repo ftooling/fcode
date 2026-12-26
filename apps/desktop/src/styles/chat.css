@@ -47,6 +47,12 @@ body.light .mascot-light-only, body.light .mascot-for-light { display: block; }
 .message.assistant .role { color: var(--green); }
 .message.error .role { color: var(--danger); }
 .message-model { color: var(--text-faint); font-family: var(--mono); font-size: 9.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.message.streaming .role::after {
+  content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 5px;
+  border-radius: 50%; background: var(--green); vertical-align: middle;
+  animation: message-streaming-pulse 1.2s ease-in-out infinite;
+}
+@keyframes message-streaming-pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
 .message-body { padding-left: 27px; color: var(--text); font-size: 12.5px; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
 .message-body p { margin: 0 0 6px; overflow-wrap: anywhere; }
 .message-body ul, .message-body ol { margin: 3px 0 7px; padding-left: 18px; }

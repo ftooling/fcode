@@ -284,6 +284,18 @@ pub struct ModelReply {
     pub usage: Option<TokenUsage>,
 }
 
+/// Incremental assistant output emitted before a model step completes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModelDelta {
+    /// Incremental assistant text.
+    pub text: String,
+    /// Incremental reasoning text.
+    pub reasoning: Option<String>,
+}
+
+/// Callback receiving incremental model output before the final step.
+pub type DeltaSink = Arc<dyn Fn(ModelDelta) + Send + Sync>;
+
 /// Async model backend.
 #[async_trait]
 pub trait ModelBackend: Send + Sync + 'static {
@@ -309,6 +321,40 @@ pub trait ModelBackend: Send + Sync + 'static {
             usage: reply.usage,
             calls: Vec::new(),
         })
+    }
+
+    /// Answer one prompt in a single step while forwarding incremental deltas.
+    ///
+    /// Backends that cannot stream degrade cleanly by ignoring the sink and
+    /// emitting only the final reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the provider fails.
+    async fn complete_streaming(
+        &self,
+        request: ModelRequest,
+        delta: Option<DeltaSink>,
+    ) -> Result<ModelReply, CoreError> {
+        let _ = delta;
+        self.complete(request).await
+    }
+
+    /// Perform one inference step while forwarding incremental deltas.
+    ///
+    /// Backends that cannot stream degrade cleanly by ignoring the sink and
+    /// emitting only the final step.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the provider fails or emits an invalid step.
+    async fn step_streaming(
+        &self,
+        request: ModelRequest,
+        delta: Option<DeltaSink>,
+    ) -> Result<ModelStep, CoreError> {
+        let _ = delta;
+        self.step(request).await
     }
 
     /// Generate a short human title for a first user prompt without touching

@@ -330,7 +330,10 @@ async fn ipc_requires_hello_and_answers_ping_and_sessions() {
             ..
         } => {
             assert_eq!(hello.protocol_version, fcode_protocol::PROTOCOL_VERSION);
-            assert!(!hello.capabilities.streaming, "no delta streaming yet");
+            assert!(
+                hello.capabilities.streaming,
+                "IPC advertises assistant delta streaming"
+            );
         }
         other => panic!("expected hello, got {other:?}"),
     }
@@ -465,6 +468,342 @@ async fn ipc_requires_hello_and_answers_ping_and_sessions() {
 
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}
+
+struct GatedStreamingBackend {
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl fcode_core::ModelBackend for GatedStreamingBackend {
+    async fn complete(
+        &self,
+        request: fcode_core::ModelRequest,
+    ) -> Result<fcode_core::ModelReply, fcode_core::CoreError> {
+        Ok(fcode_core::ModelReply {
+            text: format!("test reply: {}", request.prompt),
+            reasoning: None,
+            usage: None,
+        })
+    }
+
+    async fn step_streaming(
+        &self,
+        _request: fcode_core::ModelRequest,
+        delta: Option<fcode_core::DeltaSink>,
+    ) -> Result<fcode_core::ModelStep, fcode_core::CoreError> {
+        let sink = delta.expect("engine supplies a delta sink");
+        sink(fcode_core::ModelDelta {
+            text: "Hel".to_string(),
+            reasoning: None,
+        });
+        self.release.notified().await;
+        sink(fcode_core::ModelDelta {
+            text: "lo".to_string(),
+            reasoning: None,
+        });
+        Ok(fcode_core::ModelStep {
+            text: "Hello".to_string(),
+            reasoning: None,
+            usage: None,
+            calls: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn ipc_forwards_assistant_deltas_before_turn_completion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let release = Arc::new(tokio::sync::Notify::new());
+    let backend = Arc::new(GatedStreamingBackend {
+        release: Arc::clone(&release),
+    });
+    let engine = SessionEngine::open(dir.path().join("daemon.sqlite3"), backend).expect("engine");
+    let state = DaemonState::new(engine);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn({
+        let state = state.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            ipc::serve_connection(
+                server_io,
+                state,
+                shutdown.clone(),
+                shutdown,
+                CancellationToken::new(),
+            )
+            .await
+        }
+    });
+
+    let (reader, mut writer) = tokio::io::split(client_io);
+    let mut lines = BufReader::new(reader).lines();
+    send(
+        &mut writer,
+        IpcFrame::Request {
+            request_id: 1,
+            request: ipc::test_hello(fcode_protocol::ClientKind::Test),
+        },
+    )
+    .await;
+    let hello = read_until_response(&mut lines, 1).await;
+    match hello {
+        IpcFrame::Response {
+            response: ServerResponse::Hello(hello),
+            ..
+        } => assert!(hello.capabilities.streaming),
+        other => panic!("expected hello, got {other:?}"),
+    }
+
+    send(
+        &mut writer,
+        IpcFrame::Request {
+            request_id: 2,
+            request: ClientRequest::StartSession {
+                cwd: dir.path().display().to_string(),
+                model: "mock-provider/mock-model-fast".into(),
+                title: Some("stream".into()),
+                prompt: None,
+            },
+        },
+    )
+    .await;
+    let started = read_until_response(&mut lines, 2).await;
+    let session_id = match started {
+        IpcFrame::Response {
+            response: ServerResponse::SessionStarted { session_id, .. },
+            ..
+        } => session_id,
+        other => panic!("expected started, got {other:?}"),
+    };
+    send(
+        &mut writer,
+        IpcFrame::Request {
+            request_id: 3,
+            request: ClientRequest::SubmitPrompt {
+                session_id,
+                turn_id: fcode_protocol::TurnId::new(),
+                text: "stream prompt".into(),
+            },
+        },
+    )
+    .await;
+    let mut prompt_acked = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let first_delta = loop {
+        let frame = read(&mut lines).await;
+        match frame {
+            IpcFrame::Response {
+                request_id: 3,
+                response: ServerResponse::Ack { .. },
+            } => prompt_acked = true,
+            IpcFrame::Notification {
+                notification: fcode_protocol::ServerNotification::AssistantDelta { text, .. },
+            } => {
+                assert!(prompt_acked, "prompt must be acknowledged before deltas");
+                break text;
+            }
+            IpcFrame::Event { event }
+                if matches!(
+                    event.kind,
+                    fcode_protocol::SessionEventKind::AssistantMessage { .. }
+                ) =>
+            {
+                panic!("final assistant message arrived before the first delta");
+            }
+            _ => {}
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first delta missing"
+        );
+    };
+    assert_eq!(first_delta, "Hel");
+    assert!(
+        state
+            .engine
+            .snapshot(session_id)
+            .expect("snapshot")
+            .summary
+            .last_seq
+            > 0
+    );
+    // The backend is still blocked, so no final assistant message can exist.
+    assert!(
+        !state
+            .engine
+            .events(session_id, 0, 100)
+            .expect("events")
+            .iter()
+            .any(|event| matches!(
+                event.kind,
+                fcode_protocol::SessionEventKind::AssistantMessage { .. }
+            )),
+        "final assistant message must not be journaled before the backend returns"
+    );
+
+    release.notify_one();
+    let mut deltas = String::from("Hel");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match read(&mut lines).await {
+            IpcFrame::Notification {
+                notification: fcode_protocol::ServerNotification::AssistantDelta { text, .. },
+            } => deltas.push_str(&text),
+            IpcFrame::Event { event }
+                if matches!(
+                    event.kind,
+                    fcode_protocol::SessionEventKind::AssistantMessage { .. }
+                ) =>
+            {
+                let fcode_protocol::SessionEventKind::AssistantMessage { text, .. } = event.kind
+                else {
+                    unreachable!();
+                };
+                assert_eq!(deltas, "Hello");
+                assert_eq!(text, "Hello");
+                break;
+            }
+            _ => {}
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "final assistant message missing"
+        );
+    }
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}
+
+#[tokio::test]
+async fn http_session_stream_forwards_deltas_before_turn_completion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let release = Arc::new(tokio::sync::Notify::new());
+    let backend = Arc::new(GatedStreamingBackend {
+        release: Arc::clone(&release),
+    });
+    let engine = SessionEngine::open(dir.path().join("daemon.sqlite3"), backend).expect("engine");
+    let state = Arc::new(DaemonState::new(engine));
+    let app = http::router(Arc::clone(&state));
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "cwd": dir.path(),
+                        "model": "mock-provider/mock-model-fast",
+                        "title": "stream sse"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("create");
+    let created = body_json(created).await;
+    let session_id = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/sessions/{session_id}/stream"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("stream");
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let mut text = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = body.frame().await {
+            let frame = frame.expect("frame");
+            if let Some(data) = frame.data_ref() {
+                text.push_str(&String::from_utf8_lossy(data));
+                if text.contains("session_started") {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial replay");
+
+    let prompt = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session_id}/prompt"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"text": "stream prompt", "async": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("prompt");
+    assert_eq!(prompt.status(), StatusCode::OK);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = body.frame().await {
+            let frame = frame.expect("frame");
+            if let Some(data) = frame.data_ref() {
+                text.push_str(&String::from_utf8_lossy(data));
+                if text.contains("event: delta") && text.contains("\"text\":\"Hel\"") {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("first delta");
+    assert!(
+        !text.contains("assistant_message"),
+        "final assistant message arrived before the provider returned: {text}"
+    );
+    let parsed = session_id
+        .parse::<fcode_protocol::SessionId>()
+        .expect("session id");
+    assert!(
+        !state
+            .engine
+            .events(parsed, 0, 100)
+            .expect("events")
+            .iter()
+            .any(|event| matches!(
+                event.kind,
+                fcode_protocol::SessionEventKind::AssistantMessage { .. }
+            )),
+        "final assistant message must not be journaled before the backend returns"
+    );
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = body.frame().await {
+            let frame = frame.expect("frame");
+            if let Some(data) = frame.data_ref() {
+                text.push_str(&String::from_utf8_lossy(data));
+                if text.contains("\"type\":\"assistant_message\"") {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("final assistant message");
+    assert!(
+        text.contains("\"text\":\"lo\""),
+        "second delta missing: {text}"
+    );
+    assert!(
+        text.contains("\"text\":\"Hello\""),
+        "final assistant text missing: {text}"
+    );
 }
 
 async fn send<W: AsyncWrite + Unpin>(writer: &mut W, frame: IpcFrame) {

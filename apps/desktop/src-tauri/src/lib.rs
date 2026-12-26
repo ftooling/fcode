@@ -8,11 +8,12 @@
 //! `portable-pty` child, and custom provider config is validated before it is
 //! written to `providers.toml`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Mutex;
 
@@ -22,6 +23,7 @@ use reqwest::redirect::Policy;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use specta::Type;
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_specta::{collect_commands, collect_events, Builder};
 
@@ -73,6 +75,13 @@ fn daemon_url() -> String {
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize, Type, tauri_specta::Event)]
 struct PtyOutput(String);
+
+/// One named SSE frame forwarded from the daemon session stream.
+#[derive(Debug, Clone, serde::Serialize, Type)]
+struct DaemonStreamEvent {
+    event: String,
+    data: String,
+}
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize, Type)]
 struct ClipboardImage {
@@ -132,6 +141,10 @@ struct DesktopState {
     workspace: Mutex<PathBuf>,
     /// Per-window launch route (`cwd` / `session`) consumed by a new window.
     window_routes: Mutex<HashMap<String, String>>,
+    /// Cancellation flags for active daemon SSE bridge streams.
+    streams: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Stop requests that arrived before their stream registered.
+    stopped_streams: Mutex<HashSet<String>>,
     next_window_id: AtomicU64,
 }
 
@@ -141,6 +154,8 @@ impl Default for DesktopState {
             pty: Mutex::new(HashMap::new()),
             workspace: Mutex::new(resolve_initial_workspace()),
             window_routes: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+            stopped_streams: Mutex::new(HashSet::new()),
             next_window_id: AtomicU64::new(1),
         }
     }
@@ -524,6 +539,136 @@ async fn daemon_delete(path: String) -> Result<String, String> {
         .await
         .map_err(|error| error.to_string())?;
     response_text(response).await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn daemon_stream(
+    state: State<'_, DesktopState>,
+    path: String,
+    stream_id: String,
+    on_event: Channel<DaemonStreamEvent>,
+) -> Result<(), String> {
+    validate_path(&path)?;
+    let trimmed = stream_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed != stream_id {
+        return Err("stream_id must be 1..=128 non-padded characters".to_string());
+    }
+    {
+        let mut stopped = state
+            .stopped_streams
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if stopped.remove(&stream_id) {
+            return Ok(());
+        }
+    }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    state
+        .streams
+        .lock()
+        .map_err(|error| error.to_string())?
+        .insert(stream_id.clone(), Arc::clone(&cancelled));
+    let result = forward_daemon_stream(&path, &cancelled, &on_event).await;
+    if let Ok(mut streams) = state.streams.lock() {
+        streams.remove(&stream_id);
+    }
+    result
+}
+
+#[tauri::command]
+#[specta::specta]
+fn daemon_stream_stop(
+    state: State<'_, DesktopState>,
+    stream_id: String,
+) -> Result<(), String> {
+    let flag = state
+        .streams
+        .lock()
+        .map_err(|error| error.to_string())?
+        .remove(&stream_id);
+    if let Some(flag) = flag {
+        flag.store(true, Ordering::Relaxed);
+    } else {
+        let mut stopped = state
+            .stopped_streams
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if stopped.len() < 64 {
+            stopped.insert(stream_id);
+        }
+    }
+    Ok(())
+}
+
+async fn forward_daemon_stream(
+    path: &str,
+    cancelled: &AtomicBool,
+    on_event: &Channel<DaemonStreamEvent>,
+) -> Result<(), String> {
+    let mut response = client()?
+        .get(format!("{}{path}", daemon_url()))
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!(
+            "daemon HTTP {}: {}",
+            status.as_u16(),
+            text.chars().take(600).collect::<String>()
+        ));
+    }
+    let mut decoder = fcode_provider::SseStreamDecoder::new();
+    while !cancelled.load(Ordering::Relaxed) {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            response.chunk(),
+        )
+        .await
+        {
+            Ok(Ok(Some(chunk))) => {
+                let events = decoder.feed(&chunk).map_err(|error| error.to_string())?;
+                if !forward_stream_events(events, on_event) {
+                    break;
+                }
+            }
+            Ok(Ok(None)) => {
+                let events = decoder.finish().map_err(|error| error.to_string())?;
+                let _ = forward_stream_events(events, on_event);
+                break;
+            }
+            Ok(Err(error)) => return Err(error.to_string()),
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn forward_stream_events(
+    events: Vec<fcode_provider::SseEvent>,
+    on_event: &Channel<DaemonStreamEvent>,
+) -> bool {
+    for event in events {
+        let Some(name) = event.event else {
+            continue;
+        };
+        if !matches!(name.as_str(), "delta" | "session" | "lag" | "error") {
+            continue;
+        }
+        if on_event
+            .send(DaemonStreamEvent {
+                event: name,
+                data: event.data,
+            })
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[tauri::command]
@@ -2250,6 +2395,8 @@ fn specta_builder() -> Builder<tauri::Wry> {
             daemon_post,
             daemon_patch,
             daemon_delete,
+            daemon_stream,
+            daemon_stream_stop,
             workspace_info,
             set_workspace,
             spawn_shell,
@@ -2542,6 +2689,76 @@ mod tests {
         let parsed: WindowBoundsState =
             serde_json::from_str(&text).expect("deserialize window bounds");
         assert_eq!(parsed, saved);
+    }
+
+    #[test]
+    fn forward_stream_events_keeps_named_daemon_frames_and_stops_when_closed() {
+        let forwarded = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&forwarded);
+        let channel = Channel::new(move |body| {
+            let text = match body {
+                tauri::ipc::InvokeResponseBody::Json(text) => text,
+                tauri::ipc::InvokeResponseBody::Raw(bytes) => {
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+            };
+            sink.lock().expect("sink").push(text);
+            Ok(())
+        });
+        let events = vec![
+            fcode_provider::SseEvent {
+                event: Some("delta".to_string()),
+                id: None,
+                data: "{\"text\":\"hi\"}".to_string(),
+            },
+            fcode_provider::SseEvent {
+                event: None,
+                id: None,
+                data: "ignored".to_string(),
+            },
+            fcode_provider::SseEvent {
+                event: Some("other".to_string()),
+                id: None,
+                data: "ignored".to_string(),
+            },
+            fcode_provider::SseEvent {
+                event: Some("session".to_string()),
+                id: Some("7".to_string()),
+                data: "{\"seq\":7}".to_string(),
+            },
+        ];
+        assert!(forward_stream_events(events, &channel));
+        let captured = forwarded.lock().expect("forwarded");
+        assert_eq!(captured.len(), 2);
+        assert!(captured[0].contains("delta"));
+        assert!(captured[0].contains("hi"));
+        assert!(captured[1].contains("session"));
+        assert!(captured[1].contains("seq"));
+        drop(captured);
+
+        let closed = Channel::new(|_body| {
+            Err(tauri::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed",
+            )))
+        });
+        assert!(!forward_stream_events(
+            vec![fcode_provider::SseEvent {
+                event: Some("delta".to_string()),
+                id: None,
+                data: "{}".to_string(),
+            }],
+            &closed,
+        ));
+    }
+
+    #[test]
+    fn stream_path_validation_accepts_session_stream_only_under_api_v1() {
+        assert!(validate_path("/api/v1/sessions/s1/stream").is_ok());
+        assert!(validate_path("/api/v1/sessions/s1/stream?after_seq=0").is_ok());
+        assert!(validate_path("/stream").is_err());
+        assert!(validate_path("/api/v1/sessions/../stream").is_err());
+        assert!(validate_path("/api/v1/sessions/s1/stream?x=://").is_err());
     }
 
     #[test]

@@ -10,12 +10,12 @@ use std::sync::Arc;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v2::schema::{
     AgentCapabilities, AgentMessage, CancelSessionNotification, CloseSessionRequest,
-    CloseSessionResponse, ContentBlock, IdleStateUpdate, Implementation, InitializeRequest,
-    InitializeResponse, McpCapabilities, McpHttpCapabilities, McpServer, McpStdioCapabilities,
-    MessageId, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-    RunningStateUpdate, SessionCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
-    StateUpdate, StopReason, SystemPrompt, TextContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
-    UpdateSessionNotification, UsageUpdate, UserMessage,
+    CloseSessionResponse, ContentBlock, ContentChunk, IdleStateUpdate, Implementation,
+    InitializeRequest, InitializeResponse, McpCapabilities, McpHttpCapabilities, McpServer,
+    McpStdioCapabilities, MessageId, NewSessionRequest, NewSessionResponse, PromptRequest,
+    PromptResponse, RunningStateUpdate, SessionCapabilities, SessionSystemPromptCapabilities,
+    SessionUpdate, StateUpdate, StopReason, SystemPrompt, TextContent, ToolCallId, ToolCallStatus,
+    ToolCallUpdate, UpdateSessionNotification, UsageUpdate, UserMessage,
 };
 use agent_client_protocol::v2::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -258,6 +258,7 @@ async fn execute_turn(
         Cancelled,
         SendError(Error),
     }
+    let mut streamed_assistant = false;
     let exit = loop {
         tokio::select! {
             biased;
@@ -270,6 +271,9 @@ async fn execute_turn(
                 });
             }
             Some(event) = event_rx.recv() => {
+                if matches!(&event, ExecutorEvent::AssistantDelta { text, .. } if !text.is_empty()) {
+                    streamed_assistant = true;
+                }
                 if let Err(error) = send_v2_event(&connection, &request.session_id, event) {
                     cancel.cancel();
                     break Exit::SendError(error);
@@ -309,6 +313,9 @@ async fn execute_turn(
         }
     };
     while let Ok(event) = event_rx.try_recv() {
+        if matches!(&event, ExecutorEvent::AssistantDelta { text, .. } if !text.is_empty()) {
+            streamed_assistant = true;
+        }
         if let Err(error) = send_v2_event(&connection, &request.session_id, event) {
             let _ = send_idle(&connection, &request, None);
             let response = responder.respond_with_error(error);
@@ -322,7 +329,7 @@ async fn execute_turn(
         sessions.finish_prompt(&session_id, &cancel);
         return result;
     }
-    if !reply.text.is_empty() {
+    if !reply.text.is_empty() && !streamed_assistant {
         let agent_message_id = MessageId::new(Uuid::new_v4().to_string());
         if let Err(error) = connection.send_notification(UpdateSessionNotification::new(
             request.session_id.clone(),
@@ -360,6 +367,12 @@ fn send_v2_event(
     event: ExecutorEvent,
 ) -> Result<()> {
     let update = match event {
+        ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                ContentBlock::Text(TextContent::new(text)),
+                MessageId::new(format!("fcode-turn-{turn_id}")),
+            ))
+        }
         ExecutorEvent::ToolCallStarted {
             turn_id,
             call_id,

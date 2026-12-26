@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fcode_core::{
-    CoreError, ModelBackend, ModelReply, ModelRequest, ModelStep, ModelToolCall, ModelTurn,
-    PromptImage,
+    CoreError, DeltaSink, ModelBackend, ModelDelta, ModelReply, ModelRequest, ModelStep,
+    ModelToolCall, ModelTurn, PromptImage,
 };
 use fcode_provider::config_store::{
     ProvidersDocument, StoredProviderConfig, load_providers_from, load_secrets_env, providers_path,
@@ -67,6 +67,14 @@ pub struct SharedTransport(Arc<dyn HttpTransport>);
 impl HttpTransport for SharedTransport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, ProviderError> {
         self.0.send(request).await
+    }
+
+    async fn send_streaming(
+        &self,
+        request: HttpRequest,
+        on_chunk: &(dyn for<'a> Fn(&'a [u8]) + Send + Sync),
+    ) -> Result<HttpResponse, ProviderError> {
+        self.0.send_streaming(request, on_chunk).await
     }
 }
 
@@ -181,9 +189,8 @@ impl ReqwestTransport {
     }
 }
 
-#[async_trait]
-impl HttpTransport for ReqwestTransport {
-    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, ProviderError> {
+impl ReqwestTransport {
+    async fn open(&self, request: HttpRequest) -> Result<reqwest::Response, ProviderError> {
         let client = self.client_for_url(&request.url).await?;
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|error| ProviderError::Transport(format!("invalid method: {error}")))?;
@@ -192,18 +199,66 @@ impl HttpTransport for ReqwestTransport {
             builder = builder.header(name, value);
         }
         builder = builder.body(request.body);
-        let response = builder.send().await.map_err(transport_failure)?;
+        builder.send().await.map_err(transport_failure)
+    }
+}
+
+fn response_headers(response: &reqwest::Response) -> BTreeMap<String, String> {
+    response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_ascii_lowercase(),
+                value.to_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+async fn buffer_response_body(mut response: reqwest::Response) -> Result<Vec<u8>, ProviderError> {
+    if let Some(length) = response.content_length()
+        && length > MAX_RESPONSE_BYTES as u64
+    {
+        return Err(ProviderError::InvalidResponse(format!(
+            "response body is {length} bytes, limit is {MAX_RESPONSE_BYTES}"
+        )));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(ProviderError::InvalidResponse(format!(
+                "response body exceeds the {MAX_RESPONSE_BYTES} byte limit"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+#[async_trait]
+impl HttpTransport for ReqwestTransport {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, ProviderError> {
+        let response = self.open(request).await?;
         let status = response.status().as_u16();
-        let headers: BTreeMap<String, String> = response
-            .headers()
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_ascii_lowercase(),
-                    value.to_str().unwrap_or_default().to_string(),
-                )
-            })
-            .collect();
+        let headers = response_headers(&response);
+        let body = buffer_response_body(response).await?;
+        Ok(HttpResponse::new(status, headers, body))
+    }
+
+    async fn send_streaming(
+        &self,
+        request: HttpRequest,
+        on_chunk: &(dyn for<'a> Fn(&'a [u8]) + Send + Sync),
+    ) -> Result<HttpResponse, ProviderError> {
+        let response = self.open(request).await?;
+        let status = response.status().as_u16();
+        let headers = response_headers(&response);
+        if !(200..300).contains(&status) {
+            // Error responses stay buffered for bounded error classification.
+            let body = buffer_response_body(response).await?;
+            return Ok(HttpResponse::new(status, headers, body));
+        }
         if let Some(length) = response.content_length()
             && length > MAX_RESPONSE_BYTES as u64
         {
@@ -212,16 +267,17 @@ impl HttpTransport for ReqwestTransport {
             )));
         }
         let mut response = response;
-        let mut body = Vec::new();
+        let mut total = 0usize;
         while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
-            if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            total = total.saturating_add(chunk.len());
+            if total > MAX_RESPONSE_BYTES {
                 return Err(ProviderError::InvalidResponse(format!(
                     "response body exceeds the {MAX_RESPONSE_BYTES} byte limit"
                 )));
             }
-            body.extend_from_slice(&chunk);
+            on_chunk(&chunk);
         }
-        Ok(HttpResponse::new(status, headers, body))
+        Ok(HttpResponse::new(status, headers, Vec::new()))
     }
 }
 
@@ -785,6 +841,7 @@ impl ProviderBackend {
         tools: Vec<ToolDefinition>,
         key: Option<ApiKey>,
         max_tokens: u32,
+        delta: Option<DeltaSink>,
     ) -> Result<ChatResponse, ProviderError> {
         let policy = self
             .policy(provider)
@@ -862,7 +919,20 @@ impl ProviderBackend {
             policy,
             self.transport.clone(),
         )?;
-        driver.chat_merged(&request).await
+        if let Some(sink) = delta {
+            let on_delta = |text: &str, reasoning: Option<&str>| {
+                if text.is_empty() && reasoning.is_none() {
+                    return;
+                }
+                sink(ModelDelta {
+                    text: text.to_string(),
+                    reasoning: reasoning.map(str::to_string),
+                });
+            };
+            driver.stream_chat(&request, &on_delta).await
+        } else {
+            driver.chat_merged(&request).await
+        }
     }
 
     fn provider_wire(&self, provider: &ProviderId) -> Result<WireKind, CoreError> {
@@ -891,6 +961,7 @@ impl ProviderBackend {
         messages: Vec<ChatMessage>,
         tools: Vec<ToolDefinition>,
         max_tokens: u32,
+        delta: Option<DeltaSink>,
     ) -> Result<ChatResponse, CoreError> {
         let is_vertex = self.provider_wire(provider)? == WireKind::Vertex;
         let pool = if is_vertex {
@@ -921,6 +992,23 @@ impl ProviderBackend {
                 let (selected, key) = self.select_pool_key(provider)?;
                 (selected, Some(key))
             };
+            let emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let attempt_delta: Option<DeltaSink> = delta.as_ref().map(|sink| {
+                let sink = Arc::clone(sink);
+                let emitted = Arc::clone(&emitted);
+                let wrapped: DeltaSink = Arc::new(move |delta: ModelDelta| {
+                    let visible = !delta.text.is_empty()
+                        || delta
+                            .reasoning
+                            .as_deref()
+                            .is_some_and(|reasoning| !reasoning.is_empty());
+                    if visible {
+                        emitted.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    sink(delta);
+                });
+                wrapped
+            });
             let outcome = self
                 .infer_with_key(
                     provider,
@@ -930,6 +1018,7 @@ impl ProviderBackend {
                     tools.clone(),
                     key,
                     max_tokens,
+                    attempt_delta,
                 )
                 .await;
             drop(permit);
@@ -967,6 +1056,11 @@ impl ProviderBackend {
                     }
                     last_err = Some(provider_error(err));
                     last_meta = Some(meta);
+                    if emitted.load(std::sync::atomic::Ordering::SeqCst) {
+                        // Visible deltas already reached the client; a retry
+                        // would duplicate them, so surface the error instead.
+                        break;
+                    }
                     if !pool_retry && !extra_transient {
                         break;
                     }
@@ -1066,6 +1160,7 @@ impl ProviderBackend {
         &self,
         request: ModelRequest,
         with_tools: bool,
+        delta: Option<DeltaSink>,
     ) -> Result<ModelStep, CoreError> {
         let (provider, model, variant) = parse_model(&request.model)?;
         self.policy(&provider)?
@@ -1095,6 +1190,7 @@ impl ProviderBackend {
                 messages,
                 tools,
                 resolved_max_tokens,
+                delta,
             )
             .await?;
         let message = response.assistant_message().map_err(provider_error)?;
@@ -1128,7 +1224,7 @@ impl ProviderBackend {
 #[async_trait]
 impl ModelBackend for ProviderBackend {
     async fn complete(&self, request: ModelRequest) -> Result<ModelReply, CoreError> {
-        let step = self.step_internal(request, false).await?;
+        let step = self.step_internal(request, false, None).await?;
         if !step.calls.is_empty() {
             return Err(CoreError::Backend(
                 "provider requested tools outside the engine-owned loop".to_string(),
@@ -1142,7 +1238,33 @@ impl ModelBackend for ProviderBackend {
     }
 
     async fn step(&self, request: ModelRequest) -> Result<ModelStep, CoreError> {
-        self.step_internal(request, true).await
+        self.step_internal(request, true, None).await
+    }
+
+    async fn complete_streaming(
+        &self,
+        request: ModelRequest,
+        delta: Option<DeltaSink>,
+    ) -> Result<ModelReply, CoreError> {
+        let step = self.step_internal(request, false, delta).await?;
+        if !step.calls.is_empty() {
+            return Err(CoreError::Backend(
+                "provider requested tools outside the engine-owned loop".to_string(),
+            ));
+        }
+        Ok(ModelReply {
+            text: step.text,
+            reasoning: step.reasoning,
+            usage: step.usage,
+        })
+    }
+
+    async fn step_streaming(
+        &self,
+        request: ModelRequest,
+        delta: Option<DeltaSink>,
+    ) -> Result<ModelStep, CoreError> {
+        self.step_internal(request, true, delta).await
     }
 
     async fn generate_title(&self, model: &str, prompt: &str) -> Result<String, CoreError> {
@@ -1172,6 +1294,7 @@ impl ModelBackend for ProviderBackend {
                 messages,
                 Vec::new(),
                 max_tokens,
+                None,
             )
             .await?;
         let message = response.assistant_message().map_err(provider_error)?;
@@ -2572,5 +2695,177 @@ mod tests {
             .expect("retry succeeds");
         assert_eq!(step.text, "ok");
         assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+    }
+
+    struct DelayedStreamTransport {
+        requests: Mutex<Vec<HttpRequest>>,
+        release: tokio::sync::Notify,
+        fail_after_delta: bool,
+    }
+
+    impl DelayedStreamTransport {
+        fn new(fail_after_delta: bool) -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+                release: tokio::sync::Notify::new(),
+                fail_after_delta,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl HttpTransport for DelayedStreamTransport {
+        async fn send(&self, _request: HttpRequest) -> Result<HttpResponse, ProviderError> {
+            Err(ProviderError::Transport(
+                "send is unused by streaming transport".to_string(),
+            ))
+        }
+
+        async fn send_streaming(
+            &self,
+            request: HttpRequest,
+            on_chunk: &(dyn for<'a> Fn(&'a [u8]) + Send + Sync),
+        ) -> Result<HttpResponse, ProviderError> {
+            self.requests.lock().expect("requests").push(request);
+            on_chunk(
+                b"data: {\"id\":\"c\",\"model\":\"mock-model-fast\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\",\"reasoning_content\":\"think \"}}]}\n\n",
+            );
+            if self.fail_after_delta {
+                return Err(ProviderError::Transport(
+                    "connection reset after first delta".to_string(),
+                ));
+            }
+            self.release.notified().await;
+            on_chunk(
+                b"data: {\"id\":\"c\",\"model\":\"mock-model-fast\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            );
+            Ok(HttpResponse::new(
+                200,
+                [("content-type".to_string(), "text/event-stream".to_string())],
+                Vec::new(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_step_forwards_delayed_chunks_before_completion() {
+        let transport = Arc::new(DelayedStreamTransport::new(false));
+        let backend = ProviderBackend::new(transport.clone())
+            .with_custom_provider(
+                "mock-provider",
+                "http://127.0.0.1:9/v1",
+                "FCODE_TEST_API_KEY",
+                vec!["mock-model-fast".to_string()],
+                Vec::new(),
+            )
+            .expect("custom provider")
+            .with_key("FCODE_TEST_API_KEY", "test-key");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ModelDelta>();
+        let delta: DeltaSink = Arc::new(move |delta| {
+            let _ = tx.send(delta);
+        });
+        let task = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                backend
+                    .step_streaming(
+                        request("mock-provider/mock-model-fast", "stream"),
+                        Some(delta),
+                    )
+                    .await
+            }
+        });
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("first delta timeout")
+            .expect("first delta");
+        assert_eq!(first.text, "Hel");
+        assert_eq!(first.reasoning.as_deref(), Some("think "));
+        assert!(
+            !task.is_finished(),
+            "first delta must arrive before the step completes"
+        );
+        transport.release.notify_one();
+        let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("second delta timeout")
+            .expect("second delta");
+        assert_eq!(second.text, "lo");
+        let step = task.await.expect("join").expect("step");
+        assert_eq!(step.text, "Hello");
+        assert_eq!(step.reasoning.as_deref(), Some("think "));
+        let requests = transport.requests.lock().expect("requests");
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("body");
+        assert_eq!(body["stream"], true);
+    }
+
+    #[tokio::test]
+    async fn streaming_step_degrades_for_plain_json_gateway() {
+        let transport = MockTransport::new(vec![chat_response(json!({
+            "role": "assistant",
+            "content": "plain answer"
+        }))]);
+        let backend = ProviderBackend::new(Arc::new(transport))
+            .with_custom_provider(
+                "mock-provider",
+                "http://127.0.0.1:9/v1",
+                "FCODE_TEST_API_KEY",
+                vec!["mock-model-fast".to_string()],
+                Vec::new(),
+            )
+            .expect("custom provider")
+            .with_key("FCODE_TEST_API_KEY", "test-key");
+        let deltas = Arc::new(Mutex::new(Vec::<ModelDelta>::new()));
+        let sink: DeltaSink = {
+            let deltas = Arc::clone(&deltas);
+            Arc::new(move |delta| deltas.lock().expect("deltas").push(delta))
+        };
+        let step = backend
+            .step_streaming(
+                request("mock-provider/mock-model-fast", "plain"),
+                Some(sink),
+            )
+            .await
+            .expect("step");
+        assert_eq!(step.text, "plain answer");
+        assert!(
+            deltas.lock().expect("deltas").is_empty(),
+            "plain JSON response must not emit deltas"
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_after_visible_delta_is_not_retried() {
+        let transport = Arc::new(DelayedStreamTransport::new(true));
+        let backend = ProviderBackend::new(transport.clone())
+            .with_custom_provider(
+                "mock-provider",
+                "http://127.0.0.1:9/v1",
+                "FCODE_TEST_API_KEY",
+                vec!["mock-model-fast".to_string()],
+                Vec::new(),
+            )
+            .expect("custom provider")
+            .with_key("FCODE_TEST_API_KEY", "test-key");
+        let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink: DeltaSink = {
+            let deltas = Arc::clone(&deltas);
+            Arc::new(move |delta| {
+                deltas.lock().expect("deltas").push(delta.text);
+            })
+        };
+        let error = backend
+            .step_streaming(
+                request("mock-provider/mock-model-fast", "retry"),
+                Some(sink),
+            )
+            .await
+            .expect_err("transport failure surfaces");
+        assert!(error.to_string().contains("connection reset"), "{error}");
+        assert_eq!(transport.requests.lock().expect("requests").len(), 1);
+        assert_eq!(
+            deltas.lock().expect("deltas").as_slice(),
+            &["Hel".to_string()]
+        );
     }
 }

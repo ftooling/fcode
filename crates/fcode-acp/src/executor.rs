@@ -84,6 +84,15 @@ impl CancelToken {
 /// Structured executor event forwarded as an ACP session update.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExecutorEvent {
+    /// Incremental assistant text emitted before the turn completes.
+    AssistantDelta {
+        /// Turn identifier.
+        turn_id: String,
+        /// Incremental assistant text.
+        text: String,
+        /// Incremental reasoning text when the provider emitted one.
+        reasoning: Option<String>,
+    },
     /// The model requested one tool call.
     ToolCallStarted {
         /// Turn identifier.
