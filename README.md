@@ -80,6 +80,12 @@ fcode run "..."      # single-shot headless run
 |---|---|---|
 | ![Desktop dark](assets/demo/desktop-dark.png) | ![Desktop light](assets/demo/desktop-light.png) | ![Ratatui TUI](assets/demo/tui-welcome.png) |
 
+## Demonstration
+
+![fcode install TUI](website/public/demo/fcode-install-tui.gif "fcode TUI installation demonstration")
+![fcode attach](website/public/demo/fcode-attach.gif "fcode attach demonstration")
+![fcode swarm MCP](website/public/demo/fcode-swarm-mcp.gif "fcode swarm MCP demonstration")
+
 ## Benchmarks (`v1.0.6` evidence)
 
 Benchmark evidence was recorded on v1.0.6. Measured on GitHub-hosted standard CI runners (`ubuntu-latest` and

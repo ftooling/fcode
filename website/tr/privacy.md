@@ -6,6 +6,7 @@ Son güncelleme: 2026-12-22
 
 ## Özet
 
+- **Yerel fcode binarıları tamamen takip dışıdır; bu dokümantasyon sitesi Microsoft Clarity ile gizliliğe konfigüre edilmiş analiz kullanır.**
 - Telemetri **isteğe bağlıdır** ve varsayılan olarak devre dışıdır.
 - **Oturum yeniden oynatma yok**, istem toplama yok, kaynak kodu toplama yok ve kişisel profil veya e-posta kimliği belirleme yoktur.
 - İsteğe bağlı anonim tanılamalar, **IP anonimleştirmesi** (`$ip: null`), `$geoip_disable: true`, `$process_person_profile: false` ve kararlı bir sözde anonim kurulum tanımlayıcısı (host adı ve yapılandırma yolunun 24 onaltılık karaktere kısaltılmış tek yönlü SHA-256'sı) ile `eu.i.posthog.com` adresindeki **EU Cloud** üzerinde işlenir.

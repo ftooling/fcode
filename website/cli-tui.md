@@ -1,5 +1,9 @@
 # CLI & TUI
 
+![fcode install TUI](/demo/fcode-install-tui.gif "fcode TUI installation demonstration")
+![fcode attach](/demo/fcode-attach.gif "fcode attach demonstration")
+![fcode swarm MCP](/demo/fcode-swarm-mcp.gif "fcode swarm MCP demonstration")
+
 `fcode` is one binary: it starts the TUI, runs headless turns, orchestrates swarms,
 and manages the daemon. The TUI (`fcode-tui`) is a Ratatui client that speaks HTTP
 and SSE to the daemon: it never owns a second history.

@@ -6,6 +6,7 @@ Last updated: 2026-12-22
 
 ## Summary
 
+- **Local fcode binaries are 100% tracker-free; this documentation website uses privacy-configured Microsoft Clarity analytics.**
 - Telemetry is **opt-in** and disabled by default.
 - There is **no session replay**, no prompt collection, no source-code collection, and no personal profile or email identification.
 - Optional anonymous diagnostics are processed in the **EU Cloud** at `eu.i.posthog.com` with **IP anonymization** (`$ip: null`), `$geoip_disable: true`, `$process_person_profile: false`, and a stable pseudonymous installation identifier (a one-way SHA-256 of the host name and config path, truncated to 24 hex characters).
