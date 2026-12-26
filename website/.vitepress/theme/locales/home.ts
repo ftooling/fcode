@@ -118,7 +118,7 @@ export const INSTALL_COMMANDS = {
 export const HOME_COPY: Record<Locale, HomeCopy> = {
   en: {
     hero: {
-      kicker: 'FCODE / v1.0.6 STABLE / NATIVE RUST',
+      kicker: 'FCODE / v1.0.7 STABLE / NATIVE RUST',
       titleLead: 'One daemon.',
       titleAccent: 'Every surface.',
       lead: 'One event-sourced daemon behind a Ratatui terminal, a Tauri v2 desktop app, a CLI, MCP, ACP, and built-in /swarm. Human intent in, verified software change out.',
@@ -165,9 +165,9 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       },
     ],
     release: {
-      kicker: '03 / SHIPPED IN v1.0.6',
+      kicker: '03 / SHIPPED IN v1.0.7',
       title: 'Vertical substrate, notes, detached turns, locks.',
-      lead: 'Every item below is implemented and tested in the v1.0.6 tree. Historical release notes stay in the changelog and releases feed.',
+      lead: 'Every item below is implemented and tested in the v1.0.7 tree. Historical release notes stay in the changelog and releases feed.',
     },
     releaseItems: [
       {
@@ -197,7 +197,7 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
     ],
     install: {
       kicker: '04 / INSTALL',
-      title: 'Install v1.0.6 and verify SHA256SUMS.txt.',
+      title: 'Install v1.0.7 and verify SHA256SUMS.txt.',
       lead: 'Release installers, archives, checksums, and the Windows NSIS desktop bundle are published on GitHub Releases.',
       openRelease: 'Open release',
       copy: 'Copy',
@@ -302,7 +302,7 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
   },
   tr: {
     hero: {
-      kicker: 'FCODE / v1.0.6 KARARLI / YEREL RUST',
+      kicker: 'FCODE / v1.0.7 KARARLI / YEREL RUST',
       titleLead: 'Tek daemon.',
       titleAccent: 'Her yüzey.',
       lead: 'fcode, yerel Rust ile yazılmış tek daemon mimarili bir kodlama ajanıdır. Ratatui terminali, Tauri v2 masaüstü uygulaması, CLI, MCP, ACP ve yerleşik /swarm aynı olay kaynaklı çekirdek üzerinde çalışır.',
@@ -349,9 +349,9 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       },
     ],
     release: {
-      kicker: '03 / v1.0.6 İLE GELENLER',
+      kicker: '03 / v1.0.7 İLE GELENLER',
       title: 'Dikey altyapı, notlar, arka plan turları, kilitler.',
-      lead: 'Aşağıdaki her madde v1.0.6 ağacında uygulanmış ve test edilmiştir. Geçmiş sürüm notları değişiklik günlüğünde ve sürüm akışında kalır.',
+      lead: 'Aşağıdaki her madde v1.0.7 ağacında uygulanmış ve test edilmiştir. Geçmiş sürüm notları değişiklik günlüğünde ve sürüm akışında kalır.',
     },
     releaseItems: [
       {
@@ -381,7 +381,7 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
     ],
     install: {
       kicker: '04 / KURULUM',
-      title: 'v1.0.6 sürümünü kurun ve SHA256SUMS.txt dosyasını doğrulayın.',
+      title: 'v1.0.7 sürümünü kurun ve SHA256SUMS.txt dosyasını doğrulayın.',
       lead: 'Sürüm kurulum dosyaları, arşivler, sağlama toplamları ve Windows NSIS masaüstü paketi GitHub Sürümler sayfasında yayımlanır.',
       openRelease: 'Sürümü aç',
       copy: 'Kopyala',

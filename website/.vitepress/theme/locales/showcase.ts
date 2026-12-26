@@ -81,7 +81,7 @@ export const SHOWCASE_COPY: Record<Locale, ShowcaseCopy> = {
         label: 'fcode',
         product: 'fcode',
         role: 'Native Rust coding agent',
-        status: 'Stable · v1.0.6',
+        status: 'Stable · v1.0.7',
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         title: 'fcode / cli + journal',
@@ -91,7 +91,7 @@ export const SHOWCASE_COPY: Record<Locale, ShowcaseCopy> = {
         steps: [
           {
             command: 'fcode --version',
-            output: ['fcode 1.0.6'],
+            output: ['fcode 1.0.7'],
             note: 'Static Rust binary shipped for Linux, macOS, and Windows.',
           },
           {
@@ -271,7 +271,7 @@ export const SHOWCASE_COPY: Record<Locale, ShowcaseCopy> = {
         label: 'fcode',
         product: 'fcode',
         role: 'Yerel Rust kodlama ajanı',
-        status: 'Kararlı sürüm · v1.0.6',
+        status: 'Kararlı sürüm · v1.0.7',
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         title: 'fcode / cli + günlük',
@@ -281,7 +281,7 @@ export const SHOWCASE_COPY: Record<Locale, ShowcaseCopy> = {
         steps: [
           {
             command: 'fcode --version',
-            output: ['fcode 1.0.6'],
+            output: ['fcode 1.0.7'],
             note: 'Linux, macOS ve Windows için yayınlanan statik Rust ikilisi.',
           },
           {

@@ -1,6 +1,6 @@
 # Open Standards
 
-Status: v1.0.6. fcode speaks protocols it does not own. This page records what
+Status: v1.0.7. fcode speaks protocols it does not own. This page records what
 is actually pinned in the tree: crate versions come from `Cargo.lock`, protocol
 versions from the negotiation code: so you can check the claim against the
 source.
@@ -20,7 +20,7 @@ The v1.0.6 run is recorded in `benchmarks/results.json` and
 
 ## Protocol surfaces
 
-| Protocol | Version in v1.0.6 | Entry point |
+| Protocol | Version in v1.0.7 | Entry point |
 |---|---|---|
 | **MCP** (Model Context Protocol) | negotiated by `rmcp` 3.14.0; supports `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28` | `fcode mcp serve`, `fcode mcp <COMMAND>` |
 | **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.9.0; `--protocol 1` and `--protocol 2` | `fcode acp --protocol 1\|2` |
@@ -53,7 +53,7 @@ What the server exposes:
 - The stdio transport writes protocol frames only: no log noise on stdout.
 
 ::: warning Server and validated client
-v1.0.6 ships the MCP **server** over stdio and a real external MCP **client**
+v1.0.7 ships the MCP **server** over stdio and a real external MCP **client**
 with stdio, Streamable HTTP, and SSE transports. Sessions connect static
 `mcp.json` servers plus host-injected per-session `mcp_servers`; tools are
 namespaced `mcp__<server>__<tool>`. Stdio servers require `trust_mcp=true` or
