@@ -2,6 +2,14 @@
   "schema_version": 1,
   "releases": [
     {
+      "tag": "v1.0.9",
+      "version": "1.0.9",
+      "name": "fcode v1.0.9",
+      "published_at": "2026-12-26T00:00:00Z",
+      "url": "https://github.com/ftooling/fcode/releases/tag/v1.0.9",
+      "notes": "### UX & Parity\n\n* chore(release): prepare v1.0.9 release candidate by @furkankoykiran in https://github.com/ftooling/fcode/pull/85\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.8...v1.0.9"
+    },
+    {
       "tag": "v1.0.6",
       "version": "1.0.6",
       "name": "fcode v1.0.6",
