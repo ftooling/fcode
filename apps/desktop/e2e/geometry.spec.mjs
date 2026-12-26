@@ -202,7 +202,8 @@ test("composer supports slash, mention, permission, theme, and working scanner",
   await expect(page.locator("#permission-pill")).toHaveText(initial ?? "");
   await page.click("#mode-menu [data-mode-option='plan']");
   await expect(page.locator("#mode-menu")).toBeHidden();
-  await expect(page.locator("#permission-pill")).toHaveText("plan");
+  await expect(page.locator("#permission-pill")).toHaveText("Plan");
+  await expect(page.locator("#permission-pill")).toHaveAttribute("data-mode", "plan");
   await page.click("#theme-toggle");
   await expect(page.locator("body")).toHaveClass(/light/);
   await page.click("#stop-button");

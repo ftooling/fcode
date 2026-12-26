@@ -1,6 +1,6 @@
 # Swarm Orkestrasyonu
 
-Durum: v1.0.7. Tek bir ajan döngüsü tek bir iş parçacığını iyi yönetir. Daha büyük görevler ayrıştırma, bağımsız bir eleştirmen ve paralel keşif gerektirir; fcode bunları yerleşik `/swarm` olarak sunar: istem hileleri değil, birinci sınıf motor oturumları.
+Durum: v1.0.8. Tek bir ajan döngüsü tek bir iş parçacığını iyi yönetir. Daha büyük görevler ayrıştırma, bağımsız bir eleştirmen ve paralel keşif gerektirir; fcode bunları yerleşik `/swarm` olarak sunar: istem hileleri değil, birinci sınıf motor oturumları.
 
 Her çalışanın journal'a kaydedilmiş kendi oturumu vardır, her araç çağrısı motorun write-ahead claim ve kurtarma semantiğini korur ve her yaşam döngüsü olayı kalıcıdır ve TUI ile masaüstü tarafından yeniden oynatılabilir.
 

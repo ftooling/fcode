@@ -6,8 +6,11 @@
 //! Both tools are SSRF guarded: HTTPS only, credentials rejected, metadata
 //! names rejected, DNS answers checked with [`fcode_mcp::is_blocked_ip`] before
 //! the connection, and the validated address pinned into the HTTP client so a
-//! second DNS answer cannot redirect the socket. Redirects are disabled.
+//! second DNS answer cannot redirect the socket. Redirects are followed
+//! manually up to [`MAX_REDIRECTS`] hops, re-validating scheme, host, SSRF
+//! rules, DNS pinning, and cycle detection on every hop.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -54,6 +57,42 @@ fn resolve_redirect_target(base: &Url, location: &str) -> Result<Url, String> {
         .join(location.trim())
         .map_err(|error| format!("invalid redirect target `{location}`: {error}"))?;
     validate_url(joined.as_str())
+}
+
+fn redirect_key(url: &Url) -> String {
+    let mut normalized = url.clone();
+    normalized.set_fragment(None);
+    normalized.to_string()
+}
+
+fn next_redirect_url(
+    current_url: &Url,
+    status: reqwest::StatusCode,
+    location: Option<&str>,
+    redirects: usize,
+    raw_url: &str,
+    visited: &mut HashSet<String>,
+) -> Result<Url, String> {
+    if redirects >= MAX_REDIRECTS {
+        return Err(format!(
+            "too many redirects (>{MAX_REDIRECTS}) while fetching {raw_url} (last: {current_url})"
+        ));
+    }
+    let host = current_url
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']']);
+    let location = location.ok_or_else(|| {
+        format!(
+            "redirect HTTP {} from {host} missing Location header",
+            status.as_u16()
+        )
+    })?;
+    let next_url = resolve_redirect_target(current_url, location)?;
+    if !visited.insert(redirect_key(&next_url)) {
+        return Err(format!("redirect loop detected at {next_url}"));
+    }
+    Ok(next_url)
 }
 
 fn decode_body_with_charset(body: &[u8], content_type: &str) -> String {
@@ -127,6 +166,8 @@ async fn resolve_pinned(url: &Url) -> Result<SocketAddr, String> {
 /// redirect limit/loop, HTTP failure, timeout, or a body over the limit.
 pub async fn fetch(raw_url: &str, accept: &str) -> Result<Fetched, String> {
     let mut current_url = validate_url(raw_url)?;
+    let mut visited = HashSet::new();
+    visited.insert(redirect_key(&current_url));
     let mut redirects = 0usize;
 
     let (final_url, response, host) = loop {
@@ -179,26 +220,18 @@ pub async fn fetch(raw_url: &str, accept: &str) -> Result<Fetched, String> {
         };
 
         if response.status().is_redirection() {
-            if redirects >= MAX_REDIRECTS {
-                return Err(format!(
-                    "too many redirects (>{MAX_REDIRECTS}) while fetching {raw_url} (last: {current_url})"
-                ));
-            }
             let location = response
                 .headers()
                 .get("location")
-                .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| {
-                    format!(
-                        "redirect HTTP {} from {host} missing Location header",
-                        response.status().as_u16()
-                    )
-                })?;
-            let next_url = resolve_redirect_target(&current_url, location)?;
-            if next_url == current_url {
-                return Err(format!("redirect loop detected at {current_url}"));
-            }
-            current_url = next_url;
+                .and_then(|value| value.to_str().ok());
+            current_url = next_redirect_url(
+                &current_url,
+                response.status(),
+                location,
+                redirects,
+                raw_url,
+                &mut visited,
+            )?;
             redirects += 1;
             continue;
         }
@@ -571,5 +604,76 @@ mod tests {
         assert!(err.contains("bot protection"), "{err}");
         let err404 = format_http_error(reqwest::StatusCode::NOT_FOUND, "example.com", &url);
         assert!(err404.contains("not found"), "{err404}");
+        let err429 = format_http_error(reqwest::StatusCode::TOO_MANY_REQUESTS, "example.com", &url);
+        assert!(err429.contains("rate limited"), "{err429}");
+        let err502 = format_http_error(reqwest::StatusCode::BAD_GATEWAY, "example.com", &url);
+        assert!(err502.contains("upstream server error"), "{err502}");
+    }
+
+    #[test]
+    fn redirect_guard_catches_multi_hop_cycles_hop_limits_and_missing_location() {
+        let a = Url::parse("https://example.com/a").unwrap();
+        let mut visited = HashSet::from([redirect_key(&a)]);
+        let frag_err = next_redirect_url(
+            &a,
+            reqwest::StatusCode::FOUND,
+            Some("/a#section"),
+            0,
+            a.as_str(),
+            &mut visited,
+        )
+        .expect_err("fragment-only redirect must be rejected as cycle");
+        assert!(frag_err.contains("redirect loop"), "{frag_err}");
+        let b = next_redirect_url(
+            &a,
+            reqwest::StatusCode::MOVED_PERMANENTLY,
+            Some("/b"),
+            0,
+            a.as_str(),
+            &mut visited,
+        )
+        .expect("hop 1 allowed");
+        assert_eq!(b.as_str(), "https://example.com/b");
+        let loop_err = next_redirect_url(
+            &b,
+            reqwest::StatusCode::FOUND,
+            Some("/a"),
+            1,
+            a.as_str(),
+            &mut visited,
+        )
+        .expect_err("A->B->A cycle must be rejected");
+        assert!(loop_err.contains("redirect loop"), "{loop_err}");
+
+        let hop_err = next_redirect_url(
+            &b,
+            reqwest::StatusCode::FOUND,
+            Some("/c"),
+            MAX_REDIRECTS,
+            a.as_str(),
+            &mut visited,
+        )
+        .expect_err(">MAX_REDIRECTS must be rejected");
+        assert!(hop_err.contains("too many redirects"), "{hop_err}");
+
+        let missing_err = next_redirect_url(
+            &b,
+            reqwest::StatusCode::FOUND,
+            None,
+            0,
+            a.as_str(),
+            &mut visited,
+        )
+        .expect_err("missing Location must fail");
+        assert!(missing_err.contains("missing Location"), "{missing_err}");
+
+        assert!(is_transient_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_transient_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(is_transient_status(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ));
+        assert!(is_transient_status(reqwest::StatusCode::GATEWAY_TIMEOUT));
+        assert!(!is_transient_status(reqwest::StatusCode::NOT_FOUND));
+        assert!(!is_transient_status(reqwest::StatusCode::FORBIDDEN));
     }
 }

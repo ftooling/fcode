@@ -316,7 +316,9 @@ test("provider wizard, updater, release notes, and bug-report dialogs have zero 
   const notesModal = page.locator(".release-notes-modal .onboarding-card");
   await expect(notesModal).toBeVisible();
   await expect(notesModal.locator(".markdown-body h2").first()).toBeVisible();
-  await page.waitForTimeout(260);
+  await expect
+    .poll(() => notesModal.evaluate((el) => Number(getComputedStyle(el).opacity)))
+    .toBe(1);
   await auditScope(page, ".release-notes-modal .onboarding-card", "release notes modal");
   await notesModal.locator("[data-release-notes-close]").click();
 
@@ -324,7 +326,9 @@ test("provider wizard, updater, release notes, and bug-report dialogs have zero 
   const updater = page.locator(".updater-modal .onboarding-card");
   await expect(updater).toBeVisible();
   await expect(updater.locator("[data-updater-card]")).toBeVisible();
-  await page.waitForTimeout(260);
+  await expect
+    .poll(() => updater.evaluate((el) => Number(getComputedStyle(el).opacity)))
+    .toBe(1);
   await auditScope(page, ".updater-modal .onboarding-card", "updater modal");
   await updater.locator("[data-updater-close]").click();
 });

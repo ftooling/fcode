@@ -3216,4 +3216,71 @@ mod phase4_tests {
             .collect();
         assert_eq!(names, ["alpha", "beta"]);
     }
+
+    #[tokio::test]
+    async fn pinned_env_id_survives_concurrent_session_environment_swap() {
+        // Bind session to `ssh:env-a`, then swap the live registry to `local`
+        // (DEFAULT_ENVIRONMENT_ID) before calling `run_command` and
+        // `project_diagnostics` with the pinned `env_id = "ssh:env-a"`.
+        // Neither helper may re-read `self.environment_for(session)` and fall
+        // back to local execution.
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='pin'\nversion='0.1.0'\n",
+        )
+        .expect("cargo toml");
+        let envs = Arc::new(EnvironmentRegistry::new());
+        let session = SessionId::new();
+        envs.bind_session(session, "ssh:env-a");
+
+        let dispatcher = WorkspaceDispatcher::new().with_environments(Arc::clone(&envs));
+        let pinned_env = dispatcher.environment_for(session);
+        assert_eq!(pinned_env, "ssh:env-a");
+
+        // Concurrent swap to env-b (local) after dispatch entry captured env_id.
+        envs.bind_session(session, DEFAULT_ENVIRONMENT_ID);
+        assert_eq!(dispatcher.environment_for(session), DEFAULT_ENVIRONMENT_ID);
+
+        let policy = dispatcher.policy(root.path()).expect("policy");
+        let run_err = dispatcher
+            .run_command(
+                &policy,
+                &serde_json::json!({"program": "echo", "args": ["hi"]}),
+                &pinned_env,
+                root.path(),
+                false,
+                Some("auto-edit"),
+            )
+            .await
+            .expect_err("pinned remote env must not execute locally");
+        assert!(
+            run_err.to_string().contains("env-a")
+                || run_err.to_string().contains("environment")
+                || run_err.to_string().contains("remote")
+                || run_err.to_string().contains("ssh"),
+            "unexpected error for pinned remote env: {run_err}"
+        );
+
+        let diag_err = dispatcher
+            .project_diagnostics(
+                &policy,
+                &serde_json::json!({"kind": "auto"}),
+                &pinned_env,
+                root.path(),
+                false,
+                Some("auto-edit"),
+            )
+            .await
+            .expect_err(
+                "project_diagnostics must keep pinned remote env across scan + run_command",
+            );
+        assert!(
+            diag_err.to_string().contains("env-a")
+                || diag_err.to_string().contains("environment")
+                || diag_err.to_string().contains("remote")
+                || diag_err.to_string().contains("ssh"),
+            "unexpected diagnostics error for pinned remote env: {diag_err}"
+        );
+    }
 }

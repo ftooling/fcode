@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use fcode_mcp::{ExternalMcpTool, McpClient, McpServerConfig};
+use fcode_mcp::{ExternalMcpTool, McpClient, McpClientError, McpServerConfig};
 use fcode_protocol::SessionId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,6 +45,7 @@ struct ServerEntry {
     ephemeral: bool,
     client: Mutex<McpClient>,
     tools: Vec<NamespacedTool>,
+    reconnect_error: std::sync::RwLock<Option<String>>,
 }
 
 #[derive(Default)]
@@ -187,6 +188,7 @@ impl McpSessionRegistry {
                 ephemeral: fail_fast,
                 client: Mutex::new(client),
                 tools,
+                reconnect_error: std::sync::RwLock::new(None),
             });
             cleanup.entries.push(Arc::clone(&entry));
             newly_connected.push(entry);
@@ -203,7 +205,21 @@ impl McpSessionRegistry {
                     entry.failed_servers.remove(name);
                 }
                 for (name, reason) in failed {
-                    entry.failed_servers.insert(name, reason);
+                    // Keep one authoritative status per server name: if an
+                    // active connection already exists for `name`, record the
+                    // replacement failure on that entry instead of emitting
+                    // duplicate connected+error rows in session_view().
+                    if let Some(existing) = entry
+                        .servers
+                        .iter()
+                        .find(|existing| existing.config.name == name)
+                    {
+                        if let Ok(mut err_slot) = existing.reconnect_error.write() {
+                            *err_slot = Some(reason);
+                        }
+                    } else {
+                        entry.failed_servers.insert(name, reason);
+                    }
                 }
                 for new_entry in newly_connected {
                     if let Some(index) = entry
@@ -276,7 +292,10 @@ impl McpSessionRegistry {
                     true
                 }
             });
-            if entry.servers.is_empty() {
+            for name in names {
+                entry.failed_servers.remove(name);
+            }
+            if entry.servers.is_empty() && entry.failed_servers.is_empty() {
                 sessions.remove(&session_id);
             }
             removed
@@ -401,47 +420,98 @@ impl McpSessionRegistry {
         let mut client = server.client.lock().await;
         let first_err = match client.call_tool(&original, arguments.clone()).await {
             Ok(output) => return Ok(output),
-            Err(error) => error.to_string(),
+            Err(error) => error,
         };
-        let should_reconnect = {
-            let lower = first_err.to_ascii_lowercase();
-            lower.contains("closed")
-                || lower.contains("broken pipe")
-                || lower.contains("disconnected")
-                || lower.contains("eof")
-                || lower.contains("connection reset")
-                || lower.contains("transport")
-        };
-        if !should_reconnect {
+        let is_transport_failure = matches!(
+            first_err,
+            McpClientError::Transport(_) | McpClientError::SessionExpired
+        );
+        if !is_transport_failure {
             return Err(format!(
                 "MCP server `{}` tool `{original}`: {first_err}",
+                server.config.name
+            ));
+        }
+        // Only reconnect if this exact ServerEntry is still attached to the
+        // session (never reopen a server torn down concurrently).
+        let still_attached = {
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sessions.get(&session_id).is_some_and(|entry| {
+                entry
+                    .servers
+                    .iter()
+                    .any(|current| Arc::ptr_eq(current, &server))
+            })
+        };
+        if !still_attached {
+            return Err(format!(
+                "MCP server `{}` tool `{original}`: {first_err} (server detached during call)",
                 server.config.name
             ));
         }
         tracing::warn!(
             server = server.config.name.as_str(),
             tool = original.as_str(),
-            error = first_err.as_str(),
-            "MCP transport dropped; attempting single reconnect"
+            error = %first_err,
+            "MCP transport dropped; reconnecting for subsequent calls without replaying"
         );
+        // Never replay an in-flight tool invocation automatically after a
+        // transport drop: external tools may have side effects and the server
+        // may have executed the call before disconnecting.
         match McpClient::connect(server.config.clone()).await {
             Ok(fresh) => {
+                // Close the stale client BEFORE checking ownership & swapping
+                // atomically under the registry read lock (no await inside the
+                // lock!) so a concurrent disconnect during close() can never
+                // install `fresh` into a detached ServerEntry.
                 client.close().await;
-                *client = fresh;
-                client
-                    .call_tool(&original, arguments)
-                    .await
-                    .map_err(|error| {
-                        format!(
-                            "MCP server `{}` tool `{original}` (after reconnect): {error}",
-                            server.config.name
-                        )
-                    })
+                let installed = {
+                    let sessions = self
+                        .sessions
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let still_live = sessions.get(&session_id).is_some_and(|entry| {
+                        entry
+                            .servers
+                            .iter()
+                            .any(|current| Arc::ptr_eq(current, &server))
+                    });
+                    if still_live {
+                        *client = fresh;
+                        if let Ok(mut err_slot) = server.reconnect_error.write() {
+                            *err_slot = None;
+                        }
+                        None
+                    } else {
+                        Some(fresh)
+                    }
+                };
+                if let Some(mut rejected) = installed {
+                    rejected.close().await;
+                    Err(format!(
+                        "MCP server `{}` tool `{original}`: {first_err} (server detached before reconnect completed)",
+                        server.config.name
+                    ))
+                } else {
+                    Err(format!(
+                        "MCP server `{}` tool `{original}` failed due to transport drop ({first_err}). Execution result is unknown and was NOT replayed; server reconnected for the next call.",
+                        server.config.name
+                    ))
+                }
             }
-            Err(connect_error) => Err(format!(
-                "MCP server `{}` tool `{original}`: {first_err} (reconnect failed: {connect_error})",
-                server.config.name
-            )),
+            Err(connect_error) => {
+                let message = format!("{first_err} (reconnect failed: {connect_error})");
+                if let Ok(mut err_slot) = server.reconnect_error.write() {
+                    *err_slot = Some(message.clone());
+                }
+                Err(format!(
+                    "MCP server `{}` tool `{original}`: {message}",
+                    server.config.name
+                ))
+            }
         }
     }
 
@@ -462,14 +532,27 @@ impl McpSessionRegistry {
                 .map(|tool| tool.original.as_str())
                 .collect();
             tool_count += server.tools.len();
-            servers.push(json!({
+            let reconnect_error = server
+                .reconnect_error
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone());
+            let (status, error_field) = match reconnect_error {
+                Some(reason) => ("error", json!(reason)),
+                None => ("connected", Value::Null),
+            };
+            let mut row = json!({
                 "name": server.config.name,
                 "transport": server.config.transport,
                 "trusted": server.trusted.load(Ordering::SeqCst),
-                "status": "connected",
+                "status": status,
                 "tools": names,
                 "namespaced_tools": server.tools.iter().map(|tool| tool.namespaced.clone()).collect::<Vec<_>>(),
-            }));
+            });
+            if !error_field.is_null() {
+                row["error"] = error_field;
+            }
+            servers.push(row);
         }
         for (name, error) in &entry.failed_servers {
             servers.push(json!({
@@ -783,5 +866,61 @@ mod tests {
                 .as_str()
                 .is_some_and(|text| !text.is_empty())
         );
+    }
+
+    #[tokio::test]
+    async fn disconnect_server_names_clears_failed_servers_and_keeps_unrelated_failures() {
+        let registry = McpSessionRegistry::new();
+        let session = SessionId::new();
+        let bad_a = McpServerConfig {
+            name: "offline-a".to_string(),
+            transport: "streamable_http".to_string(),
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            url: Some("http://127.0.0.1:1/a".to_string()),
+            headers: BTreeMap::new(),
+            bearer_token: None,
+            timeout_ms: Some(1500),
+            trusted: Some(false),
+            enabled: true,
+        };
+        let mut bad_b = bad_a.clone();
+        bad_b.name = "offline-b".to_string();
+        bad_b.url = Some("http://127.0.0.1:1/b".to_string());
+        registry
+            .connect_servers(session, &[bad_a, bad_b], false, false)
+            .await
+            .expect("static failures recorded");
+        assert_eq!(registry.session_view(session).unwrap().servers.len(), 2);
+
+        registry
+            .disconnect_server_names(session, &["offline-a".to_string()])
+            .await;
+        let view = registry.session_view(session).expect("offline-b stays");
+        assert_eq!(view.servers.len(), 1);
+        assert_eq!(view.servers[0]["name"], "offline-b");
+
+        registry
+            .disconnect_server_names(session, &["offline-b".to_string()])
+            .await;
+        assert!(registry.session_view(session).is_none());
+    }
+
+    #[test]
+    fn transport_error_variant_check_excludes_protocol_text() {
+        assert!(!matches!(
+            McpClientError::Protocol("file is closed".to_string()),
+            McpClientError::Transport(_) | McpClientError::SessionExpired
+        ));
+        assert!(matches!(
+            McpClientError::Transport("broken pipe".to_string()),
+            McpClientError::Transport(_) | McpClientError::SessionExpired
+        ));
+        assert!(matches!(
+            McpClientError::SessionExpired,
+            McpClientError::Transport(_) | McpClientError::SessionExpired
+        ));
     }
 }

@@ -45,3 +45,16 @@ test("animations CSS pauses infinite animations when window is hidden", () => {
   assert.ok(css.includes("body.window-hidden *"), "animations.css must pause animations on body.window-hidden");
   assert.ok(css.includes("animation-play-state: paused"), "animations.css must pause animation-play-state");
 });
+
+test("visibility return invalidates cached repo confirmations and browser version tracks package.json", () => {
+  const mainTs = fs.readFileSync(path.join(root, "src/main.ts"), "utf8");
+  assert.ok(
+    mainTs.includes("if (wasHidden && !hidden)") && mainTs.includes("invalidateActiveRepoConfirmations()"),
+    "main.ts must invalidate cached repo confirmations when returning from hidden state",
+  );
+  const clientTs = fs.readFileSync(path.join(root, "src/api/client.ts"), "utf8");
+  assert.ok(
+    clientTs.includes("desktopPkg.version"),
+    "client.ts must derive browser-mode version from package.json",
+  );
+});

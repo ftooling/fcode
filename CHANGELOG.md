@@ -4,7 +4,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ## [Unreleased]
 
-## [1.1.0] - 2026-12-26
+## [1.0.8] - 2026-12-26
 
 ### New Features
 
@@ -21,7 +21,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 - Fixed mixed EN/TR localization in Desktop (`working.ts`, `shell-chrome.ts`, `repos.count`, `repos.none`, `mode.*.label`) and replaced arbitrary multi-repo branch selection with a neutral count badge when unpinned.
 - Updated stale `v1.0.6` Ratatui welcome alt text in `website/.vitepress/theme/locales/site.ts`.
 
-**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.7...v1.1.0
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.7...v1.0.8
 
 ## [1.0.7] - 2026-12-26
 

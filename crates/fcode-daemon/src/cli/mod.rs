@@ -216,9 +216,53 @@ fn exec_sibling(name: &str, args: &[String]) -> Result<(), String> {
     }
 }
 
+fn extract_daemon_arg(args: &[String]) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--daemon" {
+            return iter.next().cloned();
+        }
+        if let Some(value) = arg.strip_prefix("--daemon=") {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn extract_session_arg(args: &[String]) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--session" || arg == "--resume" {
+            return iter.next().cloned();
+        }
+        if let Some(value) = arg
+            .strip_prefix("--session=")
+            .or_else(|| arg.strip_prefix("--resume="))
+        {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
 fn run_tui(args: Vec<String>) -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let url = runtime.block_on(async { ensure_daemon().await.map(|api| api.base) })?;
+    let explicit_daemon = extract_daemon_arg(&args);
+    let url = if let Some(explicit) = explicit_daemon {
+        let api = Api::with_base(explicit.trim_end_matches('/').to_string())?;
+        if !runtime.block_on(api.health()) {
+            return Err(format!("daemon at `{}` is not reachable", api.base));
+        }
+        api.base
+    } else {
+        runtime.block_on(async { ensure_daemon().await.map(|api| api.base) })?
+    };
+    if let Some(session_id) = extract_session_arg(&args) {
+        let api = Api::with_base(url.clone())?;
+        runtime
+            .block_on(api.get(&format!("/api/v1/sessions/{session_id}")))
+            .map_err(|error| format!("cannot attach to session `{session_id}`: {error}"))?;
+    }
     let mut command = Command::new(sibling("fcode-tui"));
     command.env("FCODE_DAEMON_URL", &url);
     command.env(
@@ -524,6 +568,27 @@ mod tests {
             "{denied}"
         );
         assert!(!denied.contains("model backend failed:"), "{denied}");
+    }
+
+    #[test]
+    fn attach_arg_helpers_extract_daemon_and_session() {
+        let parsed = parse_attach_args(vec![
+            "sess-123".to_string(),
+            "--daemon".to_string(),
+            "http://127.0.0.1:9999/".to_string(),
+            "--inline".to_string(),
+        ])
+        .expect("parse attach args");
+        assert_eq!(extract_session_arg(&parsed).as_deref(), Some("sess-123"));
+        assert_eq!(
+            extract_daemon_arg(&parsed).as_deref(),
+            Some("http://127.0.0.1:9999/")
+        );
+        assert_eq!(
+            extract_daemon_arg(&["--daemon=http://127.0.0.1:7777".to_string()]).as_deref(),
+            Some("http://127.0.0.1:7777")
+        );
+        assert!(parse_attach_args(vec![]).is_err());
     }
 
     #[test]

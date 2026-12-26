@@ -28,28 +28,70 @@ pub fn reduced_motion() -> bool {
         || std::env::var("TERM").is_ok_and(|term| term == "dumb")
 }
 
-/// Whether the terminal only advertises 16 colors.
-#[must_use]
-pub fn ansi16() -> bool {
+/// Terminal colour capability tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TermColorTier {
+    Mono,
+    Ansi16,
+    Indexed256,
+    TrueColor,
+}
+
+fn detect_color_tier() -> TermColorTier {
+    if reduced_motion() {
+        return TermColorTier::Mono;
+    }
     if std::env::var("TERM").is_ok_and(|term| term == "dumb") {
-        return true;
+        return TermColorTier::Ansi16;
     }
     if cfg!(windows) || std::env::var_os("WT_SESSION").is_some() {
-        return false;
+        return TermColorTier::TrueColor;
     }
     let truecolor = std::env::var("COLORTERM")
         .is_ok_and(|value| value.contains("truecolor") || value.contains("24bit"));
+    if truecolor {
+        return TermColorTier::TrueColor;
+    }
     let term = std::env::var("TERM").unwrap_or_default();
-    !truecolor && !term.contains("256color")
+    if term.contains("256color") {
+        TermColorTier::Indexed256
+    } else {
+        TermColorTier::Ansi16
+    }
+}
+
+/// Convert an sRGB triple to the nearest xterm 256-colour palette index.
+fn rgb_to_xterm256(r: u8, g: u8, b: u8) -> u8 {
+    // Prefer the grayscale ramp (indices 232..=255) for near-neutral colours.
+    let spread = r.max(g).max(b) - r.min(g).min(b);
+    if spread <= 10 {
+        let gray = (u16::from(r) + u16::from(g) + u16::from(b)) / 3;
+        if gray < 8 {
+            return 16;
+        }
+        if gray > 248 {
+            return 231;
+        }
+        let step = ((gray - 8) * 24) / 247;
+        return 232 + step.min(23) as u8;
+    }
+    let r6 = (u16::from(r) * 5 + 127) / 255;
+    let g6 = (u16::from(g) * 5 + 127) / 255;
+    let b6 = (u16::from(b) * 5 + 127) / 255;
+    (16 + 36 * r6 + 6 * g6 + b6) as u8
+}
+
+/// Whether the terminal only advertises 16 colors.
+#[must_use]
+pub fn ansi16() -> bool {
+    detect_color_tier() == TermColorTier::Ansi16
 }
 
 /// Resolve a brand palette token to a Ratatui colour for the terminal.
 fn token_color(token: PixelToken, theme: ThemeMode) -> Color {
-    if reduced_motion() {
-        return MONO;
-    }
-    if ansi16() {
-        return match token {
+    match detect_color_tier() {
+        TermColorTier::Mono => MONO,
+        TermColorTier::Ansi16 => match token {
             PixelToken::EyeInk => Color::Black,
             PixelToken::AccentRed => Color::Red,
             PixelToken::BodyShadow => Color::DarkGray,
@@ -57,11 +99,15 @@ fn token_color(token: PixelToken, theme: ThemeMode) -> Color {
             PixelToken::SignalTeal => Color::Cyan,
             PixelToken::SignalAmber => Color::Yellow,
             _ => Color::White,
-        };
-    }
-    match rgb(token, theme) {
-        Some((r, g, b)) => Color::Rgb(r, g, b),
-        None => Color::Reset,
+        },
+        TermColorTier::Indexed256 => match rgb(token, theme) {
+            Some((r, g, b)) => Color::Indexed(rgb_to_xterm256(r, g, b)),
+            None => Color::Reset,
+        },
+        TermColorTier::TrueColor => match rgb(token, theme) {
+            Some((r, g, b)) => Color::Rgb(r, g, b),
+            None => Color::Reset,
+        },
     }
 }
 

@@ -233,7 +233,8 @@ function updateChangelog(path, args, autoNotes) {
   const version = versionFromTag(args.tag);
   const entryHeader = `## [${version}] - ${args.date}`;
   const existing = existsSync(path) ? readFileSync(path, "utf8") : "# Changelog\n\nAll notable changes to fcode are documented here.\n";
-  if (existing.includes(entryHeader)) return false;
+  const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (new RegExp(`^## \\[${escapedVersion}\\](?:\\s+-\\s+\\S+)?$`, "m").test(existing)) return false;
   const notes = clean(autoNotes)
     ? changelogNotes(autoNotes)
     : "Release notes are published on the GitHub Releases page.";

@@ -331,7 +331,7 @@ async function boot(): Promise<void> {
     state.branch = String(info.branch ?? "main");
     state.daemon = String(info.daemon ?? "");
     if (state.daemon) window.__FCODE_DAEMON_URL__ = state.daemon;
-    state.version = String(info.version ?? "1.0.7");
+    state.version = String(info.version ?? state.version);
     $("#workspace-name").textContent = workspaceName(state.cwd) || t("sidebar.chooseFolder");
     $("#workspace-path").textContent = state.cwd ? displayWorkspacePath(state.cwd) : "";
     $("#branch").textContent = state.branch;
@@ -344,8 +344,17 @@ async function boot(): Promise<void> {
     toast(`workspace info failed: ${String(error)}`);
   }
 
+  let wasHidden = document.hidden;
   const syncVisibility = () => {
-    document.body.classList.toggle("window-hidden", document.hidden);
+    const hidden = document.hidden;
+    document.body.classList.toggle("window-hidden", hidden);
+    if (wasHidden && !hidden) {
+      // Catalog health checks were suspended while hidden; clear cached child
+      // repository confirmations so a daemon restart forces reconfirmation.
+      invalidateActiveRepoConfirmations();
+      void refreshCatalog();
+    }
+    wasHidden = hidden;
   };
   document.addEventListener("visibilitychange", syncVisibility);
   syncVisibility();

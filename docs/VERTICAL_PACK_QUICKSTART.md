@@ -3,7 +3,9 @@
 
 # Build an fcode Vertical Pack in 5 Minutes
 
-Vertical Packs extend `fcode` with domain-specific modes, bounded declarative UI panels, slash commands, and sandboxed stdio MCP bridges, without bundling webview extensions or modifying core `fcode`.
+Vertical Packs extend `fcode` with domain-specific modes, bounded declarative UI panels, slash commands, and stdio MCP bridges, without bundling webview extensions or modifying core `fcode`.
+
+> **Security model:** Vertical activation launches stdio MCP bridges with the daemon user's filesystem permissions. The canonical working directory, cleared environment, and process-group / Windows Job Object teardown do **not** confine filesystem access. Only install and activate trusted bridge executables from reviewed commits.
 
 This guide uses [`ftooling/vertical-template`](https://github.com/ftooling/vertical-template).
 
@@ -17,31 +19,38 @@ cargo test --workspace
 
 ## 2. Edit the Vertical Pack v2 Manifest
 
-Inside `plugin/plugin.toml` (or your pack manifest), define:
+Place `fcode-plugin.toml` in the plugin directory (for example `plugin/fcode-plugin.toml`), which is the filename discovered by the loader:
 
-- `[vertical]`: `id`, `name`, `description`, `accent` hex color, and `schema_version = 1`.
-- `[[modes]]`: named workflow modes with scoped `system_prompt_append` and permission profiles (`ask`, `plan`, `auto-edit`). Note that a session's explicit `runtime_mode` acts as an upper permission ceiling.
-- `[[ui_panels]]`: declarative `schema_version = 1` read-only panels rendered safely and escaped by both Desktop and TUI hosts.
-- `[[mcp_servers]]`: stdio MCP bridge launched with the canonical session workspace `cwd` and protected by OS teardown (Unix process groups / Windows Job Objects).
+- `[vertical]`: `id`, `display_name`, `description`, and `accent_hex` (validated hex color). Note that `schema_version = 1` belongs to each declarative panel's JSON response payload, not to `[vertical]`.
+- `[[modes]]`: named workflow modes with scoped `system_prompt_append` and permission profiles (`ask`, `plan`, `auto-edit`). A session's explicit `runtime_mode` acts as an upper permission ceiling.
+- `[[ui_panels]]`: declarative read-only panel definitions whose `schema_version = 1` payloads are rendered safely and escaped by both Desktop and TUI hosts.
+- `[[mcp_bridges]]`: stdio MCP bridge entries (name, command, args, and optional capabilities) launched with the canonical session workspace `cwd` and cleaned up on teardown (Unix process groups / Windows Job Objects).
 
-See [`docs/PLUGIN_SDK.md`](./PLUGIN_SDK.md) for the complete schema reference.
+See [`docs/PLUGIN_SDK.md`](./PLUGIN_SDK.md) for the complete manifest and panel schema reference.
 
-## 3. Build and Smoke-Test Your MCP Bridge
+## 3. Build, Pin, and Install Your Pack
+
+`fcode plugins install` requires an HTTPS Git repository URL and an exact 40-character commit SHA pin:
 
 ```bash
 cargo build --release --workspace
-fcode plugins install ./plugin
+fcode plugins install https://github.com/<org>/<my-vertical>.git --pin <40-char-commit-sha>
+```
+
+If `fcode-daemon` is already running, restart the daemon so it discovers the newly installed pack before listing commands:
+
+```bash
 fcode plugins list
 fcode commands list
 ```
 
-Verify your MCP server responds cleanly to `tools/list` and fails closed when inputs fall outside the session workspace.
+Verify your MCP bridge binary responds cleanly to `tools/list` and fails closed when inputs fall outside the session workspace.
 
 ## 4. Activate in a Session
 
-- **CLI / API:** attach via `POST /api/v1/sessions/{id}/vertical` or run `fcode plugins inspect <id>`.
-- **TUI:** open a session and select your vertical mode via slash command or `fcode attach <SESSION_ID>`.
-- **Desktop:** pick your vertical from the session chrome; declarative panels appear in the inspector.
+- **API:** `POST /api/v1/sessions/{id}/vertical` with JSON body `{"vertical":"<id>"}`.
+- **TUI:** attach to a session with `fcode attach <SESSION_ID>` and run `/vertical <id>` (or a declared mode slash command).
+- **Desktop:** run `/vertical <id>` (or a mode command) in the composer, then open the inspector to view declarative panels. The session chrome displays the active vertical as a badge.
 
 ## 5. Production Reference Packs
 

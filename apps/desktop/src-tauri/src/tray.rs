@@ -9,28 +9,39 @@
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 const MENU_OPEN: &str = "tray_open";
 const MENU_HIDE: &str = "tray_hide";
 const MENU_TUI: &str = "tray_tui";
 const MENU_QUIT: &str = "tray_quit";
 
+fn target_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    app.get_webview_window("main")
+        .or_else(|| app.webview_windows().into_values().next())
+}
+
 fn restore_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = target_window(app) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        return;
     }
+    let _ = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("fcode")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(960.0, 640.0)
+        .build();
 }
 
 fn hide_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = target_window(app) {
         let _ = window.hide();
     }
 }
 
-fn launch_tui() {
+fn resolve_tui_command() -> (std::path::PathBuf, Vec<String>) {
     let binary = if cfg!(windows) {
         "fcode-tui.exe"
     } else {
@@ -40,15 +51,112 @@ fn launch_tui() {
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(binary)))
         .filter(|path| path.is_file());
-    let mut command = match candidate {
-        Some(path) => std::process::Command::new(path),
-        None => {
-            let mut cmd = std::process::Command::new("fcode");
-            cmd.arg("tui");
-            cmd
-        }
+    match candidate {
+        Some(path) => (path, Vec::new()),
+        None => (std::path::PathBuf::from("fcode"), vec!["tui".to_string()]),
+    }
+}
+
+#[cfg(unix)]
+fn reap_child(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn terminal_args_for(bin: &str, cmdline: &str) -> Vec<String> {
+    let base = std::path::Path::new(bin)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(bin);
+    let prefix: &[&str] = match base {
+        "kitty" => &["sh", "-lc"],
+        "wezterm" => &["start", "--", "sh", "-lc"],
+        "gnome-terminal" => &["--", "sh", "-lc"],
+        _ => &["-e", "sh", "-lc"],
     };
-    let _ = command.spawn();
+    let mut argv: Vec<String> = prefix.iter().map(|s| (*s).to_string()).collect();
+    argv.push(cmdline.to_string());
+    argv
+}
+
+fn launch_tui() {
+    let (program, args) = resolve_tui_command();
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let mut wt = std::process::Command::new("wt.exe");
+        wt.arg(&program).args(&args);
+        if wt.spawn().is_ok() {
+            return;
+        }
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(&args).creation_flags(CREATE_NEW_CONSOLE);
+        if let Err(error) = cmd.spawn() {
+            eprintln!("fcode-desktop: failed to launch TUI in terminal: {error}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut parts = vec![program.display().to_string()];
+        parts.extend(args);
+        let joined = parts
+            .into_iter()
+            .map(|p| format!("'{}'", p.replace('\'', "'\\''")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = format!("tell application \"Terminal\" to do script \"{joined}\"");
+        match std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .spawn()
+        {
+            Ok(child) => reap_child(child),
+            Err(error) => {
+                eprintln!("fcode-desktop: failed to launch Terminal for TUI: {error}");
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut cmd_parts = vec![shell_quote(&program.display().to_string())];
+        cmd_parts.extend(args.iter().map(|a| shell_quote(a)));
+        let cmdline = cmd_parts.join(" ");
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(term) = std::env::var("TERMINAL") {
+            if !term.trim().is_empty() {
+                candidates.push(term.trim().to_string());
+            }
+        }
+        for bin in [
+            "x-terminal-emulator",
+            "kitty",
+            "wezterm",
+            "alacritty",
+            "gnome-terminal",
+            "konsole",
+            "xterm",
+        ] {
+            candidates.push(bin.to_string());
+        }
+        for bin in candidates {
+            let argv = terminal_args_for(&bin, &cmdline);
+            if let Ok(child) = std::process::Command::new(&bin).args(&argv).spawn() {
+                reap_child(child);
+                return;
+            }
+        }
+        eprintln!("fcode-desktop: no terminal emulator found to launch TUI");
+    }
 }
 
 /// Install the system tray icon and context menu. Returns `Ok(())` even when
