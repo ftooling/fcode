@@ -10,7 +10,7 @@ Use the interface that fits your workflow. The command line and terminal interfa
 
 ## Why does fcode use sandboxes?
 
-Daemon shell commands run through the platform sandbox: Landlock on Linux, Seatbelt on macOS and AppContainer on Windows. Sandboxes limit filesystem and network reach while an agent works, which helps reduce the effect of mistakes or untrusted instructions when commands run on your machine. Allowlisted build tools can still run project defined build scripts, so treat untrusted repositories as untrusted input and use a VM or container for adversarial code. See [SECURITY_MODEL.md](SECURITY_MODEL.md) for the full boundary, and review the sandbox settings for your platform before granting broader access.
+Daemon shell commands run through the platform sandbox: Landlock on Linux, Seatbelt on macOS and AppContainer on Windows. Sandboxes limit filesystem and network reach while an agent works, which helps reduce the effect of mistakes or untrusted instructions when commands run on your machine. Allowlisted build tools can still run project defined build scripts, and WSL and SSH remote commands run outside that local sandbox, so treat untrusted repositories as untrusted input and use a VM or container for adversarial code. See [SECURITY_MODEL.md](SECURITY_MODEL.md) for the full boundary, and review the sandbox settings for your platform before granting broader access.
 
 ## What are MCP and ACP used for?
 
