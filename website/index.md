@@ -10,7 +10,7 @@ description: Native Rust coding-agent harness with one event-sourced daemon, Rat
 
 Native coding-agent harness. Human intent in, verified software change out. One
 event-sourced Rust daemon behind a Ratatui terminal, a Tauri v2 desktop app, a
-headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.6.
+headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.7.
 
 ## One engine, every front end
 
@@ -26,7 +26,15 @@ headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.6.
 - **Rust-only runtime:** no Python, LiteLLM, Node, or Electron. `jiff`, `rmcp`,
   `gix`, `ratatui 0.30`, SQLite, and Tauri v2 in one Cargo workspace.
 
-## New in v1.0.6
+## New in v1.0.7
+
+- **Cross-platform OS sandboxing:** `fcode-daemon sandbox-exec` confines local shell commands with Linux Landlock `HardRequirement` (filesystem confinement without socket filtering), macOS Seatbelt SBPL, and Windows per-workspace AppContainer plus a kill-on-close Job Object. Setup failure exits 126 and never runs unsandboxed.
+- **Native black-box evals (`crates/fcode-eval`):** zero-Python Rust harness driving real daemon and CLI binaries across `multi_repo`, `policy_denied`, `active_turn_queue`, `edit_verify_undo`, and `swarm_dedup`, emitting CTRF JSON.
+- **Multi-repo, policy, and queue hardening:** structured `ToolPolicyDenied` classification, active-repo `cwd` routing, multi-repo `project_diagnostics`, HTTP 409 `SessionBusy` queueing, atomic `/undo` checkpoint containment (including sibling symlink swaps), and strict `llamacpp` loopback probing.
+- **Installer and TUI polish:** bare `SHA256SUMS.txt` filenames with backwards-compatible Unix/Windows checksum parsing, clean neutral TUI welcome path and Signal Red palette, and mathematical visual anomaly gates.
+- **Signing status:** SignPath Foundation has approved fcode; test-signing CI is verified and active, production Authenticode signing turns on once the HSM release certificate is issued. Releases are verified with `SHA256SUMS.txt` until then.
+
+## Previous highlights (v1.0.6)
 
 - **Vertical Pack v2 and declarative UI panels:** optional `[vertical]`,
   slash-command `[[modes]]`, and host-rendered `[[ui_panels]]` across `sidebar`,
@@ -64,7 +72,7 @@ headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.6.
 
 ## Install
 
-Installers and checksums for v1.0.6 are published on the
+Installers and checksums for v1.0.7 are published on the
 [GitHub releases page](https://github.com/ftooling/fcode/releases). The install
 scripts fetch a release and verify `SHA256SUMS.txt` before touching your `PATH`.
 

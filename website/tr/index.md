@@ -8,7 +8,7 @@ description: Tek olay kaynaklı daemon, Ratatui TUI, Tauri v2 masaüstü uygulam
 
 # fcode
 
-Yerel kodlama ajanı harness'ı. İnsan niyeti girer, doğrulanmış yazılım değişikliği çıkar. Ratatui terminal, Tauri v2 masaüstü uygulaması, headless CLI, MCP, ACP ve yerleşik `/swarm` orkestrasyonunun arkasında tek bir olay kaynaklı Rust daemon bulunur. Sürüm v1.0.6.
+Yerel kodlama ajanı harness'ı. İnsan niyeti girer, doğrulanmış yazılım değişikliği çıkar. Ratatui terminal, Tauri v2 masaüstü uygulaması, headless CLI, MCP, ACP ve yerleşik `/swarm` orkestrasyonunun arkasında tek bir olay kaynaklı Rust daemon bulunur. Sürüm v1.0.7.
 
 ## Tek motor, her ön yüz
 
@@ -18,7 +18,15 @@ Yerel kodlama ajanı harness'ı. İnsan niyeti girer, doğrulanmış yazılım d
 - **Yerleşik swarm:** orkestratör, planlayıcı, eleştirmen ve dosya kilidi çakışma veriyolu ile eleştirmen vetosuna sahip worktree çalışanları.
 - **Yalnızca Rust çalışma zamanı:** Python, LiteLLM, Node veya Electron yok. `jiff`, `rmcp`, `gix`, `ratatui 0.30`, SQLite ve Tauri v2 tek bir Cargo çalışma alanında.
 
-## v1.0.6'da yeni
+## v1.0.7'de yeni
+
+- **Çapraz platform işletim sistemi sandbox'ı:** `fcode-daemon sandbox-exec`, yerel shell komutlarını Linux Landlock `HardRequirement` (soket filtrelemesi olmadan dosya sistemi yalıtımı), macOS Seatbelt SBPL ve Windows çalışma alanına özel AppContainer + kapanışta öldüren Job Object ile sınırlar. Kurulum hatası 126 ile çıkar ve komut sandbox dışında çalıştırılmaz.
+- **Yerel kara kutu eval'ler (`crates/fcode-eval`):** Python olmadan gerçek daemon ve CLI ikililerine karşı `multi_repo`, `policy_denied`, `active_turn_queue`, `edit_verify_undo` ve `swarm_dedup` senaryolarını çalıştırıp CTRF JSON çıktısı üretir.
+- **Çok depolu, ilke ve kuyruk sertleştirmesi:** yapılandırılmış `ToolPolicyDenied` sınıflandırması, etkin depo `cwd` yönlendirmesi, çok depolu `project_diagnostics`, HTTP 409 `SessionBusy` kuyruğu, atomik `/undo` kontrol noktası koruması (kardeş sembolik bağlantı takasları dahil) ve katı `llamacpp` loopback kontrolü.
+- **Yükleyici ve TUI cilası:** yalın `SHA256SUMS.txt` dosya adları ile geriye uyumlu Unix/Windows sağlama toplamı doğrulaması, temiz TUI karşılama yolu ve Signal Red paleti, matematiksel görsel anomali kapıları.
+- **İmzalama durumu:** SignPath Foundation fcode'u onayladı; test imzalama CI'ı doğrulandı ve etkin, üretim Authenticode imzalaması HSM sürüm sertifikası verildiğinde devreye girer. O zamana kadar sürümler `SHA256SUMS.txt` ile doğrulanır.
+
+## Önceki sürüm öne çıkanları (v1.0.6)
 
 - **Vertical Pack v2 ve bildirimsel UI panelleri:** isteğe bağlı `[vertical]`, slash komutu `[[modes]]` ve sınırlı schema_version=1 JSON'dan `sidebar`, `inspector`, `topbar_badge` ve `workbench_tab` yuvalarında host tarafından oluşturulan `[[ui_panels]]`. Kaçışlı host işleme, doğrulanmış vurgu renkleri ve oturum başına etkinleştirme.
 - **Oturum Notları:** SQLite `session_notes` (şema v5), CLI `fcode notes list|add|delete|export`, TUI `/note` ve `/notes`, Masaüstü Denetçi Notları ve Markdown transkript dışa aktarımı.
@@ -36,7 +44,7 @@ Yerel kodlama ajanı harness'ı. İnsan niyeti girer, doğrulanmış yazılım d
 
 ## Kurulum
 
-v1.0.6 için yükleyiciler ve sağlama toplamları [GitHub releases sayfasında](https://github.com/ftooling/fcode/releases) yayımlanır. Kurulum betikleri `PATH`'inize dokunmadan önce bir sürümü indirir ve `SHA256SUMS.txt` dosyasını doğrular.
+v1.0.7 için yükleyiciler ve sağlama toplamları [GitHub releases sayfasında](https://github.com/ftooling/fcode/releases) yayımlanır. Kurulum betikleri `PATH`'inize dokunmadan önce bir sürümü indirir ve `SHA256SUMS.txt` dosyasını doğrular.
 
 ```powershell
 # Windows PowerShell
