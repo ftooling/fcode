@@ -51,4 +51,8 @@ pub static TR: Strings = Strings {
     cap_session_exceeded: "oturum harcama sınırı · {spent} / {cap} kullanıldı · max_session_cost_usd değerini artırın veya yeni bir oturum başlatın",
     cap_turn_exceeded: "tur harcama sınırı · {spent} / {cap} kullanıldı · max_turn_cost_usd değerini artırın veya yeni bir tur başlatın",
     cost_line: "maliyet · bu oturumda {tokens} token · {usd} tahmini harcama · {elapsed} süre",
+    sandbox_denial: "Güvenlik kalkanı reddedildi",
+    sandbox_denial_one_time: "Bir kez onayla",
+    sandbox_denial_session: "Oturumda onayla",
+    sandbox_denied: "Reddedildi",
 };

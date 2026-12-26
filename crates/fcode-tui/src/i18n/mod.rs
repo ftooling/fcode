@@ -79,6 +79,10 @@ pub struct Strings {
     pub cap_session_exceeded: &'static str,
     pub cap_turn_exceeded: &'static str,
     pub cost_line: &'static str,
+    pub sandbox_denial: &'static str,
+    pub sandbox_denial_one_time: &'static str,
+    pub sandbox_denial_session: &'static str,
+    pub sandbox_denied: &'static str,
 }
 
 pub fn strings(locale: Locale) -> &'static Strings {
@@ -127,7 +131,7 @@ pub fn localize_spend_cap(locale: Locale, message: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn fields(s: &Strings) -> [&'static str; 47] {
+    fn fields(s: &Strings) -> [&'static str; 51] {
         [
             s.tagline,
             s.welcome_hint_1,
@@ -176,6 +180,10 @@ mod tests {
             s.cap_session_exceeded,
             s.cap_turn_exceeded,
             s.cost_line,
+            s.sandbox_denial,
+            s.sandbox_denial_one_time,
+            s.sandbox_denial_session,
+            s.sandbox_denied,
         ]
     }
 
@@ -196,7 +204,7 @@ mod tests {
         // Representative user-facing labels must be localized, not copied verbatim.
         let key_indices = [
             0, 1, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 18, 24, 25, 30, 31, 32, 34, 35, 36, 37, 38,
-            39, 40, 41, 42, 43, 44, 45, 46,
+            39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
         ];
         for i in key_indices {
             assert_ne!(

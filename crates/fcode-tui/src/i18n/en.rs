@@ -51,4 +51,8 @@ pub static EN: Strings = Strings {
     cap_session_exceeded: "session spend cap reached · {spent} of {cap} · raise max_session_cost_usd or start a new session",
     cap_turn_exceeded: "turn spend cap reached · {spent} of {cap} · raise max_turn_cost_usd or start a new turn",
     cost_line: "cost · {tokens} tokens this session · {usd} estimated · {elapsed} elapsed",
+    sandbox_denial: "Sandbox denial",
+    sandbox_denial_one_time: "Allow once",
+    sandbox_denial_session: "Allow session",
+    sandbox_denied: "Denied",
 };
