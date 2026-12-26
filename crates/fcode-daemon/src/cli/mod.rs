@@ -217,32 +217,52 @@ fn exec_sibling(name: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn extract_daemon_arg(args: &[String]) -> Option<String> {
+    let mut found = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--daemon" {
-            return iter.next().cloned();
-        }
-        if let Some(value) = arg.strip_prefix("--daemon=") {
-            return Some(value.to_string());
+            if let Some(value) = iter.next() {
+                found = Some(value.clone());
+            }
+        } else if let Some(value) = arg.strip_prefix("--daemon=") {
+            found = Some(value.to_string());
         }
     }
-    None
+    found
 }
 
 fn extract_session_arg(args: &[String]) -> Option<String> {
+    let mut found = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--session" || arg == "--resume" {
-            return iter.next().cloned();
-        }
-        if let Some(value) = arg
+            if let Some(value) = iter.next() {
+                found = Some(value.clone());
+            }
+        } else if let Some(value) = arg
             .strip_prefix("--session=")
             .or_else(|| arg.strip_prefix("--resume="))
         {
-            return Some(value.to_string());
+            found = Some(value.to_string());
         }
     }
-    None
+    found
+}
+
+fn strip_daemon_args(args: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--daemon" {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.starts_with("--daemon=") {
+            continue;
+        }
+        out.push(arg);
+    }
+    out
 }
 
 fn run_tui(args: Vec<String>) -> Result<(), String> {
@@ -263,13 +283,14 @@ fn run_tui(args: Vec<String>) -> Result<(), String> {
             .block_on(api.get(&format!("/api/v1/sessions/{session_id}")))
             .map_err(|error| format!("cannot attach to session `{session_id}`: {error}"))?;
     }
+    let forwarded = strip_daemon_args(args);
     let mut command = Command::new(sibling("fcode-tui"));
     command.env("FCODE_DAEMON_URL", &url);
     command.env(
         "FCODE_PROFILE",
         fcode_protocol::profile::active_profile().as_str(),
     );
-    command.args(args);
+    command.args(forwarded);
     let status = command
         .status()
         .map_err(|error| format!("cannot start fcode-tui: {error}"))?;
@@ -587,6 +608,24 @@ mod tests {
         assert_eq!(
             extract_daemon_arg(&["--daemon=http://127.0.0.1:7777".to_string()]).as_deref(),
             Some("http://127.0.0.1:7777")
+        );
+        let repeated = vec![
+            "--session".to_string(),
+            "old-sess".to_string(),
+            "--session=new-sess".to_string(),
+            "--daemon".to_string(),
+            "http://127.0.0.1:1111/".to_string(),
+            "--daemon=http://127.0.0.1:2222/".to_string(),
+            "--inline".to_string(),
+        ];
+        assert_eq!(extract_session_arg(&repeated).as_deref(), Some("new-sess"));
+        assert_eq!(
+            extract_daemon_arg(&repeated).as_deref(),
+            Some("http://127.0.0.1:2222/")
+        );
+        assert_eq!(
+            strip_daemon_args(repeated),
+            vec!["--session", "old-sess", "--session=new-sess", "--inline"]
         );
         assert!(parse_attach_args(vec![]).is_err());
     }

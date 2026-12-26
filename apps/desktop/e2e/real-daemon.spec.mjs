@@ -1066,17 +1066,26 @@ function makeFixtureRepo(dir, files) {
 }
 
 const MODE_LABELS = {
-  ask: "Ask",
-  plan: "Plan",
-  "auto-edit": "Auto Edit",
-  "swarm-auto": "Swarm Auto",
+  en: {
+    ask: "Ask",
+    plan: "Plan",
+    "auto-edit": "Auto Edit",
+    "swarm-auto": "Swarm Auto",
+  },
+  tr: {
+    ask: "Sor",
+    plan: "Planla",
+    "auto-edit": "Otomatik Düzenle",
+    "swarm-auto": "Swarm Otomatik",
+  },
 };
 
 async function setPermissionMode(page, mode) {
   await page.locator("#permission-pill").click();
   await page.locator(`#mode-menu [data-mode-option='${mode}']`).click();
   await expect(page.locator("#permission-pill")).toHaveAttribute("data-mode", mode);
-  await expect(page.locator("#permission-pill")).toHaveText(MODE_LABELS[mode] ?? mode);
+  const lang = await page.evaluate(() => (document.documentElement.lang === "tr" ? "tr" : "en"));
+  await expect(page.locator("#permission-pill")).toHaveText(MODE_LABELS[lang][mode] ?? mode);
 }
 
 async function sendPromptText(page, text) {

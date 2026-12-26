@@ -169,8 +169,16 @@ pub async fn fetch(raw_url: &str, accept: &str) -> Result<Fetched, String> {
     let mut visited = HashSet::new();
     visited.insert(redirect_key(&current_url));
     let mut redirects = 0usize;
+    let deadline = tokio::time::Instant::now() + FETCH_TIMEOUT;
 
     let (final_url, response, host) = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "HTTP request timed out after {}s for {current_url}",
+                FETCH_TIMEOUT.as_secs()
+            ));
+        }
         let pinned = resolve_pinned(&current_url).await?;
         let host = current_url
             .host_str()
@@ -179,8 +187,8 @@ pub async fn fetch(raw_url: &str, accept: &str) -> Result<Fetched, String> {
             .to_string();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(FETCH_TIMEOUT)
+            .connect_timeout(Duration::from_secs(10).min(remaining))
+            .timeout(remaining)
             .user_agent(concat!("fcode/", env!("CARGO_PKG_VERSION")))
             .resolve(&host, pinned)
             .build()
@@ -188,15 +196,27 @@ pub async fn fetch(raw_url: &str, accept: &str) -> Result<Fetched, String> {
 
         let mut attempt = 0usize;
         let response = loop {
+            let attempt_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if attempt_remaining.is_zero() {
+                return Err(format!(
+                    "HTTP request timed out after {}s for {current_url}",
+                    FETCH_TIMEOUT.as_secs()
+                ));
+            }
             match client
                 .get(current_url.clone())
                 .header("accept", accept)
+                .timeout(attempt_remaining)
                 .send()
                 .await
             {
                 Ok(resp) if is_transient_status(resp.status()) && attempt < MAX_RETRIES => {
                     attempt += 1;
                     let backoff = Duration::from_millis(250 * (1u64 << (attempt - 1)));
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if left <= backoff {
+                        break resp;
+                    }
                     tokio::time::sleep(backoff).await;
                 }
                 Ok(resp) => break resp,
@@ -205,6 +225,13 @@ pub async fn fetch(raw_url: &str, accept: &str) -> Result<Fetched, String> {
                 {
                     attempt += 1;
                     let backoff = Duration::from_millis(250 * (1u64 << (attempt - 1)));
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if left <= backoff {
+                        return Err(format!(
+                            "HTTP request timed out after {}s for {current_url}: {error}",
+                            FETCH_TIMEOUT.as_secs()
+                        ));
+                    }
                     tokio::time::sleep(backoff).await;
                 }
                 Err(error) if error.is_timeout() => {
@@ -257,11 +284,24 @@ pub async fn fetch(raw_url: &str, accept: &str) -> Result<Fetched, String> {
     }
     let mut response = response;
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| format!("read body from {final_url}: {error}"))?
-    {
+    while let Some(chunk) = {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Err(format!(
+                "HTTP request timed out after {}s while reading {final_url}",
+                FETCH_TIMEOUT.as_secs()
+            ));
+        }
+        tokio::time::timeout(left, response.chunk())
+            .await
+            .map_err(|_| {
+                format!(
+                    "HTTP request timed out after {}s while reading {final_url}",
+                    FETCH_TIMEOUT.as_secs()
+                )
+            })?
+            .map_err(|error| format!("read body from {final_url}: {error}"))?
+    } {
         if body.len().saturating_add(chunk.len()) > MAX_FETCH_BYTES {
             return Err(format!("response exceeds {MAX_FETCH_BYTES} bytes"));
         }

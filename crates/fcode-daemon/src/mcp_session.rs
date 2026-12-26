@@ -419,7 +419,13 @@ impl McpSessionRegistry {
         };
         let mut client = server.client.lock().await;
         let first_err = match client.call_tool(&original, arguments.clone()).await {
-            Ok(output) => return Ok(output),
+            Ok(output) => {
+                *server
+                    .reconnect_error
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                return Ok(output);
+            }
             Err(error) => error,
         };
         let is_transport_failure = matches!(

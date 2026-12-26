@@ -114,7 +114,8 @@ fn launch_tui() {
             .map(|p| format!("'{}'", p.replace('\'', "'\\''")))
             .collect::<Vec<_>>()
             .join(" ");
-        let script = format!("tell application \"Terminal\" to do script \"{joined}\"");
+        let escaped = joined.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("tell application \"Terminal\" to do script \"{escaped}\"");
         match std::process::Command::new("osascript")
             .args(["-e", &script])
             .spawn()
@@ -170,7 +171,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         true,
         None::<&str>,
     )?;
-    let tui = MenuItem::with_id(app, MENU_TUI, "Continue in Terminal (TUI)", true, None::<&str>)?;
+    let tui = MenuItem::with_id(app, MENU_TUI, "Open Terminal (TUI)", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, MENU_QUIT, "Quit fcode", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &hide, &tui, &sep, &quit])?;
@@ -201,8 +202,43 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         builder = builder.icon(icon.clone());
     }
 
+    #[cfg(target_os = "linux")]
+    if !linux_tray_library_available() {
+        eprintln!("fcode-desktop: system tray skipped (appindicator library unavailable)");
+        return Ok(());
+    }
+
     if let Err(error) = builder.build(app) {
         eprintln!("fcode-desktop: system tray unavailable: {error}");
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_tray_library_available() -> bool {
+    const LIB_NAMES: [&str; 2] = ["libayatana-appindicator3.so.1", "libappindicator3.so.1"];
+    const SEARCH_DIRS: [&str; 6] = [
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/lib/x86_64-linux-gnu",
+        "/lib/aarch64-linux-gnu",
+    ];
+    for dir in SEARCH_DIRS {
+        for name in LIB_NAMES {
+            if std::path::Path::new(dir).join(name).exists() {
+                return true;
+            }
+        }
+    }
+    if let Ok(output) = std::process::Command::new("ldconfig").arg("-p").output() {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if LIB_NAMES.iter().any(|name| text.contains(name)) {
+                return true;
+            }
+        }
+    }
+    false
 }
