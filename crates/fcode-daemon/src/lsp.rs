@@ -929,7 +929,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        true
+        return true;
     }
 }
 
