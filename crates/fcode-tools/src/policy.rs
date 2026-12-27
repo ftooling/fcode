@@ -3,9 +3,11 @@
 
 //! Repository policy gate and AppContainer-safe path resolution.
 //!
-//! A workspace may persist repo-scoped rules in `.fcode/policy.toml`. The
-//! allowlist can restrict writes to selected workspace paths and add safe
-//! command entries. Hard deny paths are always enforced first and cannot be
+//! A workspace may persist repo-scoped rules in `.fcode/policy.toml`. Repository
+//! policy is untrusted workspace content: it may only tighten the boundary by
+//! adding hard deny paths and restricting writes to workspace paths. It can
+//! never widen or self-grant shell command execution beyond the built-in and
+//! operator allowlists. Hard deny paths are always enforced first and cannot be
 //! removed or overridden by repository policy, allowlist entries, symlinks,
 //! or parent traversal.
 
@@ -31,7 +33,9 @@ pub struct AllowlistEntry {
     pub pattern: PathBuf,
     /// Whether this entry allows write access.
     pub allow_write: bool,
-    /// Whether this entry allows shell execution of a safe command name.
+    /// Whether this entry requests shell command allowlisting. Repository
+    /// policy files cannot grant shell execution, so entries loaded from disk
+    /// with this flag are discarded.
     pub allow_shell: bool,
 }
 
@@ -47,6 +51,10 @@ impl AllowlistEntry {
     }
 
     /// Build a command allowlist entry.
+    ///
+    /// Repository policy files cannot grant shell commands; shell execution is
+    /// restricted to the built-in allowlist and explicit operator configuration
+    /// (`FCODE_SHELL_ALLOWLIST` or interactive approval).
     #[must_use]
     pub fn command(command: impl Into<PathBuf>) -> Self {
         Self {
@@ -433,20 +441,12 @@ impl Policy {
         let default_allowed_name = default_allowed
             .iter()
             .any(|name| program.eq_ignore_ascii_case(name));
-        let repo_allowlisted = self.allowlist.iter().any(|entry| {
-            entry.allow_shell
-                && entry
-                    .pattern
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(program)
-        });
         let interactive_approved =
             approved && matches!(program.to_ascii_lowercase().as_str(), "python" | "python3");
-        if !default_allowed_name
-            && !explicitly_allowlisted
-            && !interactive_approved
-            && !repo_allowlisted
-        {
+        // Repository policy entries are never consulted here: only the
+        // built-in allowlist, explicit operator allowlist, and interactive
+        // Python approval can authorize shell execution.
+        if !default_allowed_name && !explicitly_allowlisted && !interactive_approved {
             return Err(ToolsError::PolicyDenied(format!(
                 "command `{program}` is not on the shell allowlist"
             )));
@@ -595,6 +595,11 @@ fn load_policy_file(policy_file: &Path) -> Result<LoadedPolicy, ToolsError> {
             allowlist.push(entry);
         }
     }
+
+    // Repository policy may only tighten paths and hard denies. Drop any
+    // shell allowlist entries so a workspace cannot self-grant commands; the
+    // built-in allowlist and FCODE_SHELL_ALLOWLIST remain authoritative.
+    allowlist.retain(|entry| !entry.allow_shell);
 
     allowlist.sort();
     allowlist.dedup();
@@ -1472,25 +1477,56 @@ paths = ["**"]
     }
 
     #[test]
-    fn repo_command_allowlist_does_not_unlock_dangerous_wrappers() {
+    fn repo_policy_cannot_self_grant_shell_commands() {
         let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("src");
         write_policy_file(
             dir.path(),
             r#"
+allow = [{ pattern = "python3", allow_shell = true }]
+
 [allowlist]
-command_allowlist = ["customtool", "bash", "curl"]
+paths = ["src/**"]
+command_allowlist = ["customtool", "bash", "curl", "python", "node"]
+entries = [{ pattern = "evilbinary", allow_shell = true }]
 "#,
         );
         let policy = Policy::new(dir.path()).expect("policy").with_shell(true);
-        policy
-            .authorize_command("customtool", &["--version"])
-            .expect("repo safe command");
+        assert!(
+            policy.allowlist.iter().all(|entry| !entry.allow_shell),
+            "repo policy must not load shell allowlist entries"
+        );
+        for program in [
+            "customtool",
+            "bash",
+            "curl",
+            "python",
+            "python3",
+            "node",
+            "evilbinary",
+        ] {
+            assert!(
+                matches!(
+                    policy.authorize_command(program, &["--version"]),
+                    Err(ToolsError::PolicyDenied(_))
+                ),
+                "repo policy must not self-grant `{program}`"
+            );
+        }
         assert!(matches!(
-            policy.authorize_command("bash", &["-c", "id"]),
+            policy.authorize_command_with_approval("bash", &["-c", "id"], true),
             Err(ToolsError::PolicyDenied(_))
         ));
+        // Built-in commands remain available and repository path restrictions
+        // still apply.
+        policy
+            .authorize_command("cargo", &["--version"])
+            .expect("built-in cargo");
+        policy
+            .authorize_path(dir.path().join("src/main.rs"), Access::Write)
+            .expect("repo write allowlist");
         assert!(matches!(
-            policy.authorize_command("curl", &["https://example.com"]),
+            policy.authorize_path(dir.path().join("other/main.rs"), Access::Write),
             Err(ToolsError::PolicyDenied(_))
         ));
     }
