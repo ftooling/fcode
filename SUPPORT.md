@@ -10,8 +10,8 @@ Thanks for using fcode.
 
 ## Getting help
 
-Open an issue and include your fcode version or commit, operating system, install method, the command or screen where the problem happened, and the full error message. A small reproduction helps more than a long log.
+For usage questions, please use [GitHub Discussions](https://github.com/ftooling/fcode/discussions). Keep issues for reproducible bugs, and include your fcode version or commit, operating system, install method, the command or screen where the problem happened, and the full error message. A small reproduction helps more than a long log.
 
 ## Security reports
 
-Do not post API keys, tokens or private code in a public issue. If the repository provides a private security contact or a SECURITY.md file, use that route for security problems.
+Do not post API keys, tokens or private code in a public issue. Please follow [SECURITY.md](https://github.com/ftooling/fcode/security/policy) and report vulnerabilities through [private vulnerability reporting](https://github.com/ftooling/fcode/security/advisories/new).
