@@ -1038,6 +1038,7 @@ dependencies = [
 name = "fcode-winjob"
 version = "1.0.9"
 dependencies = [
+ "rustix",
  "sha2 0.10.9",
  "windows-sys 0.101.0",
 ]

@@ -9,9 +9,17 @@
 //! tree, matching Unix process-group teardown. The crate is a no-op on
 //! non-Windows hosts and isolates the audited Win32 FFI from crates that
 //! forbid unsafe code. The `appcontainer` module provides the workspace
-//! AppContainer child-process launcher used by the shell sandbox.
+//! AppContainer child-process launcher used by the shell sandbox. On Unix,
+//! [`kill_process_group`] is the shared safe wrapper around the kernel
+//! process-group `kill` syscall.
 
 pub mod appcontainer;
+
+#[cfg(unix)]
+mod process_group;
+
+#[cfg(unix)]
+pub use process_group::kill_process_group;
 
 /// A Windows Job Object configured to kill all assigned processes when the
 /// last handle closes.

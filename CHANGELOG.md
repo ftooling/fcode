@@ -20,6 +20,10 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ## [Unreleased]
 
+### Fixes & Security Hardening
+
+- Replaced external `kill -KILL -<pid>` process-group teardown with the kernel `kill` syscall through one shared `fcode-winjob::kill_process_group` helper that refuses pid 0 and 1, so MCP client close/drop and plugin command timeouts cannot signal every process of the user on procps 4.0.4 systems; timeout teardown no longer signals a process group after the child was reaped.
+
 ## [1.0.8] - 2026-12-26
 
 ### New Features

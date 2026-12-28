@@ -358,14 +358,12 @@ async fn read_plugin_stream<R: tokio::io::AsyncRead + Unpin>(
 }
 
 #[cfg(unix)]
-fn kill_plugin_process_group(pid: u32) {
-    let _ = std::process::Command::new("kill")
-        .arg("-KILL")
-        .arg(format!("-{pid}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+async fn stop_plugin_child(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        let _ = fcode_winjob::kill_process_group(pid);
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
 }
 
 async fn run_plugin_command(
@@ -430,8 +428,6 @@ pub(crate) async fn run_plugin_command_bounded(
         }
         Some(job)
     };
-    #[cfg(unix)]
-    let pid = child.id();
     let stdout = child
         .stdout
         .take()
@@ -445,10 +441,6 @@ pub(crate) async fn run_plugin_command_bounded(
     let wait = async {
         #[cfg(windows)]
         let _job = &job;
-        let status = child
-            .wait()
-            .await
-            .map_err(|error| format!("plugin command wait failed: {error}"))?;
         let stdout = stdout_task
             .await
             .map_err(|error| format!("plugin stdout task failed: {error}"))?
@@ -457,6 +449,10 @@ pub(crate) async fn run_plugin_command_bounded(
             .await
             .map_err(|error| format!("plugin stderr task failed: {error}"))?
             .map_err(|error| format!("plugin stderr: {error}"))?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|error| format!("plugin command wait failed: {error}"))?;
         Ok::<_, String>((status, stdout, stderr))
     };
     match tokio::time::timeout(timeout, wait).await {
@@ -471,12 +467,14 @@ pub(crate) async fn run_plugin_command_bounded(
                 ))
             }
         }
-        Ok(Err(error)) => Err(error),
+        Ok(Err(error)) => {
+            #[cfg(unix)]
+            stop_plugin_child(&mut child).await;
+            Err(error)
+        }
         Err(_) => {
             #[cfg(unix)]
-            if let Some(pid) = pid {
-                kill_plugin_process_group(pid);
-            }
+            stop_plugin_child(&mut child).await;
             #[cfg(windows)]
             if let Some(job) = &job {
                 let _ = job.terminate();
@@ -919,5 +917,61 @@ command = "echo"
 
         // The scaffolded manifest must remain on disk after the lifecycle.
         assert!(tmp.path().join("demo").join("fcode-plugin.toml").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plugin_timeout_stops_grandchild_that_keeps_stdout_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_path = tmp.path().join("grandchild.pid");
+        let heartbeat_path = tmp.path().join("heartbeat");
+        let script = r#"(i=0; while [ "$i" -lt 80 ]; do printf 'tick\n' >> "$2"; i=$((i + 1)); sleep 0.05; done) &
+printf '%s\n' "$!" > "$1"
+exit 0"#;
+        let command = fcode_plugin::PluginCommand {
+            name: "grandchild-timeout".to_string(),
+            description: String::new(),
+            executable: "sh".to_string(),
+            args: vec!["-c".to_string(), script.to_string(), "sh".to_string()],
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_plugin_command_bounded(
+                command,
+                tmp.path().to_path_buf(),
+                vec![
+                    pid_path.to_string_lossy().into_owned(),
+                    heartbeat_path.to_string_lossy().into_owned(),
+                ],
+                64 * 1024,
+                Duration::from_secs(1),
+            ),
+        )
+        .await
+        .expect("plugin command must return within the outer bound");
+        assert_eq!(
+            result.expect_err("plugin command should time out"),
+            "plugin command timed out after 1s"
+        );
+
+        let pid_text = std::fs::read_to_string(&pid_path).expect("grandchild pid file");
+        let grandchild_pid: u32 = pid_text.trim().parse().expect("grandchild pid");
+        assert!(grandchild_pid > 1);
+        let first_len = std::fs::metadata(&heartbeat_path)
+            .expect("heartbeat file")
+            .len();
+        assert!(first_len > 0, "grandchild never started");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let settled_len = std::fs::metadata(&heartbeat_path)
+            .expect("heartbeat file")
+            .len();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after_len = std::fs::metadata(&heartbeat_path)
+            .expect("heartbeat file")
+            .len();
+        assert_eq!(
+            settled_len, after_len,
+            "grandchild pid {grandchild_pid} is still running after timeout"
+        );
     }
 }
