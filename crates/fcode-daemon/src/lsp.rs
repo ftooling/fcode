@@ -14,7 +14,7 @@
 //! in LRU maps whose evicted entries are terminated.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -379,8 +379,13 @@ impl LspServer {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .env_clear();
+        // PATH is forwarded filtered (see `sanitize_path_for_child`): the
+        // resolver above refuses untrusted entries, and the child environment
+        // must not reintroduce them for the server's own interpreter lookups.
+        if let Some(path) = sanitize_path_for_child(std::env::var_os("PATH").as_deref(), &root) {
+            child_command.env("PATH", path);
+        }
         for key in [
-            "PATH",
             "HOME",
             "USERPROFILE",
             "SYSTEMROOT",
@@ -1316,6 +1321,21 @@ fn within_workspace(candidate: &Path, workspace_root: &Path) -> bool {
     resolved.starts_with(&root)
 }
 
+/// Keep only `PATH` directories the hardened resolver would trust: absolute
+/// and outside the workspace. The child runs with the workspace as its
+/// directory, so forwarding `PATH` verbatim would let the server's own
+/// lookups (for example `/usr/bin/env node` in a wrapper script) resolve a
+/// repository-supplied program through a relative or workspace entry.
+fn sanitize_path_for_child(path_var: Option<&OsStr>, workspace_root: &Path) -> Option<OsString> {
+    let trusted: Vec<PathBuf> = std::env::split_paths(path_var?)
+        .filter(|directory| directory.is_absolute() && !within_workspace(directory, workspace_root))
+        .collect();
+    if trusted.is_empty() {
+        return None;
+    }
+    std::env::join_paths(trusted).ok()
+}
+
 #[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -2043,6 +2063,37 @@ done
         drop(evicted);
         manager.shutdown().await;
         drop(replacement);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sanitize_path_for_child_keeps_only_trusted_directories() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let outside = tempfile::tempdir().expect("outside");
+        let inside_dir = workspace.path().join("tools");
+        std::fs::create_dir_all(&inside_dir).expect("mkdir");
+
+        let joined = std::env::join_paths([
+            Path::new("relative"),
+            Path::new(""),
+            inside_dir.as_path(),
+            outside.path(),
+        ])
+        .expect("join path");
+        let sanitized =
+            sanitize_path_for_child(Some(&joined), workspace.path()).expect("trusted entries");
+        assert_eq!(
+            std::env::split_paths(&sanitized).collect::<Vec<_>>(),
+            vec![outside.path().to_path_buf()],
+            "relative, empty and workspace PATH entries must not reach the child"
+        );
+
+        // When nothing is trusted the child gets no PATH at all, and a
+        // wrapper-based server then fails to start instead of resolving a
+        // repository-supplied interpreter.
+        let untrusted = std::env::join_paths([Path::new(""), Path::new(".")]).expect("join path");
+        assert!(sanitize_path_for_child(Some(&untrusted), workspace.path()).is_none());
+        assert!(sanitize_path_for_child(None, workspace.path()).is_none());
     }
 
     #[cfg(unix)]
