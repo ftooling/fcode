@@ -277,6 +277,10 @@ value (`1`, `true`, `yes`, `on`, or `enabled`); it is off by default.
   Windows the process is created suspended, assigned to a kill-on-close Job
   Object, then resumed. A diagnostics timeout retires the server instead of
   reusing it for the next edit.
+- Diagnostics text is bounded in size and stripped of control characters
+  before it is appended to the tool result, so a compromised server cannot
+  inject terminal escape sequences; dropped or malformed server messages
+  never surface as a clean file.
 
 Known residual risk: allowlisted build tools (`cargo`, `pnpm`, `git`) can execute
 project-defined build scripts. Landlock, Seatbelt, and AppContainer limit

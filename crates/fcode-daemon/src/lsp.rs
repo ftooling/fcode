@@ -1021,16 +1021,25 @@ async fn read_message<R: AsyncBufRead + Unpin>(
     Ok(Some((length, value)))
 }
 
+/// Drops control characters from server-controlled text before it reaches
+/// the terminal: escape sequences carried in a diagnostic message or baked
+/// into a crafted file name must not drive the renderer.
+fn strip_control_characters(value: &str) -> String {
+    value.chars().filter(|c| !c.is_control()).collect()
+}
+
 fn format_diagnostics(workspace_root: &Path, path: &Path, diagnostics: &[Value]) -> Option<String> {
     if diagnostics.is_empty() {
         return None;
     }
     let total = diagnostics.len();
-    let display = path
-        .strip_prefix(workspace_root)
-        .unwrap_or(path)
-        .display()
-        .to_string();
+    let display = strip_control_characters(
+        &path
+            .strip_prefix(workspace_root)
+            .unwrap_or(path)
+            .display()
+            .to_string(),
+    );
     let mut out = format!("[lsp] {display}: {total} diagnostic(s)");
     for diagnostic in diagnostics.iter().take(MAX_DIAGNOSTICS) {
         let line = diagnostic
@@ -1054,7 +1063,10 @@ fn format_diagnostics(workspace_root: &Path, path: &Path, diagnostics: &[Value])
             .and_then(Value::as_str)
             .unwrap_or("diagnostic");
         let collapsed = message.split_whitespace().collect::<Vec<_>>().join(" ");
-        let message = truncate_chars(&collapsed, MAX_DIAGNOSTIC_MESSAGE_CHARS);
+        let message = truncate_chars(
+            &strip_control_characters(&collapsed),
+            MAX_DIAGNOSTIC_MESSAGE_CHARS,
+        );
         out.push_str(&format!(
             "\n{display}:{line}:{column}: {severity}: {message}"
         ));
@@ -1931,6 +1943,23 @@ done
             "mock LSP grandchild leaked after teardown"
         );
         drop(dispatcher);
+    }
+
+    #[test]
+    fn format_diagnostics_strips_control_characters_from_server_output() {
+        let workspace = Path::new("/ws");
+        let path = Path::new("/ws/a\u{1b}b.rs");
+        let diagnostics = vec![json!({
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+            "severity": 1,
+            "message": "expected }\u{1b}[2;31m got token\u{7}"
+        })];
+        let out = format_diagnostics(workspace, path, &diagnostics).expect("formatted");
+        assert!(
+            out.chars().all(|c| !c.is_control() || c == '\n'),
+            "control characters must not survive into tool output: {out:?}"
+        );
+        assert!(out.contains("got token"), "{out}");
     }
 
     #[test]
