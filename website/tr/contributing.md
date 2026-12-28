@@ -36,9 +36,12 @@ Bunlar tercih değil, `deny.toml`, test paketi veya inceleme tarafından uygulan
 
 ## Yerel kurulum
 
+Depo, `rust-toolchain.toml` ile seçilen `stable` Rust araç zinciriyle derlenir; asgari desteklenen sürüm 1.90'dır (kök `Cargo.toml` içindeki `rust-version`).
+
 ```bash
-rustup toolchain install 1.90.0
-cargo install cargo-nextest cargo-deny cargo-xwin just lefthook
+rustup toolchain install stable
+cargo install cargo-nextest cargo-deny cargo-xwin just
+npm install -g lefthook
 lefthook install
 
 pnpm --dir apps/desktop install

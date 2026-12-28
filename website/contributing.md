@@ -42,9 +42,14 @@ preference:
 
 ## Local setup
 
+The repository builds with the `stable` Rust toolchain selected by
+`rust-toolchain.toml`; the minimum supported version is 1.90 (`rust-version` in
+the root `Cargo.toml`).
+
 ```bash
-rustup toolchain install 1.90.0
-cargo install cargo-nextest cargo-deny cargo-xwin just lefthook
+rustup toolchain install stable
+cargo install cargo-nextest cargo-deny cargo-xwin just
+npm install -g lefthook
 lefthook install
 
 pnpm --dir apps/desktop install

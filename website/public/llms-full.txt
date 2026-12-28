@@ -451,7 +451,8 @@ locks and SSRF validation, gix for repository reads/worktree discovery, ratatui
 build-dependencies, Windows canonicalization without lexical fallback, no
 Python/LiteLLM runtime dependency, no hidden provider fallback.
 
-Local setup: Rust 1.90+, `cargo install cargo-nextest cargo-deny cargo-xwin just lefthook`,
+Local setup: Rust `stable` toolchain (`rust-toolchain.toml`; 1.90 minimum),
+`cargo install cargo-nextest cargo-deny cargo-xwin just`, `npm install -g lefthook`,
 `pnpm --dir apps/desktop install`, `pnpm --dir website install`. Run `just ci`
 before every commit; it covers fmt, clippy, workspace tests, cargo-deny,
 cross-check, desktop checks/E2E, docs, brand, hygiene, language, bindings,
