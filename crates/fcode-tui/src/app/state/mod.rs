@@ -159,6 +159,10 @@ pub struct AppState {
     pub mention_loading: bool,
     /// Whether the trailing assistant message is a provisional stream target.
     pub streaming_provisional: bool,
+    /// Turn the provisional stream belongs to, when the daemon reported one.
+    pub streaming_turn: Option<String>,
+    /// Recent turns whose durable terminal event was applied, oldest first.
+    pub finalized_turns: std::collections::VecDeque<String>,
 }
 
 impl Default for AppState {
@@ -248,6 +252,8 @@ impl Default for AppState {
             mention_files: Vec::new(),
             mention_loading: false,
             streaming_provisional: false,
+            streaming_turn: None,
+            finalized_turns: std::collections::VecDeque::new(),
         }
     }
 }

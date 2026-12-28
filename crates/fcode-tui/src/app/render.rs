@@ -432,12 +432,16 @@ impl AppState {
             .render(area, buffer);
     }
 
-    fn transcript_lines(&self, width: usize) -> Vec<Line<'static>> {
+    pub(crate) fn transcript_lines(&self, width: usize) -> Vec<Line<'static>> {
         let width = width.saturating_sub(2).max(20);
         let mut lines = Vec::new();
         for (index, message) in self.messages.iter().enumerate() {
             lines.push(Line::from(""));
-            let streaming = self.streaming_provisional && index + 1 == self.messages.len();
+            // Only an assistant bubble can still be streaming: after a terminal
+            // event the trailing message is an error or system note.
+            let streaming = self.streaming_provisional
+                && message.role == Role::Assistant
+                && index + 1 == self.messages.len();
             let (role, color) = match message.role {
                 Role::User => ("you", ACCENT),
                 Role::Assistant => ("fcode", SUCCESS),

@@ -688,6 +688,8 @@ pub enum UiEvent {
         session: String,
         /// Selection generation that opened the stream.
         generation: u64,
+        /// Turn the delta belongs to, when the daemon reported one.
+        turn_id: Option<String>,
         /// Incremental assistant text.
         text: String,
         /// Incremental reasoning text, when present.
@@ -747,27 +749,42 @@ pub enum UiEvent {
     Error(String),
 }
 
+/// Outcome of delivering one UI event.
+///
+/// Saturation and disconnection must stay distinguishable: a temporarily full
+/// channel is backpressure the producer can absorb, while a disconnected
+/// channel means no later event can ever be delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOutcome {
+    /// The event reached the channel.
+    Sent,
+    /// The channel stayed full through every retry; the event was not delivered.
+    Saturated,
+    /// The render loop is gone; no later event can be delivered either.
+    Disconnected,
+}
+
 /// Deliver one UI event without ever blocking the render loop.
 ///
 /// The channel is bounded: snapshots are coalesced and, under extreme
 /// backpressure, a non-critical event is dropped rather than growing memory
 /// without bound. Terminal prompt results retry a few frames first.
-pub async fn push_event(tx: &std::sync::mpsc::SyncSender<UiEvent>, event: UiEvent) -> bool {
+pub async fn push_event(tx: &std::sync::mpsc::SyncSender<UiEvent>, event: UiEvent) -> PushOutcome {
     use std::sync::mpsc::TrySendError;
     match tx.try_send(event) {
-        Ok(()) => true,
+        Ok(()) => PushOutcome::Sent,
         Err(TrySendError::Full(mut event)) => {
             for _ in 0..4 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 match tx.try_send(event) {
-                    Ok(()) => return true,
+                    Ok(()) => return PushOutcome::Sent,
                     Err(TrySendError::Full(returned)) => event = returned,
-                    Err(TrySendError::Disconnected(_)) => return false,
+                    Err(TrySendError::Disconnected(_)) => return PushOutcome::Disconnected,
                 }
             }
-            false
+            PushOutcome::Saturated
         }
-        Err(TrySendError::Disconnected(_)) => false,
+        Err(TrySendError::Disconnected(_)) => PushOutcome::Disconnected,
     }
 }
 
@@ -782,6 +799,7 @@ pub async fn poll_loop(
     let mut last_generation = 0u64;
     let mut last_seq = 0u64;
     let mut stream_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut stream_pending = false;
     loop {
         // Capture the selection once. Every cursor reset, event request, and
         // snapshot tag in this iteration belongs to this same session.
@@ -797,15 +815,10 @@ pub async fn poll_loop(
             last_session = selected.clone();
             last_generation = selected_generation;
             last_seq = 0;
-            if let Some(session) = selected.clone() {
-                stream_task = Some(tokio::spawn(stream_session_deltas(
-                    client.clone(),
-                    session,
-                    selected_generation,
-                    u64::MAX,
-                    tx.clone(),
-                )));
-            }
+            // Open the stream only after this iteration has read the journal
+            // tail, so the stream starts from a real cursor. A sentinel beyond
+            // the tail would be rejected or normalised by the daemon.
+            stream_pending = selected.is_some();
         }
         let mut snapshot = PollSnapshot {
             generation: selected_generation,
@@ -858,6 +871,18 @@ pub async fn poll_loop(
         {
             snapshot.swarm = Some(view);
         }
+        if stream_pending && let Some(session) = snapshot.session_id.clone() {
+            // `last_seq` is the durable tail this iteration just read: a cursor
+            // the daemon can use for both live events and lag recovery.
+            stream_task = Some(tokio::spawn(stream_session_deltas(
+                client.clone(),
+                session,
+                selected_generation,
+                last_seq,
+                tx.clone(),
+            )));
+            stream_pending = false;
+        }
         if tx.send(UiEvent::Snapshot(Box::new(snapshot))).is_err() {
             break;
         }
@@ -865,10 +890,29 @@ pub async fn poll_loop(
     }
 }
 
+/// Merge a reasoning run with a newer fragment, keeping the order.
+fn merge_reasoning(prefix: Option<String>, next: Option<String>) -> Option<String> {
+    match (prefix, next) {
+        (Some(mut head), Some(tail)) => {
+            head.push_str(&tail);
+            Some(head)
+        }
+        (head @ Some(_), None) => head,
+        (None, tail) => tail,
+    }
+}
+
+/// Longest run of unsent delta text a stream keeps for one turn.
+const MAX_BUFFERED_DELTA_BYTES: usize = 256 * 1024;
+
 /// Follow live session SSE deltas and forward incremental assistant text.
 ///
 /// Reconnects with a short backoff while the session stays selected. Durable
 /// events remain owned by the poller; this task only forwards ephemeral deltas.
+/// A full UI channel is temporary backpressure, not a lost render loop: unsent
+/// text stays buffered in order and merges into the next delta, so a stalled
+/// frame cannot disable live deltas for the rest of the selection. Only a
+/// disconnected channel ends the task.
 pub async fn stream_session_deltas(
     client: DaemonClient,
     session: String,
@@ -876,6 +920,7 @@ pub async fn stream_session_deltas(
     mut after_seq: u64,
     tx: std::sync::mpsc::SyncSender<UiEvent>,
 ) {
+    let mut buffered: Option<(Option<String>, String, Option<String>)> = None;
     loop {
         if let Ok(mut response) = client.open_session_stream(&session, after_seq).await {
             let mut decoder = fcode_provider::SseStreamDecoder::new();
@@ -883,7 +928,6 @@ pub async fn stream_session_deltas(
                 let Ok(events) = decoder.feed(&chunk) else {
                     break;
                 };
-                let mut disconnected = false;
                 for event in events {
                     let Ok(payload) = serde_json::from_str::<Value>(&event.data) else {
                         continue;
@@ -893,6 +937,7 @@ pub async fn stream_session_deltas(
                             if payload["session_id"].as_str() != Some(session.as_str()) {
                                 continue;
                             }
+                            let turn_id = payload["turn_id"].as_str().map(str::to_string);
                             let text = payload["text"].as_str().unwrap_or("").to_string();
                             let reasoning = payload["reasoning"]
                                 .as_str()
@@ -901,19 +946,43 @@ pub async fn stream_session_deltas(
                             if text.is_empty() && reasoning.is_none() {
                                 continue;
                             }
-                            let sent = push_event(
+                            // Continue the run the render loop could not accept
+                            // yet. A run of another turn is never mixed in; its
+                            // text arrives durably instead.
+                            let (turn_id, text, reasoning) = match buffered.take() {
+                                Some((buffer_turn, mut buffer_text, buffer_reasoning))
+                                    if buffer_turn == turn_id =>
+                                {
+                                    buffer_text.push_str(&text);
+                                    (
+                                        buffer_turn,
+                                        buffer_text,
+                                        merge_reasoning(buffer_reasoning, reasoning),
+                                    )
+                                }
+                                _ => (turn_id, text, reasoning),
+                            };
+                            if text.len() > MAX_BUFFERED_DELTA_BYTES {
+                                // Unbounded growth is worse than a provisional
+                                // bubble the durable message will replace.
+                                continue;
+                            }
+                            let parts = (turn_id, text, reasoning);
+                            match push_event(
                                 &tx,
                                 UiEvent::AssistantDelta {
                                     session: session.clone(),
                                     generation,
-                                    text,
-                                    reasoning,
+                                    turn_id: parts.0.clone(),
+                                    text: parts.1.clone(),
+                                    reasoning: parts.2.clone(),
                                 },
                             )
-                            .await;
-                            if !sent {
-                                disconnected = true;
-                                break;
+                            .await
+                            {
+                                PushOutcome::Sent => {}
+                                PushOutcome::Saturated => buffered = Some(parts),
+                                PushOutcome::Disconnected => return,
                             }
                         }
                         Some("session") => {
@@ -924,9 +993,29 @@ pub async fn stream_session_deltas(
                         _ => {}
                     }
                 }
-                if disconnected {
-                    return;
+            }
+        }
+        // Give a recovered render loop the buffered run before reconnecting.
+        if let Some(parts) = buffered.take() {
+            match push_event(
+                &tx,
+                UiEvent::AssistantDelta {
+                    session: session.clone(),
+                    generation,
+                    turn_id: parts.0.clone(),
+                    text: parts.1.clone(),
+                    reasoning: parts.2.clone(),
+                },
+            )
+            .await
+            {
+                PushOutcome::Sent => {}
+                PushOutcome::Saturated => {
+                    // Still unwritable: keep the run for the next connection
+                    // instead of losing it while the stream reconnects.
+                    buffered = Some(parts);
                 }
+                PushOutcome::Disconnected => return,
             }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1343,12 +1432,14 @@ mod v105_tests {
                 if let UiEvent::AssistantDelta {
                     session,
                     generation,
+                    turn_id,
                     text,
                     reasoning,
                 } = event
                 {
                     assert_eq!(session, "s1");
                     assert_eq!(generation, 7);
+                    assert_eq!(turn_id.as_deref(), Some("t1"));
                     deltas.push((text, reasoning));
                 }
             }
@@ -1364,5 +1455,177 @@ mod v105_tests {
                 ("lo".to_string(), None),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn push_event_distinguishes_saturation_from_disconnection() {
+        let event = |text: &str| UiEvent::AssistantDelta {
+            session: "s1".to_string(),
+            generation: 1,
+            turn_id: Some("t1".to_string()),
+            text: text.to_string(),
+            reasoning: None,
+        };
+        // A full channel is backpressure the producer can survive...
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<UiEvent>(1);
+        assert_eq!(push_event(&tx, event("a")).await, PushOutcome::Sent);
+        assert_eq!(
+            push_event(&tx, event("b")).await,
+            PushOutcome::Saturated,
+            "a full channel with a live receiver is saturation, not death"
+        );
+        // ...while a dropped receiver ends the producer for good.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<UiEvent>(1);
+        drop(rx);
+        assert_eq!(push_event(&tx, event("c")).await, PushOutcome::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn stream_task_survives_channel_saturation_without_losing_text() {
+        // Connection 1 floods deltas while nobody reads the UI channel; the
+        // task must buffer (not quit), reconnect, and still deliver every
+        // character exactly once in order.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut connections = listener.incoming();
+            if let Some(Ok(mut stream)) = connections.next() {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                let body = concat!(
+                    "event: delta\n",
+                    "data: {\"session_id\":\"s1\",\"turn_id\":\"t1\",\"text\":\"a\"}\n\n",
+                    "event: delta\n",
+                    "data: {\"session_id\":\"s1\",\"turn_id\":\"t1\",\"text\":\"b\"}\n\n",
+                    "event: delta\n",
+                    "data: {\"session_id\":\"s1\",\"turn_id\":\"t1\",\"text\":\"c\"}\n\n"
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+            // Later reconnects stay quiet but short, so each reconnect cycle
+            // retries the buffered run until the test drains the channel.
+            for mut stream in connections.take(8).flatten() {
+                let mut sink = [0u8; 256];
+                let _ = stream.read(&mut sink);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let client = DaemonClient::new(format!("http://{addr}")).expect("client");
+        let (tx, rx) = std::sync::mpsc::sync_channel::<UiEvent>(1);
+        let task = tokio::spawn(stream_session_deltas(client, "s1".to_string(), 3, 0, tx));
+        // Let the burst hit the saturated channel before reading anything.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut text = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while text != "abc" && tokio::time::Instant::now() < deadline {
+            if let Ok(event) = rx.try_recv() {
+                if let UiEvent::AssistantDelta { text: chunk, .. } = event {
+                    text.push_str(&chunk);
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            text, "abc",
+            "saturation may coalesce deltas but never drop, duplicate, or reorder them"
+        );
+        // The fake server parks on accept once the task is gone; joining it
+        // would block forever, so it is left to exit with the test binary.
+    }
+
+    #[tokio::test]
+    async fn poll_loop_opens_the_stream_at_the_durable_journal_tail() {
+        // The stream cursor must be the real journal tail the poller just
+        // read. A sentinel cursor would make the daemon clamp the subscription
+        // to the end of the journal and lose the live durable events.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let stream_queries: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let queries = std::sync::Arc::clone(&stream_queries);
+        let _server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for connection in listener.incoming().take(200) {
+                let Ok(mut stream) = connection else { continue };
+                let mut buffer = [0u8; 2048];
+                let Ok(read) = stream.read(&mut buffer) else {
+                    continue;
+                };
+                let first_line = String::from_utf8_lossy(&buffer[..read])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let body = if path.contains("/stream") {
+                    queries
+                        .lock()
+                        .expect("queries")
+                        .push(path.split('?').nth(1).unwrap_or("").to_string());
+                    String::new()
+                } else if path.contains("/events") {
+                    if path.contains("after_seq=0&") || path.ends_with("after_seq=0") {
+                        r#"{"events":[{"seq":1,"kind":{"type":"session_started","data":{}}},
+                           {"seq":2,"kind":{"type":"user_message","data":{"turn_id":"t1","text":"hi"}}},
+                           {"seq":3,"kind":{"type":"assistant_message","data":{"turn_id":"t1","text":"yo"}}}]}"#
+                            .to_string()
+                    } else {
+                        r#"{"events":[]}"#.to_string()
+                    }
+                } else {
+                    "{}".to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let client = DaemonClient::new(format!("http://{addr}")).expect("client");
+        let active = Arc::new(Mutex::new(Some("s1".to_string())));
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<UiEvent>(32);
+        let task = tokio::spawn(poll_loop(client, active, generation, tx));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let opened = loop {
+            let queries = stream_queries.lock().expect("queries").clone();
+            if !queries.is_empty() {
+                break queries;
+            }
+            while rx.try_recv().is_ok() {}
+            if tokio::time::Instant::now() > deadline {
+                panic!("poll_loop never opened the session stream");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        task.abort();
+        let _ = task.await;
+        for query in &opened {
+            assert_eq!(
+                query, "after_seq=3",
+                "the stream must start at the durable journal tail, never a sentinel"
+            );
+        }
     }
 }
