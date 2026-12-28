@@ -51,6 +51,12 @@ impl PermissionMode {
         matches!(self, Self::Ask | Self::SwarmAuto)
     }
 
+    /// Whether this mode permits shell execution without an approval question.
+    #[must_use]
+    pub const fn allows_shell_without_approval(self) -> bool {
+        matches!(self, Self::SwarmAuto)
+    }
+
     /// Whether this mode is read-only by construction.
     #[must_use]
     pub const fn is_read_only(self) -> bool {
@@ -130,6 +136,10 @@ mod tests {
         assert!(PermissionMode::AutoEdit.allows_write());
         assert!(!PermissionMode::AutoEdit.allows_shell());
         assert!(PermissionMode::SwarmAuto.allows_shell());
+        assert!(!PermissionMode::Ask.allows_shell_without_approval());
+        assert!(!PermissionMode::Plan.allows_shell_without_approval());
+        assert!(!PermissionMode::AutoEdit.allows_shell_without_approval());
+        assert!(PermissionMode::SwarmAuto.allows_shell_without_approval());
         assert!("root".parse::<PermissionMode>().is_err());
     }
 

@@ -4,14 +4,29 @@
 //! Optional, fail-safe post-edit LSP diagnostics.
 //!
 //! The manager is deliberately best-effort: missing binaries, disabled mode,
-//! startup failures, protocol errors, and timeouts all degrade to `None` so
-//! file edits never fail because of a language server. Each warm server runs
-//! in its own process group on Unix and inside a kill-on-close Windows Job
-//! Object so dropping or shutting down the manager terminates the full tree.
-//! All per-server growth is bounded: header lines and messages are capped,
-//! queued message bytes stay under a budget (and a dropped message is never
-//! reported as "no problems"), and open documents plus warm servers are kept
-//! in LRU maps whose evicted entries are terminated.
+//! denied authorization, startup failures, protocol errors, and timeouts all
+//! degrade to `None` so file edits never fail because of a language server.
+//!
+//! A language server can execute repository code, so the dispatcher starts or
+//! reuses one only when the session may run shell commands without an approval
+//! question under the same `run_command` authorization (shell enabled, a
+//! prompt-free permission mode, and an allowlisted resolved server name). The
+//! process always runs inside the `run_command` OS sandbox helper with
+//! workspace access and no network capability, and a warm server is retired
+//! instead of reused when that permission is gone. rust-analyzer settings
+//! additionally disable build scripts, proc macros, and check-on-save.
+//!
+//! Each warm server runs in its own process group on Unix and inside a
+//! kill-on-close Windows Job Object, created suspended and assigned before it
+//! resumes, so dropping or shutting down the manager terminates the full tree.
+//! On Unix the reaper detects a self-exited leader with `waitid(WNOWAIT)`,
+//! kills the process group while the unreaped child still pins its identity,
+//! and only then reaps it. A diagnostics timeout retires the server so a late
+//! unversioned publication cannot be attributed to the next edit. All
+//! per-server growth is bounded: header lines and messages are capped, queued
+//! message bytes stay under a budget (and a dropped message is never reported
+//! as "no problems"), and open documents plus warm servers are kept in LRU
+//! maps whose evicted entries are terminated.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -24,6 +39,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
+#[cfg(unix)]
+use tokio::process::ChildStdout;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -50,6 +67,10 @@ const MAX_WARM_SERVERS: usize = 4;
 /// `DETACHED_PROCESS`; Windows then ignores `CREATE_NO_WINDOW`.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Spawn flag for Windows children: create the process suspended so it can
+/// be assigned to the kill-on-close job before it runs or spawns descendants.
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
 /// Languages with a supported out-of-the-box language server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -97,6 +118,30 @@ impl LspLanguage {
     }
 }
 
+/// Rust-analyzer settings that keep repository code from running even inside
+/// the sandbox: no build scripts, no proc-macro server, no check-on-save.
+fn rust_analyzer_config() -> Value {
+    json!({
+        "cargo": {"buildScripts": {"enable": false}},
+        "procMacro": {"enable": false},
+        "checkOnSave": false
+    })
+}
+
+fn initialization_options(language: LspLanguage) -> Option<Value> {
+    match language {
+        LspLanguage::Rust => Some(rust_analyzer_config()),
+        LspLanguage::TypeScript | LspLanguage::Python => None,
+    }
+}
+
+fn configuration_value(language: LspLanguage, section: Option<&str>) -> Value {
+    match (language, section) {
+        (LspLanguage::Rust, Some("rust-analyzer")) => rust_analyzer_config(),
+        _ => Value::Null,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ServerCommand {
     program: String,
@@ -120,7 +165,7 @@ struct ServerKey {
 struct ProcessGuard {
     killed: AtomicBool,
     #[cfg(unix)]
-    child: StdMutex<Option<tokio::process::Child>>,
+    child: StdMutex<Option<std::process::Child>>,
     #[cfg(not(unix))]
     pid: u32,
     #[cfg(windows)]
@@ -129,7 +174,7 @@ struct ProcessGuard {
 
 impl ProcessGuard {
     #[cfg(unix)]
-    fn new(child: tokio::process::Child) -> Self {
+    fn new(child: std::process::Child) -> Self {
         Self {
             killed: AtomicBool::new(false),
             child: StdMutex::new(Some(child)),
@@ -163,12 +208,9 @@ impl ProcessGuard {
                 // cannot belong to a recycled pid. The shared helper sends the
                 // kernel `kill` syscall; the child was spawned with
                 // `process_group(0)`, so its group id equals its pid.
-                if let Some(pid) = child.id() {
-                    let _ = fcode_winjob::kill_process_group(pid);
-                }
-                let _ = child.start_kill();
-                // Dropping hands the unreaped child to the tokio orphan
-                // reaper when a runtime is present.
+                let _ = fcode_winjob::kill_process_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
                 drop(child);
             }
         }
@@ -196,9 +238,31 @@ impl Drop for ProcessGuard {
     }
 }
 
+/// Reports whether the direct child `pid` has exited without reaping it.
+#[cfg(unix)]
+fn leader_exited_unreaped(pid: u32) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    match rustix::process::waitid(
+        rustix::process::WaitId::Pid(pid),
+        rustix::process::WaitIdOptions::EXITED
+            | rustix::process::WaitIdOptions::NOWAIT
+            | rustix::process::WaitIdOptions::NOHANG,
+    ) {
+        Ok(Some(status)) => status.exited() || status.killed() || status.dumped(),
+        _ => false,
+    }
+}
+
 /// Reaps the warm child without ever racing a group kill: the child is taken
 /// out of the guard slot only under the same lock `kill()` uses, so exactly
 /// one of the two paths owns the child and a signal always precedes the reap.
+/// When the leader exits on its own, `waitid(WNOWAIT)` detects the exit and
+/// the process group is killed while the unreaped zombie still pins the pgid.
 #[cfg(unix)]
 async fn reap_warm_child(guard: Arc<ProcessGuard>) {
     loop {
@@ -207,18 +271,13 @@ async fn reap_warm_child(guard: Arc<ProcessGuard>) {
                 .child
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let exited = match slot.as_mut() {
-                None => return,
-                Some(child) => match child.try_wait() {
-                    Ok(Some(_status)) => true,
-                    Ok(None) => false,
-                    Err(_) => true,
-                },
+            let Some(child) = slot.as_mut() else {
+                return;
             };
-            if exited {
-                // Clear the slot in the same critical section as the reap so
-                // `kill()` can never signal the group of an already reaped
-                // pid.
+            let pid = child.id();
+            if leader_exited_unreaped(pid) {
+                let _ = fcode_winjob::kill_process_group(pid);
+                let _ = child.try_wait();
                 *slot = None;
                 return;
             }
@@ -231,6 +290,17 @@ async fn reap_warm_child(guard: Arc<ProcessGuard>) {
 struct QueuedMessage {
     bytes: usize,
     value: Value,
+}
+
+/// Why a diagnostics request did not produce a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagnosticsError {
+    /// No publication arrived before the deadline. The server may still send
+    /// an unversioned publication for this edit later, so it must not be reused.
+    TimedOut,
+    /// The stream lost or corrupted messages, or a server request overran the
+    /// deadline. The result cannot be trusted as a clean file.
+    Failed,
 }
 
 /// LRU of documents announced to one server: URI -> last sent version.
@@ -363,21 +433,34 @@ struct LspServer {
 
 impl LspServer {
     async fn start(command: ServerCommand, root: PathBuf, language: LspLanguage) -> Option<Self> {
+        // Only platforms with an OS sandbox for `run_command` may start a
+        // language server; unsupported hosts fail closed without spawning.
+        if !cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )) {
+            return None;
+        }
         let root_uri = url::Url::from_directory_path(&root).ok()?.to_string();
         let root_name = root
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("workspace")
             .to_string();
+        let temp_dir = root.join(".fcode-tmp");
+        let _ = std::fs::create_dir_all(&temp_dir);
 
-        let mut child_command = tokio::process::Command::new(&command.program);
+        // Servers always run through the same sandbox helper as `run_command`,
+        // with workspace access and no network capability.
+        let mut child_command =
+            crate::dispatcher::sandboxed_command(&command.program, &command.args, &root, false)
+                .ok()?;
         child_command
-            .args(&command.args)
             .current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
             .env_clear();
         // PATH is forwarded filtered (see `sanitize_path_for_child`): the
         // resolver above refuses untrusted entries, and the child environment
@@ -392,9 +475,6 @@ impl LspServer {
             "PATHEXT",
             "APPDATA",
             "LOCALAPPDATA",
-            "TMP",
-            "TEMP",
-            "TMPDIR",
             "RUSTUP_HOME",
             "CARGO_HOME",
             "NODE_PATH",
@@ -409,67 +489,87 @@ impl LspServer {
                 child_command.env(key, value);
             }
         }
+        child_command
+            .env("TMPDIR", &temp_dir)
+            .env("TMP", &temp_dir)
+            .env("TEMP", &temp_dir);
         #[cfg(unix)]
-        child_command.process_group(0);
-        #[cfg(windows)]
-        child_command.creation_flags(CREATE_NO_WINDOW);
+        {
+            use std::os::unix::process::CommandExt as _;
+            child_command.process_group(0);
+        }
+        #[cfg(unix)]
         let mut child = child_command.spawn().ok()?;
         #[cfg(not(unix))]
-        let pid = child.id()?;
-        #[cfg(windows)]
-        let job = {
-            let handle = match child.raw_handle() {
-                Some(handle) => handle,
-                None => {
-                    let _ = child.start_kill();
-                    return None;
-                }
-            };
-            match fcode_winjob::JobObject::create() {
-                Ok(job) => {
-                    if job.assign(handle).is_err() {
-                        let _ = child.start_kill();
-                        return None;
-                    }
-                    job
-                }
+        let (mut child, job) = {
+            // Windows children need tokio's overlapped named pipes: std
+            // anonymous pipes cannot be registered with the tokio driver.
+            let mut command: tokio::process::Command = child_command.into();
+            #[cfg(windows)]
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+            let mut child = command.spawn().ok()?;
+            let job = match fcode_winjob::JobObject::create() {
+                Ok(job) => job,
                 Err(_) => {
                     let _ = child.start_kill();
                     return None;
                 }
+            };
+            // The suspended process is assigned to the kill-on-close job
+            // before it can run or create any descendant, then resumed.
+            #[cfg(windows)]
+            {
+                let assigned = child
+                    .raw_handle()
+                    .map(|handle| job.assign_and_resume(handle))
+                    .unwrap_or_else(|| Err(std::io::Error::other("child already exited")));
+                if assigned.is_err() {
+                    let _ = child.start_kill();
+                    return None;
+                }
             }
+            (child, job)
         };
-        let stdin = match child.stdin.take() {
-            Some(stdin) => stdin,
-            None => {
-                let _ = child.start_kill();
-                return None;
-            }
-        };
-        let stdout = match child.stdout.take() {
-            Some(stdout) => stdout,
-            None => {
-                let _ = child.start_kill();
-                return None;
-            }
-        };
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
         #[cfg(unix)]
         let guard = Arc::new(ProcessGuard::new(child));
-        #[cfg(unix)]
-        {
-            let reaper_guard = Arc::clone(&guard);
-            tokio::spawn(reap_warm_child(reaper_guard));
-        }
         #[cfg(not(unix))]
         let guard = {
+            let pid = child.id().unwrap_or_default();
             let guard = Arc::new(ProcessGuard::new(pid));
             #[cfg(windows)]
             guard.attach_job(job);
+            #[cfg(not(windows))]
+            drop(job);
             tokio::spawn(async move {
                 let _ = child.wait().await;
             });
             guard
         };
+        // Unix hands out anonymous pipes that must be registered with tokio
+        // here; Windows children already use tokio's overlapped pipes.
+        #[cfg(unix)]
+        let stdin = stdin.and_then(|stdin| ChildStdin::from_std(stdin).ok());
+        #[cfg(not(unix))]
+        let stdin = stdin;
+        let Some(stdin) = stdin else {
+            guard.kill();
+            return None;
+        };
+        #[cfg(unix)]
+        let stdout = stdout.and_then(|stdout| ChildStdout::from_std(stdout).ok());
+        #[cfg(not(unix))]
+        let stdout = stdout;
+        let Some(stdout) = stdout else {
+            guard.kill();
+            return None;
+        };
+        #[cfg(unix)]
+        {
+            let reaper_guard = Arc::clone(&guard);
+            tokio::spawn(reap_warm_child(reaper_guard));
+        }
         let (tx, rx) = mpsc::channel(256);
         let queue_bytes = Arc::new(AtomicUsize::new(0));
         let dropped = Arc::new(AtomicBool::new(false));
@@ -492,7 +592,7 @@ impl LspServer {
             diagnostics_timeout: DIAGNOSTICS_TIMEOUT,
         };
 
-        let initialize = json!({
+        let mut initialize = json!({
             "processId": std::process::id(),
             "clientInfo": {"name": "fcode", "version": env!("CARGO_PKG_VERSION")},
             "rootUri": root_uri,
@@ -518,6 +618,9 @@ impl LspServer {
                 "window": {"workDoneProgress": true}
             }
         });
+        if let Some(options) = initialization_options(language) {
+            initialize["initializationOptions"] = options;
+        }
         if server
             .request("initialize", initialize, INIT_TIMEOUT)
             .await
@@ -529,6 +632,19 @@ impl LspServer {
         if server.notify("initialized", json!({})).await.is_err() {
             server.shutdown();
             return None;
+        }
+        if language == LspLanguage::Rust {
+            let params = json!({
+                "settings": {"rust-analyzer": rust_analyzer_config()}
+            });
+            if server
+                .notify("workspace/didChangeConfiguration", params)
+                .await
+                .is_err()
+            {
+                server.shutdown();
+                return None;
+            }
         }
         Some(server)
     }
@@ -631,11 +747,22 @@ impl LspServer {
             return Err(());
         }
         let result = if method == "workspace/configuration" {
-            let count = message
+            let values = message
                 .pointer("/params/items")
                 .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            json!(vec![Value::Null; count])
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|item| {
+                            configuration_value(
+                                self.language,
+                                item.get("section").and_then(Value::as_str),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            json!(values)
         } else {
             Value::Null
         };
@@ -653,7 +780,7 @@ impl LspServer {
         &mut self,
         workspace_root: &Path,
         path: &Path,
-    ) -> Result<Option<String>, ()> {
+    ) -> Result<Option<String>, DiagnosticsError> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(_) => return Ok(None),
@@ -663,19 +790,23 @@ impl LspServer {
             Err(_) => return Ok(None),
         };
         if self.dropped.load(Ordering::Acquire) {
-            return Err(());
+            return Err(DiagnosticsError::Failed);
         }
         let (open, version, evicted) = self.documents.touch(&uri);
         if let Some(closed_uri) = evicted {
             let params = json!({ "textDocument": { "uri": closed_uri } });
-            self.notify("textDocument/didClose", params).await?;
+            self.notify("textDocument/didClose", params)
+                .await
+                .map_err(|()| DiagnosticsError::Failed)?;
         }
         let version = if open {
             let params = json!({
                 "textDocument": {"uri": uri, "version": version},
                 "contentChanges": [{"text": text}]
             });
-            self.notify("textDocument/didChange", params).await?;
+            self.notify("textDocument/didChange", params)
+                .await
+                .map_err(|()| DiagnosticsError::Failed)?;
             version
         } else {
             let language_id = self.language.language_id(path);
@@ -687,35 +818,42 @@ impl LspServer {
                     "text": text
                 }
             });
-            self.notify("textDocument/didOpen", params).await?;
+            self.notify("textDocument/didOpen", params)
+                .await
+                .map_err(|()| DiagnosticsError::Failed)?;
             version
         };
 
         let deadline = Instant::now() + self.diagnostics_timeout;
         loop {
             if self.dropped.load(Ordering::Acquire) {
-                return Err(());
+                return Err(DiagnosticsError::Failed);
             }
             let Some(message) = self.next_until(deadline).await else {
                 if self.rx.is_closed() {
-                    return Err(());
+                    return Err(DiagnosticsError::Failed);
                 }
                 // A dropped message may have been this document's diagnostics.
                 // Timeouts after a drop must fail (tearing the server down)
                 // instead of reporting the file as problem-free.
                 if self.dropped.load(Ordering::Acquire) {
-                    return Err(());
+                    return Err(DiagnosticsError::Failed);
                 }
-                return Ok(None);
+                // A timed-out server may still publish unversioned diagnostics
+                // for this edit; retire it instead of attributing that late
+                // publication to the next edit.
+                return Err(DiagnosticsError::TimedOut);
             };
             if self.dropped.load(Ordering::Acquire) {
-                return Err(());
+                return Err(DiagnosticsError::Failed);
             }
             let Some(method) = message.get("method").and_then(Value::as_str) else {
                 continue;
             };
             if message.get("id").is_some() {
-                self.handle_incoming(&message, deadline).await?;
+                self.handle_incoming(&message, deadline)
+                    .await
+                    .map_err(|()| DiagnosticsError::Failed)?;
                 continue;
             }
             if method != "textDocument/publishDiagnostics" {
@@ -743,7 +881,7 @@ impl LspServer {
                 .unwrap_or_default();
             let formatted = format_diagnostics(workspace_root, path, &diagnostics);
             if self.dropped.load(Ordering::Acquire) {
-                return Err(());
+                return Err(DiagnosticsError::Failed);
             }
             return Ok(formatted);
         }
@@ -955,6 +1093,7 @@ fn truncate_bytes(value: &mut String, max: usize) {
 struct ServerEntry {
     server: Arc<AsyncMutex<LspServer>>,
     guard: Arc<ProcessGuard>,
+    command: ServerCommand,
 }
 
 /// Terminates an evicted or removed server: first the process tree, then the
@@ -975,6 +1114,7 @@ pub struct LspManager {
     overrides: HashMap<LspLanguage, ServerCommand>,
     servers: StdMutex<WarmServers<ServerEntry>>,
     failed: StdMutex<HashSet<ServerKey>>,
+    diagnostics_timeout: Duration,
 }
 
 impl Default for LspManager {
@@ -1009,6 +1149,7 @@ impl LspManager {
             overrides: HashMap::new(),
             servers: StdMutex::new(WarmServers::default()),
             failed: StdMutex::new(HashSet::new()),
+            diagnostics_timeout: DIAGNOSTICS_TIMEOUT,
         }
     }
 
@@ -1021,11 +1162,18 @@ impl LspManager {
             overrides: HashMap::new(),
             servers: StdMutex::new(WarmServers::default()),
             failed: StdMutex::new(HashSet::new()),
+            diagnostics_timeout: DIAGNOSTICS_TIMEOUT,
         }
     }
 
     /// Build an enabled manager when `FCODE_LSP` is explicitly set to a truthy
-    /// value. Unset or falsy values keep diagnostics disabled.
+    /// value (`1`, `true`, `yes`, `on`, `enabled`). Unset or falsy values keep
+    /// diagnostics disabled.
+    ///
+    /// Enabling the manager does not grant execution rights: the dispatcher
+    /// starts or reuses a server only for a session that may run shell
+    /// commands without an approval question through the `run_command`
+    /// allowlist, and always inside the OS sandbox used by `run_command`.
     #[must_use]
     pub fn from_env() -> Option<Self> {
         let value = std::env::var("FCODE_LSP").ok()?;
@@ -1034,6 +1182,12 @@ impl LspManager {
             "1" | "true" | "yes" | "on" | "enabled"
         );
         enabled.then(Self::new)
+    }
+
+    #[cfg(all(test, unix))]
+    fn with_diagnostics_timeout(mut self, timeout: Duration) -> Self {
+        self.diagnostics_timeout = timeout;
+        self
     }
 
     /// Override the language server command for one language.
@@ -1091,11 +1245,15 @@ impl LspManager {
         None
     }
 
-    async fn get_or_start(
+    async fn get_or_start<F>(
         &self,
         language: LspLanguage,
         root: PathBuf,
-    ) -> Option<Arc<AsyncMutex<LspServer>>> {
+        authorize: &F,
+    ) -> Option<Arc<AsyncMutex<LspServer>>>
+    where
+        F: Fn(&str, &[String]) -> bool,
+    {
         if !self.is_enabled() {
             return None;
         }
@@ -1112,25 +1270,39 @@ impl LspManager {
                 return None;
             }
         }
-        {
+        let existing = {
             let mut servers = self
                 .servers
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if let Some(entry) = servers.get(&key) {
+            servers.get(&key)
+        };
+        if let Some(entry) = existing {
+            if authorize(&entry.command.program, &entry.command.args) {
                 return Some(entry.server);
             }
+            // The session lost shell permission: retire the warm server so it
+            // cannot be used for this or any later edit.
+            if let Some(removed) = self.remove_if_current(&key, &entry.server) {
+                retire_server(removed).await;
+            }
+            return None;
         }
         let command = self.resolve_command(language, &root)?;
-        let Some(server) = LspServer::start(command, root, language).await else {
+        if !authorize(&command.program, &command.args) {
+            return None;
+        }
+        let Some(mut server) = LspServer::start(command.clone(), root, language).await else {
             self.failed
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .insert(key);
             return None;
         };
+        server.diagnostics_timeout = self.diagnostics_timeout;
         let guard = server.guard.clone();
         let server = Arc::new(AsyncMutex::new(server));
+        let mut existing_race = None;
         let evicted = {
             let mut servers = self
                 .servers
@@ -1142,23 +1314,53 @@ impl LspManager {
                 return None;
             }
             if let Some(existing) = servers.get(&key) {
-                let server = existing.server;
-                drop(servers);
-                guard.kill();
-                return Some(server);
+                let authorized = authorize(&existing.command.program, &existing.command.args);
+                let existing_server = existing.server.clone();
+                let stale = if authorized {
+                    None
+                } else {
+                    servers.remove(&key)
+                };
+                existing_race = Some((authorized, existing_server, stale));
+                None
+            } else {
+                servers.insert(
+                    key,
+                    ServerEntry {
+                        server: server.clone(),
+                        guard: Arc::clone(&guard),
+                        command,
+                    },
+                )
             }
-            servers.insert(
-                key,
-                ServerEntry {
-                    server: server.clone(),
-                    guard,
-                },
-            )
         };
+        if let Some((authorized, existing_server, stale)) = existing_race {
+            guard.kill();
+            if let Some(stale) = stale {
+                retire_server(stale).await;
+            }
+            return authorized.then_some(existing_server);
+        }
         if let Some(evicted) = evicted {
             retire_server(evicted).await;
         }
         Some(server)
+    }
+
+    fn remove_if_current(
+        &self,
+        key: &ServerKey,
+        server: &Arc<AsyncMutex<LspServer>>,
+    ) -> Option<ServerEntry> {
+        let mut servers = self
+            .servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let ours = servers
+            .entries
+            .get(key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.server, server));
+        if ours { servers.remove(key) } else { None }
     }
 
     /// Remove `server` from the warm map and mark its key as failed, but
@@ -1168,21 +1370,7 @@ impl LspManager {
     /// neither evict the replacement nor poison the key: this failure says
     /// nothing about the newer server.
     fn forget_failed_server(&self, key: &ServerKey, server: &Arc<AsyncMutex<LspServer>>) {
-        let ours = {
-            let mut servers = self
-                .servers
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let ours = servers
-                .entries
-                .get(key)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.server, server));
-            if ours {
-                servers.remove(key);
-            }
-            ours
-        };
-        if ours {
+        if self.remove_if_current(key, server).is_some() {
             self.failed
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -1192,12 +1380,21 @@ impl LspManager {
 
     /// Notify the warm server for `path` and return a bounded, concise
     /// diagnostic summary. Always returns `None` on unsupported files,
-    /// disabled managers, binary absence, protocol failures, or timeouts.
-    pub async fn diagnostics_after_edit(
+    /// disabled managers, binary absence, denied authorization, protocol
+    /// failures, or timeouts.
+    ///
+    /// `authorize` is called with the resolved server program and arguments
+    /// before a server is started or reused; when it returns `false`, any warm
+    /// server for this key is terminated and no diagnostics are reported.
+    pub async fn diagnostics_after_edit<F>(
         &self,
         workspace_root: &Path,
         path: &Path,
-    ) -> Option<String> {
+        authorize: F,
+    ) -> Option<String>
+    where
+        F: Fn(&str, &[String]) -> bool,
+    {
         if !self.is_enabled() {
             return None;
         }
@@ -1208,11 +1405,23 @@ impl LspManager {
         let root =
             std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let server = self.get_or_start(language, root.clone()).await?;
+        let server = self
+            .get_or_start(language, root.clone(), &authorize)
+            .await?;
         let mut guard = server.lock().await;
         match guard.diagnostics(&root, &path).await {
             Ok(result) => result,
-            Err(()) => {
+            Err(DiagnosticsError::TimedOut) => {
+                guard.shutdown();
+                drop(guard);
+                let key = ServerKey { language, root };
+                if let Some(removed) = self.remove_if_current(&key, &server) {
+                    retire_server(removed).await;
+                }
+                drop(server);
+                None
+            }
+            Err(DiagnosticsError::Failed) => {
                 guard.shutdown();
                 drop(guard);
                 let key = ServerKey { language, root };
@@ -1352,6 +1561,10 @@ fn is_executable_file(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    fn allow_all(_: &str, _: &[String]) -> bool {
+        true
+    }
+
     #[tokio::test]
     async fn disabled_and_missing_binary_managers_are_noops() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1361,7 +1574,7 @@ mod tests {
         let disabled = LspManager::disabled();
         assert!(
             disabled
-                .diagnostics_after_edit(dir.path(), &file)
+                .diagnostics_after_edit(dir.path(), &file, allow_all)
                 .await
                 .is_none()
         );
@@ -1373,7 +1586,7 @@ mod tests {
         );
         assert!(
             missing
-                .diagnostics_after_edit(dir.path(), &file)
+                .diagnostics_after_edit(dir.path(), &file, allow_all)
                 .await
                 .is_none()
         );
@@ -1474,6 +1687,151 @@ done
 "#;
 
     #[cfg(unix)]
+    const MOCK_LSP_EXIT_SCRIPT: &str = r#"#!/bin/sh
+pidfile="$1"
+sleep 300 &
+grandchild=$!
+printf '%s\n%s\n' "$$" "$grandchild" > "$pidfile"
+cr=$(printf '\r')
+send_frame() {
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%"$cr"}
+  case "$line" in
+    [Cc]ontent-[Ll]ength:*)
+      len=${line#*:}
+      len=$(printf '%s' "$len" | tr -d ' \r')
+      ;;
+    '') continue ;;
+    *) continue ;;
+  esac
+  IFS= read -r blank || exit 0
+  blank=${blank%"$cr"}
+  while [ -n "$blank" ]; do
+    IFS= read -r blank || exit 0
+    blank=${blank%"$cr"}
+  done
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  case "$body" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      send_frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}"
+      ;;
+    *'"method":"initialized"'*)
+      exit 0
+      ;;
+    *) ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    const MOCK_LSP_DELAYED_SCRIPT: &str = r#"#!/bin/sh
+counter="$1"
+cr=$(printf '\r')
+send_frame() {
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}
+send_diag() {
+  uri="$1"
+  message="$2"
+  body="{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"message\":\"$message\"}]}}"
+  send_frame "$body"
+}
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%"$cr"}
+  case "$line" in
+    [Cc]ontent-[Ll]ength:*)
+      len=${line#*:}
+      len=$(printf '%s' "$len" | tr -d ' \r')
+      ;;
+    '') continue ;;
+    *) continue ;;
+  esac
+  IFS= read -r blank || exit 0
+  blank=${blank%"$cr"}
+  while [ -n "$blank" ]; do
+    IFS= read -r blank || exit 0
+    blank=${blank%"$cr"}
+  done
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  case "$body" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      send_frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}"
+      ;;
+    *'"method":"textDocument/didOpen"'*)
+      count=$(cat "$counter" 2>/dev/null || printf 0)
+      count=$((count + 1))
+      printf '%s' "$count" > "$counter"
+      uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+      if [ "$count" -eq 1 ]; then
+        sleep 0.4
+        send_diag "$uri" "stale diagnostic"
+      else
+        send_diag "$uri" "fresh diagnostic"
+      fi
+      ;;
+    *'"method":"textDocument/didChange"'*)
+      uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+      send_diag "$uri" "stale diagnostic"
+      ;;
+    *) ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    const MOCK_LSP_SANDBOX_SCRIPT: &str = r#"#!/bin/sh
+outside="$1"
+cr=$(printf '\r')
+send_frame() {
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%"$cr"}
+  case "$line" in
+    [Cc]ontent-[Ll]ength:*)
+      len=${line#*:}
+      len=$(printf '%s' "$len" | tr -d ' \r')
+      ;;
+    '') continue ;;
+    *) continue ;;
+  esac
+  IFS= read -r blank || exit 0
+  blank=${blank%"$cr"}
+  while [ -n "$blank" ]; do
+    IFS= read -r blank || exit 0
+    blank=${blank%"$cr"}
+  done
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  case "$body" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      send_frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}"
+      ;;
+    *'"method":"textDocument/didOpen"'*)
+      uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+      if printf 'escaped' > "$outside" 2>/dev/null; then
+        message="escaped sandbox"
+      else
+        message="sandbox blocked write"
+      fi
+      send_frame "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"message\":\"$message\"}]}}"
+      ;;
+    *) ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
     fn write_mock_script(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let script_path = dir.join(name);
@@ -1504,7 +1862,7 @@ done
         use fcode_protocol::{SessionId, ToolCallId, TurnId};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let script = write_mock_script(dir.path(), "mock_lsp.sh", MOCK_LSP_SCRIPT);
+        let script = write_mock_script(dir.path(), "cargo", MOCK_LSP_SCRIPT);
         let pidfile = dir.path().join("mock.pid");
         let logfile = dir.path().join("mock.log");
 
@@ -1573,6 +1931,292 @@ done
             "mock LSP grandchild leaked after teardown"
         );
         drop(dispatcher);
+    }
+
+    #[test]
+    fn rust_analyzer_settings_disable_repository_code_execution() {
+        let config = rust_analyzer_config();
+        assert_eq!(config["cargo"]["buildScripts"]["enable"], json!(false));
+        assert_eq!(config["procMacro"]["enable"], json!(false));
+        assert_eq!(config["checkOnSave"], json!(false));
+        assert_eq!(
+            initialization_options(LspLanguage::Rust),
+            Some(config.clone())
+        );
+        assert_eq!(initialization_options(LspLanguage::TypeScript), None);
+        assert_eq!(
+            configuration_value(LspLanguage::Rust, Some("rust-analyzer")),
+            config
+        );
+        assert_eq!(
+            configuration_value(LspLanguage::Rust, Some("other")),
+            Value::Null
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lsp_requires_unprompted_shell_permission_and_retires_warm_server() {
+        use crate::dispatcher::WorkspaceDispatcher;
+        use crate::permission::{PermissionMode, PermissionRegistry};
+        use fcode_core::{ToolDispatcher, ToolInvocation};
+        use fcode_protocol::{SessionId, ToolCallId, TurnId};
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let script = write_mock_script(workspace.path(), "cargo", MOCK_LSP_SCRIPT);
+        let pidfile = workspace.path().join("mock.pid");
+        let logfile = workspace.path().join("mock.log");
+        let manager = Arc::new(LspManager::new().with_command(
+            LspLanguage::Rust,
+            script.to_string_lossy().into_owned(),
+            vec![
+                pidfile.to_string_lossy().into_owned(),
+                logfile.to_string_lossy().into_owned(),
+            ],
+        ));
+        let permissions = Arc::new(PermissionRegistry::new());
+        let session = SessionId::new();
+        let dispatcher = WorkspaceDispatcher::new()
+            .with_permissions(Arc::clone(&permissions))
+            .with_lsp(Arc::clone(&manager));
+        let invocation = |content: &str| ToolInvocation {
+            session_id: session,
+            cwd: workspace.path().to_path_buf(),
+            bound_cwd: None,
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new(),
+            tool: "write_file".to_string(),
+            arguments: json!({"path": "main.rs", "content": content}),
+            approved_by_user: false,
+        };
+
+        for mode in [PermissionMode::Ask, PermissionMode::AutoEdit] {
+            permissions.set(session, mode);
+            let output = dispatcher
+                .dispatch(invocation("fn main() { let unused = 1; }\n"))
+                .await
+                .expect("write still allowed");
+            assert!(!output.contains("[lsp]"), "{mode:?}: {output}");
+            assert!(
+                !output.to_ascii_lowercase().contains("no problems"),
+                "{mode:?}: {output}"
+            );
+            assert!(
+                !pidfile.exists() && !logfile.exists(),
+                "{mode:?}: server must not start without prompt-free shell permission"
+            );
+        }
+
+        permissions.set(session, PermissionMode::SwarmAuto);
+        let output = dispatcher
+            .dispatch(invocation("fn main() { let unused = 1; }\n"))
+            .await
+            .expect("write with diagnostics");
+        assert!(output.contains("[lsp]"), "{output}");
+        let first_pids = std::fs::read_to_string(&pidfile).expect("pidfile");
+        let first_server_pid: u32 = first_pids
+            .lines()
+            .next()
+            .and_then(|line| line.trim().parse().ok())
+            .expect("first server pid");
+        assert!(process_alive(first_server_pid));
+
+        permissions.set(session, PermissionMode::AutoEdit);
+        let output = dispatcher
+            .dispatch(invocation("fn main() { let other = 2; }\n"))
+            .await
+            .expect("write after permission loss");
+        assert!(!output.contains("[lsp]"), "{output}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while process_alive(first_server_pid) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !process_alive(first_server_pid),
+            "warm server must be retired after shell permission is gone"
+        );
+
+        permissions.set(session, PermissionMode::SwarmAuto);
+        let output = dispatcher
+            .dispatch(invocation("fn main() { let third = 3; }\n"))
+            .await
+            .expect("write after permission restored");
+        assert!(output.contains("[lsp]"), "{output}");
+        let second_pids = std::fs::read_to_string(&pidfile).expect("pidfile");
+        let second_server_pid: u32 = second_pids
+            .lines()
+            .next()
+            .and_then(|line| line.trim().parse().ok())
+            .expect("second server pid");
+        assert_ne!(
+            first_server_pid, second_server_pid,
+            "a fresh server must be started after permission returns"
+        );
+        let log = std::fs::read_to_string(&logfile).expect("log");
+        assert_eq!(
+            log.lines().filter(|line| *line == "didOpen").count(),
+            2,
+            "{log}"
+        );
+        manager.shutdown().await;
+        drop(dispatcher);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lsp_does_not_start_when_shell_is_disabled() {
+        use crate::dispatcher::WorkspaceDispatcher;
+        use crate::permission::{PermissionMode, PermissionRegistry};
+        use fcode_core::{ToolDispatcher, ToolInvocation};
+        use fcode_protocol::{SessionId, ToolCallId, TurnId};
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let script = write_mock_script(workspace.path(), "cargo", MOCK_LSP_SCRIPT);
+        let pidfile = workspace.path().join("mock.pid");
+        let logfile = workspace.path().join("mock.log");
+        let manager = Arc::new(LspManager::new().with_command(
+            LspLanguage::Rust,
+            script.to_string_lossy().into_owned(),
+            vec![
+                pidfile.to_string_lossy().into_owned(),
+                logfile.to_string_lossy().into_owned(),
+            ],
+        ));
+        let permissions = Arc::new(PermissionRegistry::new());
+        let session = SessionId::new();
+        permissions.set(session, PermissionMode::SwarmAuto);
+        let dispatcher = WorkspaceDispatcher::new()
+            .with_permissions(permissions)
+            .without_shell()
+            .with_lsp(Arc::clone(&manager));
+        let output = dispatcher
+            .dispatch(ToolInvocation {
+                session_id: session,
+                cwd: workspace.path().to_path_buf(),
+                bound_cwd: None,
+                turn_id: TurnId::new(),
+                call_id: ToolCallId::new(),
+                tool: "write_file".to_string(),
+                arguments: json!({"path": "main.rs", "content": "fn main() {}\n"}),
+                approved_by_user: false,
+            })
+            .await
+            .expect("write");
+        assert!(!output.contains("[lsp]"), "{output}");
+        assert!(!pidfile.exists() && !logfile.exists());
+        manager.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lsp_server_runs_inside_command_sandbox() {
+        use crate::dispatcher::WorkspaceDispatcher;
+        use crate::permission::{PermissionMode, PermissionRegistry};
+        use fcode_core::{ToolDispatcher, ToolInvocation};
+        use fcode_protocol::{SessionId, ToolCallId, TurnId};
+
+        #[cfg(target_os = "linux")]
+        if !fcode_tools::landlock_supported() {
+            return;
+        }
+        let workspace = tempfile::tempdir().expect("workspace");
+        let outside = tempfile::tempdir().expect("outside");
+        let outside_file = outside.path().join("escape.txt");
+        let script = write_mock_script(workspace.path(), "cargo", MOCK_LSP_SANDBOX_SCRIPT);
+        let manager = Arc::new(LspManager::new().with_command(
+            LspLanguage::Rust,
+            script.to_string_lossy().into_owned(),
+            vec![outside_file.to_string_lossy().into_owned()],
+        ));
+        let permissions = Arc::new(PermissionRegistry::new());
+        let session = SessionId::new();
+        permissions.set(session, PermissionMode::SwarmAuto);
+        let dispatcher = WorkspaceDispatcher::new()
+            .with_permissions(permissions)
+            .with_lsp(Arc::clone(&manager));
+        let output = dispatcher
+            .dispatch(ToolInvocation {
+                session_id: session,
+                cwd: workspace.path().to_path_buf(),
+                bound_cwd: None,
+                turn_id: TurnId::new(),
+                call_id: ToolCallId::new(),
+                tool: "write_file".to_string(),
+                arguments: json!({"path": "main.rs", "content": "fn main() {}\n"}),
+                approved_by_user: false,
+            })
+            .await
+            .expect("write");
+        assert!(output.contains("sandbox blocked write"), "{output}");
+        assert!(
+            !outside_file.exists(),
+            "language server escaped the command sandbox"
+        );
+        manager.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exiting_server_kills_remaining_process_group() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_mock_script(dir.path(), "exit_lsp.sh", MOCK_LSP_EXIT_SCRIPT);
+        let pidfile = dir.path().join("mock.pid");
+        let mut server = start_mock_server(
+            &script,
+            &[pidfile.to_string_lossy().into_owned()],
+            dir.path().to_path_buf(),
+        )
+        .await;
+        let pids = std::fs::read_to_string(&pidfile).expect("pidfile");
+        let pids: Vec<u32> = pids
+            .lines()
+            .filter_map(|line| line.trim().parse::<u32>().ok())
+            .collect();
+        assert_eq!(pids.len(), 2, "expected server and grandchild pids");
+        let grandchild_pid = pids[1];
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while process_alive(grandchild_pid) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !process_alive(grandchild_pid),
+            "grandchild of an exited leader leaked"
+        );
+        server.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_unversioned_publication_is_not_given_to_next_edit() {
+        let root = tempfile::tempdir().expect("root");
+        let script = write_mock_script(root.path(), "delayed_lsp.sh", MOCK_LSP_DELAYED_SCRIPT);
+        let counter = root.path().join("counter");
+        let file = root.path().join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("write");
+        let manager = LspManager::new()
+            .with_diagnostics_timeout(Duration::from_millis(150))
+            .with_command(
+                LspLanguage::Rust,
+                script.to_string_lossy().into_owned(),
+                vec![counter.to_string_lossy().into_owned()],
+            );
+        let first = manager
+            .diagnostics_after_edit(root.path(), &file, allow_all)
+            .await;
+        assert!(first.is_none(), "first edit timed out: {first:?}");
+        let second = manager
+            .diagnostics_after_edit(root.path(), &file, allow_all)
+            .await;
+        let second = second.expect("fresh server should report diagnostics");
+        assert!(second.contains("fresh diagnostic"), "{second}");
+        assert!(!second.contains("stale diagnostic"), "{second}");
+        let count = std::fs::read_to_string(&counter).expect("counter");
+        assert_eq!(
+            count.trim(),
+            "2",
+            "a late unversioned publication must not be attributed to the next edit"
+        );
+        manager.shutdown().await;
     }
 
     #[cfg(unix)]
@@ -1758,18 +2402,20 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn timeout_reports_none_only_without_dropped_messages() {
+    async fn timeout_marks_server_lost_and_dropped_messages_fail() {
         let dir = tempfile::tempdir().expect("tempdir");
         let script = write_mock_script(dir.path(), "stall_lsp.sh", MOCK_LSP_STALL_SCRIPT);
         let file = dir.path().join("main.rs");
         std::fs::write(&file, "fn main() {}\n").expect("write");
 
         let mut server = start_mock_server(&script, &[], dir.path().to_path_buf()).await;
-        // No dropped messages: a plain timeout means "no diagnostics seen".
+        // No dropped messages: a plain timeout retires the server because a
+        // late unversioned publication could otherwise hit the next edit.
         let quiet = server.diagnostics(dir.path(), &file).await;
-        assert!(
-            matches!(quiet, Ok(None)),
-            "expected Ok(None), got {quiet:?}"
+        assert_eq!(
+            quiet,
+            Err(DiagnosticsError::TimedOut),
+            "timeout must mark the server lost"
         );
 
         // A dropped message may have been this document's diagnostics, so the
@@ -1777,7 +2423,11 @@ done
         server.dropped.store(true, Ordering::Release);
         let flagged = server.diagnostics(dir.path(), &file).await;
         server.shutdown();
-        assert!(flagged.is_err(), "dropped messages must not look clean");
+        assert_eq!(
+            flagged,
+            Err(DiagnosticsError::Failed),
+            "dropped messages must not look clean"
+        );
     }
 
     #[tokio::test]
@@ -1933,10 +2583,10 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn document_lru_eviction_sends_didclose() {
-        let base = tempfile::tempdir().expect("base");
-        let script = write_mock_script(base.path(), "mock_lsp.sh", MOCK_LSP_SCRIPT);
-        let pidfile = base.path().join("mock.pid");
-        let logfile = base.path().join("mock.log");
+        let root = tempfile::tempdir().expect("root");
+        let script = write_mock_script(root.path(), "cargo", MOCK_LSP_SCRIPT);
+        let pidfile = root.path().join("mock.pid");
+        let logfile = root.path().join("mock.log");
         let manager = LspManager::new().with_command(
             LspLanguage::Rust,
             script.to_string_lossy().into_owned(),
@@ -1945,11 +2595,12 @@ done
                 logfile.to_string_lossy().into_owned(),
             ],
         );
-        let root = tempfile::tempdir().expect("root");
         for index in 0..=MAX_OPEN_DOCUMENTS {
             let file = root.path().join(format!("f{index}.rs"));
             std::fs::write(&file, "fn main() {}\n").expect("write");
-            let summary = manager.diagnostics_after_edit(root.path(), &file).await;
+            let summary = manager
+                .diagnostics_after_edit(root.path(), &file, allow_all)
+                .await;
             assert!(summary.is_some(), "edit {index} should get diagnostics");
         }
         let log = std::fs::read_to_string(&logfile).expect("log");
@@ -1960,16 +2611,15 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn warm_server_lru_eviction_terminates_the_oldest_server() {
-        let base = tempfile::tempdir().expect("base");
-        let script = write_mock_script(base.path(), "mock_lsp.sh", MOCK_LSP_SCRIPT);
-        let pidfile = base.path().join("mock.pid");
-        let logfile = base.path().join("mock.log");
         let manager = LspManager::new().with_command(
             LspLanguage::Rust,
-            script.to_string_lossy().into_owned(),
-            vec![
-                pidfile.to_string_lossy().into_owned(),
-                logfile.to_string_lossy().into_owned(),
+            "/usr/bin/sh",
+            [
+                "-c".to_string(),
+                MOCK_LSP_SCRIPT.to_string(),
+                "mock_lsp".to_string(),
+                "mock.pid".to_string(),
+                "mock.log".to_string(),
             ],
         );
         let mut roots = Vec::new();
@@ -1977,11 +2627,14 @@ done
             let root = tempfile::tempdir().expect("root");
             let file = root.path().join("main.rs");
             std::fs::write(&file, "fn main() { let unused = 1; }\n").expect("write");
-            manager.diagnostics_after_edit(root.path(), &file).await;
+            manager
+                .diagnostics_after_edit(root.path(), &file, allow_all)
+                .await;
             roots.push(root);
         }
 
         let first_root = std::fs::canonicalize(roots[0].path()).expect("canonical root");
+        let logfile = roots[0].path().join("mock.log");
         let log = std::fs::read_to_string(&logfile).expect("log");
         let first_pid = log
             .lines()
@@ -2011,9 +2664,8 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn evicted_server_failure_keeps_replacement_and_key() {
-        let base = tempfile::tempdir().expect("base");
-        let script = write_mock_script(base.path(), "empty_lsp.sh", MOCK_LSP_EMPTY_SCRIPT);
         let root = tempfile::tempdir().expect("root");
+        let script = write_mock_script(root.path(), "empty_lsp.sh", MOCK_LSP_EMPTY_SCRIPT);
 
         let evicted = start_mock_server(&script, &[], root.path().to_path_buf()).await;
         let replacement = start_mock_server(&script, &[], root.path().to_path_buf()).await;
@@ -2035,6 +2687,10 @@ done
             ServerEntry {
                 server: Arc::clone(&replacement),
                 guard: replacement_guard,
+                command: ServerCommand {
+                    program: script.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                },
             },
         );
 
