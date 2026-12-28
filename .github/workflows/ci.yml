@@ -19,6 +19,34 @@ env:
   RUST_TOOLCHAIN: "stable"
 
 jobs:
+  changes:
+    name: Changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      # docs-only means every changed file is documentation: any changed file
+      # that is not Markdown, not under docs/ and not under website/ flips the
+      # "code" filter to true, which makes this output false.
+      docs_only: ${{ steps.detect.outputs.code == 'false' }}
+    steps:
+      # For pull requests the action uses the GitHub API, so no checkout is
+      # needed. It is skipped on push and workflow_dispatch, where macOS must
+      # run anyway; an empty output then evaluates docs_only to false.
+      - name: Detect docs-only pull request
+        id: detect
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          predicate-quantifier: every
+          filters: |
+            code:
+              - '!*.md'
+              - '!**/*.md'
+              - '!docs/**'
+              - '!website/**'
+
   rust:
     name: Rust · ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -28,7 +56,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-15]
+        os: [ubuntu-24.04, windows-latest]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -66,26 +94,6 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File ./scripts/test-install-ps1.ps1
 
-      - name: Cross-check x86_64 Apple Silicon build (macOS)
-        if: matrix.os == 'macos-15'
-        shell: bash
-        run: |
-          rustup target add x86_64-apple-darwin
-          cargo check --workspace --all-targets --target x86_64-apple-darwin
-
-      - name: Desktop frontend check (macOS)
-        if: matrix.os == 'macos-15'
-        shell: bash
-        run: |
-          corepack enable
-          corepack prepare pnpm@10.15.0 --activate
-          node --version
-          pnpm --version
-          pnpm --dir apps/desktop install --frozen-lockfile
-          pnpm --dir apps/desktop typecheck
-          pnpm --dir apps/desktop test
-          pnpm --dir apps/desktop build
-
       - name: Install cargo-deny
         if: matrix.os == 'ubuntu-24.04'
         run: |
@@ -99,6 +107,63 @@ jobs:
       - name: Dependency policy
         if: matrix.os == 'ubuntu-24.04'
         run: cargo deny check
+
+  rust-macos:
+    name: Rust · macos-15
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'failure' || needs.changes.outputs.docs_only != 'true') }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c rustfmt -c clippy
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --all-targets
+
+      - name: Installer checksum tests (Unix)
+        shell: bash
+        run: bash scripts/test-installers.sh
+
+      - name: Cross-check x86_64 Apple Silicon build (macOS)
+        shell: bash
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo check --workspace --all-targets --target x86_64-apple-darwin
+
+      - name: Desktop frontend check (macOS)
+        shell: bash
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.15.0 --activate
+          node --version
+          pnpm --version
+          pnpm --dir apps/desktop install --frozen-lockfile
+          pnpm --dir apps/desktop typecheck
+          pnpm --dir apps/desktop test
+          pnpm --dir apps/desktop build
 
   desktop:
     name: Desktop · ${{ matrix.os }}

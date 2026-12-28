@@ -1200,6 +1200,24 @@ html:not(.dark) .btn-primary:hover {
   }
 }
 
+/* Phone hero actions: from 360px the buttons share rows instead of stacking
+   one per line, so the two primary actions sit side by side and fill the
+   column, with the remaining action on its own full-width row. Below 360px
+   the stacked layout above keeps applying. */
+@media (min-width: 360px) and (max-width: 560px) {
+  .hero-actions {
+    width: 100%;
+    flex-direction: row;
+    align-items: stretch;
+  }
+
+  .hero-actions .btn {
+    width: auto;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
