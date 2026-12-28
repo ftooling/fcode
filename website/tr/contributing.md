@@ -48,6 +48,8 @@ pnpm --dir apps/desktop install
 pnpm --dir website install
 ```
 
+npm `EACCES` hatası verirse, kendi sahip olduğunuz bir önek kullanın; örneğin `npm config set prefix ~/.local` komutunu çalıştırıp `~/.local/bin` dizinini `PATH` değişkeninize ekleyin ve `sudo` kullanmayın.
+
 Sağlayıcı anahtarları isteğe bağlıdır ve yalnızca isteğe bağlı canlı testler için gereklidir:
 
 ```bash

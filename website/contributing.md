@@ -56,6 +56,8 @@ pnpm --dir apps/desktop install
 pnpm --dir website install
 ```
 
+If npm reports `EACCES`, use a prefix you own, for example `npm config set prefix ~/.local` with `~/.local/bin` on your `PATH`, and do not use `sudo`.
+
 Provider keys are optional and only needed for opt-in live tests:
 
 ```bash

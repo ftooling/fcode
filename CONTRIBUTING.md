@@ -38,6 +38,8 @@ lefthook install
 pnpm --dir apps/desktop install
 ```
 
+If npm reports `EACCES`, use a prefix you own, for example `npm config set prefix ~/.local` with `~/.local/bin` on your `PATH`, and do not use `sudo`.
+
 Unit and integration tests run offline against local mock HTTP transports. To run opt-in live provider smoke tests against any configured provider, set generic test variables in your shell or gitignored `~/.config/fcode/secrets.env`:
 
 ```bash
