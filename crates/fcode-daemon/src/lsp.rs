@@ -8,28 +8,48 @@
 //! file edits never fail because of a language server. Each warm server runs
 //! in its own process group on Unix and inside a kill-on-close Windows Job
 //! Object so dropping or shutting down the manager terminates the full tree.
+//! All per-server growth is bounded: header lines and messages are capped,
+//! queued message bytes stay under a budget (and a dropped message is never
+//! reported as "no problems"), and open documents plus warm servers are kept
+//! in LRU maps whose evicted entries are terminated.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(2);
 const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_millis(1200);
+const STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const REAPER_POLL: Duration = Duration::from_millis(100);
 const MAX_DIAGNOSTICS: usize = 12;
 const MAX_DIAGNOSTIC_MESSAGE_CHARS: usize = 240;
 const MAX_LSP_OUTPUT_BYTES: usize = 4096;
 const MAX_LSP_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LSP_HEADER_LINES: usize = 64;
+const MAX_LSP_HEADER_LINE_BYTES: usize = 4096;
+/// Total body bytes the reader task may keep queued for one server. Without
+/// this bound the 256-slot channel could retain ~2 GiB of 8 MiB messages.
+const MAX_LSP_QUEUED_BYTES: usize = 2 * 1024 * 1024;
+/// LRU cap on documents announced to one warm server.
+const MAX_OPEN_DOCUMENTS: usize = 16;
+/// LRU cap on warm servers kept by one manager.
+const MAX_WARM_SERVERS: usize = 4;
+/// Spawn flag for Windows children: no console window. Never combine it with
+/// `DETACHED_PROCESS`; Windows then ignores `CREATE_NO_WINDOW`.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Languages with a supported out-of-the-box language server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,18 +109,38 @@ struct ServerKey {
     root: PathBuf,
 }
 
+/// Teardown authority for one spawned language server process tree.
+///
+/// On Unix the guard owns the not-yet-reaped [`tokio::process::Child`]. A
+/// group kill may only run while the child is still owned and unreaped: the
+/// kernel cannot hand that pid (and therefore that process group id) to an
+/// unrelated process before we reap it, so the `kill` can never signal a
+/// reused pid. Once the background reaper or `kill()` has taken the child,
+/// no signal is ever sent again.
 struct ProcessGuard {
-    pid: u32,
     killed: AtomicBool,
+    #[cfg(unix)]
+    child: StdMutex<Option<tokio::process::Child>>,
+    #[cfg(not(unix))]
+    pid: u32,
     #[cfg(windows)]
     job: StdMutex<Option<fcode_winjob::JobObject>>,
 }
 
 impl ProcessGuard {
+    #[cfg(unix)]
+    fn new(child: tokio::process::Child) -> Self {
+        Self {
+            killed: AtomicBool::new(false),
+            child: StdMutex::new(Some(child)),
+        }
+    }
+
+    #[cfg(not(unix))]
     fn new(pid: u32) -> Self {
         Self {
-            pid,
             killed: AtomicBool::new(false),
+            pid,
             #[cfg(windows)]
             job: StdMutex::new(None),
         }
@@ -116,7 +156,20 @@ impl ProcessGuard {
             return;
         }
         #[cfg(unix)]
-        kill_process_group(self.pid);
+        {
+            let mut slot = self.child.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(mut child) = slot.take() {
+                // The child is still ours and unreaped, so its process group
+                // cannot belong to a recycled pid.
+                if let Some(pid) = child.id() {
+                    kill_process_group(pid);
+                }
+                let _ = child.start_kill();
+                // Dropping hands the unreaped child to the tokio orphan
+                // reaper when a runtime is present.
+                drop(child);
+            }
+        }
         #[cfg(windows)]
         {
             let _ = self.pid;
@@ -141,28 +194,184 @@ impl Drop for ProcessGuard {
     }
 }
 
+/// Reaps the warm child without ever racing a group kill: the child is taken
+/// out of the guard slot only under the same lock `kill()` uses, so exactly
+/// one of the two paths owns the child and a signal always precedes the reap.
+#[cfg(unix)]
+async fn reap_warm_child(guard: Arc<ProcessGuard>) {
+    loop {
+        {
+            let mut slot = guard
+                .child
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let exited = match slot.as_mut() {
+                None => return,
+                Some(child) => match child.try_wait() {
+                    Ok(Some(_status)) => true,
+                    Ok(None) => false,
+                    Err(_) => true,
+                },
+            };
+            if exited {
+                // Clear the slot in the same critical section as the reap so
+                // `kill()` can never signal the group of an already reaped
+                // pid.
+                *slot = None;
+                return;
+            }
+        }
+        tokio::time::sleep(REAPER_POLL).await;
+    }
+}
+
 #[cfg(unix)]
 fn kill_process_group(pid: u32) {
+    // Never run an external `kill` here: a PATH lookup could execute a
+    // repository-supplied binary, and even the system procps `kill` is unsafe
+    // for group signalling (procps 4.0.x misparses `-<pid>` arguments). The
+    // direct syscall through rustix needs no unsafe code. The child was
+    // spawned with `process_group(0)`, so its group id equals its pid.
     if pid <= 1 {
         return;
     }
-    let _ = std::process::Command::new("kill")
-        .arg("-KILL")
-        .arg(format!("-{pid}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let Some(pid) = rustix::process::Pid::from_raw(pid.cast_signed()) else {
+        return;
+    };
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+}
+
+/// One inbound LSP message plus its body size for queue accounting.
+struct QueuedMessage {
+    bytes: usize,
+    value: Value,
+}
+
+/// LRU of documents announced to one server: URI -> last sent version.
+/// Evicting a document must produce a `textDocument/didClose` so the server
+/// releases its own copy.
+#[derive(Default)]
+struct DocumentVersions {
+    entries: VecDeque<(String, i64)>,
+}
+
+impl DocumentVersions {
+    /// Registers `uri` as the most recently used document. Returns whether it
+    /// was already open, the version to send, and a URI that must be closed.
+    fn touch(&mut self, uri: &str) -> (bool, i64, Option<String>) {
+        if let Some(index) = self.entries.iter().position(|(open, _)| open == uri) {
+            let (open, mut version) = self.entries.remove(index).expect("index from position");
+            version += 1;
+            self.entries.push_back((open, version));
+            return (true, version, None);
+        }
+        let evicted = if self.entries.len() >= MAX_OPEN_DOCUMENTS {
+            self.entries.pop_front().map(|(open, _)| open)
+        } else {
+            None
+        };
+        self.entries.push_back((uri.to_string(), 1));
+        (false, 1, evicted)
+    }
+}
+
+/// LRU map keeping at most `MAX_WARM_SERVERS` entries.
+struct WarmServers<V> {
+    entries: HashMap<ServerKey, V>,
+    order: VecDeque<ServerKey>,
+}
+
+impl<V> Default for WarmServers<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<V: Clone> WarmServers<V> {
+    fn get(&mut self, key: &ServerKey) -> Option<V> {
+        let entry = self.entries.get(key)?.clone();
+        self.touch(key);
+        Some(entry)
+    }
+
+    fn touch(&mut self, key: &ServerKey) {
+        if self.entries.contains_key(key) {
+            self.order.retain(|candidate| candidate != key);
+            self.order.push_back(key.clone());
+        }
+    }
+
+    /// Inserts an entry and returns the least recently used entry when the
+    /// map exceeded its cap.
+    fn insert(&mut self, key: ServerKey, value: V) -> Option<V> {
+        self.order.retain(|candidate| candidate != &key);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+        if self.entries.len() > MAX_WARM_SERVERS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            return self.entries.remove(&oldest);
+        }
+        None
+    }
+
+    fn remove(&mut self, key: &ServerKey) -> Option<V> {
+        self.order.retain(|candidate| candidate != key);
+        self.entries.remove(key)
+    }
+
+    fn drain(&mut self) -> Vec<V> {
+        self.order.clear();
+        self.entries.drain().map(|(_, value)| value).collect()
+    }
+}
+
+/// Reserves `bytes` of queue budget, failing when the total would exceed
+/// `cap`. Plain CAS loop: `fetch_update`/`try_update` are deprecated/too new
+/// for the workspace MSRV respectively.
+fn reserve_queue_bytes(counter: &AtomicUsize, bytes: usize, cap: usize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        let Some(next) = current.checked_add(bytes) else {
+            return false;
+        };
+        if next > cap {
+            return false;
+        }
+        match counter.compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn release_queue_bytes(counter: &AtomicUsize, bytes: usize) {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        let next = current.saturating_sub(bytes);
+        match counter.compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
 }
 
 struct LspServer {
     language: LspLanguage,
     guard: Arc<ProcessGuard>,
     stdin: ChildStdin,
-    rx: mpsc::Receiver<Value>,
+    rx: mpsc::Receiver<QueuedMessage>,
+    queue_bytes: Arc<AtomicUsize>,
+    /// Sticky flag: at least one inbound message was dropped before or during
+    /// enqueue. A diagnostics timeout must then fail instead of claiming the
+    /// file has no problems.
+    dropped: Arc<AtomicBool>,
     reader_task: Option<JoinHandle<()>>,
     next_id: i64,
-    documents: HashMap<String, i64>,
+    documents: DocumentVersions,
     diagnostics_timeout: Duration,
 }
 
@@ -211,61 +420,84 @@ impl LspServer {
         }
         #[cfg(unix)]
         child_command.process_group(0);
-        let mut child = child_command.spawn().ok()?;
-        let pid = child.id()?;
-        let guard = Arc::new(ProcessGuard::new(pid));
         #[cfg(windows)]
-        {
+        child_command.creation_flags(CREATE_NO_WINDOW);
+        let mut child = child_command.spawn().ok()?;
+        #[cfg(not(unix))]
+        let pid = child.id()?;
+        #[cfg(windows)]
+        let job = {
             let handle = match child.raw_handle() {
                 Some(handle) => handle,
                 None => {
                     let _ = child.start_kill();
-                    guard.kill();
                     return None;
                 }
             };
-            let job = match fcode_winjob::JobObject::create() {
-                Ok(job) => job,
+            match fcode_winjob::JobObject::create() {
+                Ok(job) => {
+                    if job.assign(handle).is_err() {
+                        let _ = child.start_kill();
+                        return None;
+                    }
+                    job
+                }
                 Err(_) => {
                     let _ = child.start_kill();
-                    guard.kill();
                     return None;
                 }
-            };
-            if job.assign(handle).is_err() {
-                let _ = child.start_kill();
-                guard.kill();
-                return None;
             }
-            guard.attach_job(job);
-        }
+        };
         let stdin = match child.stdin.take() {
             Some(stdin) => stdin,
             None => {
-                guard.kill();
+                let _ = child.start_kill();
                 return None;
             }
         };
         let stdout = match child.stdout.take() {
             Some(stdout) => stdout,
             None => {
-                guard.kill();
+                let _ = child.start_kill();
                 return None;
             }
         };
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
+        #[cfg(unix)]
+        let guard = Arc::new(ProcessGuard::new(child));
+        #[cfg(unix)]
+        {
+            let reaper_guard = Arc::clone(&guard);
+            tokio::spawn(reap_warm_child(reaper_guard));
+        }
+        #[cfg(not(unix))]
+        let guard = {
+            let guard = Arc::new(ProcessGuard::new(pid));
+            #[cfg(windows)]
+            guard.attach_job(job);
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            guard
+        };
         let (tx, rx) = mpsc::channel(256);
-        let reader_task = tokio::spawn(reader_task(stdout, tx));
+        let queue_bytes = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let reader_task = tokio::spawn(reader_task(
+            BufReader::new(stdout),
+            tx,
+            Arc::clone(&queue_bytes),
+            Arc::clone(&dropped),
+        ));
         let mut server = Self {
             language,
             guard,
             stdin,
             rx,
+            queue_bytes,
+            dropped,
             reader_task: Some(reader_task),
             next_id: 1,
-            documents: HashMap::new(),
+            documents: DocumentVersions::default(),
             diagnostics_timeout: DIAGNOSTICS_TIMEOUT,
         };
 
@@ -320,20 +552,32 @@ impl LspServer {
     async fn write_message(&mut self, value: &Value) -> Result<(), ()> {
         let body = serde_json::to_vec(value).map_err(|_| ())?;
         let header = format!("Content-Length: {}\r\n\r\n", body.len());
-        self.stdin
-            .write_all(header.as_bytes())
+        // A server that stops draining stdin must not block tool dispatch:
+        // the pipe write can wait forever, so cap it.
+        let write = async {
+            self.stdin
+                .write_all(header.as_bytes())
+                .await
+                .map_err(|_| ())?;
+            self.stdin.write_all(&body).await.map_err(|_| ())?;
+            self.stdin.flush().await.map_err(|_| ())
+        };
+        tokio::time::timeout(STDIN_WRITE_TIMEOUT, write)
             .await
-            .map_err(|_| ())?;
-        self.stdin.write_all(&body).await.map_err(|_| ())?;
-        self.stdin.flush().await.map_err(|_| ())?;
-        Ok(())
+            .map_err(|_| ())?
+    }
+
+    fn release_queue(&self, bytes: usize) {
+        release_queue_bytes(&self.queue_bytes, bytes);
     }
 
     async fn next_until(&mut self, deadline: Instant) -> Option<Value> {
-        match tokio::time::timeout_at(deadline, self.rx.recv()).await {
-            Ok(Some(value)) => Some(value),
-            _ => None,
-        }
+        let message = match tokio::time::timeout_at(deadline, self.rx.recv()).await {
+            Ok(Some(message)) => message,
+            _ => return None,
+        };
+        self.release_queue(message.bytes);
+        Some(message.value)
     }
 
     async fn request(
@@ -412,9 +656,12 @@ impl LspServer {
             Ok(uri) => uri.to_string(),
             Err(_) => return Ok(None),
         };
-        let version = if let Some(current) = self.documents.get_mut(&uri) {
-            *current += 1;
-            let version = *current;
+        let (open, version, evicted) = self.documents.touch(&uri);
+        if let Some(closed_uri) = evicted {
+            let params = json!({ "textDocument": { "uri": closed_uri } });
+            self.notify("textDocument/didClose", params).await?;
+        }
+        let version = if open {
             let params = json!({
                 "textDocument": {"uri": uri, "version": version},
                 "contentChanges": [{"text": text}]
@@ -422,8 +669,6 @@ impl LspServer {
             self.notify("textDocument/didChange", params).await?;
             version
         } else {
-            let version = 1;
-            self.documents.insert(uri.clone(), version);
             let language_id = self.language.language_id(path);
             let params = json!({
                 "textDocument": {
@@ -441,6 +686,12 @@ impl LspServer {
         loop {
             let Some(message) = self.next_until(deadline).await else {
                 if self.rx.is_closed() {
+                    return Err(());
+                }
+                // A dropped message may have been this document's diagnostics.
+                // Timeouts after a drop must fail (tearing the server down)
+                // instead of reporting the file as problem-free.
+                if self.dropped.load(Ordering::Acquire) {
                     return Err(());
                 }
                 return Ok(None);
@@ -486,25 +737,42 @@ impl Drop for LspServer {
     }
 }
 
-async fn reader_task(stdout: ChildStdout, tx: mpsc::Sender<Value>) {
-    let mut reader = BufReader::new(stdout);
-    while let Ok(Some(value)) = read_message(&mut reader).await {
-        match tx.try_send(value) {
+async fn reader_task<R: AsyncBufRead + Unpin>(
+    mut reader: R,
+    tx: mpsc::Sender<QueuedMessage>,
+    queue_bytes: Arc<AtomicUsize>,
+    dropped: Arc<AtomicBool>,
+) {
+    while let Ok(Some((bytes, value))) = read_message(&mut reader).await {
+        // Reserve queue budget before enqueue so the queued bytes can never
+        // exceed the cap; messages over budget are dropped unqueued and the
+        // drop is recorded so a later timeout cannot mean "no problems".
+        let reserved = reserve_queue_bytes(&queue_bytes, bytes, MAX_LSP_QUEUED_BYTES);
+        if !reserved {
+            dropped.store(true, Ordering::Release);
+            continue;
+        }
+        match tx.try_send(QueuedMessage { bytes, value }) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                release_queue_bytes(&queue_bytes, bytes);
+                dropped.store(true, Ordering::Release);
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => break,
         }
     }
 }
 
-async fn read_message<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<Option<Value>> {
-    let mut content_length: Option<usize> = None;
-    let mut header_lines = 0usize;
+/// Reads one header line, bounded by `MAX_LSP_HEADER_LINE_BYTES`. Returns
+/// `Ok(None)` only on a clean end of stream at a line boundary.
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
     loop {
-        let mut line = Vec::new();
-        let read = reader.read_until(b'\n', &mut line).await?;
-        if read == 0 {
-            if header_lines == 0 {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if line.is_empty() {
                 return Ok(None);
             }
             return Err(std::io::Error::new(
@@ -512,6 +780,37 @@ async fn read_message<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Resul
                 "truncated LSP header",
             ));
         }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if line.len() + take > MAX_LSP_HEADER_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "LSP header line exceeds size limit",
+            ));
+        }
+        line.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(Some(line));
+        }
+    }
+}
+
+async fn read_message<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<(usize, Value)>> {
+    let mut content_length: Option<usize> = None;
+    let mut header_lines = 0usize;
+    loop {
+        let Some(line) = read_bounded_line(reader).await? else {
+            if header_lines == 0 {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated LSP header",
+            ));
+        };
         header_lines += 1;
         if header_lines > MAX_LSP_HEADER_LINES {
             return Err(std::io::Error::new(
@@ -549,7 +848,7 @@ async fn read_message<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Resul
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body).await?;
     let value = serde_json::from_slice(&body).map_err(std::io::Error::other)?;
-    Ok(Some(value))
+    Ok(Some((length, value)))
 }
 
 fn format_diagnostics(workspace_root: &Path, path: &Path, diagnostics: &[Value]) -> Option<String> {
@@ -620,9 +919,21 @@ fn truncate_bytes(value: &mut String, max: usize) {
     value.truncate(end);
 }
 
+#[derive(Clone)]
 struct ServerEntry {
     server: Arc<AsyncMutex<LspServer>>,
     guard: Arc<ProcessGuard>,
+}
+
+/// Terminates an evicted or removed server: first the process tree, then the
+/// reader task when the lock is free. A locked server is held by a live
+/// request; killing the process makes that request fail and its holder runs
+/// the shutdown path itself.
+async fn retire_server(entry: ServerEntry) {
+    entry.guard.kill();
+    if let Ok(mut server) = entry.server.try_lock() {
+        server.shutdown();
+    }
 }
 
 /// Optional manager for warm, workspace-scoped LSP server processes.
@@ -630,7 +941,7 @@ pub struct LspManager {
     enabled: bool,
     shutdown: AtomicBool,
     overrides: HashMap<LspLanguage, ServerCommand>,
-    servers: StdMutex<HashMap<ServerKey, ServerEntry>>,
+    servers: StdMutex<WarmServers<ServerEntry>>,
     failed: StdMutex<HashSet<ServerKey>>,
 }
 
@@ -645,7 +956,7 @@ impl std::fmt::Debug for LspManager {
         let count = self
             .servers
             .lock()
-            .map(|servers| servers.len())
+            .map(|servers| servers.entries.len())
             .unwrap_or(0);
         formatter
             .debug_struct("LspManager")
@@ -664,7 +975,7 @@ impl LspManager {
             enabled: true,
             shutdown: AtomicBool::new(false),
             overrides: HashMap::new(),
-            servers: StdMutex::new(HashMap::new()),
+            servers: StdMutex::new(WarmServers::default()),
             failed: StdMutex::new(HashSet::new()),
         }
     }
@@ -676,7 +987,7 @@ impl LspManager {
             enabled: false,
             shutdown: AtomicBool::new(false),
             overrides: HashMap::new(),
-            servers: StdMutex::new(HashMap::new()),
+            servers: StdMutex::new(WarmServers::default()),
             failed: StdMutex::new(HashSet::new()),
         }
     }
@@ -721,17 +1032,24 @@ impl LspManager {
         self.enabled && !self.shutdown.load(Ordering::Acquire)
     }
 
-    fn resolve_command(&self, language: LspLanguage) -> Option<ServerCommand> {
+    fn resolve_command(
+        &self,
+        language: LspLanguage,
+        workspace_root: &Path,
+    ) -> Option<ServerCommand> {
         if let Some(command) = self.overrides.get(&language) {
-            let program = resolve_program(&command.program)
-                .unwrap_or_else(|| PathBuf::from(&command.program));
+            // An override may name an absolute executable directly; a bare
+            // name must still resolve through the hardened PATH lookup. Never
+            // fall back to the raw name: the child would resolve it against
+            // the workspace directory.
+            let program = resolve_program(&command.program, workspace_root)?;
             return Some(ServerCommand {
                 program: program.to_string_lossy().into_owned(),
                 args: command.args.clone(),
             });
         }
         for (program, args) in language.default_candidates() {
-            if let Some(path) = resolve_program(program) {
+            if let Some(path) = resolve_program(program, workspace_root) {
                 return Some(ServerCommand {
                     program: path.to_string_lossy().into_owned(),
                     args: args.iter().map(|arg| (*arg).to_string()).collect(),
@@ -763,15 +1081,15 @@ impl LspManager {
             }
         }
         {
-            let servers = self
+            let mut servers = self
                 .servers
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if let Some(entry) = servers.get(&key) {
-                return Some(entry.server.clone());
+                return Some(entry.server);
             }
         }
-        let command = self.resolve_command(language)?;
+        let command = self.resolve_command(language, &root)?;
         let Some(server) = LspServer::start(command, root, language).await else {
             self.failed
                 .lock()
@@ -781,29 +1099,33 @@ impl LspManager {
         };
         let guard = server.guard.clone();
         let server = Arc::new(AsyncMutex::new(server));
-        let mut servers = self
-            .servers
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if self.shutdown.load(Ordering::Acquire) {
-            drop(servers);
-            guard.kill();
-            return None;
+        let evicted = {
+            let mut servers = self
+                .servers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if self.shutdown.load(Ordering::Acquire) {
+                drop(servers);
+                guard.kill();
+                return None;
+            }
+            if let Some(existing) = servers.get(&key) {
+                let server = existing.server;
+                drop(servers);
+                guard.kill();
+                return Some(server);
+            }
+            servers.insert(
+                key,
+                ServerEntry {
+                    server: server.clone(),
+                    guard,
+                },
+            )
+        };
+        if let Some(evicted) = evicted {
+            retire_server(evicted).await;
         }
-        if let Some(existing) = servers.get(&key) {
-            let server = existing.server.clone();
-            drop(servers);
-            guard.kill();
-            return Some(server);
-        }
-        servers.insert(
-            key,
-            ServerEntry {
-                server: server.clone(),
-                guard,
-            },
-        );
-        drop(servers);
         Some(server)
     }
 
@@ -855,7 +1177,7 @@ impl LspManager {
                 .servers
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            servers.drain().map(|(_, entry)| entry).collect()
+            servers.drain()
         };
         for entry in &entries {
             entry.guard.kill();
@@ -878,59 +1200,83 @@ impl Drop for LspManager {
             .servers
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
-        for (_, entry) in servers.drain() {
+        for entry in servers.drain() {
             entry.guard.kill();
         }
     }
 }
 
-fn resolve_program(program: &str) -> Option<PathBuf> {
+fn resolve_program(program: &str, workspace_root: &Path) -> Option<PathBuf> {
+    resolve_program_in(program, workspace_root, std::env::var_os("PATH").as_deref())
+}
+
+fn resolve_program_in(
+    program: &str,
+    workspace_root: &Path,
+    path_var: Option<&OsStr>,
+) -> Option<PathBuf> {
     let path = Path::new(program);
-    if path.is_absolute() || program.contains('/') || program.contains('\\') {
-        return is_executable_file(path).then(|| path.to_path_buf());
-    }
-    let paths = std::env::var_os("PATH")?;
-    for directory in std::env::split_paths(&paths) {
-        let candidate = directory.join(program);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
+    if program.contains('/') || program.contains('\\') {
+        // An explicit path must be absolute: a relative path would resolve
+        // against the child's current directory, i.e. the workspace itself.
+        if path.is_absolute() && is_executable_file(path) {
+            Some(path.to_path_buf())
+        } else {
+            None
         }
-        #[cfg(windows)]
-        if path.extension().is_none() {
-            let extensions = std::env::var_os("PATHEXT")
-                .map(|value| value.to_string_lossy().into_owned())
-                .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
-            for extension in extensions.split(';') {
-                let extension = extension.trim_start_matches('.');
-                if extension.is_empty() {
-                    continue;
-                }
-                let candidate = directory.join(format!("{program}.{extension}"));
-                if candidate.is_file() {
-                    return Some(candidate);
+    } else {
+        let paths = path_var?;
+        for directory in std::env::split_paths(paths) {
+            // The child runs with the workspace as its directory, so empty
+            // or relative PATH entries could resolve into the (untrusted)
+            // repository. Accept absolute PATH directories only.
+            if !directory.is_absolute() {
+                continue;
+            }
+            let candidate = directory.join(program);
+            if is_executable_file(&candidate) && !within_workspace(&candidate, workspace_root) {
+                return Some(candidate);
+            }
+            #[cfg(windows)]
+            if path.extension().is_none() {
+                let extensions = std::env::var_os("PATHEXT")
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+                for extension in extensions.split(';') {
+                    let extension = extension.trim_start_matches('.');
+                    if extension.is_empty() {
+                        continue;
+                    }
+                    let candidate = directory.join(format!("{program}.{extension}"));
+                    if candidate.is_file() && !within_workspace(&candidate, workspace_root) {
+                        return Some(candidate);
+                    }
                 }
             }
         }
+        None
     }
-    None
 }
 
+/// True when `candidate` resolves to a location inside `workspace_root`, so
+/// a repository can never supply the language server binary through PATH.
+fn within_workspace(candidate: &Path, workspace_root: &Path) -> bool {
+    let root =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let resolved = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    resolved.starts_with(&root)
+}
+
+#[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        return true;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
 #[cfg(test)]
@@ -998,6 +1344,7 @@ logfile="$2"
 sleep 300 &
 grandchild=$!
 printf '%s\n%s\n' "$$" "$grandchild" > "$pidfile"
+printf 'start %s %s\n' "$$" "$(pwd -P)" >> "$logfile"
 trap 'kill "$grandchild" 2>/dev/null' 0
 cr=$(printf '\r')
 send_frame() {
@@ -1042,6 +1389,9 @@ while IFS= read -r line || [ -n "$line" ]; do
       uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
       send_diag "$uri"
       ;;
+    *'"method":"textDocument/didClose"'*)
+      printf 'didClose\n' >> "$logfile"
+      ;;
     *'"method":"shutdown"'*)
       id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
       send_frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}"
@@ -1055,23 +1405,39 @@ done
 "#;
 
     #[cfg(unix)]
+    fn write_mock_script(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script_path = dir.join(name);
+        std::fs::write(&script_path, script).expect("write mock script");
+        let mut permissions = std::fs::metadata(&script_path)
+            .expect("script metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script_path, permissions).expect("chmod script");
+        script_path
+    }
+
+    #[cfg(unix)]
+    async fn start_mock_server(script: &Path, args: &[String], root: PathBuf) -> LspServer {
+        let command = ServerCommand {
+            program: script.to_string_lossy().into_owned(),
+            args: args.to_vec(),
+        };
+        LspServer::start(command, root, LspLanguage::Rust)
+            .await
+            .expect("mock server starts")
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn mock_lsp_injects_diagnostics_and_reaps_process_group() {
-        use std::os::unix::fs::PermissionsExt;
-
         use fcode_core::{ToolDispatcher, ToolInvocation};
         use fcode_protocol::{SessionId, ToolCallId, TurnId};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let script = dir.path().join("mock_lsp.sh");
+        let script = write_mock_script(dir.path(), "mock_lsp.sh", MOCK_LSP_SCRIPT);
         let pidfile = dir.path().join("mock.pid");
         let logfile = dir.path().join("mock.log");
-        std::fs::write(&script, MOCK_LSP_SCRIPT).expect("write mock script");
-        let mut permissions = std::fs::metadata(&script)
-            .expect("script metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions).expect("chmod script");
 
         let manager = Arc::new(LspManager::new().with_command(
             LspLanguage::Rust,
@@ -1138,5 +1504,337 @@ done
             "mock LSP grandchild leaked after teardown"
         );
         drop(dispatcher);
+    }
+
+    #[cfg(unix)]
+    const MOCK_LSP_STALL_SCRIPT: &str = r#"#!/bin/sh
+# Responds to initialize, then never reads or writes again: client stdin
+# writes only complete until the OS pipe buffer is full.
+cr=$(printf '\r')
+send_frame() {
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}
+len=0
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%"$cr"}
+  case "$line" in
+    [Cc]ontent-[Ll]ength:*)
+      len=${line#*:}
+      len=$(printf '%s' "$len" | tr -d ' \r')
+      ;;
+    '') break ;;
+    *) ;;
+  esac
+done
+if [ "$len" -gt 0 ]; then
+  dd bs=1 count="$len" 2>/dev/null > /dev/null
+fi
+send_frame '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"textDocumentSync":1}}}'
+sleep 300
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_server_stdin_write_times_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_mock_script(dir.path(), "stall_lsp.sh", MOCK_LSP_STALL_SCRIPT);
+        let file = dir.path().join("main.rs");
+        // Larger than any default OS pipe buffer, so the didOpen write for it
+        // can only finish once the (stalled) server drains stdin.
+        let text = format!("fn main() {{ /* {} */ }}\n", "x".repeat(256 * 1024));
+        std::fs::write(&file, &text).expect("write");
+
+        let mut server = start_mock_server(&script, &[], dir.path().to_path_buf()).await;
+        let started = std::time::Instant::now();
+        let result = server.diagnostics(dir.path(), &file).await;
+        let elapsed = started.elapsed();
+        server.shutdown();
+
+        assert!(result.is_err(), "stalled stdin must fail, got {result:?}");
+        assert!(
+            elapsed >= Duration::from_millis(1500),
+            "write returned before the timeout could fire: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "stdin write timeout did not fire: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_reports_none_only_without_dropped_messages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_mock_script(dir.path(), "stall_lsp.sh", MOCK_LSP_STALL_SCRIPT);
+        let file = dir.path().join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("write");
+
+        let mut server = start_mock_server(&script, &[], dir.path().to_path_buf()).await;
+        // No dropped messages: a plain timeout means "no diagnostics seen".
+        let quiet = server.diagnostics(dir.path(), &file).await;
+        assert!(
+            matches!(quiet, Ok(None)),
+            "expected Ok(None), got {quiet:?}"
+        );
+
+        // A dropped message may have been this document's diagnostics, so the
+        // same timeout must fail instead of claiming a clean file.
+        server.dropped.store(true, Ordering::Release);
+        let flagged = server.diagnostics(dir.path(), &file).await;
+        server.shutdown();
+        assert!(flagged.is_err(), "dropped messages must not look clean");
+    }
+
+    #[tokio::test]
+    async fn read_message_parses_frame_and_caps_oversized_headers() {
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":null}";
+        let stream = format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+        let mut reader = BufReader::new(std::io::Cursor::new(stream));
+        let (bytes, value) = read_message(&mut reader)
+            .await
+            .expect("frame")
+            .expect("message");
+        assert_eq!(bytes, body.len());
+        assert_eq!(value["id"], 7);
+
+        // A header line with no newline must fail at the cap, not grow forever.
+        let junk = vec![b'A'; MAX_LSP_HEADER_LINE_BYTES + 16];
+        let mut reader = BufReader::new(std::io::Cursor::new(junk));
+        let error = read_message(&mut reader)
+            .await
+            .expect_err("oversized header line must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn reader_task_bounds_queued_bytes_and_flags_drops() {
+        let filler = "x".repeat(400 * 1024);
+        let body =
+            format!("{{\"method\":\"window/logMessage\",\"params\":{{\"message\":\"{filler}\"}}}}");
+        let mut stream = Vec::new();
+        for _ in 0..6 {
+            stream.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+            stream.extend_from_slice(body.as_bytes());
+        }
+        let (tx, mut rx) = mpsc::channel(64);
+        let queue_bytes = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        reader_task(
+            BufReader::new(std::io::Cursor::new(stream)),
+            tx,
+            Arc::clone(&queue_bytes),
+            Arc::clone(&dropped),
+        )
+        .await;
+
+        let expected = MAX_LSP_QUEUED_BYTES / body.len();
+        assert!(expected < 6, "six frames must exceed the queue budget");
+        let mut queued = 0usize;
+        let mut count = 0usize;
+        while let Ok(message) = rx.try_recv() {
+            queued += message.bytes;
+            count += 1;
+        }
+        assert_eq!(count, expected);
+        assert_eq!(queued, expected * body.len());
+        assert!(queued <= MAX_LSP_QUEUED_BYTES);
+        assert!(queue_bytes.load(Ordering::Acquire) <= MAX_LSP_QUEUED_BYTES);
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "over-budget message must be flagged"
+        );
+    }
+
+    #[tokio::test]
+    async fn reader_task_flags_channel_full_drops() {
+        let body = "{\"method\":\"window/logMessage\"}";
+        let mut stream = Vec::new();
+        for _ in 0..3 {
+            stream.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+            stream.extend_from_slice(body.as_bytes());
+        }
+        let (tx, mut rx) = mpsc::channel(1);
+        let queue_bytes = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        reader_task(
+            BufReader::new(std::io::Cursor::new(stream)),
+            tx,
+            Arc::clone(&queue_bytes),
+            Arc::clone(&dropped),
+        )
+        .await;
+
+        assert!(dropped.load(Ordering::Acquire), "full channel must flag");
+        let first = rx.try_recv().expect("one message queued");
+        assert!(rx.try_recv().is_err(), "channel holds only one");
+        assert_eq!(queue_bytes.load(Ordering::Acquire), first.bytes);
+    }
+
+    #[test]
+    fn document_versions_bounds_open_documents_and_evicts_lru() {
+        let mut docs = DocumentVersions::default();
+        for index in 0..MAX_OPEN_DOCUMENTS {
+            let (open, version, evicted) = docs.touch(&format!("file{index}"));
+            assert!(!open);
+            assert_eq!(version, 1);
+            assert!(evicted.is_none());
+        }
+        let (open, version, evicted) = docs.touch("file0");
+        assert!(open);
+        assert_eq!(version, 2);
+        assert!(evicted.is_none());
+        // file0 was just touched, so file1 is the least recently used.
+        let (open, version, evicted) = docs.touch("extra");
+        assert!(!open);
+        assert_eq!(version, 1);
+        assert_eq!(evicted.as_deref(), Some("file1"));
+    }
+
+    #[test]
+    fn warm_servers_lru_bounds_entries() {
+        let key = |name: &str| ServerKey {
+            language: LspLanguage::Rust,
+            root: PathBuf::from(name),
+        };
+        let mut map = WarmServers::<u32>::default();
+        for index in 0..MAX_WARM_SERVERS {
+            assert!(
+                map.insert(key(&format!("w{index}")), index as u32)
+                    .is_none()
+            );
+        }
+        assert_eq!(map.entries.len(), MAX_WARM_SERVERS);
+        // Touching w0 makes w1 the least recently used entry.
+        assert_eq!(map.get(&key("w0")), Some(0));
+        assert_eq!(map.insert(key("w4"), 4), Some(1));
+        assert!(map.get(&key("w1")).is_none());
+        assert_eq!(map.entries.len(), MAX_WARM_SERVERS);
+        assert_eq!(map.remove(&key("w4")), Some(4));
+        assert_eq!(map.remove(&key("w1")), None);
+        assert_eq!(map.drain().len(), MAX_WARM_SERVERS - 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn document_lru_eviction_sends_didclose() {
+        let base = tempfile::tempdir().expect("base");
+        let script = write_mock_script(base.path(), "mock_lsp.sh", MOCK_LSP_SCRIPT);
+        let pidfile = base.path().join("mock.pid");
+        let logfile = base.path().join("mock.log");
+        let manager = LspManager::new().with_command(
+            LspLanguage::Rust,
+            script.to_string_lossy().into_owned(),
+            vec![
+                pidfile.to_string_lossy().into_owned(),
+                logfile.to_string_lossy().into_owned(),
+            ],
+        );
+        let root = tempfile::tempdir().expect("root");
+        for index in 0..=MAX_OPEN_DOCUMENTS {
+            let file = root.path().join(format!("f{index}.rs"));
+            std::fs::write(&file, "fn main() {}\n").expect("write");
+            let summary = manager.diagnostics_after_edit(root.path(), &file).await;
+            assert!(summary.is_some(), "edit {index} should get diagnostics");
+        }
+        let log = std::fs::read_to_string(&logfile).expect("log");
+        assert!(log.lines().any(|line| line == "didClose"), "{log}");
+        manager.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_server_lru_eviction_terminates_the_oldest_server() {
+        let base = tempfile::tempdir().expect("base");
+        let script = write_mock_script(base.path(), "mock_lsp.sh", MOCK_LSP_SCRIPT);
+        let pidfile = base.path().join("mock.pid");
+        let logfile = base.path().join("mock.log");
+        let manager = LspManager::new().with_command(
+            LspLanguage::Rust,
+            script.to_string_lossy().into_owned(),
+            vec![
+                pidfile.to_string_lossy().into_owned(),
+                logfile.to_string_lossy().into_owned(),
+            ],
+        );
+        let mut roots = Vec::new();
+        for _ in 0..=MAX_WARM_SERVERS {
+            let root = tempfile::tempdir().expect("root");
+            let file = root.path().join("main.rs");
+            std::fs::write(&file, "fn main() { let unused = 1; }\n").expect("write");
+            manager.diagnostics_after_edit(root.path(), &file).await;
+            roots.push(root);
+        }
+
+        let first_root = std::fs::canonicalize(roots[0].path()).expect("canonical root");
+        let log = std::fs::read_to_string(&logfile).expect("log");
+        let first_pid = log
+            .lines()
+            .find_map(|line| {
+                let rest = line.strip_prefix("start ")?;
+                let (pid, cwd) = rest.split_once(' ')?;
+                (Path::new(cwd) == first_root.as_path())
+                    .then(|| pid.parse::<u32>().ok())
+                    .flatten()
+            })
+            .expect("first warm server logged its pid");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while process_alive(first_pid) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !process_alive(first_pid),
+            "evicted warm server {first_pid} still running"
+        );
+        assert_eq!(
+            manager.servers.lock().expect("servers").entries.len(),
+            MAX_WARM_SERVERS
+        );
+        manager.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_program_rejects_relative_empty_and_workspace_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let make_executable = |dir: &Path, name: &str| {
+            std::fs::create_dir_all(dir).expect("mkdir");
+            let file = dir.join(name);
+            std::fs::write(&file, "#!/bin/sh\nexit 0\n").expect("write");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        };
+        let workspace = tempfile::tempdir().expect("workspace");
+        let outside = tempfile::tempdir().expect("outside");
+        let name = "fcode-lsp-probe-binary";
+        let inside_dir = workspace.path().join("tools");
+        make_executable(&inside_dir, name);
+        make_executable(outside.path(), name);
+
+        // An absolute PATH directory inside the workspace is rejected: the
+        // child must never execute a program shipped by the repository.
+        let inside = std::env::join_paths([&inside_dir]).expect("join inside");
+        assert!(resolve_program_in(name, workspace.path(), Some(&inside)).is_none());
+
+        // Empty and relative PATH entries are skipped outright: they would
+        // resolve against the child's directory (the workspace).
+        let relative =
+            std::env::join_paths([Path::new("tools"), Path::new("")]).expect("join relative");
+        assert!(resolve_program_in(name, workspace.path(), Some(&relative)).is_none());
+        assert!(resolve_program_in(name, workspace.path(), Some(OsStr::new(""))).is_none());
+
+        // An absolute directory outside the workspace is accepted.
+        let outside_path = std::env::join_paths([outside.path()]).expect("join outside");
+        assert_eq!(
+            resolve_program_in(name, workspace.path(), Some(&outside_path)).as_deref(),
+            Some(outside.path().join(name).as_path())
+        );
+
+        // A relative program path with separators is rejected even though the
+        // file exists inside the workspace (spawn cwd would find it).
+        assert!(
+            resolve_program_in("tools/fcode-lsp-probe-binary", workspace.path(), None).is_none()
+        );
     }
 }

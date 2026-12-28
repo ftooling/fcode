@@ -67,6 +67,9 @@ tower = { version = "0.5", features = ["util"] }
 [lints.rust]
 unsafe_code = "forbid"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [target.'cfg(windows)'.dependencies]
 fcode-winjob.workspace = true
 
