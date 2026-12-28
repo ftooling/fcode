@@ -76,59 +76,431 @@ impl AllowlistEntry {
 /// path components at any depth, and `*`/`?`/`**` globs. Matching is case
 /// insensitive so a differently cased credential path on a case-insensitive
 /// filesystem cannot bypass the check.
-#[derive(Debug, Clone, PartialEq, Eq)]
+const BUILTIN_HARD_DENY_PATTERNS: [&str; 32] = [
+    "~/.ssh",
+    "~/.aws",
+    "~/.gnupg",
+    "~/.kube",
+    "~/.docker",
+    "~/Library/Keychains",
+    "~/.config/gh",
+    "~/.config/fcode",
+    "~/.config/fcode-dev",
+    "~/.config/fcode-rc",
+    "~/.config/password-store",
+    "~/.password-store",
+    "~/.secrets",
+    "~/.git-credentials",
+    "~/.npmrc",
+    "~/.netrc",
+    "~/.pypirc",
+    ".env*",
+    "*.env",
+    "*.env.*",
+    ".git",
+    ".fcode",
+    "*.pem",
+    "*.key",
+    "*.ppk",
+    "*.p12",
+    "*.pfx",
+    "*.kdbx",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+];
+
+const MAX_GLOB_MATCH_STEPS: usize = 1_000_000;
+
+#[cfg(test)]
+thread_local! {
+    static GLOB_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn glob_steps() -> u64 {
+    GLOB_STEPS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn add_glob_steps(steps: u64) {
+    GLOB_STEPS.with(|cell| cell.set(cell.get() + steps));
+}
+
+#[cfg(test)]
+thread_local! {
+    static HARD_CANDIDATE_VIEWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn hard_candidate_views() -> u64 {
+    HARD_CANDIDATE_VIEWS.with(std::cell::Cell::get)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GlobBudget {
+    remaining: usize,
+    exhausted: bool,
+}
+
+impl GlobBudget {
+    fn new() -> Self {
+        Self {
+            remaining: MAX_GLOB_MATCH_STEPS,
+            exhausted: false,
+        }
+    }
+
+    fn charge(&mut self, steps: usize) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        #[cfg(test)]
+        add_glob_steps(steps.min(self.remaining) as u64);
+        if steps > self.remaining {
+            self.remaining = 0;
+            self.exhausted = true;
+            return false;
+        }
+        self.remaining -= steps;
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledHardPattern {
+    pattern_text: String,
+    kind: HardPatternKind,
+}
+
+#[derive(Debug, Clone)]
+enum HardPatternKind {
+    Empty,
+    Home {
+        home_lower: Option<String>,
+    },
+    HomeRelative {
+        relative_lower: String,
+        component_sequence_lower: Vec<String>,
+        relative_has_glob: bool,
+        expanded_lower: Option<String>,
+    },
+    Absolute {
+        pattern_lower: String,
+        has_glob: bool,
+    },
+    RelativeGlob {
+        pattern_lower: String,
+        has_path_separator: bool,
+    },
+    RelativePath {
+        contains_component: bool,
+        component_sequence_lower: Vec<String>,
+        rooted_lower: String,
+    },
+}
+
+struct HardCandidate {
+    text_lower: String,
+    components_lower: Vec<String>,
+    relative_lower: Option<String>,
+    file_name: Option<String>,
+}
+
+impl HardCandidate {
+    fn new(path: &Path, root: &Path) -> Self {
+        #[cfg(test)]
+        HARD_CANDIDATE_VIEWS.with(|cell| cell.set(cell.get() + 1));
+        let text = canonical_match_string(path);
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let relative_lower = path
+            .strip_prefix(root)
+            .ok()
+            .map(|relative| lowercase(&path_match_string(relative)));
+        let components_lower = candidate_components_lower(path);
+        Self {
+            text_lower: lowercase(&text),
+            components_lower,
+            relative_lower,
+            file_name,
+        }
+    }
+}
+
+fn candidate_components_lower(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|component| lowercase(&component.as_os_str().to_string_lossy()))
+        .collect()
+}
+
+fn component_sequence_lower_from_path(path: &Path) -> Vec<String> {
+    path.components()
+        .filter(|component| !matches!(component, Component::CurDir | Component::RootDir))
+        .map(|component| lowercase(&component.as_os_str().to_string_lossy()))
+        .collect()
+}
+
+fn sequence_matches(candidate: &[String], sequence: &[String]) -> bool {
+    if sequence.is_empty() || sequence.len() > candidate.len() {
+        return false;
+    }
+    candidate
+        .windows(sequence.len())
+        .any(|window| window == sequence)
+}
+
+fn path_has_ntfs_stream_component(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(value) => value.to_string_lossy().contains(':'),
+        _ => false,
+    })
+}
+
+fn compile_hard_pattern(pattern: &Path, root: &Path) -> CompiledHardPattern {
+    let pattern_text = pattern
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim()
+        .to_string();
+    let kind = if pattern_text.is_empty() {
+        HardPatternKind::Empty
+    } else if pattern_text == "~" {
+        HardPatternKind::Home {
+            home_lower: home_dir().map(|home| lowercase(&canonical_match_string(&home))),
+        }
+    } else if let Some(relative) = pattern_text
+        .strip_prefix("~/")
+        .or_else(|| pattern_text.strip_prefix("~\\"))
+    {
+        let relative = relative.trim_start_matches('/');
+        let relative_path = Path::new(relative);
+        let relative_has_glob = has_glob(relative);
+        let component_sequence_lower = component_sequence_lower_from_path(relative_path);
+        let expanded_lower =
+            home_dir().map(|home| lowercase(&canonical_match_string(&home.join(relative))));
+        HardPatternKind::HomeRelative {
+            relative_lower: lowercase(relative),
+            component_sequence_lower,
+            relative_has_glob,
+            expanded_lower,
+        }
+    } else {
+        let expanded_pattern = expand_tilde(Path::new(&pattern_text));
+        if is_absolute_pattern(&pattern_text) {
+            let pattern_slash = canonical_match_string(&expanded_pattern);
+            let pattern_lower = lowercase(&pattern_slash);
+            HardPatternKind::Absolute {
+                has_glob: has_glob(&pattern_slash),
+                pattern_lower,
+            }
+        } else {
+            let pattern_slash = path_match_string(&expanded_pattern);
+            let pattern_lower = lowercase(&pattern_slash);
+            let has_path_separator = pattern_text.contains('/');
+            if has_glob(&pattern_slash) {
+                HardPatternKind::RelativeGlob {
+                    pattern_lower,
+                    has_path_separator,
+                }
+            } else {
+                let contains_component = !has_path_separator;
+                let component_sequence_lower = if contains_component {
+                    component_sequence_lower_from_path(Path::new(&pattern_text))
+                } else {
+                    Vec::new()
+                };
+                let rooted_lower =
+                    lowercase(&canonical_match_string(&root.join(&expanded_pattern)));
+                HardPatternKind::RelativePath {
+                    contains_component,
+                    component_sequence_lower,
+                    rooted_lower,
+                }
+            }
+        }
+    };
+    CompiledHardPattern { pattern_text, kind }
+}
+
+fn hard_pattern_matches_compiled(
+    compiled: &CompiledHardPattern,
+    candidate: &HardCandidate,
+    budget: &mut GlobBudget,
+) -> bool {
+    let pattern_text = compiled.pattern_text.as_str();
+    if pattern_text.is_empty() {
+        return false;
+    }
+    if is_env_template_pattern(pattern_text)
+        && candidate
+            .file_name
+            .as_deref()
+            .is_some_and(is_public_env_template_name)
+        && let HardPatternKind::RelativeGlob {
+            pattern_lower,
+            has_path_separator: false,
+        } = &compiled.kind
+    {
+        let len = candidate.components_lower.len();
+        let ancestors = &candidate.components_lower[..len.saturating_sub(1)];
+        if ancestors
+            .iter()
+            .any(|component| glob_match_bounded(pattern_lower, component, true, true, budget))
+        {
+            return true;
+        }
+        if budget.exhausted {
+            return true;
+        }
+        return false;
+    }
+    match &compiled.kind {
+        HardPatternKind::Empty => false,
+        HardPatternKind::Home { home_lower } => home_lower
+            .as_deref()
+            .is_some_and(|home| slash_path_starts_with(&candidate.text_lower, home, true)),
+        HardPatternKind::HomeRelative {
+            relative_lower,
+            component_sequence_lower,
+            relative_has_glob,
+            expanded_lower,
+        } => {
+            if *relative_has_glob
+                && glob_match_bounded(relative_lower, &candidate.text_lower, true, true, budget)
+            {
+                return true;
+            }
+            if sequence_matches(&candidate.components_lower, component_sequence_lower) {
+                return true;
+            }
+            if let Some(expanded_lower) = expanded_lower {
+                if *relative_has_glob {
+                    return glob_match_bounded(
+                        expanded_lower,
+                        &candidate.text_lower,
+                        true,
+                        true,
+                        budget,
+                    );
+                }
+                return slash_path_starts_with(&candidate.text_lower, expanded_lower, true);
+            }
+            false
+        }
+        HardPatternKind::Absolute {
+            pattern_lower,
+            has_glob,
+        } => {
+            if *has_glob {
+                glob_match_bounded(pattern_lower, &candidate.text_lower, true, true, budget)
+            } else {
+                slash_path_starts_with(&candidate.text_lower, pattern_lower, true)
+            }
+        }
+        HardPatternKind::RelativeGlob {
+            pattern_lower,
+            has_path_separator,
+        } => {
+            if let Some(relative_lower) = &candidate.relative_lower
+                && glob_match_bounded(pattern_lower, relative_lower, true, true, budget)
+            {
+                return true;
+            }
+            if !*has_path_separator
+                && candidate.components_lower.iter().any(|component| {
+                    glob_match_bounded(pattern_lower, component, true, true, budget)
+                })
+            {
+                return true;
+            }
+            glob_match_bounded(pattern_lower, &candidate.text_lower, true, true, budget)
+        }
+        HardPatternKind::RelativePath {
+            contains_component,
+            component_sequence_lower,
+            rooted_lower,
+        } => {
+            if *contains_component
+                && sequence_matches(&candidate.components_lower, component_sequence_lower)
+            {
+                return true;
+            }
+            slash_path_starts_with(&candidate.text_lower, rooted_lower, true)
+        }
+    }
+}
+
+/// Hard deny patterns that cannot be overridden by any allowlist entry.
+///
+/// Patterns support `~` expansion, absolute paths, workspace-relative paths,
+/// path components at any depth, and `*`/`?`/`**` globs. Matching is case
+/// insensitive so a differently cased credential path on a case-insensitive
+/// filesystem cannot bypass the check.
+#[derive(Debug, Clone)]
 pub struct HardDenySet {
     patterns: BTreeSet<PathBuf>,
     root: Option<PathBuf>,
+    compiled: Vec<CompiledHardPattern>,
 }
+
+impl PartialEq for HardDenySet {
+    fn eq(&self, other: &Self) -> bool {
+        self.patterns == other.patterns && self.root == other.root
+    }
+}
+
+impl Eq for HardDenySet {}
 
 impl HardDenySet {
     /// Default sensitive paths that are always enforced.
     #[must_use]
     pub fn builtin() -> Self {
-        let patterns = [
-            "~/.ssh",
-            "~/.aws",
-            "~/.gnupg",
-            "~/.kube",
-            "~/.docker",
-            "~/Library/Keychains",
-            "~/.config/gh",
-            "~/.config/fcode",
-            "~/.config/fcode-dev",
-            "~/.config/fcode-rc",
-            "~/.config/password-store",
-            "~/.password-store",
-            "~/.secrets",
-            "~/.git-credentials",
-            "~/.npmrc",
-            "~/.netrc",
-            "~/.pypirc",
-            ".env*",
-            "*.env",
-            "*.env.*",
-            ".git",
-            ".fcode",
-            "*.pem",
-            "*.key",
-            "*.ppk",
-            "*.p12",
-            "*.pfx",
-            "*.kdbx",
-            "id_rsa",
-            "id_dsa",
-            "id_ecdsa",
-            "id_ed25519",
-        ];
-        Self {
-            patterns: patterns.into_iter().map(PathBuf::from).collect(),
-            root: None,
-        }
+        let patterns = BUILTIN_HARD_DENY_PATTERNS
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        Self::from_patterns(patterns, None)
+    }
+
+    fn from_patterns(patterns: BTreeSet<PathBuf>, root: Option<PathBuf>) -> Self {
+        let mut set = Self {
+            patterns,
+            root,
+            compiled: Vec::new(),
+        };
+        set.rebuild_compiled();
+        set
+    }
+
+    fn rebuild_compiled(&mut self) {
+        let root = self.root.clone().unwrap_or_else(|| PathBuf::from("/"));
+        self.compiled = self
+            .patterns
+            .iter()
+            .map(|pattern| compile_hard_pattern(pattern, &root))
+            .collect();
     }
 
     /// Insert one additional pattern.
     pub fn insert(&mut self, pattern: impl Into<PathBuf>) {
-        self.patterns.insert(pattern.into());
+        let pattern = pattern.into();
+        if self.patterns.insert(pattern.clone()) {
+            let root = self.root.clone().unwrap_or_else(|| PathBuf::from("/"));
+            self.compiled.push(compile_hard_pattern(&pattern, &root));
+        }
+    }
+
+    fn extend_patterns(&mut self, patterns: impl IntoIterator<Item = PathBuf>) {
+        let mut changed = false;
+        for pattern in patterns {
+            changed |= self.patterns.insert(pattern);
+        }
+        if changed {
+            self.rebuild_compiled();
+        }
     }
 
     /// Whether any pattern is present.
@@ -155,20 +527,35 @@ impl HardDenySet {
 
     fn with_root(mut self, root: PathBuf) -> Self {
         self.root = Some(root);
+        self.rebuild_compiled();
         self
     }
 
     fn is_denied(&self, root: &Path, path: &Path) -> bool {
+        if cfg!(windows) && path_has_ntfs_stream_component(path) {
+            return true;
+        }
         let normalized = normalize_for_match(path);
-        let canonical = std::fs::canonicalize(&normalized).ok();
-        for pattern in &self.patterns {
-            if hard_pattern_matches(pattern, &normalized, root) {
+        let candidate_normalized = HardCandidate::new(&normalized, root);
+        let canonical_path = std::fs::canonicalize(&normalized).ok();
+        let candidate_canonical = canonical_path
+            .as_deref()
+            .map(|canonical| HardCandidate::new(canonical, root));
+        let mut budget = GlobBudget::new();
+        for compiled in &self.compiled {
+            if hard_pattern_matches_compiled(compiled, &candidate_normalized, &mut budget) {
                 return true;
             }
-            if let Some(canonical) = &canonical
-                && hard_pattern_matches(pattern, canonical, root)
-            {
+            if budget.exhausted {
                 return true;
+            }
+            if let Some(canonical) = &candidate_canonical {
+                if hard_pattern_matches_compiled(compiled, canonical, &mut budget) {
+                    return true;
+                }
+                if budget.exhausted {
+                    return true;
+                }
             }
         }
         false
@@ -186,9 +573,43 @@ impl HardDenySet {
         let root = if root.is_empty() { "/" } else { root };
         let path = path.trim_end_matches('/');
         let path = if path.is_empty() { "/" } else { path };
-        self.patterns
-            .iter()
-            .any(|pattern| hard_pattern_matches_posix(pattern, path, root))
+        let candidate_lower = lowercase(path);
+        let candidate_relative_lower = if root == "/" {
+            lowercase(path.trim_start_matches('/'))
+        } else if path == root {
+            String::new()
+        } else if let Some(relative) = path
+            .strip_prefix(root)
+            .and_then(|relative| relative.strip_prefix('/'))
+        {
+            lowercase(relative)
+        } else {
+            candidate_lower.clone()
+        };
+        let file_name = path.rsplit('/').next().unwrap_or(path);
+        let components_lower: Vec<String> = path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(lowercase)
+            .collect();
+        let mut budget = GlobBudget::new();
+        for pattern in &self.patterns {
+            if hard_pattern_matches_posix(
+                pattern,
+                root,
+                &candidate_lower,
+                &candidate_relative_lower,
+                file_name,
+                &components_lower,
+                &mut budget,
+            ) {
+                return true;
+            }
+            if budget.exhausted {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -253,10 +674,14 @@ impl Policy {
                             policy_file.display()
                         )));
                     }
-                    let loaded = load_policy_file(&policy_file)?;
-                    for pattern in loaded.hard_deny.patterns {
-                        hard_deny.insert(pattern);
+                    if !metadata.is_file() {
+                        return Err(ToolsError::PolicyDenied(format!(
+                            "{} must be a regular file",
+                            policy_file.display()
+                        )));
                     }
+                    let loaded = load_policy_file(&policy_file)?;
+                    hard_deny.extend_patterns(loaded.hard_deny.patterns);
                     allowlist = loaded.allowlist;
                     allowlist_restricts_writes = loaded.restrict_writes;
                 }
@@ -399,15 +824,25 @@ impl Policy {
         if !self.allowlist_restricts_writes {
             return true;
         }
-        self.allowlist
-            .iter()
-            .any(|entry| entry.allow_write && self.path_matches_entry(path, &entry.pattern))
+        let mut budget = GlobBudget::new();
+        for entry in &self.allowlist {
+            if !entry.allow_write {
+                continue;
+            }
+            if self.path_matches_entry(path, &entry.pattern, &mut budget) {
+                return true;
+            }
+            if budget.exhausted {
+                return false;
+            }
+        }
+        false
     }
 
     /// Check if a path matches a workspace allowlist pattern.
-    fn path_matches_entry(&self, path: &Path, entry: &Path) -> bool {
+    fn path_matches_entry(&self, path: &Path, entry: &Path, budget: &mut GlobBudget) -> bool {
         let candidate = path.strip_prefix(&self.root).unwrap_or(path);
-        let pattern = entry.to_string_lossy().replace('\\', "/");
+        let pattern = normalize_allowlist_pattern(entry);
         let pattern = pattern.trim().trim_start_matches("./");
         if pattern.is_empty() {
             return false;
@@ -415,16 +850,23 @@ impl Policy {
         let case_insensitive = cfg!(windows);
         if is_absolute_pattern(pattern) {
             let expanded = expand_tilde(Path::new(pattern));
-            let pattern_text = canonical_match_string(&expanded);
-            let candidate_text = canonical_match_string(path);
+            let candidate_text = canonical_allowlist_string(path);
             if has_glob(pattern) {
-                return glob_match(&pattern_text, &candidate_text, true, case_insensitive);
+                let pattern_text = canonical_glob_pattern(&expanded);
+                return glob_match_bounded(
+                    &pattern_text,
+                    &candidate_text,
+                    false,
+                    case_insensitive,
+                    budget,
+                );
             }
+            let pattern_text = canonical_allowlist_string(&expanded);
             return slash_path_starts_with(&candidate_text, &pattern_text, case_insensitive);
         }
-        let candidate_text = path_match_string(candidate);
+        let candidate_text = allowlist_match_string(candidate);
         if has_glob(pattern) {
-            return glob_match(pattern, &candidate_text, false, case_insensitive);
+            return glob_match_bounded(pattern, &candidate_text, false, case_insensitive, budget);
         }
         slash_path_starts_with(&candidate_text, pattern, case_insensitive)
     }
@@ -584,7 +1026,27 @@ struct LoadedPolicy {
 const MAX_POLICY_FILE_BYTES: usize = 256 * 1024;
 
 fn read_policy_file(policy_file: &Path) -> Result<String, ToolsError> {
-    let file = std::fs::File::open(policy_file)?;
+    let metadata = std::fs::symlink_metadata(policy_file)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(ToolsError::PolicyDenied(format!(
+            "{} must be a regular file",
+            policy_file.display()
+        )));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(policy_file)?;
+    if !file.metadata()?.is_file() {
+        return Err(ToolsError::PolicyDenied(format!(
+            "{} must be a regular file",
+            policy_file.display()
+        )));
+    }
     let mut bytes = Vec::new();
     file.take((MAX_POLICY_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -615,16 +1077,13 @@ fn load_policy_file(policy_file: &Path) -> Result<LoadedPolicy, ToolsError> {
         ))
     })?;
 
-    let mut hard_deny = HardDenySet {
-        patterns: BTreeSet::new(),
-        root: None,
-    };
+    let mut hard_deny_patterns = BTreeSet::new();
     if let Some(section) = table.get("hard_deny") {
         match section {
             toml::Value::Array(_) => {
                 for pattern in parse_string_array(section, "hard_deny")? {
                     validate_repo_hard_deny_pattern(&pattern)?;
-                    hard_deny.insert(pattern);
+                    hard_deny_patterns.insert(PathBuf::from(pattern));
                 }
             }
             toml::Value::Table(section_table) => {
@@ -634,7 +1093,7 @@ fn load_policy_file(policy_file: &Path) -> Result<LoadedPolicy, ToolsError> {
                 {
                     for pattern in parse_string_array(paths, "hard_deny.paths")? {
                         validate_repo_hard_deny_pattern(&pattern)?;
-                        hard_deny.insert(pattern);
+                        hard_deny_patterns.insert(PathBuf::from(pattern));
                     }
                 }
             }
@@ -645,6 +1104,7 @@ fn load_policy_file(policy_file: &Path) -> Result<LoadedPolicy, ToolsError> {
             }
         }
     }
+    let hard_deny = HardDenySet::from_patterns(hard_deny_patterns, None);
 
     let mut allowlist = Vec::new();
     let mut restrict_writes = false;
@@ -868,20 +1328,23 @@ pub fn save_policy_file(root: &Path, policy: &Policy) -> Result<(), ToolsError> 
     use toml::Value;
     use toml::map::Map;
 
+    let root = std::fs::canonicalize(root)?;
     let mut document = Map::new();
 
-    let hard_paths = policy
-        .hard_deny
-        .patterns
-        .iter()
-        .filter_map(|path| {
-            let text = path.to_string_lossy();
-            let trimmed = text.trim();
-            validate_repo_hard_deny_pattern(trimmed)
-                .is_ok()
-                .then(|| Value::String(trimmed.to_string()))
-        })
-        .collect();
+    let mut hard_paths = Vec::new();
+    for path in &policy.hard_deny.patterns {
+        let text = path.to_string_lossy();
+        let trimmed = text.trim();
+        if is_builtin_hard_deny_pattern(trimmed) {
+            continue;
+        }
+        if validate_repo_hard_deny_pattern(trimmed).is_ok() {
+            hard_paths.push(Value::String(trimmed.to_string()));
+            continue;
+        }
+        let relative = persistable_relative_hard_deny(path, trimmed, &root)?;
+        hard_paths.push(Value::String(relative));
+    }
     let mut hard_table = Map::new();
     hard_table.insert("paths".to_string(), Value::Array(hard_paths));
     document.insert("hard_deny".to_string(), Value::Table(hard_table));
@@ -911,10 +1374,60 @@ pub fn save_policy_file(root: &Path, policy: &Policy) -> Result<(), ToolsError> 
     let content = toml::to_string_pretty(&Value::Table(document)).map_err(|error| {
         ToolsError::PolicyDenied(format!("cannot serialize .fcode/policy.toml: {error}"))
     })?;
-    let root = std::fs::canonicalize(root)?;
+    if content.len() > MAX_POLICY_FILE_BYTES {
+        return Err(ToolsError::PolicyDenied(format!(
+            "serialized .fcode/policy.toml exceeds the {MAX_POLICY_FILE_BYTES} byte policy file limit"
+        )));
+    }
     let policy_dir = prepare_policy_dir(&root)?;
     write_policy_atomic(&policy_dir, content.as_bytes())?;
     Ok(())
+}
+
+fn is_builtin_hard_deny_pattern(pattern: &str) -> bool {
+    let normalized = pattern.replace('\\', "/");
+    let normalized = normalized.trim();
+    BUILTIN_HARD_DENY_PATTERNS.contains(&normalized)
+}
+
+fn persistable_relative_hard_deny(
+    pattern: &Path,
+    trimmed: &str,
+    root: &Path,
+) -> Result<String, ToolsError> {
+    if let Ok(relative) = pattern.strip_prefix(root) {
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if validate_repo_hard_deny_pattern(&relative).is_ok() {
+            return Ok(relative);
+        }
+    }
+    let bytes = trimmed.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\');
+    let absolute_like = is_absolute_pattern(trimmed) || trimmed.starts_with('\\') || drive_absolute;
+    if absolute_like && !trimmed.starts_with('~') {
+        let expanded = expand_tilde(Path::new(trimmed));
+        let pattern_norm = if has_glob(trimmed) {
+            canonical_glob_pattern(&expanded)
+        } else {
+            canonical_allowlist_string(&expanded)
+        };
+        let root_norm = canonical_allowlist_string(root);
+        let root_trimmed = root_norm.trim_end_matches('/');
+        if let Some(rest) = pattern_norm.strip_prefix(root_trimmed)
+            && let Some(relative) = rest.strip_prefix('/')
+        {
+            let relative = relative.trim();
+            if validate_repo_hard_deny_pattern(relative).is_ok() {
+                return Ok(relative.to_string());
+            }
+        }
+    }
+    Err(ToolsError::PolicyDenied(format!(
+        "hard_deny entry `{trimmed}` cannot be persisted in .fcode/policy.toml: it must be relative to the workspace"
+    )))
 }
 
 fn prepare_policy_dir(root: &Path) -> Result<PathBuf, ToolsError> {
@@ -1109,6 +1622,90 @@ fn canonical_match_string(path: &Path) -> String {
     path_match_string(&normalized)
 }
 
+fn normalize_allowlist_pattern(pattern: &Path) -> String {
+    let raw = pattern.to_string_lossy();
+    if cfg!(windows) {
+        raw.replace('\\', "/")
+    } else {
+        raw.into_owned()
+    }
+}
+
+fn allowlist_match_string(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        path_match_string(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+fn canonical_allowlist_string(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        canonical_match_string(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let raw = path.to_string_lossy();
+        let slashed = raw.replace('\\', "/");
+        let stripped = strip_verbatim_prefix(&slashed);
+        let foreign_windows_drive = stripped.as_bytes().get(..3).is_some_and(|prefix| {
+            prefix[0].is_ascii_alphabetic() && prefix[1] == b':' && prefix[2] == b'/'
+        });
+        if foreign_windows_drive {
+            return normalize_match_text(&raw);
+        }
+        let normalized = normalize_for_match(path);
+        let mut current = normalized.clone();
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            if let Ok(canonical) = std::fs::canonicalize(&current) {
+                let mut resolved = canonical;
+                for component in suffix.iter().rev() {
+                    resolved.push(component);
+                }
+                return resolved.to_string_lossy().into_owned();
+            }
+            let Some(file_name) = current.file_name() else {
+                break;
+            };
+            let Some(parent) = current.parent() else {
+                break;
+            };
+            suffix.push(file_name.to_os_string());
+            current = parent.to_path_buf();
+        }
+        normalized.to_string_lossy().into_owned()
+    }
+}
+
+fn canonical_glob_pattern(pattern: &Path) -> String {
+    let raw = pattern.to_string_lossy();
+    let normalized = if cfg!(windows) {
+        raw.replace('\\', "/")
+    } else {
+        raw.into_owned()
+    };
+    let Some(glob_index) = normalized.find(['*', '?']) else {
+        return canonical_allowlist_string(Path::new(&normalized));
+    };
+    let before = &normalized[..glob_index];
+    let Some(sep_index) = before.rfind('/') else {
+        return normalized;
+    };
+    let prefix_path = &normalized[..=sep_index];
+    let remainder = &normalized[sep_index + 1..];
+    let mut out = canonical_allowlist_string(Path::new(prefix_path));
+    if !out.ends_with('/') && !remainder.is_empty() {
+        out.push('/');
+    }
+    out.push_str(remainder);
+    out
+}
+
 fn slash_path_starts_with(candidate: &str, prefix: &str, case_insensitive: bool) -> bool {
     let candidate = candidate.trim_end_matches('/');
     let prefix = prefix.trim_end_matches('/');
@@ -1139,24 +1736,6 @@ fn is_absolute_pattern(pattern: &str) -> bool {
     bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
 }
 
-fn contains_component_sequence(candidate: &Path, sequence: &Path) -> bool {
-    let candidate: Vec<String> = candidate
-        .components()
-        .map(|component| lowercase(&component.as_os_str().to_string_lossy()))
-        .collect();
-    let sequence: Vec<String> = sequence
-        .components()
-        .filter(|component| !matches!(component, Component::CurDir | Component::RootDir))
-        .map(|component| lowercase(&component.as_os_str().to_string_lossy()))
-        .collect();
-    if sequence.is_empty() || sequence.len() > candidate.len() {
-        return false;
-    }
-    candidate
-        .windows(sequence.len())
-        .any(|window| window == sequence.as_slice())
-}
-
 fn is_public_env_template_name(name: &str) -> bool {
     matches!(name, ".env.example" | ".env.sample" | ".env.template")
 }
@@ -1166,147 +1745,46 @@ fn is_env_template_pattern(pattern: &str) -> bool {
     pattern == ".env*" || pattern == "*.env.*"
 }
 
-fn hard_pattern_matches(pattern: &Path, candidate: &Path, root: &Path) -> bool {
-    let pattern_text = pattern.to_string_lossy().replace('\\', "/");
-    let pattern_text = pattern_text.trim();
-    if pattern_text.is_empty() {
-        return false;
-    }
-    if is_env_template_pattern(pattern_text)
-        && candidate
-            .file_name()
-            .is_some_and(|name| is_public_env_template_name(&name.to_string_lossy()))
-    {
-        return false;
-    }
-    let candidate_text = canonical_match_string(candidate);
-    let candidate_lower = lowercase(&candidate_text);
-
-    // Tilde patterns deny both the expanded home prefix and any path that
-    // contains the same sensitive relative component sequence (for example
-    // a temporary directory mounted as a home directory).
-    if pattern_text == "~" {
-        if let Some(home) = home_dir() {
-            let home_text = lowercase(&canonical_match_string(&home));
-            return slash_path_starts_with(&candidate_lower, &home_text, true);
-        }
-        return false;
-    }
-    if let Some(relative) = pattern_text
-        .strip_prefix("~/")
-        .or_else(|| pattern_text.strip_prefix("~\\"))
-    {
-        let relative = relative.trim_start_matches('/');
-        let relative_path = Path::new(relative);
-        if has_glob(relative) && glob_match(relative, &candidate_lower, true, true) {
-            return true;
-        }
-        if contains_component_sequence(candidate, relative_path) {
-            return true;
-        }
-        if let Some(home) = home_dir() {
-            let expanded = home.join(relative);
-            let expanded_lower = lowercase(&canonical_match_string(&expanded));
-            if has_glob(relative) {
-                return glob_match(&expanded_lower, &candidate_lower, true, true);
-            }
-            return slash_path_starts_with(&candidate_lower, &expanded_lower, true);
-        }
-        return false;
-    }
-
-    let expanded_pattern = expand_tilde(Path::new(pattern_text));
-    let pattern_is_absolute = is_absolute_pattern(pattern_text);
-    let pattern_slash = if pattern_is_absolute {
-        canonical_match_string(&expanded_pattern)
-    } else {
-        path_match_string(&expanded_pattern)
-    };
-    let pattern_lower = lowercase(&pattern_slash);
-
-    if has_glob(&pattern_slash) {
-        if pattern_is_absolute {
-            return glob_match(&pattern_lower, &candidate_lower, true, true);
-        }
-        if let Ok(relative) = candidate.strip_prefix(root) {
-            let relative = lowercase(&path_match_string(relative));
-            if glob_match(&pattern_lower, &relative, true, true) {
-                return true;
-            }
-        }
-        // Basename patterns such as `*.env` or `*.pem` match at any depth.
-        if !pattern_text.contains('/')
-            && let Some(file_name) = candidate.file_name()
-        {
-            return glob_match(
-                &pattern_lower,
-                &lowercase(&file_name.to_string_lossy()),
-                true,
-                true,
-            );
-        }
-        return glob_match(&pattern_lower, &candidate_lower, true, true);
-    }
-
-    if pattern_is_absolute {
-        let pattern_lower = lowercase(&canonical_match_string(&expanded_pattern));
-        return slash_path_starts_with(&candidate_lower, &pattern_lower, true);
-    }
-
-    // No slash: match a sensitive path component at any depth (`.git/config`,
-    // `pkg/.fcode/config`, `id_rsa`) and a workspace-relative prefix (`secrets`).
-    if !pattern_text.contains('/')
-        && contains_component_sequence(candidate, Path::new(pattern_text))
-    {
-        return true;
-    }
-    let rooted_lower = lowercase(&canonical_match_string(&root.join(&expanded_pattern)));
-    slash_path_starts_with(&candidate_lower, &rooted_lower, true)
-}
-
-fn contains_component_sequence_posix(candidate: &str, sequence: &str) -> bool {
-    let candidate: Vec<String> = candidate
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .map(lowercase)
-        .collect();
-    let sequence: Vec<String> = sequence
+fn sequence_posix_lower(sequence: &str) -> Vec<String> {
+    sequence
         .split(['/', '\\'])
         .filter(|part| !part.is_empty() && *part != ".")
         .map(lowercase)
-        .collect();
-    if sequence.is_empty() || sequence.len() > candidate.len() {
-        return false;
-    }
-    candidate
-        .windows(sequence.len())
-        .any(|window| window == sequence.as_slice())
+        .collect()
 }
 
-fn hard_pattern_matches_posix(pattern: &Path, candidate: &str, root: &str) -> bool {
+fn hard_pattern_matches_posix(
+    pattern: &Path,
+    root: &str,
+    candidate_lower: &str,
+    candidate_relative_lower: &str,
+    file_name: &str,
+    components_lower: &[String],
+    budget: &mut GlobBudget,
+) -> bool {
     let pattern_text = pattern.to_string_lossy().replace('\\', "/");
     let pattern_text = pattern_text.trim();
     if pattern_text.is_empty() {
         return false;
     }
-    let file_name = candidate.rsplit('/').next().unwrap_or(candidate);
+    let pattern_lower = lowercase(pattern_text);
+    let basename_glob =
+        !pattern_text.contains('/') && !pattern_text.contains('\\') && has_glob(pattern_text);
     if is_env_template_pattern(pattern_text) && is_public_env_template_name(file_name) {
+        let len = components_lower.len();
+        let ancestors = &components_lower[..len.saturating_sub(1)];
+        if basename_glob
+            && ancestors
+                .iter()
+                .any(|component| glob_match_bounded(&pattern_lower, component, true, true, budget))
+        {
+            return true;
+        }
+        if budget.exhausted {
+            return true;
+        }
         return false;
     }
-    let candidate_lower = lowercase(candidate);
-    let candidate_relative_lower = if root == "/" {
-        lowercase(candidate.trim_start_matches('/'))
-    } else if candidate == root {
-        String::new()
-    } else if let Some(relative) = candidate
-        .strip_prefix(root)
-        .and_then(|relative| relative.strip_prefix('/'))
-    {
-        lowercase(relative)
-    } else {
-        candidate_lower.clone()
-    };
-
     if pattern_text == "~" {
         return false;
     }
@@ -1320,10 +1798,17 @@ fn hard_pattern_matches_posix(pattern: &Path, candidate: &str, root: &str) -> bo
         }
         if has_glob(relative) {
             let relative_lower = lowercase(relative);
-            return glob_match(&relative_lower, &candidate_lower, true, true)
-                || glob_match(&relative_lower, &candidate_relative_lower, true, true);
+            return glob_match_bounded(&relative_lower, candidate_lower, true, true, budget)
+                || glob_match_bounded(
+                    &relative_lower,
+                    candidate_relative_lower,
+                    true,
+                    true,
+                    budget,
+                );
         }
-        return contains_component_sequence_posix(candidate, relative);
+        let sequence = sequence_posix_lower(relative);
+        return sequence_matches(components_lower, &sequence);
     }
 
     let pattern_is_absolute = pattern_text.starts_with('/')
@@ -1332,38 +1817,60 @@ fn hard_pattern_matches_posix(pattern: &Path, candidate: &str, root: &str) -> bo
                 && prefix[1] == b':'
                 && matches!(prefix[2], b'/' | b'\\')
         });
-    let pattern_lower = lowercase(pattern_text);
 
     if has_glob(pattern_text) {
         if pattern_is_absolute {
-            return glob_match(&pattern_lower, &candidate_lower, true, true);
+            return glob_match_bounded(&pattern_lower, candidate_lower, true, true, budget);
         }
-        if glob_match(&pattern_lower, &candidate_relative_lower, true, true) {
+        if glob_match_bounded(&pattern_lower, candidate_relative_lower, true, true, budget) {
             return true;
         }
-        if !pattern_text.contains('/')
-            && glob_match(&pattern_lower, &lowercase(file_name), true, true)
+        if basename_glob
+            && components_lower
+                .iter()
+                .any(|component| glob_match_bounded(&pattern_lower, component, true, true, budget))
         {
             return true;
         }
-        return glob_match(&pattern_lower, &candidate_lower, true, true);
+        return glob_match_bounded(&pattern_lower, candidate_lower, true, true, budget);
     }
 
     if pattern_is_absolute {
-        return slash_path_starts_with(&candidate_lower, &pattern_lower, true);
+        return slash_path_starts_with(candidate_lower, &pattern_lower, true);
     }
-    if !pattern_text.contains('/') && contains_component_sequence_posix(candidate, pattern_text) {
-        return true;
+    if !pattern_text.contains('/') {
+        let sequence = sequence_posix_lower(pattern_text);
+        if sequence_matches(components_lower, &sequence) {
+            return true;
+        }
     }
     let rooted = if root == "/" {
         format!("/{}", pattern_text.trim_start_matches('/'))
     } else {
         format!("{}/{}", root, pattern_text.trim_start_matches('/'))
     };
-    slash_path_starts_with(&candidate_lower, &lowercase(&rooted), true)
+    slash_path_starts_with(candidate_lower, &lowercase(&rooted), true)
 }
 
+#[cfg(test)]
 fn glob_match(pattern: &str, text: &str, star_crosses_sep: bool, case_insensitive: bool) -> bool {
+    let mut budget = GlobBudget::new();
+    glob_match_bounded(
+        pattern,
+        text,
+        star_crosses_sep,
+        case_insensitive,
+        &mut budget,
+    )
+}
+
+fn glob_match_bounded(
+    pattern: &str,
+    text: &str,
+    star_crosses_sep: bool,
+    case_insensitive: bool,
+    budget: &mut GlobBudget,
+) -> bool {
     #[derive(Clone, Copy)]
     enum Token {
         Star { crosses_separator: bool },
@@ -1371,6 +1878,11 @@ fn glob_match(pattern: &str, text: &str, star_crosses_sep: bool, case_insensitiv
         Literal(char),
     }
 
+    let pattern_units = pattern.chars().count();
+    let text_units = text.chars().count();
+    if !budget.charge(pattern_units.saturating_add(text_units)) {
+        return false;
+    }
     let pattern = if case_insensitive {
         lowercase(pattern)
     } else {
@@ -1385,56 +1897,84 @@ fn glob_match(pattern: &str, text: &str, star_crosses_sep: bool, case_insensitiv
     let text: Vec<char> = text.chars().collect();
 
     let mut tokens = Vec::new();
+    let mut min_len = 0usize;
     let mut index = 0;
     while index < pattern.len() {
         match pattern[index] {
             '*' => {
                 let double_star = index + 1 < pattern.len() && pattern[index + 1] == '*';
-                tokens.push(Token::Star {
-                    crosses_separator: star_crosses_sep || double_star,
-                });
+                let crosses = star_crosses_sep || double_star;
+                if let Some(Token::Star { crosses_separator }) = tokens.last_mut() {
+                    *crosses_separator |= crosses;
+                } else {
+                    tokens.push(Token::Star {
+                        crosses_separator: crosses,
+                    });
+                }
                 index += if double_star { 2 } else { 1 };
             }
             '?' => {
                 tokens.push(Token::Any {
                     crosses_separator: star_crosses_sep,
                 });
+                min_len += 1;
                 index += 1;
             }
             literal => {
                 tokens.push(Token::Literal(literal));
+                min_len += 1;
                 index += 1;
             }
         }
+    }
+    if tokens.is_empty() {
+        return text.is_empty();
+    }
+    if min_len > text.len() {
+        return false;
     }
 
     let mut previous = vec![false; text.len() + 1];
     previous[0] = true;
     let mut current = vec![false; text.len() + 1];
     for token in tokens {
+        if !budget.charge(text.len() + 1) {
+            return false;
+        }
         current.fill(false);
+        let mut any = false;
         match token {
             Token::Star { crosses_separator } => {
                 current[0] = previous[0];
+                any = current[0];
                 for position in 1..=text.len() {
-                    current[position] = previous[position]
+                    let value = previous[position]
                         || (current[position - 1]
                             && (crosses_separator || text[position - 1] != '/'));
+                    current[position] = value;
+                    any |= value;
                 }
             }
             Token::Any { crosses_separator } => {
                 for position in 1..=text.len() {
-                    current[position] =
+                    let value =
                         previous[position - 1] && (crosses_separator || text[position - 1] != '/');
+                    current[position] = value;
+                    any |= value;
                 }
             }
             Token::Literal(literal) => {
                 for position in 1..=text.len() {
-                    current[position] = previous[position - 1] && text[position - 1] == literal;
+                    let value = previous[position - 1] && text[position - 1] == literal;
+                    current[position] = value;
+                    any |= value;
                 }
             }
         }
         std::mem::swap(&mut previous, &mut current);
+        if !any {
+            return false;
+        }
     }
     previous[text.len()]
 }
@@ -2395,6 +2935,282 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
         }
         assert!(result.is_err(), "atomic save must fail without writing");
         assert_eq!(preserved, original);
+    }
+
+    #[test]
+    fn absolute_allowlist_glob_does_not_cross_path_separators() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src/deep")).expect("src");
+        let pattern = dir
+            .path()
+            .join("src")
+            .join("*")
+            .to_string_lossy()
+            .replace('\\', "\\\\");
+        write_policy_file(
+            dir.path(),
+            &format!("[allowlist]\npaths = [\"{pattern}\"]\n"),
+        );
+        let policy = Policy::new(dir.path()).expect("policy");
+        policy
+            .authorize_path(dir.path().join("src/top.txt"), Access::Write)
+            .expect("single-level absolute glob match");
+        assert!(matches!(
+            policy.authorize_path(dir.path().join("src/deep/file.txt"), Access::Write),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_backslash_filename_is_not_treated_as_path_separator() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("src");
+        write_policy_file(dir.path(), "[allowlist]\npaths = [\"src/**\"]\n");
+        let policy = Policy::new(dir.path()).expect("policy");
+        let backslash_file = dir.path().join(r"src\outside.txt");
+        assert!(matches!(
+            policy.authorize_path(&backslash_file, Access::Write),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+
+        let absolute_pattern = dir
+            .path()
+            .join("src")
+            .to_string_lossy()
+            .replace('\\', "\\\\");
+        write_policy_file(
+            dir.path(),
+            &format!("[allowlist]\npaths = [\"{absolute_pattern}\"]\n"),
+        );
+        std::os::unix::fs::symlink(dir.path().join("src"), dir.path().join("alias"))
+            .expect("alias symlink");
+        let policy = Policy::new(dir.path()).expect("policy");
+        let alias_backslash = dir.path().join(r"alias\outside.txt");
+        assert!(matches!(
+            policy.authorize_path(&alias_backslash, Access::Write),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+    }
+
+    #[test]
+    fn protected_env_directory_denies_descendants_and_nested_templates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = Policy::new(dir.path()).expect("policy");
+        let protected = dir.path().join("nested/.env");
+        std::fs::create_dir_all(&protected).expect("protected dir");
+        let secret = protected.join("secret.txt");
+        let template = protected.join(".env.example");
+        std::fs::write(&secret, "secret").expect("secret");
+        std::fs::write(&template, "PUBLIC=1\n").expect("template");
+        for path in [&secret, &template] {
+            for access in [Access::Read, Access::Write] {
+                assert!(
+                    matches!(
+                        policy.authorize_path(path, access),
+                        Err(ToolsError::PolicyDenied(_))
+                    ),
+                    "{} must be denied for {access:?}",
+                    path.display()
+                );
+            }
+        }
+
+        let root = dir.path().to_string_lossy().replace('\\', "/");
+        let secret_posix = format!("{root}/nested/.env/secret.txt");
+        let template_posix = format!("{root}/nested/.env/.env.example");
+        let public_template_posix = format!("{root}/nested/.env.example");
+        let denies = HardDenySet::builtin();
+        assert!(denies.denies_posix(&root, &secret_posix));
+        assert!(denies.denies_posix(&root, &template_posix));
+        assert!(!denies.denies_posix(&root, &public_template_posix));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_policy_file_is_rejected_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy_dir = dir.path().join(".fcode");
+        std::fs::create_dir(&policy_dir).expect("policy dir");
+        let policy_file = policy_dir.join("policy.toml");
+        std::fs::create_dir(&policy_file).expect("directory policy file");
+        assert!(matches!(
+            Policy::new(dir.path()),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+        std::fs::remove_dir(&policy_file).expect("remove dir policy");
+
+        let status = std::process::Command::new("mkfifo")
+            .arg(&policy_file)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        assert!(matches!(
+            Policy::new(dir.path()),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+    }
+
+    #[test]
+    fn save_converts_in_workspace_absolute_hard_deny_and_rejects_outside() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secrets = dir.path().join("secrets");
+        let policy = Policy::new(dir.path())
+            .expect("policy")
+            .with_hard_deny(secrets.clone());
+        policy.save().expect("save converted deny");
+        let content =
+            std::fs::read_to_string(dir.path().join(".fcode/policy.toml")).expect("saved policy");
+        let absolute = secrets.to_string_lossy().replace('\\', "\\\\");
+        assert!(!content.contains(&absolute), "{content}");
+        assert!(content.contains("\"secrets\""), "{content}");
+        std::fs::create_dir_all(&secrets).expect("secrets");
+        std::fs::write(secrets.join("token.txt"), "token").expect("token");
+        let reloaded = Policy::new(dir.path()).expect("reload policy");
+        assert!(matches!(
+            reloaded.authorize_path(secrets.join("token.txt"), Access::Read),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+
+        let outside = tempfile::tempdir().expect("outside");
+        let outside_rule = outside.path().join("vault");
+        let policy = Policy::new(dir.path())
+            .expect("policy")
+            .with_hard_deny(outside_rule);
+        let original = "[allowlist]\npaths = []\n";
+        write_policy_file(dir.path(), original);
+        assert!(matches!(policy.save(), Err(ToolsError::PolicyDenied(_))));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".fcode/policy.toml"))
+                .expect("preserved policy"),
+            original
+        );
+    }
+
+    #[test]
+    fn save_rejects_serialized_output_above_policy_file_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = "[allowlist]\npaths = []\n";
+        write_policy_file(dir.path(), original);
+        let mut policy = Policy::new(dir.path()).expect("policy");
+        for index in 0..7000 {
+            policy = policy.with_allowlist_entry(AllowlistEntry::path(
+                format!("src/generated/file_{index:05}.rs"),
+                true,
+            ));
+        }
+        let error = policy.save().expect_err("oversized save must fail");
+        assert!(matches!(error, ToolsError::PolicyDenied(_)), "{error:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".fcode/policy.toml"))
+                .expect("preserved policy"),
+            original
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ntfs_stream_suffix_cannot_bypass_hard_deny() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = Policy::new(dir.path()).expect("policy");
+        for name in ["private.key::$DATA", "id_rsa:stream"] {
+            let path = dir.path().join(name);
+            assert!(
+                matches!(
+                    policy.authorize_path(&path, Access::Write),
+                    Err(ToolsError::PolicyDenied(_))
+                ),
+                "write to missing leaf {name} must be denied"
+            );
+        }
+        let base = dir.path().join("id_rsa");
+        std::fs::write(&base, "key").expect("key");
+        let stream = dir.path().join("id_rsa:stream");
+        assert!(matches!(
+            policy.authorize_path(&stream, Access::Read),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+    }
+
+    #[test]
+    fn glob_matching_work_is_bounded_across_many_long_rules() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut policy = Policy::new(dir.path()).expect("policy");
+        for index in 0..500 {
+            let prefix = format!("a{index:03}");
+            let middle = "a".repeat(250 - prefix.len());
+            let suffix = "b".repeat(253);
+            let pattern = format!("{prefix}{middle}*{suffix}");
+            assert_eq!(pattern.len(), 504);
+            policy = policy.with_allowlist_entry(AllowlistEntry::path(pattern, true));
+        }
+        let long_relative = "a".repeat(2049);
+        let candidate = dir.path().join(&long_relative);
+        let before = glob_steps();
+        let allowed = policy.check_allowlist(&candidate, Access::Write);
+        let steps = glob_steps() - before;
+        assert!(!allowed, "work exhaustion must fail closed");
+        assert!(steps > 0, "matching must be counted");
+        assert!(
+            steps <= MAX_GLOB_MATCH_STEPS as u64,
+            "glob work exceeded budget: {steps}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_allowlist_glob_does_not_canonicalize_glob_characters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("src")).expect("src");
+        std::fs::write(dir.path().join("outside.txt"), "outside").expect("outside");
+        std::os::unix::fs::symlink(
+            dir.path().join("outside.txt"),
+            dir.path().join("src").join("*"),
+        )
+        .expect("literal star symlink");
+        let pattern = dir
+            .path()
+            .join("src")
+            .join("*")
+            .to_string_lossy()
+            .replace('\\', "\\\\");
+        write_policy_file(
+            dir.path(),
+            &format!("[allowlist]\npaths = [\"{pattern}\"]\n"),
+        );
+        let policy = Policy::new(dir.path()).expect("policy");
+        policy
+            .authorize_path(dir.path().join("src/inside.txt"), Access::Write)
+            .expect("intended directory remains allowlisted");
+        assert!(matches!(
+            policy.authorize_path(dir.path().join("outside.txt"), Access::Write),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+    }
+
+    #[test]
+    fn hard_deny_builds_candidate_views_once_per_check() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("src");
+        std::fs::write(dir.path().join("src/normal.txt"), "ok").expect("file");
+        let policy = Policy::new(dir.path()).expect("policy");
+        let candidate = dir.path().join("src/normal.txt");
+        let before = hard_candidate_views();
+        assert!(!policy.hard_deny.is_denied(policy.root(), &candidate));
+        let views = hard_candidate_views() - before;
+        assert!(
+            (1..=2).contains(&views),
+            "candidate canonicalization repeated per pattern: {views}"
+        );
+    }
+
+    #[test]
+    fn ntfs_stream_components_are_detected() {
+        assert!(path_has_ntfs_stream_component(Path::new(
+            "private.key::$DATA"
+        )));
+        assert!(path_has_ntfs_stream_component(Path::new("id_rsa:stream")));
+        assert!(!path_has_ntfs_stream_component(Path::new("src/normal.txt")));
     }
 
     #[test]

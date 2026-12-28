@@ -1006,6 +1006,7 @@ dependencies = [
  "gix",
  "ignore",
  "landlock",
+ "libc",
  "nucleo-matcher",
  "serde",
  "serde_json",

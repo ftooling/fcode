@@ -83,21 +83,49 @@ Built-in hard deny patterns cover credential stores and key material (`~/.ssh`,
 directories, `.npmrc`, `.netrc`, `.pypirc`, `.git-credentials`, password stores),
 key and certificate files (`*.pem`, `*.key`, `*.ppk`, `*.p12`, `*.pfx`, `*.kdbx`,
 `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`), and `.git`/`.fcode` directories at
-every depth. `.env*` is denied except for the public, secret-free convention
-names `.env.example`, `.env.sample`, and `.env.template`. The same hard deny
-names apply to WSL and SSH paths using POSIX path semantics.
+every depth. Basename patterns such as `.env*` deny protected directory
+ancestors as well as the leaf file, so a public template inside `.env/` stays
+denied. `.env*` denies the leaf only for the public, secret-free convention
+names `.env.example`, `.env.sample`, and `.env.template` when no ancestor is
+protected. On Windows, hard deny matching rejects NTFS alternate data stream
+suffixes (`name::$DATA`, `name:stream`) on both existing and missing leaves.
+
+The same built-in hard deny names are applied to WSL and SSH paths using POSIX
+path semantics: requested paths are normalized, clamped to the session workspace
+root, and matched lexically before dispatch. For explicit remote file,
+directory, diagnostics, and command working-directory paths, the daemon also
+canonicalizes the workspace root and target on the remote host (`cd -P` /
+`readlink -f`), then repeats containment and hard-deny checks on the canonical
+target and returns `ToolPolicyDenied` with the calling tool name. Remote
+symlinks that resolve to a protected or outside path are therefore rejected for
+those explicit paths.
+
+Remote limits: canonicalization and the subsequent remote operation are separate
+remote calls, so a concurrent writer on the remote host can still swap a path
+between the check and the operation; remote checks are not tied to one remote
+file handle. Remote `search` runs `grep -RIn` inside the target environment
+without hard-deny filtering, remote `glob_files` and `list_dir` list names
+without per-entry hard-deny checks, and an allowlisted remote shell command can
+read hard-denied files. Remote hard links are not detected. Repository
+`.fcode/policy.toml` rules are not read from the remote workspace and do not
+apply to remote checks. Use remote filesystem permissions, OS-level sandboxing,
+or a VM for adversarial remote workspaces.
 
 ### Repository policy (`.fcode/policy.toml`)
 
 A workspace may add repo-scoped rules in `.fcode/policy.toml`. The file must be
-a real file in a real `.fcode` directory (neither may be a symlink), must not be
-larger than 256 KiB, and fails closed when malformed. Repository policy can only
-tighten the boundary: it adds hard deny patterns and can restrict writes to
-workspace paths. It cannot remove built-in hard deny patterns, widen path
-access, or grant shell commands; `allow_shell`/command allowlist entries from
-the repository are ignored. Hard deny entries from the repository file must be
-relative to the workspace: absolute paths, `~` patterns, and `..` components are
-rejected with an error.
+a regular file in a real `.fcode` directory (neither may be a symlink; FIFOs,
+devices, and directories are rejected without blocking, and the opened handle is
+rechecked as a regular file), must not be larger than 256 KiB, and fails closed
+when malformed. Repository policy can only tighten the boundary: it adds hard
+deny patterns and can restrict writes to workspace paths. It cannot remove
+built-in hard deny patterns, widen path access, or grant shell commands;
+`allow_shell`/command allowlist entries from the repository are ignored. Hard
+deny entries from the repository file must be relative to the workspace:
+absolute paths, `~` patterns, and `..` components are rejected with an error.
+Saving refuses to replace the existing file when the serialized policy would
+exceed the 256 KiB limit or when a hard deny rule cannot be persisted; absolute
+in-workspace hard deny rules are converted to workspace-relative rules on save.
 
 Schema:
 
@@ -126,8 +154,11 @@ paths = ["src/**", "tests/**"]
 Not covered: hard deny checks apply to tool path authorization, not to file
 access performed by an allowed shell command, so an allowlisted command can
 still read a hard-denied file inside the workspace. A hard link to a hard-denied
-file is not detected. Use OS-level sandboxing, permissions, or a VM for
-adversarial repositories.
+file is not detected. Local authorization and the filesystem operation are
+separate steps, so a concurrent local writer can replace an authorized path with
+a symlink or different file between the check and the operation; file reads are
+not tied to a handle verified against the authorization result. Use OS-level
+sandboxing, permissions, or a VM for adversarial repositories.
 
 ---
 
@@ -142,8 +173,10 @@ adversarial repositories.
   argv and remote read/search/glob/git tools run inside that target environment
   (`wsl.exe -d <distro>` or `ssh -o BatchMode=yes`) with POSIX-quoted arguments
   and sanitized environment; remote paths are normalized, clamped to the
-  session workspace root, and checked against the built-in hard deny names with
-  POSIX path semantics;
+  session workspace root, and checked lexically against the built-in hard deny
+  names with POSIX path semantics; explicit remote tool targets are also
+  canonicalized on the remote host and rechecked before use (see section 4 for
+  remote limits);
 - absolute paths and workspace binaries are rejected;
 - direct interpreters (`bash`, `sh`, `cmd`, `powershell`, `python`, `node`,
   `perl`, `ruby`, `php`) and network fetchers (`curl`, `wget`) are denied by
