@@ -1156,6 +1156,35 @@ impl LspManager {
         Some(server)
     }
 
+    /// Remove `server` from the warm map and mark its key as failed, but
+    /// only while the map still holds that very server. An in-flight request
+    /// whose server was evicted from the LRU (and possibly replaced under the
+    /// same key by a newer request) while the request was running must
+    /// neither evict the replacement nor poison the key: this failure says
+    /// nothing about the newer server.
+    fn forget_failed_server(&self, key: &ServerKey, server: &Arc<AsyncMutex<LspServer>>) {
+        let ours = {
+            let mut servers = self
+                .servers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let ours = servers
+                .entries
+                .get(key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.server, server));
+            if ours {
+                servers.remove(key);
+            }
+            ours
+        };
+        if ours {
+            self.failed
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(key.clone());
+        }
+    }
+
     /// Notify the warm server for `path` and return a bounded, concise
     /// diagnostic summary. Always returns `None` on unsupported files,
     /// disabled managers, binary absence, protocol failures, or timeouts.
@@ -1182,14 +1211,7 @@ impl LspManager {
                 guard.shutdown();
                 drop(guard);
                 let key = ServerKey { language, root };
-                self.servers
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .remove(&key);
-                self.failed
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .insert(key);
+                self.forget_failed_server(&key, &server);
                 drop(server);
                 None
             }
@@ -1964,6 +1986,63 @@ done
             MAX_WARM_SERVERS
         );
         manager.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn evicted_server_failure_keeps_replacement_and_key() {
+        let base = tempfile::tempdir().expect("base");
+        let script = write_mock_script(base.path(), "empty_lsp.sh", MOCK_LSP_EMPTY_SCRIPT);
+        let root = tempfile::tempdir().expect("root");
+
+        let evicted = start_mock_server(&script, &[], root.path().to_path_buf()).await;
+        let replacement = start_mock_server(&script, &[], root.path().to_path_buf()).await;
+        let evicted_guard = evicted.guard.clone();
+        let replacement_guard = replacement.guard.clone();
+        let evicted = Arc::new(AsyncMutex::new(evicted));
+        let replacement = Arc::new(AsyncMutex::new(replacement));
+
+        let manager = LspManager::new();
+        let key = ServerKey {
+            language: LspLanguage::Rust,
+            root: root.path().to_path_buf(),
+        };
+        // Model the race: the LRU evicted `evicted` while a request was still
+        // in flight on it, and a newer request installed `replacement` under
+        // the very same key.
+        manager.servers.lock().expect("servers").insert(
+            key.clone(),
+            ServerEntry {
+                server: Arc::clone(&replacement),
+                guard: replacement_guard,
+            },
+        );
+
+        // The in-flight request on the evicted server now fails.
+        manager.forget_failed_server(&key, &evicted);
+        {
+            let servers = manager.servers.lock().expect("servers");
+            let stored = servers.entries.get(&key).expect("replacement stays warm");
+            assert!(
+                Arc::ptr_eq(&stored.server, &replacement),
+                "the failed evicted server must not evict its replacement"
+            );
+        }
+        assert!(
+            !manager.failed.lock().expect("failed").contains(&key),
+            "an evicted server's failure must not poison the replacement's key"
+        );
+
+        // Bookkeeping for the server actually stored under the key still
+        // removes it and records the failure.
+        manager.forget_failed_server(&key, &replacement);
+        assert!(manager.servers.lock().expect("servers").entries.is_empty());
+        assert!(manager.failed.lock().expect("failed").contains(&key));
+
+        drop(evicted_guard);
+        drop(evicted);
+        manager.shutdown().await;
+        drop(replacement);
     }
 
     #[cfg(unix)]
