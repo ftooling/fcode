@@ -73,6 +73,51 @@ fn child_landlock_probe() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_disables_tcp_when_network_is_false() {
+    if !landlock_supported() {
+        eprintln!("SKIP: Landlock is not available on this kernel");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let address = listener.local_addr().expect("local addr");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let output = std::process::Command::new(std::env::current_exe().expect("exe"))
+        .args(["--exact", "child_landlock_no_network_probe", "--nocapture"])
+        .env("FCODE_SANDBOX_NO_NETWORK", "1")
+        .env("FCODE_SANDBOX_WORKSPACE", workspace.path())
+        .env("FCODE_SANDBOX_ADDRESS", address.to_string())
+        .output()
+        .expect("spawn child");
+    assert!(
+        output.status.success(),
+        "child failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn child_landlock_no_network_probe() {
+    if std::env::var("FCODE_SANDBOX_NO_NETWORK").as_deref() != Ok("1") {
+        return;
+    }
+    let workspace = PathBuf::from(std::env::var("FCODE_SANDBOX_WORKSPACE").expect("workspace"));
+    let address: std::net::SocketAddr = std::env::var("FCODE_SANDBOX_ADDRESS")
+        .expect("address")
+        .parse()
+        .expect("parse address");
+    let mut policy = SandboxPolicy::workspace(&workspace);
+    policy.allow_network = false;
+    apply(&policy).expect("landlock sandbox");
+    match std::net::TcpStream::connect(address) {
+        Ok(_) => panic!("sandbox allowed a TCP connection with allow_network=false"),
+        Err(error) => eprintln!("TCP connect denied: {error}"),
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn seatbelt_blocks_writes_outside_the_workspace() {

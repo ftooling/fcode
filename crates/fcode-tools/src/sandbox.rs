@@ -296,15 +296,20 @@ pub fn apply(policy: &SandboxPolicy) -> Result<SandboxKind, ToolsError> {
 #[cfg(target_os = "linux")]
 fn apply_landlock(policy: &SandboxPolicy) -> Result<(), ToolsError> {
     use landlock::{
-        ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetCreatedAttr,
-        RulesetError, path_beneath_rules,
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr,
+        RulesetCreatedAttr, RulesetError, path_beneath_rules,
     };
 
     let abi = ABI::V5;
-    let ruleset = Ruleset::default()
+    let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::from_all(abi))
         .map_err(|error: RulesetError| ToolsError::Sandbox(error.to_string()))?;
+    if !policy.allow_network {
+        ruleset = ruleset
+            .handle_access(AccessNet::from_all(ABI::V4))
+            .map_err(|error: RulesetError| ToolsError::Sandbox(error.to_string()))?;
+    }
     let created = ruleset
         .create()
         .map_err(|error| ToolsError::SandboxUnavailable(error.to_string()))?;
