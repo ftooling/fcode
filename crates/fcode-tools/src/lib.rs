@@ -16,7 +16,7 @@ pub use hash_edit::{
     AnchoredFile, EditOp, EditReceipt, HASH_CHARS, HashAnchor, MAX_FILE_BYTES, apply_edits,
     line_hash, read_anchored,
 };
-pub use policy::{Access, Policy, resolve_path};
+pub use policy::{Access, AllowlistEntry, HardDenySet, Policy, resolve_path, save_policy_file};
 pub use sandbox::{SandboxKind, SandboxPolicy, apply, landlock_supported};
 pub use search::{
     DEFAULT_SEARCH_LIMIT, MAX_SEARCH_FILE_BYTES, MAX_SEARCH_LIMIT, SearchEngine, SearchHit,
