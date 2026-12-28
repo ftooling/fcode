@@ -38,8 +38,8 @@ cargo install --path crates/fcode-daemon --locked
 
 Prebuilt binaries, `SHA256SUMS.txt`, and the Windows NSIS installer ship on
 [ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) for
-`v1.0.6`: see [Getting Started](Getting-Started) for one-line PowerShell, curl,
-Homebrew, and Scoop commands.
+`v1.0.6`: see [Getting Started](Getting-Started) for one-line PowerShell and
+curl commands.
 
 ## Which models can it reach?
 

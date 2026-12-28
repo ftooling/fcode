@@ -52,7 +52,7 @@ That installs the `fcode-cli` package's binaries: both `fcode` and `fcode-daemon
 Prebuilt archives for Linux and macOS, and a Windows installer, plus
 `SHA256SUMS.txt`, are published on the
 [GitHub releases page](https://github.com/ftooling/fcode/releases), and the
-PowerShell, curl, Homebrew, and Scoop channels are documented on the
+PowerShell and curl channels are documented on the
 [home page](./).
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).

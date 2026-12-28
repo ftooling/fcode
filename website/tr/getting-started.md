@@ -44,7 +44,7 @@ cargo install --path crates/fcode-daemon --locked
 Bu, `fcode-cli` paketinin ikili dosyalarını kurar: hem `fcode` hem de `fcode-daemon`. `fcode`, kardeş ikili dosyalarını aynı dizinden başlatır; bu yüzden `fcode-tui` ve `fcode-mcp` dosyalarını onun yanında tutun (yukarıdaki sürüm derlemesi tam olarak bunu yapar).
 
 ::: tip Sürüm kanalı kurulumları
-Linux ve macOS için önceden derlenmiş arşivler, bir Windows yükleyicisi ve `SHA256SUMS.txt`, [GitHub releases sayfasında](https://github.com/ftooling/fcode/releases) yayımlanır; PowerShell, curl, Homebrew ve Scoop kanalları [ana sayfada](./index.md) belgelenmiştir.
+Linux ve macOS için önceden derlenmiş arşivler, bir Windows yükleyicisi ve `SHA256SUMS.txt`, [GitHub releases sayfasında](https://github.com/ftooling/fcode/releases) yayımlanır; PowerShell ve curl kanalları [ana sayfada](./index.md) belgelenmiştir.
 
 Ücretsiz kod imzalama [SignPath.io](https://signpath.io/) tarafından, sertifika ise [SignPath Foundation](https://signpath.org/) tarafından sağlanır.
 

@@ -55,8 +55,6 @@ irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | 
 ```bash
 # Linux / macOS
 curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
-brew tap ftooling/tap
-brew install fcode
 ```
 
 ## İlk komutlar

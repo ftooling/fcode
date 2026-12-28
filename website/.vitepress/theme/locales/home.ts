@@ -62,7 +62,7 @@ export interface HomeCopy {
     binariesLabel: string
     binaries: string
     buildFromSource: string
-    rowsLabel: { unix: string; windows: string; brew: string }
+    rowsLabel: { unix: string; windows: string }
   }
   benchmarks: {
     kicker: string
@@ -112,7 +112,6 @@ export const BENCHMARK_ROWS = [
 export const INSTALL_COMMANDS = {
   unix: 'curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash',
   windows: 'irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex',
-  brew: 'brew tap ftooling/tap && brew install fcode',
 } as const
 
 export const HOME_COPY: Record<Locale, HomeCopy> = {
@@ -206,7 +205,7 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       binariesLabel: 'Binaries:',
       binaries: 'fcode, fcode-daemon, fcode-tui, fcode-mcp, and the Tauri v2 desktop app.',
       buildFromSource: 'Build from source',
-      rowsLabel: { unix: 'macOS / Linux', windows: 'Windows', brew: 'Homebrew' },
+      rowsLabel: { unix: 'macOS / Linux', windows: 'Windows' },
     },
     benchmarks: {
       kicker: '05 / BENCHMARKS',
@@ -390,7 +389,7 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       binariesLabel: 'İkililer:',
       binaries: 'fcode, fcode-daemon, fcode-tui, fcode-mcp ve Tauri v2 masaüstü uygulaması.',
       buildFromSource: 'Kaynaktan derle',
-      rowsLabel: { unix: 'macOS / Linux', windows: 'Windows', brew: 'Homebrew' },
+      rowsLabel: { unix: 'macOS / Linux', windows: 'Windows' },
     },
     benchmarks: {
       kicker: '05 / KIYASLAMALAR',

@@ -54,13 +54,13 @@ curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 ```
 
-**Package managers, Desktop installer & source**
+**Desktop installer & source**
 
 ```bash
-brew install ftooling/tap/fcode
-scoop bucket add fcode https://github.com/ftooling/scoop-bucket.git && scoop install fcode
 cargo install --git https://github.com/ftooling/fcode.git fcode-cli
 ```
+
+Package-manager packaging is tracked in [issue #66](https://github.com/ftooling/fcode/issues/66).
 
 Windows Desktop installer (`fcode_1.0.7_x64-setup.exe`, bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp` with `SHA256SUMS.txt`) is published under [Releases](https://github.com/ftooling/fcode/releases/tag/v1.0.7).
 

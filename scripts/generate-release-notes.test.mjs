@@ -91,6 +91,10 @@ test("release notes command renders checksum table and updates changelog and fee
   assert.ok(!body.includes("<!--"));
   assert.ok(body.includes("fcode-v1.0.4-x86_64-unknown-linux-gnu.tar.gz"));
   assert.ok(body.includes("### New Features"));
+  assert.ok(body.includes("## Install"));
+  assert.ok(body.includes("scripts/install.sh"));
+  assert.ok(body.includes("scripts/install.ps1"));
+  assert.ok(!/brew|scoop|winget|package managers/i.test(body));
   const savedChangelog = readFileSync(changelog, "utf8");
   assert.ok(savedChangelog.includes("## [1.0.4] - 2026-12-20"));
   assert.ok(!savedChangelog.includes("<!--"));

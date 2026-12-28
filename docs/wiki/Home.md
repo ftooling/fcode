@@ -148,7 +148,7 @@ fcode models                     # the strict allowlist and readiness
 
 ::: note Private repository
 fcode is developed in a private repository and has no published release yet.
-The PowerShell, curl, Homebrew, Scoop, and NSIS installers are real scripts
+The PowerShell, curl, and NSIS installers are real scripts
 that download from GitHub Releases, so they fail until a `v*` tag exists. Build
 from source: see [Getting Started](Getting-Started).
 :::
