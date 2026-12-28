@@ -1699,6 +1699,11 @@ pub(crate) fn resolve_remote_under_root(
             "remote path `{raw}` escapes `{root_boundary}`"
         )));
     }
+    if fcode_tools::HardDenySet::builtin().denies_posix(root_boundary, &normalized) {
+        return Err(CoreError::Workspace(format!(
+            "remote path `{raw}` is a protected path and cannot be accessed"
+        )));
+    }
     Ok(normalized)
 }
 
@@ -2549,6 +2554,48 @@ mod permission_tests {
                 ),
                 "raw={raw:?} should escape"
             );
+        }
+    }
+
+    #[test]
+    fn remote_paths_apply_hard_deny_names_for_wsl_and_ssh() {
+        let root = "/home/user/work/fcode";
+        for env_id in ["wsl:fcode-dev", "ssh:prod"] {
+            for raw in [
+                ".env",
+                "src/.env.local",
+                "nested/.env.production",
+                ".git/config",
+                "vendor/repo/.git/config",
+                ".fcode/policy.toml",
+                "pkg/.fcode/config",
+                ".ssh/id_rsa",
+                "nested/.ssh/config",
+                "server.pem",
+                "keys/id_ed25519",
+            ] {
+                let error = resolve_remote_under_root(root, raw, env_id)
+                    .expect_err("hard-denied remote path must fail");
+                assert!(
+                    matches!(error, CoreError::Workspace(_)),
+                    "{env_id} {raw}: {error:?}"
+                );
+                assert!(
+                    error.to_string().contains("protected path"),
+                    "{env_id} {raw}: {error}"
+                );
+            }
+            for raw in [
+                "src/main.rs",
+                ".env.example",
+                ".env.sample",
+                ".env.template",
+                ".gitignore",
+                ".fcode-notes/readme.txt",
+            ] {
+                resolve_remote_under_root(root, raw, env_id)
+                    .unwrap_or_else(|error| panic!("{env_id} {raw} must stay allowed: {error}"));
+            }
         }
     }
 

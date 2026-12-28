@@ -78,6 +78,57 @@ Regression tests cover:
 - broken symlinks used as write escapes;
 - writes disabled.
 
+Built-in hard deny patterns cover credential stores and key material (`~/.ssh`,
+`~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gh`, fcode config
+directories, `.npmrc`, `.netrc`, `.pypirc`, `.git-credentials`, password stores),
+key and certificate files (`*.pem`, `*.key`, `*.ppk`, `*.p12`, `*.pfx`, `*.kdbx`,
+`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`), and `.git`/`.fcode` directories at
+every depth. `.env*` is denied except for the public, secret-free convention
+names `.env.example`, `.env.sample`, and `.env.template`. The same hard deny
+names apply to WSL and SSH paths using POSIX path semantics.
+
+### Repository policy (`.fcode/policy.toml`)
+
+A workspace may add repo-scoped rules in `.fcode/policy.toml`. The file must be
+a real file in a real `.fcode` directory (neither may be a symlink), must not be
+larger than 256 KiB, and fails closed when malformed. Repository policy can only
+tighten the boundary: it adds hard deny patterns and can restrict writes to
+workspace paths. It cannot remove built-in hard deny patterns, widen path
+access, or grant shell commands; `allow_shell`/command allowlist entries from
+the repository are ignored. Hard deny entries from the repository file must be
+relative to the workspace: absolute paths, `~` patterns, and `..` components are
+rejected with an error.
+
+Schema:
+
+- `hard_deny = ["..."]` or `[hard_deny] paths = ["..."]` (alias `patterns`):
+  workspace-relative hard deny patterns supporting path component prefixes and
+  `*`/`?`/`**` globs.
+- `allowlist = ["..."]` or `[allowlist]`: `paths`, `write`, or `writes` lists of
+  workspace-relative patterns; when any non-shell entry is present, writes are
+  limited to matching entries. `restrict_writes = true` restricts writes to the
+  listed entries (an empty list denies all writes). `entries`/`rules` accept
+  strings or tables with `pattern`, `allow_write`, and `allow_shell`; the
+  top-level `allow` key accepts the same entries. Reads remain allowed for
+  workspace files outside the write allowlist except for hard deny matches.
+
+Example:
+
+```toml
+# .fcode/policy.toml
+[hard_deny]
+paths = ["secrets", "*.vault"]
+
+[allowlist]
+paths = ["src/**", "tests/**"]
+```
+
+Not covered: hard deny checks apply to tool path authorization, not to file
+access performed by an allowed shell command, so an allowlisted command can
+still read a hard-denied file inside the workspace. A hard link to a hard-denied
+file is not detected. Use OS-level sandboxing, permissions, or a VM for
+adversarial repositories.
+
 ---
 
 ## 5. Shell
@@ -90,8 +141,9 @@ Regression tests cover:
 - in a WSL (`wsl:<distro>`) or SSH (`ssh:<host>`) session, already-authorized
   argv and remote read/search/glob/git tools run inside that target environment
   (`wsl.exe -d <distro>` or `ssh -o BatchMode=yes`) with POSIX-quoted arguments
-  and sanitized environment; remote paths are normalized and clamped to the
-  session workspace root;
+  and sanitized environment; remote paths are normalized, clamped to the
+  session workspace root, and checked against the built-in hard deny names with
+  POSIX path semantics;
 - absolute paths and workspace binaries are rejected;
 - direct interpreters (`bash`, `sh`, `cmd`, `powershell`, `python`, `node`,
   `perl`, `ruby`, `php`) and network fetchers (`curl`, `wget`) are denied by

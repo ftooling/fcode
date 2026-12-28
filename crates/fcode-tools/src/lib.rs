@@ -17,10 +17,7 @@ pub use hash_edit::{
     line_hash, read_anchored,
 };
 pub use policy::{Access, AllowlistEntry, HardDenySet, Policy, resolve_path, save_policy_file};
-pub use sandbox::{
-    EscalationRequest, SandboxKind, SandboxPolicy, apply, escalate_denial, escalate_denial_once,
-    landlock_supported,
-};
+pub use sandbox::{SandboxKind, SandboxPolicy, apply, landlock_supported};
 pub use search::{
     DEFAULT_SEARCH_LIMIT, MAX_SEARCH_FILE_BYTES, MAX_SEARCH_LIMIT, SearchEngine, SearchHit,
     SearchKind,

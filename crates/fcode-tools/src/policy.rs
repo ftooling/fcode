@@ -5,14 +5,19 @@
 //!
 //! A workspace may persist repo-scoped rules in `.fcode/policy.toml`. Repository
 //! policy is untrusted workspace content: it may only tighten the boundary by
-//! adding hard deny paths and restricting writes to workspace paths. It can
-//! never widen or self-grant shell command execution beyond the built-in and
-//! operator allowlists. Hard deny paths are always enforced first and cannot be
-//! removed or overridden by repository policy, allowlist entries, symlinks,
-//! or parent traversal.
+//! adding workspace-relative hard deny patterns and restricting writes to
+//! workspace paths. It can never widen path access, remove built-in hard deny
+//! patterns, or self-grant shell command execution beyond the built-in and
+//! operator allowlists and explicit interactive approval. Hard deny paths are
+//! always enforced first and cannot be removed or overridden by repository
+//! policy, allowlist entries, symlinks, or parent traversal. An allowed shell
+//! command can still read a hard-denied file inside the workspace, and a hard
+//! link to a denied file is not detected.
 
 use std::collections::BTreeSet;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::ToolsError;
 
@@ -68,11 +73,14 @@ impl AllowlistEntry {
 /// Hard deny patterns that cannot be overridden by any allowlist entry.
 ///
 /// Patterns support `~` expansion, absolute paths, workspace-relative paths,
-/// path component prefixes, and `*`/`?`/`**` globs. Matching is case
+/// path components at any depth, and `*`/`?`/`**` globs. Matching is case
 /// insensitive so a differently cased credential path on a case-insensitive
 /// filesystem cannot bypass the check.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HardDenySet(BTreeSet<PathBuf>);
+pub struct HardDenySet {
+    patterns: BTreeSet<PathBuf>,
+    root: Option<PathBuf>,
+}
 
 impl HardDenySet {
     /// Default sensitive paths that are always enforced.
@@ -84,6 +92,7 @@ impl HardDenySet {
             "~/.gnupg",
             "~/.kube",
             "~/.docker",
+            "~/Library/Keychains",
             "~/.config/gh",
             "~/.config/fcode",
             "~/.config/fcode-dev",
@@ -95,8 +104,11 @@ impl HardDenySet {
             "~/.npmrc",
             "~/.netrc",
             "~/.pypirc",
+            ".env*",
             "*.env",
             "*.env.*",
+            ".git",
+            ".fcode",
             "*.pem",
             "*.key",
             "*.ppk",
@@ -108,30 +120,48 @@ impl HardDenySet {
             "id_ecdsa",
             "id_ed25519",
         ];
-        Self(patterns.into_iter().map(PathBuf::from).collect())
+        Self {
+            patterns: patterns.into_iter().map(PathBuf::from).collect(),
+            root: None,
+        }
     }
 
     /// Insert one additional pattern.
     pub fn insert(&mut self, pattern: impl Into<PathBuf>) {
-        self.0.insert(pattern.into());
+        self.patterns.insert(pattern.into());
     }
 
     /// Whether any pattern is present.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.patterns.is_empty()
     }
 
     /// Number of hard deny patterns.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.patterns.len()
+    }
+
+    /// Whether `path` is denied by this set.
+    ///
+    /// Relative patterns are matched against the workspace root associated
+    /// with the set; a standalone built-in set uses `/` as its baseline.
+    #[must_use]
+    pub fn denies(&self, path: &Path) -> bool {
+        let root = self.root.as_deref().unwrap_or_else(|| Path::new("/"));
+        self.is_denied(root, path)
+    }
+
+    fn with_root(mut self, root: PathBuf) -> Self {
+        self.root = Some(root);
+        self
     }
 
     fn is_denied(&self, root: &Path, path: &Path) -> bool {
         let normalized = normalize_for_match(path);
         let canonical = std::fs::canonicalize(&normalized).ok();
-        for pattern in &self.0 {
+        for pattern in &self.patterns {
             if hard_pattern_matches(pattern, &normalized, root) {
                 return true;
             }
@@ -142,6 +172,23 @@ impl HardDenySet {
             }
         }
         false
+    }
+
+    /// Whether an absolute POSIX path is denied by this set.
+    ///
+    /// WSL and SSH paths are resolved on a POSIX target, so this uses POSIX
+    /// component and root semantics instead of the host filesystem's path
+    /// rules. `root` and `path` are expected to be normalized absolute POSIX
+    /// paths.
+    #[must_use]
+    pub fn denies_posix(&self, root: &str, path: &str) -> bool {
+        let root = root.trim_end_matches('/');
+        let root = if root.is_empty() { "/" } else { root };
+        let path = path.trim_end_matches('/');
+        let path = if path.is_empty() { "/" } else { path };
+        self.patterns
+            .iter()
+            .any(|pattern| hard_pattern_matches_posix(pattern, path, root))
     }
 }
 
@@ -176,15 +223,48 @@ impl Policy {
         let mut hard_deny = HardDenySet::builtin();
         let mut allowlist = Vec::new();
         let mut allowlist_restricts_writes = false;
-        let policy_file = root.join(".fcode").join("policy.toml");
-        if policy_file.exists() {
-            let loaded = load_policy_file(&policy_file)?;
-            for pattern in loaded.hard_deny.0 {
-                hard_deny.insert(pattern);
+        let policy_dir = root.join(".fcode");
+        let policy_file = policy_dir.join("policy.toml");
+        let dir_exists = match std::fs::symlink_metadata(&policy_dir) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(ToolsError::PolicyDenied(format!(
+                        "{} must not be a symlink",
+                        policy_dir.display()
+                    )));
+                }
+                if !metadata.is_dir() {
+                    return Err(ToolsError::PolicyDenied(format!(
+                        "{} must be a directory",
+                        policy_dir.display()
+                    )));
+                }
+                true
             }
-            allowlist = loaded.allowlist;
-            allowlist_restricts_writes = loaded.restrict_writes;
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(ToolsError::Io(error)),
+        };
+        if dir_exists {
+            match std::fs::symlink_metadata(&policy_file) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() {
+                        return Err(ToolsError::PolicyDenied(format!(
+                            "{} must not be a symlink",
+                            policy_file.display()
+                        )));
+                    }
+                    let loaded = load_policy_file(&policy_file)?;
+                    for pattern in loaded.hard_deny.patterns {
+                        hard_deny.insert(pattern);
+                    }
+                    allowlist = loaded.allowlist;
+                    allowlist_restricts_writes = loaded.restrict_writes;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(ToolsError::Io(error)),
+            }
         }
+        let hard_deny = hard_deny.with_root(root.clone());
         Ok(Self {
             root,
             allow_write: true,
@@ -230,6 +310,12 @@ impl Policy {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Effective hard deny set (built-in patterns plus repository patterns).
+    #[must_use]
+    pub fn hard_deny(&self) -> &HardDenySet {
+        &self.hard_deny
     }
 
     /// Persist the policy to `.fcode/policy.toml` under the workspace root.
@@ -326,25 +412,22 @@ impl Policy {
         if pattern.is_empty() {
             return false;
         }
-        if pattern.starts_with('/') || pattern.starts_with('~') {
+        let case_insensitive = cfg!(windows);
+        if is_absolute_pattern(pattern) {
             let expanded = expand_tilde(Path::new(pattern));
             let normalized = normalize_for_match(&expanded);
+            let pattern_text = path_match_string(&normalized);
+            let candidate_text = path_match_string(path);
             if has_glob(pattern) {
-                return glob_match(
-                    &slash_string(&normalized),
-                    &slash_string(path),
-                    true,
-                    cfg!(windows),
-                );
+                return glob_match(&pattern_text, &candidate_text, true, case_insensitive);
             }
-            return path_starts_with(path, &normalized);
+            return slash_path_starts_with(&candidate_text, &pattern_text, case_insensitive);
         }
-        let candidate = slash_string(candidate);
+        let candidate_text = path_match_string(candidate);
         if has_glob(pattern) {
-            return glob_match(pattern, &candidate, false, cfg!(windows));
+            return glob_match(pattern, &candidate_text, false, case_insensitive);
         }
-        let pattern_path = Path::new(pattern);
-        path_starts_with(Path::new(&candidate), pattern_path)
+        slash_path_starts_with(&candidate_text, pattern, case_insensitive)
     }
 
     /// Authorize shell execution.
@@ -499,9 +582,30 @@ struct LoadedPolicy {
     restrict_writes: bool,
 }
 
+const MAX_POLICY_FILE_BYTES: usize = 256 * 1024;
+
+fn read_policy_file(policy_file: &Path) -> Result<String, ToolsError> {
+    let file = std::fs::File::open(policy_file)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_POLICY_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_POLICY_FILE_BYTES {
+        return Err(ToolsError::PolicyDenied(format!(
+            "{} exceeds the {MAX_POLICY_FILE_BYTES} byte policy file limit",
+            policy_file.display()
+        )));
+    }
+    String::from_utf8(bytes).map_err(|error| {
+        ToolsError::PolicyDenied(format!(
+            "invalid {}: policy file is not valid UTF-8: {error}",
+            policy_file.display()
+        ))
+    })
+}
+
 /// Load policy from `.fcode/policy.toml`.
 fn load_policy_file(policy_file: &Path) -> Result<LoadedPolicy, ToolsError> {
-    let content = std::fs::read_to_string(policy_file)?;
+    let content = read_policy_file(policy_file)?;
     let value: toml::Value = toml::from_str(&content).map_err(|error| {
         ToolsError::PolicyDenied(format!("invalid {}: {error}", policy_file.display()))
     })?;
@@ -512,11 +616,15 @@ fn load_policy_file(policy_file: &Path) -> Result<LoadedPolicy, ToolsError> {
         ))
     })?;
 
-    let mut hard_deny = HardDenySet(BTreeSet::new());
+    let mut hard_deny = HardDenySet {
+        patterns: BTreeSet::new(),
+        root: None,
+    };
     if let Some(section) = table.get("hard_deny") {
         match section {
             toml::Value::Array(_) => {
                 for pattern in parse_string_array(section, "hard_deny")? {
+                    validate_repo_hard_deny_pattern(&pattern)?;
                     hard_deny.insert(pattern);
                 }
             }
@@ -526,6 +634,7 @@ fn load_policy_file(policy_file: &Path) -> Result<LoadedPolicy, ToolsError> {
                     .or_else(|| section_table.get("patterns"))
                 {
                     for pattern in parse_string_array(paths, "hard_deny.paths")? {
+                        validate_repo_hard_deny_pattern(&pattern)?;
                         hard_deny.insert(pattern);
                     }
                 }
@@ -552,6 +661,14 @@ fn load_policy_file(policy_file: &Path) -> Result<LoadedPolicy, ToolsError> {
                 }
             }
             toml::Value::Table(section_table) => {
+                if let Some(value) = section_table.get("restrict_writes") {
+                    let explicit = value.as_bool().ok_or_else(|| {
+                        ToolsError::PolicyDenied(
+                            "allowlist.restrict_writes must be a boolean".to_string(),
+                        )
+                    })?;
+                    restrict_writes |= explicit;
+                }
                 for key in ["paths", "write", "writes"] {
                     if let Some(items) = section_table.get(key) {
                         restrict_writes = true;
@@ -621,6 +738,8 @@ fn parse_value_array<'a>(
         .ok_or_else(|| ToolsError::PolicyDenied(format!("{field} must be an array")))
 }
 
+const MAX_POLICY_PATTERN_BYTES: usize = 512;
+
 fn parse_string_array(value: &toml::Value, field: &str) -> Result<Vec<String>, ToolsError> {
     let mut patterns = Vec::new();
     for item in parse_value_array(value, field)? {
@@ -633,9 +752,45 @@ fn parse_string_array(value: &toml::Value, field: &str) -> Result<Vec<String>, T
                 "{field} entries must not be empty"
             )));
         }
+        if text.len() > MAX_POLICY_PATTERN_BYTES {
+            return Err(ToolsError::PolicyDenied(format!(
+                "{field} entries must not exceed {MAX_POLICY_PATTERN_BYTES} bytes"
+            )));
+        }
         patterns.push(text.to_string());
     }
     Ok(patterns)
+}
+
+fn validate_repo_hard_deny_pattern(pattern: &str) -> Result<(), ToolsError> {
+    let absolute = is_absolute_pattern(pattern)
+        || pattern.starts_with('\\')
+        || pattern
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|prefix| prefix[0].is_ascii_alphabetic() && prefix[1] == b':');
+    if absolute {
+        return Err(ToolsError::PolicyDenied(format!(
+            "hard_deny entry `{pattern}` must be relative to the workspace; absolute and `~` patterns are not allowed"
+        )));
+    }
+    if pattern
+        .split(['/', '\\'])
+        .any(|component| component == "..")
+    {
+        return Err(ToolsError::PolicyDenied(format!(
+            "hard_deny entry `{pattern}` must be relative to the workspace and must not contain `..`"
+        )));
+    }
+    if pattern
+        .split(['/', '\\'])
+        .all(|component| component.is_empty() || component == ".")
+    {
+        return Err(ToolsError::PolicyDenied(format!(
+            "hard_deny entry `{pattern}` must name a path inside the workspace"
+        )));
+    }
+    Ok(())
 }
 
 fn parse_allowlist_entry(
@@ -650,6 +805,11 @@ fn parse_allowlist_entry(
                 return Err(ToolsError::PolicyDenied(
                     "allowlist entries must not be empty".to_string(),
                 ));
+            }
+            if text.len() > MAX_POLICY_PATTERN_BYTES {
+                return Err(ToolsError::PolicyDenied(format!(
+                    "allowlist entries must not exceed {MAX_POLICY_PATTERN_BYTES} bytes"
+                )));
             }
             Ok(AllowlistEntry {
                 pattern: PathBuf::from(text),
@@ -670,6 +830,11 @@ fn parse_allowlist_entry(
                         "allowlist entries need a non-empty pattern or path".to_string(),
                     )
                 })?;
+            if pattern.len() > MAX_POLICY_PATTERN_BYTES {
+                return Err(ToolsError::PolicyDenied(format!(
+                    "allowlist entries must not exceed {MAX_POLICY_PATTERN_BYTES} bytes"
+                )));
+            }
             let allow_write = match table.get("allow_write").or_else(|| table.get("write")) {
                 Some(value) => value.as_bool().ok_or_else(|| {
                     ToolsError::PolicyDenied("allow_write must be a boolean".to_string())
@@ -708,9 +873,15 @@ pub fn save_policy_file(root: &Path, policy: &Policy) -> Result<(), ToolsError> 
 
     let hard_paths = policy
         .hard_deny
-        .0
+        .patterns
         .iter()
-        .map(|path| Value::String(path.to_string_lossy().into_owned()))
+        .filter_map(|path| {
+            let text = path.to_string_lossy();
+            let trimmed = text.trim();
+            validate_repo_hard_deny_pattern(trimmed)
+                .is_ok()
+                .then(|| Value::String(trimmed.to_string()))
+        })
         .collect();
     let mut hard_table = Map::new();
     hard_table.insert("paths".to_string(), Value::Array(hard_paths));
@@ -732,23 +903,97 @@ pub fn save_policy_file(root: &Path, policy: &Policy) -> Result<(), ToolsError> 
         .collect();
     let mut allow_table = Map::new();
     allow_table.insert("entries".to_string(), Value::Array(entries));
+    allow_table.insert(
+        "restrict_writes".to_string(),
+        Value::Boolean(policy.allowlist_restricts_writes),
+    );
     document.insert("allowlist".to_string(), Value::Table(allow_table));
 
     let content = toml::to_string_pretty(&Value::Table(document)).map_err(|error| {
         ToolsError::PolicyDenied(format!("cannot serialize .fcode/policy.toml: {error}"))
     })?;
-    let policy_file = root.join(".fcode").join("policy.toml");
-    if let Some(parent) = policy_file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&policy_file, content)?;
+    let root = std::fs::canonicalize(root)?;
+    let policy_dir = prepare_policy_dir(&root)?;
+    write_policy_atomic(&policy_dir, content.as_bytes())?;
     Ok(())
 }
 
-/// Whether a path is denied by the built-in hard deny set.
-#[must_use]
-pub(crate) fn builtin_hard_deny_denies(path: &Path) -> bool {
-    HardDenySet::builtin().is_denied(Path::new("/"), path)
+fn prepare_policy_dir(root: &Path) -> Result<PathBuf, ToolsError> {
+    let dir = root.join(".fcode");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(ToolsError::PolicyDenied(format!(
+                    "{} must not be a symlink",
+                    dir.display()
+                )));
+            }
+            if !metadata.is_dir() {
+                return Err(ToolsError::PolicyDenied(format!(
+                    "{} must be a directory",
+                    dir.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(ToolsError::Io(error)),
+            }
+            let metadata = std::fs::symlink_metadata(&dir)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(ToolsError::PolicyDenied(format!(
+                    "{} must be a real directory",
+                    dir.display()
+                )));
+            }
+        }
+        Err(error) => return Err(ToolsError::Io(error)),
+    }
+    let canonical = std::fs::canonicalize(&dir)?;
+    if canonical != dir || !canonical.starts_with(root) {
+        return Err(ToolsError::PolicyDenied(format!(
+            "{} escapes {}",
+            dir.display(),
+            root.display()
+        )));
+    }
+    Ok(dir)
+}
+
+static POLICY_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn write_policy_atomic(dir: &Path, content: &[u8]) -> Result<(), ToolsError> {
+    let policy_file = dir.join("policy.toml");
+    for _ in 0..8 {
+        let sequence = POLICY_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_file = dir.join(format!(".policy-{}-{sequence}.tmp", std::process::id()));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_file)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(ToolsError::Io(error)),
+        };
+        if let Err(error) = file.write_all(content).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&temp_file);
+            return Err(ToolsError::Io(error));
+        }
+        drop(file);
+        if let Err(error) = std::fs::rename(&temp_file, &policy_file) {
+            let _ = std::fs::remove_file(&temp_file);
+            return Err(ToolsError::Io(error));
+        }
+        return Ok(());
+    }
+    Err(ToolsError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "cannot allocate a temporary policy file",
+    )))
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -803,21 +1048,48 @@ fn lowercase(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 
-fn path_starts_with(candidate: &Path, prefix: &Path) -> bool {
-    let mut candidate_components = candidate.components();
-    for prefix_component in prefix.components() {
-        let Some(candidate_component) = candidate_components.next() else {
-            return false;
-        };
-        if !candidate_component
-            .as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&prefix_component.as_os_str().to_string_lossy())
-        {
-            return false;
-        }
+fn strip_verbatim_prefix(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = text.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        text.to_string()
     }
-    true
+}
+
+fn path_match_string(path: &Path) -> String {
+    strip_verbatim_prefix(&slash_string(path))
+}
+
+fn slash_path_starts_with(candidate: &str, prefix: &str, case_insensitive: bool) -> bool {
+    let candidate = candidate.trim_end_matches('/');
+    let prefix = prefix.trim_end_matches('/');
+    let candidate = if case_insensitive {
+        lowercase(candidate)
+    } else {
+        candidate.to_string()
+    };
+    let prefix = if case_insensitive {
+        lowercase(prefix)
+    } else {
+        prefix.to_string()
+    };
+    if prefix.is_empty() {
+        return candidate.starts_with('/');
+    }
+    if !candidate.starts_with(&prefix) {
+        return false;
+    }
+    candidate.len() == prefix.len() || candidate.as_bytes().get(prefix.len()) == Some(&b'/')
+}
+
+fn is_absolute_pattern(pattern: &str) -> bool {
+    if pattern.starts_with('/') || pattern.starts_with('~') || pattern.starts_with("//") {
+        return true;
+    }
+    let bytes = pattern.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
 }
 
 fn contains_component_sequence(candidate: &Path, sequence: &Path) -> bool {
@@ -838,21 +1110,38 @@ fn contains_component_sequence(candidate: &Path, sequence: &Path) -> bool {
         .any(|window| window == sequence.as_slice())
 }
 
+fn is_public_env_template_name(name: &str) -> bool {
+    matches!(name, ".env.example" | ".env.sample" | ".env.template")
+}
+
+fn is_env_template_pattern(pattern: &str) -> bool {
+    let pattern = lowercase(pattern);
+    pattern == ".env*" || pattern == "*.env.*"
+}
+
 fn hard_pattern_matches(pattern: &Path, candidate: &Path, root: &Path) -> bool {
     let pattern_text = pattern.to_string_lossy().replace('\\', "/");
     let pattern_text = pattern_text.trim();
     if pattern_text.is_empty() {
         return false;
     }
-    let candidate_slash = slash_string(candidate);
-    let candidate_lower = lowercase(&candidate_slash);
+    if is_env_template_pattern(pattern_text)
+        && candidate
+            .file_name()
+            .is_some_and(|name| is_public_env_template_name(&name.to_string_lossy()))
+    {
+        return false;
+    }
+    let candidate_text = path_match_string(candidate);
+    let candidate_lower = lowercase(&candidate_text);
 
     // Tilde patterns deny both the expanded home prefix and any path that
     // contains the same sensitive relative component sequence (for example
     // a temporary directory mounted as a home directory).
     if pattern_text == "~" {
         if let Some(home) = home_dir() {
-            return path_starts_with(candidate, &normalize_for_match(&home));
+            let home_text = lowercase(&path_match_string(&normalize_for_match(&home)));
+            return slash_path_starts_with(&candidate_lower, &home_text, true);
         }
         return false;
     }
@@ -870,22 +1159,18 @@ fn hard_pattern_matches(pattern: &Path, candidate: &Path, root: &Path) -> bool {
         }
         if let Some(home) = home_dir() {
             let expanded = normalize_for_match(&home.join(relative));
+            let expanded_lower = lowercase(&path_match_string(&expanded));
             if has_glob(relative) {
-                return glob_match(
-                    &lowercase(&slash_string(&expanded)),
-                    &candidate_lower,
-                    true,
-                    true,
-                );
+                return glob_match(&expanded_lower, &candidate_lower, true, true);
             }
-            return path_starts_with(candidate, &expanded);
+            return slash_path_starts_with(&candidate_lower, &expanded_lower, true);
         }
         return false;
     }
 
     let expanded_pattern = expand_tilde(Path::new(pattern_text));
-    let pattern_is_absolute = expanded_pattern.is_absolute();
-    let pattern_slash = slash_string(&expanded_pattern);
+    let pattern_is_absolute = is_absolute_pattern(pattern_text);
+    let pattern_slash = path_match_string(&expanded_pattern);
     let pattern_lower = lowercase(&pattern_slash);
 
     if has_glob(&pattern_slash) {
@@ -893,13 +1178,13 @@ fn hard_pattern_matches(pattern: &Path, candidate: &Path, root: &Path) -> bool {
             return glob_match(&pattern_lower, &candidate_lower, true, true);
         }
         if let Ok(relative) = candidate.strip_prefix(root) {
-            let relative = lowercase(&slash_string(relative));
+            let relative = lowercase(&path_match_string(relative));
             if glob_match(&pattern_lower, &relative, true, true) {
                 return true;
             }
         }
         // Basename patterns such as `*.env` or `*.pem` match at any depth.
-        if !pattern_slash.contains('/')
+        if !pattern_text.contains('/')
             && let Some(file_name) = candidate.file_name()
         {
             return glob_match(
@@ -913,24 +1198,129 @@ fn hard_pattern_matches(pattern: &Path, candidate: &Path, root: &Path) -> bool {
     }
 
     if pattern_is_absolute {
-        return path_starts_with(candidate, &normalize_for_match(&expanded_pattern));
+        let pattern_lower = lowercase(&path_match_string(&normalize_for_match(&expanded_pattern)));
+        return slash_path_starts_with(&candidate_lower, &pattern_lower, true);
     }
 
-    // No slash: match a basename anywhere (id_rsa) and a workspace-relative
-    // prefix (secrets).
+    // No slash: match a sensitive path component at any depth (`.git/config`,
+    // `pkg/.fcode/config`, `id_rsa`) and a workspace-relative prefix (`secrets`).
     if !pattern_text.contains('/')
-        && let Some(file_name) = candidate.file_name()
-        && file_name
-            .to_string_lossy()
-            .eq_ignore_ascii_case(pattern_text)
+        && contains_component_sequence(candidate, Path::new(pattern_text))
     {
         return true;
     }
     let rooted = normalize_for_match(&root.join(&expanded_pattern));
-    path_starts_with(candidate, &rooted)
+    let rooted_lower = lowercase(&path_match_string(&rooted));
+    slash_path_starts_with(&candidate_lower, &rooted_lower, true)
+}
+
+fn contains_component_sequence_posix(candidate: &str, sequence: &str) -> bool {
+    let candidate: Vec<String> = candidate
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(lowercase)
+        .collect();
+    let sequence: Vec<String> = sequence
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(lowercase)
+        .collect();
+    if sequence.is_empty() || sequence.len() > candidate.len() {
+        return false;
+    }
+    candidate
+        .windows(sequence.len())
+        .any(|window| window == sequence.as_slice())
+}
+
+fn hard_pattern_matches_posix(pattern: &Path, candidate: &str, root: &str) -> bool {
+    let pattern_text = pattern.to_string_lossy().replace('\\', "/");
+    let pattern_text = pattern_text.trim();
+    if pattern_text.is_empty() {
+        return false;
+    }
+    let file_name = candidate.rsplit('/').next().unwrap_or(candidate);
+    if is_env_template_pattern(pattern_text) && is_public_env_template_name(file_name) {
+        return false;
+    }
+    let candidate_lower = lowercase(candidate);
+    let candidate_relative_lower = if root == "/" {
+        lowercase(candidate.trim_start_matches('/'))
+    } else if candidate == root {
+        String::new()
+    } else if let Some(relative) = candidate
+        .strip_prefix(root)
+        .and_then(|relative| relative.strip_prefix('/'))
+    {
+        lowercase(relative)
+    } else {
+        candidate_lower.clone()
+    };
+
+    if pattern_text == "~" {
+        return false;
+    }
+    if let Some(relative) = pattern_text
+        .strip_prefix("~/")
+        .or_else(|| pattern_text.strip_prefix("~\\"))
+    {
+        let relative = relative.trim_start_matches('/');
+        if relative.is_empty() {
+            return false;
+        }
+        if has_glob(relative) {
+            let relative_lower = lowercase(relative);
+            return glob_match(&relative_lower, &candidate_lower, true, true)
+                || glob_match(&relative_lower, &candidate_relative_lower, true, true);
+        }
+        return contains_component_sequence_posix(candidate, relative);
+    }
+
+    let pattern_is_absolute = pattern_text.starts_with('/')
+        || pattern_text.as_bytes().get(..3).is_some_and(|prefix| {
+            prefix[0].is_ascii_alphabetic()
+                && prefix[1] == b':'
+                && matches!(prefix[2], b'/' | b'\\')
+        });
+    let pattern_lower = lowercase(pattern_text);
+
+    if has_glob(pattern_text) {
+        if pattern_is_absolute {
+            return glob_match(&pattern_lower, &candidate_lower, true, true);
+        }
+        if glob_match(&pattern_lower, &candidate_relative_lower, true, true) {
+            return true;
+        }
+        if !pattern_text.contains('/')
+            && glob_match(&pattern_lower, &lowercase(file_name), true, true)
+        {
+            return true;
+        }
+        return glob_match(&pattern_lower, &candidate_lower, true, true);
+    }
+
+    if pattern_is_absolute {
+        return slash_path_starts_with(&candidate_lower, &pattern_lower, true);
+    }
+    if !pattern_text.contains('/') && contains_component_sequence_posix(candidate, pattern_text) {
+        return true;
+    }
+    let rooted = if root == "/" {
+        format!("/{}", pattern_text.trim_start_matches('/'))
+    } else {
+        format!("{}/{}", root, pattern_text.trim_start_matches('/'))
+    };
+    slash_path_starts_with(&candidate_lower, &lowercase(&rooted), true)
 }
 
 fn glob_match(pattern: &str, text: &str, star_crosses_sep: bool, case_insensitive: bool) -> bool {
+    #[derive(Clone, Copy)]
+    enum Token {
+        Star { crosses_separator: bool },
+        Any { crosses_separator: bool },
+        Literal(char),
+    }
+
     let pattern = if case_insensitive {
         lowercase(pattern)
     } else {
@@ -943,82 +1333,60 @@ fn glob_match(pattern: &str, text: &str, star_crosses_sep: bool, case_insensitiv
     };
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
-    let mut memo = vec![vec![None; text.len() + 1]; pattern.len() + 1];
-    glob_match_inner(&pattern, &text, 0, 0, star_crosses_sep, &mut memo)
-}
 
-fn glob_match_inner(
-    pattern: &[char],
-    text: &[char],
-    pattern_index: usize,
-    text_index: usize,
-    star_crosses_sep: bool,
-    memo: &mut [Vec<Option<bool>>],
-) -> bool {
-    if let Some(result) = memo[pattern_index][text_index] {
-        return result;
-    }
-    let result = if pattern_index == pattern.len() {
-        text_index == text.len()
-    } else {
-        match pattern[pattern_index] {
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < pattern.len() {
+        match pattern[index] {
             '*' => {
-                let double_star =
-                    pattern_index + 1 < pattern.len() && pattern[pattern_index + 1] == '*';
-                let next_pattern = pattern_index + if double_star { 2 } else { 1 };
-                let matches_empty = glob_match_inner(
-                    pattern,
-                    text,
-                    next_pattern,
-                    text_index,
-                    star_crosses_sep,
-                    memo,
-                );
-                if matches_empty {
-                    true
-                } else if text_index < text.len()
-                    && (star_crosses_sep || double_star || text[text_index] != '/')
-                {
-                    glob_match_inner(
-                        pattern,
-                        text,
-                        pattern_index,
-                        text_index + 1,
-                        star_crosses_sep,
-                        memo,
-                    )
-                } else {
-                    false
-                }
+                let double_star = index + 1 < pattern.len() && pattern[index + 1] == '*';
+                tokens.push(Token::Star {
+                    crosses_separator: star_crosses_sep || double_star,
+                });
+                index += if double_star { 2 } else { 1 };
             }
             '?' => {
-                text_index < text.len()
-                    && (star_crosses_sep || text[text_index] != '/')
-                    && glob_match_inner(
-                        pattern,
-                        text,
-                        pattern_index + 1,
-                        text_index + 1,
-                        star_crosses_sep,
-                        memo,
-                    )
+                tokens.push(Token::Any {
+                    crosses_separator: star_crosses_sep,
+                });
+                index += 1;
             }
             literal => {
-                text_index < text.len()
-                    && text[text_index] == literal
-                    && glob_match_inner(
-                        pattern,
-                        text,
-                        pattern_index + 1,
-                        text_index + 1,
-                        star_crosses_sep,
-                        memo,
-                    )
+                tokens.push(Token::Literal(literal));
+                index += 1;
             }
         }
-    };
-    memo[pattern_index][text_index] = Some(result);
-    result
+    }
+
+    let mut previous = vec![false; text.len() + 1];
+    previous[0] = true;
+    let mut current = vec![false; text.len() + 1];
+    for token in tokens {
+        current.fill(false);
+        match token {
+            Token::Star { crosses_separator } => {
+                current[0] = previous[0];
+                for position in 1..=text.len() {
+                    current[position] = previous[position]
+                        || (current[position - 1]
+                            && (crosses_separator || text[position - 1] != '/'));
+                }
+            }
+            Token::Any { crosses_separator } => {
+                for position in 1..=text.len() {
+                    current[position] =
+                        previous[position - 1] && (crosses_separator || text[position - 1] != '/');
+                }
+            }
+            Token::Literal(literal) => {
+                for position in 1..=text.len() {
+                    current[position] = previous[position - 1] && text[position - 1] == literal;
+                }
+            }
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[text.len()]
 }
 
 /// Resolve a path with the AppContainer-safe fallback.
@@ -1214,7 +1582,10 @@ mod tests {
             .expect_err("traversal must be rejected");
         assert!(matches!(error, ToolsError::PolicyDenied(_)));
         let attack = Path::new("not-yet/../../outside.txt");
-        assert!(policy.authorize_path(attack, Access::Write).is_err());
+        assert!(matches!(
+            policy.authorize_path(attack, Access::Write),
+            Err(ToolsError::PolicyDenied(_))
+        ));
     }
 
     #[test]
@@ -1529,5 +1900,433 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
             policy.authorize_path(dir.path().join("other/main.rs"), Access::Write),
             Err(ToolsError::PolicyDenied(_))
         ));
+    }
+
+    #[test]
+    fn policy_file_read_is_bounded_to_256_kib() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut content = String::from("[allowlist]\npaths = []\n");
+        let padding = MAX_POLICY_FILE_BYTES - content.len();
+        content.push('#');
+        content.push_str(&"x".repeat(padding - 1));
+        assert_eq!(content.len(), MAX_POLICY_FILE_BYTES);
+        write_policy_file(dir.path(), &content);
+        let policy = Policy::new(dir.path()).expect("policy at the exact limit");
+        assert!(policy.allowlist_restricts_writes);
+
+        write_policy_file(dir.path(), &format!("{content}x"));
+        let error = Policy::new(dir.path()).expect_err("oversized policy must fail closed");
+        assert!(matches!(error, ToolsError::PolicyDenied(_)), "{error:?}");
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
+
+    #[test]
+    fn public_env_templates_are_allowed_while_other_env_files_stay_denied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = Policy::new(dir.path()).expect("policy");
+        let nested = dir.path().join("nested");
+        std::fs::create_dir_all(&nested).expect("nested");
+        for name in [".env.example", ".env.sample", ".env.template"] {
+            let path = nested.join(name);
+            std::fs::write(&path, "PUBLIC=1\n").expect("template");
+            for access in [Access::Read, Access::Write] {
+                policy
+                    .authorize_path(&path, access)
+                    .unwrap_or_else(|error| panic!("{name} must allow {access:?}: {error}"));
+            }
+        }
+        for name in [
+            ".env",
+            ".env.local",
+            ".env.example.local",
+            ".env.sample.bak",
+            ".env.template.secret",
+            ".envrc",
+            ".env.production",
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "SECRET=1\n").expect("secret env");
+            for access in [Access::Read, Access::Write] {
+                assert!(
+                    matches!(
+                        policy.authorize_path(&path, access),
+                        Err(ToolsError::PolicyDenied(_))
+                    ),
+                    "{name} must stay hard-denied for {access:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hard_deny_matches_git_and_fcode_components_at_any_depth() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = Policy::new(dir.path()).expect("policy");
+        for relative in ["vendor/repo/.git/config", "pkg/.fcode/config"] {
+            let path = dir.path().join(relative);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("parent");
+            std::fs::write(&path, "secret").expect("file");
+            for access in [Access::Read, Access::Write] {
+                assert!(
+                    matches!(
+                        policy.authorize_path(&path, access),
+                        Err(ToolsError::PolicyDenied(_))
+                    ),
+                    "{relative} must be hard-denied for {access:?}"
+                );
+            }
+        }
+        for relative in [
+            "vendor/repo/.github/workflows/ci.yml",
+            "pkg/.fcode-notes/readme.txt",
+        ] {
+            let path = dir.path().join(relative);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("parent");
+            std::fs::write(&path, "public").expect("file");
+            policy
+                .authorize_path(&path, Access::Read)
+                .unwrap_or_else(|error| panic!("{relative} must remain readable: {error}"));
+        }
+    }
+
+    #[test]
+    fn repo_hard_deny_rejects_patterns_outside_the_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for pattern in [
+            "/",
+            "~",
+            "/etc/passwd",
+            "~/.ssh",
+            "../outside",
+            "pkg/../secrets",
+            "C:/secrets",
+        ] {
+            write_policy_file(
+                dir.path(),
+                &format!("[hard_deny]\npaths = [\"{pattern}\"]\n"),
+            );
+            let error = Policy::new(dir.path()).expect_err("pattern must be rejected");
+            assert!(matches!(error, ToolsError::PolicyDenied(_)), "{error:?}");
+            let message = error.to_string();
+            assert!(
+                message.contains("relative to the workspace") && message.contains(pattern),
+                "{message}"
+            );
+        }
+        write_policy_file(dir.path(), "[hard_deny]\npatterns = [\"../escape\"]\n");
+        assert!(matches!(
+            Policy::new(dir.path()),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+    }
+
+    #[test]
+    fn hard_deny_covers_env_variants_git_fcode_and_keychains() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = Policy::new(dir.path()).expect("policy");
+        for relative in [
+            ".env-local",
+            ".env-production",
+            ".envrc",
+            ".git/config",
+            ".fcode/policy.toml",
+            "Library/Keychains/login.keychain-db",
+        ] {
+            let path = dir.path().join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("parent");
+            }
+            std::fs::write(&path, "secret").expect("secret file");
+            for access in [Access::Read, Access::Write] {
+                assert!(
+                    matches!(
+                        policy.authorize_path(&path, access),
+                        Err(ToolsError::PolicyDenied(_))
+                    ),
+                    "{relative} must be hard-denied for {access:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn policy_new_rejects_dangling_and_symlinked_policy_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".fcode")).expect("policy dir");
+        let policy_file = dir.path().join(".fcode").join("policy.toml");
+        std::os::unix::fs::symlink(dir.path().join("missing-policy.toml"), &policy_file)
+            .expect("dangling symlink");
+        assert!(matches!(
+            Policy::new(dir.path()),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(
+            outside.path().join("policy.toml"),
+            "[allowlist]\npaths = []\n",
+        )
+        .expect("outside policy");
+        std::fs::remove_file(&policy_file).expect("remove dangling link");
+        std::os::unix::fs::symlink(outside.path().join("policy.toml"), &policy_file)
+            .expect("policy symlink");
+        assert!(matches!(
+            Policy::new(dir.path()),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn policy_new_propagates_policy_lookup_permission_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_policy_file(dir.path(), "[allowlist]\npaths = [\"src/**\"]\n");
+        let policy_dir = dir.path().join(".fcode");
+        std::fs::set_permissions(&policy_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("restrict policy dir");
+        let unreadable = std::fs::read_to_string(policy_dir.join("policy.toml")).is_err();
+        let result = Policy::new(dir.path());
+        std::fs::set_permissions(&policy_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore policy dir");
+        if !unreadable {
+            return;
+        }
+        assert!(matches!(result, Err(ToolsError::Io(_))));
+    }
+
+    #[test]
+    fn windows_prefix_and_drive_letter_path_helpers_normalize() {
+        assert_eq!(
+            strip_verbatim_prefix("//?/C:/review/repo/secrets"),
+            "C:/review/repo/secrets"
+        );
+        assert_eq!(
+            strip_verbatim_prefix("//?/UNC/server/share/secrets"),
+            "//server/share/secrets"
+        );
+        assert!(is_absolute_pattern("C:/review/repo/src"));
+        assert!(is_absolute_pattern("//server/share/src"));
+        assert!(!is_absolute_pattern("src/**"));
+        assert!(slash_path_starts_with(
+            "C:/review/repo/secrets/key.txt",
+            "C:/review/repo/secrets",
+            false
+        ));
+        assert!(slash_path_starts_with(
+            "c:/review/repo/secrets/key.txt",
+            "C:/review/repo/secrets",
+            true
+        ));
+        assert!(!slash_path_starts_with(
+            "C:/review/repo/secrets2/key.txt",
+            "C:/review/repo/secrets",
+            false
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_absolute_hard_deny_rule_matches_canonical_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secrets = dir.path().join("secrets");
+        std::fs::create_dir(&secrets).expect("secrets");
+        std::fs::write(secrets.join("key.txt"), "key").expect("key");
+        let policy = Policy::new(dir.path())
+            .expect("policy")
+            .with_hard_deny(secrets.clone());
+        assert!(matches!(
+            policy.authorize_path(
+                std::fs::canonicalize(secrets.join("key.txt")).unwrap(),
+                Access::Read
+            ),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+
+        let pattern = secrets.to_string_lossy().replace('\\', "\\\\");
+        write_policy_file(
+            dir.path(),
+            &format!("[hard_deny]\npaths = [\"{pattern}\"]\n"),
+        );
+        assert!(matches!(
+            Policy::new(dir.path()),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allowlist_prefix_matching_is_case_sensitive_on_unix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("src");
+        std::fs::create_dir_all(dir.path().join("SRC")).expect("SRC");
+        std::fs::create_dir_all(dir.path().join("abs-src")).expect("abs-src");
+        std::fs::create_dir_all(dir.path().join("ABS-SRC")).expect("ABS-SRC");
+        let absolute = dir
+            .path()
+            .join("abs-src")
+            .to_string_lossy()
+            .replace('\\', "\\\\");
+        write_policy_file(
+            dir.path(),
+            &format!("[allowlist]\npaths = [\"src\", \"{absolute}\"]\n"),
+        );
+        let policy = Policy::new(dir.path()).expect("policy");
+        policy
+            .authorize_path(dir.path().join("src/main.rs"), Access::Write)
+            .expect("relative allowlisted path");
+        policy
+            .authorize_path(dir.path().join("abs-src/main.rs"), Access::Write)
+            .expect("absolute allowlisted path");
+        assert!(matches!(
+            policy.authorize_path(dir.path().join("SRC/main.rs"), Access::Write),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+        assert!(matches!(
+            policy.authorize_path(dir.path().join("ABS-SRC/main.rs"), Access::Write),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_letter_absolute_allowlist_path_matches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("src");
+        let pattern = dir
+            .path()
+            .join("src")
+            .to_string_lossy()
+            .replace('\\', "\\\\");
+        write_policy_file(
+            dir.path(),
+            &format!("[allowlist]\npaths = [\"{pattern}\"]\n"),
+        );
+        let policy = Policy::new(dir.path()).expect("policy");
+        policy
+            .authorize_path(dir.path().join("src/main.rs"), Access::Write)
+            .expect("drive-letter allowlisted path");
+        assert!(matches!(
+            policy.authorize_path(dir.path().join("other/main.rs"), Access::Write),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+    }
+
+    #[test]
+    fn save_preserves_write_restriction_and_unrestricted_state() {
+        let restricted_dir = tempfile::tempdir().expect("restricted");
+        write_policy_file(restricted_dir.path(), "[allowlist]\npaths = []\n");
+        let restricted = Policy::new(restricted_dir.path()).expect("policy");
+        assert!(restricted.allowlist_restricts_writes);
+        save_policy_file(restricted_dir.path(), &restricted).expect("save restricted");
+        let reloaded = Policy::new(restricted_dir.path()).expect("reload restricted");
+        assert!(reloaded.allowlist_restricts_writes);
+        assert!(matches!(
+            reloaded.authorize_path(restricted_dir.path().join("anything.rs"), Access::Write),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+
+        let unrestricted_dir = tempfile::tempdir().expect("unrestricted");
+        let unrestricted = Policy::new(unrestricted_dir.path())
+            .expect("policy")
+            .with_allowlist_entry(AllowlistEntry::command("cargo"));
+        assert!(!unrestricted.allowlist_restricts_writes);
+        save_policy_file(unrestricted_dir.path(), &unrestricted).expect("save unrestricted");
+        let reloaded = Policy::new(unrestricted_dir.path()).expect("reload unrestricted");
+        assert!(!reloaded.allowlist_restricts_writes);
+        reloaded
+            .authorize_path(unrestricted_dir.path().join("anything.rs"), Access::Write)
+            .expect("unrestricted policy keeps ordinary writes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_rejects_symlinked_policy_directory() {
+        let root = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+        std::os::unix::fs::symlink(outside.path(), root.path().join(".fcode"))
+            .expect("symlink .fcode");
+        let source = tempfile::tempdir().expect("source");
+        let policy = Policy::new(source.path()).expect("source policy");
+        assert!(save_policy_file(root.path(), &policy).is_err());
+        assert!(!outside.path().join("policy.toml").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_replaces_symlinked_policy_file_without_following() {
+        let root = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+        let victim = outside.path().join("victim.toml");
+        std::fs::write(&victim, "original").expect("victim");
+        std::fs::create_dir(root.path().join(".fcode")).expect("policy dir");
+        let policy_file = root.path().join(".fcode").join("policy.toml");
+        std::os::unix::fs::symlink(&victim, &policy_file).expect("policy symlink");
+        let source = tempfile::tempdir().expect("source");
+        let policy = Policy::new(source.path()).expect("source policy");
+        save_policy_file(root.path(), &policy).expect("save policy");
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("victim"),
+            "original"
+        );
+        let metadata = std::fs::symlink_metadata(&policy_file).expect("policy metadata");
+        assert!(!metadata.file_type().is_symlink());
+        assert!(
+            std::fs::read_to_string(&policy_file)
+                .unwrap()
+                .contains("hard_deny")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_is_atomic_and_preserves_policy_on_write_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("root");
+        let original = "[allowlist]\npaths = []\n";
+        write_policy_file(root.path(), original);
+        let policy_dir = root.path().join(".fcode");
+        let policy_file = policy_dir.join("policy.toml");
+        std::fs::set_permissions(&policy_file, std::fs::Permissions::from_mode(0o644))
+            .expect("writable policy");
+        std::fs::set_permissions(&policy_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("readonly dir");
+        let probe = policy_dir.join(".write-probe");
+        let privileged = std::fs::write(&probe, "probe").is_ok();
+        if privileged {
+            let _ = std::fs::remove_file(&probe);
+        }
+        let source = tempfile::tempdir().expect("source");
+        let policy = Policy::new(source.path()).expect("source policy");
+        let result = save_policy_file(root.path(), &policy);
+        let preserved = std::fs::read_to_string(&policy_file).expect("read original");
+        std::fs::set_permissions(&policy_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore dir");
+        if privileged {
+            return;
+        }
+        assert!(result.is_err(), "atomic save must fail without writing");
+        assert_eq!(preserved, original);
+    }
+
+    #[test]
+    fn long_hard_deny_patterns_are_rejected_and_globs_are_iterative() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pattern = "*".repeat(MAX_POLICY_PATTERN_BYTES + 1);
+        write_policy_file(
+            dir.path(),
+            &format!("[hard_deny]\npaths = [\"{pattern}\"]\n"),
+        );
+        assert!(matches!(
+            Policy::new(dir.path()),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+
+        let long = "*".repeat(65_536);
+        assert!(glob_match(&long, "some/path", true, true));
+        assert!(!glob_match("a*b", "ac", true, false));
     }
 }
