@@ -2492,3 +2492,116 @@ async fn non_streaming_backend_emits_no_deltas_and_one_final_message() {
         "non-streaming backend must emit one final assistant message"
     );
 }
+
+/// Models a synchronous provider callback batch that cannot be interrupted:
+/// the delta it is publishing lands well after the engine asked for the abort.
+struct LateDeltaOnDrop {
+    sink: DeltaSink,
+    text: &'static str,
+}
+
+impl Drop for LateDeltaOnDrop {
+    fn drop(&mut self) {
+        std::thread::sleep(Duration::from_millis(150));
+        (self.sink)(ModelDelta {
+            text: self.text.to_string(),
+            reasoning: None,
+        });
+    }
+}
+
+struct AbortedStreamBackend {
+    entered: Arc<Notify>,
+}
+
+#[async_trait]
+impl ModelBackend for AbortedStreamBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Ok(ModelReply {
+            text: "never".to_string(),
+            reasoning: None,
+            usage: None,
+        })
+    }
+
+    async fn step_streaming(
+        &self,
+        _request: ModelRequest,
+        delta: Option<DeltaSink>,
+    ) -> Result<ModelStep, CoreError> {
+        let sink = delta.expect("engine supplies a delta sink");
+        self.entered.notify_waiters();
+        let _in_flight_callback = LateDeltaOnDrop { sink, text: "late" };
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_joins_the_backend_before_publishing_cancellation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let entered = Arc::new(Notify::new());
+    let backend = Arc::new(AbortedStreamBackend {
+        entered: Arc::clone(&entered),
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let mut receiver = engine.subscribe();
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(started.summary.id, "stream then cancel".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("backend step starts");
+    let turn_id = engine
+        .cancel_active_turn(started.summary.id)
+        .expect("active turn");
+
+    let mut late_delta = None;
+    let mut cancelled_at = None;
+    let mut index = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (late_delta.is_none() || cancelled_at.is_none()) && tokio::time::Instant::now() < deadline
+    {
+        let notification = tokio::time::timeout(Duration::from_millis(500), receiver.recv()).await;
+        let Ok(Ok(notification)) = notification else {
+            continue;
+        };
+        match notification {
+            EngineNotification::Delta {
+                turn_id: delta_turn,
+                text,
+                ..
+            } => {
+                assert_eq!(delta_turn, turn_id);
+                assert_eq!(text, "late");
+                assert!(late_delta.is_none(), "late delta published twice");
+                late_delta = Some(index);
+            }
+            EngineNotification::Event(update)
+                if matches!(update.event.kind, SessionEventKind::TurnCancelled { .. }) =>
+            {
+                cancelled_at = Some(index);
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    let late_delta = late_delta.expect("in-flight delta must still be published");
+    let cancelled_at = cancelled_at.expect("cancellation must be published");
+    assert!(
+        late_delta < cancelled_at,
+        "the aborted backend task published a delta after the cancellation event"
+    );
+    let outcome = running.await.expect("join").expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Cancelled);
+}

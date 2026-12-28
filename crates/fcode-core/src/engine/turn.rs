@@ -8,6 +8,18 @@ use super::*;
 /// Tool-less instruction appended for the graceful wrap-up turn.
 const WRAP_UP_INSTRUCTION: &str = "The tool step budget for this turn is exhausted. Do not call any tools. Write a concise progress summary of what you found and did, the current state, and the next concrete steps so the user can continue in a new turn.";
 
+/// Abort a spawned backend task and wait until its future has been dropped.
+///
+/// Aborting only marks the task cancelled: a task that is already running a
+/// synchronous delta callback keeps publishing until that callback returns and
+/// its future is finally dropped. Joining the aborted handle therefore makes
+/// every delta the backend still publishes land *before* the terminal
+/// cancellation event, so a client can never receive text after `TurnCancelled`.
+async fn abort_and_join<T>(task: &mut tokio::task::JoinHandle<T>) {
+    task.abort();
+    let _ = task.await;
+}
+
 impl SessionEngine {
     fn delta_sink(&self, session_id: SessionId, turn_id: TurnId) -> DeltaSink {
         let engine = self.clone();
@@ -290,7 +302,7 @@ impl SessionEngine {
                     );
                 }
                 None => {
-                    backend_task.abort();
+                    abort_and_join(&mut backend_task).await;
                     self.finalize_cancelled(session_id, turn_id)?;
                     return Ok(cancelled_outcome(turn_id, step_count, usage_total));
                 }
@@ -436,7 +448,7 @@ impl SessionEngine {
             }
             return match wrap_result {
                 None => {
-                    wrap_task.abort();
+                    abort_and_join(&mut wrap_task).await;
                     self.finalize_cancelled(session_id, turn_id)?;
                     Ok(cancelled_outcome(turn_id, step_count, usage_total))
                 }
