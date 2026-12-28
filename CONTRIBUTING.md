@@ -29,6 +29,8 @@ The repository builds with the `stable` Rust toolchain selected by
 `rust-toolchain.toml`; the minimum supported version is 1.90 (`rust-version` in
 the root `Cargo.toml`).
 
+Node.js 22+ (with npm) and pnpm are needed too; CI uses pnpm 10.15.0, so install Node.js from [nodejs.org](https://nodejs.org/) and pnpm from [pnpm.io/installation](https://pnpm.io/installation).
+
 ```bash
 rustup toolchain install stable
 cargo install cargo-nextest cargo-deny cargo-xwin just

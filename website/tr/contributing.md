@@ -38,6 +38,8 @@ Bunlar tercih değil, `deny.toml`, test paketi veya inceleme tarafından uygulan
 
 Depo, `rust-toolchain.toml` ile seçilen `stable` Rust araç zinciriyle derlenir; asgari desteklenen sürüm 1.90'dır (kök `Cargo.toml` içindeki `rust-version`).
 
+Node.js 22+ (npm ile birlikte) ve pnpm de gerekir; CI, pnpm 10.15.0 sürümünü kullandığı için Node.js'u [nodejs.org](https://nodejs.org/) adresinden, pnpm'i [pnpm.io/installation](https://pnpm.io/installation) adresinden kurun.
+
 ```bash
 rustup toolchain install stable
 cargo install cargo-nextest cargo-deny cargo-xwin just
