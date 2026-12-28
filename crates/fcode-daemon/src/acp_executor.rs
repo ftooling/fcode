@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use fcode_acp::{ExecutorError, ExecutorEvent, PromptContext, PromptExecutor, PromptReply, Stop};
@@ -432,15 +432,35 @@ impl PromptExecutor for EngineAcpExecutor {
 
             let emitted_seq = Arc::new(AtomicU64::new(start_seq));
             let call_tools = Arc::new(Mutex::new(HashMap::new()));
+            // Completion boundary for the live watcher. Cancelling it makes the
+            // watcher publish everything the engine already queued before it
+            // exits, so a delta that arrived just before the final journal event
+            // cannot be lost by an immediate abort.
+            let watcher_finished = tokio_util::sync::CancellationToken::new();
             let watcher = events.as_ref().map(|sink| {
                 let mut receiver = engine.subscribe();
                 let sink = Arc::clone(sink);
                 let emitted = Arc::clone(&emitted_seq);
                 let call_tools = Arc::clone(&call_tools);
                 let engine_session = state.engine_session;
+                let finished = watcher_finished.clone();
                 tokio::spawn(async move {
                     loop {
-                        match receiver.recv().await {
+                        let notification = tokio::select! {
+                            biased;
+                            notification = receiver.recv() => notification,
+                            () = finished.cancelled() => match receiver.try_recv() {
+                                Ok(notification) => Ok(notification),
+                                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))
+                                }
+                                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed)
+                                }
+                            },
+                        };
+                        match notification {
                             Ok(EngineNotification::Event(update)) => {
                                 emit_journal_event(
                                     &sink,
@@ -499,9 +519,17 @@ impl PromptExecutor for EngineAcpExecutor {
             let outcome = engine.run_ticket(ticket, text).await;
             cancel_watcher.abort();
             let _ = cancel_watcher.await;
-            if let Some(watcher) = watcher {
-                watcher.abort();
-                let _ = watcher.await;
+            if let Some(mut watcher) = watcher {
+                // Close the completion boundary and let the watcher publish the
+                // deltas the engine already queued. A wedged consumer must not
+                // hang the prompt, so the drain is bounded and falls back to an
+                // abort; the ACP layer reconciles any missing text against the
+                // authoritative reply.
+                watcher_finished.cancel();
+                if tokio::time::timeout(Duration::from_secs(2), &mut watcher).await.is_err() {
+                    watcher.abort();
+                    let _ = watcher.await;
+                }
             }
             if let Some(sink) = &events {
                 drain_journal_events(

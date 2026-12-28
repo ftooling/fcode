@@ -2123,3 +2123,166 @@ async fn concurrent_prompt_returns_structured_busy_and_opt_in_enqueue_drains_fif
         .expect("delete");
     assert_eq!(deleted.status(), StatusCode::OK);
 }
+
+fn first_stream_turn_id(text: &str) -> fcode_protocol::TurnId {
+    use std::str::FromStr;
+    let marker = "\"turn_id\":\"";
+    let start = text.find(marker).expect("delta frame carries the turn id") + marker.len();
+    fcode_protocol::TurnId::from_str(&text[start..start + 36]).expect("turn id parses")
+}
+
+async fn read_until(body: &mut Body, text: &mut String, needle: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !text.contains(needle) {
+            let frame = body
+                .frame()
+                .await
+                .expect("stream stays open")
+                .expect("frame");
+            if let Some(data) = frame.data_ref() {
+                text.push_str(&String::from_utf8_lossy(data));
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("stream never contained {needle}: {text}"));
+}
+
+#[tokio::test]
+async fn http_session_stream_suppresses_deltas_for_settled_turns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let release = Arc::new(tokio::sync::Notify::new());
+    let backend = Arc::new(GatedStreamingBackend {
+        release: Arc::clone(&release),
+    });
+    let engine = SessionEngine::open(dir.path().join("daemon.sqlite3"), backend).expect("engine");
+    let state = Arc::new(DaemonState::new(engine));
+    let app = http::router(Arc::clone(&state));
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"cwd": dir.path(), "model": "mock-provider/mock-model-fast"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("create");
+    let created = body_json(created).await;
+    let session_id = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/sessions/{session_id}/stream"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("stream");
+    let mut body = response.into_body();
+    let mut text = String::new();
+    read_until(&mut body, &mut text, "session_started").await;
+    app.clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session_id}/prompt"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"text": "stream prompt", "async": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("prompt");
+    read_until(&mut body, &mut text, "\"text\":\"Hel\"").await;
+    let turn_id = first_stream_turn_id(&text);
+    release.notify_one();
+    read_until(&mut body, &mut text, "\"type\":\"assistant_message\"").await;
+
+    // The client already received this turn's authoritative text. A delta
+    // published afterwards for the same (now durable) turn is stale replay and
+    // must not be forwarded, or the client would duplicate part of the answer.
+    let parsed = session_id
+        .parse::<fcode_protocol::SessionId>()
+        .expect("session id");
+    state.engine.publish_delta(parsed, turn_id, "LATE", None);
+    // A delta for a turn the stream has never settled still streams live.
+    let fresh = fcode_protocol::TurnId::new();
+    state.engine.publish_delta(parsed, fresh, "FRESH", None);
+    read_until(&mut body, &mut text, "FRESH").await;
+    assert!(
+        !text.contains("LATE"),
+        "delta for a durably settled turn must be suppressed: {text}"
+    );
+}
+
+#[tokio::test]
+async fn http_session_stream_normalizes_a_cursor_beyond_the_tail() {
+    // A client opening the stream with a live-only sentinel cursor must still
+    // receive durable events published after subscribing. Sending the raw
+    // sentinel downstream would make the live sequence filter reject every
+    // event and hang the subscription.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let release = Arc::new(tokio::sync::Notify::new());
+    let backend = Arc::new(GatedStreamingBackend {
+        release: Arc::clone(&release),
+    });
+    let engine = SessionEngine::open(dir.path().join("daemon.sqlite3"), backend).expect("engine");
+    let state = Arc::new(DaemonState::new(engine));
+    let app = http::router(Arc::clone(&state));
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"cwd": dir.path(), "model": "mock-provider/mock-model-fast"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("create");
+    let created = body_json(created).await;
+    let session_id = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    app.clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session_id}/prompt"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"text": "stream prompt", "async": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("prompt");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/sessions/{session_id}/stream?after_seq={}",
+                u64::MAX
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .expect("stream");
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let mut text = String::new();
+    release.notify_one();
+    read_until(&mut body, &mut text, "\"type\":\"assistant_message\"").await;
+    assert!(
+        text.contains("\"text\":\"lo\""),
+        "live deltas must keep streaming for a normalized cursor: {text}"
+    );
+}
