@@ -98,13 +98,31 @@ impl SseStreamDecoder {
     /// Returns [`ProviderError::InvalidResponse`] when a complete line is not
     /// valid UTF-8.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, ProviderError> {
-        self.buffer.extend_from_slice(bytes);
+        // Scan with a cursor and drop the consumed prefix once. Re-shifting the
+        // buffer after every line would make a burst of short lines quadratic,
+        // which a gateway sending many keep-alive lines can reach.
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
-        while let Some(index) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let line = self.buffer.drain(..=index).collect::<Vec<u8>>();
-            self.process_line(&line[..line.len() - 1], &mut events)?;
+        let mut scanned = 0usize;
+        let mut failure = None;
+        while let Some(offset) = buffer[scanned..].iter().position(|byte| *byte == b'\n') {
+            let end = scanned + offset;
+            if let Err(error) = self.process_line(&buffer[scanned..end], &mut events) {
+                failure = Some(error);
+                // Consume the offending line as the previous implementation
+                // did, so a later `finish` cannot reprocess it.
+                scanned = end + 1;
+                break;
+            }
+            scanned = end + 1;
         }
-        Ok(events)
+        buffer.drain(..scanned);
+        self.buffer = buffer;
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(events),
+        }
     }
 
     /// Flush a trailing line or pending event at end of stream.
@@ -641,6 +659,48 @@ fn append_fragment(target: &mut String, fragment: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_feeds_survive_a_mebibyte_keep_alive_burst() {
+        // A gateway can flush thousands of keep-alive lines in one chunk. The
+        // decoder must scan with a cursor, not re-shift the buffer per line:
+        // the old per-line drain made this burst quadratic and stalled the
+        // stream for many seconds.
+        use std::time::Instant;
+        let mut decoder = SseStreamDecoder::new();
+        let burst = vec![b'\n'; 1024 * 1024];
+        let start = Instant::now();
+        let events = decoder.feed(&burst).expect("keep-alive burst parses");
+        assert!(events.is_empty(), "empty lines produce no events");
+        // A real event still decodes after the burst, from a clean cursor.
+        let events = decoder
+            .feed(b"data: after burst\n\n")
+            .expect("event after burst parses");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "after burst");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "1 MiB of keep-alive lines took {elapsed:?}; per-line buffer shifting is quadratic"
+        );
+    }
+
+    #[test]
+    fn decoder_cursor_keeps_partial_lines_across_feeds() {
+        let mut decoder = SseStreamDecoder::new();
+        assert!(decoder.feed(b"event: del").expect("partial").is_empty());
+        let events = decoder
+            .feed(b"ta\ndata: {\"a\":1}\n\nevent: sess")
+            .expect("split feed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.as_deref(), Some("delta"));
+        assert_eq!(events[0].data, "{\"a\":1}");
+        let events = decoder
+            .feed(b"ion\ndata: {\"seq\":2}\n\n")
+            .expect("closing feed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.as_deref(), Some("session"));
+    }
 
     #[test]
     fn parse_single_and_multi_line_data() {
