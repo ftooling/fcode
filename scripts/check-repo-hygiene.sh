@@ -105,15 +105,15 @@ while IFS= read -r file; do
 done < <(git ls-files '*.rs' '*.ts' '*.mts' '*.mjs' '*.cjs' '*.sh' '*.ps1')
 
 echo "Checking for tracked files in local agent or campaign directories..."
-while IFS= read -r file; do
+while IFS= read -r -d '' file; do
   [ -n "$file" ] || continue
   case "$file" in
-    .agents/*|.gemini/*|.antigravity*|.antigravity*/*|.fcode-loop/*|.fcode-campaign/*|.review/*)
+    .agents/*|.gemini/*|.antigravity*/*|.fcode-loop/*|.fcode-campaign/*|.review/*)
       echo "HYGIENE_FAIL: tracked file in local agent or campaign directory: $file" >&2
       fail=1
       ;;
   esac
-done < <(git ls-files)
+done < <(git ls-files -z)
 
 echo "Checking for em-dashes in public docs and UI copy..."
 em_dash="$(printf '\xe2\x80\x94')"
