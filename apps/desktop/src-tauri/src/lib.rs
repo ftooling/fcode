@@ -28,6 +28,18 @@ use tauri_specta::{collect_commands, collect_events, Builder};
 mod tray;
 
 #[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The daemon must own a hidden console that its `git`, `wsl.exe` and `ssh`
+/// children inherit. Never add `DETACHED_PROCESS`: Windows then ignores
+/// `CREATE_NO_WINDOW`, and every console child opens a visible window.
+#[cfg(windows)]
+const DAEMON_CREATION_FLAGS: u32 = {
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+};
+
+#[cfg(windows)]
 fn windows_powershell_exe() -> PathBuf {
     let sysroot = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
@@ -295,10 +307,7 @@ async fn ensure_daemon_running() {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+            cmd.creation_flags(DAEMON_CREATION_FLAGS);
         }
         if let Ok(child) = cmd.spawn() {
             // Record the spawned PID so an update restart can stop exactly the
@@ -564,6 +573,11 @@ fn set_workspace(state: State<'_, DesktopState>, path: String) -> Result<String,
 fn git_command() -> std::process::Command {
     let mut command = std::process::Command::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
 }
 
@@ -2075,8 +2089,6 @@ fn write_relaunch_trampoline(
     desktop_pid: u32,
 ) -> Result<PathBuf, String> {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     let dir = data_dir().join("updates");
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let script = dir.join("relaunch-update.ps1");
@@ -2114,7 +2126,7 @@ if (Test-Path -LiteralPath $Exe) { Start-Process -FilePath $Exe | Out-Null }
         .arg(exe)
         .arg("-ProcessId")
         .arg(desktop_pid.to_string())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        .creation_flags(CREATE_NO_WINDOW);
     command
         .spawn()
         .map_err(|error| format!("cannot launch update relaunch trampoline: {error}"))?;
@@ -2424,6 +2436,14 @@ fn provider_config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn daemon_keeps_a_hidden_console_for_its_children() {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        assert_ne!(DAEMON_CREATION_FLAGS & CREATE_NO_WINDOW, 0);
+        assert_eq!(DAEMON_CREATION_FLAGS & DETACHED_PROCESS, 0);
+    }
 
     #[test]
     fn specta_bindings_export_with_daemon_patch() {
