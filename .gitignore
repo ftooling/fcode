@@ -20,6 +20,7 @@ Thumbs.db
 *~
 
 # Local Scratch & Task Artifacts
+/.agents/
 .gemini/
 scratch/
 *.log

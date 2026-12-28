@@ -1,6 +1,6 @@
 # Katkıda Bulunma
 
-Durum: v1.0.9. fcode, AGPL-3.0-or-later altında geliştirilir. Katkıda bulunan sözleşmesi, ürünün tabi tutulduğu sözleşmenin aynısıdır: küçük değişiklikler, gerçek kanıt ve arkasında çalıştırılabilir bir komut olmadan hiçbir iddia yok.
+Durum: v1.0.10. fcode, AGPL-3.0-or-later altında geliştirilir. Katkıda bulunan sözleşmesi, ürünün tabi tutulduğu sözleşmenin aynısıdır: küçük değişiklikler, gerçek kanıt ve arkasında çalıştırılabilir bir komut olmadan hiçbir iddia yok.
 
 Kanonik belge depodaki [`CONTRIBUTING.md`](https://github.com/ftooling/fcode/blob/main/CONTRIBUTING.md) dosyasıdır. Bu sayfa onun gezilebilir sürümüdür.
 
@@ -36,14 +36,21 @@ Bunlar tercih değil, `deny.toml`, test paketi veya inceleme tarafından uygulan
 
 ## Yerel kurulum
 
+Depo, `rust-toolchain.toml` ile seçilen `stable` Rust araç zinciriyle derlenir; asgari desteklenen sürüm 1.90'dır (kök `Cargo.toml` içindeki `rust-version`).
+
+Node.js 22+ (npm ile birlikte) ve pnpm de gerekir; CI, pnpm 10.15.0 sürümünü kullandığı için Node.js'u [nodejs.org](https://nodejs.org/) adresinden, pnpm'i [pnpm.io/installation](https://pnpm.io/installation) adresinden kurun.
+
 ```bash
-rustup toolchain install 1.90.0
-cargo install cargo-nextest cargo-deny cargo-xwin just lefthook
+rustup toolchain install stable
+cargo install cargo-nextest cargo-deny cargo-xwin just
+npm install -g lefthook
 lefthook install
 
 pnpm --dir apps/desktop install
 pnpm --dir website install
 ```
+
+npm `EACCES` hatası verirse, kendi sahip olduğunuz bir önek kullanın; örneğin `npm config set prefix ~/.local` komutunu çalıştırıp `~/.local/bin` dizinini `PATH` değişkeninize ekleyin ve `sudo` kullanmayın.
 
 Sağlayıcı anahtarları isteğe bağlıdır ve yalnızca isteğe bağlı canlı testler için gereklidir:
 

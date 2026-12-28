@@ -794,7 +794,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fcode-acp"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "agent-client-protocol",
  "fcode-mcp",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-bench"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "fcode-brand",
  "fcode-memory",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-brand"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "serde_json",
  "sha2 0.10.9",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-cli"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-core"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "async-trait",
  "dunce",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-eval"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "axum",
  "jiff 1.1.1",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-mcp"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "fcode-protocol",
  "fcode-tools",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-memory"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "fcode-protocol",
  "jiff 1.1.1",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-plugin"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "fcode-winjob",
  "libc",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-protocol"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "jiff 1.1.1",
  "schemars 1.2.3",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-provider"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-swarm"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "async-trait",
  "fcode-provider",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-tools"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "fcode-protocol",
  "fcode-winjob",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "fcode-tui"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "crossterm",
  "dunce",
@@ -1037,8 +1037,9 @@ dependencies = [
 
 [[package]]
 name = "fcode-winjob"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
+ "rustix",
  "sha2 0.10.9",
  "windows-sys 0.101.0",
 ]
