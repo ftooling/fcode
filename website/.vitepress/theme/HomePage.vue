@@ -22,7 +22,6 @@ const ui = computed(() => SHARED_UI[locale.value])
 const installRows = computed(() => [
   { id: 'unix', label: copy.value.install.rowsLabel.unix, command: INSTALL_COMMANDS.unix },
   { id: 'windows', label: copy.value.install.rowsLabel.windows, command: INSTALL_COMMANDS.windows },
-  { id: 'brew', label: copy.value.install.rowsLabel.brew, command: INSTALL_COMMANDS.brew },
 ])
 
 const heroInstallKind = ref<'unix' | 'windows'>('unix')

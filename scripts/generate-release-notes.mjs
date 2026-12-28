@@ -212,10 +212,6 @@ function renderBody(args, autoNotes, checksums) {
   lines.push("### Windows PowerShell", "", "```powershell");
   lines.push(`$env:FCODE_VERSION = "${version}"; irm https://raw.githubusercontent.com/${args.repo}/main/scripts/install.ps1 | iex`);
   lines.push("```", "");
-  lines.push("### Package managers", "", "```bash");
-  lines.push("brew tap ftooling/tap");
-  lines.push("brew install fcode");
-  lines.push("```", "");
   lines.push("## Verify the checksums", "", "```bash");
   lines.push(`curl -fsSLO https://github.com/${args.repo}/releases/download/${args.tag}/SHA256SUMS.txt`);
   lines.push("sha256sum -c SHA256SUMS.txt");

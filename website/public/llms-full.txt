@@ -53,8 +53,6 @@ Install channels:
 
 - Windows PowerShell: `irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex`
 - Linux/macOS: `curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash`
-- Homebrew: `brew tap ftooling/tap && brew install fcode`
-- Scoop: `scoop bucket add fcode https://github.com/ftooling/scoop-bucket.git && scoop install fcode`
 - Cargo from source: `cargo install --path crates/fcode-daemon --locked`
 - Full desktop build: see Getting Started (WebView2 runtime required on Windows; WebKitGTK 4.1 and GTK 3 dev packages on Linux).
 
