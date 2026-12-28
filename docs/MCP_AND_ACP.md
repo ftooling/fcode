@@ -179,7 +179,7 @@ Structured notifications over ACP:
   `step_completed` journal events.
 
 Non-streaming fallback: when the provider emits no deltas, the whole journal
-answer is delivered as one message at prompt completion — a single complete
+answer is delivered as one message at prompt completion: a single complete
 `AgentMessageChunk` on v1, an `AgentMessage` on v2.
 
 ACP sessions default to non-interactive `auto`; explicit `approval-required`
