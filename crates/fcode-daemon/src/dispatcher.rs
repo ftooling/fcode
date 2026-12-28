@@ -1622,13 +1622,26 @@ async fn canonicalize_remote_path(env_id: &str, path: &str) -> Result<String, Co
             "remote path canonicalize `{path}` returned incomplete output"
         )));
     };
-    let canonical = body.strip_suffix('\r').unwrap_or(body);
-    if canonical.is_empty() || !canonical.starts_with('/') || canonical.contains(['\r', '\n']) {
+    let Some(canonical) = parse_remote_canonical_path(body) else {
         return Err(CoreError::Workspace(format!(
-            "remote path canonicalize `{path}` returned `{canonical}`"
+            "remote path canonicalize `{path}` returned ambiguous output"
         )));
-    }
+    };
     Ok(environments::normalize_remote_base(canonical))
+}
+
+/// Validate one canonical path line printed by a remote canonicalizer.
+///
+/// POSIX file names may end in a carriage return; whether such a line used
+/// CRLF framing cannot be told apart on the wire, so a carriage return is
+/// interpreted as part of the name. Trimming it would silently authorize a
+/// different path, so such names are refused like in
+/// [`parse_remote_canonical_pair`].
+fn parse_remote_canonical_path(body: &str) -> Option<&str> {
+    if body.is_empty() || !body.starts_with('/') || body.contains(['\r', '\n']) {
+        return None;
+    }
+    Some(body)
 }
 
 fn remote_canonical_pair_script(root: &str, path: &str) -> String {
@@ -3648,6 +3661,21 @@ mod phase4_tests {
         assert_eq!(parse_remote_canonical_pair("/srv/app\n/srv/a\rb/x\n"), None);
         assert_eq!(parse_remote_canonical_pair("/srv/app\n"), None);
         assert_eq!(parse_remote_canonical_pair(""), None);
+    }
+
+    #[test]
+    fn remote_canonical_path_parser_requires_one_clean_line() {
+        assert_eq!(
+            parse_remote_canonical_path("/srv/app/readme.txt"),
+            Some("/srv/app/readme.txt")
+        );
+        // A trailing carriage return belongs to the name: trimming it would
+        // silently authorize a different path, exactly like in the pair.
+        assert_eq!(parse_remote_canonical_path("/srv/app\r"), None);
+        assert_eq!(parse_remote_canonical_path("/srv/a\rb"), None);
+        assert_eq!(parse_remote_canonical_path("/a\n/b"), None);
+        assert_eq!(parse_remote_canonical_path(""), None);
+        assert_eq!(parse_remote_canonical_path("srv/app"), None);
     }
 
     #[cfg(unix)]

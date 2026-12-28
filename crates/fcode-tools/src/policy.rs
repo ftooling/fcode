@@ -332,15 +332,13 @@ fn compile_hard_pattern(pattern: &Path, root: &Path) -> CompiledHardPattern {
                     Vec::new()
                 };
                 // The as-written root-anchored prefix. A component-sequence
-                // rule also matches at any depth, so only multi-component
-                // rules additionally resolve their current canonical target
-                // at check time.
+                // rule also matches at any depth, so the deny path's current
+                // canonical target is resolved at check time through
+                // `live_source` for every literal relative rule.
                 let rooted_source = root.join(&expanded_pattern);
                 let rooted_lower =
                     lowercase(&path_match_string(&normalize_for_match(&rooted_source)));
-                if !contains_component {
-                    live_source = Some(rooted_source);
-                }
+                live_source = Some(rooted_source);
                 HardPatternKind::RelativePath {
                     contains_component,
                     component_sequence_lower,
@@ -2904,12 +2902,18 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
 
     #[cfg(unix)]
     #[test]
-    fn allowlist_prefix_matching_is_case_sensitive_on_unix() {
+    fn allowlist_prefix_matching_tracks_filesystem_case_sensitivity() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("src")).expect("src");
-        std::fs::create_dir_all(dir.path().join("SRC")).expect("SRC");
+        // Some Unix file systems (the macOS default) ignore case, so `SRC`
+        // already names the `src` directory there. Probe the temporary
+        // directory's file system instead of assuming one.
+        let case_sensitive = std::fs::metadata(dir.path().join("SRC")).is_err();
         std::fs::create_dir_all(dir.path().join("abs-src")).expect("abs-src");
-        std::fs::create_dir_all(dir.path().join("ABS-SRC")).expect("ABS-SRC");
+        if case_sensitive {
+            std::fs::create_dir_all(dir.path().join("SRC")).expect("SRC");
+            std::fs::create_dir_all(dir.path().join("ABS-SRC")).expect("ABS-SRC");
+        }
         let absolute = dir
             .path()
             .join("abs-src")
@@ -2926,14 +2930,25 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
         policy
             .authorize_path(dir.path().join("abs-src/main.rs"), Access::Write)
             .expect("absolute allowlisted path");
-        assert!(matches!(
-            policy.authorize_path(dir.path().join("SRC/main.rs"), Access::Write),
-            Err(ToolsError::PolicyDenied(_))
-        ));
-        assert!(matches!(
-            policy.authorize_path(dir.path().join("ABS-SRC/main.rs"), Access::Write),
-            Err(ToolsError::PolicyDenied(_))
-        ));
+        if case_sensitive {
+            assert!(matches!(
+                policy.authorize_path(dir.path().join("SRC/main.rs"), Access::Write),
+                Err(ToolsError::PolicyDenied(_))
+            ));
+            assert!(matches!(
+                policy.authorize_path(dir.path().join("ABS-SRC/main.rs"), Access::Write),
+                Err(ToolsError::PolicyDenied(_))
+            ));
+        } else {
+            // A case-insensitive file system resolves both spellings to the
+            // same directory, so the allowlist must treat them the same.
+            policy
+                .authorize_path(dir.path().join("SRC/main.rs"), Access::Write)
+                .expect("case-insensitive spelling reaches the same directory");
+            policy
+                .authorize_path(dir.path().join("ABS-SRC/main.rs"), Access::Write)
+                .expect("case-insensitive spelling reaches the same directory");
+        }
     }
 
     #[cfg(windows)]
@@ -3376,6 +3391,61 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
             fresh.authorize_path(dir.path().join("secrets/data/token.txt"), Access::Read),
             Err(ToolsError::PolicyDenied(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_component_hard_deny_holds_after_link_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("public/data")).expect("public");
+        std::fs::write(dir.path().join("public/data/token.txt"), "token").expect("token");
+        std::os::unix::fs::symlink(dir.path().join("public"), dir.path().join("secrets"))
+            .expect("secrets link");
+        std::fs::create_dir_all(dir.path().join("keys")).expect("keys");
+        std::fs::write(dir.path().join("keys/backup"), "victim").expect("backup");
+        // The built-in `id_rsa` shape: a bare name whose workspace instance
+        // is a symlink to another in-workspace path.
+        std::os::unix::fs::symlink(dir.path().join("keys/backup"), dir.path().join("id_rsa"))
+            .expect("id_rsa link");
+        let policy = Policy::new(dir.path())
+            .expect("policy")
+            .with_hard_deny("secrets");
+        assert!(matches!(
+            policy.authorize_path(dir.path().join("secrets/data/token.txt"), Access::Read),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+        assert!(
+            matches!(
+                policy.authorize_path(dir.path().join("public/data/token.txt"), Access::Read),
+                Err(ToolsError::PolicyDenied(_))
+            ),
+            "the current canonical target of a single-component deny stays denied while the link exists"
+        );
+        assert!(
+            matches!(
+                policy.authorize_path(dir.path().join("keys/backup"), Access::Read),
+                Err(ToolsError::PolicyDenied(_))
+            ),
+            "a single-component deny reaches through a symlink of the same name"
+        );
+
+        // Replace the link with a real directory while the policy stays alive.
+        std::fs::remove_file(dir.path().join("secrets")).expect("unlink");
+        std::fs::create_dir_all(dir.path().join("secrets/data")).expect("data");
+        std::fs::write(dir.path().join("secrets/data/token.txt"), "token").expect("token");
+        assert!(
+            matches!(
+                policy.authorize_path(dir.path().join("secrets/data/token.txt"), Access::Read),
+                Err(ToolsError::PolicyDenied(_))
+            ),
+            "the configured deny path must stay denied after the link is replaced"
+        );
+        assert!(
+            policy
+                .authorize_path(dir.path().join("public/data/token.txt"), Access::Read)
+                .is_ok(),
+            "the former link target is not a stale deny once the deny path is a real directory"
+        );
     }
 
     #[test]
