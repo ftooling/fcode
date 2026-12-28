@@ -899,3 +899,104 @@ test("hover surface cards preview real captures, keep video lazy, and honor redu
   expect(tracker.badResponses, "HTTP failures").toEqual([]);
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
+
+test("hero action buttons share rows on phones across four widths in EN and TR", async ({ page }) => {
+  const tracker = trackPage(page);
+  for (const width of [320, 360, 390, 430]) {
+    await page.setViewportSize({ width, height: 844 });
+    for (const locale of [{ key: "en", prefix: "" }, { key: "tr", prefix: "tr/" }]) {
+      const base = `${BASE}${locale.prefix}`;
+      await page.goto(base, { waitUntil: "networkidle" });
+      const label = `${locale.key} hero ${width}px`;
+      await expect(page.locator(".hero-actions .btn")).toHaveCount(3);
+
+      // The page must never scroll sideways at any phone width. The body-level
+      // check runs from 360px up: at 320px a pre-existing .header-controls
+      // overflow that is unrelated to the hero trips it, so only the
+      // document-level guarantee is asserted there.
+      const pageScroll = await page.evaluate(() => ({
+        document: document.documentElement.scrollWidth,
+        viewport: window.innerWidth,
+      }));
+      expect(pageScroll.document, `${label}: no horizontal page scroll`).toBeLessThanOrEqual(pageScroll.viewport);
+      if (width >= 360) {
+        await expectNoOverflow(page, label);
+      }
+
+      const metrics = await page.evaluate(() => {
+        const column = document.querySelector(".hero-inner");
+        const rect = column.getBoundingClientRect();
+        const style = getComputedStyle(column);
+        // The hero column is the content box of .hero-inner, inside its gutter padding.
+        const columnLeft = rect.left + Number.parseFloat(style.paddingLeft);
+        const columnRight = rect.right - Number.parseFloat(style.paddingRight);
+        const buttons = [...document.querySelectorAll(".hero-actions .btn")].map((button) => {
+          const box = button.getBoundingClientRect();
+          const buttonStyle = getComputedStyle(button);
+          return {
+            text: button.textContent.trim().replace(/\s+/g, " "),
+            x: box.x,
+            y: box.y,
+            right: box.right,
+            height: box.height,
+            fontSize: Number.parseFloat(buttonStyle.fontSize),
+            scrollWidth: button.scrollWidth,
+            clientWidth: button.clientWidth,
+            primary: button.classList.contains("btn-primary"),
+          };
+        });
+        return { columnLeft, columnRight, buttons };
+      });
+
+      expect(metrics.buttons[0].primary, `${label}: primary action comes first`).toBe(true);
+      for (const button of metrics.buttons) {
+        expect(button.height, `${label}: "${button.text}" height >= 44`).toBeGreaterThanOrEqual(44);
+        expect(button.fontSize, `${label}: "${button.text}" font size >= 14`).toBeGreaterThanOrEqual(14);
+        if (width >= 390) {
+          expect(button.fontSize, `${label}: "${button.text}" font size >= 15 from 390px`).toBeGreaterThanOrEqual(15);
+        }
+        expect(
+          button.scrollWidth,
+          `${label}: "${button.text}" label is not clipped`,
+        ).toBeLessThanOrEqual(button.clientWidth);
+      }
+
+      // Group the buttons into visual rows by their vertical position.
+      const rows = [];
+      for (const button of metrics.buttons) {
+        const row = rows.find((candidate) => Math.abs(candidate.y - button.y) <= 2);
+        if (row) row.buttons.push(button);
+        else rows.push({ y: button.y, buttons: [button] });
+      }
+
+      if (width < 360) {
+        // The narrowest phones keep the stacked layout.
+        expect(rows.length, `${label}: stacked actions stay within three rows`).toBeLessThanOrEqual(3);
+        continue;
+      }
+
+      expect(rows.length, `${label}: at most two rows from 360px`).toBeLessThanOrEqual(2);
+      expect(
+        rows[0].buttons.length,
+        `${label}: the two primary actions share the first row`,
+      ).toBeGreaterThanOrEqual(2);
+      for (const row of rows) {
+        const heights = row.buttons.map((button) => button.height);
+        expect(
+          Math.max(...heights) - Math.min(...heights),
+          `${label}: row buttons have equal height`,
+        ).toBeLessThanOrEqual(1);
+        const first = row.buttons[0];
+        const last = row.buttons[row.buttons.length - 1];
+        expect(Math.abs(first.x - metrics.columnLeft), `${label}: row starts at the column edge`).toBeLessThanOrEqual(1);
+        expect(Math.abs(last.right - metrics.columnRight), `${label}: row reaches the column edge`).toBeLessThanOrEqual(1);
+      }
+      if (rows.length === 2) {
+        expect(rows[1].buttons.length, `${label}: the last action owns the second row`).toBe(1);
+      }
+    }
+  }
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
+});
