@@ -10,6 +10,7 @@
 //! Windows launches the child inside a per-workspace AppContainer profile
 //! through the safe `fcode-winjob` FFI wrapper. Unsupported hosts fail closed.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::error::ToolsError;
@@ -23,6 +24,16 @@ pub enum SandboxKind {
     AppContainer,
     /// macOS Seatbelt.
     Seatbelt,
+}
+
+impl fmt::Display for SandboxKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SandboxKind::Landlock => write!(f, "Landlock"),
+            SandboxKind::AppContainer => write!(f, "AppContainer"),
+            SandboxKind::Seatbelt => write!(f, "Seatbelt"),
+        }
+    }
 }
 
 /// Sandbox policy.
