@@ -7,7 +7,23 @@
       "name": "fcode v1.0.10",
       "published_at": "2026-12-28T00:00:00Z",
       "url": "https://github.com/ftooling/fcode/releases/tag/v1.0.10",
-      "notes": "### UX & Parity\n\n* fix(desktop): keep a hidden console for the Windows daemon by @furkankoykiran in https://github.com/ftooling/fcode/pull/98\n* chore(release): prepare v1.0.10 by @furkankoykiran in https://github.com/ftooling/fcode/pull/105\n\n### Bug Fixes\n\n* fix(runtime): stop only the child's own process group by @furkankoykiran in https://github.com/ftooling/fcode/pull/103\n\n### Security & Hygiene\n\n* chore(repo): stop tracking local agent files by @furkankoykiran in https://github.com/ftooling/fcode/pull/102\n* ci: skip the macOS job for docs-only pull requests by @furkankoykiran in https://github.com/ftooling/fcode/pull/104\n\n### Documentation\n\n* docs(contributing): fix the local setup steps by @furkankoykiran in https://github.com/ftooling/fcode/pull/101\n* docs: add frequently asked questions by @zaiduuxd in https://github.com/ftooling/fcode/pull/88\n* docs: add SUPPORT.md by @zaiduuxd in https://github.com/ftooling/fcode/pull/93\n* docs(plugins): link the vertical pack guide from the docs index by @zaiduuxd in https://github.com/ftooling/fcode/pull/87\n\n### New Contributors\n\n* @zaiduuxd made their first contribution in https://github.com/ftooling/fcode/pull/88\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.9...v1.0.10"
+      "notes": "> **Important for Linux users on Ubuntu 24.04:** fcode 1.0.5 to 1.0.9 could end other processes of the same user when an MCP server was closed or a plugin command timed out, because procps 4.0.4 misreads the external `kill -KILL -<pid>` form. Please update to 1.0.10.\n\n### UX & Parity\n\n* fix(desktop): keep a hidden console for the Windows daemon by @furkankoykiran in https://github.com/ftooling/fcode/pull/98\n* chore(release): prepare v1.0.10 by @furkankoykiran in https://github.com/ftooling/fcode/pull/105\n\n### Bug Fixes\n\n* fix(runtime): stop only the child's own process group by @furkankoykiran in https://github.com/ftooling/fcode/pull/103\n\n### Security & Hygiene\n\n* chore(repo): stop tracking local agent files by @furkankoykiran in https://github.com/ftooling/fcode/pull/102\n* ci: skip the macOS job for docs-only pull requests by @furkankoykiran in https://github.com/ftooling/fcode/pull/104\n\n### Documentation\n\n* docs(contributing): fix the local setup steps by @furkankoykiran in https://github.com/ftooling/fcode/pull/101\n* docs: add frequently asked questions by @zaiduuxd in https://github.com/ftooling/fcode/pull/88\n* docs: add SUPPORT.md by @zaiduuxd in https://github.com/ftooling/fcode/pull/93\n* docs(plugins): link the vertical pack guide from the docs index by @zaiduuxd in https://github.com/ftooling/fcode/pull/87\n\n### New Contributors\n\n* @zaiduuxd made their first contribution in https://github.com/ftooling/fcode/pull/88\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.9...v1.0.10"
+    },
+    {
+      "tag": "v1.0.9",
+      "version": "1.0.9",
+      "name": "fcode v1.0.9",
+      "published_at": "2026-12-26T14:19:56Z",
+      "url": "https://github.com/ftooling/fcode/releases/tag/v1.0.9",
+      "notes": "### UX & Parity\n\n* chore(release): prepare v1.0.9 release candidate by @furkankoykiran in https://github.com/ftooling/fcode/pull/85\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.8...v1.0.9"
+    },
+    {
+      "tag": "v1.0.7",
+      "version": "1.0.7",
+      "name": "fcode v1.0.7",
+      "published_at": "2026-12-26T01:23:20Z",
+      "url": "https://github.com/ftooling/fcode/releases/tag/v1.0.7",
+      "notes": "### New Features\n\n* feat(v1.0.6): unify web system, refresh benchmarks and visuals, consolidate deps by @furkankoykiran in https://github.com/ftooling/fcode/pull/52\n* feat(v1.0.7): provider crash fixes, profiles, VS Code-grade updater, multi-window, and contextual issue reporting by @furkankoykiran in https://github.com/ftooling/fcode/pull/53\n* feat(v1.0.7): macOS Seatbelt + Windows AppContainer sandboxes and CI/release speedups by @furkankoykiran in https://github.com/ftooling/fcode/pull/56\n* feat(v1.0.7): bilingual EN/TR docs site, hover surface cards, ecosystem strip, and SEO by @furkankoykiran in https://github.com/ftooling/fcode/pull/57\n* feat(website): Phase 3.5B redesign parity, TR copy, and rc.2 TUI media by @furkankoykiran in https://github.com/ftooling/fcode/pull/59\n* feat(v1.0.7): Phase 4 desktop fixes and native black-box eval suite by @furkankoykiran in https://github.com/ftooling/fcode/pull/68\n\n### UX & Parity\n\n* fix(v1.0.7-rc.2): harden installers, strict local probing, TUI visuals, and deps by @furkankoykiran in https://github.com/ftooling/fcode/pull/58\n* fix: issue #69 hardening pass by @furkankoykiran in https://github.com/ftooling/fcode/pull/72\n* chore(release): prepare v1.0.7 stable release by @furkankoykiran in https://github.com/ftooling/fcode/pull/76\n\n### Bug Fixes\n\n* fix(website): widen hero-install container to 880px for TR copy button by @furkankoykiran in https://github.com/ftooling/fcode/pull/71\n\n### Security & Hygiene\n\n* chore(ci): avoid cancelling in-progress CI runs on main by @furkankoykiran in https://github.com/ftooling/fcode/pull/75\n\n### Documentation\n\n* docs(website): align GEO robots.txt, llms.txt, and EN/TR sandbox parity by @furkankoykiran in https://github.com/ftooling/fcode/pull/74\n\n### Other Changes\n\n* chore: add CodeRabbit config inheriting from ftooling/coderabbit by @furkankoykiran in https://github.com/ftooling/fcode/pull/70\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.6...v1.0.7"
     },
     {
       "tag": "v1.0.6",
@@ -48,6 +64,22 @@
       "published_at": "2026-12-20T00:00:00Z",
       "url": "https://github.com/ftooling/fcode/releases/tag/v1.0.2",
       "notes": "<!-- Release notes generated using configuration in .github/release.yml at v1.0.2 -->\n\n## What's Changed\n### Other Changes\n* feat: v1.0.2 polish (session titles, models, MCP/raw config, plugins/skills, benchmarks, website E2E) by @furkankoykiran in https://github.com/ftooling/fcode/pull/17\n\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.1...v1.0.2"
+    },
+    {
+      "tag": "v1.0.1",
+      "version": "1.0.1",
+      "name": "fcode v1.0.1",
+      "published_at": "2026-12-19T00:43:52Z",
+      "url": "https://github.com/ftooling/fcode/releases/tag/v1.0.1",
+      "notes": "### Bug Fixes\n\n* fix: install hyperfine in reproducible benchmarks workflow by @furkankoykiran in https://github.com/ftooling/fcode/pull/9\n* fix: pin standalone opencode release binaries for benchmarks by @furkankoykiran in https://github.com/ftooling/fcode/pull/11\n* fix(bench): resolve relative BinDir before Push-Location on Windows by @furkankoykiran in https://github.com/ftooling/fcode/pull/12\n* fix(bench): measure Windows startup with System.Diagnostics.Process by @furkankoykiran in https://github.com/ftooling/fcode/pull/15\n\n### Documentation\n\n* v1.0.1 benchmark evidence: refresh neutral CI results and docs by @furkankoykiran in https://github.com/ftooling/fcode/pull/16\n\n### Other Changes\n\n* chore: dual-OS GitHub Actions benchmarks and ADR host scrub by @furkankoykiran in https://github.com/ftooling/fcode/pull/10\n* Release v1.0.1: hardening, Desktop/TUI parity and neutral CI evidence by @furkankoykiran in https://github.com/ftooling/fcode/pull/13\n* v1.0.1 evidence: CI visuals and BOM-safe benchmark merge by @furkankoykiran in https://github.com/ftooling/fcode/pull/14\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.0...v1.0.1"
+    },
+    {
+      "tag": "v1.0.0",
+      "version": "1.0.0",
+      "name": "fcode v1.0.0",
+      "published_at": "2026-12-18T00:37:17Z",
+      "url": "https://github.com/ftooling/fcode/releases/tag/v1.0.0",
+      "notes": "# fcode v1.0.0\nFirst public release of `fcode`, a native Rust coding-agent harness with a loopback daemon (`fcode-daemon`), inline Ratatui terminal UI (`fcode-tui`), Tauri v2 desktop workspace (`fcode-desktop`), MCP/ACP bridge (`fcode-mcp`), hybrid SQLite FTS5/vector memory, and `/swarm` multi-agent orchestration.\n```sh\nsha256sum -c SHA256SUMS.txt --ignore-missing\n```\n\n### New Features\n\n- **Fast native core**: `3.39 ms` warm CLI version check, `4.12 MB` RSS, `0.77 ms` median in-process MCP dispatch, `4,085 edits/s` `LINE#HASH` edits, and zero-config first launch with 6 built-in credential-free MCP presets.\n- **Desktop & TUI parity**: centralized UI primitives (`FloatingSurface`, `SearchablePicker`, `ModalStack`, persistent `AppShell`), 9 synchronized themes, EN/TR UI localization, Turkish Q `AltGr+,` support, multi-repo Git detection, WSL/SSH remote discovery, and strict-CSP Artifacts live preview.\n- **Full provider catalog & MCP**: searchable provider catalog supporting OpenAI/Anthropic/Gemini/local endpoints, Remote MCP (Streamable HTTP/SSE + OAuth/Bearer headers), 1-click Raw Config editing, and PII-masked config import.\n- **Verified downloads**: verify any archive or installer against `SHA256SUMS.txt`:\n- Documentation: https://ftooling.dev/fcode/\n- Organization: https://ftooling.dev"
     }
   ]
 }
