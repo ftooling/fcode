@@ -10,7 +10,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 - **Important for Linux users on Ubuntu 24.04:** fcode 1.0.5 to 1.0.9 could end other processes of the same user when an MCP server was closed or a plugin command timed out, because procps 4.0.4 misreads the external `kill -KILL -<pid>` form. Please update. Process-group teardown now uses the kernel `kill` syscall through one shared `fcode-winjob::kill_process_group` helper that refuses pid 0 and 1, so MCP client close/drop and plugin command timeouts signal only the child's own process group; timeout teardown no longer signals a process group after the child was reaped.
 - Desktop on Windows: the daemon keeps a hidden console so its console children (`git`, `wsl.exe`, `ssh`) no longer open visible windows (#94, #98).
-- Documentation: added FAQ (#88) and SUPPORT.md (#93), added a docs index linking the vertical pack guide (#87) by @zaiduuxd in https://github.com/ftooling/fcode/pull/87, and corrected the local setup steps in CONTRIBUTING.md (#101).
+- Documentation: added FAQ (#88), SUPPORT.md (#93), and a docs index linking the vertical pack guide (#87), all by @zaiduuxd; corrected the local setup steps in CONTRIBUTING.md (#101).
 
 **Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.9...v1.0.10
 

@@ -87,7 +87,7 @@ export const SHOWCASE_COPY: Record<Locale, ShowcaseCopy> = {
         title: 'fcode / cli + journal',
         meta: 'CLI / TUI / Desktop',
         summary:
-          'One event-sourced daemon behind the CLI, Ratatui TUI, and Tauri v2 desktop app. v1.0.10 adds daemon hardening, SSRF-safe redirects, EN/TR polish, fcode attach, and system tray panels, session notes, detached turns, and MCP bridge session cwd.',
+          'One event-sourced daemon behind the CLI, Ratatui TUI, and Tauri v2 desktop app. It includes daemon hardening, SSRF-safe redirects, EN/TR polish, fcode attach, and system tray panels, session notes, detached turns, and MCP bridge session cwd.',
         steps: [
           {
             command: 'fcode --version',
@@ -277,7 +277,7 @@ export const SHOWCASE_COPY: Record<Locale, ShowcaseCopy> = {
         title: 'fcode / cli + günlük',
         meta: 'CLI / TUI / Masaüstü',
         summary:
-          'CLI, Ratatui TUI ve Tauri v2 masaüstü uygulamasının arkasında tek olay kaynaklı daemon. v1.0.10; daemon sertleştirme, SSRF korumalı yönlendirme, EN/TR düzeltmeleri, fcode attach ve sistem tepsisi panelleri, oturum notları, arka plan turları ve MCP köprü oturumu çalışma dizini (cwd) ekler.',
+          'CLI, Ratatui TUI ve Tauri v2 masaüstü uygulamasının arkasında tek olay kaynaklı daemon. Şunları içerir: daemon sertleştirme, SSRF korumalı yönlendirme, EN/TR düzeltmeleri, fcode attach ve sistem tepsisi panelleri, oturum notları, arka plan turları ve MCP köprü oturumu çalışma dizini (cwd).',
         steps: [
           {
             command: 'fcode --version',

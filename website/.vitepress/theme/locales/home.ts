@@ -165,9 +165,9 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       },
     ],
     release: {
-      kicker: '03 / SHIPPED IN v1.0.10',
+      kicker: '03 / SHIPPED IN v1.0.6',
       title: 'Vertical substrate, notes, detached turns, locks.',
-      lead: 'Every item below is implemented and tested in the v1.0.10 tree. Historical release notes stay in the changelog and releases feed.',
+      lead: 'Every item below is implemented and tested in the v1.0.6 tree. Historical release notes stay in the changelog and releases feed.',
     },
     releaseItems: [
       {
@@ -349,9 +349,9 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       },
     ],
     release: {
-      kicker: '03 / v1.0.10 İLE GELENLER',
+      kicker: '03 / v1.0.6 İLE GELENLER',
       title: 'Dikey altyapı, notlar, arka plan turları, kilitler.',
-      lead: 'Aşağıdaki her madde v1.0.10 ağacında uygulanmış ve test edilmiştir. Geçmiş sürüm notları değişiklik günlüğünde ve sürüm akışında kalır.',
+      lead: 'Aşağıdaki her madde v1.0.6 ağacında uygulanmış ve test edilmiştir. Geçmiş sürüm notları değişiklik günlüğünde ve sürüm akışında kalır.',
     },
     releaseItems: [
       {

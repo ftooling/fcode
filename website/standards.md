@@ -53,7 +53,7 @@ What the server exposes:
 - The stdio transport writes protocol frames only: no log noise on stdout.
 
 ::: warning Server and validated client
-v1.0.10 ships the MCP **server** over stdio and a real external MCP **client**
+fcode ships the MCP **server** over stdio and a real external MCP **client**
 with stdio, Streamable HTTP, and SSE transports. Sessions connect static
 `mcp.json` servers plus host-injected per-session `mcp_servers`; tools are
 namespaced `mcp__<server>__<tool>`. Stdio servers require `trust_mcp=true` or
