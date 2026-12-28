@@ -131,7 +131,7 @@ onBeforeUnmount(() => {
               <a class="mono-tag hero-version" href="https://github.com/ftooling/fcode/releases/tag/v1.0.10" target="_blank" rel="noopener noreferrer">
                 v1.0.10<span class="sr-only"> {{ copy.hero.releaseNotes }} ({{ copy.hero.externalNewTab }})</span>
               </a>
-              <span class="hero-release-date">2026-12-23</span>
+              <span class="hero-release-date">2026-12-28</span>
             </div>
             <a class="hero-release-meta hero-release-pre" :href="copy.hero.prereleaseHref" target="_blank" rel="noopener noreferrer">
               <span class="status-pill">{{ copy.hero.prereleaseLabel }}</span>
