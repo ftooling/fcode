@@ -207,7 +207,7 @@ test("openSseStream uses the typed Tauri channel bridge inside the desktop shell
   }
 });
 
-function createActionsHarness() {
+function createActionsHarness(apiPost = async () => ({})) {
   const previousLocalStorage = globalThis.localStorage;
   globalThis.localStorage = createStorage();
   let store;
@@ -271,7 +271,7 @@ function createActionsHarness() {
   const stubs = {
     "../api/client": {
       apiGet: async () => ({ events: [] }),
-      apiPost: async () => ({}),
+      apiPost,
       apiDelete: async () => ({}),
       describeError: (error) => ({
         message: String(error?.message ?? error),
@@ -438,6 +438,179 @@ test("deltas from other sessions are ignored and reattaching closes the stream",
 
     harness.actions.attachSessionStream("s1");
     assert.equal(harness.closes(), 1);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("tauri bridge reconnects after end-of-stream and dispose stops reconnecting", async () => {
+  const started = [];
+  const stopped = [];
+  let release = null;
+  class FakeChannel {
+    constructor() {
+      this.onmessage = () => {};
+    }
+  }
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    __TAURI_INTERNALS__: {},
+    location: { search: "" },
+  };
+  try {
+    const client = loadTsModule("src/api/client.ts", {
+      "../bindings": {
+        commands: {
+          daemonStream: (path, streamId) => {
+            started.push(streamId);
+            return new Promise((resolve) => {
+              release = () => resolve({ status: "ok", data: null });
+            });
+          },
+          daemonStreamStop: (streamId) => {
+            stopped.push(streamId);
+            return Promise.resolve({ status: "ok", data: null });
+          },
+        },
+      },
+      "@tauri-apps/api/core": { Channel: FakeChannel },
+    });
+    const close = client.openSseStream("/api/v1/sessions/s1/stream", () => {});
+    assert.equal(started.length, 1, "one stream opens immediately");
+
+    // The daemon closing the upstream connection must NOT end live updates:
+    // the bridge reconnects with a fresh stream id.
+    release();
+    await delay(400);
+    assert.equal(started.length, 2, "end-of-stream triggers a reconnect");
+    assert.notEqual(started[1], started[0], "reconnect uses a fresh stream id");
+
+    // Disposing must cancel the pending stream AND stop all retries.
+    close();
+    assert.deepEqual(stopped, [started[1]]);
+    release();
+    await delay(600);
+    assert.equal(started.length, 2, "no retry runs after dispose");
+  } finally {
+    globalThis.window = previousWindow;
+  }
+});
+
+test("a delta from an already-finalized turn cannot append text after the durable message", async () => {
+  const harness = createActionsHarness();
+  try {
+    harness.actions.attachSessionStream("s1");
+    harness.emit({ session_id: "s1", turn_id: "t1", text: "Hello", reasoning: null });
+    await delay(70);
+    harness.emit({
+      seq: 1,
+      session_id: "s1",
+      kind: { type: "assistant_message", data: { turn_id: "t1", text: "Hello" } },
+    });
+    assert.equal(harness.state.messages[0].text, "Hello");
+
+    // The SSE connection is independent of the durable journal: a delta that
+    // raced ahead (or a stale replay) for the settled turn must be dropped.
+    harness.emit({ session_id: "s1", turn_id: "t1", text: " STALE", reasoning: null });
+    await delay(70);
+    assert.equal(harness.state.messages.length, 1);
+    assert.equal(harness.state.messages[0].text, "Hello", "finalized turn rejects deltas");
+
+    // A new turn still streams normally.
+    harness.emit({ session_id: "s1", turn_id: "t2", text: "Next answer", reasoning: null });
+    await delay(70);
+    assert.equal(harness.state.messages.length, 2);
+    assert.equal(harness.state.messages[1].text, "Next answer");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a durable message from another turn never overwrites the streaming bubble", async () => {
+  const harness = createActionsHarness();
+  try {
+    harness.actions.attachSessionStream("s1");
+    harness.emit({ session_id: "s1", turn_id: "t2", text: "Streaming live", reasoning: null });
+    await delay(70);
+    assert.equal(harness.state.messages[0].text, "Streaming live");
+
+    harness.emit({
+      seq: 1,
+      session_id: "s1",
+      kind: { type: "assistant_message", data: { turn_id: "t1", text: "Other turn answer" } },
+    });
+    await delay(70);
+    const live = harness.state.messages.find((message) => message.text === "Streaming live");
+    assert.ok(live, "the provisional bubble of the live turn must survive");
+    const other = harness.state.messages.find((message) => message.text === "Other turn answer");
+    assert.ok(other, "the durable message of the other turn is present");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a provisional bubble with tool rows keeps its tools when the turn is cancelled", async () => {
+  const harness = createActionsHarness();
+  try {
+    harness.actions.attachSessionStream("s1");
+    // Tool rows were produced by applied journal events whose seq numbers are
+    // already consumed; polling will never redeliver them, so the bubble may
+    // not be popped wholesale.
+    harness.state.messages = [
+      {
+        role: "assistant",
+        text: "partial answer",
+        tools: [{ callId: "c1", tool: "read_file", ok: true, output: "data" }],
+        streaming: true,
+      },
+    ];
+    harness.emit({
+      seq: 1,
+      session_id: "s1",
+      kind: { type: "turn_cancelled", data: { turn_id: "t1", reason: "user" } },
+    });
+    await delay(70);
+    assert.equal(harness.state.messages.length, 2, "bubble kept, cancellation note appended");
+    const message = harness.state.messages[0];
+    assert.equal(message.role, "assistant");
+    assert.equal(message.tools.length, 1, "tool rows survive the cancel");
+    assert.equal(message.tools[0].tool, "read_file");
+    assert.equal(message.text, "", "unproven provisional text is dropped");
+    assert.equal(message.streaming, undefined, "the bubble is no longer streaming");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a cancel resolving after a session switch cannot clear the new session stream", async () => {
+  let releaseCancel = null;
+  const harness = createActionsHarness(
+    () =>
+      new Promise((resolve) => {
+        releaseCancel = resolve;
+      }),
+  );
+  try {
+    harness.actions.attachSessionStream("s1");
+    const stopPromise = harness.actions.stopTurn();
+
+    // Switch sessions while the cancel HTTP call is still in flight.
+    harness.state.session = "s2";
+    harness.state.selectionEpoch += 1;
+    harness.store.clearStreamingDeltas();
+    harness.state.messages = [
+      { role: "assistant", text: "new session answer", tools: [], streaming: true },
+    ];
+
+    releaseCancel?.({});
+    await stopPromise;
+    await delay(50);
+    assert.equal(
+      harness.state.messages.length,
+      1,
+      "the late cancel must not clear the newly selected session's bubble",
+    );
+    assert.equal(harness.state.messages[0].text, "new session answer");
   } finally {
     harness.cleanup();
   }

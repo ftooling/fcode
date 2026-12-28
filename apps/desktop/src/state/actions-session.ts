@@ -24,7 +24,9 @@ import {
   clearStreamingDeltas,
   dequeuePrompt,
   enqueuePrompt,
+  finalizeStreamTurn,
   flushStreamingDeltas as flushStoreStreamingDeltas,
+  provisionalStreamingTurn,
   queueAssistantDelta,
   removeQueuedPrompt,
   setBaseModel,
@@ -73,13 +75,35 @@ export function invalidateActiveRepoConfirmations(): void {
 /** Images captured for the in-flight prompt; attached to the matching user event. */
 let pendingUserImages: MessageImageView[] = [];
 let pendingUserPromptText = "";
+/**
+ * Ends the turn the provisional bubble is streaming. The durable event either
+ * names its own turn or, for an error, ends exactly the turn in flight.
+ */
+function closeProvisionalTurn(data?: Json): void {
+  const namedTurn = String(data?.turn_id ?? "");
+  if (namedTurn) finalizeStreamTurn(namedTurn);
+  const streamedTurn = provisionalStreamingTurn();
+  if (streamedTurn) finalizeStreamTurn(streamedTurn);
+}
+
+/**
+ * Drops the provisional streaming bubble and its buffered deltas.
+ *
+ * A bubble that already carries tool rows keeps them: those rows came from
+ * applied journal events whose sequence numbers are consumed, so polling will
+ * never deliver them again. Only the unproven provisional content is removed.
+ */
 function clearProvisionalStreaming(removeMessage: boolean): void {
   clearStreamingDeltas();
   const last = state.messages.at(-1);
-  if (last?.streaming) {
-    if (removeMessage) state.messages.pop();
-    else delete last.streaming;
+  if (!last?.streaming) return;
+  if (removeMessage && last.tools.length === 0) {
+    state.messages.pop();
+    return;
   }
+  last.text = "";
+  delete last.reasoning;
+  delete last.streaming;
 }
 
 /** Flush buffered assistant deltas into the provisional assistant message. */
@@ -89,10 +113,12 @@ export function flushStreamingDeltas(): void {
 
 /** Buffer one live assistant delta for the active session. */
 export function applyStreamDelta(payload: Json): void {
+  const reasoning = payload?.reasoning;
   queueAssistantDelta(
     String(payload?.session_id ?? ""),
     String(payload?.text ?? ""),
-    String(payload?.reasoning ?? ""),
+    typeof reasoning === "string" ? reasoning : "",
+    String(payload?.turn_id ?? ""),
   );
 }
 
@@ -182,7 +208,13 @@ export function applyEvents(incoming: Json[]): void {
         break;
       }
       case "assistant_message": {
+        // The provisional bubble may only be replaced by the durable message of
+        // the turn it streams; a message for another turn never overwrites it.
+        const provisionalTurn = provisionalStreamingTurn();
+        const turnId = String(data.turn_id ?? "");
+        const sameTurn = !turnId || !provisionalTurn || provisionalTurn === turnId;
         clearStreamingDeltas();
+        if (turnId) finalizeStreamTurn(turnId);
         const usage = data.usage
           ? `${data.usage.input_tokens ?? 0} in · ${data.usage.output_tokens ?? 0} out`
           : undefined;
@@ -195,7 +227,10 @@ export function applyEvents(incoming: Json[]): void {
           usage,
         };
         const last = state.messages.at(-1);
-        if (last?.role === "assistant" && (last.text === "" || last.streaming)) {
+        if (
+          last?.role === "assistant" &&
+          (last.text === "" || (last.streaming && sameTurn))
+        ) {
           Object.assign(last, message, { tools: last.tools });
           delete last.streaming;
         } else {
@@ -251,6 +286,7 @@ export function applyEvents(incoming: Json[]): void {
         pushSystemNote(`branched from ${formatId(data.parent)}`);
         break;
       case "turn_cancelled":
+        closeProvisionalTurn(data);
         clearProvisionalStreaming(true);
         markPendingToolsSettled("cancelled");
         state.sessionStatus = "idle";
@@ -261,6 +297,7 @@ export function applyEvents(incoming: Json[]): void {
         });
         break;
       case "turn_paused":
+        closeProvisionalTurn(data);
         clearProvisionalStreaming(false);
         markPendingToolsSettled("paused at step limit");
         state.sessionStatus = "idle";
@@ -273,6 +310,9 @@ export function applyEvents(incoming: Json[]): void {
         });
         break;
       case "error": {
+        // An error carries no turn id, so the turn being streamed is the one
+        // this error ended. Closing it stops a straggler delta reopening text.
+        closeProvisionalTurn();
         clearProvisionalStreaming(true);
         markPendingToolsSettled("failed before completion");
         const error = data.error ?? {};
@@ -312,6 +352,7 @@ export function applyEvents(incoming: Json[]): void {
         }
         break;
       case "session_ended":
+        closeProvisionalTurn();
         clearProvisionalStreaming(false);
         state.sessionStatus = "ended";
         break;
@@ -1449,10 +1490,17 @@ export async function startSwarm(goal: string): Promise<void> {
 
 async function requestTurnCancel(): Promise<void> {
   if (!state.session) return;
+  // Capture the selection before awaiting: if the user switches sessions while
+  // the cancel is in flight, clearing and rendering would wipe the newly
+  // selected session's provisional stream instead of the one being stopped.
+  const session = state.session;
+  const epoch = state.selectionEpoch;
   try {
-    await apiPost(`/api/v1/sessions/${state.session}/cancel`, {});
-    clearProvisionalStreaming(true);
-    hooks.renderChat();
+    await apiPost(`/api/v1/sessions/${session}/cancel`, {});
+    if (state.session === session && state.selectionEpoch === epoch) {
+      clearProvisionalStreaming(true);
+      hooks.renderChat();
+    }
     hooks.toast("stop requested");
   } catch (error) {
     hooks.toast(`stop failed: ${String(error)}`);

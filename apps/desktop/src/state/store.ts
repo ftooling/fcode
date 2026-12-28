@@ -342,14 +342,47 @@ export const STREAM_RENDER_DELAY_MS = 50;
 
 interface StreamingDeltaBuffer {
   sessionId: string;
+  turnId: string;
   text: string;
   reasoning: string;
 }
 
 let streamingDeltaBuffer: StreamingDeltaBuffer | null = null;
+/** Turn the provisional assistant bubble is streaming, or null when unknown. */
+let provisionalTurnId: string | null = null;
+/** Recent turns whose durable terminal event was applied, oldest first. */
+const finalizedTurnIds: string[] = [];
+const finalizedTurns = new Set<string>();
+const FINALIZED_TURN_MEMORY = 64;
 let streamingRenderTimer: ReturnType<typeof setTimeout> | null = null;
 let streamingRenderFrame: number | null = null;
 let streamingRenderCallback: (() => void) | null = null;
+
+/**
+ * Remembers that `turnId` finished durably. Deltas that only that turn can name
+ * are stale afterwards: their text is already inside the durable message, so
+ * accepting them would append text the transcript already shows.
+ */
+export function finalizeStreamTurn(turnId: string): void {
+  if (!turnId || finalizedTurns.has(turnId)) return;
+  if (finalizedTurnIds.length >= FINALIZED_TURN_MEMORY) {
+    const evicted = finalizedTurnIds.shift();
+    if (evicted) finalizedTurns.delete(evicted);
+  }
+  finalizedTurnIds.push(turnId);
+  finalizedTurns.add(turnId);
+  if (provisionalTurnId === turnId) provisionalTurnId = null;
+}
+
+/** Whether `turnId` already reached a durable terminal event. */
+export function isFinalizedTurn(turnId: string): boolean {
+  return Boolean(turnId) && finalizedTurns.has(turnId);
+}
+
+/** Turn the provisional assistant bubble belongs to, when known. */
+export function provisionalStreamingTurn(): string | null {
+  return provisionalTurnId;
+}
 
 /** Register the DOM render callback used after coalesced delta flushes. */
 export function setStreamingRenderCallback(callback: (() => void) | null): void {
@@ -372,6 +405,7 @@ export function cancelStreamingRender(): void {
 export function clearStreamingDeltas(): void {
   cancelStreamingRender();
   streamingDeltaBuffer = null;
+  provisionalTurnId = null;
 }
 
 /** Apply buffered deltas to the provisional assistant message and render once. */
@@ -381,13 +415,17 @@ export function flushStreamingDeltas(): void {
   streamingDeltaBuffer = null;
   if (!buffer || state.session !== buffer.sessionId) return;
   if (!buffer.text && !buffer.reasoning) return;
+  const turnId = buffer.turnId || null;
   const last = state.messages.at(-1);
   let target: MessageView;
-  if (last?.role === "assistant" && last.streaming) {
+  // Only the bubble that is streaming this very turn may be extended, so two
+  // turns can never share one provisional message.
+  if (last?.role === "assistant" && last.streaming && provisionalTurnId === turnId) {
     target = last;
   } else {
     target = { role: "assistant", text: "", tools: [], streaming: true };
     state.messages.push(target);
+    provisionalTurnId = turnId;
   }
   target.text += buffer.text;
   if (buffer.reasoning) {
@@ -412,11 +450,22 @@ function scheduleStreamingFlush(): void {
 }
 
 /** Buffer one live assistant delta for the active session. */
-export function queueAssistantDelta(sessionId: string, text: string, reasoning = ""): void {
+export function queueAssistantDelta(
+  sessionId: string,
+  text: string,
+  reasoning = "",
+  turnId = "",
+): void {
   if (!sessionId || state.session !== sessionId) return;
   if (!text && !reasoning) return;
-  if (!streamingDeltaBuffer || streamingDeltaBuffer.sessionId !== sessionId) {
-    streamingDeltaBuffer = { sessionId, text: "", reasoning: "" };
+  if (isFinalizedTurn(turnId)) return;
+  if (streamingDeltaBuffer?.sessionId === sessionId && streamingDeltaBuffer.turnId === turnId) {
+    // Same run: keep coalescing.
+  } else {
+    // A different turn starts: settle the previous run first so its text is
+    // never merged into the new turn's bubble.
+    if (streamingDeltaBuffer) flushStreamingDeltas();
+    streamingDeltaBuffer = { sessionId, turnId, text: "", reasoning: "" };
   }
   streamingDeltaBuffer.text += text;
   streamingDeltaBuffer.reasoning += reasoning;

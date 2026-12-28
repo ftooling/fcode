@@ -181,3 +181,66 @@ test("timer fallback also coalesces a delta burst into one render", async () => 
     installGlobal("requestAnimationFrame", previousRaf);
   }
 });
+
+test("deltas of different turns never merge into one provisional bubble", () => {
+  const frames = [];
+  const previousRaf = globalThis.requestAnimationFrame;
+  const previousCancel = globalThis.cancelAnimationFrame;
+  installGlobal("requestAnimationFrame", (callback) => {
+    frames.push(callback);
+    return frames.length;
+  });
+  installGlobal("cancelAnimationFrame", () => {});
+  try {
+    store.state.session = "session-turns";
+    store.state.messages = [];
+    store.clearStreamingDeltas();
+    store.setStreamingRenderCallback(() => {});
+
+    store.queueAssistantDelta("session-turns", "First answer", "", "turn-a");
+    while (frames.length > 0) frames.shift()(0);
+    store.queueAssistantDelta("session-turns", "Second answer", "", "turn-b");
+    while (frames.length > 0) frames.shift()(0);
+
+    assert.equal(store.state.messages.length, 2, "each turn gets its own bubble");
+    assert.equal(store.state.messages[0].text, "First answer");
+    assert.equal(store.state.messages[1].text, "Second answer");
+  } finally {
+    store.setStreamingRenderCallback(null);
+    store.clearStreamingDeltas();
+    installGlobal("requestAnimationFrame", previousRaf);
+    installGlobal("cancelAnimationFrame", previousCancel);
+  }
+});
+
+test("a delta for a finalized turn is rejected at the buffer", () => {
+  const frames = [];
+  const previousRaf = globalThis.requestAnimationFrame;
+  installGlobal("requestAnimationFrame", (callback) => {
+    frames.push(callback);
+    return frames.length;
+  });
+  installGlobal("cancelAnimationFrame", () => {});
+  try {
+    store.state.session = "session-final";
+    store.state.messages = [];
+    store.clearStreamingDeltas();
+    store.setStreamingRenderCallback(() => {});
+
+    store.finalizeStreamTurn("turn-done");
+    assert.equal(store.isFinalizedTurn("turn-done"), true);
+    store.queueAssistantDelta("session-final", "stale text", "", "turn-done");
+    while (frames.length > 0) frames.shift()(0);
+    assert.equal(store.state.messages.length, 0, "stale-turn delta must not create a bubble");
+
+    store.queueAssistantDelta("session-final", "live text", "", "turn-new");
+    while (frames.length > 0) frames.shift()(0);
+    assert.equal(store.state.messages.length, 1);
+    assert.equal(store.state.messages[0].text, "live text");
+  } finally {
+    store.setStreamingRenderCallback(null);
+    store.clearStreamingDeltas();
+    installGlobal("requestAnimationFrame", previousRaf);
+    installGlobal("cancelAnimationFrame", (callback) => callback);
+  }
+});

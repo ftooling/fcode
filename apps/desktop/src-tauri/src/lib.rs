@@ -76,6 +76,51 @@ fn daemon_url() -> String {
 #[derive(Debug, Clone, serde::Serialize, Deserialize, Type, tauri_specta::Event)]
 struct PtyOutput(String);
 
+/// Registration state for daemon SSE bridge streams.
+///
+/// A single lock covers both the pending-stop set and the live registrations, so
+/// a stop can never slip between "was this already stopped?" and "register the
+/// new stream" and leave a stream running after its client was disposed.
+#[derive(Default)]
+struct StreamRegistry {
+    active: HashMap<String, Arc<AtomicBool>>,
+    stopped: HashSet<String>,
+}
+
+/// Stop requests remembered for streams that have not registered yet.
+const PENDING_STOP_LIMIT: usize = 64;
+
+impl StreamRegistry {
+    /// Registers `stream_id` and returns its cancellation flag. `None` means a
+    /// stop already arrived, so the stream must not start at all.
+    fn register(&mut self, stream_id: &str) -> Option<Arc<AtomicBool>> {
+        if self.stopped.remove(stream_id) {
+            return None;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.active
+            .insert(stream_id.to_string(), Arc::clone(&cancelled));
+        Some(cancelled)
+    }
+
+    /// Signals a live stream, or remembers the stop until it registers.
+    fn stop(&mut self, stream_id: &str) {
+        match self.active.remove(stream_id) {
+            Some(cancelled) => cancelled.store(true, Ordering::Relaxed),
+            None => {
+                if self.stopped.len() < PENDING_STOP_LIMIT {
+                    self.stopped.insert(stream_id.to_string());
+                }
+            }
+        }
+    }
+
+    /// Drops the registration of a stream that ended on its own.
+    fn finish(&mut self, stream_id: &str) {
+        self.active.remove(stream_id);
+    }
+}
+
 /// One named SSE frame forwarded from the daemon session stream.
 #[derive(Debug, Clone, serde::Serialize, Type)]
 struct DaemonStreamEvent {
@@ -141,10 +186,8 @@ struct DesktopState {
     workspace: Mutex<PathBuf>,
     /// Per-window launch route (`cwd` / `session`) consumed by a new window.
     window_routes: Mutex<HashMap<String, String>>,
-    /// Cancellation flags for active daemon SSE bridge streams.
-    streams: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    /// Stop requests that arrived before their stream registered.
-    stopped_streams: Mutex<HashSet<String>>,
+    /// Daemon SSE bridge streams plus stops that outran their registration.
+    streams: Mutex<StreamRegistry>,
     next_window_id: AtomicU64,
 }
 
@@ -154,8 +197,7 @@ impl Default for DesktopState {
             pty: Mutex::new(HashMap::new()),
             workspace: Mutex::new(resolve_initial_workspace()),
             window_routes: Mutex::new(HashMap::new()),
-            streams: Mutex::new(HashMap::new()),
-            stopped_streams: Mutex::new(HashSet::new()),
+            streams: Mutex::new(StreamRegistry::default()),
             next_window_id: AtomicU64::new(1),
         }
     }
@@ -554,24 +596,21 @@ async fn daemon_stream(
     if trimmed.is_empty() || trimmed.len() > 128 || trimmed != stream_id {
         return Err("stream_id must be 1..=128 non-padded characters".to_string());
     }
-    {
-        let mut stopped = state
-            .stopped_streams
+    // Registration and pending-stop consumption happen under one lock, so a
+    // stop can never slip between the two and leave this stream running.
+    let cancelled = {
+        let mut registry = state
+            .streams
             .lock()
             .map_err(|error| error.to_string())?;
-        if stopped.remove(&stream_id) {
-            return Ok(());
+        match registry.register(&stream_id) {
+            Some(cancelled) => cancelled,
+            None => return Ok(()),
         }
-    }
-    let cancelled = Arc::new(AtomicBool::new(false));
-    state
-        .streams
-        .lock()
-        .map_err(|error| error.to_string())?
-        .insert(stream_id.clone(), Arc::clone(&cancelled));
+    };
     let result = forward_daemon_stream(&path, &cancelled, &on_event).await;
-    if let Ok(mut streams) = state.streams.lock() {
-        streams.remove(&stream_id);
+    if let Ok(mut registry) = state.streams.lock() {
+        registry.finish(&stream_id);
     }
     result
 }
@@ -582,22 +621,11 @@ fn daemon_stream_stop(
     state: State<'_, DesktopState>,
     stream_id: String,
 ) -> Result<(), String> {
-    let flag = state
+    state
         .streams
         .lock()
         .map_err(|error| error.to_string())?
-        .remove(&stream_id);
-    if let Some(flag) = flag {
-        flag.store(true, Ordering::Relaxed);
-    } else {
-        let mut stopped = state
-            .stopped_streams
-            .lock()
-            .map_err(|error| error.to_string())?;
-        if stopped.len() < 64 {
-            stopped.insert(stream_id);
-        }
-    }
+        .stop(&stream_id);
     Ok(())
 }
 
@@ -2571,6 +2599,37 @@ fn provider_config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_registry_signals_a_stop_that_arrived_after_registration() {
+        let mut registry = StreamRegistry::default();
+        let cancelled = registry.register("s-1").expect("registers");
+        assert!(!cancelled.load(Ordering::Relaxed));
+        registry.stop("s-1");
+        assert!(
+            cancelled.load(Ordering::Relaxed),
+            "the live stream must observe the stop"
+        );
+        // Registering the same id again after its stop is a fresh registration:
+        // the stop was consumed by the live stream, not remembered.
+        registry.finish("s-1");
+        assert!(registry.register("s-1").is_some());
+    }
+
+    #[test]
+    fn stream_registry_remembers_a_stop_that_outran_registration() {
+        // The old design kept pending stops in a second mutex; a stop landing
+        // between the pending check and the registration left a stream running
+        // after its client was disposed. One lock must consume both orderings.
+        let mut registry = StreamRegistry::default();
+        registry.stop("s-2");
+        assert!(
+            registry.register("s-2").is_none(),
+            "a stream whose id was already stopped must never start"
+        );
+        // The remembered stop is single-use: the next stream with the id runs.
+        assert!(registry.register("s-2").is_some());
+    }
 
     #[test]
     fn specta_bindings_export_with_daemon_patch() {

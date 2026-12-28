@@ -403,31 +403,62 @@ export function openSseStream(
 ): () => void {
   if (isTauri()) {
     // The webview CSP forbids direct daemon HTTP; stream through the typed
-    // Tauri channel bridge instead of EventSource.
-    const streamId = `sse-${Date.now()}-${++sseStreamCounter}`;
-    const channel = new Channel<DaemonStreamEvent>();
+    // Tauri channel bridge instead of EventSource. Unlike EventSource the
+    // bridge does not survive the daemon closing the upstream connection, so
+    // reconnect with backoff until the disposer runs. Without this, a idle
+    // timeout or daemon restart would silently kill live deltas until the
+    // next session switch.
     let closed = false;
-    channel.onmessage = (message) => {
+    let attempt = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let activeStreamId = "";
+    const connect = (): void => {
       if (closed) return;
-      try {
-        onEvent(JSON.parse(message.data) as Json);
-      } catch {
-        // Ignore keep-alive comments or malformed chunks.
-      }
+      const streamId = `sse-${Date.now()}-${++sseStreamCounter}`;
+      activeStreamId = streamId;
+      const channel = new Channel<DaemonStreamEvent>();
+      channel.onmessage = (message) => {
+        if (closed) return;
+        attempt = 0;
+        try {
+          onEvent(JSON.parse(message.data) as Json);
+        } catch {
+          // Ignore keep-alive comments or malformed chunks.
+        }
+      };
+      const reschedule = (): void => {
+        if (closed || retryTimer !== null) return;
+        const delay = Math.min(250 * 2 ** Math.min(attempt, 4), 5000);
+        attempt += 1;
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          connect();
+        }, delay);
+        if (onError) onError();
+      };
+      void commands
+        .daemonStream(path, streamId, channel)
+        .then(() => {
+          // Both a normal end-of-stream (daemon closed the response) and an
+          // error need a reconnect; the durable journal replays from the new
+          // connection.
+          reschedule();
+        })
+        .catch(() => {
+          reschedule();
+        });
     };
-    void commands
-      .daemonStream(path, streamId, channel)
-      .then((result) => {
-        if (!closed && result.status === "error" && onError) onError();
-      })
-      .catch(() => {
-        if (!closed && onError) onError();
-      });
+    connect();
     return () => {
       if (closed) return;
       closed = true;
-      channel.onmessage = () => {};
-      void commands.daemonStreamStop(streamId).catch(() => {});
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (activeStreamId) {
+        void commands.daemonStreamStop(activeStreamId).catch(() => {});
+      }
     };
   }
   const url = `${daemonBaseUrl()}${path.startsWith("/") ? path : `/${path}`}`;
