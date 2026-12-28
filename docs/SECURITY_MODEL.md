@@ -88,7 +88,9 @@ ancestors as well as the leaf file, so a public template inside `.env/` stays
 denied. `.env*` denies the leaf only for the public, secret-free convention
 names `.env.example`, `.env.sample`, and `.env.template` when no ancestor is
 protected. On Windows, hard deny matching rejects NTFS alternate data stream
-suffixes (`name::$DATA`, `name:stream`) on both existing and missing leaves.
+suffixes (`name::$DATA`, `name:stream`) on both existing and missing leaves,
+and normalizes trailing dots and spaces of path names so a deny rule cannot be
+bypassed through such a spelling.
 
 The same built-in hard deny names are applied to WSL and SSH paths using POSIX
 path semantics: requested paths are normalized, clamped to the session workspace
@@ -98,7 +100,9 @@ canonicalizes the workspace root and target on the remote host (`cd -P` /
 `readlink -f`), then repeats containment and hard-deny checks on the canonical
 target and returns `ToolPolicyDenied` with the calling tool name. Remote
 symlinks that resolve to a protected or outside path are therefore rejected for
-those explicit paths.
+those explicit paths. Remote paths whose names contain a newline or carriage
+return are refused outright: the canonicalization round-trip is line-framed, so
+such a name could otherwise be authorized as a different path.
 
 Remote limits: canonicalization and the subsequent remote operation are separate
 remote calls, so a concurrent writer on the remote host can still swap a path
@@ -124,8 +128,10 @@ built-in hard deny patterns, widen path access, or grant shell commands;
 deny entries from the repository file must be relative to the workspace:
 absolute paths, `~` patterns, and `..` components are rejected with an error.
 Saving refuses to replace the existing file when the serialized policy would
-exceed the 256 KiB limit or when a hard deny rule cannot be persisted; absolute
-in-workspace hard deny rules are converted to workspace-relative rules on save.
+exceed the 256 KiB limit, when a hard deny rule cannot be persisted, or when
+the serialized text fails the same loader that reads it back (empty or
+overlong patterns); absolute in-workspace hard deny rules are converted to
+workspace-relative rules on save.
 
 Schema:
 

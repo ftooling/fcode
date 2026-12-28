@@ -172,6 +172,13 @@ impl GlobBudget {
 struct CompiledHardPattern {
     pattern_text: String,
     kind: HardPatternKind,
+    /// Deny path whose current canonical target is resolved at check time.
+    ///
+    /// Rules whose only anchored check is a literal prefix keep the as-written
+    /// prefix in `kind` and re-resolve this source on every check, so a deny
+    /// holds in its written form and for the current canonical target even
+    /// when a symlink behind it is replaced while the policy stays in memory.
+    live_source: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -260,6 +267,7 @@ fn path_has_ntfs_stream_component(path: &Path) -> bool {
 }
 
 fn compile_hard_pattern(pattern: &Path, root: &Path) -> CompiledHardPattern {
+    let mut live_source: Option<PathBuf> = None;
     let pattern_text = pattern
         .to_string_lossy()
         .replace('\\', "/")
@@ -291,9 +299,20 @@ fn compile_hard_pattern(pattern: &Path, root: &Path) -> CompiledHardPattern {
         let expanded_pattern = expand_tilde(Path::new(&pattern_text));
         if is_absolute_pattern(&pattern_text) {
             let pattern_slash = canonical_match_string(&expanded_pattern);
-            let pattern_lower = lowercase(&pattern_slash);
+            let has_glob = has_glob(&pattern_slash);
+            let pattern_lower = if has_glob {
+                lowercase(&pattern_slash)
+            } else {
+                // Keep the as-written prefix; the current canonical target is
+                // resolved at check time through `live_source` instead of
+                // caching the filesystem identity of this compile.
+                lowercase(&path_match_string(&normalize_for_match(&expanded_pattern)))
+            };
+            if !has_glob {
+                live_source = Some(expanded_pattern);
+            }
             HardPatternKind::Absolute {
-                has_glob: has_glob(&pattern_slash),
+                has_glob,
                 pattern_lower,
             }
         } else {
@@ -312,8 +331,16 @@ fn compile_hard_pattern(pattern: &Path, root: &Path) -> CompiledHardPattern {
                 } else {
                     Vec::new()
                 };
+                // The as-written root-anchored prefix. A component-sequence
+                // rule also matches at any depth, so only multi-component
+                // rules additionally resolve their current canonical target
+                // at check time.
+                let rooted_source = root.join(&expanded_pattern);
                 let rooted_lower =
-                    lowercase(&canonical_match_string(&root.join(&expanded_pattern)));
+                    lowercase(&path_match_string(&normalize_for_match(&rooted_source)));
+                if !contains_component {
+                    live_source = Some(rooted_source);
+                }
                 HardPatternKind::RelativePath {
                     contains_component,
                     component_sequence_lower,
@@ -322,7 +349,11 @@ fn compile_hard_pattern(pattern: &Path, root: &Path) -> CompiledHardPattern {
             }
         }
     };
-    CompiledHardPattern { pattern_text, kind }
+    CompiledHardPattern {
+        pattern_text,
+        kind,
+        live_source,
+    }
 }
 
 fn hard_pattern_matches_compiled(
@@ -554,6 +585,20 @@ impl HardDenySet {
                     return true;
                 }
                 if budget.exhausted {
+                    return true;
+                }
+            }
+            if let Some(source) = &compiled.live_source {
+                // Resolve the deny path's current canonical target now, so a
+                // symlink replaced since compilation cannot lift the deny in
+                // either spelling. A missing deny path resolves to its
+                // as-written prefix, which the compiled rule already checks.
+                let live_lower = lowercase(&canonical_match_string(source));
+                if slash_path_starts_with(&candidate_normalized.text_lower, &live_lower, true)
+                    || candidate_canonical.as_ref().is_some_and(|canonical| {
+                        slash_path_starts_with(&canonical.text_lower, &live_lower, true)
+                    })
+                {
                     return true;
                 }
             }
@@ -1067,7 +1112,15 @@ fn read_policy_file(policy_file: &Path) -> Result<String, ToolsError> {
 /// Load policy from `.fcode/policy.toml`.
 fn load_policy_file(policy_file: &Path) -> Result<LoadedPolicy, ToolsError> {
     let content = read_policy_file(policy_file)?;
-    let value: toml::Value = toml::from_str(&content).map_err(|error| {
+    parse_policy_content(&content, policy_file)
+}
+
+/// Parse policy file content. Shared by loading from disk and by validating
+/// serialized output in [`save_policy_file`] before an existing policy file is
+/// replaced, so a programmatically built policy can never persist a file that
+/// the real loader would reject.
+fn parse_policy_content(content: &str, policy_file: &Path) -> Result<LoadedPolicy, ToolsError> {
+    let value: toml::Value = toml::from_str(content).map_err(|error| {
         ToolsError::PolicyDenied(format!("invalid {}: {error}", policy_file.display()))
     })?;
     let table = value.as_table().ok_or_else(|| {
@@ -1379,6 +1432,9 @@ pub fn save_policy_file(root: &Path, policy: &Policy) -> Result<(), ToolsError> 
             "serialized .fcode/policy.toml exceeds the {MAX_POLICY_FILE_BYTES} byte policy file limit"
         )));
     }
+    // Run the real loader over the serialized text first: empty or overlong
+    // patterns that the builders accepted must never replace a valid policy.
+    parse_policy_content(&content, &root.join(".fcode").join("policy.toml"))?;
     let policy_dir = prepare_policy_dir(&root)?;
     write_policy_atomic(&policy_dir, content.as_bytes())?;
     Ok(())
@@ -1542,10 +1598,39 @@ fn normalize_for_match(path: &Path) -> PathBuf {
                     normalized.push("..");
                 }
             }
-            Component::Normal(value) => normalized.push(value),
+            Component::Normal(value) => {
+                #[cfg(windows)]
+                let value = &trim_windows_name_terminators(value);
+                normalized.push(value);
+            }
         }
     }
     normalized
+}
+
+/// Strip the trailing dots and spaces a Win32 name may carry.
+///
+/// Windows treats trailing dots and spaces of a name as insignificant, but
+/// depending on the API and the component position it either strips them on
+/// open or keeps them as distinct text, so a rule written for `secrets/data`
+/// and a request for `secrets/data./token.txt` can reach the same file through
+/// different match text. The matcher normalizes both sides so a deny rule
+/// cannot be bypassed through such a spelling, without ever turning a name
+/// into `.` or `..`.
+#[cfg(windows)]
+fn trim_windows_name_terminators(name: &std::ffi::OsStr) -> std::borrow::Cow<'_, std::ffi::OsStr> {
+    let text = name.to_string_lossy();
+    let trimmed = text.trim_end_matches(['.', ' ']);
+    if trimmed == text.as_ref()
+        || trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.chars().all(|c| c == '.')
+    {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(std::ffi::OsString::from(trimmed))
+    }
 }
 
 fn has_glob(pattern: &str) -> bool {
@@ -1557,9 +1642,15 @@ fn lowercase(text: &str) -> String {
 }
 
 fn strip_verbatim_prefix(text: &str) -> String {
-    if let Some(rest) = text.strip_prefix("//?/UNC/") {
+    if let Some(rest) = text
+        .strip_prefix("//?/UNC/")
+        .or_else(|| text.strip_prefix("\\\\?\\UNC\\"))
+    {
         format!("//{rest}")
-    } else if let Some(rest) = text.strip_prefix("//?/") {
+    } else if let Some(rest) = text
+        .strip_prefix("//?/")
+        .or_else(|| text.strip_prefix("\\\\?\\"))
+    {
         rest.to_string()
     } else {
         text.to_string()
@@ -1689,6 +1780,9 @@ fn canonical_glob_pattern(pattern: &Path) -> String {
     } else {
         raw.into_owned()
     };
+    // Remove the Windows verbatim prefix first: its `?` is not a glob
+    // character and must not anchor the literal prefix split.
+    let normalized = strip_verbatim_prefix(&normalized);
     let Some(glob_index) = normalized.find(['*', '?']) else {
         return canonical_allowlist_string(Path::new(&normalized));
     };
@@ -2718,6 +2812,33 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
     }
 
     #[test]
+    fn canonical_glob_pattern_strips_verbatim_prefix_before_glob_search() {
+        // The `?` of a `\\?\` verbatim prefix is not a glob character. The
+        // expectations hold on every platform: the search and the split must
+        // operate on text with the verbatim prefix removed.
+        let verbatim = canonical_glob_pattern(Path::new(r"\\?\C:\repo\src\*"));
+        assert!(!verbatim.contains('?'), "{verbatim}");
+        assert_eq!(
+            verbatim,
+            canonical_glob_pattern(Path::new(r"C:\repo\src\*"))
+        );
+        let unc = canonical_glob_pattern(Path::new("\\\\?\\UNC\\server\\share\\src\\*"));
+        assert!(!unc.contains('?'), "{unc}");
+        if cfg!(windows) {
+            assert_eq!(verbatim, "C:/repo/src/*");
+            assert_eq!(
+                unc,
+                canonical_glob_pattern(Path::new(r"\\server\share\src\*"))
+            );
+            assert_eq!(unc, "//server/share/src/*");
+        } else {
+            // On Unix the text keeps its backslash spelling, but the verbatim
+            // prefix must still be removed before the glob search.
+            assert_eq!(verbatim, r"C:\repo\src\*");
+        }
+    }
+
+    #[test]
     fn canonical_match_string_normalizes_windows_path_spellings() {
         assert_eq!(
             canonical_match_string(Path::new("//?/C:/Review/Repo/Secrets")),
@@ -3211,6 +3332,453 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
         )));
         assert!(path_has_ntfs_stream_component(Path::new("id_rsa:stream")));
         assert!(!path_has_ntfs_stream_component(Path::new("src/normal.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_hard_deny_holds_after_link_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("public/data")).expect("public");
+        std::fs::write(dir.path().join("public/data/token.txt"), "token").expect("token");
+        std::os::unix::fs::symlink(dir.path().join("public"), dir.path().join("secrets"))
+            .expect("secrets link");
+        // The policy is compiled while `secrets` still resolves to `public`.
+        let policy = Policy::new(dir.path())
+            .expect("policy")
+            .with_hard_deny("secrets/data");
+        assert!(matches!(
+            policy.authorize_path(dir.path().join("secrets/data/token.txt"), Access::Read),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+        assert!(
+            matches!(
+                policy.authorize_path(dir.path().join("public/data/token.txt"), Access::Read),
+                Err(ToolsError::PolicyDenied(_))
+            ),
+            "the current canonical target is the deny path while the link exists"
+        );
+
+        // Replace the link with a real directory while the policy stays alive.
+        std::fs::remove_file(dir.path().join("secrets")).expect("unlink");
+        std::fs::create_dir_all(dir.path().join("secrets/data")).expect("data");
+        std::fs::write(dir.path().join("secrets/data/token.txt"), "token").expect("token");
+        assert!(
+            matches!(
+                policy.authorize_path(dir.path().join("secrets/data/token.txt"), Access::Read),
+                Err(ToolsError::PolicyDenied(_))
+            ),
+            "the configured deny path must stay denied after the link is replaced"
+        );
+        let fresh = Policy::new(dir.path())
+            .expect("fresh policy")
+            .with_hard_deny("secrets/data");
+        assert!(matches!(
+            fresh.authorize_path(dir.path().join("secrets/data/token.txt"), Access::Read),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+    }
+
+    #[test]
+    fn hard_deny_rule_and_path_form_matrix() {
+        struct MatrixCase {
+            rule: String,
+            path: String,
+            denied: bool,
+            note: &'static str,
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical root");
+        let root_text = {
+            let text = root.to_string_lossy().into_owned();
+            if cfg!(windows) {
+                // Matrix rules and paths use the plain drive spelling; the
+                // `{verbatim}` rows add the verbatim prefix back.
+                text.strip_prefix(r"\\?\")
+                    .map(str::to_string)
+                    .unwrap_or(text)
+            } else {
+                text
+            }
+        };
+        let fixture = |relative: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap_or(&root)).expect("fixture parent");
+            let _ = std::fs::write(&path, "token");
+        };
+        fixture("secrets/data/token.txt");
+        fixture("secrets/data2/x.txt");
+        fixture("other/secrets/data/token.txt");
+        fixture("anywhere/secrets/data/token.txt");
+        fixture("src/f.txt");
+        fixture("src/vault/k.txt");
+        fixture("src/vaulty/x.txt");
+        fixture("secrets/data./token.txt");
+        fixture("secrets/data /token.txt");
+        // On Windows these spellings alias the fixtures above; creating them
+        // simply succeeds on the same files.
+        fixture("SECRETS/DATA/token.txt");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("secrets"), root.join("alias")).expect("alias");
+            std::fs::write(root.join(r"secrets\data\token.txt"), "token").expect("backslash name");
+        }
+
+        let expand = |text: String| {
+            let text = text.replace("{root}", &root_text);
+            if cfg!(windows) {
+                // Verbatim spelling of the canonical workspace root; Windows
+                // matrix paths use backslashes so verbatim spellings stay
+                // valid Windows paths.
+                let text = text.replace("{verbatim}", &format!("\\\\?\\{root_text}"));
+                text.replace('/', "\\")
+            } else {
+                text
+            }
+        };
+        let rel = |text: &str| expand(text.to_string());
+        let win = |text: &str| expand(text.to_string());
+
+        let mut cases: Vec<MatrixCase> = vec![
+            // Rule form: workspace-relative multi-component path.
+            MatrixCase {
+                rule: rel("secrets/data"),
+                path: rel("secrets/data"),
+                denied: true,
+                note: "the deny directory itself",
+            },
+            MatrixCase {
+                rule: rel("secrets/data"),
+                path: rel("secrets/data/token.txt"),
+                denied: true,
+                note: "plain file under the deny path",
+            },
+            MatrixCase {
+                rule: rel("secrets/data"),
+                path: rel("secrets/data/new.txt"),
+                denied: true,
+                note: "missing leaf under the deny path",
+            },
+            MatrixCase {
+                rule: rel("secrets/data"),
+                path: rel("secrets/data/token.txt::$DATA"),
+                denied: true,
+                note: "stream spelling keeps the deny boundary",
+            },
+            MatrixCase {
+                rule: rel("secrets/data"),
+                path: rel("SECRETS/DATA/token.txt"),
+                denied: true,
+                note: "other case spelling",
+            },
+            MatrixCase {
+                rule: rel("secrets/data"),
+                path: rel("secrets/../secrets/data/token.txt"),
+                denied: true,
+                note: "dot-dot landing back under the deny path",
+            },
+            MatrixCase {
+                rule: rel("secrets/data"),
+                path: rel("src/../secrets/data/token.txt"),
+                denied: true,
+                note: "dot-dot from a sibling into the deny path",
+            },
+            MatrixCase {
+                rule: rel("secrets/data"),
+                path: rel("secrets/data2/x.txt"),
+                denied: false,
+                note: "sibling directory keeps the boundary",
+            },
+            MatrixCase {
+                rule: rel("secrets/data"),
+                path: rel("other/secrets/data/token.txt"),
+                denied: false,
+                note: "multi-component rules anchor at the workspace root",
+            },
+            MatrixCase {
+                rule: rel("secrets/data"),
+                path: rel(r"secrets\data\token.txt"),
+                denied: true,
+                note: "backslashes: separators on Windows, literal name fail-closed on Unix",
+            },
+            MatrixCase {
+                rule: rel("secrets/data"),
+                path: rel("secrets/data./token.txt"),
+                denied: cfg!(windows),
+                note: "trailing dots: name terminators on Windows, distinct names on Unix",
+            },
+            MatrixCase {
+                rule: rel("secrets/data"),
+                path: rel("secrets/data /token.txt"),
+                denied: cfg!(windows),
+                note: "trailing spaces: name terminators on Windows, distinct names on Unix",
+            },
+            // Rule form: single component (matches at any depth).
+            MatrixCase {
+                rule: rel("vault"),
+                path: rel("src/vault/k.txt"),
+                denied: true,
+                note: "single-component rules match at any depth",
+            },
+            MatrixCase {
+                rule: rel("vault"),
+                path: rel("src/vaulty/x.txt"),
+                denied: false,
+                note: "a name prefix is not a component match",
+            },
+            // Rule form: absolute path.
+            MatrixCase {
+                rule: rel("{root}/secrets/data"),
+                path: rel("{root}/secrets/data/token.txt"),
+                denied: true,
+                note: "absolute rule, plain spelling",
+            },
+            MatrixCase {
+                rule: rel("{root}/secrets/data"),
+                path: rel("{root}/SECRETS/DATA/token.txt"),
+                denied: true,
+                note: "absolute rule, other case",
+            },
+            MatrixCase {
+                rule: rel("{root}/secrets/data"),
+                path: rel("{root}/secrets/data2/x.txt"),
+                denied: false,
+                note: "absolute rule, sibling boundary",
+            },
+            // Rule form: relative glob.
+            MatrixCase {
+                rule: rel("secrets/*"),
+                path: rel("secrets/data/token.txt"),
+                denied: true,
+                note: "relative glob anchored at the workspace root",
+            },
+            MatrixCase {
+                rule: rel("secrets/*"),
+                path: rel("other/secrets/data/x.txt"),
+                denied: false,
+                note: "relative globs do not match at arbitrary depth",
+            },
+            // Rule form: absolute glob.
+            MatrixCase {
+                rule: rel("{root}/secrets/*"),
+                path: rel("{root}/secrets/data/token.txt"),
+                denied: true,
+                note: "absolute glob",
+            },
+            MatrixCase {
+                rule: rel("{root}/secrets/*"),
+                path: rel("{root}/secrets2/x.txt"),
+                denied: false,
+                note: "absolute glob keeps the component boundary",
+            },
+            // Rule form: home-relative (component sequence, independent of $HOME).
+            MatrixCase {
+                rule: rel("~/secrets/data"),
+                path: rel("anywhere/secrets/data/token.txt"),
+                denied: true,
+                note: "home-relative rules match the component sequence at any depth",
+            },
+            MatrixCase {
+                rule: rel("~/secrets/data"),
+                path: rel("secrets/data2/x.txt"),
+                denied: false,
+                note: "no component sequence match keeps the allow",
+            },
+        ];
+        if cfg!(unix) {
+            cases.extend([
+                MatrixCase {
+                    rule: rel("secrets/data"),
+                    path: rel("alias/data/token.txt"),
+                    denied: true,
+                    note: "symlink spelling of the deny path",
+                },
+                MatrixCase {
+                    rule: rel("{root}/secrets/data"),
+                    path: rel("alias/data/token.txt"),
+                    denied: true,
+                    note: "absolute rule, symlink spelling of the deny path",
+                },
+            ]);
+        }
+        if cfg!(windows) {
+            cases.extend([
+                MatrixCase {
+                    rule: rel("{root}/secrets/data"),
+                    path: win("{verbatim}\\secrets\\data\\token.txt"),
+                    denied: true,
+                    note: "verbatim prefix spelling of the deny path",
+                },
+                MatrixCase {
+                    rule: rel("secrets/*"),
+                    path: win("{verbatim}\\secrets\\data\\token.txt"),
+                    denied: true,
+                    note: "verbatim spelling under a glob rule",
+                },
+            ]);
+        }
+
+        for case in &cases {
+            let policy = Policy::new(&root)
+                .expect("policy")
+                .with_hard_deny(PathBuf::from(&case.rule));
+            let result = policy.authorize_path(root.join(Path::new(&case.path)), Access::Read);
+            if case.denied {
+                match &result {
+                    Err(ToolsError::PolicyDenied(reason)) => assert!(
+                        reason.contains("protected"),
+                        "{}: {} -> expected hard deny, got {reason}",
+                        case.note,
+                        case.path
+                    ),
+                    other => panic!(
+                        "{}: {} -> expected hard deny, got {other:?}",
+                        case.note, case.path
+                    ),
+                }
+            } else {
+                assert!(
+                    result.is_ok(),
+                    "{}: {} -> expected allow, got {result:?}",
+                    case.note,
+                    case.path
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_path_spelling_string_matrix_normalizes_to_one_form() {
+        // Pure string normalizations must agree on every platform, including
+        // verbatim drive and UNC spellings with backslashes.
+        let spellings = [
+            (r"\\?\C:\Repo\secrets\data", "C:/Repo/secrets/data"),
+            (r"//?/C:/Repo/secrets/data", "C:/Repo/secrets/data"),
+            (
+                "\\\\?\\UNC\\server\\share\\secrets",
+                "//server/share/secrets",
+            ),
+            (r"\\server\share\secrets", "//server/share/secrets"),
+            (r"\\?\c:\repo\secrets", "C:/repo/secrets"),
+        ];
+        for (spelling, expected) in spellings {
+            assert_eq!(normalize_match_text(spelling), expected, "{spelling}");
+        }
+        for spelling in [
+            r"\\?\C:\Repo\secrets\data",
+            r"//?/C:/Repo/secrets/data",
+            "C:/Repo/secrets/data",
+            "~/secrets/data",
+        ] {
+            assert!(
+                is_absolute_pattern(&spelling.replace('\\', "/")),
+                "{spelling}"
+            );
+        }
+        for text in ["secrets/data", "secrets/*"] {
+            assert!(!is_absolute_pattern(text), "{text}");
+        }
+        assert!(path_has_ntfs_stream_component(Path::new(
+            "secrets/data/token.txt::$DATA"
+        )));
+        assert!(!path_has_ntfs_stream_component(Path::new(
+            "secrets/data/token.txt"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_hard_deny_holds_after_link_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("public/data")).expect("public");
+        std::fs::write(dir.path().join("public/data/token.txt"), "token").expect("token");
+        std::os::unix::fs::symlink(dir.path().join("public"), dir.path().join("secrets"))
+            .expect("secrets link");
+        let rule = dir.path().join("secrets/data");
+        let policy = Policy::new(dir.path())
+            .expect("policy")
+            .with_hard_deny(rule.clone());
+        assert!(matches!(
+            policy.authorize_path(dir.path().join("secrets/data/token.txt"), Access::Read),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+
+        std::fs::remove_file(dir.path().join("secrets")).expect("unlink");
+        std::fs::create_dir_all(dir.path().join("secrets/data")).expect("data");
+        std::fs::write(dir.path().join("secrets/data/token.txt"), "token").expect("token");
+        assert!(
+            matches!(
+                policy.authorize_path(dir.path().join("secrets/data/token.txt"), Access::Read),
+                Err(ToolsError::PolicyDenied(_))
+            ),
+            "an absolute deny path must stay denied after the link is replaced"
+        );
+
+        // The current canonical target stays denied while a link exists.
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        std::fs::create_dir_all(dir2.path().join("real/data")).expect("real");
+        std::fs::write(dir2.path().join("real/data/token.txt"), "token").expect("token");
+        std::os::unix::fs::symlink(dir2.path().join("real"), dir2.path().join("masked"))
+            .expect("masked link");
+        let policy2 = Policy::new(dir2.path())
+            .expect("policy2")
+            .with_hard_deny(dir2.path().join("masked/data"));
+        assert!(matches!(
+            policy2.authorize_path(dir2.path().join("real/data/token.txt"), Access::Read),
+            Err(ToolsError::PolicyDenied(_))
+        ));
+    }
+
+    #[test]
+    fn save_rejects_patterns_the_loader_would_refuse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = "[allowlist]\npaths = []\n";
+        write_policy_file(dir.path(), original);
+        let policy_file = dir.path().join(".fcode").join("policy.toml");
+        let overlong = "*".repeat(MAX_POLICY_PATTERN_BYTES + 1);
+
+        // The builders must not persist files that fail to reload.
+        let policy = Policy::new(dir.path())
+            .expect("policy")
+            .with_hard_deny(overlong.clone());
+        let error = policy.save().expect_err("overlong deny pattern must fail");
+        assert!(matches!(error, ToolsError::PolicyDenied(_)), "{error:?}");
+        assert_eq!(
+            std::fs::read_to_string(&policy_file).expect("preserved policy"),
+            original
+        );
+
+        let policy = Policy::new(dir.path())
+            .expect("policy")
+            .with_allowlist_entry(AllowlistEntry::path(overlong, true));
+        assert!(matches!(policy.save(), Err(ToolsError::PolicyDenied(_))));
+        assert_eq!(
+            std::fs::read_to_string(&policy_file).expect("preserved policy"),
+            original
+        );
+
+        let policy = Policy::new(dir.path())
+            .expect("policy")
+            .with_allowlist_entry(AllowlistEntry::path("", true));
+        assert!(matches!(policy.save(), Err(ToolsError::PolicyDenied(_))));
+        assert_eq!(
+            std::fs::read_to_string(&policy_file).expect("preserved policy"),
+            original
+        );
+
+        // A valid programmatic policy still round-trips through the loader.
+        let policy = Policy::new(dir.path())
+            .expect("policy")
+            .with_hard_deny("secrets/data")
+            .with_allowlist_entry(AllowlistEntry::path("src/main.rs", true));
+        policy.save().expect("valid save");
+        let reloaded = Policy::new(dir.path()).expect("reload after save");
+        std::fs::create_dir_all(dir.path().join("secrets/data")).expect("secrets");
+        std::fs::write(dir.path().join("secrets/data/token.txt"), "token").expect("token");
+        assert!(matches!(
+            reloaded.authorize_path(dir.path().join("secrets/data/token.txt"), Access::Read),
+            Err(ToolsError::PolicyDenied(_))
+        ));
     }
 
     #[test]

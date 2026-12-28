@@ -1600,6 +1600,11 @@ fn remote_active_repo_contained(root: &str, selected: &str) -> bool {
 /// Resolve a POSIX path on the target WSL/SSH host so symlink escapes are
 /// visible before policy construction or tool dispatch.
 async fn canonicalize_remote_path(env_id: &str, path: &str) -> Result<String, CoreError> {
+    if remote_path_has_line_break(path) {
+        return Err(CoreError::Workspace(format!(
+            "remote path canonicalize `{path}`: remote paths containing a newline or carriage return are not supported"
+        )));
+    }
     let script = format!("cd -P -- {} && pwd -P", environments::shell_quote(path));
     let output = remote_stdout(env_id, Path::new("/"), &script)
         .await
@@ -1609,8 +1614,16 @@ async fn canonicalize_remote_path(env_id: &str, path: &str) -> Result<String, Co
                 remote_output_message(error)
             ))
         })?;
-    let canonical = output.trim_end_matches(['\r', '\n']);
-    if canonical.is_empty() || !canonical.starts_with('/') {
+    // The script prints exactly one line. Remove only its line terminator: a
+    // name containing a line break (reached through a symlink) must be refused
+    // instead of trimmed into a different path.
+    let Some(body) = output.strip_suffix('\n') else {
+        return Err(CoreError::Workspace(format!(
+            "remote path canonicalize `{path}` returned incomplete output"
+        )));
+    };
+    let canonical = body.strip_suffix('\r').unwrap_or(body);
+    if canonical.is_empty() || !canonical.starts_with('/') || canonical.contains(['\r', '\n']) {
         return Err(CoreError::Workspace(format!(
             "remote path canonicalize `{path}` returned `{canonical}`"
         )));
@@ -1626,11 +1639,41 @@ fn remote_canonical_pair_script(root: &str, path: &str) -> String {
     )
 }
 
+/// Parse the two lines printed by [`remote_canonical_pair_script`].
+///
+/// POSIX file names may contain newlines, so line framing is only unambiguous
+/// when the output holds exactly two lines and the names carry no carriage
+/// returns: anything else could silently authorize a different path and is
+/// refused.
+fn parse_remote_canonical_pair(output: &str) -> Option<(&str, &str)> {
+    let body = output.strip_suffix('\n')?;
+    let mut lines = body.split('\n');
+    let root = lines.next()?;
+    let target = lines.next()?;
+    if lines.next().is_some() || root.contains('\r') || target.contains('\r') {
+        return None;
+    }
+    Some((root, target))
+}
+
+/// Whether a remote path is a line-based protocol hazard. POSIX names may
+/// contain newlines and carriage returns; the canonicalization round-trip is
+/// line-framed and shell command substitution strips trailing newlines, so
+/// such names cannot be authorized as the exact path requested.
+fn remote_path_has_line_break(path: &str) -> bool {
+    path.contains(['\n', '\r'])
+}
+
 async fn canonicalize_remote_pair(
     env_id: &str,
     root: &str,
     path: &str,
 ) -> Result<(String, String), CoreError> {
+    if remote_path_has_line_break(path) || remote_path_has_line_break(root) {
+        return Err(CoreError::Workspace(format!(
+            "remote path canonicalize `{path}`: remote paths containing a newline or carriage return are not supported"
+        )));
+    }
     let script = remote_canonical_pair_script(root, path);
     let output = remote_stdout(env_id, Path::new("/"), &script)
         .await
@@ -1640,9 +1683,11 @@ async fn canonicalize_remote_pair(
                 remote_output_message(error)
             ))
         })?;
-    let mut lines = output.lines().map(|line| line.trim_end_matches('\r'));
-    let canonical_root = lines.next().unwrap_or_default();
-    let canonical_target = lines.next().unwrap_or_default();
+    let Some((canonical_root, canonical_target)) = parse_remote_canonical_pair(&output) else {
+        return Err(CoreError::Workspace(format!(
+            "remote path canonicalize `{path}` returned ambiguous output"
+        )));
+    };
     if canonical_root.is_empty()
         || !canonical_root.starts_with('/')
         || canonical_target.is_empty()
@@ -3581,5 +3626,70 @@ mod phase4_tests {
             lines[1],
             canonical_root.join(".env.local").display().to_string()
         );
+    }
+
+    #[test]
+    fn remote_canonical_pair_parser_requires_two_clean_lines() {
+        assert_eq!(
+            parse_remote_canonical_pair("/srv/app\n/srv/app/readme.txt\n"),
+            Some(("/srv/app", "/srv/app/readme.txt"))
+        );
+        // A newline inside the target name must not be read as two paths.
+        assert_eq!(
+            parse_remote_canonical_pair("/srv/app\n/srv/app/wanted\nname\n"),
+            None
+        );
+        // A trailing carriage return belongs to the name; trimming it would
+        // silently authorize a different path.
+        assert_eq!(
+            parse_remote_canonical_pair("/srv/app\n/srv/app/x\r\n"),
+            None
+        );
+        assert_eq!(parse_remote_canonical_pair("/srv/app\n/srv/a\rb/x\n"), None);
+        assert_eq!(parse_remote_canonical_pair("/srv/app\n"), None);
+        assert_eq!(parse_remote_canonical_pair(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_canonical_pair_rejects_file_name_containing_a_newline() {
+        let root = tempfile::tempdir().expect("root");
+        std::fs::write(root.path().join("wanted"), "public").expect("wanted");
+        std::fs::write(root.path().join("wanted\nname"), "victim").expect("newline name");
+        let requested = root.path().join("wanted\nname");
+        let script = remote_canonical_pair_script(
+            &root.path().display().to_string(),
+            &requested.display().to_string(),
+        );
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .expect("sh");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            parse_remote_canonical_pair(&stdout),
+            None,
+            "a resolved target name containing a newline must not parse as another path"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_canonicalizers_refuse_line_breaks_in_paths() {
+        for path in ["/srv/app/x\ny", "/srv/app/x\ry"] {
+            let pair = canonicalize_remote_pair("bogus:env", "/srv/app", path)
+                .await
+                .expect_err("line breaks must be refused before remote execution");
+            assert!(pair.to_string().contains("newline"), "{pair}");
+            let single = canonicalize_remote_path("bogus:env", path)
+                .await
+                .expect_err("line breaks must be refused before remote execution");
+            assert!(single.to_string().contains("newline"), "{single}");
+        }
     }
 }
