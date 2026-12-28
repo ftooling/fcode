@@ -2613,7 +2613,7 @@ done
     async fn warm_server_lru_eviction_terminates_the_oldest_server() {
         let manager = LspManager::new().with_command(
             LspLanguage::Rust,
-            "/usr/bin/sh",
+            "/bin/sh",
             [
                 "-c".to_string(),
                 MOCK_LSP_SCRIPT.to_string(),
@@ -2627,9 +2627,15 @@ done
             let root = tempfile::tempdir().expect("root");
             let file = root.path().join("main.rs");
             std::fs::write(&file, "fn main() { let unused = 1; }\n").expect("write");
-            manager
+            let summary = manager
                 .diagnostics_after_edit(root.path(), &file, allow_all)
                 .await;
+            assert!(
+                summary.is_some(),
+                "edit under {} must get diagnostics: a server that never \
+                 started fails here, not at the log check",
+                root.path().display()
+            );
             roots.push(root);
         }
 
