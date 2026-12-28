@@ -8,7 +8,7 @@ description: Tek olay kaynaklı daemon, Ratatui TUI, Tauri v2 masaüstü uygulam
 
 # fcode
 
-Yerel kodlama ajanı harness'ı. İnsan niyeti girer, doğrulanmış yazılım değişikliği çıkar. Ratatui terminal, Tauri v2 masaüstü uygulaması, headless CLI, MCP, ACP ve yerleşik `/swarm` orkestrasyonunun arkasında tek bir olay kaynaklı Rust daemon bulunur. Sürüm v1.0.9.
+Yerel kodlama ajanı harness'ı. İnsan niyeti girer, doğrulanmış yazılım değişikliği çıkar. Ratatui terminal, Tauri v2 masaüstü uygulaması, headless CLI, MCP, ACP ve yerleşik `/swarm` orkestrasyonunun arkasında tek bir olay kaynaklı Rust daemon bulunur. Sürüm v1.0.10.
 
 ## Tek motor, her ön yüz
 
@@ -18,21 +18,22 @@ Yerel kodlama ajanı harness'ı. İnsan niyeti girer, doğrulanmış yazılım d
 - **Yerleşik swarm:** orkestratör, planlayıcı, eleştirmen ve dosya kilidi çakışma veriyolu ile eleştirmen vetosuna sahip worktree çalışanları.
 - **Yalnızca Rust çalışma zamanı:** Python, LiteLLM, Node veya Electron yok. `jiff`, `rmcp`, `gix`, `ratatui 0.30`, SQLite ve Tauri v2 tek bir Cargo çalışma alanında.
 
-## v1.0.9'de yeni
+## v1.0.10'da yeni
 
-- **Çapraz platform işletim sistemi sandbox'ı:** `fcode-daemon sandbox-exec`, yerel shell komutlarını Linux Landlock `HardRequirement` (soket filtrelemesi olmadan dosya sistemi yalıtımı), macOS Seatbelt SBPL ve Windows çalışma alanına özel AppContainer + kapanışta öldüren Job Object ile sınırlar. Kurulum hatası 126 ile çıkar ve komut sandbox dışında çalıştırılmaz.
-- **Yerel kara kutu eval'ler (`crates/fcode-eval`):** Python olmadan gerçek daemon ve CLI ikililerine karşı `multi_repo`, `policy_denied`, `active_turn_queue`, `edit_verify_undo` ve `swarm_dedup` senaryolarını çalıştırıp CTRF JSON çıktısı üretir.
-- **Çok depolu, ilke ve kuyruk sertleştirmesi:** yapılandırılmış `ToolPolicyDenied` sınıflandırması, etkin depo `cwd` yönlendirmesi, çok depolu `project_diagnostics`, HTTP 409 `SessionBusy` kuyruğu, atomik `/undo` kontrol noktası koruması (kardeş sembolik bağlantı takasları dahil) ve katı `llamacpp` loopback kontrolü.
-- **Yükleyici ve TUI cilası:** yalın `SHA256SUMS.txt` dosya adları ile geriye uyumlu Unix/Windows sağlama toplamı doğrulaması, temiz TUI karşılama yolu ve Signal Red paleti, matematiksel görsel anomali kapıları.
-- **İmzalama durumu:** SignPath Foundation fcode'u onayladı; test imzalama CI'ı doğrulandı ve etkin, üretim Authenticode imzalaması HSM sürüm sertifikası verildiğinde devreye girer. O zamana kadar sürümler `SHA256SUMS.txt` ile doğrulanır.
+- **Linux'ta süreç grubu sonlandırma düzeltmesi:** Ubuntu 24.04'te procps 4.0.4, bir MCP sunucusu kapandığında veya bir eklenti komutu zaman aşımına uğradığında fcode 1.0.5 ile 1.0.9'un aynı kullanıcının diğer süreçlerini sonlandırmasına neden olabiliyordu. Süreç grubu sonlandırma artık pid 0 ve 1'i reddeden tek bir paylaşılan `fcode-winjob::kill_process_group` yardımcısı aracılığıyla çekirdeğin `kill` sistem çağrısını kullanıyor; böylece MCP istemcisinin kapanması/bırakılması ve eklenti komutu zaman aşımı yalnızca alt sürecin kendi süreç grubuna sinyal gönderiyor; zaman aşımı sonlandırması alt süreç toplandıktan sonra bir süreç grubuna sinyal göndermiyor.
+- **Windows daemon için gizli konsol:** Masaüstü daemon'u gizli bir konsol tutuyor, böylece konsol alt süreçleri (`git`, `wsl.exe`, `ssh`) artık görünür pencereler açmıyor.
 
-## Önceki sürüm öne çıkanları (v1.0.6)
+## Önceki öne çıkanlar
 
-- **Vertical Pack v2 ve bildirimsel UI panelleri:** isteğe bağlı `[vertical]`, slash komutu `[[modes]]` ve sınırlı schema_version=1 JSON'dan `sidebar`, `inspector`, `topbar_badge` ve `workbench_tab` yuvalarında host tarafından oluşturulan `[[ui_panels]]`. Kaçışlı host işleme, doğrulanmış vurgu renkleri ve oturum başına etkinleştirme.
-- **Oturum Notları:** SQLite `session_notes` (şema v5), CLI `fcode notes list|add|delete|export`, TUI `/note` ve `/notes`, Masaüstü Denetçi Notları ve Markdown transkript dışa aktarımı.
-- **Ayrık daemon turları:** istemler daemon'a ait görevlerde çalışır ve istemci bağlantıları kopsa bile sürer; `async: true`, tur durumu uç noktası ve journal/SSE yeniden oynatımı sonuçları kurtarır.
-- **Kanonik çalışma alanı değişikliği kilitleri:** dosya yazma, düzenleme, silme ve değişiklik yapan git komutlarını kanonik git worktree kökü başına sınırlı kuyruklamayla sıraya sokar; yapılandırılmış `workspace_lock_busy` hataları ve SIGKILL sırasında serbest bırakılan işletim sistemi danışma kilitleri.
-- **MCP köprüsü oturum `cwd`'si:** dikey MCP köprüleri kanonik oturum çalışma alanı `cwd` değerini devralır; panel kaynakları onay gerektiren oturumlarda güven gerektirir.
+- **Çapraz platform işletim sistemi sandbox'ı (v1.0.7):** `fcode-daemon sandbox-exec`, yerel shell komutlarını Linux Landlock `HardRequirement` (soket filtrelemesi olmadan dosya sistemi yalıtımı), macOS Seatbelt SBPL ve Windows çalışma alanına özel AppContainer + kapanışta öldüren Job Object ile sınırlar. Kurulum hatası 126 ile çıkar ve komut sandbox dışında çalıştırılmaz.
+- **Yerel kara kutu eval'ler (`crates/fcode-eval`, v1.0.7):** Python olmadan gerçek daemon ve CLI ikililerine karşı `multi_repo`, `policy_denied`, `active_turn_queue`, `edit_verify_undo` ve `swarm_dedup` senaryolarını çalıştırıp CTRF JSON çıktısı üretir.
+- **Çok depolu, ilke ve kuyruk sertleştirmesi (v1.0.7):** yapılandırılmış `ToolPolicyDenied` sınıflandırması, etkin depo `cwd` yönlendirmesi, çok depolu `project_diagnostics`, HTTP 409 `SessionBusy` kuyruğu, atomik `/undo` kontrol noktası koruması (kardeş sembolik bağlantı takasları dahil) ve katı `llamacpp` loopback kontrolü.
+- **Yükleyici ve TUI cilası (v1.0.7):** yalın `SHA256SUMS.txt` dosya adları ile geriye uyumlu Unix/Windows sağlama toplamı doğrulaması, temiz TUI karşılama yolu ve Signal Red paleti, matematiksel görsel anomali kapıları.
+- **Vertical Pack v2 ve bildirimsel UI panelleri (v1.0.6):** isteğe bağlı `[vertical]`, slash komutu `[[modes]]` ve sınırlı schema_version=1 JSON'dan `sidebar`, `inspector`, `topbar_badge` ve `workbench_tab` yuvalarında host tarafından oluşturulan `[[ui_panels]]`. Kaçışlı host işleme, doğrulanmış vurgu renkleri ve oturum başına etkinleştirme.
+- **Oturum Notları (v1.0.6):** SQLite `session_notes` (şema v5), CLI `fcode notes list|add|delete|export`, TUI `/note` ve `/notes`, Masaüstü Denetçi Notları ve Markdown transkript dışa aktarımı.
+- **Ayrık daemon turları (v1.0.6):** istemler daemon'a ait görevlerde çalışır ve istemci bağlantıları kopsa bile sürer; `async: true`, tur durumu uç noktası ve journal/SSE yeniden oynatımı sonuçları kurtarır.
+- **Kanonik çalışma alanı değişikliği kilitleri (v1.0.6):** dosya yazma, düzenleme, silme ve değişiklik yapan git komutlarını kanonik git worktree kökü başına sınırlı kuyruklamayla sıraya sokar; yapılandırılmış `workspace_lock_busy` hataları ve SIGKILL sırasında serbest bırakılan işletim sistemi danışma kilitleri.
+- **MCP köprüsü oturum `cwd`'si (v1.0.6):** dikey MCP köprüleri kanonik oturum çalışma alanı `cwd` değerini devralır; panel kaynakları onay gerektiren oturumlarda güven gerektirir.
 - **İmzalama durumu:** SignPath Foundation fcode'u onayladı; test imzalama CI'ı doğrulandı ve etkin, üretim Authenticode imzalaması HSM sürüm sertifikası verildiğinde devreye girer. O zamana kadar sürümler `SHA256SUMS.txt` ile doğrulanır.
 
 ## Yayımlanan dikeyler
@@ -44,7 +45,7 @@ Yerel kodlama ajanı harness'ı. İnsan niyeti girer, doğrulanmış yazılım d
 
 ## Kurulum
 
-v1.0.9 için yükleyiciler ve sağlama toplamları [GitHub releases sayfasında](https://github.com/ftooling/fcode/releases) yayımlanır. Kurulum betikleri `PATH`'inize dokunmadan önce bir sürümü indirir ve `SHA256SUMS.txt` dosyasını doğrular.
+v1.0.10 için yükleyiciler ve sağlama toplamları [GitHub releases sayfasında](https://github.com/ftooling/fcode/releases) yayımlanır. Kurulum betikleri `PATH`'inize dokunmadan önce bir sürümü indirir ve `SHA256SUMS.txt` dosyasını doğrular.
 
 ```powershell
 # Windows PowerShell
@@ -54,8 +55,6 @@ irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | 
 ```bash
 # Linux / macOS
 curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
-brew tap ftooling/tap
-brew install fcode
 ```
 
 ## İlk komutlar

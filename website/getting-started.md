@@ -1,8 +1,8 @@
-# Getting Started (v1.0.9)
+# Getting Started (v1.0.10)
 
 fcode is a native Rust coding-agent harness. One daemon owns the journal and the
 agent loop; the terminal, the desktop app, and editor integrations are clients of
-that daemon. This page covers v1.0.9 and gets you from a clone to a verified
+that daemon. This page covers v1.0.10 and gets you from a clone to a verified
 change.
 
 ## Requirements
@@ -32,11 +32,11 @@ Binary outputs:
 
 | Binary | Purpose |
 |---|---|
-| `target/release/fcode` | unified CLI (v1.0.9) |
-| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.9) |
-| `target/release/fcode-tui` | Ratatui client (v1.0.9) |
-| `target/release/fcode-mcp` | MCP server over stdio (v1.0.9) |
-| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.9) |
+| `target/release/fcode` | unified CLI (v1.0.10) |
+| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.10) |
+| `target/release/fcode-tui` | Ratatui client (v1.0.10) |
+| `target/release/fcode-mcp` | MCP server over stdio (v1.0.10) |
+| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.10) |
 
 To install the CLI and the daemon onto your `PATH` instead:
 
@@ -52,7 +52,7 @@ That installs the `fcode-cli` package's binaries: both `fcode` and `fcode-daemon
 Prebuilt archives for Linux and macOS, and a Windows installer, plus
 `SHA256SUMS.txt`, are published on the
 [GitHub releases page](https://github.com/ftooling/fcode/releases), and the
-PowerShell, curl, Homebrew, and Scoop channels are documented on the
+PowerShell and curl channels are documented on the
 [home page](./).
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).

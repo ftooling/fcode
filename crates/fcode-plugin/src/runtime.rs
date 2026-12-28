@@ -1090,13 +1090,7 @@ pub fn run_declared_command(
                 #[cfg(unix)]
                 {
                     let pid = child.id();
-                    let _ = std::process::Command::new("kill")
-                        .arg("-KILL")
-                        .arg(format!("-{pid}"))
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
+                    let _ = fcode_winjob::kill_process_group(pid);
                 }
                 #[cfg(windows)]
                 if let Some(job) = &job {
