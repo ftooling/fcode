@@ -170,13 +170,17 @@ fcode acp --protocol 2
 Structured notifications over ACP:
 
 - `AgentMessageChunk`: incremental assistant text with a per-turn message id as
-  provider deltas arrive; non-streaming providers emit one complete chunk;
+  provider deltas arrive;
 - `ToolCall` / `ToolCallUpdate`: name, raw input, status, `rawOutput`
   (`ok`, `output`, `duration_ms`) and `_meta`;
 - `UsageUpdate`: per-step input/output/reasoning/cached token counts in `_meta`
   with step index and model;
 - daemon SSE emits the same `tool_call_requested`, `tool_call_completed`, and
   `step_completed` journal events.
+
+Non-streaming fallback: when the provider emits no deltas, the whole journal
+answer is delivered as one message at prompt completion — a single complete
+`AgentMessageChunk` on v1, an `AgentMessage` on v2.
 
 ACP sessions default to non-interactive `auto`; explicit `approval-required`
 uses a fail-closed headless approval gate (deny immediately, never stall).
@@ -191,8 +195,12 @@ protocol test suite only.
 - Cancellation returns the user message id and a cancelled/idle terminal state.
 - Close releases the session; a later prompt is rejected.
 - Streamed agent text is emitted as chunks; tool execution stays inside the
-  engine. After any non-empty assistant chunk was streamed, the final
-  `AgentMessage` is not duplicated.
+  engine. The journal reply is authoritative and is reconciled against what was
+  streamed when the turn completes: suppression happens only when the stream
+  delivered exactly that text; a stream cut short receives the missing tail
+  under the same per-turn message id; a stream that diverged (or never started)
+  receives the whole reply. A client is never left with less than the journaled
+  answer.
 
 ### Editor configuration
 

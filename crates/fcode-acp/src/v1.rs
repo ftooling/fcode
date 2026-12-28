@@ -220,7 +220,7 @@ async fn execute_turn(
         Cancelled,
         SendError(Error),
     }
-    let mut streamed_assistant = false;
+    let mut streamed = crate::executor::StreamReplay::default();
     let exit = loop {
         tokio::select! {
             biased;
@@ -233,8 +233,12 @@ async fn execute_turn(
                 });
             }
             Some(event) = event_rx.recv() => {
-                if matches!(&event, ExecutorEvent::AssistantDelta { text, .. } if !text.is_empty()) {
-                    streamed_assistant = true;
+                match &event {
+                    ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                        streamed.record(turn_id, text);
+                    }
+                    ExecutorEvent::ToolCallStarted { .. } => streamed.break_message(),
+                    _ => {}
                 }
                 if let Err(error) = send_v1_event(&connection, &request.session_id, event) {
                     cancel.cancel();
@@ -272,8 +276,12 @@ async fn execute_turn(
         }
     };
     while let Ok(event) = event_rx.try_recv() {
-        if matches!(&event, ExecutorEvent::AssistantDelta { text, .. } if !text.is_empty()) {
-            streamed_assistant = true;
+        match &event {
+            ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                streamed.record(turn_id, text);
+            }
+            ExecutorEvent::ToolCallStarted { .. } => streamed.break_message(),
+            _ => {}
         }
         if let Err(error) = send_v1_event(&connection, &request.session_id, event) {
             let result = responder.respond_with_error(error);
@@ -291,19 +299,31 @@ async fn execute_turn(
             Stop::Cancelled => StopReason::Cancelled,
         }
     };
-    if !cancelled && !reply.text.is_empty() && !streamed_assistant {
-        let message_id = Uuid::new_v4().to_string();
-        if let Err(error) = connection.send_notification(SessionNotification::new(
-            request.session_id.clone(),
-            SessionUpdate::AgentMessageChunk(
-                ContentChunk::new(ContentBlock::Text(TextContent::new(reply.text))).message_id(
-                    agent_client_protocol::v1::schema::MessageId::new(message_id),
+    if !cancelled && !reply.text.is_empty() {
+        // The durable reply is authoritative. Suppress it only when the stream
+        // delivered exactly that text; a shorter or divergent stream must be
+        // completed, otherwise the client loses the tail of the answer.
+        let pending = match streamed.missing(&reply.text) {
+            crate::executor::MissingReply::Complete => None,
+            crate::executor::MissingReply::Tail { turn_id, text } => Some((turn_id, text)),
+            crate::executor::MissingReply::Whole => Some((None, reply.text.as_str())),
+        };
+        if let Some((turn_id, text)) = pending {
+            let message_id = match turn_id {
+                Some(turn_id) => MessageId::new(format!("fcode-turn-{turn_id}")),
+                None => MessageId::new(Uuid::new_v4().to_string()),
+            };
+            if let Err(error) = connection.send_notification(SessionNotification::new(
+                request.session_id.clone(),
+                SessionUpdate::AgentMessageChunk(
+                    ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
+                        .message_id(message_id),
                 ),
-            ),
-        )) {
-            let result = responder.respond_with_error(error);
-            sessions.finish_prompt(&session_id, &cancel);
-            return result;
+            )) {
+                let result = responder.respond_with_error(error);
+                sessions.finish_prompt(&session_id, &cancel);
+                return result;
+            }
         }
     }
     // Keep turn ownership through response delivery. The next prompt starts

@@ -258,7 +258,7 @@ async fn execute_turn(
         Cancelled,
         SendError(Error),
     }
-    let mut streamed_assistant = false;
+    let mut streamed = crate::executor::StreamReplay::default();
     let exit = loop {
         tokio::select! {
             biased;
@@ -271,8 +271,12 @@ async fn execute_turn(
                 });
             }
             Some(event) = event_rx.recv() => {
-                if matches!(&event, ExecutorEvent::AssistantDelta { text, .. } if !text.is_empty()) {
-                    streamed_assistant = true;
+                match &event {
+                    ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                        streamed.record(turn_id, text);
+                    }
+                    ExecutorEvent::ToolCallStarted { .. } => streamed.break_message(),
+                    _ => {}
                 }
                 if let Err(error) = send_v2_event(&connection, &request.session_id, event) {
                     cancel.cancel();
@@ -313,8 +317,12 @@ async fn execute_turn(
         }
     };
     while let Ok(event) = event_rx.try_recv() {
-        if matches!(&event, ExecutorEvent::AssistantDelta { text, .. } if !text.is_empty()) {
-            streamed_assistant = true;
+        match &event {
+            ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                streamed.record(turn_id, text);
+            }
+            ExecutorEvent::ToolCallStarted { .. } => streamed.break_message(),
+            _ => {}
         }
         if let Err(error) = send_v2_event(&connection, &request.session_id, event) {
             let _ = send_idle(&connection, &request, None);
@@ -329,19 +337,36 @@ async fn execute_turn(
         sessions.finish_prompt(&session_id, &cancel);
         return result;
     }
-    if !reply.text.is_empty() && !streamed_assistant {
-        let agent_message_id = MessageId::new(Uuid::new_v4().to_string());
-        if let Err(error) = connection.send_notification(UpdateSessionNotification::new(
-            request.session_id.clone(),
-            SessionUpdate::AgentMessage(
-                AgentMessage::new(agent_message_id)
-                    .content(vec![ContentBlock::Text(TextContent::new(reply.text))]),
-            ),
-        )) {
-            let _ = send_idle(&connection, &request, None);
-            let response = responder.respond_with_error(error);
-            sessions.finish_prompt(&session_id, &cancel);
-            return response;
+    if !reply.text.is_empty() {
+        // The journal reply is authoritative. Suppress it only when the stream
+        // delivered exactly that text; a shorter stream gets the missing tail
+        // under the streamed message id, and a divergent stream gets the whole
+        // reply. Losing part of the answer is never acceptable.
+        let pending = match streamed.missing(&reply.text) {
+            crate::executor::MissingReply::Complete => None,
+            crate::executor::MissingReply::Tail { turn_id, text } => Some((turn_id, text)),
+            crate::executor::MissingReply::Whole => Some((None, reply.text.as_str())),
+        };
+        if let Some((turn_id, text)) = pending {
+            let update = match turn_id {
+                Some(turn_id) => SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                    ContentBlock::Text(TextContent::new(text)),
+                    MessageId::new(format!("fcode-turn-{turn_id}")),
+                )),
+                None => SessionUpdate::AgentMessage(
+                    AgentMessage::new(MessageId::new(Uuid::new_v4().to_string()))
+                        .content(vec![ContentBlock::Text(TextContent::new(text))]),
+                ),
+            };
+            if let Err(error) = connection.send_notification(UpdateSessionNotification::new(
+                request.session_id.clone(),
+                update,
+            )) {
+                let _ = send_idle(&connection, &request, None);
+                let response = responder.respond_with_error(error);
+                sessions.finish_prompt(&session_id, &cancel);
+                return response;
+            }
         }
     }
     let stop_reason = match reply.stop {

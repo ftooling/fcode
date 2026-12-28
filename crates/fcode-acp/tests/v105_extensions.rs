@@ -31,16 +31,9 @@ impl PromptExecutor for RecordingExecutor {
             .expect("contexts")
             .push(context.clone());
         if let Some(sink) = &context.events {
-            sink(ExecutorEvent::AssistantDelta {
-                turn_id: "t1".to_string(),
-                text: "Hel".to_string(),
-                reasoning: Some("think ".to_string()),
-            });
-            sink(ExecutorEvent::AssistantDelta {
-                turn_id: "t1".to_string(),
-                text: "lo".to_string(),
-                reasoning: None,
-            });
+            // Mirror the real engine ordering: an intermediate step's tool
+            // activity completes before the final step streams its text, and
+            // the reply equals exactly that streamed final text.
             sink(ExecutorEvent::ToolCallStarted {
                 turn_id: "t1".to_string(),
                 call_id: "call-1".to_string(),
@@ -69,9 +62,19 @@ impl PromptExecutor for RecordingExecutor {
                 tool_calls: 1,
                 duration_ms: 12,
             });
+            sink(ExecutorEvent::AssistantDelta {
+                turn_id: "t1".to_string(),
+                text: "Hel".to_string(),
+                reasoning: Some("think ".to_string()),
+            });
+            sink(ExecutorEvent::AssistantDelta {
+                turn_id: "t1".to_string(),
+                text: "lo".to_string(),
+                reasoning: None,
+            });
         }
         Ok(PromptReply {
-            text: "answer text".to_string(),
+            text: "Hello".to_string(),
             stop: Stop::EndTurn,
         })
     }
@@ -258,10 +261,24 @@ async fn v1_native_mcp_and_meta_options_reach_executor_and_events_stream() {
         .as_str()
         .expect("chunk message id");
     assert_eq!(chunks[1]["update"]["messageId"], json!(first_id));
-    assert!(
-        !updates
+    // The complete stream delivered exactly the authoritative reply once: no
+    // extra chunk and no repeated full message may follow the deltas.
+    assert_eq!(
+        chunks
             .iter()
-            .any(|update| update["update"]["content"]["text"] == json!("answer text")),
+            .map(|chunk| chunk["update"]["content"]["text"]
+                .as_str()
+                .expect("chunk text"))
+            .collect::<String>(),
+        "Hello",
+        "streamed chunks reconstruct the authoritative reply exactly"
+    );
+    assert!(
+        !updates.iter().any(|update| {
+            let session_update = update["update"]["sessionUpdate"].as_str().unwrap_or("");
+            session_update != "agent_message_chunk"
+                && update["update"]["content"]["text"] == json!("Hello")
+        }),
         "streamed turns must not repeat the full reply after deltas"
     );
 }
@@ -438,11 +455,313 @@ async fn v2_meta_options_and_structured_updates_stream() {
         chunks[0]["update"]["messageId"],
         chunks[1]["update"]["messageId"]
     );
+    assert_eq!(
+        chunks
+            .iter()
+            .map(|chunk| chunk["update"]["content"]["text"]
+                .as_str()
+                .expect("chunk text"))
+            .collect::<String>(),
+        "Hello",
+        "v2 streamed chunks reconstruct the authoritative reply exactly"
+    );
     assert!(
         !json_updates.iter().any(|value| {
             value["update"]["sessionUpdate"] == json!("agent_message")
-                && value["update"]["content"][0]["text"] == json!("answer text")
+                && value["update"]["content"][0]["text"] == json!("Hello")
         }),
         "v2 streamed turns must not send a duplicate full agent_message"
+    );
+}
+
+/// One scripted executor action for stream reconciliation tests.
+enum Script {
+    /// Stream one assistant delta for a turn.
+    Delta(&'static str, &'static str),
+    /// A tool call boundary: the engine starts a fresh assistant message
+    /// after this, so earlier streamed text is no longer part of the reply.
+    ToolCall,
+}
+
+/// Executor that streams a fixed script and returns a fixed reply, modelling
+/// complete, truncated, diverged and multi-step streams against the journal.
+struct ScriptedExecutor {
+    script: Vec<Script>,
+    reply: &'static str,
+}
+
+impl PromptExecutor for ScriptedExecutor {
+    fn execute(&self, context: &PromptContext) -> Result<PromptReply, ExecutorError> {
+        if let Some(sink) = &context.events {
+            for entry in &self.script {
+                match entry {
+                    Script::Delta(turn_id, text) => sink(ExecutorEvent::AssistantDelta {
+                        turn_id: (*turn_id).to_string(),
+                        text: (*text).to_string(),
+                        reasoning: None,
+                    }),
+                    Script::ToolCall => {
+                        sink(ExecutorEvent::ToolCallStarted {
+                            turn_id: "t1".to_string(),
+                            call_id: "call-1".to_string(),
+                            provider_call_id: None,
+                            tool: "read_file".to_string(),
+                            arguments: json!({"path": "README.md"}),
+                        });
+                        sink(ExecutorEvent::ToolCallCompleted {
+                            turn_id: "t1".to_string(),
+                            call_id: "call-1".to_string(),
+                            tool: "read_file".to_string(),
+                            ok: true,
+                            output: "ok".to_string(),
+                            duration_ms: 1,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(PromptReply {
+            text: self.reply.to_string(),
+            stop: Stop::EndTurn,
+        })
+    }
+}
+
+fn chunk_texts(updates: &[serde_json::Value]) -> Vec<(String, String)> {
+    updates
+        .iter()
+        .filter(|update| update["update"]["sessionUpdate"] == json!("agent_message_chunk"))
+        .map(|update| {
+            (
+                update["update"]["messageId"]
+                    .as_str()
+                    .expect("chunk message id")
+                    .to_string(),
+                update["update"]["content"]["text"]
+                    .as_str()
+                    .expect("chunk text")
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
+async fn run_v1_script(script: Vec<Script>, reply: &'static str) -> Vec<serde_json::Value> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let executor = Arc::new(ScriptedExecutor { script, reply });
+    let (client_transport, server_transport) = Channel::duplex();
+    let server = tokio::spawn(async move {
+        fcode_acp::v1::serve_with_transport(server_transport, executor).await
+    });
+    let updates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let updates_handler = Arc::clone(&updates);
+    Client
+        .v1()
+        .name("stream-reconcile-test")
+        .on_receive_notification(
+            async move |notification: agent_client_protocol::v1::schema::SessionNotification,
+                        _cx| {
+                updates_handler
+                    .lock()
+                    .expect("updates")
+                    .push(serde_json::to_value(&notification).expect("json"));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(client_transport, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let new_request: NewSessionRequest = serde_json::from_value(json!({
+                "cwd": dir.path(),
+                "mcpServers": []
+            }))
+            .expect("new session request");
+            let new = cx.send_request(new_request).block_task().await?;
+            let prompt_request: PromptRequest = serde_json::from_value(json!({
+                "sessionId": new.session_id,
+                "prompt": [{"type": "text", "text": "hello"}]
+            }))
+            .expect("prompt request");
+            let prompt = cx.send_request(prompt_request).block_task().await?;
+            assert_eq!(
+                prompt.stop_reason,
+                agent_client_protocol::v1::schema::StopReason::EndTurn
+            );
+            // Notifications are queued before the prompt response, so a short
+            // settle window is enough for the client to have received them.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            cx.send_request(CloseSessionRequest::new(new.session_id))
+                .block_task()
+                .await?;
+            Ok(())
+        })
+        .await
+        .expect("client session");
+    let result = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("server exits")
+        .expect("server task");
+    assert!(result.is_ok());
+    updates.lock().expect("updates").clone()
+}
+
+async fn run_v2_script(script: Vec<Script>, reply: &'static str) -> Vec<serde_json::Value> {
+    use agent_client_protocol::v2::ConnectionTo as V2ConnectionTo;
+    use agent_client_protocol::v2::schema::{
+        CloseSessionRequest as V2Close, Implementation as V2Impl, InitializeRequest as V2Init,
+        NewSessionRequest as V2New, PromptRequest as V2Prompt, UpdateSessionNotification,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let executor = Arc::new(ScriptedExecutor { script, reply });
+    let (client_transport, server_transport) = Channel::duplex();
+    let server = tokio::spawn(async move {
+        fcode_acp::v2::serve_with_transport(server_transport, executor).await
+    });
+    let updates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let updates_handler = Arc::clone(&updates);
+    Client
+        .v2()
+        .name("stream-reconcile-test")
+        .on_receive_notification(
+            async move |notification: UpdateSessionNotification, _cx| {
+                updates_handler
+                    .lock()
+                    .expect("updates")
+                    .push(serde_json::to_value(&notification).expect("json"));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(client_transport, async move |cx: V2ConnectionTo<Agent>| {
+            cx.send_request(V2Init::new(ProtocolVersion::V2, V2Impl::new("test", "1")))
+                .block_task()
+                .await?;
+            let new_request: V2New = serde_json::from_value(json!({
+                "cwd": dir.path(),
+                "mcpServers": []
+            }))
+            .expect("new session request");
+            let new = cx.send_request(new_request).block_task().await?;
+            let prompt_request: V2Prompt = serde_json::from_value(json!({
+                "sessionId": new.session_id,
+                "prompt": [{"type": "text", "text": "hello"}]
+            }))
+            .expect("prompt request");
+            cx.send_request(prompt_request).block_task().await?;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            cx.send_request(V2Close::new(new.session_id))
+                .block_task()
+                .await?;
+            Ok(())
+        })
+        .await
+        .expect("client session");
+    let result = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("server exits")
+        .expect("server task");
+    assert!(result.is_ok());
+    updates.lock().expect("updates").clone()
+}
+
+#[tokio::test]
+async fn v1_truncated_stream_gets_the_missing_tail_under_the_same_message() {
+    // The journal is authoritative: a stream cut before the end of the answer
+    // must receive exactly the remainder, appended under the streamed message.
+    let updates = run_v1_script(vec![Script::Delta("t2", "Hel")], "Hello").await;
+    let chunks = chunk_texts(&updates);
+    assert_eq!(
+        chunks,
+        vec![
+            ("fcode-turn-t2".to_string(), "Hel".to_string()),
+            ("fcode-turn-t2".to_string(), "lo".to_string()),
+        ],
+        "the client must receive only the missing tail under the same message id"
+    );
+    assert_eq!(
+        chunks
+            .iter()
+            .filter(|(id, _)| id == "fcode-turn-t2")
+            .map(|(_, text)| text.as_str())
+            .collect::<String>(),
+        "Hello"
+    );
+}
+
+#[tokio::test]
+async fn v1_divergent_stream_gets_the_whole_authoritative_reply() {
+    // Streamed text that is not a prefix of the reply cannot be completed by a
+    // tail; the authoritative reply must be delivered whole instead.
+    let updates = run_v1_script(vec![Script::Delta("t2", "Xyz")], "Hello").await;
+    let chunks = chunk_texts(&updates);
+    assert_eq!(chunks.len(), 2, "streamed chunk plus whole reply");
+    assert_eq!(chunks[0], ("fcode-turn-t2".to_string(), "Xyz".to_string()));
+    assert_eq!(chunks[1].1, "Hello");
+    assert_ne!(chunks[1].0, chunks[0].0, "whole reply opens a new message");
+}
+
+#[tokio::test]
+async fn v1_tool_boundary_between_steps_does_not_duplicate_the_reply() {
+    // Text streamed before a tool call belongs to an earlier model step. The
+    // final step's text still matches the reply, so nothing may be resent.
+    let updates = run_v1_script(
+        vec![
+            Script::Delta("t1", "Step one "),
+            Script::ToolCall,
+            Script::Delta("t1", "Hel"),
+            Script::Delta("t1", "lo"),
+        ],
+        "Hello",
+    )
+    .await;
+    let chunks = chunk_texts(&updates);
+    assert_eq!(chunks.len(), 3, "no full reply may follow the steps");
+    assert_eq!(chunks[0].1, "Step one ");
+    assert_eq!(chunks[1].1, "Hel");
+    assert_eq!(chunks[2].1, "lo");
+}
+
+#[tokio::test]
+async fn v2_truncated_stream_gets_the_missing_tail_under_the_same_message() {
+    let updates = run_v2_script(vec![Script::Delta("t2", "Hel")], "Hello").await;
+    let chunks = chunk_texts(&updates);
+    assert_eq!(
+        chunks,
+        vec![
+            ("fcode-turn-t2".to_string(), "Hel".to_string()),
+            ("fcode-turn-t2".to_string(), "lo".to_string()),
+        ],
+        "v2 must deliver only the missing tail under the same message id"
+    );
+    assert!(
+        !updates.iter().any(|update| {
+            update["update"]["sessionUpdate"] == json!("agent_message")
+                && update["update"]["content"][0]["text"] == json!("Hello")
+        }),
+        "the tail must not be duplicated as a full agent_message"
+    );
+}
+
+#[tokio::test]
+async fn v2_divergent_stream_gets_the_whole_authoritative_reply() {
+    let updates = run_v2_script(vec![Script::Delta("t2", "Xyz")], "Hello").await;
+    let chunks = chunk_texts(&updates);
+    assert_eq!(
+        chunks,
+        vec![("fcode-turn-t2".to_string(), "Xyz".to_string())]
+    );
+    let full: Vec<&serde_json::Value> = updates
+        .iter()
+        .filter(|update| update["update"]["sessionUpdate"] == json!("agent_message"))
+        .collect();
+    assert_eq!(full.len(), 1, "the whole reply arrives exactly once");
+    assert_eq!(full[0]["update"]["content"][0]["text"], json!("Hello"));
+    assert_ne!(
+        full[0]["update"]["messageId"].as_str().expect("id"),
+        "fcode-turn-t2",
+        "the whole reply must not extend the diverged stream message"
     );
 }

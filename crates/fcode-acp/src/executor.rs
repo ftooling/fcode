@@ -141,6 +141,85 @@ pub enum ExecutorEvent {
 /// Sink receiving structured executor events.
 pub type EventSink = Arc<dyn Fn(ExecutorEvent) + Send + Sync>;
 
+/// Cap on text tracked while reconciling streamed chunks with the authoritative
+/// reply. A longer stream falls back to delivering the reply whole instead of
+/// growing a per-turn buffer without bound.
+const MAX_TRACKED_STREAM_BYTES: usize = 4 * 1024 * 1024;
+
+/// What an ACP client still needs before the authoritative reply is complete.
+#[derive(Debug)]
+pub(crate) enum MissingReply<'a> {
+    /// Every character of the reply already reached the client as a chunk.
+    Complete,
+    /// `text` completes the message the client has been streaming and must be
+    /// delivered under the same message id.
+    Tail {
+        /// Turn whose streamed message is being completed.
+        turn_id: Option<String>,
+        /// Text the client never received.
+        text: &'a str,
+    },
+    /// Nothing usable was streamed, or the stream diverged from the reply: the
+    /// reply must be delivered as one complete message.
+    Whole,
+}
+
+/// Tracks streamed assistant text so a cut or lagged stream cannot silently
+/// drop part of the answer the journal considers authoritative.
+#[derive(Debug, Default)]
+pub(crate) struct StreamReplay {
+    text: String,
+    message_turn_id: Option<String>,
+    overflowed: bool,
+}
+
+impl StreamReplay {
+    /// Records one streamed delta for `turn_id`.
+    pub(crate) fn record(&mut self, turn_id: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.message_turn_id.as_deref() != Some(turn_id) {
+            self.message_turn_id = Some(turn_id.to_string());
+            self.text.clear();
+            self.overflowed = false;
+        }
+        if self.overflowed {
+            return;
+        }
+        if self.text.len().saturating_add(text.len()) > MAX_TRACKED_STREAM_BYTES {
+            self.overflowed = true;
+            self.text.clear();
+            return;
+        }
+        self.text.push_str(text);
+    }
+
+    /// Ends the tracked message. The engine starts a new assistant message with
+    /// each model step, while the authoritative reply only reports the last one.
+    pub(crate) fn break_message(&mut self) {
+        self.text.clear();
+        self.overflowed = false;
+    }
+
+    /// Compares what the client received with the authoritative `reply`.
+    pub(crate) fn missing<'a>(&self, reply: &'a str) -> MissingReply<'a> {
+        if self.overflowed || self.text.is_empty() {
+            return MissingReply::Whole;
+        }
+        if self.text == reply {
+            return MissingReply::Complete;
+        }
+        match reply.strip_prefix(self.text.as_str()) {
+            Some(text) => MissingReply::Tail {
+                turn_id: self.message_turn_id.clone(),
+                text,
+            },
+            None => MissingReply::Whole,
+        }
+    }
+}
+
 /// One prompt handed to the executor.
 #[derive(Clone)]
 pub struct PromptContext {
@@ -244,5 +323,80 @@ impl PromptExecutor for EchoExecutor {
             text: format!("{}: {}", self.prefix, context.text),
             stop: Stop::EndTurn,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MissingReply, StreamReplay};
+
+    #[test]
+    fn complete_stream_suppresses_the_reply() {
+        let mut replay = StreamReplay::default();
+        replay.record("t1", "Hel");
+        replay.record("t1", "lo");
+        assert!(matches!(replay.missing("Hello"), MissingReply::Complete));
+    }
+
+    #[test]
+    fn truncated_stream_yields_the_missing_tail_under_the_same_turn() {
+        let mut replay = StreamReplay::default();
+        replay.record("t1", "Hel");
+        match replay.missing("Hello") {
+            MissingReply::Tail { turn_id, text } => {
+                assert_eq!(turn_id.as_deref(), Some("t1"));
+                assert_eq!(text, "lo");
+            }
+            other => panic!("expected a tail, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_stream_delivers_the_whole_reply() {
+        let replay = StreamReplay::default();
+        assert!(matches!(replay.missing("Hello"), MissingReply::Whole));
+    }
+
+    #[test]
+    fn divergent_stream_delivers_the_whole_reply() {
+        let mut replay = StreamReplay::default();
+        replay.record("t1", "Xyz");
+        assert!(matches!(replay.missing("Hello"), MissingReply::Whole));
+    }
+
+    #[test]
+    fn a_new_turn_resets_the_tracked_message() {
+        let mut replay = StreamReplay::default();
+        replay.record("t1", "Hello");
+        replay.record("t2", "Hel");
+        match replay.missing("Hello") {
+            MissingReply::Tail { turn_id, text } => {
+                assert_eq!(turn_id.as_deref(), Some("t2"));
+                assert_eq!(text, "lo");
+            }
+            other => panic!("expected a tail for the new turn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tool_boundary_drops_earlier_step_text() {
+        let mut replay = StreamReplay::default();
+        replay.record("t1", "Step one ");
+        replay.break_message();
+        replay.record("t1", "Hel");
+        replay.record("t1", "lo");
+        assert!(matches!(replay.missing("Hello"), MissingReply::Complete));
+    }
+
+    #[test]
+    fn an_overflowed_stream_falls_back_to_the_whole_reply() {
+        let mut replay = StreamReplay::default();
+        let huge = "x".repeat(super::MAX_TRACKED_STREAM_BYTES + 1);
+        replay.record("t1", &huge);
+        assert!(matches!(replay.missing("x"), MissingReply::Whole));
+        // Tracking resumes for a later message once the buffer is reset.
+        replay.break_message();
+        replay.record("t1", "Hel");
+        assert!(matches!(replay.missing("Hello"), MissingReply::Tail { .. }));
     }
 }
