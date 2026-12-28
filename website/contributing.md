@@ -42,14 +42,23 @@ preference:
 
 ## Local setup
 
+The repository builds with the `stable` Rust toolchain selected by
+`rust-toolchain.toml`; the minimum supported version is 1.90 (`rust-version` in
+the root `Cargo.toml`).
+
+Node.js 22+ (with npm) and pnpm are needed too; CI uses pnpm 10.15.0, so install Node.js from [nodejs.org](https://nodejs.org/) and pnpm from [pnpm.io/installation](https://pnpm.io/installation).
+
 ```bash
-rustup toolchain install 1.90.0
-cargo install cargo-nextest cargo-deny cargo-xwin just lefthook
+rustup toolchain install stable
+cargo install cargo-nextest cargo-deny cargo-xwin just
+npm install -g lefthook
 lefthook install
 
 pnpm --dir apps/desktop install
 pnpm --dir website install
 ```
+
+If npm reports `EACCES`, use a prefix you own, for example `npm config set prefix ~/.local` with `~/.local/bin` on your `PATH`, and do not use `sudo`.
 
 Provider keys are optional and only needed for opt-in live tests:
 

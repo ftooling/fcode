@@ -25,13 +25,22 @@ Welcome! `fcode` is an open-source native Rust coding-agent harness (AGPL-3.0-or
 
 ## 2. Local setup
 
+The repository builds with the `stable` Rust toolchain selected by
+`rust-toolchain.toml`; the minimum supported version is 1.90 (`rust-version` in
+the root `Cargo.toml`).
+
+Node.js 22+ (with npm) and pnpm are needed too; CI uses pnpm 10.15.0, so install Node.js from [nodejs.org](https://nodejs.org/) and pnpm from [pnpm.io/installation](https://pnpm.io/installation).
+
 ```bash
-rustup toolchain install 1.90.0
-cargo install cargo-nextest cargo-deny cargo-xwin just lefthook
+rustup toolchain install stable
+cargo install cargo-nextest cargo-deny cargo-xwin just
+npm install -g lefthook
 lefthook install
 
 pnpm --dir apps/desktop install
 ```
+
+If npm reports `EACCES`, use a prefix you own, for example `npm config set prefix ~/.local` with `~/.local/bin` on your `PATH`, and do not use `sudo`.
 
 Unit and integration tests run offline against local mock HTTP transports. To run opt-in live provider smoke tests against any configured provider, set generic test variables in your shell or gitignored `~/.config/fcode/secrets.env`:
 
