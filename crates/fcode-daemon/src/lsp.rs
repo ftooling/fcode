@@ -160,9 +160,11 @@ impl ProcessGuard {
             let mut slot = self.child.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(mut child) = slot.take() {
                 // The child is still ours and unreaped, so its process group
-                // cannot belong to a recycled pid.
+                // cannot belong to a recycled pid. The shared helper sends the
+                // kernel `kill` syscall; the child was spawned with
+                // `process_group(0)`, so its group id equals its pid.
                 if let Some(pid) = child.id() {
-                    kill_process_group(pid);
+                    let _ = fcode_winjob::kill_process_group(pid);
                 }
                 let _ = child.start_kill();
                 // Dropping hands the unreaped child to the tokio orphan
@@ -223,22 +225,6 @@ async fn reap_warm_child(guard: Arc<ProcessGuard>) {
         }
         tokio::time::sleep(REAPER_POLL).await;
     }
-}
-
-#[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    // Never run an external `kill` here: a PATH lookup could execute a
-    // repository-supplied binary, and even the system procps `kill` is unsafe
-    // for group signalling (procps 4.0.x misparses `-<pid>` arguments). The
-    // direct syscall through rustix needs no unsafe code. The child was
-    // spawned with `process_group(0)`, so its group id equals its pid.
-    if pid <= 1 {
-        return;
-    }
-    let Some(pid) = rustix::process::Pid::from_raw(pid.cast_signed()) else {
-        return;
-    };
-    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
 }
 
 /// One inbound LSP message plus its body size for queue accounting.
@@ -365,8 +351,8 @@ struct LspServer {
     stdin: ChildStdin,
     rx: mpsc::Receiver<QueuedMessage>,
     queue_bytes: Arc<AtomicUsize>,
-    /// Sticky flag: at least one inbound message was dropped before or during
-    /// enqueue. A diagnostics timeout must then fail instead of claiming the
+    /// Sticky flag: at least one inbound message was dropped or the stream
+    /// became unreadable. Diagnostics must then fail instead of claiming the
     /// file has no problems.
     dropped: Arc<AtomicBool>,
     reader_task: Option<JoinHandle<()>>,
@@ -572,6 +558,9 @@ impl LspServer {
     }
 
     async fn next_until(&mut self, deadline: Instant) -> Option<Value> {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let message = match tokio::time::timeout_at(deadline, self.rx.recv()).await {
             Ok(Some(message)) => message,
             _ => return None,
@@ -597,7 +586,13 @@ impl LspServer {
         self.write_message(&message).await?;
         let deadline = Instant::now() + timeout;
         loop {
+            if self.dropped.load(Ordering::Acquire) {
+                return Err(());
+            }
             let incoming = self.next_until(deadline).await.ok_or(())?;
+            if self.dropped.load(Ordering::Acquire) {
+                return Err(());
+            }
             if incoming.get("method").is_none()
                 && incoming.get("id").and_then(Value::as_i64) == Some(id)
             {
@@ -606,7 +601,7 @@ impl LspServer {
                 }
                 return Ok(incoming.get("result").cloned().unwrap_or(Value::Null));
             }
-            self.handle_incoming(&incoming).await;
+            self.handle_incoming(&incoming, deadline).await?;
         }
     }
 
@@ -619,13 +614,17 @@ impl LspServer {
         self.write_message(&message).await
     }
 
-    async fn handle_incoming(&mut self, message: &Value) {
+    async fn handle_incoming(&mut self, message: &Value, deadline: Instant) -> Result<(), ()> {
         let Some(method) = message.get("method").and_then(Value::as_str) else {
-            return;
+            return Ok(());
         };
         let Some(id) = message.get("id").cloned() else {
-            return;
+            return Ok(());
         };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(());
+        }
         let result = if method == "workspace/configuration" {
             let count = message
                 .pointer("/params/items")
@@ -640,7 +639,9 @@ impl LspServer {
             "id": id,
             "result": result
         });
-        let _ = self.write_message(&response).await;
+        tokio::time::timeout(remaining, self.write_message(&response))
+            .await
+            .map_err(|_| ())?
     }
 
     async fn diagnostics(
@@ -656,6 +657,9 @@ impl LspServer {
             Ok(uri) => uri.to_string(),
             Err(_) => return Ok(None),
         };
+        if self.dropped.load(Ordering::Acquire) {
+            return Err(());
+        }
         let (open, version, evicted) = self.documents.touch(&uri);
         if let Some(closed_uri) = evicted {
             let params = json!({ "textDocument": { "uri": closed_uri } });
@@ -684,6 +688,9 @@ impl LspServer {
 
         let deadline = Instant::now() + self.diagnostics_timeout;
         loop {
+            if self.dropped.load(Ordering::Acquire) {
+                return Err(());
+            }
             let Some(message) = self.next_until(deadline).await else {
                 if self.rx.is_closed() {
                     return Err(());
@@ -696,11 +703,14 @@ impl LspServer {
                 }
                 return Ok(None);
             };
+            if self.dropped.load(Ordering::Acquire) {
+                return Err(());
+            }
             let Some(method) = message.get("method").and_then(Value::as_str) else {
                 continue;
             };
             if message.get("id").is_some() {
-                self.handle_incoming(&message).await;
+                self.handle_incoming(&message, deadline).await?;
                 continue;
             }
             if method != "textDocument/publishDiagnostics" {
@@ -726,7 +736,11 @@ impl LspServer {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            return Ok(format_diagnostics(workspace_root, path, &diagnostics));
+            let formatted = format_diagnostics(workspace_root, path, &diagnostics);
+            if self.dropped.load(Ordering::Acquire) {
+                return Err(());
+            }
+            return Ok(formatted);
         }
     }
 }
@@ -743,22 +757,35 @@ async fn reader_task<R: AsyncBufRead + Unpin>(
     queue_bytes: Arc<AtomicUsize>,
     dropped: Arc<AtomicBool>,
 ) {
-    while let Ok(Some((bytes, value))) = read_message(&mut reader).await {
+    loop {
+        let (bytes, value) = match read_message(&mut reader).await {
+            Ok(Some(message)) => message,
+            Ok(None) => break,
+            Err(_) => {
+                // Malformed, oversized, or truncated input means the stream
+                // can no longer be trusted to report a clean file.
+                dropped.store(true, Ordering::Release);
+                break;
+            }
+        };
         // Reserve queue budget before enqueue so the queued bytes can never
         // exceed the cap; messages over budget are dropped unqueued and the
         // drop is recorded so a later timeout cannot mean "no problems".
-        let reserved = reserve_queue_bytes(&queue_bytes, bytes, MAX_LSP_QUEUED_BYTES);
-        if !reserved {
+        if !reserve_queue_bytes(&queue_bytes, bytes, MAX_LSP_QUEUED_BYTES) {
             dropped.store(true, Ordering::Release);
-            continue;
+            break;
         }
         match tx.try_send(QueuedMessage { bytes, value }) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 release_queue_bytes(&queue_bytes, bytes);
                 dropped.store(true, Ordering::Release);
+                break;
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => break,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                release_queue_bytes(&queue_bytes, bytes);
+                break;
+            }
         }
     }
 }
@@ -1564,6 +1591,130 @@ sleep 300
     }
 
     #[cfg(unix)]
+    const MOCK_LSP_FLOOD_SCRIPT: &str = r#"#!/bin/sh
+# Responds to initialize, then sends one server request with a huge id and
+# stops reading stdin: writing the response can only block on the full pipe.
+cr=$(printf '\r')
+send_frame() {
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}
+big_id=$(head -c 300000 /dev/zero | tr '\000' a)
+len=0
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%"$cr"}
+  case "$line" in
+    [Cc]ontent-[Ll]ength:*)
+      len=${line#*:}
+      len=$(printf '%s' "$len" | tr -d ' \r')
+      ;;
+    '') break ;;
+    *) ;;
+  esac
+done
+if [ "$len" -gt 0 ]; then
+  dd bs=1 count="$len" 2>/dev/null > /dev/null
+fi
+send_frame '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"textDocumentSync":1}}}'
+send_frame "{\"jsonrpc\":\"2.0\",\"id\":\"$big_id\",\"method\":\"workspace/configuration\",\"params\":{\"items\":[]}}"
+sleep 300
+"#;
+
+    #[cfg(unix)]
+    const MOCK_LSP_EMPTY_SCRIPT: &str = r#"#!/bin/sh
+# Replies to didOpen/didChange with an empty diagnostics list.
+cr=$(printf '\r')
+send_frame() {
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%"$cr"}
+  case "$line" in
+    [Cc]ontent-[Ll]ength:*)
+      len=${line#*:}
+      len=$(printf '%s' "$len" | tr -d ' \r')
+      ;;
+    '') continue ;;
+    *) continue ;;
+  esac
+  IFS= read -r blank || exit 0
+  blank=${blank%"$cr"}
+  while [ -n "$blank" ]; do
+    IFS= read -r blank || exit 0
+    blank=${blank%"$cr"}
+  done
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  case "$body" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      send_frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}"
+      ;;
+    *'"method":"textDocument/didOpen"'*|*'"method":"textDocument/didChange"'*)
+      uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+      send_frame "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":[]}}"
+      ;;
+    *) ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn top_level_server_request_cannot_extend_diagnostics_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_mock_script(dir.path(), "flood_lsp.sh", MOCK_LSP_FLOOD_SCRIPT);
+        let file = dir.path().join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("write");
+
+        let mut server = start_mock_server(&script, &[], dir.path().to_path_buf()).await;
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while server.rx.is_empty() && std::time::Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!server.rx.is_empty(), "flood request was not queued");
+        server.diagnostics_timeout = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let result = server.diagnostics(dir.path(), &file).await;
+        let elapsed = started.elapsed();
+        server.shutdown();
+
+        assert!(
+            result.is_err(),
+            "overlong server request must fail: {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "server request handling outlived the diagnostics deadline: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_messages_never_report_empty_diagnostics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_mock_script(dir.path(), "empty_lsp.sh", MOCK_LSP_EMPTY_SCRIPT);
+        let file = dir.path().join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("write");
+
+        let mut server = start_mock_server(&script, &[], dir.path().to_path_buf()).await;
+        let clean = server.diagnostics(dir.path(), &file).await;
+        assert!(
+            matches!(clean, Ok(None)),
+            "expected Ok(None), got {clean:?}"
+        );
+        server.dropped.store(true, Ordering::Release);
+        let flagged = server.diagnostics(dir.path(), &file).await;
+        server.shutdown();
+        assert!(
+            flagged.is_err(),
+            "empty diagnostics after dropped data must not look clean: {flagged:?}"
+        );
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn timeout_reports_none_only_without_dropped_messages() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1645,6 +1796,27 @@ sleep 300
             dropped.load(Ordering::Acquire),
             "over-budget message must be flagged"
         );
+    }
+
+    #[tokio::test]
+    async fn reader_task_flags_malformed_input_as_dropped() {
+        let stream = b"Content-Length: 3\r\n\r\nnot".to_vec();
+        let (tx, mut rx) = mpsc::channel(4);
+        let queue_bytes = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        reader_task(
+            BufReader::new(std::io::Cursor::new(stream)),
+            tx,
+            Arc::clone(&queue_bytes),
+            Arc::clone(&dropped),
+        )
+        .await;
+
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "malformed input must flag lost data"
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
