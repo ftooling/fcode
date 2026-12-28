@@ -415,9 +415,8 @@ impl Policy {
         let case_insensitive = cfg!(windows);
         if is_absolute_pattern(pattern) {
             let expanded = expand_tilde(Path::new(pattern));
-            let normalized = normalize_for_match(&expanded);
-            let pattern_text = path_match_string(&normalized);
-            let candidate_text = path_match_string(path);
+            let pattern_text = canonical_match_string(&expanded);
+            let candidate_text = canonical_match_string(path);
             if has_glob(pattern) {
                 return glob_match(&pattern_text, &candidate_text, true, case_insensitive);
             }
@@ -1036,10 +1035,6 @@ fn normalize_for_match(path: &Path) -> PathBuf {
     normalized
 }
 
-fn slash_string(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
 fn has_glob(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?')
 }
@@ -1058,8 +1053,60 @@ fn strip_verbatim_prefix(text: &str) -> String {
     }
 }
 
+fn normalize_match_text(text: &str) -> String {
+    let text = strip_verbatim_prefix(&text.replace('\\', "/"));
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let mut normalized = String::with_capacity(text.len());
+        normalized.push((bytes[0] as char).to_ascii_uppercase());
+        normalized.push_str(&text[1..]);
+        return normalized;
+    }
+    text
+}
+
 fn path_match_string(path: &Path) -> String {
-    strip_verbatim_prefix(&slash_string(path))
+    normalize_match_text(&path.to_string_lossy())
+}
+
+/// Render a path or rule in the single canonical form used for matching.
+///
+/// Both sides of a match must pass through this function so that separators,
+/// the Windows verbatim prefix, drive-letter case, symlinks, and Windows 8.3
+/// short names resolve to the same form even when the leaf does not exist yet.
+fn canonical_match_string(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let slashed = raw.replace('\\', "/");
+    let stripped = strip_verbatim_prefix(&slashed);
+    let foreign_windows_drive = !cfg!(windows)
+        && stripped.as_bytes().get(..3).is_some_and(|prefix| {
+            prefix[0].is_ascii_alphabetic() && prefix[1] == b':' && prefix[2] == b'/'
+        });
+    if foreign_windows_drive {
+        return normalize_match_text(&raw);
+    }
+
+    let normalized = normalize_for_match(Path::new(&stripped));
+    let mut current = normalized.clone();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(&current) {
+            let mut resolved = canonical;
+            for component in suffix.iter().rev() {
+                resolved.push(component);
+            }
+            return path_match_string(&resolved);
+        }
+        let Some(file_name) = current.file_name() else {
+            break;
+        };
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        suffix.push(file_name.to_os_string());
+        current = parent.to_path_buf();
+    }
+    path_match_string(&normalized)
 }
 
 fn slash_path_starts_with(candidate: &str, prefix: &str, case_insensitive: bool) -> bool {
@@ -1132,7 +1179,7 @@ fn hard_pattern_matches(pattern: &Path, candidate: &Path, root: &Path) -> bool {
     {
         return false;
     }
-    let candidate_text = path_match_string(candidate);
+    let candidate_text = canonical_match_string(candidate);
     let candidate_lower = lowercase(&candidate_text);
 
     // Tilde patterns deny both the expanded home prefix and any path that
@@ -1140,7 +1187,7 @@ fn hard_pattern_matches(pattern: &Path, candidate: &Path, root: &Path) -> bool {
     // a temporary directory mounted as a home directory).
     if pattern_text == "~" {
         if let Some(home) = home_dir() {
-            let home_text = lowercase(&path_match_string(&normalize_for_match(&home)));
+            let home_text = lowercase(&canonical_match_string(&home));
             return slash_path_starts_with(&candidate_lower, &home_text, true);
         }
         return false;
@@ -1158,8 +1205,8 @@ fn hard_pattern_matches(pattern: &Path, candidate: &Path, root: &Path) -> bool {
             return true;
         }
         if let Some(home) = home_dir() {
-            let expanded = normalize_for_match(&home.join(relative));
-            let expanded_lower = lowercase(&path_match_string(&expanded));
+            let expanded = home.join(relative);
+            let expanded_lower = lowercase(&canonical_match_string(&expanded));
             if has_glob(relative) {
                 return glob_match(&expanded_lower, &candidate_lower, true, true);
             }
@@ -1170,7 +1217,11 @@ fn hard_pattern_matches(pattern: &Path, candidate: &Path, root: &Path) -> bool {
 
     let expanded_pattern = expand_tilde(Path::new(pattern_text));
     let pattern_is_absolute = is_absolute_pattern(pattern_text);
-    let pattern_slash = path_match_string(&expanded_pattern);
+    let pattern_slash = if pattern_is_absolute {
+        canonical_match_string(&expanded_pattern)
+    } else {
+        path_match_string(&expanded_pattern)
+    };
     let pattern_lower = lowercase(&pattern_slash);
 
     if has_glob(&pattern_slash) {
@@ -1198,7 +1249,7 @@ fn hard_pattern_matches(pattern: &Path, candidate: &Path, root: &Path) -> bool {
     }
 
     if pattern_is_absolute {
-        let pattern_lower = lowercase(&path_match_string(&normalize_for_match(&expanded_pattern)));
+        let pattern_lower = lowercase(&canonical_match_string(&expanded_pattern));
         return slash_path_starts_with(&candidate_lower, &pattern_lower, true);
     }
 
@@ -1209,8 +1260,7 @@ fn hard_pattern_matches(pattern: &Path, candidate: &Path, root: &Path) -> bool {
     {
         return true;
     }
-    let rooted = normalize_for_match(&root.join(&expanded_pattern));
-    let rooted_lower = lowercase(&path_match_string(&rooted));
+    let rooted_lower = lowercase(&canonical_match_string(&root.join(&expanded_pattern)));
     slash_path_starts_with(&candidate_lower, &rooted_lower, true)
 }
 
@@ -2124,6 +2174,41 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
             "C:/review/repo/secrets2/key.txt",
             "C:/review/repo/secrets",
             false
+        ));
+    }
+
+    #[test]
+    fn canonical_match_string_normalizes_windows_path_spellings() {
+        assert_eq!(
+            canonical_match_string(Path::new("//?/C:/Review/Repo/Secrets")),
+            canonical_match_string(Path::new(r"c:\Review\Repo\Secrets"))
+        );
+        assert_eq!(
+            canonical_match_string(Path::new("//?/c:/Review/Repo")),
+            canonical_match_string(Path::new("C:/Review/Repo"))
+        );
+        assert_eq!(
+            normalize_match_text("//?/UNC/server/share/secrets"),
+            "//server/share/secrets"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_match_string_resolves_existing_alias_on_both_sides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let long = dir.path().join("LongDirectoryName");
+        std::fs::create_dir_all(&long).expect("long");
+        std::fs::write(long.join("key.txt"), "key").expect("key");
+        let alias = dir.path().join("LONGDI~1");
+        std::os::unix::fs::symlink(&long, &alias).expect("alias");
+        let rule = canonical_match_string(&alias.join("key.txt"));
+        let path = canonical_match_string(&long.join("key.txt"));
+        assert_eq!(rule, path);
+        assert!(slash_path_starts_with(
+            &path,
+            &canonical_match_string(&alias),
+            true
         ));
     }
 
