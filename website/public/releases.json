@@ -2,6 +2,14 @@
   "schema_version": 1,
   "releases": [
     {
+      "tag": "v1.0.10",
+      "version": "1.0.10",
+      "name": "fcode v1.0.10",
+      "published_at": "2026-12-28T00:00:00Z",
+      "url": "https://github.com/ftooling/fcode/releases/tag/v1.0.10",
+      "notes": "### UX & Parity\n\n* fix(desktop): keep a hidden console for the Windows daemon by @furkankoykiran in https://github.com/ftooling/fcode/pull/98\n* chore(release): prepare v1.0.10 by @furkankoykiran in https://github.com/ftooling/fcode/pull/105\n\n### Bug Fixes\n\n* fix(runtime): stop only the child's own process group by @furkankoykiran in https://github.com/ftooling/fcode/pull/103\n\n### Security & Hygiene\n\n* chore(repo): stop tracking local agent files by @furkankoykiran in https://github.com/ftooling/fcode/pull/102\n* ci: skip the macOS job for docs-only pull requests by @furkankoykiran in https://github.com/ftooling/fcode/pull/104\n\n### Documentation\n\n* docs(contributing): fix the local setup steps by @furkankoykiran in https://github.com/ftooling/fcode/pull/101\n* docs: add frequently asked questions by @zaiduuxd in https://github.com/ftooling/fcode/pull/88\n* docs: add SUPPORT.md by @zaiduuxd in https://github.com/ftooling/fcode/pull/93\n* docs(plugins): link the vertical pack guide from the docs index by @zaiduuxd in https://github.com/ftooling/fcode/pull/87\n\n### New Contributors\n\n* @zaiduuxd made their first contribution in https://github.com/ftooling/fcode/pull/88\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.9...v1.0.10"
+    },
+    {
       "tag": "v1.0.6",
       "version": "1.0.6",
       "name": "fcode v1.0.6",
