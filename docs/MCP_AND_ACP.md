@@ -205,8 +205,9 @@ protocol test suite only.
   stream that diverged (or never started) receives the whole reply. A client
   is never left with less than the journaled answer. When a turn is cancelled
   or fails, the text that was streamed is journaled as the turn's assistant
-  message before the terminal event, so every client keeps showing exactly
-  what the journal records after a reload.
+  message before the terminal event, as far as the journal's event size budget
+  allows (only text beyond that budget is dropped), so every client keeps
+  showing what the journal records after a reload.
 
 ### Editor configuration
 

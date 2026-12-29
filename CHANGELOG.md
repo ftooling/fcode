@@ -6,7 +6,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ### New Features
 
-- Token-level assistant streaming: OpenAI-compatible and Ollama SSE deltas propagate through `EngineNotification::Delta` into daemon SSE `event: delta` frames, IPC `AssistantDelta` notifications, ACP `AgentMessageChunk` updates, TUI provisional bubbles, and batched Desktop rendering. Non-streaming providers degrade to a single final message without errors or duplicate text on retry. The authoritative journal reply is reconciled against the streamed text: suppression only on an exact match, the missing tail under the same per-message id for a truncated stream, and the whole reply for a divergent one. Cancelled and failed turns journal their streamed partial text before the terminal event, so every client reloads to exactly what the journal records.
+- Token-level assistant streaming: OpenAI-compatible and Ollama SSE deltas propagate through `EngineNotification::Delta` into daemon SSE `event: delta` frames, IPC `AssistantDelta` notifications, ACP `AgentMessageChunk` updates, TUI provisional bubbles, and batched Desktop rendering. Non-streaming providers degrade to a single final message without errors or duplicate text on retry. The authoritative journal reply is reconciled against the streamed text: suppression only on an exact match, the missing tail under the same per-message id for a truncated stream, and the whole reply for a divergent one. Cancelled and failed turns journal their streamed partial text before the terminal event, within the journal's event size budget, so every client reloads to what the journal records.
 
 ## [1.0.10] - 2026-12-28
 
