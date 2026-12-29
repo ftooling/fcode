@@ -31,12 +31,43 @@ const copiedAnnouncement = computed(() => {
   }
   return ''
 })
-const prefersReducedMotion = ref(false)
+const prefersReducedMotion = ref<boolean | null>(null)
+let heroVideo: HTMLVideoElement | null = null
+const heroVideoPlaying = ref(false)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 let motionQuery: MediaQueryList | undefined
 
 function syncReducedMotion(): void {
-  prefersReducedMotion.value = Boolean(motionQuery?.matches)
+  const reduced = motionQuery?.matches === true
+  prefersReducedMotion.value = reduced
+  if (reduced) heroVideoPlaying.value = false
+}
+
+function bindHeroVideo(el: unknown): void {
+  if (el instanceof HTMLVideoElement) {
+    el.setAttribute('muted', '')
+    heroVideo = el
+    return
+  }
+  heroVideo = null
+}
+
+function syncHeroVideoState(): void {
+  if (heroVideo) heroVideoPlaying.value = !heroVideo.paused
+}
+
+async function toggleHeroVideo(): Promise<void> {
+  const video = heroVideo
+  if (!video) return
+  if (video.paused) {
+    try {
+      await video.play()
+    } catch {
+      heroVideoPlaying.value = false
+    }
+    return
+  }
+  video.pause()
 }
 
 function docsHref(path: string): string {
@@ -134,7 +165,8 @@ onBeforeUnmount(() => {
                 <span class="home-window-title">fcode</span>
               </div>
               <video
-                v-if="!prefersReducedMotion"
+                v-if="prefersReducedMotion === false"
+                :ref="bindHeroVideo"
                 class="hero-video"
                 :poster="withBase('/demo/tui-welcome.png')"
                 :aria-label="copy.hero.mediaAlt"
@@ -145,6 +177,9 @@ onBeforeUnmount(() => {
                 loop
                 playsinline
                 preload="metadata"
+                @play="syncHeroVideoState"
+                @pause="syncHeroVideoState"
+                @loadeddata="syncHeroVideoState"
               >
                 <source :src="withBase('/demo/tui-welcome.webm')" type="video/webm" />
                 <source :src="withBase('/demo/tui-welcome.mp4')" type="video/mp4" />
@@ -158,6 +193,22 @@ onBeforeUnmount(() => {
                 height="720"
                 decoding="async"
               />
+              <button
+                v-if="prefersReducedMotion === false"
+                type="button"
+                class="hero-media-toggle"
+                :aria-label="heroVideoPlaying ? copy.hero.pauseVideo : copy.hero.playVideo"
+                :title="heroVideoPlaying ? copy.hero.pauseVideo : copy.hero.playVideo"
+                data-hero-video-toggle
+                @click="toggleHeroVideo"
+              >
+                <svg v-if="heroVideoPlaying" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+                  <path d="M5 3.5v9M11 3.5v9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                </svg>
+                <svg v-else viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+                  <path d="M5.5 3.4 12 8l-6.5 4.6V3.4Z" fill="currentColor" />
+                </svg>
+              </button>
             </div>
           </figure>
 

@@ -59,6 +59,8 @@ export interface HomeCopy {
     externalNewTab: string
     mediaLabel: string
     mediaAlt: string
+    pauseVideo: string
+    playVideo: string
   }
   blocks: HomeBlockCopy[]
   session: {
@@ -125,6 +127,8 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       externalNewTab: 'opens in a new tab',
       mediaLabel: 'fcode terminal capture',
       mediaAlt: 'fcode terminal app showing the welcome screen and a session prompt.',
+      pauseVideo: 'Pause video',
+      playVideo: 'Play video',
     },
     blocks: [
       {
@@ -193,7 +197,7 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       title: 'Small and fast.',
       metrics: [
         { value: '1.27 ms', caption: 'fcode --version on Ubuntu' },
-        { value: '15 MiB', caption: 'idle daemon memory' },
+        { value: '15.1 MiB', caption: 'idle daemon memory' },
       ],
       benchmarks: 'Benchmarks page',
       source: 'Source: results.json',
@@ -247,6 +251,8 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       externalNewTab: 'yeni sekmede açılır',
       mediaLabel: 'fcode terminal kaydı',
       mediaAlt: 'fcode terminal uygulaması karşılama ekranını ve oturum istemini gösteriyor.',
+      pauseVideo: 'Videoyu duraklat',
+      playVideo: 'Videoyu oynat',
     },
     blocks: [
       {
@@ -315,7 +321,7 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       title: 'Küçük ve hızlı.',
       metrics: [
         { value: '1.27 ms', caption: "Ubuntu'da fcode --version" },
-        { value: '15 MiB', caption: 'boşta bekleyen daemon belleği' },
+        { value: '15.1 MiB', caption: 'boşta bekleyen daemon belleği' },
       ],
       benchmarks: 'Kıyaslamalar sayfası',
       source: 'Kaynak: results.json',
