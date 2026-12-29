@@ -1945,6 +1945,18 @@ done
         let script = write_mock_script(dir.path(), "cargo", MOCK_LSP_SCRIPT);
         let pidfile = dir.path().join("mock.pid");
         let logfile = dir.path().join("mock.log");
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(
+                &script,
+                &[
+                    pidfile.to_string_lossy().into_owned(),
+                    logfile.to_string_lossy().into_owned(),
+                ],
+                dir.path(),
+            )
+            .await;
+            return;
+        }
 
         let manager = Arc::new(LspManager::new().with_command(
             LspLanguage::Rust,
@@ -2063,6 +2075,18 @@ done
         let script = write_mock_script(workspace.path(), "cargo", MOCK_LSP_SCRIPT);
         let pidfile = workspace.path().join("mock.pid");
         let logfile = workspace.path().join("mock.log");
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(
+                &script,
+                &[
+                    pidfile.to_string_lossy().into_owned(),
+                    logfile.to_string_lossy().into_owned(),
+                ],
+                workspace.path(),
+            )
+            .await;
+            return;
+        }
         let manager = Arc::new(LspManager::new().with_command(
             LspLanguage::Rust,
             script.to_string_lossy().into_owned(),
@@ -2212,14 +2236,19 @@ done
         use fcode_core::{ToolDispatcher, ToolInvocation};
         use fcode_protocol::{SessionId, ToolCallId, TurnId};
 
-        #[cfg(target_os = "linux")]
-        if !fcode_tools::landlock_supported() {
-            return;
-        }
         let workspace = tempfile::tempdir().expect("workspace");
         let outside = tempfile::tempdir().expect("outside");
         let outside_file = outside.path().join("escape.txt");
         let script = write_mock_script(workspace.path(), "cargo", MOCK_LSP_SANDBOX_SCRIPT);
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(
+                &script,
+                &[outside_file.to_string_lossy().into_owned()],
+                workspace.path(),
+            )
+            .await;
+            return;
+        }
         let manager = Arc::new(LspManager::new().with_command(
             LspLanguage::Rust,
             script.to_string_lossy().into_owned(),
@@ -2258,6 +2287,15 @@ done
         let dir = tempfile::tempdir().expect("tempdir");
         let script = write_mock_script(dir.path(), "exit_lsp.sh", MOCK_LSP_EXIT_SCRIPT);
         let pidfile = dir.path().join("mock.pid");
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(
+                &script,
+                &[pidfile.to_string_lossy().into_owned()],
+                dir.path(),
+            )
+            .await;
+            return;
+        }
         let mut server = start_mock_server(
             &script,
             &[pidfile.to_string_lossy().into_owned()],
@@ -2288,6 +2326,15 @@ done
         let root = tempfile::tempdir().expect("root");
         let script = write_mock_script(root.path(), "delayed_lsp.sh", MOCK_LSP_DELAYED_SCRIPT);
         let counter = root.path().join("counter");
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(
+                &script,
+                &[counter.to_string_lossy().into_owned()],
+                root.path(),
+            )
+            .await;
+            return;
+        }
         let file = root.path().join("main.rs");
         std::fs::write(&file, "fn main() {}\n").expect("write");
         let manager = LspManager::new()
@@ -2646,6 +2693,10 @@ sleep 300
     async fn stalled_server_stdin_write_times_out() {
         let dir = tempfile::tempdir().expect("tempdir");
         let script = write_mock_script(dir.path(), "stall_lsp.sh", MOCK_LSP_STALL_SCRIPT);
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(&script, &[], dir.path()).await;
+            return;
+        }
         let file = dir.path().join("main.rs");
         // Larger than any default OS pipe buffer, so the didOpen write for it
         // can only finish once the (stalled) server drains stdin.
@@ -2745,6 +2796,10 @@ done
     async fn top_level_server_request_cannot_extend_diagnostics_deadline() {
         let dir = tempfile::tempdir().expect("tempdir");
         let script = write_mock_script(dir.path(), "flood_lsp.sh", MOCK_LSP_FLOOD_SCRIPT);
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(&script, &[], dir.path()).await;
+            return;
+        }
         let file = dir.path().join("main.rs");
         std::fs::write(&file, "fn main() {}\n").expect("write");
 
@@ -2775,6 +2830,10 @@ done
     async fn dropped_messages_never_report_empty_diagnostics() {
         let dir = tempfile::tempdir().expect("tempdir");
         let script = write_mock_script(dir.path(), "empty_lsp.sh", MOCK_LSP_EMPTY_SCRIPT);
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(&script, &[], dir.path()).await;
+            return;
+        }
         let file = dir.path().join("main.rs");
         std::fs::write(&file, "fn main() {}\n").expect("write");
 
@@ -2798,6 +2857,10 @@ done
     async fn timeout_marks_server_lost_and_dropped_messages_fail() {
         let dir = tempfile::tempdir().expect("tempdir");
         let script = write_mock_script(dir.path(), "stall_lsp.sh", MOCK_LSP_STALL_SCRIPT);
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(&script, &[], dir.path()).await;
+            return;
+        }
         let file = dir.path().join("main.rs");
         std::fs::write(&file, "fn main() {}\n").expect("write");
 
@@ -3018,17 +3081,19 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn warm_server_lru_eviction_terminates_the_oldest_server() {
-        let manager = LspManager::new().with_command(
-            LspLanguage::Rust,
-            "/bin/sh",
-            [
-                "-c".to_string(),
-                MOCK_LSP_SCRIPT.to_string(),
-                "mock_lsp".to_string(),
-                "mock.pid".to_string(),
-                "mock.log".to_string(),
-            ],
-        );
+        let server_args = [
+            "-c".to_string(),
+            MOCK_LSP_SCRIPT.to_string(),
+            "mock_lsp".to_string(),
+            "mock.pid".to_string(),
+            "mock.log".to_string(),
+        ];
+        if !sandbox_available() {
+            let dir = tempfile::tempdir().expect("root");
+            assert_no_server_without_sandbox(Path::new("/bin/sh"), &server_args, dir.path()).await;
+            return;
+        }
+        let manager = LspManager::new().with_command(LspLanguage::Rust, "/bin/sh", server_args);
         let mut roots = Vec::new();
         for _ in 0..=MAX_WARM_SERVERS {
             let root = tempfile::tempdir().expect("root");
@@ -3079,6 +3144,10 @@ done
     async fn evicted_server_failure_keeps_replacement_and_key() {
         let root = tempfile::tempdir().expect("root");
         let script = write_mock_script(root.path(), "empty_lsp.sh", MOCK_LSP_EMPTY_SCRIPT);
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(&script, &[], root.path()).await;
+            return;
+        }
 
         let evicted = start_mock_server(&script, &[], root.path().to_path_buf()).await;
         let replacement = start_mock_server(&script, &[], root.path().to_path_buf()).await;
