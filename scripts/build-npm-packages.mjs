@@ -1,0 +1,370 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+//
+// Build the @ftooling/fcode npm packages from published release archives.
+// Every archive is verified against SHA256SUMS before anything is extracted.
+
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+const PLATFORMS = [
+  {
+    id: "linux-x64",
+    triple: "x86_64-unknown-linux-gnu",
+    extension: "tar.gz",
+  },
+  {
+    id: "linux-arm64",
+    triple: "aarch64-unknown-linux-gnu",
+    extension: "tar.gz",
+  },
+  {
+    id: "darwin-x64",
+    triple: "x86_64-apple-darwin",
+    extension: "tar.gz",
+  },
+  {
+    id: "darwin-arm64",
+    triple: "aarch64-apple-darwin",
+    extension: "tar.gz",
+  },
+  {
+    id: "win32-x64",
+    triple: "x86_64-pc-windows-msvc",
+    extension: "zip",
+  },
+].map((platform) => {
+  const [os, cpu] = platform.id.split("-");
+  return { ...platform, os, cpu };
+});
+
+const PACKAGE_SCOPE = "@ftooling";
+
+function parseArgs(argv) {
+  const options = {
+    archives: path.join(root, "release-assets"),
+    out: path.join(root, "dist", "npm"),
+  };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--archives" || arg === "--out") {
+      const value = argv[index + 1];
+      if (!value) throw new Error(`missing value for ${arg}`);
+      options[arg.slice(2)] = path.resolve(value);
+      index += 1;
+    } else {
+      throw new Error(`unknown argument: ${arg}`);
+    }
+  }
+  return options;
+}
+
+function readWorkspaceVersion() {
+  const cargo = readFileSync(path.join(root, "Cargo.toml"), "utf8");
+  const match = /\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m.exec(
+    cargo,
+  );
+  if (!match) {
+    throw new Error("could not read the workspace version from Cargo.toml");
+  }
+  return match[1];
+}
+
+function archiveNames(version) {
+  return PLATFORMS.map((platform) => ({
+    platform,
+    filename: `fcode-v${version}-${platform.triple}.${platform.extension}`,
+  }));
+}
+
+function requiredBinaries(platform) {
+  if (platform.os === "win32") {
+    return [
+      "fcode.exe",
+      "fcode-daemon.exe",
+      "fcode-tui.exe",
+      "fcode-mcp.exe",
+      "fcode-sandbox.exe",
+    ];
+  }
+  return ["fcode", "fcode-daemon", "fcode-tui", "fcode-mcp"];
+}
+
+function sha256File(file) {
+  const hash = createHash("sha256");
+  hash.update(readFileSync(file));
+  return hash.digest("hex");
+}
+
+function parseChecksums(sumsPath) {
+  if (!existsSync(sumsPath)) {
+    throw new Error(`missing SHA256SUMS at ${sumsPath}`);
+  }
+  const entries = new Map();
+  const text = readFileSync(sumsPath, "utf8");
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = /^(\S+)\s+\*?(.+)$/.exec(line);
+    if (!match) continue;
+    const digest = match[1].toLowerCase();
+    let name = match[2].trim();
+    name = name.replace(/^\*/, "").replace(/^\.\//, "");
+    if (!entries.has(name)) {
+      entries.set(name, { digests: new Set(), malformed: false });
+    }
+    const entry = entries.get(name);
+    if (/^[0-9a-f]{64}$/.test(digest)) {
+      entry.digests.add(digest);
+    } else {
+      entry.malformed = true;
+    }
+  }
+  return entries;
+}
+
+function verifyArchives(archivesDir, version) {
+  const entries = parseChecksums(path.join(archivesDir, "SHA256SUMS"));
+  const verified = [];
+  for (const { platform, filename } of archiveNames(version)) {
+    const archivePath = path.join(archivesDir, filename);
+    if (!existsSync(archivePath)) {
+      throw new Error(`missing release archive: ${filename}`);
+    }
+    const entry = entries.get(filename);
+    if (!entry) {
+      throw new Error(`SHA256SUMS has no entry for ${filename}`);
+    }
+    if (entry.malformed || entry.digests.size === 0) {
+      throw new Error(
+        `SHA256SUMS has a malformed digest for ${filename} (expected 64 hex digits)`,
+      );
+    }
+    if (entry.digests.size > 1) {
+      throw new Error(
+        `SHA256SUMS has conflicting digests for ${filename}; refusing an ambiguous build`,
+      );
+    }
+    const expected = [...entry.digests][0];
+    const actual = sha256File(archivePath);
+    if (actual !== expected) {
+      throw new Error(
+        `SHA256 mismatch for ${filename}: expected ${expected}, got ${actual}`,
+      );
+    }
+    verified.push({ platform, filename, archivePath });
+  }
+  return verified;
+}
+
+function extractArchive(archivePath, destination) {
+  if (archivePath.endsWith(".tar.gz")) {
+    const result = spawnSync(
+      "tar",
+      ["-xzf", archivePath, "-C", destination],
+      { stdio: "inherit" },
+    );
+    if (result.error) {
+      throw new Error(
+        `cannot extract ${path.basename(archivePath)}: ${result.error.message}`,
+      );
+    }
+    if (result.status !== 0) {
+      throw new Error(
+        `cannot extract ${path.basename(archivePath)}: tar exited with ${result.status}`,
+      );
+    }
+    return;
+  }
+  const attempts = [
+    ["unzip", ["-q", archivePath, "-d", destination]],
+    ["7z", ["x", "-y", `-o${destination}`, archivePath]],
+    ["tar", ["-xf", archivePath, "-C", destination]],
+  ];
+  let lastError = "no extraction tool available";
+  for (const [command, args] of attempts) {
+    const result = spawnSync(command, args, { stdio: "inherit" });
+    if (!result.error && result.status === 0) return;
+    lastError = result.error
+      ? result.error.message
+      : `${command} exited with ${result.status}`;
+  }
+  throw new Error(
+    `cannot extract ${path.basename(archivePath)}: ${lastError}`,
+  );
+}
+
+function copyMainPackage(outRoot, version) {
+  const templateDir = path.join(root, "packaging", "npm", "main");
+  const templatePath = path.join(templateDir, "package.json");
+  const manifest = JSON.parse(readFileSync(templatePath, "utf8"));
+  if (manifest.version !== version) {
+    throw new Error(
+      `packaging/npm/main/package.json version ${manifest.version} does not match workspace version ${version}`,
+    );
+  }
+  const optional = manifest.optionalDependencies || {};
+  const expectedNames = PLATFORMS.map(
+    (platform) => `${PACKAGE_SCOPE}/fcode-${platform.id}`,
+  );
+  const actualNames = Object.keys(optional).sort();
+  if (
+    JSON.stringify(actualNames) !== JSON.stringify(expectedNames.sort())
+  ) {
+    throw new Error(
+      `packaging/npm/main/package.json optionalDependencies must list ${expectedNames.join(", ")}`,
+    );
+  }
+  for (const name of expectedNames) {
+    if (optional[name] !== version) {
+      throw new Error(
+        `packaging/npm/main/package.json optional dependency ${name} must be ${version}`,
+      );
+    }
+  }
+
+  const mainDir = path.join(outRoot, "main");
+  mkdirSync(path.join(mainDir, "bin"), { recursive: true });
+  copyFileSync(templatePath, path.join(mainDir, "package.json"));
+  copyFileSync(
+    path.join(templateDir, "bin", "fcode.js"),
+    path.join(mainDir, "bin", "fcode.js"),
+  );
+  chmodSync(path.join(mainDir, "bin", "fcode.js"), 0o755);
+  copyFileSync(
+    path.join(templateDir, "README.md"),
+    path.join(mainDir, "README.md"),
+  );
+  copyFileSync(path.join(root, "LICENSE"), path.join(mainDir, "LICENSE"));
+}
+
+function buildPlatformPackage(platform, version, archivePath, workDir, outRoot) {
+  const extractDir = path.join(workDir, platform.id);
+  mkdirSync(extractDir, { recursive: true });
+  extractArchive(archivePath, extractDir);
+
+  const topDirectories = readdirSync(extractDir, { withFileTypes: true }).filter(
+    (entry) => entry.isDirectory(),
+  );
+  const expectedTop = `fcode-v${version}-${platform.triple}`;
+  if (
+    topDirectories.length !== 1 ||
+    topDirectories[0].name !== expectedTop
+  ) {
+    throw new Error(
+      `archive for ${platform.id} must contain exactly the top-level directory ${expectedTop}`,
+    );
+  }
+  const sourceDir = path.join(extractDir, expectedTop);
+  const packageName = `${PACKAGE_SCOPE}/fcode-${platform.id}`;
+  const packageDir = path.join(outRoot, `fcode-${platform.id}`);
+  const binDir = path.join(packageDir, "bin");
+  mkdirSync(binDir, { recursive: true });
+
+  const programs = readdirSync(sourceDir, { withFileTypes: true }).filter(
+    (entry) => entry.isFile() && entry.name.startsWith("fcode"),
+  );
+  const available = new Set(programs.map((entry) => entry.name));
+  for (const required of requiredBinaries(platform)) {
+    if (!available.has(required)) {
+      throw new Error(`archive for ${platform.id} is missing ${required}`);
+    }
+  }
+  for (const program of programs) {
+    const source = path.join(sourceDir, program.name);
+    const destination = path.join(binDir, program.name);
+    copyFileSync(source, destination);
+    if (platform.os !== "win32") {
+      const mode = statSync(source).mode & 0o777;
+      if ((mode & 0o111) === 0) {
+        throw new Error(
+          `archive for ${platform.id} has a non-executable program: ${program.name}`,
+        );
+      }
+      chmodSync(destination, mode | 0o755);
+    }
+  }
+
+  writeFileSync(
+    path.join(packageDir, "index.js"),
+    [
+      '"use strict";',
+      'const path = require("node:path");',
+      'module.exports = path.join(__dirname, "bin");',
+      "",
+    ].join("\n"),
+  );
+  const manifest = {
+    name: packageName,
+    version,
+    description: `Native fcode programs for ${platform.id}.`,
+    license: "AGPL-3.0-or-later",
+    homepage: "https://ftooling.dev/fcode/",
+    repository: {
+      type: "git",
+      url: "https://github.com/ftooling/fcode",
+    },
+    os: [platform.os],
+    cpu: [platform.cpu],
+    main: "index.js",
+    files: ["index.js", "bin", "LICENSE", "README.md"],
+    engines: { node: ">=18" },
+    publishConfig: { access: "public" },
+  };
+  writeFileSync(
+    path.join(packageDir, "package.json"),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+  );
+  copyFileSync(
+    path.join(root, "packaging", "npm", "main", "README.md"),
+    path.join(packageDir, "README.md"),
+  );
+  copyFileSync(path.join(root, "LICENSE"), path.join(packageDir, "LICENSE"));
+}
+
+function main() {
+  const options = parseArgs(process.argv.slice(2));
+  const version = readWorkspaceVersion();
+  const verified = verifyArchives(options.archives, version);
+
+  const workDir = mkdtempSync(path.join(tmpdir(), "fcode-npm-build-"));
+  try {
+    rmSync(options.out, { recursive: true, force: true });
+    mkdirSync(options.out, { recursive: true });
+    copyMainPackage(options.out, version);
+    for (const { platform, archivePath } of verified) {
+      buildPlatformPackage(platform, version, archivePath, workDir, options.out);
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+  console.log(
+    `built ${PLATFORMS.length + 1} npm packages for fcode ${version} in ${options.out}`,
+  );
+}
+
+try {
+  main();
+} catch (error) {
+  const message = error && error.message ? error.message : String(error);
+  process.stderr.write(`npm-package-build: ${message}\n`);
+  process.exit(1);
+}

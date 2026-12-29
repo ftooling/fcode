@@ -51,6 +51,9 @@ bindings-check:
     node --test scripts/check-bindings-drift.test.mjs
     node scripts/check-bindings-drift.mjs
 
+npm-package-test:
+    node scripts/test-npm-package.mjs
+
 release-fidelity-check:
     bash scripts/check-release-fidelity.sh
 
@@ -68,7 +71,7 @@ website-e2e:
     pnpm --dir website build
     pnpm --dir website test:e2e
 
-ci: fmt-check lint test deny win-check desktop-check desktop-e2e docs-check brand-check hygiene-check language-check bindings-check release-fidelity-check website-check website-e2e ci-hardening
+ci: fmt-check lint test deny win-check desktop-check desktop-e2e docs-check brand-check hygiene-check language-check bindings-check npm-package-test release-fidelity-check website-check website-e2e ci-hardening
     @echo "ALL LOCAL CI GATES PASSED"
 
 verify-release-candidate: ci

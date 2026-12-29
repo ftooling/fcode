@@ -84,6 +84,14 @@ jobs:
       - name: Tests
         run: cargo test --workspace --all-targets
 
+      - name: Build fcode CLI for npm package test
+        shell: bash
+        run: cargo build -p fcode-cli --bin fcode
+
+      - name: Test npm packages
+        shell: bash
+        run: node scripts/test-npm-package.mjs
+
       - name: Installer checksum tests (Unix)
         if: matrix.os != 'windows-latest'
         shell: bash
@@ -142,6 +150,14 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --all-targets
+
+      - name: Build fcode CLI for npm package test
+        shell: bash
+        run: cargo build -p fcode-cli --bin fcode
+
+      - name: Test npm packages
+        shell: bash
+        run: node scripts/test-npm-package.mjs
 
       - name: Installer checksum tests (Unix)
         shell: bash
