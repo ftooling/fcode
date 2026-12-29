@@ -30,9 +30,15 @@ privileges crosses the session sandbox.
    Landlock, Seatbelt, or AppContainer. When the helper is unavailable,
    git-native hardening is still applied; because nothing then contains a
    repository-configured program outside the sandbox, the `-c` neutralisation
-   overrides are re-derived per call from the configuration that executed
-   command itself reads, so a driver gained by the repository after an
-   earlier probe is neutralised rather than executed.
+   overrides are derived from the configuration of the very path the managed
+   command runs in - not from a probe of the repository root shared with the
+   other worktrees, since a session may replace its own worktree's `.git`
+   pointer with a repository of its own whose drivers such a probe never
+   reads. Derivation is one git call immediately before the exec, so a
+   driver introduced into that configuration between the probe and the exec
+   falls into a small residual window the helper-less path shrinks but cannot
+   close; a kernel-enforced sandbox has no such window because the driver
+   then runs confined.
 2. **Git-native command suppression.** Managed invocations start from a cleared
    environment (so an inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`,
    or `GIT_CONFIG_PARAMETERS` cannot redirect a managed call) and re-add only
