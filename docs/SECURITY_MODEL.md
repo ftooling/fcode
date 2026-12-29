@@ -279,7 +279,10 @@ value (`1`, `true`, `yes`, `on`, or `enabled`); it is off by default.
   with `waitid(WNOWAIT)` and the group is killed before the child is reaped. On
   Windows the process is created suspended, assigned to a kill-on-close Job
   Object, then resumed. A diagnostics timeout retires the server instead of
-  reusing it for the next edit.
+  reusing it for the next edit. A result accepted from a publication without
+  a `version` also retires it, and an exchange cancelled before completion
+  poisons its server, so an unattributable late publication can never be
+  reported for a later edit.
 - Diagnostics text is bounded in size and stripped of control characters
   before it is appended to the tool result, so a compromised server cannot
   inject terminal escape sequences; dropped or malformed server messages
