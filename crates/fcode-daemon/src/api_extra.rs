@@ -1526,6 +1526,10 @@ fn swarm_sse(event: &SwarmEvent) -> Event {
 #[derive(Default)]
 struct SettledTurns {
     ids: std::collections::VecDeque<fcode_protocol::TurnId>,
+    /// Turn opened by the most recent durable user_message that has not been
+    /// closed yet. An `Error` carries no turn id, so this is how the tracker
+    /// knows which turn that error ended.
+    current: Option<fcode_protocol::TurnId>,
 }
 
 /// Number of settled turns one stream remembers.
@@ -1534,12 +1538,29 @@ const SETTLED_TURN_MEMORY: usize = 64;
 impl SettledTurns {
     /// Remembers the turn of a durable event that closes a turn.
     fn note(&mut self, event: &fcode_protocol::SessionEvent) {
-        let turn_id = match &event.kind {
+        match &event.kind {
+            fcode_protocol::SessionEventKind::UserMessage { turn_id, .. } => {
+                self.current = Some(*turn_id);
+            }
             fcode_protocol::SessionEventKind::AssistantMessage { turn_id, .. }
             | fcode_protocol::SessionEventKind::TurnCancelled { turn_id, .. }
-            | fcode_protocol::SessionEventKind::TurnPaused { turn_id, .. } => *turn_id,
-            _ => return,
-        };
+            | fcode_protocol::SessionEventKind::TurnPaused { turn_id, .. } => {
+                self.settle(*turn_id);
+            }
+            fcode_protocol::SessionEventKind::Error { .. } => {
+                // An error ends the turn in flight. Without settling it, a
+                // queued delta of the failed turn could reach the client
+                // after the error and reopen a provisional answer.
+                if let Some(turn_id) = self.current.take() {
+                    self.settle(turn_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn settle(&mut self, turn_id: fcode_protocol::TurnId) {
+        self.current = None;
         if self.contains(turn_id) {
             return;
         }
@@ -1706,4 +1727,74 @@ fn session_sse(event: &fcode_protocol::SessionEvent) -> Event {
         .id(event.seq.to_string())
         .event("session")
         .data(serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string()))
+}
+
+#[cfg(test)]
+mod settled_turns_tests {
+    use super::SettledTurns;
+    use fcode_protocol::{EventId, SessionEvent, SessionEventKind, SessionId, TurnId};
+
+    fn durable(kind: SessionEventKind) -> SessionEvent {
+        SessionEvent {
+            schema_version: 1,
+            id: EventId::new(),
+            session_id: SessionId::new(),
+            seq: 1,
+            at: jiff::Timestamp::now(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn an_error_settles_the_turn_in_flight() {
+        // A stream that subscribed mid-turn replays the user_message and the
+        // error before its live delta; without settling the failed turn here,
+        // that queued delta would reopen a provisional answer after the error.
+        let turn = TurnId::new();
+        let mut settled = SettledTurns::default();
+        settled.note(&durable(SessionEventKind::UserMessage {
+            turn_id: turn,
+            text: "go".to_string(),
+        }));
+        settled.note(&durable(SessionEventKind::Error {
+            error: fcode_protocol::ProtocolError::new(
+                fcode_protocol::ErrorCode::Internal,
+                "backend exploded",
+            ),
+        }));
+        assert!(
+            settled.contains(turn),
+            "the failed turn must count as settled"
+        );
+    }
+
+    #[test]
+    fn an_assistant_message_still_settles_its_own_turn() {
+        let turn = TurnId::new();
+        let mut settled = SettledTurns::default();
+        settled.note(&durable(SessionEventKind::UserMessage {
+            turn_id: turn,
+            text: "go".to_string(),
+        }));
+        settled.note(&durable(SessionEventKind::AssistantMessage {
+            turn_id: turn,
+            text: "done".to_string(),
+            reasoning: None,
+            model: "m".to_string(),
+            usage: None,
+        }));
+        assert!(settled.contains(turn));
+    }
+
+    #[test]
+    fn an_error_without_a_turn_in_flight_settles_nothing() {
+        let mut settled = SettledTurns::default();
+        settled.note(&durable(SessionEventKind::Error {
+            error: fcode_protocol::ProtocolError::new(
+                fcode_protocol::ErrorCode::Internal,
+                "startup failure",
+            ),
+        }));
+        assert!(settled.ids.is_empty());
+    }
 }
