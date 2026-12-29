@@ -148,10 +148,11 @@ mod imp {
         CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
     };
     use windows_sys::Win32::Security::{
-        ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetLengthSid,
-        GetSecurityDescriptorControl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERITED,
-        SE_DACL_PROTECTED, SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR_CONTROL, SID_AND_ATTRIBUTES,
+        ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
+        EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
+        SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR_CONTROL, SID_AND_ATTRIBUTES,
         SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TOKEN_USER, TokenUser,
         UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
@@ -656,6 +657,8 @@ mod imp {
     /// `ACCESS_ALLOWED_ACE_TYPE` (the Win32 constant, not re-exported by
     /// `windows_sys` at this version).
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    /// `ACCESS_DENIED_ACE_TYPE`, likewise not re-exported at this version.
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 
     /// Whether `ace` is an allow ACE granting to `sid`: the only entries
     /// revocation strips and a re-grant replaces.
@@ -679,6 +682,119 @@ mod imp {
             header.AceType == ACCESS_ALLOWED_ACE_TYPE
                 && EqualSid(embedded.cast::<std::ffi::c_void>(), sid) != 0
         }
+    }
+
+    /// Whether the stored DACL already lets `sid`, or one of the two group
+    /// SIDs that every AppContainer token carries (`ALL APPLICATION PACKAGES`
+    /// and `ALL RESTRICTED APPLICATION PACKAGES`), exercise all of
+    /// `permissions` on the object itself.
+    ///
+    /// This is what makes re-granting idempotent without trusting the
+    /// stored bytes to look like the bytes we wrote: Windows may reorder
+    /// ACEs, refresh inheritance metadata, or propagate inherited entries
+    /// through a subtree, and a rebuild then never compares byte-identical
+    /// to the stored ACL. Re-writing such a DACL anyway is not a no-op:
+    /// Windows re-propagates the inherited ACEs through the entire subtree,
+    /// which cost 2.5 seconds per sandbox launch on CI runners, whose
+    /// read-only toolchain roots cover huge trees. ACEs are evaluated the
+    /// way access checks are: a matching deny ACE anywhere withholds the
+    /// predicate (performing an unnecessary write is safe, skipping a
+    /// needed one is not), and the requested bits must be covered by the
+    /// matching allow ACEs together. Anything unparseable answers "not
+    /// granted", so the caller writes and the stored DACL, not this
+    /// predicate, remains the authority.
+    unsafe fn dacl_already_grants(dacl: *mut ACL, sid: PSID, permissions: u32) -> bool {
+        let mut info: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `dacl` is a live ACL; the info struct is a valid out
+        // parameter for the size-information class.
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                std::ptr::addr_of_mut!(info).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return false;
+        }
+        // Group SIDs present in every AppContainer token; a grant to one of
+        // them covers this container just as a grant to our SID would.
+        let mut groups: Vec<PSID> = Vec::new();
+        for text in ["S-1-15-2-1", "S-1-15-2-2"] {
+            let text_w = wide(text);
+            let mut psid: PSID = std::ptr::null_mut();
+            // SAFETY: valid in/out pointers; on success the SID is
+            // LocalAlloc'd and freed below.
+            if unsafe {
+                windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW(
+                    text_w.as_ptr(),
+                    std::ptr::addr_of_mut!(psid),
+                )
+            } != 0
+            {
+                groups.push(psid);
+            }
+        }
+        let mut allowed_satisfied = false;
+        let result = (|| {
+            let mut allowed = 0u32;
+            for index in 0..info.AceCount {
+                let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+                // SAFETY: `dacl` is valid; GetAce writes an in-bounds
+                // pointer or fails.
+                if unsafe { GetAce(dacl, index, std::ptr::addr_of_mut!(ace).cast()) } == 0
+                    || ace.is_null()
+                {
+                    return false;
+                }
+                // SAFETY: GetAce returned a pointer to a complete ACE.
+                let header = unsafe { &*(ace.cast::<ACE_HEADER>()) };
+                if usize::from(header.AceSize) < 16 {
+                    // An allow or deny ACE shorter than header+mask+minimal
+                    // SID cannot be evaluated; treat the DACL as unknown.
+                    return false;
+                }
+                // SAFETY: the embedded SID starts at the fixed offset used
+                // by `ace_grants_to`, bounded by the size check above.
+                let embedded = unsafe { (ace as *mut u8).add(8) };
+                let matches = [sid]
+                    .into_iter()
+                    .chain(groups.iter().copied())
+                    // SAFETY: both pointers reference valid SIDs.
+                    .any(|candidate| unsafe {
+                        EqualSid(embedded.cast::<std::ffi::c_void>(), candidate) != 0
+                    });
+                if !matches {
+                    continue;
+                }
+                // SAFETY: the ACE size check bounds the mask read.
+                let mask =
+                    u32::from_le_bytes(unsafe { *((ace as *mut u8).add(4) as *const [u8; 4]) });
+                if header.AceType == ACCESS_DENIED_ACE_TYPE {
+                    if mask & permissions != 0 {
+                        return false;
+                    }
+                    continue;
+                }
+                if header.AceType == ACCESS_ALLOWED_ACE_TYPE {
+                    allowed |= mask;
+                    if (allowed & permissions) == permissions {
+                        allowed_satisfied = true;
+                    }
+                    continue;
+                }
+                // Some other ACE type names the trustee: not interpretable
+                // as a plain allow, so leave the write to the caller.
+                return false;
+            }
+            allowed_satisfied
+        })();
+        for psid in groups {
+            // SAFETY: allocated by ConvertStringSidToSidW (LocalAlloc).
+            unsafe { LocalFree(psid as HLOCAL) };
+        }
+        result
     }
 
     /// Rebuild `old` as a fresh, self-contained ACL buffer that keeps every
@@ -820,6 +936,12 @@ mod imp {
             // A NULL DACL grants full access (a present NULL DACL is distinct
             // from an allocated empty ACL). Never merge against null: doing so
             // would replace full access with a restrictive single-SID ACL.
+            Ok(())
+        } else if unsafe { dacl_already_grants(old_dacl, sid, permissions) } {
+            // The stored DACL already lets this container the requested
+            // access; writing the same effective grant again would only
+            // re-propagate inherited ACEs through the subtree. See
+            // `dacl_already_grants` for why byte equality is the wrong test.
             Ok(())
         } else if let Some(control) = DaclControl::read(security_descriptor) {
             // SAFETY: the descriptor keeps `old_dacl` alive for the copy;
@@ -2282,6 +2404,251 @@ mod imp {
             revoke_grants(&outside, sid.0).expect("cleanup");
             drop(active);
             let _ = std::fs::remove_file(&lock_path);
+        }
+
+        fn aligned_acl(bytes: &[u8]) -> Vec<u64> {
+            // An ACL starts with u16/u32 fields; the OS hands out aligned
+            // buffers, so the test must back its ACL bytes with the same
+            // alignment instead of a byte-aligned Vec<u8>.
+            let mut backing = vec![0u64; bytes.len().div_ceil(8)];
+            let wide = unsafe {
+                std::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), bytes.len())
+            };
+            wide.copy_from_slice(bytes);
+            backing
+        }
+
+        fn predicate(acl_bytes: &[u8], trustee: PSID, permissions: u32) -> bool {
+            let backing = aligned_acl(acl_bytes);
+            let dacl = backing.as_ptr().cast_mut().cast::<ACL>();
+            // SAFETY: `backing` keeps a complete, aligned ACL alive for the
+            // call, and `trustee` is a valid SID.
+            unsafe { dacl_already_grants(dacl, trustee, permissions) }
+        }
+
+        fn make_ace(kind: u8, mask: u32, sid: PSID) -> Vec<u8> {
+            // SAFETY: `sid` is a valid SID.
+            let sid_len = usize::try_from(unsafe { GetLengthSid(sid) }).expect("sid length");
+            let size = 8u16 + sid_len as u16;
+            let mut ace = vec![kind, 0];
+            ace.extend_from_slice(&size.to_le_bytes());
+            ace.extend_from_slice(&mask.to_le_bytes());
+            // SAFETY: the SID is valid for the length GetLengthSid reported.
+            ace.extend_from_slice(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), sid_len) });
+            ace
+        }
+
+        fn build_acl(aces: &[Vec<u8>]) -> Vec<u8> {
+            let total = 8usize + aces.iter().map(|ace| ace.len()).sum::<usize>();
+            let mut bytes = vec![4u8, 0];
+            bytes.extend_from_slice(&(total as u16).to_le_bytes());
+            bytes.extend_from_slice(&(aces.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(&[0, 0]);
+            for ace in aces {
+                bytes.extend_from_slice(ace);
+            }
+            bytes
+        }
+
+        fn read_dacl_bytes(path: &Path) -> Vec<u8> {
+            let path_w = wide(&clean_path(path));
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            // SAFETY: valid path and out pointers; the descriptor is freed below.
+            let error = unsafe {
+                GetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut dacl,
+                    std::ptr::null_mut(),
+                    &mut descriptor,
+                )
+            };
+            assert_eq!(error, 0, "read DACL of {}", path.display());
+            let bytes = if dacl.is_null() {
+                Vec::new()
+            } else {
+                // SAFETY: the OS-returned DACL is a complete ACL structure.
+                unsafe {
+                    let header = &*dacl;
+                    std::slice::from_raw_parts(dacl.cast::<u8>(), usize::from(header.AclSize))
+                        .to_vec()
+                }
+            };
+            // SAFETY: descriptor allocated by GetNamedSecurityInfoW.
+            unsafe { LocalFree(descriptor.cast::<std::ffi::c_void>()) };
+            bytes
+        }
+
+        fn write_dacl_bytes(path: &Path, acl: &[u8]) {
+            let mut backing = aligned_acl(acl);
+            let path_w = wide(&clean_path(path));
+            // SAFETY: valid path; the backing buffer holds a complete ACL.
+            let error = unsafe {
+                SetNamedSecurityInfoW(
+                    path_w.as_ptr().cast_mut(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    backing.as_mut_ptr().cast::<ACL>(),
+                    std::ptr::null(),
+                )
+            };
+            assert_eq!(error, 0, "write DACL of {}", path.display());
+        }
+
+        fn add_no_propagate_to_grant(acl: &[u8], grantee: PSID) -> Vec<u8> {
+            const OBJECT_INHERIT_ACE: u8 = 0x01;
+            const CONTAINER_INHERIT_ACE: u8 = 0x02;
+            const NO_PROPAGATE_INHERIT_ACE: u8 = 0x04;
+            assert!(acl.len() >= 8, "need an ACL header");
+            // SAFETY: `grantee` is a valid SID.
+            let sid_len = usize::try_from(unsafe { GetLengthSid(grantee) }).expect("sid length");
+            let mut found = false;
+            let mut bytes = acl.to_vec();
+            let mut offset = 8usize;
+            while offset + 4 <= bytes.len() {
+                let size = usize::from(u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]));
+                assert!(size >= 4 && offset + size <= bytes.len(), "well-formed ACE");
+                let is_grant = bytes[offset] == ACCESS_ALLOWED_ACE_TYPE
+                    && offset + 8 + sid_len <= bytes.len()
+                    && &bytes[offset + 8..offset + 8 + sid_len]
+                        == unsafe { std::slice::from_raw_parts(grantee.cast::<u8>(), sid_len) };
+                if is_grant {
+                    // The ACE must already be inheritable for the added
+                    // NO_PROPAGATE flag to be valid and harmless.
+                    assert_eq!(
+                        bytes[offset + 1] & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE),
+                        OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+                    );
+                    bytes[offset + 1] |= NO_PROPAGATE_INHERIT_ACE;
+                    found = true;
+                }
+                offset += size;
+            }
+            assert!(found, "the grant written by `grant_access` must be present");
+            bytes
+        }
+
+        #[test]
+        fn dacl_already_grants_reads_grants_and_denials() {
+            let sid = create_or_derive_profile("fcode-dacl-predicate-test").expect("sid");
+            let other = create_or_derive_profile("fcode-dacl-predicate-other").expect("other sid");
+            let read_execute = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+            let empty = build_acl(&[]);
+            assert!(!predicate(&empty, sid.0, read_execute));
+
+            let granted = build_acl(&[make_ace(ACCESS_ALLOWED_ACE_TYPE, read_execute, sid.0)]);
+            assert!(predicate(&granted, sid.0, read_execute));
+            assert!(
+                !predicate(&granted, sid.0, read_execute | FILE_GENERIC_WRITE),
+                "a narrower grant must not cover a wider request"
+            );
+            assert!(
+                !predicate(&granted, other.0, read_execute),
+                "a grant to another SID must not count"
+            );
+
+            // Separate allows for trustees present in every container token
+            // add up, mirroring how token access is the union of its SIDs.
+            let split = build_acl(&[
+                make_ace(ACCESS_ALLOWED_ACE_TYPE, FILE_GENERIC_READ, sid.0),
+                make_ace(ACCESS_ALLOWED_ACE_TYPE, FILE_GENERIC_EXECUTE, sid.0),
+            ]);
+            assert!(predicate(&split, sid.0, read_execute));
+
+            // A deny of any requested bit anywhere withholds the predicate,
+            // regardless of order relative to the allow.
+            let denied_after = build_acl(&[
+                make_ace(ACCESS_ALLOWED_ACE_TYPE, read_execute, sid.0),
+                make_ace(ACCESS_DENIED_ACE_TYPE, FILE_GENERIC_READ, sid.0),
+            ]);
+            assert!(!predicate(&denied_after, sid.0, read_execute));
+            let denied_before = build_acl(&[
+                make_ace(ACCESS_DENIED_ACE_TYPE, FILE_GENERIC_READ, sid.0),
+                make_ace(ACCESS_ALLOWED_ACE_TYPE, read_execute, sid.0),
+            ]);
+            assert!(!predicate(&denied_before, sid.0, read_execute));
+            // A deny of a bit that was not requested does not withhold.
+            // FILE_WRITE_DATA: a raw data bit, disjoint from the generic
+            // read/execute masks, which share synchronization rights.
+            const FILE_WRITE_DATA: u32 = 0x0000_0002;
+            let denied_other = build_acl(&[
+                make_ace(ACCESS_DENIED_ACE_TYPE, FILE_WRITE_DATA, sid.0),
+                make_ace(ACCESS_ALLOWED_ACE_TYPE, read_execute, sid.0),
+            ]);
+            assert!(predicate(&denied_other, sid.0, read_execute));
+
+            // The group SID carried by every AppContainer token counts too.
+            let group_text = wide("S-1-15-2-2");
+            let mut group: PSID = std::ptr::null_mut();
+            // SAFETY: valid in/out pointers; success yields a LocalAlloc'd SID.
+            assert_ne!(
+                unsafe {
+                    windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW(
+                        group_text.as_ptr(),
+                        std::ptr::addr_of_mut!(group),
+                    )
+                },
+                0
+            );
+            let group_granted =
+                build_acl(&[make_ace(ACCESS_ALLOWED_ACE_TYPE, read_execute, group)]);
+            assert!(
+                predicate(&group_granted, sid.0, read_execute),
+                "a grant to ALL RESTRICTED APPLICATION PACKAGES covers the container"
+            );
+            // SAFETY: allocated by ConvertStringSidToSidW (LocalAlloc).
+            unsafe { LocalFree(group as HLOCAL) };
+        }
+
+        #[test]
+        fn grant_access_does_not_rewrite_a_dacl_that_already_grants_the_access() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sid = create_or_derive_profile("fcode-grant-skip-test").expect("sid");
+            let read_execute = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+            grant_access(
+                dir.path(),
+                sid.0,
+                read_execute,
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                true,
+            )
+            .expect("first grant");
+            let stored = read_dacl_bytes(dir.path());
+            // Drift the stored bytes without changing what the DACL lets
+            // this SID do on the object itself: add NO_PROPAGATE_INHERIT to
+            // the grant ACE's flags. Reordering instead would not survive
+            // the OS canonicalising the order on write.
+            let drifted = add_no_propagate_to_grant(&stored, sid.0);
+            write_dacl_bytes(dir.path(), &drifted);
+            assert_eq!(
+                read_dacl_bytes(dir.path()),
+                drifted,
+                "the OS must store the reordered DACL as given for this test to mean anything"
+            );
+            // The reordered DACL grants the same access under different
+            // bytes. The predicate must recognise it and leave the stored
+            // DACL alone; before it existed, the rebuild wrote its own
+            // canonical order back here, and on Windows that write
+            // re-propagates every inherited ACE through the subtree.
+            grant_access(
+                dir.path(),
+                sid.0,
+                read_execute,
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                true,
+            )
+            .expect("second grant");
+            assert_eq!(
+                read_dacl_bytes(dir.path()),
+                drifted,
+                "an already-granted DACL must not be rewritten"
+            );
         }
     }
 }
