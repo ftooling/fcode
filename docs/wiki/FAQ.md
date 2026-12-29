@@ -166,7 +166,7 @@ and non-loopback `Origin` values, and sends no permissive CORS header. Do not
 expose port `8899` to a network.
 
 Non-loopback `--http` binds are refused unless `FCODE_ALLOW_REMOTE_API=1` and a
-non-empty `FCODE_API_TOKEN` are configured, but the loopback `Host` guard still
+non-blank `FCODE_API_TOKEN` are configured, but the loopback `Host` guard still
 applies. Use an SSH tunnel to the loopback port when you need remote access
 today; encrypted device pairing ([#125](https://github.com/ftooling/fcode/issues/125))
 is planned in the [Roadmap](https://github.com/ftooling/fcode/blob/main/docs/ROADMAP.md).

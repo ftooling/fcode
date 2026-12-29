@@ -251,7 +251,7 @@ inside their worktree.
   falls back to an unresolved lexical path.
 
 ::: warning Residual risk
-On loopback the HTTP API needs no token unless `FCODE_API_TOKEN` is set. The
+On loopback the HTTP API needs no token unless `FCODE_API_TOKEN` holds a non-blank value. The
 loopback `Host` guard still rejects normal remote hostnames on non-loopback
 binds; use an SSH tunnel for remote access today. Run one daemon per user on a
 single-user machine, and do not expose port `8899` to a network.
