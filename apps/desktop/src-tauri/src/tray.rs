@@ -56,7 +56,7 @@ static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LOCALE_TR: AtomicBool = AtomicBool::new(false);
 static SESSIONS: Mutex<Vec<TraySession>> = Mutex::new(Vec::new());
 static MAIN_WINDOW_LOCK: Mutex<()> = Mutex::new(());
-static PENDING_SESSION: Mutex<Option<String>> = Mutex::new(None);
+static PENDING_SESSION: Mutex<Option<(String, String)>> = Mutex::new(None);
 static POPOVER_TOGGLE_LOCK: Mutex<()> = Mutex::new(());
 static POPOVER_WINDOW_LOCK: Mutex<()> = Mutex::new(());
 static SESSION_REFRESH_LOCK: Mutex<()> = Mutex::new(());
@@ -832,29 +832,33 @@ fn toggle_popover_blocking(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Remember a session the user asked to open, so a main window that has not
-/// registered its `tray-open-session` listener yet can pick it up at boot.
-fn remember_pending_session(session_id: &str) {
+/// Remember a session the user asked to open, together with the window the
+/// request targets, so a still-loading target window can pick it up at boot
+/// while no other window consumes a request meant for its peer.
+fn remember_pending_session(window_label: &str, session_id: &str) {
     let mut guard = PENDING_SESSION
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = Some(session_id.to_string());
+    *guard = Some((window_label.to_string(), session_id.to_string()));
 }
 
-/// Return and clear the session requested during startup.
-pub fn take_pending_session() -> Option<String> {
-    PENDING_SESSION
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-}
-
-/// Clear the remembered session once a live window has acknowledged it.
-pub fn ack_pending_session(expected: &str) {
+/// Return and clear the requested session when it targets this window.
+pub fn take_pending_session(for_label: &str) -> Option<String> {
     let mut guard = PENDING_SESSION
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard.as_deref() == Some(expected) {
+    match guard.as_ref() {
+        Some((label, _)) if label == for_label => guard.take().map(|(_, session)| session),
+        _ => None,
+    }
+}
+
+/// Clear the remembered session once the live target window acknowledged it.
+pub fn ack_pending_session(label: &str, expected: &str) {
+    let mut guard = PENDING_SESSION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.as_ref().is_some_and(|(l, s)| l == label && s == expected) {
         *guard = None;
     }
 }
@@ -880,7 +884,7 @@ fn open_session_in_desktop_blocking(app: &AppHandle, session_id: &str) -> Result
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(window) = target_window(app) {
         focus_existing_window(&window)?;
-        remember_pending_session(id);
+        remember_pending_session(window.label(), id);
         window
             .emit_to(window.label(), "tray-open-session", id.to_string())
             .map_err(|error| format!("cannot deliver session open event: {error}"))?;
@@ -1421,14 +1425,17 @@ mod tests {
     }
 
     #[test]
-    fn pending_session_round_trips_and_acks_only_matching_id() {
-        remember_pending_session("ses-1");
-        ack_pending_session("ses-2");
-        assert_eq!(take_pending_session().as_deref(), Some("ses-1"));
-        assert_eq!(take_pending_session(), None);
-        remember_pending_session("ses-3");
-        ack_pending_session("ses-3");
-        assert_eq!(take_pending_session(), None);
+    fn pending_session_round_trips_within_its_target_window_only() {
+        remember_pending_session("main", "ses-1");
+        assert_eq!(take_pending_session("window-2"), None);
+        ack_pending_session("window-2", "ses-1");
+        assert_eq!(take_pending_session("main").as_deref(), Some("ses-1"));
+        remember_pending_session("main", "ses-2");
+        ack_pending_session("main", "ses-9");
+        assert_eq!(take_pending_session("main").as_deref(), Some("ses-2"));
+        remember_pending_session("window-3", "ses-3");
+        ack_pending_session("window-3", "ses-3");
+        assert_eq!(take_pending_session("window-3"), None);
     }
 
     #[test]

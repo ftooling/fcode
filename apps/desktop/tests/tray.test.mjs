@@ -384,16 +384,33 @@ test("popover suppresses approvals the user already resolved in this popover", (
 });
 
 test("tray session opens survive a main window that is still loading", () => {
-  assert.match(trayRs, /fn remember_pending_session\(session_id: &str\)/);
-  assert.match(trayRs, /fn take_pending_session\(\) -> Option<String>/);
-  assert.match(trayRs, /fn ack_pending_session\(expected: &str\)/);
-  assert.match(trayRs, /fn open_session_in_desktop_blocking[\s\S]*?remember_pending_session\(id\)/);
-  assert.match(libRs, /fn tray_take_pending_session\(/);
-  assert.match(libRs, /fn tray_ack_pending_session\(/);
+  assert.match(trayRs, /fn remember_pending_session\(window_label: &str, session_id: &str\)/);
+  assert.match(trayRs, /fn take_pending_session\(for_label: &str\) -> Option<String>/);
+  assert.match(trayRs, /fn ack_pending_session\(label: &str, expected: &str\)/);
+  assert.match(
+    trayRs,
+    /fn open_session_in_desktop_blocking[\s\S]*?remember_pending_session\(window\.label\(\), id\)/,
+  );
+  assert.match(libRs, /fn tray_take_pending_session\(window: Window\)/);
+  assert.match(libRs, /fn tray_ack_pending_session\(window: Window, expected: String\)/);
   assert.ok(libRs.includes("tray_take_pending_session,"));
   assert.ok(libRs.includes("tray_ack_pending_session,"));
   assert.ok(bindingsTs.includes("trayTakePendingSession"));
   assert.ok(bindingsTs.includes("trayAckPendingSession"));
   assert.ok(mainTs.includes("trayTakePendingSession()"));
   assert.ok(mainTs.includes("trayAckPendingSession(sessionId)"));
+});
+
+test("pending tray request is scoped to its target window", () => {
+  assert.match(trayRs, /PENDING_SESSION: Mutex<Option<\(String, String\)>>/);
+  assert.match(
+    trayRs,
+    /fn take_pending_session\(for_label: &str\)[\s\S]*?label == for_label/,
+  );
+  assert.match(
+    trayRs,
+    /fn ack_pending_session\(label: &str, expected: &str\)[\s\S]*?l == label && s == expected/,
+  );
+  assert.match(libRs, /tray::take_pending_session\(window\.label\(\)\)/);
+  assert.match(libRs, /tray::ack_pending_session\(window\.label\(\), &expected\)/);
 });

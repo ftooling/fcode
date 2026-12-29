@@ -24,7 +24,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use specta::Type;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent,
+};
 use tauri_specta::{collect_commands, collect_events, Builder};
 
 mod tray;
@@ -2472,14 +2474,14 @@ async fn tray_session_action(
 
 #[tauri::command]
 #[specta::specta]
-fn tray_take_pending_session() -> Option<String> {
-    tray::take_pending_session()
+fn tray_take_pending_session(window: Window) -> Option<String> {
+    tray::take_pending_session(window.label())
 }
 
 #[tauri::command]
 #[specta::specta]
-fn tray_ack_pending_session(expected: String) -> Result<(), String> {
-    tray::ack_pending_session(&expected);
+fn tray_ack_pending_session(window: Window, expected: String) -> Result<(), String> {
+    tray::ack_pending_session(window.label(), &expected);
     Ok(())
 }
 
