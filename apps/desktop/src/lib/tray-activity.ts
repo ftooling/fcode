@@ -27,14 +27,23 @@ export interface TrayActivityDecision {
 
 export class TrayActivityTracker {
   private backgroundWasActive = false;
-  private lastBackgroundNotice = "";
+  private lastNoticeSession: string | null = null;
+  private lastApprovalNotice = "";
+  private lastFinishedNotice = "";
   private lastTrayActivityKey = "";
 
   observe(input: TrayActivityInput): TrayActivityDecision {
     const { hidden, active, approvalPending, approvalId, sessionId, title } = input;
+    if (sessionId !== this.lastNoticeSession) {
+      this.lastNoticeSession = sessionId;
+      this.backgroundWasActive = false;
+      this.lastApprovalNotice = "";
+      this.lastFinishedNotice = "";
+    }
     if (!hidden) {
       this.backgroundWasActive = active;
-      this.lastBackgroundNotice = "";
+      this.lastApprovalNotice = "";
+      this.lastFinishedNotice = "";
     }
     const activityKey = `${active ? "active" : "idle"}:${approvalPending ? approvalId : ""}`;
     let refresh = false;
@@ -45,9 +54,8 @@ export class TrayActivityTracker {
     let notice: TrayBackgroundNotice | null = null;
     if (hidden) {
       if (approvalPending) {
-        const noticeKey = `approval:${approvalId}`;
-        if (noticeKey !== this.lastBackgroundNotice) {
-          this.lastBackgroundNotice = noticeKey;
+        if (approvalId !== this.lastApprovalNotice) {
+          this.lastApprovalNotice = approvalId;
           notice = {
             kind: "approval_required",
             sessionId: sessionId || null,
@@ -56,8 +64,8 @@ export class TrayActivityTracker {
         }
       } else if (this.backgroundWasActive && !active) {
         const noticeKey = `finished:${sessionId}:${title}`;
-        if (noticeKey !== this.lastBackgroundNotice) {
-          this.lastBackgroundNotice = noticeKey;
+        if (noticeKey !== this.lastFinishedNotice) {
+          this.lastFinishedNotice = noticeKey;
           notice = {
             kind: "turn_finished",
             sessionId: sessionId || null,
@@ -65,6 +73,9 @@ export class TrayActivityTracker {
           };
         }
       }
+    }
+    if (active) {
+      this.lastFinishedNotice = "";
     }
     this.backgroundWasActive = active;
     return { refresh, notice };

@@ -338,6 +338,51 @@ test("tray rust bridge uses installed app identity and off-thread commands", () 
   assert.ok(libRs.includes("refresh_sessions_off_thread"));
 });
 
+test("hidden completion notices re-arm per new active period and follow session switches", () => {
+  const activity = loadTsModule("src/lib/tray-activity.ts");
+  const tracker = new activity.TrayActivityTracker();
+  const base = { hidden: true, approvalPending: false, approvalId: "", sessionId: "ses-1", title: "Fix tray" };
+  tracker.observe({ ...base, active: true });
+  const first = tracker.observe({ ...base, active: false });
+  assert.equal(first.notice?.kind, "turn_finished");
+  const repeat = tracker.observe({ ...base, active: false });
+  assert.equal(repeat.notice, null);
+  tracker.observe({ ...base, active: true });
+  const second = tracker.observe({ ...base, active: false });
+  assert.equal(second.notice?.kind, "turn_finished");
+
+  const switcher = new activity.TrayActivityTracker();
+  switcher.observe({ ...base, active: true });
+  const other = switcher.observe({ ...base, active: false, sessionId: "ses-2" });
+  assert.equal(other.notice, null);
+
+  const approvalTracker = new activity.TrayActivityTracker();
+  const asked = approvalTracker.observe({
+    ...base, active: true, approvalPending: true, approvalId: "approval-1",
+  });
+  assert.equal(asked.notice?.kind, "approval_required");
+  const askedAgain = approvalTracker.observe({
+    ...base, active: true, approvalPending: true, approvalId: "approval-1",
+  });
+  assert.equal(askedAgain.notice, null);
+});
+
+test("popover suppresses approvals the user already resolved in this popover", () => {
+  const popover = loadTsModule("src/lib/tray-popover.ts");
+  const resolved = new Set(["approval-1"]);
+  assert.equal(
+    popover.filterResolvedApproval({ approvalId: "approval-1", summary: "old" }, resolved),
+    null,
+  );
+  assert.deepEqual(
+    popover.filterResolvedApproval({ approvalId: "approval-2", summary: "next" }, resolved),
+    { approvalId: "approval-2", summary: "next" },
+  );
+  assert.equal(popover.filterResolvedApproval(null, resolved), null);
+  assert.ok(mainTs.includes("filterResolvedApproval("));
+  assert.ok(mainTs.includes("resolvedApprovals.add("));
+});
+
 test("tray session opens survive a main window that is still loading", () => {
   assert.match(trayRs, /fn remember_pending_session\(session_id: &str\)/);
   assert.match(trayRs, /fn take_pending_session\(\) -> Option<String>/);

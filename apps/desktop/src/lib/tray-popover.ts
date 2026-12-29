@@ -70,6 +70,15 @@ export function buildPopoverSessions(
     .map(({ session }) => session);
 }
 
+/** Drop a replayed pending approval that this popover already decided. */
+export function filterResolvedApproval(
+  pending: PendingApproval | null,
+  resolvedIds: ReadonlySet<string>,
+): PendingApproval | null {
+  if (pending && resolvedIds.has(pending.approvalId)) return null;
+  return pending;
+}
+
 function applyApprovalEvent(
   pending: PendingApproval | null,
   event: TrayEvent,

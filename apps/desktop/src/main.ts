@@ -62,6 +62,7 @@ import { TrayActivityTracker, runSessionPollTick } from "./lib/tray-activity";
 import {
   POPOVER_BODY_STYLE,
   buildPopoverSessions,
+  filterResolvedApproval,
   loadPendingApproval,
   type PendingApproval,
   type PopoverSession,
@@ -246,12 +247,13 @@ async function bootPopover(): Promise<void> {
     }
   };
 
+  const resolvedApprovals = new Set<string>();
   const renderApproval = async (
     container: HTMLElement,
     sessionId: string,
     refresh: () => Promise<void>,
   ) => {
-    const pending = await fetchPendingApproval(sessionId);
+    const pending = filterResolvedApproval(await fetchPendingApproval(sessionId), resolvedApprovals);
     if (!pending) return;
     container.textContent = "";
     const label = document.createElement("div");
@@ -274,6 +276,7 @@ async function bootPopover(): Promise<void> {
             approval_id: pending.approvalId,
             decision,
           });
+          resolvedApprovals.add(pending.approvalId);
           setFeedback(t("tray.popover.approved"));
           await refresh();
         } catch (error) {
