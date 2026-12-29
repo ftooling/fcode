@@ -105,7 +105,7 @@ agree about what is installed and what is broken.
 - `version` follows semver
 - files a manifest references (`vertical.system_prompt_file`) must exist, stay
   inside the plugin directory, not be a symlink, fit the size cap and be
-  UTF-8 — checked by the same shared function in the CLI and the daemon
+  UTF-8, checked by the same shared function in the CLI and the daemon
 
 A manifest that fails validation is never skipped silently: `fcode plugins
 list` prints it with its path and reason, `fcode plugins enable` refuses it,
