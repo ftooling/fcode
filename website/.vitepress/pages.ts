@@ -117,7 +117,7 @@ export function pageHtmlUrl(relativePath: string): string {
 }
 
 export function discoverPages(srcDir: string): PageMeta[] {
-  return markdownFiles(srcDir).map((sourcePath) => {
+  const pages = markdownFiles(srcDir).map((sourcePath) => {
     const relativePath = toPosix(relative(srcDir, sourcePath))
     const source = readFileSync(sourcePath, 'utf8')
     const { data, content } = matter(source)
@@ -138,6 +138,60 @@ export function discoverPages(srcDir: string): PageMeta[] {
       source,
     }
   })
+  validatePages(pages)
+  return pages
+}
+
+export function validatePages(pages: PageMeta[]): void {
+  if (pages.length === 0) throw new Error('site pages: no markdown pages found')
+  const descriptions = new Set<string>()
+  const taglines = new Set<string>()
+  for (const page of pages) {
+    if (!page.description) {
+      throw new Error(`site pages: ${page.relativePath} is missing a description`)
+    }
+    if (!page.tagline) {
+      throw new Error(`site pages: ${page.relativePath} is missing a tagline`)
+    }
+    const length = [...page.description].length
+    if (length < 110 || length > 160) {
+      throw new Error(
+        `site pages: ${page.relativePath} description must be 110-160 characters, got ${length}`,
+      )
+    }
+    if (descriptions.has(page.description)) {
+      throw new Error(`site pages: duplicate description on ${page.relativePath}`)
+    }
+    descriptions.add(page.description)
+    const taglineLength = [...page.tagline].length
+    if (taglineLength > 90) {
+      throw new Error(
+        `site pages: ${page.relativePath} tagline must be at most 90 characters, got ${taglineLength}`,
+      )
+    }
+    if (taglines.has(page.tagline)) {
+      throw new Error(`site pages: duplicate tagline on ${page.relativePath}`)
+    }
+    taglines.add(page.tagline)
+    if (!page.title) throw new Error(`site pages: ${page.relativePath} is missing a title`)
+  }
+  for (const locale of ['en', 'tr'] as const) {
+    const routes = new Set(pages.filter((page) => page.locale === locale).map((page) => page.route))
+    const other = locale === 'en' ? 'tr' : 'en'
+    const otherRoutes = new Set(
+      pages.filter((page) => page.locale === other).map((page) => page.route),
+    )
+    for (const route of routes) {
+      if (!otherRoutes.has(route)) {
+        throw new Error(`site pages: ${locale}/${route || 'home'} has no ${other} counterpart`)
+      }
+    }
+    for (const route of otherRoutes) {
+      if (!routes.has(route)) {
+        throw new Error(`site pages: ${other}/${route || 'home'} has no ${locale} counterpart`)
+      }
+    }
+  }
 }
 
 export function orderedPages(pages: PageMeta[]): PageMeta[] {

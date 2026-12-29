@@ -22,9 +22,24 @@ interface GeneratorOptions {
   base?: string
 }
 
-function localizeLinks(markdown: string, base: string): string {
+function localizeLinks(markdown: string, base: string, pagePath?: string): string {
   const escapedBase = base.endsWith('/') ? base : `${base}/`
-  return markdown.replace(/\]\(\/(?!\/|fcode\/)/g, `](${escapedBase}`)
+  const pageUrl = pagePath ? new URL(`${escapedBase}${pagePath}`, 'https://fcode.invalid') : null
+  return markdown.replace(/\]\(([^)\s]+)/g, (match, target: string) => {
+    if (target.startsWith('/') && !target.startsWith('//') && !target.startsWith('/fcode/')) {
+      return `](${escapedBase}${target.slice(1)}`
+    }
+    if (
+      !pageUrl ||
+      target.startsWith('/') ||
+      target.startsWith('#') ||
+      /^[A-Za-z][A-Za-z0-9+.-]*:/.test(target)
+    ) {
+      return match
+    }
+    const resolved = new URL(target, pageUrl)
+    return `](${resolved.pathname}${resolved.search}${resolved.hash}`
+  })
 }
 
 function displayTitle(page: PageMeta): string {
@@ -81,7 +96,7 @@ function buildLlmsFullTxt(pages: PageMeta[], version: string, base: string): str
         '',
         `<!-- page: ${SITE}/${page.relativePath} -->`,
         '',
-        localizeLinks(page.body.trim(), base),
+        localizeLinks(page.body.trim(), base, page.relativePath),
       )
     }
   }

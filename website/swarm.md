@@ -1,5 +1,5 @@
 ---
-description: "See how fcode splits larger tasks across a planner, a reviewer and parallel workers in separate folders, with locks that stop conflicting edits."
+description: "See how fcode splits larger tasks across a planner, a reviewer and parallel workers; locks cover declared paths and report other conflicts."
 tagline: "How /swarm splits larger tasks across parallel workers with a reviewer."
 ---
 

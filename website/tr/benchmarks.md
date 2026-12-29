@@ -1,6 +1,6 @@
 ---
-description: "Ölçülen açılış süresi, bellek kullanımı, ikili boyut ve kodlama ajanı karşılaştırma sonuçlarını; her sayının arkasındaki ortam, yöntem ve uyarıları inceleyin."
-tagline: "Ölçülen açılış süresi, bellek kullanımı, ikili boyut ve kodlama ajanı sonuçları."
+description: "Her sayının arkasındaki ortam, yöntem ve uyarılarla birlikte ölçülen açılış süresini, bellek kullanımını, ikili boyutu ve kıyaslama sonuçlarını inceleyin."
+tagline: "Ölçülen açılış süresi, bellek kullanımı, ikili boyut ve kodlama ajanı kıyaslama sonuçları."
 ---
 
 # Kıyaslamalar

@@ -288,7 +288,10 @@ function buildPageHead(relativePath: string, title: string | undefined, descript
     : title
       ? `${title} · fcode`
       : meta.homeTitle
-  const pageDescription = description || meta.description
+  if (!description) {
+    throw new Error(`site pages: ${relativePath} is missing a description`)
+  }
+  const pageDescription = description
   const pageOgImage = `${site}/${previewOutputPath(relativePath)}`
   const previewLabel = title || meta.homeTitle
   const previewAlt = isTr

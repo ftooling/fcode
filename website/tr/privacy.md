@@ -1,5 +1,5 @@
 ---
-description: "fcode'un yalnızca tanılamaya izin verdiğinizde neler gönderdiğini, neleri asla toplamadığını ve yerel ikili dosyaların nasıl takipçisiz kaldığını görün."
+description: "fcode'un yalnızca tanılamaya izin verdiğinizde neler gönderdiğini, neleri asla toplamadığını ve yerel ikili dosyalarda neden takipçi bulunmadığını görün."
 tagline: "fcode'un yalnızca izin verdiğinizde gönderdikleri ve makinenizde kalanlar."
 ---
 

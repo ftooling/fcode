@@ -1,5 +1,5 @@
 ---
-description: "fcode masaüstü uygulamasını kullanın: pencere yerleşimi, mesaj kısayolları, eğik çizgi komutları, ayarlar, güncellemeler ve yerel servis günlüğü."
+description: "fcode masaüstü uygulamasını kullanın: pencere yerleşimi, Composer kısayolları, slash komutları, ayarlar, güncellemeler ve yerel servis günlüğü."
 tagline: "Masaüstü uygulaması: yerleşim, kısayollar, ayarlar ve güncellemeler tek pencerede."
 ---
 

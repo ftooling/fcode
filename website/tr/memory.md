@@ -1,5 +1,5 @@
 ---
-description: "fcode her oturumu yalnızca eklenen bir yerel veritabanı günlüğünde nasıl tutar, aranabilir belleği nasıl kurar ve CLI ya da uygulamada nasıl incelenir?"
+description: "fcode her oturumu yalnızca eklemeli yerel bir günlükte tutar, üzerine aranabilir bir bellek kurar; ikisini de CLI ya da uygulamadan inceleyebilirsiniz."
 tagline: "fcode oturumları ve belleği nasıl saklar, arar ve incelemenize nasıl izin verir?"
 ---
 

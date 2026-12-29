@@ -856,6 +856,8 @@ test("every page has a unique description, Markdown alternate, preview picture, 
   expect(llmsText, "llms.txt intro").toContain("`fcode` keeps one append-only SQLite journal as the source of truth.");
   expect(llmsText, "llms.txt quick facts").toContain("## Quick facts");
   expect(llmsText, "llms.txt no fixed release version").not.toMatch(/Release:? v?\d+\.\d+\.\d+/);
+  expect(llmsFullText, "llms-full unresolved relative links").not.toMatch(/\]\((?:\.\.?\/)/);
+  expect(llmsFullText, "llms-full TR relative link").toContain("](/fcode/tr/security.md)");
   for (const entry of markdownAlts) {
     expect(llmsText, `${entry.label}: llms.txt entry`).toContain(`](${entry.canonical}): ${entry.description}`);
     expect(
