@@ -1218,6 +1218,136 @@ html:not(.dark) .btn-primary:hover {
   }
 }
 
+/* Short home: visual blocks, speed fact, add-ons and next links */
+
+.home-blocks-section {
+  padding-block: clamp(1.75rem, 3.5vw, 2.75rem);
+}
+
+.home-block {
+  display: grid;
+  grid-template-columns: minmax(0, 0.82fr) minmax(0, 1.18fr);
+  gap: clamp(1.5rem, 4vw, 3.5rem);
+  align-items: center;
+  padding-block: clamp(1.5rem, 3vw, 2.5rem);
+}
+
+.home-block + .home-block {
+  border-top: 1px solid var(--ft-border);
+}
+
+.home-block:first-child {
+  padding-top: 0;
+}
+
+.home-block:last-child {
+  padding-bottom: 0;
+}
+
+.home-block-copy {
+  min-width: 0;
+}
+
+.home-block-title {
+  margin: 0 0 0.75rem;
+  font-family: var(--ft-font-display);
+  font-size: clamp(1.35rem, 2.4vw, 2rem);
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--ft-text-1);
+  text-wrap: balance;
+}
+
+.home-block-body {
+  margin: 0 0 0.85rem;
+  max-width: 46ch;
+  font-size: 0.98rem;
+  line-height: 1.62;
+  color: var(--ft-text-2);
+}
+
+.home-block-shot {
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid var(--ft-border);
+  border-radius: var(--ft-web-radius-surface);
+  background: var(--ft-code-bg);
+}
+
+.home-block-shot img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.home-brief-section {
+  padding-block: clamp(1.5rem, 3vw, 2.25rem);
+}
+
+.home-speed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 1.25rem;
+  padding-bottom: 1.1rem;
+  border-bottom: 1px solid var(--ft-border);
+}
+
+.home-brief-title {
+  margin: 0;
+  font-family: var(--ft-font-display);
+  font-size: clamp(1.15rem, 1.8vw, 1.45rem);
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  color: var(--ft-text-1);
+}
+
+.home-brief-body {
+  flex: 1 1 320px;
+  margin: 0;
+  font-size: 0.95rem;
+  line-height: 1.55;
+  color: var(--ft-text-2);
+}
+
+.home-brief-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1.15rem;
+}
+
+.home-addons,
+.home-next {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 0.85rem;
+  margin: 1rem 0 0;
+  font-size: 0.9rem;
+}
+
+.home-addons .mono-label,
+.home-next .mono-label {
+  margin-right: 0.15rem;
+}
+
+@media (max-width: 860px) {
+  .home-block {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.1rem;
+  }
+
+  .home-block-copy {
+    order: 0;
+  }
+
+  .home-block-shot {
+    order: 1;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;

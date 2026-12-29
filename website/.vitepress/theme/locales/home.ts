@@ -3,27 +3,23 @@
 
 import type { Locale } from './index'
 
-export interface FeatureCopy {
+export interface HomeBlockCopy {
+  id: string
   title: string
   body: string
+  linkLabel: string
+  linkPath: string
+  image?: string
+  darkImage?: string
+  lightImage?: string
+  alt: string
+  width: number
+  height: number
 }
 
-export interface ReleaseItemCopy {
-  title: string
-  body: string
-}
-
-export interface VerticalPackCopy {
-  product: string
-  name: string
-  status: string
-  role: string
-  body: string
-}
-
-export interface StandardCopy {
-  name: string
-  detail: string
+export interface HomeLinkCopy {
+  label: string
+  href: string
 }
 
 export interface HomeCopy {
@@ -36,9 +32,6 @@ export interface HomeCopy {
     cliTui: string
     viewGithub: string
     latestRelease: string
-    prereleaseLabel: string
-    prereleaseTag: string
-    prereleaseHref: string
     installLabel: string
     osUnix: string
     osWindows: string
@@ -47,67 +40,31 @@ export interface HomeCopy {
     externalNewTab: string
   }
   explorer: { kicker: string; title: string; lead: string }
-  engine: { kicker: string; title: string; lead: string }
-  features: FeatureCopy[]
-  release: { kicker: string; title: string; lead: string }
-  releaseItems: ReleaseItemCopy[]
-  install: {
-    kicker: string
+  blocks: HomeBlockCopy[]
+  speed: {
     title: string
-    lead: string
-    openRelease: string
+    body: string
+    benchmarks: string
+    source: string
+  }
+  addons: {
+    label: string
+    items: HomeLinkCopy[]
+  }
+  next: {
+    label: string
+    ariaLabel: string
+    gettingStarted: string
+    github: string
+    releases: string
+  }
+  install: {
     copy: string
     copied: string
     copyAriaPrefix: string
-    binariesLabel: string
-    binaries: string
-    buildFromSource: string
     rowsLabel: { unix: string; windows: string }
   }
-  benchmarks: {
-    kicker: string
-    title: string
-    lead: string
-    columns: [string, string, string, string, string, string]
-    note: string
-    fullMethodology: string
-    ciRun: string
-  }
-  verticals: {
-    kicker: string
-    title: string
-    lead: string
-    github: string
-    releaseLabel: string
-    items: VerticalPackCopy[]
-  }
-  standards: {
-    kicker: string
-    title: string
-    lead: string
-    stdLabel: string
-    reference: string
-    security: string
-    items: StandardCopy[]
-  }
-  name: {
-    kicker: string
-    title: string
-    lead: string
-    mascotAlt: string
-    badgeKicker: string
-    badgeFacts: string
-  }
 }
-
-export const BENCHMARK_ROWS = [
-  { tool: 'fcode', ubuntu: '1.27 ms', windows: '30.92 ms', rss: '4.1 MiB', cold: '1.33 ms', size: '25.4 MiB / 18.9 MiB' },
-  { tool: 'opencode', ubuntu: '105.09 ms', windows: '174.26 ms', rss: '89.1 MiB', cold: '103.21 ms', size: '258.0 MiB / 260.0 MiB' },
-  { tool: 'claude', ubuntu: '11.66 ms', windows: '47.24 ms', rss: '40.8 MiB', cold: '11.46 ms', size: '311.3 MiB / 313.3 MiB' },
-  { tool: 'codex', ubuntu: '42.10 ms', windows: '110.67 ms', rss: '49.7 MiB', cold: '42.40 ms', size: 'N/A / N/A' },
-  { tool: 'gemini', ubuntu: '1665.54 ms', windows: '2424.75 ms', rss: '213.6 MiB', cold: '1661.34 ms', size: 'N/A / N/A' },
-  { tool: 'aider', ubuntu: '823.50 ms', windows: '1202.65 ms', rss: '75.8 MiB', cold: '838.40 ms', size: 'N/A / N/A' },
-] as const
 
 export const INSTALL_COMMANDS = {
   unix: 'curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash',
@@ -117,17 +74,14 @@ export const INSTALL_COMMANDS = {
 export const HOME_COPY: Record<Locale, HomeCopy> = {
   en: {
     hero: {
-      kicker: 'FCODE / v1.0.10 STABLE / NATIVE RUST',
+      kicker: 'OPEN SOURCE CODING AGENT / RUST / LOCAL-FIRST',
       titleLead: 'One daemon.',
       titleAccent: 'Every surface.',
-      lead: 'One event-sourced daemon behind a Ratatui terminal, a Tauri v2 desktop app, a CLI, MCP, ACP, and built-in /swarm. Human intent in, verified software change out.',
-      getStarted: 'Install fcode',
-      cliTui: 'Architecture',
+      lead: 'An open source coding agent written in Rust, with one local daemon shared by the terminal, desktop app, CLI, and editor clients.',
+      getStarted: 'Read the docs',
+      cliTui: 'CLI & TUI',
       viewGithub: 'GitHub',
-      latestRelease: 'Latest stable release',
-      prereleaseLabel: 'Prerelease',
-      prereleaseTag: 'v1.0.7-rc.2',
-      prereleaseHref: 'https://github.com/ftooling/fcode/releases/tag/v1.0.7-rc.2',
+      latestRelease: 'Latest release',
       installLabel: 'Choose install command',
       osUnix: 'macOS / Linux',
       osWindows: 'Windows',
@@ -138,180 +92,94 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
     explorer: {
       kicker: 'COMMAND EXPLORER',
       title: 'Run the commands. Read the output.',
-      lead: 'Four product surfaces, one daemon grammar. Switch tabs, copy a command, or replay the verified sequence.',
+      lead: 'Switch tabs, copy a command, or replay the sequence.',
     },
-    engine: {
-      kicker: '02 / ARCHITECTURE',
-      title: 'One engine, every front end.',
-      lead: 'Most agents keep separate histories per surface. fcode keeps one append-only journal and projects it into every client.',
-    },
-    features: [
+    blocks: [
       {
-        title: 'One event-sourced engine',
-        body: 'A single SQLite WAL journal owned by the daemon. CLI, Ratatui TUI, Tauri v2 Desktop, ACP, and MCP clients replay the same session state with no second history.',
+        id: 'session',
+        title: 'One session, terminal and desktop.',
+        body: 'Start in the terminal and continue in the desktop app. Both show the same session.',
+        linkLabel: 'Desktop app',
+        linkPath: 'desktop',
+        darkImage: '/diagrams/architecture-dark.svg',
+        lightImage: '/diagrams/architecture-light.svg',
+        alt: 'Diagram: CLI, TUI, and Desktop share one fcode-daemon and SQLite journal over loopback HTTP and SSE; MCP and ACP run as separate stdio processes.',
+        width: 1120,
+        height: 780,
       },
       {
-        title: 'Zero-config launch, 330 providers',
-        body: 'Existing environment keys and loopback OpenAI-compatible servers register on first launch. /connect searches 330 catalog providers. Every route is explicit and an unlisted model fails with ModelNotAllowed before any HTTP request.',
+        id: 'edits',
+        title: 'Edits you can refuse or undo.',
+        body: 'An edit is refused when the lines changed since fcode read them, and /undo brings the old state back.',
+        linkLabel: 'CLI & TUI',
+        linkPath: 'cli-tui',
+        image: '/demo/card/desktop-sessions.webp',
+        alt: 'fcode desktop app showing a session workspace, transcript, sidebar, and checks matrix.',
+        width: 720,
+        height: 450,
       },
       {
-        title: 'A native /swarm',
-        body: 'Orchestrator, planner, independent-family critic, and worktree workers run as first-class journaled sessions. A logical file-lock bus catches conflicting writes and critic veto stops workers.',
+        id: 'sandbox',
+        title: 'Commands run in a sandbox.',
+        body: 'Landlock on Linux, Seatbelt on macOS, AppContainer on Windows; if the sandbox cannot start, the command does not run (remote WSL and SSH sessions have no sandbox yet).',
+        linkLabel: 'Security model',
+        linkPath: 'security',
+        darkImage: '/diagrams/tool-call-path-dark.svg',
+        lightImage: '/diagrams/tool-call-path-light.svg',
+        alt: 'Diagram titled Five steps of every tool call: write-ahead claim, approval, role and plugin checks, policy and sandbox, and journal outcome. Model output is untrusted; what cannot be checked is refused.',
+        width: 1120,
+        height: 760,
       },
       {
-        title: 'Rust-only runtime',
-        body: 'No Python, LiteLLM, Node, or Electron. jiff, rmcp, gix, ratatui 0.30, SQLite, and Tauri v2 in one Cargo workspace with static release binaries.',
+        id: 'models',
+        title: 'Local models or your own key.',
+        body: 'Use Ollama, LM Studio, llama.cpp, or vLLM locally, or connect a provider from /connect with your own key. Providers fcode cannot talk to yet are marked there.',
+        linkLabel: 'Providers',
+        linkPath: 'providers',
+        image: '/demo/desktop-settings.webp',
+        alt: 'fcode desktop Settings hub with sections for providers, models, MCP, plugins, skills, connectors, automations, telemetry, updates, shortcuts, and about.',
+        width: 1440,
+        height: 900,
       },
     ],
-    release: {
-      kicker: '03 / SHIPPED IN v1.0.6',
-      title: 'Vertical substrate, notes, detached turns, locks.',
-      lead: 'Every item below is implemented and tested in the v1.0.6 tree. Historical release notes stay in the changelog and releases feed.',
+    speed: {
+      title: 'Small and fast.',
+      body: 'fcode --version answers in 1.27 ms on Ubuntu, and the idle daemon uses 15.1 MiB.',
+      benchmarks: 'Benchmarks page',
+      source: 'Source: results.json',
     },
-    releaseItems: [
-      {
-        title: 'Vertical Pack v2 + declarative UI panels',
-        body: 'Manifest v2 adds [vertical], slash-command [[modes]], and host-rendered [[ui_panels]] across sidebar, inspector, topbar_badge, and workbench_tab from bounded schema_version=1 JSON.',
-      },
-      {
-        title: 'Session notes',
-        body: 'SQLite session_notes (schema v5, cascade delete) with CLI fcode notes list|add|delete|export, TUI /note and /notes, Desktop Inspector Notes, and Markdown transcript export.',
-      },
-      {
-        title: 'Detached daemon turns',
-        body: 'Prompts run in daemon-owned tasks and survive client disconnects. async: true, the turn status endpoint, and journal/SSE replay recover results after reconnect.',
-      },
-      {
-        title: 'Workspace mutation locks + SIGKILL recovery',
-        body: 'File writes, edits, deletes, and mutating git commands serialize per canonical git worktree root with bounded queueing, structured workspace_lock_busy errors, and OS-level advisory locks released on SIGKILL.',
-      },
-      {
-        title: 'MCP bridge session cwd',
-        body: 'Vertical MCP bridges inherit the canonical session workspace cwd. Panel MCP sources require trust in approval-required sessions and reject config or data directories.',
-      },
-      {
-        title: 'Signing status',
-        body: 'SignPath Foundation has approved fcode. Test-signing CI is verified and active; production Authenticode signing turns on once the HSM release certificate is issued. Releases verify with SHA256SUMS.txt until then.',
-      },
-    ],
+    addons: {
+      label: 'Add-ons:',
+      items: [
+        { label: 'fsecurity', href: 'https://github.com/ftooling/fsecurity' },
+        { label: 'fmath', href: 'https://github.com/ftooling/fmath' },
+        { label: 'freverse', href: 'https://github.com/ftooling/freverse' },
+      ],
+    },
+    next: {
+      label: 'Next:',
+      ariaLabel: 'Next links',
+      gettingStarted: 'Getting started',
+      github: 'GitHub',
+      releases: 'Releases',
+    },
     install: {
-      kicker: '04 / INSTALL',
-      title: 'Install v1.0.10 and verify SHA256SUMS.txt.',
-      lead: 'Release installers, archives, checksums, and the Windows NSIS desktop bundle are published on GitHub Releases.',
-      openRelease: 'Open release',
       copy: 'Copy',
       copied: 'Copied',
       copyAriaPrefix: 'Copy',
-      binariesLabel: 'Binaries:',
-      binaries: 'fcode, fcode-daemon, fcode-tui, fcode-mcp, and the Tauri v2 desktop app.',
-      buildFromSource: 'Build from source',
       rowsLabel: { unix: 'macOS / Linux', windows: 'Windows' },
-    },
-    benchmarks: {
-      kicker: '05 / BENCHMARKS',
-      title: 'Measured on CI runners, same job, same runner.',
-      lead: 'v1.0.6 evidence from GitHub-hosted ubuntu-latest and windows-latest in one benchmark run against all installable CLI competitors.',
-      columns: [
-        'Tool',
-        'Ubuntu --version warm',
-        'Windows --version warm',
-        'Ubuntu peak RSS',
-        'Cold --version (Ubuntu)',
-        'Install size (Ubuntu / Windows, MiB)',
-      ],
-      note: 'Internal engine metrics: daemon idle RSS 15.1 MiB (10 sessions 16.1 MiB), LINE#HASH 46,269 edits/s Ubuntu / 30,276 edits/s Windows, in-process MCP dispatch 0.42 ms, hybrid memory 2.72 ms, Hermes Harness-Bench 7/7 (100.0%) in 5.03 ms. N/A means the full runtime package size was not isolated (the npm or pip shim measures near zero), so no package-size claim is made. Install sizes are normalized to MiB.',
-      fullMethodology: 'Full methodology and tables',
-      ciRun: 'CI run 51396888809',
-    },
-    verticals: {
-      kicker: '06 / VERTICAL PACKS',
-      title: 'Shipped verticals, honest boundaries.',
-      lead: 'Vertical packs extend fcode with declarative panels, modes, and MCP bridges without bundling vertical code into the core binary.',
-      github: 'GitHub',
-      releaseLabel: 'Release v0.1.0',
-      items: [
-        {
-          product: 'fsecurity',
-          name: 'fsecurity',
-          status: 'Preview · v0.1.0',
-          role: 'Fail-closed security audit vertical',
-          body: 'Scope Guard, redacted evidence ledger, SARIF 2.1.0 export, and /sec-audit plus /hack modes. v0.1.0 publishes a Linux x86_64 tarball with SHA256SUMS.txt; other platforms build from source.',
-        },
-        {
-          product: 'fmath',
-          name: 'fmath',
-          status: 'Preview · v0.1.0',
-          role: 'Proof-carrying exact math vertical',
-          body: 'Exact rationals, rational-function equivalence with counterexamples, and a Lean 4 sorry-rejecting QED gate. v0.1.0 publishes Linux fmath, fmath-mcp, the plugin bundle, and SHA256SUMS.txt; other platforms build from source.',
-        },
-        {
-          product: 'freverse',
-          name: 'freverse',
-          status: 'Preview · v0.1.0',
-          role: 'Static-first reverse engineering vertical',
-          body: 'v0.1.0 publishes a Linux x86_64 tarball with SHA256SUMS.txt; other platforms build from source. The pack parses ELF, PE, and Mach-O bytes only, with a SQLite evidence ledger and fail-closed static-only boundary.',
-        },
-        {
-          product: 'vertical-template',
-          name: 'vertical-template',
-          status: 'Source · v0.1.0',
-          role: 'Reusable Vertical Pack v2 template',
-          body: 'Vertical Pack manifest v2, declarative UI panels, rmcp 3.14 stdio MCP server with SHA-256 schema lock, and pinned CI, cargo-deny, and hygiene gates. v0.1.0 is a source release with no binary assets.',
-        },
-      ],
-    },
-    standards: {
-      kicker: '07 / OPEN STANDARDS',
-      title: 'Protocols fcode does not own, pinned in the tree.',
-      lead: 'Exact protocol and crate versions come from the lockfile and negotiation code, so every claim can be checked against source.',
-      stdLabel: 'STD',
-      reference: 'Open Standards reference',
-      security: 'Security model',
-      items: [
-        {
-          name: 'MCP 2026-07-28',
-          detail: 'Server over stdio with SHA-256 locked tool schemas; per-session external client over stdio, Streamable HTTP, and SSE. Pinned rmcp 3.14.0.',
-        },
-        {
-          name: 'ACP v1 and v2',
-          detail: 'fcode acp --protocol 1|2 with real engine sessions, per-session journal, cooperative cancellation.',
-        },
-        {
-          name: 'Provider wire formats',
-          detail: 'OpenAI chat completions, OpenAI Responses, Anthropic Messages, Gemini generateContent, Vertex AI generateContent with pure-Rust ADC/OAuth2.',
-        },
-        {
-          name: 'OpenTelemetry GenAI',
-          detail: 'gen_ai.chat spans with local SQLite TelemetryStore; OTLP export opt-in and off by default; prompt capture separately opt-in.',
-        },
-        {
-          name: 'SQLite WAL + FTS5 + sqlite-vec',
-          detail: 'Append-only journal, frozen memory snapshots, one writer lock per journal, 384-dimensional vectors with RRF k=60.',
-        },
-      ],
-    },
-    name: {
-      kicker: 'ABOUT THE NAME',
-      title: 'fcode everywhere it counts.',
-      lead: 'The formal name is fcode: binaries, packages, URLs, search, and install commands. Hover or tap the wordmark to reveal its playful reading. The playful spelling never appears in commands or package IDs.',
-      mascotAlt: 'fcode companion mascot',
-      badgeKicker: 'NATIVE RUST HARNESS',
-      badgeFacts: 'CLI · Ratatui TUI · Tauri v2 Desktop · MCP · ACP · /swarm · 330 providers',
     },
   },
   tr: {
     hero: {
-      kicker: 'FCODE / v1.0.10 KARARLI / YEREL RUST',
+      kicker: 'AÇIK KAYNAK KODLAMA AJANI / RUST / YEREL ÖNCELİKLİ',
       titleLead: 'Tek daemon.',
       titleAccent: 'Her yüzey.',
-      lead: 'fcode, yerel Rust ile yazılmış tek daemon mimarili bir kodlama ajanıdır. Ratatui terminali, Tauri v2 masaüstü uygulaması, CLI, MCP, ACP ve yerleşik /swarm aynı olay kaynaklı çekirdek üzerinde çalışır.',
-      getStarted: 'Kurulum',
-      cliTui: 'Mimari',
+      lead: 'Rust ile yazılmış açık kaynak kodlama ajanı: tek yerel daemon terminal, masaüstü uygulaması, CLI ve editör istemcileri tarafından paylaşılır.',
+      getStarted: 'Belgeleri oku',
+      cliTui: 'CLI & TUI',
       viewGithub: 'GitHub',
-      latestRelease: 'Güncel kararlı sürüm',
-      prereleaseLabel: 'Ön sürüm',
-      prereleaseTag: 'v1.0.7-rc.2',
-      prereleaseHref: 'https://github.com/ftooling/fcode/releases/tag/v1.0.7-rc.2',
+      latestRelease: 'Güncel sürüm',
       installLabel: 'Kurulum komutunu seç',
       osUnix: 'macOS / Linux',
       osWindows: 'Windows',
@@ -322,165 +190,82 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
     explorer: {
       kicker: 'KOMUT GEZGİNİ',
       title: 'Komutları çalıştır. Çıktıyı oku.',
-      lead: 'Dört ürün yüzeyi, tek daemon dili. Sekmeler arasında geçin, komutu kopyalayın ya da doğrulanmış diziyi tekrar oynatın.',
+      lead: 'Sekmeler arasında geçin, komutu kopyalayın ya da diziyi tekrar oynatın.',
     },
-    engine: {
-      kicker: '02 / MİMARİ',
-      title: 'Tek motor, her ön yüz.',
-      lead: 'Çoğu ajan her yüzey için ayrı geçmiş tutar. fcode tek bir append-only günlük tutar ve bunu her istemciye yansıtır.',
-    },
-    features: [
+    blocks: [
       {
-        title: 'Tek olay kaynaklı motor',
-        body: 'Daemon tarafından yönetilen tek SQLite WAL günlüğü. CLI, Ratatui TUI, Tauri v2 Desktop, ACP ve MCP istemcileri aynı oturum durumunu yeniden oynatır; ikinci bir geçmiş yoktur.',
+        id: 'session',
+        title: 'Tek oturum, terminal ve masaüstü.',
+        body: 'Terminalde başlayın, masaüstü uygulamasında devam edin. İkisi de aynı oturumu gösterir.',
+        linkLabel: 'Masaüstü uygulaması',
+        linkPath: 'desktop',
+        darkImage: '/diagrams/architecture-dark-tr.svg',
+        lightImage: '/diagrams/architecture-light-tr.svg',
+        alt: 'Tek daemon, beş kullanım yolu başlıklı fcode mimarisi diyagramı: CLI, TUI ve Masaüstü loopback HTTP ve SSE üzerinden fcode-daemon’a bağlanır; daemon fcode.sqlite3 SQLite WAL günlüğünün tek yazarıdır. MCP ve ACP stdio üzerinden ayrı süreçler olarak çalışır: MCP fcode-tools politika motorunu ve şema kilidini paylaşır, ACP kendi SessionEngine’i ve fcode-acp.sqlite3 günlüğüyle çalışır.',
+        width: 1120,
+        height: 780,
       },
       {
-        title: 'Sıfır ayarlı açılış, 330 sağlayıcı',
-        body: 'Mevcut ortam anahtarları ve yerel OpenAI uyumlu sunucular ilk açılışta kaydolur. /connect 330 katalog sağlayıcısını arar. Her rota açıktır ve listede olmayan model HTTP isteği kurulmadan ModelNotAllowed ile başarısız olur.',
+        id: 'edits',
+        title: 'Reddedilebilen veya geri alınabilen düzenlemeler.',
+        body: 'fcode satırları okuduktan sonra satırlar değiştiyse düzenleme reddedilir; /undo eski durumu geri getirir.',
+        linkLabel: 'CLI & TUI',
+        linkPath: 'cli-tui',
+        image: '/demo/card/desktop-sessions.webp',
+        alt: 'fcode masaüstü uygulaması koyu temada oturum çalışma alanı, transkript, kenar çubuğu ve denetim matrisi gösteriyor.',
+        width: 720,
+        height: 450,
       },
       {
-        title: 'Yerleşik /swarm',
-        body: 'Orkestratör, planlayıcı, bağımsız model ailesiyle kod inceleme ve worktree çalışanları birinci sınıf günlüklenen oturumlar olarak çalışır. Mantıksal dosya kilidi veri yolu çakışan yazımları yakalar ve eleştirmen vetosu çalışanları durdurur.',
+        id: 'sandbox',
+        title: 'Komutlar sandbox içinde çalışır.',
+        body: 'Linux’ta Landlock, macOS’ta Seatbelt, Windows’ta AppContainer; sandbox başlatılamazsa komut çalışmaz (uzak WSL ve SSH oturumlarında henüz sandbox yok).',
+        linkLabel: 'Güvenlik modeli',
+        linkPath: 'security',
+        darkImage: '/diagrams/tool-call-path-dark-tr.svg',
+        lightImage: '/diagrams/tool-call-path-light-tr.svg',
+        alt: 'Her araç çağrısında olan beş adım diyagramı: önce kayıt, onay, rol, mod ve eklenti kontrolleri, politika ve sandbox, sonuç günlüğe. Model çıktısına güvenilmez; kontrol edilemeyen istek reddedilir.',
+        width: 1120,
+        height: 760,
       },
       {
-        title: 'Yalnızca Rust çalışma zamanı',
-        body: 'Python, LiteLLM, Node veya Electron yok. jiff, rmcp, gix, ratatui 0.30, SQLite ve Tauri v2 tek Cargo çalışma alanında; statik sürüm ikilileriyle birlikte.',
+        id: 'models',
+        title: 'Yerel modeller veya kendi anahtarınız.',
+        body: 'Ollama, LM Studio, llama.cpp ya da vLLM ile yerel modeller kullanın veya /connect listesinden bir sağlayıcıya kendi anahtarınızla bağlanın. fcode’un henüz konuşamadığı sağlayıcılar orada işaretlenir.',
+        linkLabel: 'Sağlayıcılar',
+        linkPath: 'providers',
+        image: '/demo/desktop-settings.webp',
+        alt: 'fcode masaüstü Ayarlar merkezi sağlayıcı, model, MCP, eklenti, yetenek, bağlayıcı, otomasyon, telemetri, güncelleme, kısayol ve hakkında bölümlerini gösteriyor.',
+        width: 1440,
+        height: 900,
       },
     ],
-    release: {
-      kicker: '03 / v1.0.6 İLE GELENLER',
-      title: 'Dikey altyapı, notlar, arka plan turları, kilitler.',
-      lead: 'Aşağıdaki her madde v1.0.6 ağacında uygulanmış ve test edilmiştir. Geçmiş sürüm notları değişiklik günlüğünde ve sürüm akışında kalır.',
+    speed: {
+      title: 'Küçük ve hızlı.',
+      body: 'fcode --version Ubuntu’da 1.27 ms yanıt verir, boşta bekleyen daemon 15.1 MiB kullanır.',
+      benchmarks: 'Kıyaslamalar sayfası',
+      source: 'Kaynak: results.json',
     },
-    releaseItems: [
-      {
-        title: 'Vertical Pack v2 + bildirimsel UI panelleri',
-        body: 'Manifest v2, sınırlı schema_version=1 JSON içinden [vertical], eğik çizgi komutları [[modes]] ve ana makinenin çizdiği [[ui_panels]] öğelerini sidebar, inspector, topbar_badge ve workbench_tab alanlarına ekler.',
-      },
-      {
-        title: 'Oturum notları',
-        body: 'SQLite session_notes (şema v5, zincirleme silme), CLI fcode notes list|add|delete|export, TUI /note ve /notes, Desktop Inspector Notes ve Markdown transkript dışa aktarma.',
-      },
-      {
-        title: 'Arka plan daemon turları',
-        body: 'Görevler daemon kontrolünde arka planda çalışır ve istemci bağlantısı kopsa da sürer. async: true, tur durum uç noktası ve günlük/SSE yeniden oynatma yeniden bağlanınca sonuçları kurtarır.',
-      },
-      {
-        title: 'Çalışma alanı değişiklik kilitleri + SIGKILL kurtarma',
-        body: 'Dosya yazımları, düzenlemeler, silmeler ve değiştirici git komutları kanonik git worktree kökü başına sınırlı kuyrukla sıraya alınır; yapılandırılmış workspace_lock_busy hataları ve işletim sistemi seviyesi kilitler (advisory locks) SIGKILL sonrasında bırakılır.',
-      },
-      {
-        title: 'MCP köprüsü oturum cwd',
-        body: 'Dikey MCP köprüleri kanonik oturum çalışma alanı cwd değerini devralır. Panel MCP kaynakları onay gerektiren oturumlarda güven ister ve config ya da veri dizinlerini reddeder.',
-      },
-      {
-        title: 'İmzalama durumu',
-        body: 'SignPath Foundation fcode uygulamasını onayladı. Test imzalama CI doğrulandı ve etkin; üretim Authenticode imzalama HSM sürüm sertifikası çıkınca açılır. O zamana kadar sürümler SHA256SUMS.txt ile doğrulanır.',
-      },
-    ],
+    addons: {
+      label: 'Ek paketler:',
+      items: [
+        { label: 'fsecurity', href: 'https://github.com/ftooling/fsecurity' },
+        { label: 'fmath', href: 'https://github.com/ftooling/fmath' },
+        { label: 'freverse', href: 'https://github.com/ftooling/freverse' },
+      ],
+    },
+    next: {
+      label: 'Sonraki:',
+      ariaLabel: 'Sonraki bağlantılar',
+      gettingStarted: 'Başlangıç',
+      github: 'GitHub',
+      releases: 'Sürümler',
+    },
     install: {
-      kicker: '04 / KURULUM',
-      title: 'v1.0.10 sürümünü kurun ve SHA256SUMS.txt dosyasını doğrulayın.',
-      lead: 'Sürüm kurulum dosyaları, arşivler, sağlama toplamları ve Windows NSIS masaüstü paketi GitHub Sürümler sayfasında yayımlanır.',
-      openRelease: 'Sürümü aç',
       copy: 'Kopyala',
       copied: 'Kopyalandı',
       copyAriaPrefix: 'Kopyala:',
-      binariesLabel: 'İkililer:',
-      binaries: 'fcode, fcode-daemon, fcode-tui, fcode-mcp ve Tauri v2 masaüstü uygulaması.',
-      buildFromSource: 'Kaynaktan derle',
       rowsLabel: { unix: 'macOS / Linux', windows: 'Windows' },
-    },
-    benchmarks: {
-      kicker: '05 / KIYASLAMALAR',
-      title: 'Aynı CI runner üzerinde, aynı görevle ölçülmüştür.',
-      lead: 'GitHub üzerinde barındırılan ubuntu-latest ve windows-latest çalıştırıcılarında tek kıyaslama koşusunda kurulabilen tüm CLI rakiplerine karşı v1.0.6 kanıtı.',
-      columns: [
-        'Araç',
-        'Ubuntu --version sıcak',
-        'Windows --version sıcak',
-        'Ubuntu tepe RSS',
-        'Soğuk --version (Ubuntu)',
-        'Kurulum boyutu (Ubuntu / Windows, MiB)',
-      ],
-      note: 'İç motor metrikleri: daemon boşta RSS 15.1 MiB (10 oturum 16.1 MiB), LINE#HASH Ubuntu 46,269 düzenleme/sn / Windows 30,276 düzenleme/sn, süreç içi MCP gönderimi 0.42 ms, karma bellek 2.72 ms, Hermes Harness-Bench 7/7 (100.0%) 5.03 ms içinde. N/A, tam çalışma zamanı paket boyutunun izole edilmediği anlamına gelir (npm ya da pip shim dosyası sıfıra yakın ölçer), bu yüzden paket boyutu iddiası yapılmaz. Kurulum boyutları MiB birimine normalize edilmiştir.',
-      fullMethodology: 'Tam yöntem ve tablolar',
-      ciRun: 'CI koşusu 51396888809',
-    },
-    verticals: {
-      kicker: '06 / DİKEY PAKETLER',
-      title: 'Yayımlanan dikeyler, dürüst sınırlar.',
-      lead: 'Dikey paketler fcode uygulamasını bildirimsel paneller, modlar ve MCP köprüleriyle genişletir; dikey kod çekirdek ikiliye gömülmez.',
-      github: 'GitHub',
-      releaseLabel: 'Sürüm v0.1.0',
-      items: [
-        {
-          product: 'fsecurity',
-          name: 'fsecurity',
-          status: 'Önizleme · v0.1.0',
-          role: 'Güvenli varsayılan güvenlik denetimi dikeyi',
-          body: 'Scope Guard, redakte edilmiş kanıt defteri, SARIF 2.1.0 dışa aktarma ve /sec-audit ile /hack modları. v0.1.0, SHA256SUMS.txt içeren bir Linux x86_64 tar arşivi yayımlar; diğer platformlar kaynaktan derlenir.',
-        },
-        {
-          product: 'fmath',
-          name: 'fmath',
-          status: 'Önizleme · v0.1.0',
-          role: 'Doğrulama kanıtı üreten matematik aracı',
-          body: 'Kesin rasyoneller, karşı örneklerle rasyonel fonksiyon denkliği ve Lean 4 sorry reddeden QED kapısı. v0.1.0 Linux fmath, fmath-mcp, eklenti paketi ve SHA256SUMS.txt yayımlar; diğer platformlar kaynaktan derlenir.',
-        },
-        {
-          product: 'freverse',
-          name: 'freverse',
-          status: 'Önizleme · v0.1.0',
-          role: 'Statik öncelikli tersine mühendislik dikeyi',
-          body: 'v0.1.0, SHA256SUMS.txt içeren bir Linux x86_64 tar arşivi yayımlar; diğer platformlar kaynaktan derlenir. Paket ELF, PE ve Mach-O baytlarını statik inceler; SQLite kanıt defteri sunar ve fail-closed sınırla çalışır.',
-        },
-        {
-          product: 'vertical-template',
-          name: 'vertical-template',
-          status: 'Kaynak · v0.1.0',
-          role: 'Yeniden kullanılabilir Vertical Pack v2 şablonu',
-          body: 'Vertical Pack manifest v2, bildirimsel UI panelleri, SHA-256 şema kilidi içeren rmcp 3.14 stdio MCP sunucusu ve sabitlenmiş CI, cargo-deny ve hijyen kapıları. v0.1.0 ikili varlık içermeyen bir kaynak sürümüdür.',
-        },
-      ],
-    },
-    standards: {
-      kicker: '07 / AÇIK STANDARTLAR',
-      title: 'fcode, açık protokol şemalarını repoda sürüm sabitli tutar.',
-      lead: 'Kesin protokol ve crate sürümleri kilit dosyasından ve anlaşma kodundan gelir; böylece her iddia kaynakla denetlenebilir.',
-      stdLabel: 'STD',
-      reference: 'Açık Standartlar başvurusu',
-      security: 'Güvenlik modeli',
-      items: [
-        {
-          name: 'MCP 2026-07-28',
-          detail: 'SHA-256 kilitli araç şemalarıyla stdio üzerinden sunucu; stdio, Streamable HTTP ve SSE üzerinden oturum başına dış istemci. Sabit rmcp 3.14.0.',
-        },
-        {
-          name: 'ACP v1 ve v2',
-          detail: 'fcode acp --protocol 1|2, gerçek motor oturumları, oturum başına günlük ve kontrollü iptal (cooperative cancellation) ile.',
-        },
-        {
-          name: 'Sağlayıcı API protokolleri',
-          detail: 'OpenAI chat completions, OpenAI Responses, Anthropic Messages, Gemini generateContent ve saf Rust ADC/OAuth2 ile Vertex AI generateContent.',
-        },
-        {
-          name: 'OpenTelemetry GenAI',
-          detail: 'Yerel SQLite TelemetryStore ile gen_ai.chat izleme kayıtları (spans); OTLP dışa aktarma isteğe bağlı ve varsayılan kapalı; istem yakalama ayrıca isteğe bağlı.',
-        },
-        {
-          name: 'SQLite WAL + FTS5 + sqlite-vec',
-          detail: 'Append-only günlük, dondurulmuş bellek anlık görüntüleri, günlük başına tek yazıcı kilidi ve RRF k=60 ile 384 boyutlu vektörler.',
-        },
-      ],
-    },
-    name: {
-      kicker: 'ADI HAKKINDA',
-      title: 'Önemli olan her yerde fcode.',
-      lead: 'Resmi ad fcode: ikililer, paketler, URL’ler, arama ve kurulum komutları. Logo üzerine gelindiğinde markanın esprili açılımı görünür; eğlenceli yazım komutlarda veya paket kimliklerinde asla görünmez.',
-      mascotAlt: 'fcode eşlik maskotu',
-      badgeKicker: 'YEREL RUST AJAN',
-      badgeFacts: 'CLI · Ratatui TUI · Tauri v2 Desktop · MCP · ACP · /swarm · 330 sağlayıcı',
     },
   },
 }

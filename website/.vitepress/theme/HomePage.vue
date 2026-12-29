@@ -4,25 +4,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { useData, withBase } from 'vitepress'
-import EcosystemStrip from './EcosystemStrip.vue'
 import ProductShowcase from './ProductShowcase.vue'
 import SiteFooter from './SiteFooter.vue'
 import SiteHeader from './SiteHeader.vue'
-import SurfaceCards from './SurfaceCards.vue'
 import { docsRoute, localeFromRelativePath, SHARED_UI, type Locale } from './locales'
-import { BENCHMARK_ROWS, HOME_COPY, INSTALL_COMMANDS } from './locales/home'
-import { SURFACES } from './locales/site'
+import { HOME_COPY, INSTALL_COMMANDS } from './locales/home'
 
 const { page } = useData()
 const locale = computed<Locale>(() => localeFromRelativePath(page.value.relativePath))
 const copy = computed(() => HOME_COPY[locale.value])
-const surfaces = computed(() => SURFACES[locale.value])
 const ui = computed(() => SHARED_UI[locale.value])
-
-const installRows = computed(() => [
-  { id: 'unix', label: copy.value.install.rowsLabel.unix, command: INSTALL_COMMANDS.unix },
-  { id: 'windows', label: copy.value.install.rowsLabel.windows, command: INSTALL_COMMANDS.windows },
-])
 
 const heroInstallKind = ref<'unix' | 'windows'>('unix')
 const heroInstall = computed(() => ({
@@ -32,9 +23,6 @@ const heroInstall = computed(() => ({
 }))
 
 const copiedId = ref('')
-const copiedLabel = computed(
-  () => installRows.value.find((row) => row.id === copiedId.value)?.label ?? '',
-)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 
 function docsHref(path: string): string {
@@ -130,28 +118,14 @@ onBeforeUnmount(() => {
               <a class="mono-tag hero-version" href="https://github.com/ftooling/fcode/releases/tag/v1.0.10" target="_blank" rel="noopener noreferrer">
                 v1.0.10<span class="sr-only"> {{ copy.hero.releaseNotes }} ({{ copy.hero.externalNewTab }})</span>
               </a>
-              <span class="hero-release-date">2026-12-28</span>
             </div>
-            <a class="hero-release-meta hero-release-pre" :href="copy.hero.prereleaseHref" target="_blank" rel="noopener noreferrer">
-              <span class="status-pill">{{ copy.hero.prereleaseLabel }}</span>
-              <span class="mono-tag">{{ copy.hero.prereleaseTag }}</span>
-              <span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
-            </a>
             <a class="hero-release-link" href="https://github.com/ftooling/fcode/releases/tag/v1.0.10" target="_blank" rel="noopener noreferrer">
               {{ copy.hero.releaseNotes }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
             </a>
+            <span class="sr-only" role="status" aria-live="polite">
+              {{ copiedId ? `${copy.install.copied} ${heroInstall.label}` : '' }}
+            </span>
           </div>
-        </div>
-      </section>
-
-      <section id="surfaces" class="section surfaces-section">
-        <div class="ft-container">
-          <div class="section-head">
-            <p class="kicker">{{ surfaces.kicker }}</p>
-            <h2 class="section-title">{{ surfaces.title }}</h2>
-            <p class="section-lead">{{ surfaces.lead }}</p>
-          </div>
-          <SurfaceCards :locale="locale" />
         </div>
       </section>
 
@@ -166,178 +140,56 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="ecosystem-section" class="section ecosystem-section">
-        <div class="ft-container">
-          <EcosystemStrip :locale="locale" />
+      <section id="highlights" class="section home-blocks-section">
+        <div class="ft-container home-blocks">
+          <article v-for="block in copy.blocks" :key="block.id" class="home-block" :data-home-block="block.id">
+            <div class="home-block-copy">
+              <h2 class="home-block-title">{{ block.title }}</h2>
+              <p class="home-block-body">{{ block.body }}</p>
+              <a class="text-link" :href="docsHref(block.linkPath)">{{ block.linkLabel }}</a>
+            </div>
+            <figure class="shot home-block-shot">
+              <template v-if="block.darkImage && block.lightImage">
+                <img class="dark-only" :src="withBase(block.darkImage)" :alt="block.alt" :width="block.width" :height="block.height" loading="lazy" decoding="async" />
+                <img class="light-only" :src="withBase(block.lightImage)" :alt="block.alt" :width="block.width" :height="block.height" loading="lazy" decoding="async" />
+              </template>
+              <img v-else-if="block.image" :src="withBase(block.image)" :alt="block.alt" :width="block.width" :height="block.height" loading="lazy" decoding="async" />
+            </figure>
+          </article>
         </div>
       </section>
 
-      <section id="engine" class="section">
+      <section id="speed" class="section home-brief-section">
         <div class="ft-container">
-          <div class="section-head">
-            <p class="kicker">{{ copy.engine.kicker }}</p>
-            <h2 class="section-title">{{ copy.engine.title }}</h2>
-            <p class="section-lead">{{ copy.engine.lead }}</p>
-          </div>
-          <div class="feature-grid">
-            <article v-for="(feature, index) in copy.features" :key="feature.title" class="feature-card">
-              <span class="feature-num mono-label">{{ String(index + 1).padStart(2, '0') }}</span>
-              <h3>{{ feature.title }}</h3>
-              <p>{{ feature.body }}</p>
-            </article>
-          </div>
-        </div>
-      </section>
-
-      <section id="release" class="section">
-        <div class="ft-container">
-          <div class="section-head">
-            <p class="kicker">{{ copy.release.kicker }}</p>
-            <h2 class="section-title">{{ copy.release.title }}</h2>
-            <p class="section-lead">{{ copy.release.lead }}</p>
-          </div>
-          <div class="ledger release-ledger">
-            <article v-for="(item, index) in copy.releaseItems" :key="item.title" class="ledger-row">
-              <span class="ledger-num mono-tag">{{ String(index + 1).padStart(2, '0') }}</span>
-              <h3 class="ledger-title">{{ item.title }}</h3>
-              <p class="ledger-body">{{ item.body }}</p>
-            </article>
-          </div>
-        </div>
-      </section>
-
-      <section id="install" class="section">
-        <div class="ft-container">
-          <div class="section-head">
-            <p class="kicker">{{ copy.install.kicker }}</p>
-            <h2 class="section-title">{{ copy.install.title }}</h2>
-            <p class="section-lead">
-              {{ copy.install.lead }}
-              <a class="text-link" href="https://github.com/ftooling/fcode/releases/tag/v1.0.10" target="_blank" rel="noopener noreferrer">
-                {{ copy.install.openRelease }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
+          <div class="home-speed">
+            <h2 class="home-brief-title">{{ copy.speed.title }}</h2>
+            <p class="home-brief-body">{{ copy.speed.body }}</p>
+            <div class="home-brief-links">
+              <a class="text-link" :href="docsHref('benchmarks')">{{ copy.speed.benchmarks }}</a>
+              <a class="text-link" href="https://github.com/ftooling/fcode/blob/main/benchmarks/results.json" target="_blank" rel="noopener noreferrer">
+                {{ copy.speed.source }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
               </a>
-            </p>
-          </div>
-          <div class="install-list">
-            <div v-for="row in installRows" :key="row.id" class="install-row">
-              <span class="mono-label">{{ row.label }}</span>
-              <code class="install-command">{{ row.command }}</code>
-              <button type="button" class="copy-control" :class="{ 'is-copied': copiedId === row.id }" :aria-label="`${copiedId === row.id ? copy.install.copied : copy.install.copy} ${row.label}`" @click="copyCommand(row.id, row.command)">
-                {{ copiedId === row.id ? copy.install.copied : copy.install.copy }}
-              </button>
             </div>
           </div>
-          <p class="section-note">
-            <span>{{ copy.install.binariesLabel }}</span> {{ copy.install.binaries }}
-            <span class="note-sep">·</span>
-            <a class="text-link" :href="docsHref('getting-started')">{{ copy.install.buildFromSource }}</a>
+          <p class="home-addons">
+            <span class="mono-label">{{ copy.addons.label }}</span>
+            <template v-for="(item, index) in copy.addons.items" :key="item.href">
+              <a class="text-link" :href="item.href" target="_blank" rel="noopener noreferrer">
+                {{ item.label }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
+              </a>
+              <span v-if="index < copy.addons.items.length - 1" class="note-sep" aria-hidden="true">·</span>
+            </template>
           </p>
-          <span class="sr-only" role="status" aria-live="polite">{{ copiedId ? `${copy.install.copied} ${copiedLabel}` : '' }}</span>
-        </div>
-      </section>
-
-      <section id="benchmarks" class="section">
-        <div class="ft-container">
-          <div class="section-head">
-            <p class="kicker">{{ copy.benchmarks.kicker }}</p>
-            <h2 class="section-title">{{ copy.benchmarks.title }}</h2>
-            <p class="section-lead">{{ copy.benchmarks.lead }}</p>
-          </div>
-          <div class="table-wrap">
-            <table class="bench-table">
-              <caption class="sr-only">{{ copy.benchmarks.title }}</caption>
-              <thead>
-                <tr>
-                  <th v-for="column in copy.benchmarks.columns" :key="column" scope="col">{{ column }}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="row in BENCHMARK_ROWS" :key="row.tool" :class="{ 'is-fcode': row.tool === 'fcode' }">
-                  <td><code>{{ row.tool }}</code></td>
-                  <td>{{ row.ubuntu }}</td>
-                  <td>{{ row.windows }}</td>
-                  <td>{{ row.rss }}</td>
-                  <td>{{ row.cold }}</td>
-                  <td>{{ row.size }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <p class="table-note">{{ copy.benchmarks.note }}</p>
-          <div class="section-links">
-            <a class="text-link" :href="docsHref('benchmarks')">{{ copy.benchmarks.fullMethodology }}</a>
-            <a class="text-link" href="https://github.com/ftooling/fcode/actions/runs/51396888809" target="_blank" rel="noopener noreferrer">
-              {{ copy.benchmarks.ciRun }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
+          <nav class="home-next" :aria-label="copy.next.ariaLabel">
+            <span class="mono-label">{{ copy.next.label }}</span>
+            <a class="text-link" :href="docsHref('getting-started')">{{ copy.next.gettingStarted }}</a>
+            <a class="text-link" href="https://github.com/ftooling/fcode" target="_blank" rel="noopener noreferrer">
+              {{ copy.next.github }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
             </a>
-          </div>
-        </div>
-      </section>
-
-      <section id="verticals" class="section">
-        <div class="ft-container">
-          <div class="section-head">
-            <p class="kicker">{{ copy.verticals.kicker }}</p>
-            <h2 class="section-title">{{ copy.verticals.title }}</h2>
-            <p class="section-lead">{{ copy.verticals.lead }}</p>
-          </div>
-          <div class="vertical-grid">
-            <article v-for="pack in copy.verticals.items" :key="pack.product" class="vertical-card" :data-product="pack.product">
-              <div class="vertical-head">
-                <div>
-                  <h3 class="vertical-name">{{ pack.name }}</h3>
-                  <p class="vertical-role">{{ pack.role }}</p>
-                </div>
-                <span class="status-stamp">{{ pack.status }}</span>
-              </div>
-              <p class="vertical-body">{{ pack.body }}</p>
-              <div class="vertical-links">
-                <a class="text-link" :href="`https://github.com/ftooling/${pack.product}`" target="_blank" rel="noopener noreferrer">
-                  {{ copy.verticals.github }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
-                </a>
-                <a class="text-link" :href="`https://github.com/ftooling/${pack.product}/releases/tag/v0.1.0`" target="_blank" rel="noopener noreferrer">
-                  {{ copy.verticals.releaseLabel }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
-                </a>
-              </div>
-            </article>
-          </div>
-        </div>
-      </section>
-
-      <section id="standards" class="section">
-        <div class="ft-container">
-          <div class="section-head">
-            <p class="kicker">{{ copy.standards.kicker }}</p>
-            <h2 class="section-title">{{ copy.standards.title }}</h2>
-            <p class="section-lead">{{ copy.standards.lead }}</p>
-          </div>
-          <div class="ledger standard-ledger">
-            <article v-for="standard in copy.standards.items" :key="standard.name" class="ledger-row">
-              <span class="ledger-num mono-label">{{ copy.standards.stdLabel }}</span>
-              <h3 class="ledger-title">{{ standard.name }}</h3>
-              <p class="ledger-body">{{ standard.detail }}</p>
-            </article>
-          </div>
-          <div class="section-links">
-            <a class="text-link" :href="docsHref('standards')">{{ copy.standards.reference }}</a>
-            <a class="text-link" :href="docsHref('security')">{{ copy.standards.security }}</a>
-          </div>
-        </div>
-      </section>
-
-      <section id="name" class="section">
-        <div class="ft-container name-grid">
-          <div>
-            <p class="kicker">{{ copy.name.kicker }}</p>
-            <h2 class="section-title">{{ copy.name.title }}</h2>
-            <p class="section-lead">{{ copy.name.lead }}</p>
-          </div>
-          <div class="name-badge">
-            <img :src="withBase('/fcode-mascot.svg')" width="72" height="72" :alt="copy.name.mascotAlt" decoding="async" />
-            <div>
-              <p class="mono-label">{{ copy.name.badgeKicker }}</p>
-              <p class="name-facts">{{ copy.name.badgeFacts }}</p>
-            </div>
-          </div>
+            <a class="text-link" href="https://github.com/ftooling/fcode/releases" target="_blank" rel="noopener noreferrer">
+              {{ copy.next.releases }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
+            </a>
+          </nav>
         </div>
       </section>
     </main>
