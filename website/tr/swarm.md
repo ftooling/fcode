@@ -1,5 +1,5 @@
 ---
-description: "fcode'un büyük görevleri planlayıcı, denetçi ve paralel çalışanlara nasıl böldüğünü; kilitler bildirilen yolları korur, diğer çakışmaları bildirir."
+description: "fcode'un büyük görevleri planlayıcı, denetçi ve paralel çalışanlara nasıl böldüğünü okuyun. Kilitler bildirilen yolları korur, diğer çakışmalar raporlanır."
 tagline: "/swarm büyük görevleri bir denetçiyle birlikte paralel çalışanlara nasıl böler?"
 ---
 
