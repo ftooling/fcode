@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default window capability","local":true,"windows":["main","window-*"],"permissions":["core:default","dialog:allow-open"]}}
+{"default":{"identifier":"default","description":"Default window capability","local":true,"windows":["main","window-*"],"permissions":["core:default","dialog:allow-open"]},"popover":{"identifier":"popover","description":"Isolated capability for the tray quick panel","local":true,"windows":["tray-popover"],"permissions":["core:event:allow-listen"]}}

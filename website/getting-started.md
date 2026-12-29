@@ -10,6 +10,12 @@ agent loop; the terminal, the desktop app, and editor integrations are clients o
 that daemon. This page covers v1.0.10 and gets you from a clone to a verified
 change.
 
+<figure class="shot">
+  <img class="dark-only" src="/diagrams/architecture-dark.svg" alt="Diagram titled One daemon, five ways to use it: CLI, TUI, and Desktop connect to fcode-daemon over loopback HTTP and SSE; the daemon is the sole writer of the fcode.sqlite3 SQLite WAL journal. MCP and ACP run as separate stdio processes: MCP shares the fcode-tools policy engine and schema lock, and ACP has its own SessionEngine and fcode-acp.sqlite3 journal." width="1120" height="780" />
+  <img class="light-only" src="/diagrams/architecture-light.svg" alt="Light-theme diagram titled One daemon, five ways to use it: CLI, TUI, and Desktop connect to fcode-daemon over loopback HTTP and SSE; the daemon is the sole writer of the fcode.sqlite3 SQLite WAL journal. MCP and ACP run as separate stdio processes: MCP shares the fcode-tools policy engine and schema lock, and ACP has its own SessionEngine and fcode-acp.sqlite3 journal." width="1120" height="780" />
+  <figcaption>One daemon and journal for CLI, TUI, and Desktop; MCP and ACP run as separate processes.</figcaption>
+</figure>
+
 ## Requirements
 
 | Component | Version |
@@ -149,14 +155,29 @@ fcode mcp serve
 `fcode` with no arguments opens the TUI in the current directory. The daemon is
 spawned on demand and writes its log next to the journal.
 
+<figure class="shot">
+  <img src="/demo/card/tui-welcome.webp" alt="fcode Ratatui terminal UI welcome screen showing the workspace and a session prompt." width="900" height="540" />
+  <figcaption>Ratatui terminal welcome screen with the session prompt.</figcaption>
+</figure>
+
 ## Where things live
 
 | Path | Contents |
 |---|---|
-| `$XDG_DATA_HOME/fcode` or `~/.local/share/fcode` | journal (`fcode.sqlite3`), schedules, `mcp.json`, `daemon.log` |
-| `~/.config/fcode` | `providers.toml`, skills, plugins, `workspaces.json` |
-| `%APPDATA%\fcode` on Windows | the same config directory |
+| Data folder: Windows `%LOCALAPPDATA%\fcode`; otherwise `$XDG_DATA_HOME/fcode` when absolute, else `~/.local/share/fcode` | journal (`fcode.sqlite3`), schedules, `mcp.json`, `daemon.log` |
+| Config folder: Windows `%APPDATA%\fcode`; otherwise `$XDG_CONFIG_HOME/fcode`, else `~/.config/fcode` | `providers.toml`, skills, plugins, `workspaces.json` |
 | `http://127.0.0.1:8899` | daemon HTTP + SSE API |
+
+Both folders carry the profile suffix (`fcode-dev`, `fcode-rc`) whenever
+`FCODE_PROFILE` or `--profile` selects a non-stable profile, and one resolver
+in `fcode-protocol` answers for every surface: daemon, CLI, TUI, Desktop, and
+MCP server. fcode never moves your data: if the previous default folder
+`~/.local/share/fcode` still holds the journal and the rule above points
+elsewhere, fcode keeps using the old folder. When both folders hold a
+journal, the platform folder is used, nothing is merged or deleted, and
+`fcode doctor` names both folders and explains how to open the other one:
+end fcode and its daemon, set `FCODE_DATA_DIR` to the other folder, and
+start fcode again.
 
 Environment overrides:
 

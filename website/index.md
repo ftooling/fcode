@@ -35,7 +35,7 @@ headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.10.
 
 ## Earlier highlights
 
-- **Cross-platform OS sandboxing (v1.0.7):** `fcode-daemon sandbox-exec` confines local shell commands with Linux Landlock `HardRequirement` (filesystem confinement without socket filtering), macOS Seatbelt SBPL, and Windows per-workspace AppContainer plus a kill-on-close Job Object. Setup failure exits 126 and never runs unsandboxed.
+- **Cross-platform OS sandboxing (v1.0.7):** `fcode-daemon sandbox-exec` confines local shell commands with Linux Landlock `HardRequirement` (filesystem confinement and TCP bind/connect denial when network access is denied; UDP and other socket families are not covered), macOS Seatbelt SBPL, and Windows per-workspace AppContainer plus a kill-on-close Job Object. Setup failure exits 126 and never runs unsandboxed.
 - **Native black-box evals (`crates/fcode-eval`, v1.0.7):** zero-Python Rust harness driving real daemon and CLI binaries across `multi_repo`, `policy_denied`, `active_turn_queue`, `edit_verify_undo`, and `swarm_dedup`, emitting CTRF JSON.
 - **Multi-repo, policy, and queue hardening (v1.0.7):** structured `ToolPolicyDenied` classification, active-repo `cwd` routing, multi-repo `project_diagnostics`, HTTP 409 `SessionBusy` queueing, atomic `/undo` checkpoint containment (including sibling symlink swaps), and strict `llamacpp` loopback probing.
 - **Installer and TUI polish (v1.0.7):** bare `SHA256SUMS.txt` filenames with backwards-compatible Unix/Windows checksum parsing, clean neutral TUI welcome path and Signal Red palette, and mathematical visual anomaly gates.

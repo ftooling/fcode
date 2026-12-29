@@ -4,9 +4,20 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ## [Unreleased]
 
+### Fixes & Security Hardening
+
+- One data folder and one config folder for every surface (#114): the daemon, CLI, TUI, Desktop app, and MCP server now agree on one data rule (Windows `%LOCALAPPDATA%\fcode`, elsewhere `$XDG_DATA_HOME/fcode` when set, else `~/.local/share/fcode`) and one config rule (the `fcode-provider` rule: `%APPDATA%\fcode`, `$XDG_CONFIG_HOME/fcode`, else `~/.config/fcode`), both with the profile suffix, so your session history no longer depends on which program started the daemon. fcode never moves or merges data: if only the old `~/.local/share/fcode` folder holds a journal it stays in use, and when both folders hold one `fcode doctor` names both and explains how to open the other: end fcode and its daemon, set `FCODE_DATA_DIR` to the other folder and start fcode again.
+- On Windows, a CLI command that starts the daemon no longer keeps the caller's stdout and stderr pipes open, so pipelines such as `fcode doctor | Out-Null` reach the end of their output (#112). The daemon starts detached from the caller's input, output and process group, with its own `daemon.log`. The daemon writes `daemon.pid` next to its database only after binding its port and IPC listener, so a concurrent start cannot replace the running daemon's pid.
+
 ### New Features
 
 - Token-level assistant streaming: OpenAI-compatible and Ollama SSE deltas propagate through `EngineNotification::Delta` into daemon SSE `event: delta` frames, IPC `AssistantDelta` notifications, ACP `AgentMessageChunk` updates, TUI provisional bubbles, and batched Desktop rendering. Non-streaming providers degrade to a single final message without errors or duplicate text on retry. The authoritative journal reply is reconciled against the streamed text: suppression only on an exact match, the missing tail under the same per-message id for a truncated stream, and the whole reply for a divergent one. Cancelled and failed turns journal their streamed partial text before the terminal event, within the journal's event size budget, so every client reloads to what the journal records.
+
+### Fixes & Security Hardening
+
+- **Behaviour change: installed plugins no longer start by themselves.** On earlier releases the daemon started every plugin found in `~/.config/fcode/plugins/` even while `fcode plugins list` showed it as `off`. The CLI and the daemon now obey one shared enabled-state file, and a user plugin runs only after you explicitly enable it: run `fcode plugins enable <name>` for each plugin you want started. Plugins installed before this change are off until you run that command; `fcode plugins list` and `GET /api/v1/plugins` say so and name the command. `fcode plugins list` reads enabled state from the running daemon when one is reachable at the same URL `enable` and `disable` use, so the listing matches what a toggle changes; with no daemon it reads the file.
+- **Workspace plugins are listed but not started yet.** `fcode plugins list` and `GET /api/v1/extensions` show a plugin under `<workspace>/.fcode/plugins/` as `off` with the reason `workspace plugins are not started yet; install it for the user`. Enabling a workspace plugin is refused with that reason and writes no state, `fcode plugins install --workspace` prints that same reason, and a workspace plugin never replaces a user plugin of the same name. A plugin name in the shared enabled-state file enables only the user plugin of that name; older state files with `workspace_enabled` entries stay readable and unknown keys are preserved.
+- `fcode plugins list` and the daemon now run the same plugin file validation (existence, containment, symlink, size and UTF-8 checks for `vertical.system_prompt_file`) through the one shared `fcode-plugin` function, so a manifest the daemon refuses is reported broken by the CLI too; `no plugins installed` is no longer printed when only broken plugin directories exist.
 
 ## [1.0.10] - 2026-12-28
 
@@ -58,7 +69,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ### New Features
 
-- Cross-platform OS-native shell sandboxing behind `fcode-daemon sandbox-exec`: Linux Landlock `HardRequirement` (filesystem confinement without socket filtering), macOS Seatbelt SBPL via `/usr/bin/sandbox-exec`, and Windows per-workspace AppContainer with ACL grants and a kill-on-close Job Object. Helper or setup failure exits 126 and never runs unsandboxed.
+- Cross-platform OS-native shell sandboxing behind `fcode-daemon sandbox-exec`: Linux Landlock `HardRequirement` (filesystem confinement and TCP bind/connect denial when network access is denied; UDP and other socket families are not covered), macOS Seatbelt SBPL via `/usr/bin/sandbox-exec`, and Windows per-workspace AppContainer with ACL grants and a kill-on-close Job Object. Helper or setup failure exits 126 and never runs unsandboxed.
 - Native zero-Python black-box evaluation suite (`crates/fcode-eval`) running `multi_repo`, `policy_denied`, `active_turn_queue`, `edit_verify_undo`, and `swarm_dedup` against real daemon and CLI binaries with CTRF JSON output.
 - Multi-repo-aware active repository `cwd` routing, bounded multi-repo `project_diagnostics`, structured `ToolPolicyDenied` error taxonomy, and HTTP 409 `SessionBusy` prompt queueing with backoff and native Tauri `status: 0` handling.
 - Bilingual `/fcode/` GEO updates (`robots.txt` AI crawler policy, `llms.txt` and `llms-full.txt` sandbox parity) and wider TR `.hero-install` layout.

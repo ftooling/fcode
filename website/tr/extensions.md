@@ -86,7 +86,7 @@ args = ["--from-journal"]
 | çalışma alanı | `<workspace>/.fcode/plugins/<name>/fcode-plugin.toml` |
 | kullanıcı | `~/.config/fcode/plugins/<name>/fcode-plugin.toml` |
 
-Etkin durum `~/.config/fcode/plugins-enabled.json` içinde yaşar. Keşfedilen ama etkin olmayan bir eklenti `off` olarak listelenir. Boş durum ipucu `no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml` şeklindedir. Masaüstü Eklentiler sekmesi her eklentiyi sürümü, kapsamı, etkin durumu ve bildirilen izinleri (`process`, `files`, `network`) ile listeler ve yerleşik becerileri listeye karıştırmadan ham yapılandırma ile genel/çalışma alanı klasörü eylemlerini sunar.
+Etkin durum `~/.config/fcode/plugins-enabled.json` içinde yaşar; `fcode plugins enable|disable` ve daemon'ın etkinleştirme/devre dışı bırakma API'si bu dosyaya yazar, daemon başlarken bu dosyayı okur. `fcode plugins list`, `enable` ve `disable` ile aynı daemon adresinde çalışan bir daemon varsa etkin durumu ondan okur, yoksa dosyayı okur. Keşfedilen ama etkin olmayan bir kullanıcı eklentisi `off` olarak listelenir ve `fcode plugins enable <name>` ile etkinleştirilene kadar çalışmaz. Dosyadaki bir ad yalnızca aynı adlı **kullanıcı** eklentisini etkinleştirir. `<workspace>/.fcode/plugins/` altındaki çalışma alanı eklentileri listelenir ama henüz başlatılmaz: `fcode plugins list` ve `GET /api/v1/extensions` bunları `off` olarak ve `workspace plugins are not started yet; install it for the user` nedeniyle gösterir; etkinleştirme aynı nedenle reddedilir ve durum dosyasına hiçbir şey yazılmaz, `fcode plugins install --workspace` de aynı nedeni yazdırır. Bir çalışma alanı eklentisi aynı adlı kullanıcı eklentisinin yerini almaz. Boş durum ipucu `no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml` şeklindedir. Masaüstü Eklentiler sekmesi her eklentiyi sürümü, kapsamı, etkin durumu ve bildirilen izinleri (`process`, `files`, `network`) ile listeler ve yerleşik becerileri listeye karıştırmadan ham yapılandırma ile genel/çalışma alanı klasörü eylemlerini sunar.
 
 ### CLI komutları
 
@@ -153,7 +153,7 @@ fcode mcp inspect local-tools
 fcode mcp remove local-tools
 ```
 
-Yapılandırma: `~/.local/share/fcode/mcp.json`.
+Yapılandırma: veri dizinindeki `mcp.json` (`$XDG_DATA_HOME/fcode`, yoksa `~/.local/share/fcode`; Windows'ta `%LOCALAPPDATA%\fcode`).
 
 ```json
 {
@@ -172,6 +172,11 @@ Yapılandırma: `~/.local/share/fcode/mcp.json`.
 ### Masaüstü MCP akışı
 
 Masaüstü MCP sayfası ekleme akışını iki net sekmede tutar: **Local (stdio)** ad, komut ve argümanlar isterken **Remote (HTTP/SSE)** ad, URL ve isteğe bağlı Bearer/OAuth kimlik bilgileri ister. Ortam değişkenleri, özel başlıklar, kapsam ve proje yolu bir **Advanced** katlanır bölümü altında yer alır. Liste `Ready` / `Offline` / devre dışı durumunu, aktarım ve kimlik doğrulama rozetlerini ve açma/kapatma ile kaldırma eylemlerini gösterir. **Open Raw Config** şema doğrulamalı bir uygulama içi düzenleyici ile bir **Open in system editor** eylemini açar; **Open config folder** canlı `mcp.json` konumunu gösterir.
+
+<figure class="shot">
+  <img src="/demo/card/desktop-mcp.webp" alt="fcode masaüstü MCP sayfası bağlı araçları, yerel ön ayarları ve stdio sunucularını listeliyor." width="720" height="450" />
+  <figcaption>Bağlı araçları, yerel ön ayarları ve stdio sunucularını listeleyen Masaüstü MCP sayfası.</figcaption>
+</figure>
 
 ### Uzak MCP sunucuları
 
@@ -235,3 +240,13 @@ fcode acp --protocol 2
 ## v1.0.6 dikey paketleri ve güvenli bildirimsel paneller
 
 v2 manifesti isteğe bağlı `[vertical]` meta verisini, slash komutu `[[modes]]` ve `sidebar`, `inspector`, `topbar_badge` ve `workbench_tab` yuvalarında host tarafından oluşturulan `[[ui_panels]]` desteğini ekler. Paneller yalnızca bildirilen bir eklenti komutundan veya MCP aracından sınırlı schema_version=1 JSON'u döndürür (256 KiB sınırı, 15 saniye zaman aşımı). Vurgu renkleri `#RRGGBB` olarak doğrulanır; her değer kaçışlanır ve hiçbir eklenti HTML, CSS veya JavaScript'i değerlendirilmez. `POST /api/v1/sessions/{id}/vertical` üzerinden oturum başına etkinleştirme, doğrulanmış istem parçalarını enjekte eder, mod izin profilini uygular ve bildirilen MCP köprülerini ekler. Dikey MCP köprüleri kanonik oturum çalışma alanı `cwd` değerini devralır; panel kaynakları onay gerektiren oturumlarda güven gerektirir. Bkz. `examples/plugins/example-vertical` ve ADR 0017.
+
+<figure class="shot">
+  <img src="/demo/card/verticals-pack.webp" alt="fcode masaüstü bildirimsel sürüm durumu, ayrıntı ve denetim panelleriyle bir Vertical Pack çalışma tezgahı gösteriyor." width="720" height="450" />
+  <figcaption>Sürüm durumu, ayrıntı ve denetim panelleriyle bir Vertical Pack çalışma tezgahı.</figcaption>
+</figure>
+
+<figure class="shot">
+  <img src="/demo/card/verticals-status.webp" alt="fcode Release Status durum defteri panelinin testler, inceleme dizileri ve çalışma alanı kilitleriyle yakın planı." width="540" height="338" />
+  <figcaption>Testler, inceleme dizileri ve çalışma alanı kilitleriyle Release Status defterinin yakın planı.</figcaption>
+</figure>

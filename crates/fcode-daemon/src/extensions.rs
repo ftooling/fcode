@@ -20,27 +20,13 @@ use serde_json::{Value, json};
 
 use crate::schedule;
 
-/// Maximum accepted manifest size (256 KiB).
-pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
-
-/// `~/.config/fcode`, or `%APPDATA%\fcode` on Windows.
+/// The fcode user config directory: `FCODE_CONFIG_DIR`, `%APPDATA%\fcode` on
+/// Windows, or `~/.config/fcode`. This is the same resolution the daemon uses
+/// for its plugin tree, so the CLI and the daemon always read the same
+/// manifest roots and the same enabled-state file.
 #[must_use]
 pub fn config_dir() -> PathBuf {
-    if let Ok(path) = std::env::var("FCODE_CONFIG_DIR") {
-        return PathBuf::from(path);
-    }
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("fcode");
-        }
-    }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config")
-        .join("fcode")
+    fcode_provider::config_store::config_dir()
 }
 
 /// One discovered skill.
@@ -524,6 +510,13 @@ pub fn install_skill(url: &str, pin: &str, workspace: Option<&Path>) -> Result<P
     install_skill_verified(url, pin, workspace, None, None)
 }
 
+/// Compute lowercase SHA-256 hex of a byte slice.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Compute lowercase SHA-256 hex of one file.
 ///
 /// # Errors
@@ -531,8 +524,7 @@ pub fn install_skill(url: &str, pin: &str, workspace: Option<&Path>) -> Result<P
 /// Returns an I/O error when the file cannot be read.
 pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    let digest = Sha256::digest(&bytes);
-    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(sha256_hex(&bytes))
 }
 
 fn normalized_sha256(raw: &str) -> Result<String, String> {
@@ -610,9 +602,10 @@ fn verify_plugin_pin(
         }
     }
     if let Some(expected) = expected_version {
-        let manifest = parse_plugin_manifest(
-            &std::fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?,
-        )?;
+        let manifest = fcode_plugin::parse_manifest(
+            &std::fs::read_to_string(&manifest_path).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
         if manifest.version != expected {
             return Err(format!(
                 "plugin version mismatch: expected {expected}, got {}",
@@ -677,123 +670,148 @@ pub fn install_skill_verified(
     Ok(destination)
 }
 
-/// A command declared by a plugin manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginCommand {
-    /// Slash-style command name without the leading slash.
-    pub name: String,
-    /// Human-readable description.
-    #[serde(default)]
-    pub description: String,
-    /// Executable to run.
-    pub executable: String,
-    /// Fixed arguments.
-    #[serde(default)]
-    pub args: Vec<String>,
-}
+/// Exact reason reported wherever a workspace plugin is listed or refused:
+/// workspace plugins are discovered and listed, but the daemon does not start
+/// them yet.
+pub const WORKSPACE_PLUGIN_NOT_STARTED_REASON: &str =
+    "workspace plugins are not started yet; install it for the user";
 
-/// Declarative plugin manifest (`fcode-plugin.toml`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PluginManifest {
-    /// Stable plugin id.
-    pub name: String,
-    /// Semver string.
-    #[serde(default)]
-    pub version: String,
-    /// Description.
-    #[serde(default)]
-    pub description: String,
-    /// Capabilities the plugin requests: `process`, `files`, `network`.
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    /// Declared commands.
-    #[serde(default)]
-    pub commands: Vec<PluginCommand>,
-    /// Declared model-callable tools (validated by `fcode-plugin`).
-    #[serde(default)]
-    pub tools: Vec<Value>,
-    /// Declared MCP bridges (validated by `fcode-plugin`).
-    #[serde(default)]
-    pub mcp_bridges: Vec<Value>,
-}
-
-/// One installed plugin.
+/// One installed plugin whose manifest passed the shared `fcode-plugin`
+/// reader: the same validation the daemon performs at load time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plugin {
-    /// Manifest.
-    pub manifest: PluginManifest,
-    /// Install directory.
+    /// Validated manifest.
+    pub manifest: fcode_plugin::PluginManifest,
+    /// Install directory (redacted display form).
     pub path: String,
+    /// Real install directory on disk; never serialized, so the host home path
+    /// stays out of API payloads.
+    #[serde(skip)]
+    pub root: PathBuf,
     /// `workspace` or `user`.
     pub scope: String,
-    /// Whether `fcode plugins enable` has enabled it.
+    /// Whether the shared enabled-state file has this plugin enabled.
     pub enabled: bool,
+    /// Why this plugin is off when it cannot be enabled, such as a workspace
+    /// plugin the daemon does not start yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
-/// Parse and validate a plugin manifest.
-///
-/// # Errors
-///
-/// Returns a message for oversized TOML, missing names, unknown capabilities, or
-/// unsafe executable names.
-pub fn parse_plugin_manifest(text: &str) -> Result<PluginManifest, String> {
-    if text.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err("plugin manifest is larger than 256 KiB".to_string());
+/// The whole enabled-state document, shared by the CLI and the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginEnableState {
+    /// Enabled user plugin names.
+    pub enabled_names: Vec<String>,
+}
+
+impl PluginEnableState {
+    /// Whether this state enables a discovered plugin. User plugins match by
+    /// name; workspace plugins never enable by name and anything else (for
+    /// example `builtin`) is the caller's decision.
+    #[must_use]
+    pub fn enables(&self, scope: &str, name: &str) -> bool {
+        scope == "user" && self.enabled_names.iter().any(|entry| entry == name)
     }
-    let manifest: PluginManifest =
-        toml::from_str(text).map_err(|error| format!("plugin manifest: {error}"))?;
-    if manifest.name.is_empty()
-        || manifest.name.len() > 48
-        || !manifest.name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-        })
-    {
-        return Err("plugin name must be lowercase [a-z0-9_-], 1..=48 bytes".to_string());
+}
+
+/// A plugin directory whose `fcode-plugin.toml` failed to load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokenPlugin {
+    /// Path of the `fcode-plugin.toml` that could not be loaded.
+    pub path: String,
+    /// Declared manifest name when the TOML could be read, for matching a
+    /// readable manifest that failed validation in a differently named folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Why the shared reader rejected it.
+    pub reason: String,
+}
+
+/// Best-effort read of the declared top-level `name` from manifest text that
+/// failed full parsing or validation.
+fn declared_manifest_name(text: &str) -> Option<String> {
+    let toml::Value::Table(table) = toml::from_str::<toml::Value>(text).ok()? else {
+        return None;
+    };
+    match table.get("name") {
+        Some(toml::Value::String(name)) => Some(name.clone()),
+        _ => None,
     }
-    for capability in &manifest.capabilities {
-        if !matches!(
-            capability.as_str(),
-            "process"
-                | "files"
-                | "network"
-                | "tools.register"
-                | "commands.register"
-                | "middleware.tool"
-                | "ui.settings"
-                | "automation.trigger"
-                | "mcp.bridge"
-        ) {
-            return Err(format!("unknown plugin capability `{capability}`"));
-        }
-    }
-    for command in &manifest.commands {
-        let name = command.name.trim().trim_start_matches('/');
-        if name.is_empty()
-            || !name.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+}
+
+/// One scan of the plugin roots: every valid plugin plus every manifest that
+/// was rejected, so a broken plugin is reported instead of skipped silently.
+#[derive(Debug, Clone, Default)]
+pub struct PluginDiscovery {
+    /// Valid plugins, sorted by name.
+    pub plugins: Vec<Plugin>,
+    /// Rejected manifests, sorted by path.
+    pub broken: Vec<BrokenPlugin>,
+}
+
+impl PluginDiscovery {
+    /// The broken manifest that belongs to `name`, matching the declared
+    /// manifest name when readable and falling back to the directory name.
+    #[must_use]
+    pub fn broken_for(&self, name: &str) -> Option<&BrokenPlugin> {
+        self.broken
+            .iter()
+            .find(|broken| broken.name.as_deref() == Some(name))
+            .or_else(|| {
+                self.broken.iter().find(|broken| {
+                    Path::new(&broken.path)
+                        .parent()
+                        .and_then(|parent| parent.file_name())
+                        .is_some_and(|dir| dir == name)
+                })
             })
-        {
-            return Err("plugin command names must be lowercase [a-z0-9_-]".to_string());
-        }
-        if command.executable.contains("..")
-            || command.executable.contains('/')
-            || command.executable.contains('\\')
-        {
-            return Err("plugin executables must be bare program names".to_string());
+    }
+
+    /// The error used when a plugin cannot be inspected or enabled: a missing
+    /// plugin says so, a broken manifest names its path and the reason.
+    #[must_use]
+    pub fn missing_message(&self, name: &str) -> String {
+        match self.broken_for(name) {
+            Some(broken) => format!(
+                "plugin `{name}` has an invalid manifest at {}: {}",
+                broken.path, broken.reason
+            ),
+            None => format!("plugin `{name}` is not installed"),
         }
     }
-    Ok(manifest)
 }
 
 /// Discover plugin manifests under workspace and user roots.
+///
+/// Broken manifests are skipped here; use [`discover_plugins_detailed`] to see
+/// them with their path and reason.
 #[must_use]
 pub fn discover_plugins(workspace: &Path) -> Vec<Plugin> {
+    discover_plugins_detailed(workspace).plugins
+}
+
+/// Discover plugins and report every manifest that failed the shared reader.
+#[must_use]
+pub fn discover_plugins_detailed(workspace: &Path) -> PluginDiscovery {
+    let user_root = config_dir().join("plugins");
+    discover_plugins_in(workspace, &user_root, &plugin_state_path())
+}
+
+/// Discovery with an explicit user root and enabled-state file, so embedded
+/// hosts and tests resolve plugins from an isolated directory.
+#[must_use]
+pub fn discover_plugins_in(
+    workspace: &Path,
+    user_root: &Path,
+    state_path: &Path,
+) -> PluginDiscovery {
     let roots = [
         (workspace.join(".fcode").join("plugins"), "workspace"),
-        (config_dir().join("plugins"), "user"),
+        (user_root.to_path_buf(), "user"),
     ];
-    let enabled = load_plugin_state();
-    let mut plugins = Vec::new();
+    let state = load_plugin_enable_state(state_path);
+    let mut discovery = PluginDiscovery::default();
     for (root, scope) in roots {
         let Ok(entries) = std::fs::read_dir(&root) else {
             continue;
@@ -802,32 +820,89 @@ pub fn discover_plugins(workspace: &Path) -> Vec<Plugin> {
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let manifest_path = entry.path().join("fcode-plugin.toml");
-            let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+            let dir = entry.path();
+            if !dir.is_dir() {
                 continue;
+            }
+            let manifest_path = dir.join("fcode-plugin.toml");
+            let text = match fcode_plugin::read_plugin_manifest(&manifest_path) {
+                Ok(text) => text,
+                Err(fcode_plugin::PluginError::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    discovery.broken.push(BrokenPlugin {
+                        path: display_path(&manifest_path),
+                        name: None,
+                        reason: error.to_string(),
+                    });
+                    continue;
+                }
             };
-            let Ok(manifest) = parse_plugin_manifest(&text) else {
+            let manifest = match fcode_plugin::parse_manifest(&text) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    discovery.broken.push(BrokenPlugin {
+                        path: display_path(&manifest_path),
+                        name: declared_manifest_name(&text),
+                        reason: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            // The same file validation the daemon performs at load time, in
+            // one shared function: a manifest that names a missing, symlinked,
+            // oversized or non-UTF-8 prompt file is broken here too.
+            if let Err(error) = fcode_plugin::validate_plugin_files(&manifest, &dir) {
+                discovery.broken.push(BrokenPlugin {
+                    path: display_path(&manifest_path),
+                    name: Some(manifest.name),
+                    reason: error.to_string(),
+                });
                 continue;
-            };
-            let name = manifest.name.clone();
-            plugins.push(Plugin {
-                enabled: enabled.iter().any(|item| item == &name),
+            }
+            let enabled = state.enables(scope, &manifest.name);
+            let display = display_path(&dir);
+            discovery.plugins.push(Plugin {
+                enabled,
+                reason: (scope == "workspace")
+                    .then(|| WORKSPACE_PLUGIN_NOT_STARTED_REASON.to_string()),
                 manifest,
-                path: display_path(&entry.path()),
+                path: display,
+                root: dir,
                 scope: scope.to_string(),
             });
         }
     }
-    plugins.sort_by(|left, right| left.manifest.name.cmp(&right.manifest.name));
-    plugins
+    discovery
+        .plugins
+        .sort_by(|left, right| left.manifest.name.cmp(&right.manifest.name));
+    discovery
+        .broken
+        .sort_by(|left, right| left.path.cmp(&right.path));
+    discovery
 }
 
-fn plugin_state_path() -> PathBuf {
+/// The shared enabled-state file, used by both the CLI and the daemon.
+#[must_use]
+pub fn plugin_state_path() -> PathBuf {
     config_dir().join("plugins-enabled.json")
 }
 
-fn load_plugin_state() -> Vec<String> {
-    std::fs::read_to_string(plugin_state_path())
+/// Enabled user plugin names from the shared state file.
+#[must_use]
+pub fn load_plugin_state() -> Vec<String> {
+    load_plugin_state_from(&plugin_state_path())
+}
+
+/// Enabled user plugin names from an explicit state file. Older files may
+/// still contain keys this version does not know about; they stay readable
+/// here and are preserved when the file is rewritten.
+#[must_use]
+pub fn load_plugin_state_from(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| {
@@ -841,36 +916,152 @@ fn load_plugin_state() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn save_plugin_state(enabled: &[String]) -> Result<(), String> {
-    let path = plugin_state_path();
+/// The enabled-state document from an explicit state file: enabled user
+/// plugin names only. Unknown keys from older files are ignored on read and
+/// left untouched on write.
+#[must_use]
+pub fn load_plugin_enable_state(path: &Path) -> PluginEnableState {
+    PluginEnableState {
+        enabled_names: load_plugin_state_from(path),
+    }
+}
+
+/// The sidecar file used for the cross-process enabled-state lock.
+fn plugin_state_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Read-modify-write the shared state document under one cross-process lock,
+/// preserving keys this version does not know about. Refuses an existing file
+/// that is not valid JSON rather than overwriting it.
+fn update_plugin_state_document(
+    path: &Path,
+    update: impl FnOnce(&mut Value),
+) -> Result<(), String> {
+    use fs2::FileExt;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    std::fs::write(
-        path,
-        serde_json::to_string_pretty(&json!({"enabled": enabled}))
-            .map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(plugin_state_lock_path(path))
+        .map_err(|error| format!("cannot open plugin state lock: {error}"))?;
+    lock.lock_exclusive()
+        .map_err(|error| format!("cannot lock plugin state: {error}"))?;
+    let result = (|| {
+        let mut value = match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let parsed: Value = serde_json::from_str(&text)
+                    .map_err(|error| format!("{} must be valid JSON: {error}", path.display()))?;
+                if !parsed.is_object() {
+                    return Err(format!("{} must be a JSON object", path.display()));
+                }
+                parsed
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        };
+        update(&mut value);
+        let text = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+        crate::config_raw::atomic_write(path, &text)
+    })();
+    let _ = FileExt::unlock(&lock);
+    result
 }
 
-/// Enable or disable a discovered plugin.
+/// Records a user plugin's enabled state in one state file, shared by the CLI
+/// and the daemon's enable/disable API. The name only ever enables a plugin
+/// under the user root.
+pub fn persist_plugin_enabled(state_path: &Path, name: &str, enabled: bool) -> Result<(), String> {
+    update_plugin_state_document(state_path, |value| {
+        let mut names: Vec<String> = value["enabled"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.retain(|item| item != name);
+        if enabled {
+            names.push(name.to_string());
+        }
+        value["enabled"] = json!(names);
+    })
+}
+
+/// Enable or disable a discovered user plugin.
 ///
 /// # Errors
 ///
-/// Returns an error when the plugin is not installed or the state file cannot
-/// be written.
+/// Returns an error when the plugin is not installed, has a broken manifest,
+/// is a workspace plugin (which is not started yet), or when the state file
+/// cannot be written. A broken manifest can never be enabled.
 pub fn set_plugin_enabled(workspace: &Path, name: &str, enabled: bool) -> Result<(), String> {
-    let plugins = discover_plugins(workspace);
-    if !plugins.iter().any(|plugin| plugin.manifest.name == name) {
-        return Err(format!("plugin `{name}` is not installed"));
+    let user_root = config_dir().join("plugins");
+    set_plugin_enabled_in(workspace, &user_root, &plugin_state_path(), name, enabled)
+}
+
+/// [`set_plugin_enabled`] with an explicit user root and state file, so tests
+/// and embedded hosts never touch the real config directory.
+///
+/// When a workspace and a user plugin share one name, the toggle addresses
+/// the user plugin: a workspace plugin never replaces a user plugin.
+///
+/// # Errors
+///
+/// See [`set_plugin_enabled`].
+pub fn set_plugin_enabled_in(
+    workspace: &Path,
+    user_root: &Path,
+    state_path: &Path,
+    name: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    // A disable must clear a stored user name even when its manifest is now
+    // broken or missing, so the stale name does not enable the plugin later.
+    if !enabled
+        && load_plugin_enable_state(state_path)
+            .enabled_names
+            .iter()
+            .any(|entry| entry == name)
+    {
+        return persist_plugin_enabled(state_path, name, false);
     }
-    let mut state = load_plugin_state();
-    state.retain(|item| item != name);
-    if enabled {
-        state.push(name.to_string());
+    let discovery = discover_plugins_in(workspace, user_root, state_path);
+    let plugin = discovery
+        .plugins
+        .iter()
+        .find(|plugin| plugin.manifest.name == name && plugin.scope == "user")
+        .or_else(|| {
+            discovery
+                .plugins
+                .iter()
+                .find(|plugin| plugin.manifest.name == name)
+        })
+        .ok_or_else(|| discovery.missing_message(name))?;
+    if plugin.scope == "workspace" {
+        return Err(WORKSPACE_PLUGIN_NOT_STARTED_REASON.to_string());
     }
-    save_plugin_state(&state)
+    persist_plugin_enabled(state_path, name, enabled)
+}
+
+/// Validate a staged plugin manifest and every file it references before the
+/// staged directory is moved into the user plugin root.
+fn validate_staged_plugin(staging: &Path) -> Result<(), String> {
+    let manifest_path = staging.join("fcode-plugin.toml");
+    let text = fcode_plugin::read_plugin_manifest(&manifest_path)
+        .map_err(|error| format!("fcode-plugin.toml: {error}"))?;
+    // Full Cordis manifest validation catches tools/middleware/MCP issues.
+    let manifest = fcode_plugin::parse_manifest(&text).map_err(|error| error.to_string())?;
+    fcode_plugin::validate_plugin_files(&manifest, staging).map_err(|error| error.to_string())
 }
 
 /// Install a plugin from a pinned Git repository.
@@ -916,16 +1107,7 @@ pub fn install_plugin_verified(
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
-    let manifest_path = staging.join("fcode-plugin.toml");
-    let parsed = std::fs::read_to_string(&manifest_path)
-        .map_err(|error| format!("fcode-plugin.toml: {error}"))
-        .and_then(|text| {
-            let manifest = parse_plugin_manifest(&text)?;
-            // Full Cordis manifest validation catches tools/middleware/MCP issues.
-            fcode_plugin::parse_manifest(&text).map_err(|error| error.to_string())?;
-            Ok(manifest)
-        });
-    if let Err(error) = parsed {
+    if let Err(error) = validate_staged_plugin(&staging) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
@@ -1211,6 +1393,20 @@ pub fn run_micro_bench(workspace: &Path) -> Result<Vec<MicroBench>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn staged_install_validates_referenced_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stage = dir.path().join("stage");
+        std::fs::create_dir_all(&stage).expect("mkdir");
+        std::fs::write(stage.join("fcode-plugin.toml"), prompter_manifest())
+            .expect("write manifest");
+        let error = super::validate_staged_plugin(&stage)
+            .expect_err("a missing referenced prompt file must fail installation");
+        assert!(error.contains("I/O error"), "{error}");
+        std::fs::write(stage.join("prompt.md"), "You are Prompter.\n").expect("write prompt");
+        super::validate_staged_plugin(&stage).expect("complete staged plugin validates");
+    }
+
     #[cfg(unix)]
     #[test]
     fn staged_install_rejects_symlinks() {
@@ -1249,9 +1445,25 @@ mod tests {
         );
     }
 
+    /// Write one manifest into an isolated user plugin root and scan it with
+    /// the same discovery path the CLI uses.
+    fn discover_one(name: &str, text: &str) -> (tempfile::TempDir, super::PluginDiscovery) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_root = dir.path().join("plugins");
+        std::fs::create_dir_all(user_root.join(name)).expect("mkdir");
+        std::fs::write(user_root.join(name).join("fcode-plugin.toml"), text).expect("write");
+        let discovery = super::discover_plugins_in(
+            &dir.path().join("empty-workspace"),
+            &user_root,
+            &dir.path().join("plugins-enabled.json"),
+        );
+        (dir, discovery)
+    }
+
     #[test]
     fn plugin_manifests_are_validated() {
-        let manifest = parse_plugin_manifest(
+        let (_dir, discovery) = discover_one(
+            "format-hooks",
             r#"
 name = "format-hooks"
 version = "0.1.0"
@@ -1264,26 +1476,698 @@ description = "Run the formatter"
 executable = "cargo"
 args = ["fmt"]
 "#,
+        );
+        assert!(discovery.broken.is_empty(), "{:?}", discovery.broken);
+        assert_eq!(discovery.plugins.len(), 1);
+        assert_eq!(discovery.plugins[0].manifest.commands.len(), 1);
+
+        for (name, text, expected) in [
+            (
+                "bad-name",
+                "name = \"Bad Name\"\nversion = \"1\"\ndescription = \"d\"",
+                "invalid plugin name",
+            ),
+            (
+                "bad-capability",
+                "name = \"x\"\nversion = \"1\"\ndescription = \"d\"\ncapabilities = [\"root\"]",
+                "capability",
+            ),
+            (
+                "bad-executable",
+                "name = \"x\"\nversion = \"1\"\ndescription = \"d\"\ncapabilities = [\"process\"]\n[[commands]]\nname = \"a\"\ndescription = \"A\"\nexecutable = \"../bin\"",
+                "unsafe executable",
+            ),
+        ] {
+            let (_dir, discovery) = discover_one(name, text);
+            assert!(discovery.plugins.is_empty(), "{name} should be rejected");
+            let broken = &discovery.broken[0];
+            assert!(
+                broken.path.ends_with("fcode-plugin.toml"),
+                "{}",
+                broken.path
+            );
+            assert!(
+                broken.reason.contains(expected),
+                "{name}: {}",
+                broken.reason
+            );
+        }
+    }
+
+    #[test]
+    fn reader_differences_are_all_enforced_by_the_shared_reader() {
+        // One case per recorded difference between the removed CLI reader and
+        // the shared `fcode-plugin` reader. Each broken manifest must surface
+        // with its path and reason instead of being skipped silently.
+        let commands = |count: usize| -> String {
+            (0..count)
+                .map(|i| {
+                    format!(
+                        "[[commands]]\nname = \"c{i}\"\ndescription = \"C\"\nexecutable = \"echo\"\n"
+                    )
+                })
+                .collect()
+        };
+        let mut cases: Vec<(&str, String, &str)> = vec![
+            // Required fields: the daemon reader requires version and description.
+            ("missing-version", "name = \"x\"\ndescription = \"d\"\n".to_string(), "missing field `version`"),
+            ("missing-description", "name = \"x\"\nversion = \"1.0.0\"\n".to_string(), "missing field `description`"),
+            // Unknown capability names are rejected.
+            ("unknown-capability", "name = \"x\"\nversion = \"1.0.0\"\ndescription = \"d\"\ncapabilities = [\"root\"]\n".to_string(), "capability"),
+            // Capability pairing: contributions require their capability.
+            ("tools-without-capability", "name = \"x\"\nversion = \"1.0.0\"\ndescription = \"d\"\n[[tools]]\nname = \"t\"\ndescription = \"T\"\nparameters = {}\nexecutable = \"echo\"\n".to_string(), "tools.register"),
+            ("modes-without-capability", "name = \"x\"\nversion = \"1.0.0\"\ndescription = \"d\"\n[[modes]]\nid = \"m\"\nslash_command = \"/x\"\nlabel = \"M\"\n".to_string(), "vertical.mode"),
+            // Unsafe executables, including the empty name the old reader allowed.
+            ("unsafe-executable", "name = \"x\"\nversion = \"1.0.0\"\ndescription = \"d\"\ncapabilities = [\"process\"]\n[[commands]]\nname = \"a\"\ndescription = \"A\"\nexecutable = \"..\\bin\"\n".to_string(), "unsafe executable"),
+            ("empty-executable", "name = \"x\"\nversion = \"1.0.0\"\ndescription = \"d\"\ncapabilities = [\"process\"]\n[[commands]]\nname = \"a\"\ndescription = \"A\"\nexecutable = \"\"\n".to_string(), "unsafe executable"),
+            // Count limits the old reader never applied.
+            ("too-many-commands", format!("name = \"x\"\nversion = \"1.0.0\"\ndescription = \"d\"\ncapabilities = [\"process\"]\n{}", commands(65)), "too many extensions"),
+            // Duplicate identifiers the old reader never saw.
+            ("duplicate-mode-id", "name = \"x\"\nversion = \"1.0.0\"\ndescription = \"d\"\ncapabilities = [\"vertical.mode\"]\n[[modes]]\nid = \"m\"\nslash_command = \"/a\"\nlabel = \"A\"\n[[modes]]\nid = \"m\"\nslash_command = \"/b\"\nlabel = \"B\"\n".to_string(), "duplicate mode"),
+        ];
+        // The 256 KiB size limit the old reader applied is preserved.
+        let mut oversized = format!(
+            "name = \"x\"\nversion = \"1.0.0\"\ndescription = \"{}\"\n",
+            "d".repeat(300 * 1024)
+        );
+        oversized.push_str(&commands(0));
+        cases.push(("oversized", oversized, "MAX_MANIFEST_BYTES"));
+        for (name, text, expected) in cases {
+            let (_dir, discovery) = discover_one(name, &text);
+            assert!(discovery.plugins.is_empty(), "{name} should be rejected");
+            assert_eq!(discovery.broken.len(), 1, "{name}");
+            let broken = &discovery.broken[0];
+            assert!(
+                broken.path.ends_with("fcode-plugin.toml"),
+                "{}",
+                broken.path
+            );
+            assert!(
+                broken.reason.contains(expected),
+                "{name}: {}",
+                broken.reason
+            );
+        }
+    }
+
+    #[test]
+    fn broken_manifest_matches_declared_name_then_falls_back_to_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("empty-workspace");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+
+        // Install directory derived from a repository URL differs from the
+        // declared manifest name. A readable manifest that fails validation is
+        // still matched by its declared name.
+        let renamed = user_root.join("freverse-plugin");
+        std::fs::create_dir_all(&renamed).expect("mkdir");
+        std::fs::write(
+            renamed.join("fcode-plugin.toml"),
+            "name = \"freverse\"\nversion = \"1.0.0\"\n",
         )
-        .expect("valid manifest");
-        assert_eq!(manifest.commands.len(), 1);
-        assert!(
-            parse_plugin_manifest("name = \"Bad Name\"\nversion = \"1\"")
-                .expect_err("bad name")
-                .contains("lowercase")
-        );
-        assert!(
-            parse_plugin_manifest("name = \"x\"\ncapabilities = [\"root\"]")
-                .expect_err("bad capability")
-                .contains("capability")
-        );
-        assert!(
-            parse_plugin_manifest(
-                "name = \"x\"\n[[commands]]\nname = \"a\"\nexecutable = \"../bin\""
+        .expect("write manifest");
+        // A manifest whose TOML cannot be read has no declared name and still
+        // matches by its directory name.
+        let unreadable = user_root.join("legacy");
+        std::fs::create_dir_all(&unreadable).expect("mkdir");
+        std::fs::write(unreadable.join("fcode-plugin.toml"), "not = [valid")
+            .expect("write invalid toml");
+
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert_eq!(discovery.broken.len(), 2, "{:?}", discovery.broken);
+
+        let by_name = discovery.missing_message("freverse");
+        assert!(by_name.contains("invalid manifest"), "{by_name}");
+        assert!(by_name.contains("freverse-plugin"), "{by_name}");
+        assert!(by_name.contains("description"), "{by_name}");
+        let error = super::set_plugin_enabled_in(&workspace, &user_root, &state, "freverse", true)
+            .expect_err("a broken manifest cannot be enabled");
+        assert!(error.contains("freverse-plugin"), "{error}");
+
+        let by_directory = discovery.missing_message("legacy");
+        assert!(by_directory.contains("invalid manifest"), "{by_directory}");
+        assert!(by_directory.contains("legacy"), "{by_directory}");
+        let expected_path = super::display_path(&unreadable.join("fcode-plugin.toml"));
+        assert!(by_directory.contains(&expected_path), "{by_directory}");
+    }
+
+    #[test]
+    fn dangling_manifest_symlink_is_broken_and_stray_files_are_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("empty-workspace");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        std::fs::create_dir_all(&user_root).expect("mkdir");
+        std::fs::write(user_root.join("stray.txt"), "not a plugin").expect("write stray");
+
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert!(discovery.broken.is_empty(), "{:?}", discovery.broken);
+
+        #[cfg(unix)]
+        {
+            let plugin_dir = user_root.join("dangling");
+            std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+            std::os::unix::fs::symlink(
+                plugin_dir.join("missing.toml"),
+                plugin_dir.join("fcode-plugin.toml"),
             )
-            .expect_err("bad executable")
-            .contains("bare program")
+            .expect("symlink manifest");
+            let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+            assert_eq!(discovery.broken.len(), 1, "{:?}", discovery.broken);
+            assert!(
+                discovery.broken[0]
+                    .path
+                    .ends_with("dangling/fcode-plugin.toml")
+            );
+            assert!(
+                !discovery.broken[0].reason.is_empty(),
+                "dangling symlink must report its read error"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_symlink_to_device_is_broken_without_reading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("empty-workspace");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        let plugin_dir = user_root.join("zero-link");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+        std::os::unix::fs::symlink("/dev/zero", plugin_dir.join("fcode-plugin.toml"))
+            .expect("symlink manifest");
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert!(discovery.plugins.is_empty(), "{:?}", discovery.plugins);
+        assert_eq!(discovery.broken.len(), 1, "{:?}", discovery.broken);
+        assert!(
+            discovery.broken[0].reason.contains("not a regular file"),
+            "{}",
+            discovery.broken[0].reason
         );
+    }
+
+    #[test]
+    fn oversized_manifest_is_broken_before_name_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("empty-workspace");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        let plugin_dir = user_root.join("bloated");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+        let mut text = "name = \"declared\"\nversion = \"1.0.0\"\ndescription = \"\"\n".to_string();
+        text.push_str(&"d".repeat(fcode_plugin::MAX_MANIFEST_BYTES as usize));
+        std::fs::write(plugin_dir.join("fcode-plugin.toml"), text).expect("write oversized");
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert!(discovery.plugins.is_empty(), "{:?}", discovery.plugins);
+        assert_eq!(discovery.broken.len(), 1, "{:?}", discovery.broken);
+        let broken = &discovery.broken[0];
+        assert!(
+            broken.reason.contains("MAX_MANIFEST_BYTES"),
+            "{}",
+            broken.reason
+        );
+        assert_eq!(
+            broken.name, None,
+            "oversized text must not be parsed for its name"
+        );
+    }
+
+    #[test]
+    fn disable_clears_state_for_a_broken_manifest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("empty-workspace");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        let plugin_dir = user_root.join("legacy");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+        std::fs::write(plugin_dir.join("fcode-plugin.toml"), "not = [valid")
+            .expect("write invalid");
+        std::fs::write(&state, r#"{"enabled":["legacy"]}"#).expect("write state");
+        super::set_plugin_enabled_in(&workspace, &user_root, &state, "legacy", false)
+            .expect("disable must not require a valid manifest");
+        assert!(super::load_plugin_state_from(&state).is_empty());
+    }
+
+    #[test]
+    fn disable_clears_state_for_a_removed_plugin_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("empty-workspace");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        std::fs::write(&state, r#"{"enabled":["gone"]}"#).expect("write state");
+        super::set_plugin_enabled_in(&workspace, &user_root, &state, "gone", false)
+            .expect("disable must clear a name whose plugin directory is gone");
+        assert!(super::load_plugin_state_from(&state).is_empty());
+        let error = super::set_plugin_enabled_in(&workspace, &user_root, &state, "gone", true)
+            .expect_err("enabling a missing plugin still fails");
+        assert!(error.contains("not installed"), "{error}");
+    }
+
+    #[test]
+    fn plugin_state_refuses_invalid_json_without_overwriting_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("plugins-enabled.json");
+        let original = "{ not json";
+        std::fs::write(&state, original).expect("write corrupt state");
+        let error = super::persist_plugin_enabled(&state, "demo", true)
+            .expect_err("invalid JSON must be refused");
+        assert!(
+            error.contains(&state.display().to_string()),
+            "error must name the path: {error}"
+        );
+        assert!(error.contains("valid JSON"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&state).expect("read state"),
+            original,
+            "the corrupt file must not be overwritten"
+        );
+    }
+
+    #[test]
+    fn plugin_state_update_waits_for_the_cross_process_lock() {
+        use fs2::FileExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("plugins-enabled.json");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(super::plugin_state_lock_path(&state))
+            .expect("open lock");
+        lock.lock_exclusive().expect("hold lock");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || {
+            let result = super::persist_plugin_enabled(&worker_state, "demo", true);
+            let _ = sender.send(result);
+        });
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(150))
+                .is_err(),
+            "state update must wait for the cross-process lock"
+        );
+        assert!(!state.exists(), "nothing may be written while locked");
+        FileExt::unlock(&lock).expect("unlock");
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker finished")
+            .expect("persist succeeded");
+        worker.join().expect("worker thread");
+        assert_eq!(
+            super::load_plugin_state_from(&state),
+            vec!["demo".to_string()]
+        );
+    }
+
+    #[test]
+    fn all_old_capability_names_still_validate() {
+        // The shared reader accepts every name the removed CLI reader accepted,
+        // plus `ui.panels` and `vertical.mode`; no capability check got weaker.
+        let text = "name = \"caps\"\nversion = \"1.0.0\"\ndescription = \"Caps\"\ncapabilities = [\n\"process\",\n\"files\",\n\"network\",\n\"tools.register\",\n\"commands.register\",\n\"middleware.tool\",\n\"ui.settings\",\n\"automation.trigger\",\n\"mcp.bridge\",\n\"ui.panels\",\n\"vertical.mode\",\n]\n";
+        let (_dir, discovery) = discover_one("caps", text);
+        assert!(discovery.broken.is_empty(), "{:?}", discovery.broken);
+        assert_eq!(discovery.plugins.len(), 1);
+    }
+
+    #[test]
+    fn v2_manifest_with_ui_panels_and_vertical_mode_is_discovered() {
+        // Issue 111 repro: the old CLI reader rejected `ui.panels` and
+        // `vertical.mode`, so a plugin the daemon loaded looked uninstalled.
+        let (_dir, discovery) = discover_one(
+            "freverse",
+            r##"
+name = "freverse"
+version = "1.0.0"
+description = "Reverse engineering vertical"
+capabilities = ["commands.register", "process", "ui.panels", "vertical.mode"]
+
+[[commands]]
+name = "status_json"
+description = "Return status"
+executable = "echo"
+args = ["{}"]
+
+[vertical]
+id = "freverse"
+display_name = "Freverse"
+accent_hex = "#E5484D"
+
+[[modes]]
+id = "focus"
+slash_command = "/freverse"
+label = "Freverse"
+
+[[ui_panels]]
+id = "status"
+title = "Status"
+slot = "inspector"
+kind = "status_ledger"
+source_command = "status_json"
+"##,
+        );
+        assert!(discovery.broken.is_empty(), "{:?}", discovery.broken);
+        assert_eq!(discovery.plugins.len(), 1);
+        let manifest = &discovery.plugins[0].manifest;
+        assert_eq!(manifest.ui_panels.len(), 1);
+        assert_eq!(manifest.modes.len(), 1);
+        assert!(manifest.vertical.is_some());
+    }
+
+    #[test]
+    fn shared_reader_matches_the_daemon_on_command_names() {
+        // The old CLI reader rejected uppercase command names that the daemon
+        // accepted; the shared reader keeps daemon parity.
+        let (_dir, discovery) = discover_one(
+            "casey",
+            r#"
+name = "casey"
+version = "1.0.0"
+description = "Case parity"
+capabilities = ["commands.register"]
+
+[[commands]]
+name = "StatusJson"
+description = "Mixed case"
+executable = "echo"
+"#,
+        );
+        assert!(discovery.broken.is_empty(), "{:?}", discovery.broken);
+        assert_eq!(discovery.plugins[0].manifest.commands.len(), 1);
+    }
+
+    /// A `[vertical]` manifest declaring `system_prompt_file`, for the shared
+    /// file-validation parity checks.
+    fn prompter_manifest() -> String {
+        "name = \"prompter\"\nversion = \"1.0.0\"\ndescription = \"Prompt parity\"\ncapabilities = [\"vertical.mode\"]\n\n[vertical]\nid = \"prompter\"\ndisplay_name = \"Prompter\"\naccent_hex = \"#E5484D\"\nsystem_prompt_file = \"prompt.md\"\n\n[[modes]]\nid = \"focus\"\nslash_command = \"/prompter\"\nlabel = \"Prompter\"\n"
+            .to_string()
+    }
+
+    #[test]
+    fn prompt_file_validation_is_shared_with_the_daemon_loader() {
+        // The daemon rejects a manifest whose `system_prompt_file` is missing
+        // or unsafe through `fcode_plugin::validate_plugin_files`; the CLI
+        // discovery path calls the same shared function, so it must reject it
+        // identically instead of listing it as available.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_root = dir.path().join("plugins");
+        let plugin_dir = user_root.join("prompter");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+        std::fs::write(plugin_dir.join("fcode-plugin.toml"), prompter_manifest())
+            .expect("write manifest");
+        let scan = || {
+            super::discover_plugins_in(
+                &dir.path().join("empty-workspace"),
+                &user_root,
+                &dir.path().join("plugins-enabled.json"),
+            )
+        };
+
+        // Declared but missing prompt file: broken, not listed.
+        let discovery = scan();
+        assert!(discovery.plugins.is_empty(), "{:?}", discovery.plugins);
+        assert_eq!(discovery.broken.len(), 1, "missing prompt must be broken");
+        assert!(discovery.broken[0].path.ends_with("fcode-plugin.toml"));
+
+        // Regular bounded UTF-8 file present: discovered as valid.
+        std::fs::write(plugin_dir.join("prompt.md"), "You are Prompter.\n").expect("write prompt");
+        let discovery = scan();
+        assert!(discovery.broken.is_empty(), "{:?}", discovery.broken);
+        assert_eq!(discovery.plugins.len(), 1);
+
+        // Oversized prompt file: broken again.
+        std::fs::write(
+            plugin_dir.join("prompt.md"),
+            vec![b'a'; fcode_plugin::MAX_SYSTEM_PROMPT_FILE_BYTES + 1],
+        )
+        .expect("write oversized prompt");
+        let discovery = scan();
+        assert!(discovery.plugins.is_empty());
+        assert!(
+            discovery.broken[0].reason.contains("exceeds"),
+            "{}",
+            discovery.broken[0].reason
+        );
+
+        // A symlinked prompt file is broken too: the daemon refuses it and the
+        // CLI must agree.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(plugin_dir.join("prompt.md")).expect("remove");
+            std::os::unix::fs::symlink("/etc/hosts", plugin_dir.join("prompt.md"))
+                .expect("symlink prompt");
+            let discovery = scan();
+            assert!(discovery.plugins.is_empty());
+            assert!(
+                discovery.broken[0].reason.contains("symlink"),
+                "{}",
+                discovery.broken[0].reason
+            );
+        }
+    }
+
+    /// A valid manifest for trust-model tests, named `name`.
+    fn trust_manifest(name: &str, version: &str) -> String {
+        format!(
+            "name = \"{name}\"\nversion = \"{version}\"\ndescription = \"Trust fixture\"\ncapabilities = [\"commands.register\"]\n\n[[commands]]\nname = \"hello\"\ndescription = \"Hello\"\nexecutable = \"echo\"\n"
+        )
+    }
+
+    fn write_trust_plugin(root: &Path, dir_name: &str, name: &str, version: &str) -> PathBuf {
+        let plugin_dir = root.join(dir_name);
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+        std::fs::write(
+            plugin_dir.join("fcode-plugin.toml"),
+            trust_manifest(name, version),
+        )
+        .expect("write manifest");
+        plugin_dir
+    }
+
+    #[test]
+    fn a_state_name_never_enables_a_workspace_plugin() {
+        // Enabling a plugin writes its NAME to the shared state file. If any
+        // repository ships `.fcode/plugins/<that name>/`, the workspace plugin
+        // must still be off: names enable the user root only. The workspace
+        // plugin is listed off with the reason it is not started yet.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("repo-b");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        write_trust_plugin(
+            &workspace.join(".fcode").join("plugins"),
+            "popular",
+            "popular",
+            "1.0.0",
+        );
+        std::fs::write(&state, r#"{"enabled":["popular"]}"#).expect("write state");
+
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert_eq!(discovery.plugins.len(), 1);
+        assert_eq!(discovery.plugins[0].scope, "workspace");
+        assert!(
+            !discovery.plugins[0].enabled,
+            "a repository-shipped plugin must not inherit the enabled name"
+        );
+        assert_eq!(
+            discovery.plugins[0].reason.as_deref(),
+            Some(super::WORKSPACE_PLUGIN_NOT_STARTED_REASON)
+        );
+    }
+
+    #[test]
+    fn workspace_plugin_enable_is_refused_without_writing_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("repo-a");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        write_trust_plugin(
+            &workspace.join(".fcode").join("plugins"),
+            "locked",
+            "locked",
+            "1.0.0",
+        );
+        // Pre-existing state must stay byte-for-byte unchanged on refusal.
+        let original = r#"{"enabled":["alreadythere"],"workspace_enabled":[]}"#;
+        std::fs::write(&state, original).expect("write state");
+
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert_eq!(discovery.plugins.len(), 1);
+        assert_eq!(discovery.plugins[0].scope, "workspace");
+        assert!(!discovery.plugins[0].enabled);
+        assert_eq!(
+            discovery.plugins[0].reason.as_deref(),
+            Some(super::WORKSPACE_PLUGIN_NOT_STARTED_REASON)
+        );
+
+        for enabled in [true, false] {
+            let error =
+                super::set_plugin_enabled_in(&workspace, &user_root, &state, "locked", enabled)
+                    .expect_err("workspace plugins cannot be toggled");
+            assert_eq!(error, super::WORKSPACE_PLUGIN_NOT_STARTED_REASON);
+            assert_eq!(
+                std::fs::read_to_string(&state).expect("read state"),
+                original,
+                "a refused workspace toggle must not write the state file"
+            );
+        }
+    }
+
+    #[test]
+    fn old_state_files_remain_readable_and_unknown_keys_are_preserved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("repo");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        write_trust_plugin(&user_root, "kept", "kept", "1.0.0");
+        write_trust_plugin(
+            &workspace.join(".fcode").join("plugins"),
+            "repo-only",
+            "repo-only",
+            "1.0.0",
+        );
+        let original = serde_json::json!({
+            "enabled": ["kept"],
+            "workspace_enabled": [{
+                "path": "/old/repo/.fcode/plugins/repo-only",
+                "manifest_sha256": "00"
+            }],
+            "future_key": {"keep": true}
+        });
+        std::fs::write(&state, serde_json::to_string_pretty(&original).unwrap())
+            .expect("write old state");
+
+        let loaded = super::load_plugin_enable_state(&state);
+        assert_eq!(loaded.enabled_names, vec!["kept".to_string()]);
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        let user = discovery
+            .plugins
+            .iter()
+            .find(|plugin| plugin.scope == "user")
+            .expect("user plugin");
+        assert!(user.enabled);
+        assert_eq!(user.reason, None);
+        let repo = discovery
+            .plugins
+            .iter()
+            .find(|plugin| plugin.scope == "workspace")
+            .expect("workspace plugin");
+        assert!(!repo.enabled, "old workspace entries never enable a plugin");
+        assert_eq!(
+            repo.reason.as_deref(),
+            Some(super::WORKSPACE_PLUGIN_NOT_STARTED_REASON)
+        );
+
+        // A normal user toggle preserves the unknown legacy and future keys.
+        super::persist_plugin_enabled(&state, "second", true).expect("persist");
+        let rewritten: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state).expect("read state"))
+                .expect("valid json");
+        assert_eq!(
+            rewritten["workspace_enabled"],
+            original["workspace_enabled"]
+        );
+        assert_eq!(rewritten["future_key"], original["future_key"]);
+        assert_eq!(rewritten["enabled"], serde_json::json!(["kept", "second"]));
+    }
+
+    #[test]
+    fn a_workspace_plugin_never_replaces_a_user_plugin_of_the_same_name() {
+        // With a user and a workspace plugin sharing one name, the name toggle
+        // addresses the USER plugin, and only the user entry becomes enabled.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("repo");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        write_trust_plugin(&user_root, "twin", "twin", "9.9.9");
+        write_trust_plugin(
+            &workspace.join(".fcode").join("plugins"),
+            "twin",
+            "twin",
+            "1.0.0",
+        );
+
+        super::set_plugin_enabled_in(&workspace, &user_root, &state, "twin", true)
+            .expect("enable the user plugin by name");
+        let loaded = super::load_plugin_enable_state(&state);
+        assert_eq!(loaded.enabled_names, vec!["twin".to_string()]);
+
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert_eq!(discovery.plugins.len(), 2, "both twins are listed");
+        let user = discovery
+            .plugins
+            .iter()
+            .find(|plugin| plugin.scope == "user")
+            .expect("user twin");
+        let repo = discovery
+            .plugins
+            .iter()
+            .find(|plugin| plugin.scope == "workspace")
+            .expect("workspace twin");
+        assert_eq!(user.manifest.version, "9.9.9");
+        assert!(user.enabled, "the user plugin is the name-enabled one");
+        assert_eq!(user.reason, None);
+        assert_eq!(repo.manifest.version, "1.0.0");
+        assert!(!repo.enabled, "the workspace twin stays off");
+        assert_eq!(
+            repo.reason.as_deref(),
+            Some(super::WORKSPACE_PLUGIN_NOT_STARTED_REASON)
+        );
+    }
+
+    #[test]
+    fn enable_requires_a_valid_manifest_and_shares_one_state_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        let workspace = dir.path().join("ws");
+        let plugin_dir = user_root.join("freverse");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+        let manifest_path = plugin_dir.join("fcode-plugin.toml");
+
+        // A broken manifest can never be enabled, and the error names the
+        // path and the reason.
+        std::fs::write(&manifest_path, "name = \"freverse\"\nversion = \"1.0.0\"\ndescription = \"d\"\ncapabilities = [\"root\"]\n").expect("write");
+        let error = super::set_plugin_enabled_in(&workspace, &user_root, &state, "freverse", true)
+            .expect_err("broken manifests cannot be enabled");
+        assert!(error.contains("invalid manifest"), "{error}");
+        assert!(error.contains("fcode-plugin.toml"), "{error}");
+        assert!(error.contains("capability"), "{error}");
+        assert!(
+            !state.exists(),
+            "a broken manifest must not touch the state file"
+        );
+
+        // A valid manifest enables through the shared file that both the CLI
+        // and the daemon read.
+        std::fs::write(
+            &manifest_path,
+            "name = \"freverse\"\nversion = \"1.0.0\"\ndescription = \"Vertical\"\ncapabilities = [\"commands.register\", \"process\", \"ui.panels\", \"vertical.mode\"]\n\n[[commands]]\nname = \"status_json\"\ndescription = \"Status\"\nexecutable = \"echo\"\n\n[vertical]\nid = \"freverse\"\ndisplay_name = \"Freverse\"\naccent_hex = \"#E5484D\"\n\n[[modes]]\nid = \"focus\"\nslash_command = \"/freverse\"\nlabel = \"Freverse\"\n\n[[ui_panels]]\nid = \"status\"\ntitle = \"Status\"\nslot = \"inspector\"\nkind = \"status_ledger\"\nsource_command = \"status_json\"\n",
+        )
+        .expect("write");
+        super::set_plugin_enabled_in(&workspace, &user_root, &state, "freverse", true)
+            .expect("enable");
+        assert_eq!(
+            super::load_plugin_state_from(&state),
+            vec!["freverse".to_string()]
+        );
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert!(discovery.plugins[0].enabled);
+        super::set_plugin_enabled_in(&workspace, &user_root, &state, "freverse", false)
+            .expect("disable");
+        assert!(super::load_plugin_state_from(&state).is_empty());
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert!(!discovery.plugins[0].enabled);
+
+        // A name that was never installed is reported as such.
+        let error = super::set_plugin_enabled_in(&workspace, &user_root, &state, "ghost", true)
+            .expect_err("ghost is not installed");
+        assert!(error.contains("not installed"), "{error}");
     }
 
     #[test]

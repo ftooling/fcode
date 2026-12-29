@@ -92,12 +92,32 @@ args = ["--from-journal"]
 
 ### Plugin manifest strict validation
 
-- `name` must match `[a-z0-9_-]` and fit in 1..=48 bytes
-- `capabilities` must be one of: `process`, `files`, `network`
-- command names must match `[a-z0-9-]`
+One shared reader (`fcode-plugin`) validates every manifest, in the CLI and in
+the daemon alike, so `fcode plugins list` and `GET /api/v1/extensions` always
+agree about what is installed and what is broken (`broken_plugins`).
+`GET /api/v1/plugins` is the runtime overview of loaded plugins and enablement
+hints, not a broken-manifest listing.
+
+- `name`, `version` and `description` are required; `name` must match
+  `[a-z0-9_-]` and fit in 1..=48 bytes
+- `capabilities` must be one of: `process`, `files`, `network`,
+  `tools.register`, `commands.register`, `middleware.tool`, `ui.settings`,
+  `ui.panels`, `vertical.mode`, `automation.trigger`, `mcp.bridge`, and each
+  contributed extension (tools, commands, panels, modes, bridges, triggers,
+  middleware) must declare its capability
+- command names must match `[a-zA-Z0-9_-]`
 - executables must be bare program names: a path separator or `..` is rejected
-- manifest is capped at 256 KiB
+- manifest is capped at 256 KiB, and each manifest declares bounded numbers of
+  commands, tools, middlewares, triggers, bridges, modes and panels
 - `version` follows semver
+- files a manifest references (`vertical.system_prompt_file`) must exist, stay
+  inside the plugin directory, not be a symlink, fit the size cap and be
+  UTF-8, checked by the same shared function in the CLI and the daemon
+
+A manifest that fails validation is never skipped silently: `fcode plugins
+list` and `GET /api/v1/extensions` report it with its path and reason,
+`fcode plugins enable` refuses it, and the daemon logs the same path and
+reason.
 
 ### Scope
 
@@ -106,12 +126,27 @@ args = ["--from-journal"]
 | workspace | `<workspace>/.fcode/plugins/<name>/fcode-plugin.toml` |
 | user | `~/.config/fcode/plugins/<name>/fcode-plugin.toml` |
 
-Enabled state lives in `~/.config/fcode/plugins-enabled.json`. A plugin that is
-discovered but not enabled is listed as `off`. The empty state hint is
-`no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml`. The desktop
-Plugins tab lists each plugin with its version, scope, enabled state and
-declared permissions (`process`, `files`, `network`), and offers raw config and
-global/workspace folder actions without mixing built-in skills into the list.
+Enabled state lives in `~/.config/fcode/plugins-enabled.json`: one file that
+`fcode plugins enable|disable` and the daemon's enable/disable API write, which
+the daemon reads when it starts. `fcode plugins list` reads enabled state from
+the running daemon when one is reachable at the same daemon URL that
+`enable` and `disable` use; when no daemon runs it reads the file. A user
+plugin that is discovered but not enabled is listed as `off` and never runs
+until you enable it with `fcode plugins enable <name>`; the CLI listing and
+`GET /api/v1/plugins` both name that command while a user plugin is off. A
+plugin name in the file enables the **user** plugin of that name only.
+
+Workspace plugins under `<workspace>/.fcode/plugins/` are listed but not
+started yet. `fcode plugins list` and `GET /api/v1/extensions` show such a
+plugin as `off` with the reason `workspace plugins are not started yet; install it for the user`;
+`fcode plugins enable` refuses it with that reason
+and writes no state, and `fcode plugins install --workspace` prints that same
+reason. A workspace plugin never replaces a user plugin of the same name. The
+empty state hint is `no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml`;
+it is not printed when broken plugin directories exist. The desktop Plugins tab lists each plugin with its version,
+scope, enabled state and declared permissions (`process`, `files`, `network`),
+and offers raw config and global/workspace folder actions without mixing
+built-in skills into the list.
 
 ### CLI commands
 
@@ -182,7 +217,7 @@ fcode mcp inspect local-tools
 fcode mcp remove local-tools
 ```
 
-Configuration: `~/.local/share/fcode/mcp.json`.
+Configuration: `mcp.json` in the data folder (`$XDG_DATA_HOME/fcode`, else `~/.local/share/fcode`; Windows `%LOCALAPPDATA%\fcode`).
 
 ```json
 {
@@ -208,6 +243,11 @@ headers, scope and project path live under an **Advanced** fold. The list shows
 remove actions. **Open Raw Config** opens a schema-validated in-app editor plus
 an **Open in system editor** action; **Open config folder** reveals the live
 `mcp.json` location.
+
+<figure class="shot">
+  <img src="/demo/card/desktop-mcp.webp" alt="fcode desktop MCP page listing connected tools, native presets, and stdio servers." width="720" height="450" />
+  <figcaption>Desktop MCP page listing connected tools, native presets, and stdio servers.</figcaption>
+</figure>
 
 ### Remote MCP servers
 
@@ -311,6 +351,15 @@ MCP bridges inherit the canonical session workspace `cwd`; panel sources require
 trust in approval-required sessions. See `examples/plugins/example-vertical` and
 ADR 0017.
 
+<figure class="shot">
+  <img src="/demo/card/verticals-pack.webp" alt="fcode desktop showing a Vertical Pack workbench with declarative release status, details, and checks panels." width="720" height="450" />
+  <figcaption>Desktop workbench with a Vertical Pack showing release status, details, and checks panels.</figcaption>
+</figure>
+
+<figure class="shot">
+  <img src="/demo/card/verticals-status.webp" alt="Close-up of the fcode Release Status status ledger panel with tests, review threads, and workspace locks." width="540" height="338" />
+  <figcaption>Close-up of the Release Status ledger with tests, review threads, and workspace locks.</figcaption>
+</figure>
 
 ## Build your own vertical pack
 
