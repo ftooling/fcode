@@ -163,6 +163,11 @@ pub struct AppState {
     pub streaming_turn: Option<String>,
     /// Recent turns whose durable terminal event was applied, oldest first.
     pub finalized_turns: std::collections::VecDeque<String>,
+    /// Failure note the prompt response already showed for the current turn.
+    /// The durable `Error` event arrives after the prompt response and must
+    /// not render the same failure a second time; it is cleared when a note
+    /// is consumed or a new prompt starts.
+    pub last_prompt_error: Option<String>,
 }
 
 impl Default for AppState {
@@ -254,6 +259,7 @@ impl Default for AppState {
             streaming_provisional: false,
             streaming_turn: None,
             finalized_turns: std::collections::VecDeque::new(),
+            last_prompt_error: None,
         }
     }
 }

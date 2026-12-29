@@ -275,25 +275,54 @@ impl AppState {
                     let text = data["text"].as_str().unwrap_or("").to_string();
                     let turn_id = data["turn_id"].as_str();
                     // The provisional bubble is only replaced by the durable
-                    // message of the turn it is streaming; a message for another
-                    // turn must never overwrite it.
-                    let provisional = self.streaming_provisional
-                        && turn_id.is_none_or(|turn_id| {
-                            self.streaming_turn.is_none()
-                                || self.streaming_turn.as_deref() == Some(turn_id)
-                        });
+                    // message of the turn it is streaming, and only that
+                    // message ends the stream. A durable message for another
+                    // (older) turn may still be catching up from the journal:
+                    // it must never overwrite the live bubble nor finalize
+                    // the turn that is still streaming.
+                    let ends_stream = self
+                        .streaming_turn
+                        .as_deref()
+                        .is_none_or(|streaming| turn_id.is_none_or(|turn| turn == streaming));
+                    let provisional = self.streaming_provisional && ends_stream;
                     if let Some(turn_id) = turn_id {
                         self.finalize_turn(turn_id);
                     }
-                    if let Some(last) = self.messages.last_mut()
-                        && last.role == Role::Assistant
-                        && (last.text.is_empty() || provisional)
-                    {
-                        last.text = text;
-                        last.reasoning = reasoning;
-                        last.model = data["model"].as_str().map(str::to_string);
-                        last.usage = usage;
+                    if ends_stream {
+                        if let Some(last) = self.messages.last_mut()
+                            && last.role == Role::Assistant
+                            && (last.text.is_empty() || provisional)
+                        {
+                            last.text = text;
+                            last.reasoning = reasoning;
+                            last.model = data["model"].as_str().map(str::to_string);
+                            last.usage = usage;
+                        } else {
+                            self.messages.push(Message {
+                                role: Role::Assistant,
+                                text,
+                                reasoning,
+                                reasoning_open: false,
+                                tools: Vec::new(),
+                                model: data["model"].as_str().map(str::to_string),
+                                usage,
+                            });
+                        }
+                        self.close_streaming_turn();
                     } else {
+                        // The journal orders the older answer before the turn
+                        // that is already streaming live; insert it under the
+                        // live bubble so the transcript keeps journal order.
+                        let bubble = if self.streaming_provisional
+                            && self
+                                .messages
+                                .last()
+                                .is_some_and(|last| last.role == Role::Assistant)
+                        {
+                            self.messages.pop()
+                        } else {
+                            None
+                        };
                         self.messages.push(Message {
                             role: Role::Assistant,
                             text,
@@ -303,8 +332,10 @@ impl AppState {
                             model: data["model"].as_str().map(str::to_string),
                             usage,
                         });
+                        if let Some(bubble) = bubble {
+                            self.messages.push(bubble);
+                        }
                     }
-                    self.close_streaming_turn();
                     self.follow = true;
                 }
                 Some("tool_call_requested") => {
@@ -453,15 +484,25 @@ impl AppState {
                     let raw = data["error"]["message"].as_str().unwrap_or("agent error");
                     let text = crate::i18n::localize_spend_cap(self.locale, raw)
                         .unwrap_or_else(|| raw.to_string());
-                    self.messages.push(Message {
-                        role: Role::Error,
-                        text,
-                        reasoning: None,
-                        reasoning_open: false,
-                        tools: Vec::new(),
-                        model: None,
-                        usage: None,
-                    });
+                    // The failed prompt's PromptDone may already have shown the
+                    // very same message before this durable event arrived.
+                    let already_shown = self.last_prompt_error.as_deref() == Some(text.as_str())
+                        || self
+                            .messages
+                            .last()
+                            .is_some_and(|last| last.role == Role::Error && last.text == text);
+                    self.last_prompt_error = None;
+                    if !already_shown {
+                        self.messages.push(Message {
+                            role: Role::Error,
+                            text,
+                            reasoning: None,
+                            reasoning_open: false,
+                            tools: Vec::new(),
+                            model: None,
+                            usage: None,
+                        });
+                    }
                     self.follow = true;
                 }
                 Some("approval_requested") => {
@@ -685,7 +726,7 @@ impl AppState {
 
     /// Push a local error note.
     pub fn push_error(&mut self, text: impl Into<String>) {
-        self.messages.push(Message {
+        let message = Message {
             role: Role::Error,
             text: text.into(),
             reasoning: None,
@@ -693,7 +734,25 @@ impl AppState {
             tools: Vec::new(),
             model: None,
             usage: None,
-        });
+        };
+        if self.streaming_provisional
+            && self
+                .messages
+                .last()
+                .is_some_and(|last| last.role == Role::Assistant)
+        {
+            // A provisional stream is still open (its durable closing event
+            // has not arrived). Keep the live bubble last: deltas that are
+            // already on the wire and the turn's own durable message must
+            // still find and bind to the bubble, not to a note behind it.
+            let bubble = self.messages.pop();
+            self.messages.push(message);
+            if let Some(bubble) = bubble {
+                self.messages.push(bubble);
+            }
+        } else {
+            self.messages.push(message);
+        }
         self.follow = true;
     }
 
@@ -1166,5 +1225,71 @@ mod tests {
             !rendered_text(&state).contains("streaming"),
             "only an assistant bubble can carry the streaming label"
         );
+    }
+
+    #[test]
+    fn a_durable_message_of_an_older_turn_cannot_finalize_the_running_stream() {
+        // SSE deltas for the new turn can race ahead of the poller applying
+        // the previous turn's durable answer. That older message must land in
+        // journal order under the live bubble and must not finalize the turn
+        // that is still streaming.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t2"), "t2 live", None);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "assistant_message", "data": { "turn_id": "t1", "text": "t1 durable" } }
+        })]);
+        let texts: Vec<&str> = state
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["t1 durable", "t2 live"],
+            "the older answer lands above the live bubble"
+        );
+        assert!(state.streaming_provisional, "the running stream stays open");
+        state.apply_assistant_delta(Some("t2"), " tail", None);
+        assert_eq!(state.messages.last().expect("bubble").text, "t2 live tail");
+        state.apply_assistant_delta(Some("t1"), " stale", None);
+        assert!(
+            state
+                .messages
+                .iter()
+                .all(|message| !message.text.contains("stale")),
+            "the finalized turn cannot extend any bubble"
+        );
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 2,
+            "kind": { "type": "assistant_message", "data": { "turn_id": "t2", "text": "t2 live tail" } }
+        })]);
+        assert_eq!(state.messages.len(), 2, "no duplicate answer for t2");
+        assert!(!state.streaming_provisional);
+    }
+
+    #[test]
+    fn a_repeat_of_the_last_error_note_is_not_shown_twice() {
+        // The prompt response already shows the failure when the poller then
+        // delivers the same durable error; the transcript keeps one note.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        let event = serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "error", "data": { "error": { "message": "backend exploded", "code": "backend" } } }
+        });
+        state.apply_session_events(std::slice::from_ref(&event));
+        state.apply_session_events(&[event]);
+        let errors = state
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Error)
+            .count();
+        assert_eq!(errors, 1);
     }
 }
