@@ -481,6 +481,9 @@ enum Script {
     /// A tool call boundary: the engine starts a fresh assistant message
     /// after this, so earlier streamed text is no longer part of the reply.
     ToolCall,
+    /// A model step finished. Without a tool call (the wrap-up step at the
+    /// step limit) this is the only boundary signal the executor receives.
+    Step(u32),
 }
 
 /// Executor that streams a fixed script and returns a fixed reply, modelling
@@ -514,6 +517,16 @@ impl PromptExecutor for ScriptedExecutor {
                             tool: "read_file".to_string(),
                             ok: true,
                             output: "ok".to_string(),
+                            duration_ms: 1,
+                        });
+                    }
+                    Script::Step(step) => {
+                        sink(ExecutorEvent::StepCompleted {
+                            turn_id: "t1".to_string(),
+                            step: *step,
+                            model: "test-model".to_string(),
+                            usage: TokenUsage::default(),
+                            tool_calls: 0,
                             duration_ms: 1,
                         });
                     }
@@ -722,6 +735,12 @@ async fn v1_tool_boundary_between_steps_does_not_duplicate_the_reply() {
     assert_eq!(chunks[0].1, "Step one ");
     assert_eq!(chunks[1].1, "Hel");
     assert_eq!(chunks[2].1, "lo");
+    assert_eq!(chunks[0].0, "fcode-turn-t1");
+    assert_eq!(
+        chunks[1].0, "fcode-turn-t1-2",
+        "a message after a tool boundary gets a fresh id so clients that concatenate by id never merge two engine messages"
+    );
+    assert_eq!(chunks[2].0, "fcode-turn-t1-2");
 }
 
 #[tokio::test]
@@ -763,5 +782,78 @@ async fn v2_divergent_stream_gets_the_whole_authoritative_reply() {
         full[0]["update"]["messageId"].as_str().expect("id"),
         "fcode-turn-t2",
         "the whole reply must not extend the diverged stream message"
+    );
+}
+
+#[tokio::test]
+async fn v1_wrap_up_step_without_tool_boundary_is_not_resent() {
+    // At the step limit the engine runs the wrap-up call without executing
+    // tools, so no tool boundary separates it from the previous step. The
+    // reply equals only the wrap-up text and must suppress against that
+    // step's streamed message, not re-send the whole reply.
+    let updates = run_v1_script(
+        vec![
+            Script::Delta("t1", "Working "),
+            Script::Step(1),
+            Script::Delta("t1", "Summary"),
+            Script::Step(2),
+        ],
+        "Summary",
+    )
+    .await;
+    let chunks = chunk_texts(&updates);
+    assert_eq!(
+        chunks,
+        vec![
+            ("fcode-turn-t1".to_string(), "Working ".to_string()),
+            ("fcode-turn-t1-2".to_string(), "Summary".to_string()),
+        ],
+        "the wrap-up reply must not follow the stream a second time"
+    );
+}
+
+#[tokio::test]
+async fn v2_wrap_up_step_without_tool_boundary_is_not_resent() {
+    let updates = run_v2_script(
+        vec![
+            Script::Delta("t1", "Working "),
+            Script::Step(1),
+            Script::Delta("t1", "Summary"),
+            Script::Step(2),
+        ],
+        "Summary",
+    )
+    .await;
+    let chunks = chunk_texts(&updates);
+    assert_eq!(
+        chunks,
+        vec![
+            ("fcode-turn-t1".to_string(), "Working ".to_string()),
+            ("fcode-turn-t1-2".to_string(), "Summary".to_string()),
+        ],
+        "the wrap-up reply must not follow the stream a second time"
+    );
+}
+
+#[tokio::test]
+async fn v1_truncated_wrap_up_tail_lands_under_the_rotated_message() {
+    let updates = run_v1_script(
+        vec![
+            Script::Delta("t1", "Working "),
+            Script::Step(1),
+            Script::Delta("t1", "Sum"),
+        ],
+        "Summary",
+    )
+    .await;
+    let chunks = chunk_texts(&updates);
+    assert_eq!(
+        chunks,
+        vec![
+            ("fcode-turn-t1".to_string(), "Working ".to_string()),
+            ("fcode-turn-t1-2".to_string(), "Sum".to_string()),
+            ("fcode-turn-t1-2".to_string(), "mary".to_string()),
+        ],
+        "the tail must complete the wrap-up message, not the earlier step"
     );
 }

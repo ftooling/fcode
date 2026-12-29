@@ -237,10 +237,12 @@ async fn execute_turn(
                     ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
                         streamed.record(turn_id, text);
                     }
-                    ExecutorEvent::ToolCallStarted { .. } => streamed.break_message(),
+                    ExecutorEvent::ToolCallStarted { .. } | ExecutorEvent::StepCompleted { .. } => {
+                        streamed.break_message()
+                    }
                     _ => {}
                 }
-                if let Err(error) = send_v1_event(&connection, &request.session_id, event) {
+                if let Err(error) = send_v1_event(&connection, &request.session_id, &streamed, event) {
                     cancel.cancel();
                     break Exit::SendError(error);
                 }
@@ -280,10 +282,12 @@ async fn execute_turn(
             ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
                 streamed.record(turn_id, text);
             }
-            ExecutorEvent::ToolCallStarted { .. } => streamed.break_message(),
+            ExecutorEvent::ToolCallStarted { .. } | ExecutorEvent::StepCompleted { .. } => {
+                streamed.break_message()
+            }
             _ => {}
         }
-        if let Err(error) = send_v1_event(&connection, &request.session_id, event) {
+        if let Err(error) = send_v1_event(&connection, &request.session_id, &streamed, event) {
             let result = responder.respond_with_error(error);
             sessions.finish_prompt(&session_id, &cancel);
             return result;
@@ -301,18 +305,17 @@ async fn execute_turn(
     };
     if !cancelled && !reply.text.is_empty() {
         // The durable reply is authoritative. Suppress it only when the stream
-        // delivered exactly that text; a shorter or divergent stream must be
-        // completed, otherwise the client loses the tail of the answer.
+        // delivered exactly that text; a shorter stream must be completed,
+        // otherwise the client loses the tail of the answer.
         let pending = match streamed.missing(&reply.text) {
             crate::executor::MissingReply::Complete => None,
-            crate::executor::MissingReply::Tail { turn_id, text } => Some((turn_id, text)),
-            crate::executor::MissingReply::Whole => Some((None, reply.text.as_str())),
+            crate::executor::MissingReply::Tail { message_id, text } => Some((message_id, text)),
+            crate::executor::MissingReply::Whole => {
+                Some((Uuid::new_v4().to_string(), reply.text.as_str()))
+            }
         };
-        if let Some((turn_id, text)) = pending {
-            let message_id = match turn_id {
-                Some(turn_id) => MessageId::new(format!("fcode-turn-{turn_id}")),
-                None => MessageId::new(Uuid::new_v4().to_string()),
-            };
+        if let Some((message_id, text)) = pending {
+            let message_id = MessageId::new(message_id);
             if let Err(error) = connection.send_notification(SessionNotification::new(
                 request.session_id.clone(),
                 SessionUpdate::AgentMessageChunk(
@@ -340,12 +343,13 @@ fn meta_map(value: Value) -> Option<Map<String, Value>> {
 fn send_v1_event(
     connection: &ConnectionTo<Client>,
     session_id: &agent_client_protocol::v1::schema::SessionId,
+    streamed: &crate::executor::StreamReplay,
     event: ExecutorEvent,
 ) -> Result<()> {
     let update = match event {
         ExecutorEvent::AssistantDelta { turn_id, text, .. } => SessionUpdate::AgentMessageChunk(
             ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
-                .message_id(MessageId::new(format!("fcode-turn-{turn_id}"))),
+                .message_id(MessageId::new(streamed.message_id(&turn_id))),
         ),
         ExecutorEvent::ToolCallStarted {
             turn_id,

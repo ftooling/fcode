@@ -154,8 +154,8 @@ pub(crate) enum MissingReply<'a> {
     /// `text` completes the message the client has been streaming and must be
     /// delivered under the same message id.
     Tail {
-        /// Turn whose streamed message is being completed.
-        turn_id: Option<String>,
+        /// Message id the client concatenates this tail into.
+        message_id: String,
         /// Text the client never received.
         text: &'a str,
     },
@@ -171,6 +171,15 @@ pub(crate) struct StreamReplay {
     text: String,
     message_turn_id: Option<String>,
     overflowed: bool,
+    /// Message boundaries crossed within the tracked turn. The message id
+    /// rotates with each boundary so a client that concatenates chunks by id
+    /// never merges two engine messages into one.
+    sequence: u32,
+    /// A boundary was reported but not applied yet: the next recorded delta
+    /// starts the new message. Applying it lazily keeps the text of a
+    /// completed model step available for reconciliation until a newer step
+    /// actually begins streaming.
+    pending_break: bool,
 }
 
 impl StreamReplay {
@@ -181,6 +190,16 @@ impl StreamReplay {
         }
         if self.message_turn_id.as_deref() != Some(turn_id) {
             self.message_turn_id = Some(turn_id.to_string());
+            self.text.clear();
+            self.overflowed = false;
+            self.sequence = 0;
+            self.pending_break = false;
+        }
+        if self.pending_break {
+            self.pending_break = false;
+            if !self.text.is_empty() {
+                self.sequence = self.sequence.saturating_add(1);
+            }
             self.text.clear();
             self.overflowed = false;
         }
@@ -197,12 +216,27 @@ impl StreamReplay {
 
     /// Ends the tracked message. The engine starts a new assistant message with
     /// each model step, while the authoritative reply only reports the last one.
+    /// The break takes effect when the next delta arrives, so the completed
+    /// step's text stays comparable until a newer step begins.
     pub(crate) fn break_message(&mut self) {
-        self.text.clear();
-        self.overflowed = false;
+        self.pending_break = true;
     }
 
-    /// Compares what the client received with the authoritative `reply`.
+    /// The id chunks of the currently tracked message are delivered under.
+    /// Messages after a boundary carry a one-based ordinal so two engine
+    /// messages of one turn never share a concatenation id.
+    pub(crate) fn message_id(&self, turn_id: &str) -> String {
+        if self.message_turn_id.as_deref() == Some(turn_id) && self.sequence > 0 {
+            format!("fcode-turn-{turn_id}-{}", self.sequence + 1)
+        } else {
+            format!("fcode-turn-{turn_id}")
+        }
+    }
+
+    /// Compares the message the client most recently streamed with the
+    /// authoritative `reply`. The journal reply carries only the final engine
+    /// step, so comparing against the last tracked message (rather than every
+    /// streamed byte) is what suppresses an exact repeat after a wrap-up step.
     pub(crate) fn missing<'a>(&self, reply: &'a str) -> MissingReply<'a> {
         if self.overflowed || self.text.is_empty() {
             return MissingReply::Whole;
@@ -212,7 +246,10 @@ impl StreamReplay {
         }
         match reply.strip_prefix(self.text.as_str()) {
             Some(text) => MissingReply::Tail {
-                turn_id: self.message_turn_id.clone(),
+                message_id: self
+                    .message_turn_id
+                    .as_deref()
+                    .map_or_else(|| "fcode-turn".to_string(), |turn| self.message_id(turn)),
                 text,
             },
             None => MissingReply::Whole,
@@ -343,8 +380,8 @@ mod tests {
         let mut replay = StreamReplay::default();
         replay.record("t1", "Hel");
         match replay.missing("Hello") {
-            MissingReply::Tail { turn_id, text } => {
-                assert_eq!(turn_id.as_deref(), Some("t1"));
+            MissingReply::Tail { message_id, text } => {
+                assert_eq!(message_id, "fcode-turn-t1");
                 assert_eq!(text, "lo");
             }
             other => panic!("expected a tail, got {other:?}"),
@@ -370,12 +407,53 @@ mod tests {
         replay.record("t1", "Hello");
         replay.record("t2", "Hel");
         match replay.missing("Hello") {
-            MissingReply::Tail { turn_id, text } => {
-                assert_eq!(turn_id.as_deref(), Some("t2"));
+            MissingReply::Tail { message_id, text } => {
+                assert_eq!(message_id, "fcode-turn-t2");
                 assert_eq!(text, "lo");
             }
             other => panic!("expected a tail for the new turn, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn message_ids_rotate_after_a_boundary() {
+        let mut replay = StreamReplay::default();
+        replay.record("t1", "Step one ");
+        assert_eq!(replay.message_id("t1"), "fcode-turn-t1");
+        replay.break_message();
+        replay.record("t1", "Hel");
+        assert_eq!(replay.message_id("t1"), "fcode-turn-t1-2");
+        match replay.missing("Hello") {
+            MissingReply::Tail { message_id, text } => {
+                assert_eq!(message_id, "fcode-turn-t1-2");
+                assert_eq!(text, "lo");
+            }
+            other => panic!("expected a tail under the rotated id, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_last_tracked_message_stays_comparable_across_a_trailing_break() {
+        // The final model step emits StepCompleted before the reply arrives.
+        // Clearing the buffer there would drop exactly the text the final
+        // reconciliation must compare against and re-send the whole reply.
+        let mut replay = StreamReplay::default();
+        replay.record("t1", "Summary");
+        replay.break_message();
+        assert!(matches!(replay.missing("Summary"), MissingReply::Complete));
+    }
+
+    #[test]
+    fn a_wrap_up_reply_suppresses_against_its_own_step_message() {
+        // The engine runs a wrap-up step without a tool boundary between it
+        // and the previous step. The reply equals only the wrap-up text, so it
+        // must suppress against that step's message, not the merged stream.
+        let mut replay = StreamReplay::default();
+        replay.record("t1", "Working ");
+        replay.break_message();
+        replay.record("t1", "Summary");
+        replay.break_message();
+        assert!(matches!(replay.missing("Summary"), MissingReply::Complete));
     }
 
     #[test]

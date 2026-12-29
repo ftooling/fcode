@@ -275,10 +275,12 @@ async fn execute_turn(
                     ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
                         streamed.record(turn_id, text);
                     }
-                    ExecutorEvent::ToolCallStarted { .. } => streamed.break_message(),
+                    ExecutorEvent::ToolCallStarted { .. } | ExecutorEvent::StepCompleted { .. } => {
+                        streamed.break_message()
+                    }
                     _ => {}
                 }
-                if let Err(error) = send_v2_event(&connection, &request.session_id, event) {
+                if let Err(error) = send_v2_event(&connection, &request.session_id, &streamed, event) {
                     cancel.cancel();
                     break Exit::SendError(error);
                 }
@@ -321,10 +323,12 @@ async fn execute_turn(
             ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
                 streamed.record(turn_id, text);
             }
-            ExecutorEvent::ToolCallStarted { .. } => streamed.break_message(),
+            ExecutorEvent::ToolCallStarted { .. } | ExecutorEvent::StepCompleted { .. } => {
+                streamed.break_message()
+            }
             _ => {}
         }
-        if let Err(error) = send_v2_event(&connection, &request.session_id, event) {
+        if let Err(error) = send_v2_event(&connection, &request.session_id, &streamed, event) {
             let _ = send_idle(&connection, &request, None);
             let response = responder.respond_with_error(error);
             sessions.finish_prompt(&session_id, &cancel);
@@ -344,29 +348,28 @@ async fn execute_turn(
         // reply. Losing part of the answer is never acceptable.
         let pending = match streamed.missing(&reply.text) {
             crate::executor::MissingReply::Complete => None,
-            crate::executor::MissingReply::Tail { turn_id, text } => Some((turn_id, text)),
-            crate::executor::MissingReply::Whole => Some((None, reply.text.as_str())),
-        };
-        if let Some((turn_id, text)) = pending {
-            let update = match turn_id {
-                Some(turn_id) => SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            crate::executor::MissingReply::Tail { message_id, text } => {
+                Some(SessionUpdate::AgentMessageChunk(ContentChunk::new(
                     ContentBlock::Text(TextContent::new(text)),
-                    MessageId::new(format!("fcode-turn-{turn_id}")),
-                )),
-                None => SessionUpdate::AgentMessage(
-                    AgentMessage::new(MessageId::new(Uuid::new_v4().to_string()))
-                        .content(vec![ContentBlock::Text(TextContent::new(text))]),
-                ),
-            };
-            if let Err(error) = connection.send_notification(UpdateSessionNotification::new(
+                    MessageId::new(message_id),
+                )))
+            }
+            crate::executor::MissingReply::Whole => Some(SessionUpdate::AgentMessage(
+                AgentMessage::new(MessageId::new(Uuid::new_v4().to_string())).content(vec![
+                    ContentBlock::Text(TextContent::new(reply.text.clone())),
+                ]),
+            )),
+        };
+        if let Some(update) = pending
+            && let Err(error) = connection.send_notification(UpdateSessionNotification::new(
                 request.session_id.clone(),
                 update,
-            )) {
-                let _ = send_idle(&connection, &request, None);
-                let response = responder.respond_with_error(error);
-                sessions.finish_prompt(&session_id, &cancel);
-                return response;
-            }
+            ))
+        {
+            let _ = send_idle(&connection, &request, None);
+            let response = responder.respond_with_error(error);
+            sessions.finish_prompt(&session_id, &cancel);
+            return response;
         }
     }
     let stop_reason = match reply.stop {
@@ -389,13 +392,14 @@ fn meta_map(value: Value) -> Map<String, Value> {
 fn send_v2_event(
     connection: &ConnectionTo<agent_client_protocol::Client>,
     session_id: &agent_client_protocol::v2::schema::SessionId,
+    streamed: &crate::executor::StreamReplay,
     event: ExecutorEvent,
 ) -> Result<()> {
     let update = match event {
         ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
             SessionUpdate::AgentMessageChunk(ContentChunk::new(
                 ContentBlock::Text(TextContent::new(text)),
-                MessageId::new(format!("fcode-turn-{turn_id}")),
+                MessageId::new(streamed.message_id(&turn_id)),
             ))
         }
         ExecutorEvent::ToolCallStarted {
