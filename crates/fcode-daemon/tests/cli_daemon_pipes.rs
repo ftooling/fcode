@@ -22,7 +22,7 @@
 
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -264,7 +264,7 @@ fn command_starting_the_daemon_leaves_no_writer_on_its_piped_output() {
             .unwrap_or_else(|error| panic!("cannot inspect daemon stdin: {error}"));
         assert_eq!(
             stdin,
-            Path::new("/dev/null"),
+            std::path::Path::new("/dev/null"),
             "the daemon's stdin must be the null device"
         );
     }
