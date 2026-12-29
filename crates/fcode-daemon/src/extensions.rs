@@ -23,13 +23,13 @@ use crate::schedule;
 /// Maximum accepted manifest size (256 KiB).
 pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 
-/// The unified config folder (issue #114): `FCODE_CONFIG_DIR`, else
-/// `%APPDATA%\<app>` on Windows, `$XDG_CONFIG_HOME/<app>`, else `~/.config/<app>`,
-/// always with the active profile suffix. Delegates to the single resolver in
-/// `fcode-protocol`; the old copy ignored the profile and `XDG_CONFIG_HOME`.
+/// The fcode user config directory: `FCODE_CONFIG_DIR`, `%APPDATA%\fcode` on
+/// Windows, or `~/.config/fcode`. This is the same resolution the daemon uses
+/// for its plugin tree, so the CLI and the daemon always read the same
+/// manifest roots and the same enabled-state file.
 #[must_use]
 pub fn config_dir() -> PathBuf {
-    fcode_protocol::paths::config_dir()
+    fcode_provider::config_store::config_dir()
 }
 
 /// One discovered skill.

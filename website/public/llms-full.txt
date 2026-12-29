@@ -75,7 +75,7 @@ Storage and configuration paths:
 
 - Data folder: Windows `%LOCALAPPDATA%\fcode`; otherwise `$XDG_DATA_HOME/fcode` when absolute, else `~/.local/share/fcode`: journal (`fcode.sqlite3`), schedules, `mcp.json`, `daemon.log`
 - Config folder: Windows `%APPDATA%\fcode`; otherwise `$XDG_CONFIG_HOME/fcode`, else `~/.config/fcode`: `providers.toml`, skills, plugins, `workspaces.json`
-- One resolver in `fcode-protocol` answers for every surface (daemon, CLI, TUI, Desktop, MCP server); both folders carry the profile suffix (`fcode-dev`, `fcode-rc`)
+- One resolver in `fcode-protocol` answers for every surface (daemon, CLI, TUI, Desktop, MCP server); both folders carry the profile suffix (`fcode-dev`, `fcode-rc`); fcode never moves data, so if only the old `~/.local/share/fcode` folder holds a journal it stays in use, and when both hold one `fcode doctor` names both and shows the command that opens the other
 - Environment overrides: `FCODE_DATA_DIR`, `FCODE_CONFIG_DIR`, `FCODE_DAEMON_URL`, `FCODE_MODEL`, `FCODE_PROVIDERS_FILE`, `FCODE_MAX_TOKENS`, `FCODE_DISABLE_PRESETS`, `FCODE_SHELL_ALLOWLIST`, `FCODE_DENY_SHELL`, `FCODE_OTEL_PROMPT_CAPTURE`
 - Provider keys come from environment variables or `~/.config/fcode/secrets.env` (mode 600); workspace files are never used for credential lookup.
 

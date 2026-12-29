@@ -127,14 +127,28 @@ pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
             );
         }
     }
-    // Issue #114: name both folders when a legacy journal still sits next to
-    // the unified one (the daemon refuses to merge or delete journals).
-    if let Some(legacy) = crate::migration::legacy_data_dir()
-        && let Some(note) = crate::migration::legacy_journal_note(&legacy, &data)
-    {
+    // Issue #114: when both the platform folder and the old default folder
+    // hold a journal, fcode uses the platform folder and never merges them.
+    // Name both folders and give the command that opens the other one.
+    if let Some((used, other)) = fcode_protocol::paths::split_data_journals() {
+        let open = if cfg!(windows) {
+            format!(r#"$env:FCODE_DATA_DIR = "{}"; fcode"#, other.display())
+        } else {
+            format!("FCODE_DATA_DIR={} fcode", other.display())
+        };
         println!(
-            "  ! {}",
-            clean(&fcode_protocol::normalize_display_path(&note))
+            "  ! two journals: {} is in use and {} also holds one; open the other with `{open}` (fcode never merges or deletes journals)",
+            clean_path(&used),
+            clean_path(&other)
+        );
+    }
+    // Issue #114: plugins or skills left in the old ~/.config/fcode folder
+    // are not read and are never copied automatically; name the folder.
+    if let Some(legacy) = fcode_protocol::paths::unshared_plugins_dir() {
+        println!(
+            "  ! plugins or skills in {} are not read; the config folder is {}",
+            clean_path(&legacy),
+            clean_path(&fcode_protocol::paths::config_dir())
         );
     }
     match ensure_daemon().await {

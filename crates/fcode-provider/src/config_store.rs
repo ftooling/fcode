@@ -618,30 +618,6 @@ mod tests {
         // Issue #114: `fcode-provider`'s rule became the single config folder
         // rule for every surface; the provider must keep returning it exactly.
         assert_eq!(config_dir(), fcode_protocol::paths::config_dir());
-        let app = format!(
-            "fcode{}",
-            fcode_protocol::profile::active_profile().dir_suffix()
-        );
-        let expected = std::env::var_os("FCODE_CONFIG_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let platform_base = if cfg!(windows) {
-                    std::env::var_os("APPDATA")
-                } else {
-                    std::env::var_os("XDG_CONFIG_HOME")
-                };
-                if let Some(base) = platform_base.filter(|v| !v.is_empty()) {
-                    return PathBuf::from(base).join(&app);
-                }
-                for home_var in ["HOME", "USERPROFILE"] {
-                    if let Some(home) = std::env::var_os(home_var).filter(|v| !v.is_empty()) {
-                        return PathBuf::from(home).join(".config").join(&app);
-                    }
-                }
-                PathBuf::from(".config").join(&app)
-            });
-        assert_eq!(config_dir(), expected);
     }
 
     #[test]

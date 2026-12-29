@@ -11,16 +11,21 @@
 //!
 //! [`data_dir`] and [`config_dir`] are the only folder resolvers in the
 //! workspace (issue #114): the daemon, CLI, TUI, Desktop shell, and MCP
-//! server all return the same folder for the same environment. The
-//! environment-reading entry points are thin wrappers over pure cores that
-//! take the environment map, the host platform, and the active profile, so
-//! every rule of the table is testable on every platform.
+//! server all return the same folder for the same environment. Old data is
+//! never moved: when the platform rule points at a folder without a journal
+//! and the old default `~/.local/share/<app>` has one, the old folder stays
+//! in use. The environment-reading entry points are thin wrappers over pure
+//! cores that take the environment map, the host platform, the active
+//! profile, and a journal probe, so every rule of the table is testable on
+//! every platform without a filesystem.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::profile::{Profile, active_profile, profile_dir_name};
 
+/// The journal file that marks a data folder as holding sessions.
+pub const JOURNAL_FILE: &str = "fcode.sqlite3";
 /// Environment variable names that select the data folder.
 pub const FCODE_DATA_DIR_ENV: &str = "FCODE_DATA_DIR";
 /// Environment variable names that select the config folder.
@@ -42,9 +47,14 @@ fn home_dir(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 /// The single data folder rule for every surface and platform:
 ///
 /// 1. `FCODE_DATA_DIR`, when set to a non-empty value.
-/// 2. On Windows, `%LOCALAPPDATA%\<app>`, when `LOCALAPPDATA` is non-empty.
-/// 3. Elsewhere, `$XDG_DATA_HOME/<app>` when set, non-empty, and absolute.
-/// 4. `~/.local/share/<app>` from `HOME`, then `USERPROFILE`; `.` as last resort.
+/// 2. `preferred`, the platform rule: on Windows `%LOCALAPPDATA%\<app>` when
+///    `LOCALAPPDATA` is non-empty; elsewhere `$XDG_DATA_HOME/<app>` when set,
+///    non-empty, and absolute; else `~/.local/share/<app>` from `HOME`, then
+///    `USERPROFILE`.
+/// 3. `legacy` = `~/.local/share/<app>`, the folder every surface used before
+///    issue #114. When it differs from `preferred`, holds a journal, and
+///    `preferred` does not, `legacy` stays in use: existing data is never
+///    moved, copied, or merged (ADR 0022). An empty journal is a journal.
 ///
 /// `<app>` carries the active profile suffix (`fcode`, `fcode-dev`, `fcode-rc`).
 #[must_use]
@@ -53,7 +63,141 @@ pub fn data_dir() -> PathBuf {
         &|key| std::env::var_os(key),
         cfg!(windows),
         active_profile(),
+        &folder_has_journal,
     )
+}
+
+/// True when `folder` holds the session journal (issue #114: the journal
+/// file's existence is the only probe; an empty journal counts).
+fn folder_has_journal(folder: &Path) -> bool {
+    folder.join(JOURNAL_FILE).exists()
+}
+
+/// Pure core of [`data_dir`]. `has_journal` reports whether a folder holds a
+/// journal; production passes the filesystem, tests pass a table, so every
+/// row of the rule is testable on every platform without a filesystem.
+#[must_use]
+pub fn data_dir_with(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    on_windows: bool,
+    profile: Profile,
+    has_journal: &dyn Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(dir) = env_nonempty(get, FCODE_DATA_DIR_ENV) {
+        return PathBuf::from(dir);
+    }
+    let preferred = preferred_data_dir(get, on_windows, profile);
+    if let Some(legacy) = legacy_data_dir(get, profile)
+        && legacy != preferred
+        && !has_journal(&preferred)
+        && has_journal(&legacy)
+    {
+        return legacy;
+    }
+    preferred
+}
+
+/// The platform rule of [`data_dir`], before the legacy-journal step.
+fn preferred_data_dir(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    on_windows: bool,
+    profile: Profile,
+) -> PathBuf {
+    let app_dir = profile_dir_name("fcode", profile);
+    if on_windows {
+        if let Some(local_appdata) = env_nonempty(get, "LOCALAPPDATA") {
+            return PathBuf::from(local_appdata).join(app_dir);
+        }
+    } else if let Some(xdg) = env_nonempty(get, "XDG_DATA_HOME") {
+        let path = PathBuf::from(&xdg);
+        if path.is_absolute() {
+            return path.join(app_dir);
+        }
+    }
+    home_dir(get)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local")
+        .join("share")
+        .join(app_dir)
+}
+
+/// `~/.local/share/<app>` from `HOME`, then `USERPROFILE`: the folder the
+/// daemon, CLI, and TUI always used before issue #114. `None` when no home
+/// directory is known.
+fn legacy_data_dir(get: &dyn Fn(&str) -> Option<OsString>, profile: Profile) -> Option<PathBuf> {
+    Some(
+        home_dir(get)?
+            .join(".local")
+            .join("share")
+            .join(profile_dir_name("fcode", profile)),
+    )
+}
+
+/// `(in use, other)` when both the platform folder and the legacy
+/// `~/.local/share/<app>` folder hold a journal (issue #114). Nothing is
+/// merged: the platform folder is in use and this lets the daemon log one
+/// line and `fcode doctor` name both folders with the command that opens the
+/// other. `None` when an explicit `FCODE_DATA_DIR` is set, the folders
+/// coincide, or at most one folder holds a journal.
+#[must_use]
+pub fn split_data_journals() -> Option<(PathBuf, PathBuf)> {
+    split_data_journals_with(
+        &|key| std::env::var_os(key),
+        cfg!(windows),
+        active_profile(),
+        &folder_has_journal,
+    )
+}
+
+/// Pure core of [`split_data_journals`], with an injected journal probe.
+#[must_use]
+pub fn split_data_journals_with(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    on_windows: bool,
+    profile: Profile,
+    has_journal: &dyn Fn(&Path) -> bool,
+) -> Option<(PathBuf, PathBuf)> {
+    if env_nonempty(get, FCODE_DATA_DIR_ENV).is_some() {
+        return None;
+    }
+    let preferred = preferred_data_dir(get, on_windows, profile);
+    let legacy = legacy_data_dir(get, profile)?;
+    if legacy != preferred && has_journal(&preferred) && has_journal(&legacy) {
+        Some((preferred, legacy))
+    } else {
+        None
+    }
+}
+
+/// The old config folder `~/.config/fcode` (written before issue #114 without
+/// the profile suffix and without `XDG_CONFIG_HOME`) when it differs from the
+/// unified [`config_dir`] and still holds a `plugins` or `skills` folder.
+/// Nothing is copied automatically; `fcode doctor` names it. `None` when
+/// there is nothing to report.
+#[must_use]
+pub fn unshared_plugins_dir() -> Option<PathBuf> {
+    unshared_plugins_dir_with(
+        &|key| std::env::var_os(key),
+        cfg!(windows),
+        active_profile(),
+        &|dir| dir.join("plugins").exists() || dir.join("skills").exists(),
+    )
+}
+
+/// Pure core of [`unshared_plugins_dir`], with an injected content probe.
+#[must_use]
+pub fn unshared_plugins_dir_with(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    on_windows: bool,
+    profile: Profile,
+    has_plugins_or_skills: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let legacy = home_dir(get)?.join(".config").join("fcode");
+    if legacy != config_dir_with(get, on_windows, profile) && has_plugins_or_skills(&legacy) {
+        Some(legacy)
+    } else {
+        None
+    }
 }
 
 /// The single config folder rule for every surface and platform. This is the
@@ -71,32 +215,6 @@ pub fn config_dir() -> PathBuf {
         cfg!(windows),
         active_profile(),
     )
-}
-
-fn data_dir_with(
-    get: &dyn Fn(&str) -> Option<OsString>,
-    on_windows: bool,
-    profile: Profile,
-) -> PathBuf {
-    if let Some(dir) = env_nonempty(get, FCODE_DATA_DIR_ENV) {
-        return PathBuf::from(dir);
-    }
-    let app_dir = profile_dir_name("fcode", profile);
-    if on_windows {
-        if let Some(local_appdata) = env_nonempty(get, "LOCALAPPDATA") {
-            return PathBuf::from(local_appdata).join(app_dir);
-        }
-    } else if let Some(xdg) = env_nonempty(get, "XDG_DATA_HOME") {
-        let path = PathBuf::from(&xdg);
-        if path.is_absolute() {
-            return path.join(app_dir);
-        }
-    }
-    home_dir(get)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".local")
-        .join("share")
-        .join(app_dir)
 }
 
 fn config_dir_with(
@@ -313,6 +431,19 @@ mod resolver_tests {
 
     const HOME: [(&str, &str); 1] = [("HOME", "/home/user")];
 
+    /// Journal probe backed by a table of folder paths (no filesystem).
+    fn journals(folders: &[&str]) -> impl Fn(&Path) -> bool + use<> {
+        let set: std::collections::HashSet<PathBuf> = folders
+            .iter()
+            .map(|folder| Path::new(folder).join(JOURNAL_FILE))
+            .collect();
+        move |folder| set.contains(&folder.join(JOURNAL_FILE))
+    }
+
+    fn no_journal(_: &Path) -> bool {
+        false
+    }
+
     #[test]
     fn fcode_data_dir_wins_on_every_platform_and_profile() {
         for on_windows in [false, true] {
@@ -323,8 +454,15 @@ mod resolver_tests {
                     ("XDG_DATA_HOME", "/tmp/xdg-data"),
                     ("HOME", "/home/user"),
                 ]);
+                // Even with journals sitting in both candidate folders, the
+                // explicit choice wins and nothing is reported.
                 assert_eq!(
-                    data_dir_with(&env, on_windows, profile),
+                    data_dir_with(
+                        &env,
+                        on_windows,
+                        profile,
+                        &journals(&["/tmp/xdg-data/fcode", "/home/user/.local/share/fcode"])
+                    ),
                     PathBuf::from("/tmp/explicit-data")
                 );
             }
@@ -335,7 +473,7 @@ mod resolver_tests {
     fn empty_fcode_data_dir_is_ignored() {
         let env = fake_env(&[("FCODE_DATA_DIR", ""), ("HOME", "/home/user")]);
         assert_eq!(
-            data_dir_with(&env, false, Profile::Stable),
+            data_dir_with(&env, false, Profile::Stable, &no_journal),
             PathBuf::from("/home/user/.local/share/fcode")
         );
     }
@@ -347,23 +485,207 @@ mod resolver_tests {
             ("HOME", "/home/user"),
         ]);
         assert_eq!(
-            data_dir_with(&env, true, Profile::Stable),
+            data_dir_with(&env, true, Profile::Stable, &no_journal),
             PathBuf::from("C:/Users/user/AppData/Local/fcode")
         );
         assert_eq!(
-            data_dir_with(&env, true, Profile::Dev),
+            data_dir_with(&env, true, Profile::Dev, &no_journal),
             PathBuf::from("C:/Users/user/AppData/Local/fcode-dev")
         );
         assert_eq!(
-            data_dir_with(&env, true, Profile::Rc),
+            data_dir_with(&env, true, Profile::Rc, &no_journal),
             PathBuf::from("C:/Users/user/AppData/Local/fcode-rc")
+        );
+    }
+
+    #[test]
+    fn legacy_journal_keeps_the_old_folder_on_windows_and_linux() {
+        // Issue #114: when the platform rule points at a folder without a
+        // journal and the old default ~/.local/share/<app> has one, the old
+        // folder stays in use; data is never moved.
+        let windows_env = fake_env(&[
+            ("LOCALAPPDATA", "C:/Users/user/AppData/Local"),
+            ("USERPROFILE", "C:/Users/user"),
+        ]);
+        assert_eq!(
+            data_dir_with(
+                &windows_env,
+                true,
+                Profile::Stable,
+                &journals(&["C:/Users/user/.local/share/fcode"])
+            ),
+            PathBuf::from("C:/Users/user/.local/share/fcode")
+        );
+        let unix_env = fake_env(&[("XDG_DATA_HOME", "/tmp/xdg-data"), ("HOME", "/home/user")]);
+        assert_eq!(
+            data_dir_with(
+                &unix_env,
+                false,
+                Profile::Dev,
+                &journals(&["/home/user/.local/share/fcode-dev"])
+            ),
+            PathBuf::from("/home/user/.local/share/fcode-dev")
+        );
+    }
+
+    #[test]
+    fn platform_folder_wins_when_both_or_neither_hold_a_journal() {
+        let env = fake_env(&[("XDG_DATA_HOME", "/tmp/xdg-data"), ("HOME", "/home/user")]);
+        let preferred = PathBuf::from("/tmp/xdg-data/fcode");
+        // Both journals: platform folder in use, nothing merged (issue #114).
+        assert_eq!(
+            data_dir_with(
+                &env,
+                false,
+                Profile::Stable,
+                &journals(&["/tmp/xdg-data/fcode", "/home/user/.local/share/fcode"])
+            ),
+            preferred
+        );
+        // Fresh install, no journal anywhere: platform folder.
+        assert_eq!(
+            data_dir_with(&env, false, Profile::Stable, &no_journal),
+            preferred
+        );
+        // Journal only in the platform folder: platform folder.
+        assert_eq!(
+            data_dir_with(
+                &env,
+                false,
+                Profile::Stable,
+                &journals(&["/tmp/xdg-data/fcode"])
+            ),
+            preferred
+        );
+    }
+
+    #[test]
+    fn coinciding_folders_need_no_journal_rule() {
+        // Without XDG_DATA_HOME (or LOCALAPPDATA on Windows) the rule already
+        // answers ~/.local/share/<app>, so the legacy step must not even
+        // probe: the machine's real folders are none of its business.
+        let probes = std::cell::Cell::new(0usize);
+        let probe = |folder: &Path| {
+            probes.set(probes.get() + 1);
+            folder.join(JOURNAL_FILE).exists()
+        };
+        assert_eq!(
+            data_dir_with(&fake_env(&HOME), false, Profile::Stable, &probe),
+            PathBuf::from("/home/user/.local/share/fcode")
+        );
+        let env = fake_env(&[("USERPROFILE", "C:/Users/user")]);
+        assert_eq!(
+            data_dir_with(&env, true, Profile::Stable, &probe),
+            PathBuf::from("C:/Users/user/.local/share/fcode")
+        );
+        assert_eq!(probes.get(), 0, "identical folders must skip the probe");
+    }
+
+    #[test]
+    fn split_data_journals_needs_two_journals_in_two_folders() {
+        let env = fake_env(&[("XDG_DATA_HOME", "/tmp/xdg-data"), ("HOME", "/home/user")]);
+        // Both folders hold a journal: report (in use, other).
+        assert_eq!(
+            split_data_journals_with(
+                &env,
+                false,
+                Profile::Stable,
+                &journals(&["/tmp/xdg-data/fcode", "/home/user/.local/share/fcode"])
+            ),
+            Some((
+                PathBuf::from("/tmp/xdg-data/fcode"),
+                PathBuf::from("/home/user/.local/share/fcode")
+            ))
+        );
+        // At most one journal: nothing to report.
+        assert_eq!(
+            split_data_journals_with(
+                &env,
+                false,
+                Profile::Stable,
+                &journals(&["/home/user/.local/share/fcode"])
+            ),
+            None
+        );
+        assert_eq!(
+            split_data_journals_with(
+                &env,
+                false,
+                Profile::Stable,
+                &journals(&["/tmp/xdg-data/fcode"])
+            ),
+            None
+        );
+        assert_eq!(
+            split_data_journals_with(&env, false, Profile::Stable, &no_journal),
+            None
+        );
+        // Folders coincide: nothing can be split.
+        assert_eq!(
+            split_data_journals_with(
+                &fake_env(&HOME),
+                false,
+                Profile::Stable,
+                &journals(&["/home/user/.local/share/fcode"])
+            ),
+            None
+        );
+        // An explicit FCODE_DATA_DIR is a deliberate choice: never report.
+        let chosen = fake_env(&[
+            ("FCODE_DATA_DIR", "/srv/fcode"),
+            ("XDG_DATA_HOME", "/tmp/xdg-data"),
+            ("HOME", "/home/user"),
+        ]);
+        assert_eq!(
+            split_data_journals_with(
+                &chosen,
+                false,
+                Profile::Stable,
+                &journals(&["/tmp/xdg-data/fcode", "/home/user/.local/share/fcode"])
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn unshared_plugins_dir_names_the_old_config_folder() {
+        let yes = |_: &Path| true;
+        let no = |_: &Path| false;
+        // XDG_CONFIG_HOME moved the folder: old plugins or skills are named.
+        let env = fake_env(&[
+            ("XDG_CONFIG_HOME", "/tmp/xdg-config"),
+            ("HOME", "/home/user"),
+        ]);
+        assert_eq!(
+            unshared_plugins_dir_with(&env, false, Profile::Stable, &yes),
+            Some(PathBuf::from("/home/user/.config/fcode"))
+        );
+        // The old folder is the current folder: nothing to name.
+        assert_eq!(
+            unshared_plugins_dir_with(&fake_env(&HOME), false, Profile::Stable, &yes),
+            None
+        );
+        // Different folder but no plugins or skills inside: nothing to say.
+        assert_eq!(
+            unshared_plugins_dir_with(&env, false, Profile::Stable, &no),
+            None
+        );
+        // A dev profile reads ~/.config/fcode-dev: stable plugins are named.
+        assert_eq!(
+            unshared_plugins_dir_with(&fake_env(&HOME), false, Profile::Dev, &yes),
+            Some(PathBuf::from("/home/user/.config/fcode"))
+        );
+        // No home directory known: nothing to report.
+        assert_eq!(
+            unshared_plugins_dir_with(&fake_env(&[]), false, Profile::Stable, &yes),
+            None
         );
     }
 
     #[test]
     fn windows_without_localappdata_falls_back_to_home_local_share() {
         let env = fake_env(&[("USERPROFILE", "C:/Users/user")]);
-        let dir = data_dir_with(&env, true, Profile::Stable);
+        let dir = data_dir_with(&env, true, Profile::Stable, &no_journal);
         assert!(
             dir.ends_with(Path::new(".local").join("share").join("fcode")),
             "unexpected fallback {dir:?}"
@@ -374,11 +696,11 @@ mod resolver_tests {
     fn unix_data_dir_prefers_absolute_xdg_data_home() {
         let env = fake_env(&[("XDG_DATA_HOME", "/tmp/xdg-data"), ("HOME", "/home/user")]);
         assert_eq!(
-            data_dir_with(&env, false, Profile::Stable),
+            data_dir_with(&env, false, Profile::Stable, &no_journal),
             PathBuf::from("/tmp/xdg-data/fcode")
         );
         assert_eq!(
-            data_dir_with(&env, false, Profile::Dev),
+            data_dir_with(&env, false, Profile::Dev, &no_journal),
             PathBuf::from("/tmp/xdg-data/fcode-dev")
         );
     }
@@ -388,7 +710,7 @@ mod resolver_tests {
         for xdg in ["", "relative/data", ""] {
             let env = fake_env(&[("XDG_DATA_HOME", xdg), ("HOME", "/home/user")]);
             assert_eq!(
-                data_dir_with(&env, false, Profile::Stable),
+                data_dir_with(&env, false, Profile::Stable, &no_journal),
                 PathBuf::from("/home/user/.local/share/fcode"),
                 "XDG_DATA_HOME={xdg:?}"
             );
@@ -398,17 +720,17 @@ mod resolver_tests {
     #[test]
     fn unix_data_dir_falls_back_to_home_then_userprofile() {
         assert_eq!(
-            data_dir_with(&fake_env(&HOME), false, Profile::Stable),
+            data_dir_with(&fake_env(&HOME), false, Profile::Stable, &no_journal),
             PathBuf::from("/home/user/.local/share/fcode")
         );
         let env = fake_env(&[("USERPROFILE", "C:/Users/user")]);
-        let dir = data_dir_with(&env, false, Profile::Dev);
+        let dir = data_dir_with(&env, false, Profile::Dev, &no_journal);
         assert!(
             dir.ends_with(Path::new(".local").join("share").join("fcode-dev")),
             "unexpected fallback {dir:?}"
         );
         assert_eq!(
-            data_dir_with(&fake_env(&[]), false, Profile::Stable),
+            data_dir_with(&fake_env(&[]), false, Profile::Stable, &no_journal),
             Path::new(".").join(".local").join("share").join("fcode")
         );
     }
@@ -476,7 +798,7 @@ mod resolver_tests {
     #[test]
     fn data_and_config_roots_stay_distinct() {
         let env = fake_env(&HOME);
-        let data = data_dir_with(&env, false, Profile::Stable);
+        let data = data_dir_with(&env, false, Profile::Stable, &no_journal);
         let config = config_dir_with(&env, false, Profile::Stable);
         assert_eq!(data, PathBuf::from("/home/user/.local/share/fcode"));
         assert_eq!(config, PathBuf::from("/home/user/.config/fcode"));
@@ -490,7 +812,8 @@ mod resolver_tests {
             data_dir_with(
                 &|key| std::env::var_os(key),
                 cfg!(windows),
-                active_profile()
+                active_profile(),
+                &folder_has_journal
             )
         );
         assert_eq!(

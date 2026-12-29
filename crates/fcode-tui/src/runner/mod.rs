@@ -788,41 +788,8 @@ mod tests {
 
     #[test]
     fn tui_shares_the_unified_data_folder() {
-        // Issue #114: the TUI must see the same journal folder as the daemon.
-        // The expectation restates the issue table independently.
-        let app = format!(
-            "fcode{}",
-            fcode_protocol::profile::active_profile().dir_suffix()
-        );
-        let expected = std::env::var_os("FCODE_DATA_DIR")
-            .filter(|value| !value.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                if cfg!(windows) {
-                    std::env::var_os("LOCALAPPDATA")
-                        .filter(|value| !value.is_empty())
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(|| {
-                            std::path::PathBuf::from(".").join(".local").join("share")
-                        })
-                        .join(&app)
-                } else {
-                    std::env::var_os("XDG_DATA_HOME")
-                        .filter(|value| !value.is_empty())
-                        .map(std::path::PathBuf::from)
-                        .filter(|value| std::path::Path::new(value).is_absolute())
-                        .unwrap_or_else(|| {
-                            std::env::var_os("HOME")
-                                .or_else(|| std::env::var_os("USERPROFILE"))
-                                .map(std::path::PathBuf::from)
-                                .unwrap_or_else(|| std::path::PathBuf::from("."))
-                                .join(".local")
-                                .join("share")
-                        })
-                        .join(&app)
-                }
-            });
-        assert_eq!(data_dir(), expected);
+        // Issue #114: the TUI must see the same journal folder as the daemon
+        // and the CLI; only the one shared resolver may answer for it.
         assert_eq!(data_dir(), fcode_protocol::paths::data_dir());
     }
 

@@ -208,7 +208,7 @@ pub fn default_schedules_path() -> PathBuf {
 /// fcode data directory.
 ///
 /// Delegates to the single workspace resolver in `fcode-protocol` (issue #114)
-/// so every surface — daemon, CLI, TUI, Desktop, MCP server — agrees.
+/// so the daemon, CLI, TUI, Desktop, and MCP server all agree.
 #[must_use]
 pub fn data_dir() -> PathBuf {
     fcode_protocol::paths::data_dir()

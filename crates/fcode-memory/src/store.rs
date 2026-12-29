@@ -1369,40 +1369,6 @@ pub fn user_event(session_id: SessionId, seq: u64, text: impl Into<String>) -> S
     )
 }
 
-/// Report whether `path` is an fcode journal that already holds at least one
-/// session (issue #114 migration gate: an empty journal without sessions is
-/// not user data).
-///
-/// The database is opened strictly read-only: nothing is created, migrated,
-/// locked for writing, or otherwise touched. Any failure to open or query the
-/// file is reported as an error; callers must fail closed and treat such a
-/// journal as if it held data.
-///
-/// # Errors
-///
-/// Returns a SQLite error when the file cannot be opened read-only (missing,
-/// unreadable, mid-WAL-recovery) or cannot be queried.
-pub fn journal_contains_sessions(path: &Path) -> Result<bool, MemoryError> {
-    let conn = Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.busy_timeout(Duration::from_secs(1))?;
-    let has_sessions_table: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_sessions_table {
-        return Ok(false);
-    }
-    let has_sessions: bool =
-        conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions)", [], |row| {
-            row.get(0)
-        })?;
-    Ok(has_sessions)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1757,50 +1723,5 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM session_notes", [], |row| row.get(0))
             .expect("count");
         assert_eq!(remaining, 0, "deleting a session must cascade its notes");
-    }
-
-    #[test]
-    fn journal_probe_reports_missing_file_as_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        assert!(journal_contains_sessions(&dir.path().join("absent.sqlite3")).is_err());
-    }
-
-    #[test]
-    fn journal_probe_reports_empty_journal_as_not_data() {
-        let (dir, store) = temp_store();
-        drop(store);
-        assert!(!journal_contains_sessions(&dir.path().join("fcode.sqlite3")).expect("probe"));
-    }
-
-    #[test]
-    fn journal_probe_reports_session_as_data() {
-        let (dir, store) = temp_store();
-        let summary = new_summary("probe", "/workspace/fcode", "mock-provider/a");
-        store.upsert_session(&summary).expect("upsert");
-        drop(store);
-        assert!(journal_contains_sessions(&dir.path().join("fcode.sqlite3")).expect("probe"));
-    }
-
-    #[test]
-    fn journal_probe_reports_foreign_sqlite_as_not_data() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("fcode.sqlite3");
-        {
-            let conn = Connection::open(&path).expect("open foreign db");
-            conn.execute("CREATE TABLE unrelated (id INTEGER)", [])
-                .expect("create");
-        }
-        assert!(!journal_contains_sessions(&path).expect("probe"));
-    }
-
-    #[test]
-    fn journal_probe_never_writes() {
-        let (dir, store) = temp_store();
-        drop(store);
-        let path = dir.path().join("fcode.sqlite3");
-        let before = std::fs::read(&path).expect("read");
-        assert!(!journal_contains_sessions(&path).expect("probe"));
-        let after = std::fs::read(&path).expect("read again");
-        assert_eq!(before, after, "probe must not modify the journal");
     }
 }

@@ -19,7 +19,6 @@ pub mod importer;
 pub mod ipc;
 pub mod lsp;
 pub mod mcp_session;
-pub mod migration;
 pub mod net_tools;
 pub mod notes_api;
 pub mod permission;

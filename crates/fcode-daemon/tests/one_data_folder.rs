@@ -2,82 +2,176 @@
 // Copyright (C) 2026 Furkan Köykıran
 
 //! Issue #114: every surface must return the same data and config folder for
-//! the same environment. The expected value is computed here from the issue
-//! table independently of the production resolver, so a regression that
-//! reintroduces a private copy fails even if the shared resolver drifts.
+//! the same environment, and old data folders stay exactly where they are.
+//! The rule is exercised through the pure resolver cores with injected
+//! environments and journal probes, so this runs entirely inside temporary
+//! folders: the real folders of this machine are never created, written,
+//! moved, or deleted, and no daemon is started.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::Path;
 
-fn var_nonempty(key: &str) -> Option<OsString> {
-    std::env::var_os(key).filter(|value| !value.is_empty())
+use fcode_protocol::paths::{
+    JOURNAL_FILE, data_dir_with, split_data_journals_with, unshared_plugins_dir_with,
+};
+use fcode_protocol::profile::Profile;
+
+fn fake_env(pairs: &[(&str, &Path)]) -> impl Fn(&str) -> Option<OsString> + use<> {
+    let map: std::collections::HashMap<String, OsString> = pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), value.as_os_str().to_os_string()))
+        .collect();
+    move |key| map.get(key).cloned()
 }
 
-fn app_name() -> String {
-    format!(
-        "fcode{}",
-        fcode_protocol::profile::active_profile().dir_suffix()
-    )
+fn write_journal(folder: &Path) {
+    std::fs::create_dir_all(folder).expect("create folder");
+    std::fs::write(folder.join(JOURNAL_FILE), b"journal").expect("write journal");
 }
 
-/// The data folder from the issue table, written out independently.
-fn expected_data_dir() -> PathBuf {
-    if let Some(dir) = var_nonempty("FCODE_DATA_DIR") {
-        return PathBuf::from(dir);
-    }
-    let app = app_name();
-    if cfg!(windows) {
-        if let Some(local) = var_nonempty("LOCALAPPDATA") {
-            return PathBuf::from(local).join(app);
-        }
-    } else if let Some(xdg) = var_nonempty("XDG_DATA_HOME") {
-        let path = PathBuf::from(xdg);
-        if path.is_absolute() {
-            return path.join(app);
-        }
-    }
-    var_nonempty("HOME")
-        .or_else(|| var_nonempty("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".local")
-        .join("share")
-        .join(app)
+fn has_journal(folder: &Path) -> bool {
+    folder.join(JOURNAL_FILE).exists()
 }
 
-/// The config folder from the kept `fcode-provider` rule, written out
-/// independently.
-fn expected_config_dir() -> PathBuf {
-    if let Some(dir) = var_nonempty("FCODE_CONFIG_DIR") {
-        return PathBuf::from(dir);
-    }
-    let app = app_name();
-    if cfg!(windows) {
-        if let Some(appdata) = var_nonempty("APPDATA") {
-            return PathBuf::from(appdata).join(&app);
-        }
-    } else if let Some(xdg) = var_nonempty("XDG_CONFIG_HOME") {
-        return PathBuf::from(xdg).join(&app);
-    }
-    for home_var in ["HOME", "USERPROFILE"] {
-        if let Some(home) = var_nonempty(home_var) {
-            return PathBuf::from(home).join(".config").join(&app);
-        }
-    }
-    PathBuf::from(".config").join(app)
+fn has_plugins_or_skills(folder: &Path) -> bool {
+    folder.join("plugins").exists() || folder.join("skills").exists()
 }
 
+/// The resolver rule of `fcode-protocol::paths` checked against real journal
+/// files inside one temporary tree (no global environment changes).
 #[test]
-fn daemon_cli_and_protocol_agree_on_the_data_folder() {
-    let expected = expected_data_dir();
-    assert_eq!(fcode_daemon::schedule::data_dir(), expected);
-    assert_eq!(fcode_protocol::paths::data_dir(), expected);
+fn resolver_rule_holds_on_a_real_temp_filesystem() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let home = root.path().join("home");
+    let xdg = root.path().join("xdg-data");
+    let preferred = xdg.join("fcode");
+    let legacy = home.join(".local").join("share").join("fcode");
+    let env = fake_env(&[("HOME", home.as_path()), ("XDG_DATA_HOME", xdg.as_path())]);
+
+    // Fresh install (neither folder has a journal): the platform rule answers.
+    assert_eq!(
+        data_dir_with(&env, false, Profile::Stable, &has_journal),
+        preferred
+    );
+
+    // Legacy folder only: the old folder stays in use and nothing is created
+    // in or moved to the platform folder (issue #114: data never moves).
+    write_journal(&legacy);
+    assert_eq!(
+        data_dir_with(&env, false, Profile::Stable, &has_journal),
+        legacy
+    );
+    assert!(
+        !preferred.exists(),
+        "the platform folder must stay untouched"
+    );
+
+    // Both folders hold a journal: the platform folder wins, nothing merges,
+    // and the split becomes reportable for the daemon log and `fcode doctor`.
+    write_journal(&preferred);
+    assert_eq!(
+        data_dir_with(&env, false, Profile::Stable, &has_journal),
+        preferred
+    );
+    assert_eq!(
+        split_data_journals_with(&env, false, Profile::Stable, &has_journal),
+        Some((preferred.clone(), legacy.clone()))
+    );
+    assert!(legacy.join(JOURNAL_FILE).exists(), "legacy journal kept");
+
+    // Profile suffix: the dev profile sees the `fcode-dev` journals only.
+    let legacy_dev = home.join(".local").join("share").join("fcode-dev");
+    write_journal(&legacy_dev);
+    assert_eq!(
+        data_dir_with(&env, false, Profile::Dev, &has_journal),
+        legacy_dev
+    );
+    assert_eq!(
+        split_data_journals_with(&env, false, Profile::Dev, &has_journal),
+        None
+    );
+
+    // Explicit FCODE_DATA_DIR wins over both journals and reports no split.
+    let explicit = root.path().join("chosen");
+    let override_env = fake_env(&[
+        ("FCODE_DATA_DIR", explicit.as_path()),
+        ("HOME", home.as_path()),
+        ("XDG_DATA_HOME", xdg.as_path()),
+    ]);
+    assert_eq!(
+        data_dir_with(&override_env, false, Profile::Stable, &has_journal),
+        explicit
+    );
+    assert_eq!(
+        split_data_journals_with(&override_env, false, Profile::Stable, &has_journal),
+        None
+    );
+
+    // Plugins in the old ~/.config/fcode folder are named when the rule
+    // points elsewhere; nothing is copied. A home without them reports none.
+    let old_config = home.join(".config").join("fcode");
+    std::fs::create_dir_all(old_config.join("skills")).expect("create skills");
+    let xdg_config = root.path().join("xdg-config");
+    let config_env = fake_env(&[
+        ("HOME", home.as_path()),
+        ("XDG_CONFIG_HOME", xdg_config.as_path()),
+    ]);
+    assert_eq!(
+        unshared_plugins_dir_with(&config_env, false, Profile::Stable, &has_plugins_or_skills),
+        Some(old_config)
+    );
+    let bare_home = root.path().join("bare-home");
+    let bare_env = fake_env(&[
+        ("HOME", bare_home.as_path()),
+        ("XDG_CONFIG_HOME", xdg_config.as_path()),
+    ]);
+    assert_eq!(
+        unshared_plugins_dir_with(&bare_env, false, Profile::Stable, &has_plugins_or_skills),
+        None
+    );
 }
 
+/// The data and config folders of a default run are distinct, and the
+/// schedules file lives inside the data folder (issue #114: one journal and
+/// one automation folder per profile, never beside user dotfiles).
 #[test]
-fn daemon_and_provider_agree_on_the_config_folder() {
-    let expected = expected_config_dir();
-    assert_eq!(fcode_daemon::extensions::config_dir(), expected);
-    assert_eq!(fcode_provider::config_store::config_dir(), expected);
-    assert_eq!(fcode_protocol::paths::config_dir(), expected);
+fn default_folders_stay_distinct_under_a_temporary_home() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let home = root.path().join("home");
+    let env = fake_env(&[("HOME", home.as_path())]);
+    let data = data_dir_with(&env, false, Profile::Stable, &has_journal);
+    let expected = home.join(".local").join("share").join("fcode");
+    assert_eq!(data, expected);
+    // Without XDG_DATA_HOME the rule and the legacy folder coincide, so a
+    // journal there splits nothing and names nothing.
+    assert_eq!(
+        split_data_journals_with(&env, false, Profile::Stable, &has_journal),
+        None
+    );
+    assert_eq!(
+        unshared_plugins_dir_with(&env, false, Profile::Stable, &has_plugins_or_skills),
+        None
+    );
+    assert!(data.join("schedules.json").starts_with(&expected));
+}
+
+/// Every surface that reads the folders must answer with the one shared
+/// resolver (issue #114: a private copy would fork the journal again). The
+/// rule itself is table-tested above with injected environments and probes;
+/// here the live wrappers are only compared with each other, which touches
+/// the real folders by path-existence checks at most.
+#[test]
+fn every_surface_agrees_with_the_shared_resolver() {
+    assert_eq!(
+        fcode_daemon::schedule::data_dir(),
+        fcode_protocol::paths::data_dir()
+    );
+    assert_eq!(
+        fcode_daemon::extensions::config_dir(),
+        fcode_protocol::paths::config_dir()
+    );
+    assert_eq!(
+        fcode_provider::config_store::config_dir(),
+        fcode_protocol::paths::config_dir()
+    );
 }

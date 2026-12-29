@@ -136,14 +136,17 @@ spawned on demand and writes its log next to the journal.
 |---|---|
 | Data folder: Windows `%LOCALAPPDATA%\fcode`; otherwise `$XDG_DATA_HOME/fcode` when absolute, else `~/.local/share/fcode` | journal (`fcode.sqlite3`), schedules, `mcp.json`, `daemon.log` |
 | Config folder: Windows `%APPDATA%\fcode`; otherwise `$XDG_CONFIG_HOME/fcode`, else `~/.config/fcode` | `providers.toml`, skills, plugins, `workspaces.json` |
+| `http://127.0.0.1:8899` | daemon HTTP + SSE API |
 
 Both folders carry the profile suffix (`fcode-dev`, `fcode-rc`) whenever
 `FCODE_PROFILE` or `--profile` selects a non-stable profile, and one resolver
 in `fcode-protocol` answers for every surface: daemon, CLI, TUI, Desktop, and
-MCP server. When an older release kept data in a different folder, the daemon
-moves it on the next default start; if both folders hold a journal nothing is
-merged or deleted and `fcode doctor` names both.
-| `http://127.0.0.1:8899` | daemon HTTP + SSE API |
+MCP server. fcode never moves your data: if the previous default folder
+`~/.local/share/fcode` still holds the journal and the rule above points
+elsewhere, fcode keeps using the old folder. When both folders hold a
+journal, the platform folder is used, nothing is merged or deleted, and
+`fcode doctor` names both folders and shows the command that opens the other
+one.
 
 Environment overrides:
 

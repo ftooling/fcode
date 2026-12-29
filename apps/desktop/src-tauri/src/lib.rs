@@ -345,12 +345,8 @@ async fn ensure_daemon_running() {
                 "FCODE_PROFILE",
                 fcode_protocol::profile::active_profile().as_str(),
             )
+            .env("FCODE_DATA_DIR", &data)
             .stdin(std::process::Stdio::null());
-        // Issue #114: FCODE_DATA_DIR is deliberately not injected here. The
-        // --db path above is exactly the unified resolver's default journal,
-        // so the daemon can still recognise a default start and move an old
-        // pre-unification data folder. A user-set FCODE_DATA_DIR is inherited
-        // normally and keeps the move disabled.
         #[cfg(unix)]
         cmd.arg("--socket").arg(data.join("ipc").join("fcode.sock"));
         if let Some(ref f) = log {
@@ -2587,35 +2583,8 @@ mod tests {
 
     #[test]
     fn desktop_shares_the_unified_data_folder() {
-        // Issue #114: the desktop shell, its spawned daemon, the CLI, and the
-        // TUI must agree on one journal folder. The expectation restates the
-        // issue table independently of the shared resolver.
-        let app = format!("fcode{}", fcode_protocol::profile::active_profile().dir_suffix());
-        let expected = std::env::var_os("FCODE_DATA_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let base = if cfg!(windows) {
-                    std::env::var_os("LOCALAPPDATA")
-                        .filter(|value| !value.is_empty())
-                        .map(PathBuf::from)
-                } else {
-                    std::env::var_os("XDG_DATA_HOME")
-                        .filter(|value| !value.is_empty())
-                        .map(PathBuf::from)
-                        .filter(|value| value.is_absolute())
-                }
-                .unwrap_or_else(|| {
-                    std::env::var_os("HOME")
-                        .or_else(|| std::env::var_os("USERPROFILE"))
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("."))
-                        .join(".local")
-                        .join("share")
-                });
-                base.join(app)
-            });
-        assert_eq!(data_dir(), expected);
+        // Issue #114: the desktop shell must answer with the one resolver the
+        // daemon, CLI, and TUI call; a private copy would fork the journal.
         assert_eq!(data_dir(), fcode_protocol::paths::data_dir());
     }
 
