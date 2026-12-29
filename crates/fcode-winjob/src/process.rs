@@ -90,7 +90,11 @@ mod platform {
         // SAFETY: OpenProcess only queries the identified process.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
-            return false;
+            let error = io::Error::last_os_error();
+            // ERROR_INVALID_PARAMETER (87) means no such process. Any other
+            // failure, such as access denied on a live process, cannot prove
+            // the process exited, so treat it as still present.
+            return error.raw_os_error() != Some(87);
         }
         let mut code = 0u32;
         // SAFETY: handle is owned above and code is a valid out pointer.

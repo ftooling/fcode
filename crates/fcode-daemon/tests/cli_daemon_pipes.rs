@@ -10,8 +10,9 @@
 //! daemon must inherit no standard handle of the caller, must read stdin
 //! from the null device, must be detached the same way the desktop app
 //! detaches it (own process group on Unix, hidden console in a new process
-//! group on Windows), and the CLI must record the daemon pid so exactly
-//! that daemon can be stopped.
+//! group on Windows), and the daemon must write its own pid file once it
+//! holds the port and IPC listener so exactly that daemon can be stopped.
+//! A second daemon on the same port must exit without replacing that pid.
 //!
 //! Isolation: the test runs the CLI with its own temporary data and config
 //! directories, its own profile and a free ephemeral port, and stops only
@@ -21,7 +22,7 @@
 
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -33,21 +34,20 @@ const START_DEADLINE: Duration = Duration::from_secs(120);
 /// Bound for the recorded daemon pid to disappear after the stop request.
 const STOP_DEADLINE: Duration = Duration::from_secs(20);
 
-/// Locate the `fcode` binary of this package.
+/// Locate a binary of this package.
 ///
 /// `CARGO_BIN_EXE_*` is a host-native path baked by cargo. A cross-built
 /// Windows test binary executed on the Windows host (WSL interop) cannot
 /// see those paths, so fall back to the sibling binaries next to the
 /// running test executable.
-fn cli_binary() -> PathBuf {
-    let baked = PathBuf::from(env!("CARGO_BIN_EXE_fcode"));
+fn binary(baked: PathBuf, name: &str) -> PathBuf {
     if baked.exists() {
         return baked;
     }
     let file = if cfg!(windows) {
-        "fcode.exe".to_string()
+        format!("{name}.exe")
     } else {
-        "fcode".to_string()
+        name.to_string()
     };
     let exe = std::env::current_exe().expect("current exe");
     for dir in exe.ancestors().skip(1).take(2) {
@@ -57,10 +57,21 @@ fn cli_binary() -> PathBuf {
         }
     }
     panic!(
-        "cannot find fcode: cargo path {} is not visible from this host and no sibling of {}",
+        "cannot find {name}: cargo path {} is not visible from this host and no sibling of {}",
         baked.display(),
         exe.display()
     );
+}
+
+fn cli_binary() -> PathBuf {
+    binary(PathBuf::from(env!("CARGO_BIN_EXE_fcode")), "fcode")
+}
+
+fn daemon_binary() -> PathBuf {
+    binary(
+        PathBuf::from(env!("CARGO_BIN_EXE_fcode-daemon")),
+        "fcode-daemon",
+    )
 }
 
 /// Stops exactly the daemon this test started, by its recorded pid.
@@ -83,7 +94,7 @@ impl StartedDaemon {
         self.pid = Some(pid);
     }
 
-    /// Return the pid handed over directly or recorded by the CLI. Reading
+    /// Return the pid handed over directly or written by the daemon. Reading
     /// the file also covers a panic before the test learned the pid: the
     /// daemon is already running and must not leak.
     fn take_pid(&mut self) -> Option<u32> {
@@ -160,12 +171,15 @@ fn command_starting_the_daemon_leaves_no_writer_on_its_piped_output() {
         .env("FCODE_CONFIG_DIR", &config)
         .env("FCODE_HTTP_PORT", port.to_string())
         .env("FCODE_DAEMON_URL", format!("http://127.0.0.1:{port}"))
-        .stdin(Stdio::null())
+        // Non-null stdin so an inherited stdin would differ from /dev/null.
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn `fcode doctor` with piped output");
     let caller_pid = child.id();
+    // Close the write end: the CLI sees a non-null stdin at EOF.
+    drop(child.stdin.take());
     let stdout = spawn_reader(child.stdout.take().expect("stdout pipe"));
     let stderr = spawn_reader(child.stderr.take().expect("stderr pipe"));
 
@@ -196,8 +210,8 @@ fn command_starting_the_daemon_leaves_no_writer_on_its_piped_output() {
     // doctor may report missing credentials; only the pipes matter here.
     let _status = child.wait().expect("`fcode doctor` exited");
 
-    // The CLI records the pid of the daemon it started, so this test can
-    // stop exactly that process.
+    // The daemon writes its own pid once it holds the port and IPC listener,
+    // so this test can stop exactly that process.
     let deadline = Instant::now() + START_DEADLINE;
     let daemon_pid: u32 = loop {
         if let Ok(text) = std::fs::read_to_string(&pid_path) {
@@ -217,7 +231,7 @@ fn command_starting_the_daemon_leaves_no_writer_on_its_piped_output() {
         }
         assert!(
             Instant::now() < deadline,
-            "`fcode doctor` recorded no daemon pid in {}: doctor stdout:\n{stdout_text}\ndoctor stderr:\n{stderr_text}",
+            "the daemon wrote no pid file in {}: doctor stdout:\n{stdout_text}\ndoctor stderr:\n{stderr_text}",
             pid_path.display()
         );
         thread::sleep(Duration::from_millis(50));
@@ -244,6 +258,16 @@ fn command_starting_the_daemon_leaves_no_writer_on_its_piped_output() {
         fcode_winjob::process_exists(daemon_pid),
         "the daemon must outlive the CLI command that started it"
     );
+    #[cfg(target_os = "linux")]
+    {
+        let stdin = std::fs::read_link(format!("/proc/{daemon_pid}/fd/0"))
+            .unwrap_or_else(|error| panic!("cannot inspect daemon stdin: {error}"));
+        assert_eq!(
+            stdin,
+            Path::new("/dev/null"),
+            "the daemon's stdin must be the null device"
+        );
+    }
     #[cfg(unix)]
     {
         use rustix::process::{Pid, getpgid};
@@ -258,6 +282,63 @@ fn command_starting_the_daemon_leaves_no_writer_on_its_piped_output() {
             "the CLI-started daemon must lead its own process group"
         );
     }
+
+    // A second daemon started at the same time on the same port must fail to
+    // bind and exit without replacing the running daemon's pid file.
+    let mut second = Command::new(daemon_binary());
+    second
+        .arg("--db")
+        .arg(data.join("fcode.sqlite3"))
+        .arg("--http")
+        .arg(format!("127.0.0.1:{port}"))
+        .env("FCODE_PROFILE", "rc")
+        .env("FCODE_DATA_DIR", &data)
+        .env("FCODE_CONFIG_DIR", &config)
+        .env("FCODE_HTTP_PORT", port.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    second
+        .arg("--socket")
+        .arg(data.join("ipc").join("second.sock"));
+    #[cfg(windows)]
+    second.arg("--socket").arg(format!(
+        r"\\.\pipe\fcode-daemon-test-{}-{port}",
+        std::process::id()
+    ));
+    let mut second = second
+        .spawn()
+        .expect("spawn a second fcode-daemon on the same port");
+    let deadline = Instant::now() + START_DEADLINE;
+    let status = loop {
+        if let Some(status) = second.try_wait().expect("poll second daemon") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let second_pid = second.id();
+            let _ = fcode_winjob::terminate_process(second_pid);
+            panic!(
+                "the second daemon on port {port} did not exit within {}s",
+                START_DEADLINE.as_secs()
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        !status.success(),
+        "the second daemon on port {port} must fail to start"
+    );
+    let recorded = std::fs::read_to_string(&pid_path).expect("pid file still exists");
+    assert_eq!(
+        recorded.trim(),
+        daemon_pid.to_string(),
+        "the losing daemon must not overwrite the running daemon's pid file"
+    );
+    assert!(
+        fcode_winjob::process_exists(daemon_pid),
+        "the first daemon must still be running after the second exits"
+    );
 
     daemon.stop();
 }

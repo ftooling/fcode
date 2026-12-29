@@ -6,7 +6,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ### Fixes & Security Hardening
 
-- On Windows, a CLI command that starts the daemon no longer keeps the caller's stdout and stderr pipes open, so pipelines such as `fcode doctor | Out-Null` reach the end of their output (#112). The daemon starts detached from the caller's input, output and process group, with its own `daemon.log`.
+- On Windows, a CLI command that starts the daemon no longer keeps the caller's stdout and stderr pipes open, so pipelines such as `fcode doctor | Out-Null` reach the end of their output (#112). The daemon starts detached from the caller's input, output and process group, with its own `daemon.log`. The daemon writes `daemon.pid` next to its database only after binding its port and IPC listener, so a concurrent start cannot replace the running daemon's pid.
 
 ### New Features
 

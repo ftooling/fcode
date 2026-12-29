@@ -515,13 +515,9 @@ pub(super) async fn ensure_daemon() -> Result<Api, String> {
     let child = command.spawn().map_err(|error| {
         format!("daemon is offline and cannot be started ({error}); run `fcode-daemon` manually")
     })?;
-    let pid = child.id();
     // Deliberately hand the child to the OS: dropping the handle never
-    // stops the daemon.
+    // stops the daemon. The daemon writes its own pid once it is listening.
     drop(child);
-    // Same convention as the desktop app: record the pid so an update
-    // restart, a diagnostic, or a test can stop exactly this daemon.
-    let _ = std::fs::write(data.join("daemon.pid"), pid.to_string());
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_millis(200)).await;
         if api.health().await {
