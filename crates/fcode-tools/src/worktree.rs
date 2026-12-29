@@ -220,6 +220,26 @@ impl WorktreeManager {
                         &mut safe_directories,
                         canonical_safe_directory(&entry.path()),
                     );
+                    // git's ownership check compares the CHECKOUT, not the
+                    // administration directory: an elevated Windows runner
+                    // owns a managed lane as BUILTIN/Administrators while the
+                    // sandboxed git runs as the runner account, and an
+                    // unlisted checkout then dies as "dubious ownership". The
+                    // entry's `gitdir` pointer names the checkout's `.git`,
+                    // and that file's parent is the checkout itself.
+                    if let Ok(pointer) = std::fs::read_to_string(entry.path().join("gitdir")) {
+                        let checkout_git = PathBuf::from(pointer.trim());
+                        push_safe_directory(
+                            &mut safe_directories,
+                            canonical_safe_directory(&checkout_git),
+                        );
+                        if let Some(checkout) = checkout_git.parent() {
+                            push_safe_directory(
+                                &mut safe_directories,
+                                canonical_safe_directory(checkout),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2099,6 +2119,28 @@ mod tests {
         );
         manager.remove("feature-i", true).expect("forced remove");
         assert!(!lane.path.exists());
+    }
+
+    #[test]
+    fn safe_directories_cover_created_worktree_checkouts() {
+        // On an elevated Windows runner the sandboxed git sees a managed lane
+        // as owned by BUILTIN/Administrators while its process user is the
+        // runner account, and refuses the checkout as "dubious ownership".
+        // git compares the CHECKOUT (its `.git` and the directory holding it),
+        // not the administration directory under `.git/worktrees`, so the
+        // trusted set of an accepted root must list the created checkouts too.
+        let dir = repo();
+        let manager = WorktreeManager::open(dir.path().join("main-repo")).expect("manager");
+        let worktree = manager.create("feature-sd", "HEAD").expect("create");
+        let want = canonical_safe_directory(&worktree.path);
+        assert!(
+            manager
+                .sandbox()
+                .safe_directories
+                .iter()
+                .any(|entry| entry == &want),
+            "safe directories miss the created checkout {want}"
+        );
     }
 
     #[test]
