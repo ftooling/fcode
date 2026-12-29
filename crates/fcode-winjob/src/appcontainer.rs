@@ -833,26 +833,46 @@ mod imp {
                 ))),
                 Err(_) => Ok(()),
                 Ok((new_acl, _)) => {
-                    // SAFETY: valid path; the buffer is a complete ACL kept
-                    // alive by this frame; owner/group/SACL omitted.
-                    let set_error = unsafe {
-                        SetNamedSecurityInfoW(
-                            path_w.as_ptr(),
-                            SE_FILE_OBJECT,
-                            control.security_information(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            new_acl.as_ptr().cast_mut().cast(),
-                            std::ptr::null(),
-                        )
+                    // Re-writing a byte-identical DACL is not a no-op in
+                    // Windows: it re-propagates the inherited ACEs through
+                    // the whole subtree. Repeated launches against the same
+                    // workspace (every sandboxed git call) paid that full
+                    // propagation every time, so an unchanged rebuild now
+                    // skips the write.
+                    // SAFETY: `old_dacl` is a valid ACL; AclSize is its own
+                    // recorded byte length.
+                    let unchanged = unsafe {
+                        let header = &*old_dacl;
+                        usize::from(header.AclSize) == new_acl.len()
+                            && std::slice::from_raw_parts(
+                                old_dacl.cast::<u8>(),
+                                usize::from(header.AclSize),
+                            ) == new_acl.as_slice()
                     };
-                    if set_error == 0 || !required {
+                    if unchanged {
                         Ok(())
                     } else {
-                        Err(io::Error::other(format!(
-                            "SetNamedSecurityInfoW {} failed: {set_error}",
-                            path.display()
-                        )))
+                        // SAFETY: valid path; the buffer is a complete ACL kept
+                        // alive by this frame; owner/group/SACL omitted.
+                        let set_error = unsafe {
+                            SetNamedSecurityInfoW(
+                                path_w.as_ptr(),
+                                SE_FILE_OBJECT,
+                                control.security_information(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                new_acl.as_ptr().cast_mut().cast(),
+                                std::ptr::null(),
+                            )
+                        };
+                        if set_error == 0 || !required {
+                            Ok(())
+                        } else {
+                            Err(io::Error::other(format!(
+                                "SetNamedSecurityInfoW {} failed: {set_error}",
+                                path.display()
+                            )))
+                        }
                     }
                 }
             }
@@ -2055,6 +2075,43 @@ mod imp {
                 )
             };
             assert_ne!(applied, 0, "write raw DACL for {}", path.display());
+        }
+
+        #[test]
+        fn a_repeated_identical_grant_keeps_one_entry_and_still_revokes() {
+            // The unchanged-ACL write skip in `grant_access` must not alter
+            // the visible DACL: granting the same access twice still leaves
+            // exactly one entry for the SID, and revocation still removes it.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            let sid = create_or_derive_profile("fcode-acl-twice-test").expect("sid");
+            let mut sid_text = std::ptr::null_mut();
+            // SAFETY: valid SID from the profile above; pointer freed below.
+            let converted = unsafe { ConvertSidToStringSidW(sid.0, &mut sid_text) };
+            assert_ne!(converted, 0, "sid text");
+            let sid_string = {
+                // SAFETY: the conversion produced a NUL-terminated string.
+                let text = unsafe { std::ffi::CStr::from_ptr(sid_text.cast()) }
+                    .to_string_lossy()
+                    .into_owned();
+                // SAFETY: pointer owned by ConvertSidToStringSidW.
+                unsafe { LocalFree(sid_text as HLOCAL) };
+                text
+            };
+            let entries = |sid_string: &str| {
+                let report = dacl_report(&[root]).join("; ");
+                report.matches(&format!("sid={sid_string}]")).count()
+            };
+            grant_access(root, sid.0, FILE_ALL_ACCESS, 0, true).expect("first grant");
+            let first = entries(&sid_string);
+            grant_access(root, sid.0, FILE_ALL_ACCESS, 0, true).expect("identical re-grant");
+            assert_eq!(
+                entries(&sid_string),
+                first,
+                "an identical re-grant must not add entries"
+            );
+            revoke_grants(root, sid.0).expect("revoke");
+            assert_eq!(entries(&sid_string), 0, "revocation must clear the entry");
         }
 
         #[test]
