@@ -935,7 +935,7 @@ impl Drop for LspServer {
 /// Cancellation-safe cleanup for one in-flight exchange. The engine drops
 /// the dispatch future when session cancellation wins its race
 /// (`fcode-core` engine tools), which can abandon `LspServer::diagnostics`
-/// between a written `didChange` and its publication — leaving the warm
+/// between a written `didChange` and its publication, leaving the warm
 /// server with an unattributable publication queued, or with a partial
 /// protocol frame in its stdin. Unless the exchange completed and disarmed
 /// the guard, dropping it poisons the server so the manager never reuses
