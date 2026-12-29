@@ -14,6 +14,9 @@
   },
   "devDependencies": {
     "playwright": "1.66.0",
+    "satori": "0.67.2",
+    "sharp": "0.35.6",
+    "subset-font": "2.10.0",
     "vitepress": "2.0.0-alpha.21"
   }
 }

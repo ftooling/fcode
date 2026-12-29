@@ -1,3 +1,7 @@
+---
+description: "fcode'a katkıda bulunun: depo kuralları, Rust kod değişmezleri, yerel kurulum, biçimlendirme, just ci kapıları, belge akışı, commit hijyeni ve ADR beklentileri."
+---
+
 # Katkıda Bulunma
 
 Durum: v1.0.10. fcode, AGPL-3.0-or-later altında geliştirilir. Katkıda bulunan sözleşmesi, ürünün tabi tutulduğu sözleşmenin aynısıdır: küçük değişiklikler, gerçek kanıt ve arkasında çalıştırılabilir bir komut olmadan hiçbir iddia yok.

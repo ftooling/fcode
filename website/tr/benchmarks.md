@@ -1,3 +1,7 @@
+---
+description: "fcode başlatma süresi, bellek ayak izi, ikili boyutu ve harness kıyaslama sonuçlarını; her sayının arkasındaki CI ortamı, yöntem ve uyarılarla inceleyin."
+---
+
 # Kıyaslamalar
 
 Bu sayfadaki her sayı, bu depodaki kodun sürüm derlemesinden, GitHub tarafından barındırılan çalıştırıcılarda, yalıtılmış geçici bir `HOME` / `USERPROFILE` dizini içinde tek bir CI işinde ölçüldü. `fcode` ve kurulabilir her CLI rakibi birlikte ölçüldü; kullanılamayan araçlar `N/A (not installed)` veya `N/A (install failed)` olarak işaretlendi ve asla tahmin edilmedi.

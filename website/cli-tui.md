@@ -1,3 +1,7 @@
+---
+description: "Learn fcode CLI commands, headless runs, TUI keybindings, slash commands, and recorded terminal demos for daily Rust coding-agent work."
+---
+
 # CLI & TUI
 
 ## Recorded demos

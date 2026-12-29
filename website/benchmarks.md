@@ -1,3 +1,7 @@
+---
+description: "Review fcode startup time, memory footprint, binary size, and harness benchmark results with the CI environment, method, and caveats behind each number."
+---
+
 # Benchmarks
 
 Every number on this page was measured in one CI job, from a release build of

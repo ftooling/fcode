@@ -1,3 +1,7 @@
+---
+description: "Configure fcode providers and models: /connect catalog, explicit model lists, no hidden fallback, KeyPool credentials, local endpoints, and wire protocols."
+---
+
 # Providers & Models
 
 Status: v1.0.10. Model routing in fcode stays explicit, and two rules hold

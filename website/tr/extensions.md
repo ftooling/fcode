@@ -1,3 +1,7 @@
+---
+description: "fcode'u sabitlenmiş beceriler, Cordis tarzı eklentiler, tek tıkla bağlayıcılar ve MCP sunucularıyla genişletin; CLI komutlarını ve manifest kurallarını okuyun."
+---
+
 # Uzantılar: MCP, Eklentiler, Beceriler
 
 Durum: v1.0.10. fcode'un uzantı yüzeyleri küçük ve bildirimseldir: beceriler markdown'dır, eklentiler bir TOML manifesti artı bir komut listesidir, bağlayıcılar MCP kayıt defterine tek tıkla eklenen şablonlardır. Her uzak kurulum 40 karakterlik tam bir commit SHA'sına sabitlenir, böylece değişebilir bir üst kaynak sonraki başlatmada çalışan şeyi değiştiremez.

@@ -1,3 +1,7 @@
+---
+description: "Learn how optional harness bridges delegate bounded tasks from fcode to other coding agents over MCP while preserving journal, scope, and approval rules."
+---
+
 # Harness Bridges
 
 fcode is a native harness, not a wrapper around another agent. A **harness

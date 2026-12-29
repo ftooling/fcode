@@ -1,3 +1,7 @@
+---
+description: "Check the open standards fcode implements: MCP, ACP, provider wire formats, OpenTelemetry, SQLite, pinned Rust crates, and what is explicitly not claimed."
+---
+
 # Open Standards
 
 Status: v1.0.10. fcode speaks protocols it does not own. This page records what

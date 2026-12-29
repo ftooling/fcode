@@ -1,3 +1,7 @@
+---
+description: "fcode'un açık standartlarını doğrulayın: MCP, ACP, sağlayıcı wire biçimleri, OpenTelemetry, SQLite, sabitlenmiş Rust crate'leri ve iddia edilmeyenler."
+---
+
 # Açık Standartlar
 
 Durum: v1.0.10. fcode, sahibi olmadığı protokolleri konuşur. Bu sayfa, ağaçta gerçekte neyin sabitlendiğini kaydeder: crate sürümleri `Cargo.lock` dosyasından, protokol sürümleri müzakere kodundan gelir; böylece iddiayı kaynağa karşı denetleyebilirsiniz.

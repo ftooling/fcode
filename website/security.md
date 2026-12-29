@@ -1,3 +1,7 @@
+---
+description: "Read the fcode security model: trust boundaries, model allowlist, sandboxed shell and paths, SSRF guard, permission modes, plugins, and code signing."
+---
+
 # Security Model
 
 This page describes boundaries that exist in the code of v1.0.10: not

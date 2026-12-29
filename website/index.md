@@ -3,7 +3,7 @@ layout: home
 homeShowcase: true
 title: fcode
 titleTemplate: native coding-agent harness
-description: Native Rust coding-agent harness with one event-sourced daemon, Ratatui TUI, Tauri v2 desktop app, native swarm, and strict model allowlist.
+description: "Open source Rust coding agent harness: one event-sourced daemon behind a Ratatui terminal TUI, Tauri v2 desktop app, MCP, strict model allowlist, and /swarm."
 ---
 
 # fcode

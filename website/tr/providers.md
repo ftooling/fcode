@@ -1,3 +1,7 @@
+---
+description: "fcode sağlayıcılarını ve modellerini yapılandırın: /connect kataloğu, açık model listeleri, gizli yedek yok, KeyPool, yerel uç noktalar ve wire protokolleri."
+---
+
 # Sağlayıcılar ve Modeller
 
 Durum: v1.0.10. fcode'da model yönlendirme açık kalır ve iki kural her yerde geçerlidir:

@@ -1,22 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { defineConfig, type HeadConfig } from 'vitepress'
 import { LOCALE_MEMORY_SCRIPT } from './theme/locales/index.ts'
+import { generateMarkdownAndLlms } from './llms.ts'
+import {
+  discoverPages,
+  pageMarkdownUrl,
+  pageRoute,
+  PREVIEW_HEIGHT,
+  PREVIEW_WIDTH,
+  previewOutputPath,
+  SITE,
+  SITE_BASE,
+  type SiteLocale,
+} from './pages.ts'
+import { generatePreviews } from './previews.ts'
 
-type SiteLocale = 'en' | 'tr'
+const websiteRoot = fileURLToPath(new URL('..', import.meta.url))
+const releaseData = JSON.parse(
+  readFileSync(new URL('../public/releases.json', import.meta.url), 'utf8'),
+) as { releases?: Array<{ version?: string }> }
+const softwareVersion = releaseData.releases?.[0]?.version
+if (!softwareVersion) throw new Error('website: releases.json is missing the latest release version')
 
 const descriptionEn =
-  'fcode is a native Rust coding-agent harness: one event-sourced daemon, a Ratatui TUI, a Tauri v2 desktop app, a native swarm, and a strict multi-provider model allowlist.'
+  'Open source Rust coding agent harness: one event-sourced daemon behind a Ratatui terminal TUI, Tauri v2 desktop app, MCP, strict model allowlist, and /swarm.'
 const descriptionTr =
-  'fcode, yerel Rust ile yazılmış tek daemon mimarili bir kodlama ajanıdır: Ratatui terminali, Tauri v2 masaüstü uygulaması, CLI, MCP, ACP ve yerleşik /swarm aynı olay kaynaklı çekirdek üzerinde çalışır.'
+  'Açık kaynak Rust kodlama ajanı fcode: tek olay kaynaklı daemon, Ratatui terminal arayüzü, Tauri v2 masaüstü, sıkı model izin listesi ve yerleşik /swarm.'
 
 const github = 'https://github.com/ftooling/fcode'
-const site = 'https://ftooling.dev/fcode'
+const site = SITE
 const rootSite = 'https://ftooling.dev'
-const ogImage = `${site}/og-image.png`
-const ogImageTr = `${site}/og-image-tr.png`
-const softwareVersion = '1.0.10'
 
 const LOCALE_META: Record<
   SiteLocale,
@@ -40,8 +57,32 @@ const LOCALE_META: Record<
   },
 }
 
-function structuredData(locale: SiteLocale) {
+interface BreadcrumbContext {
+  isHome: boolean
+  canonical: string
+  label: string
+}
+
+function structuredData(locale: SiteLocale, breadcrumb: BreadcrumbContext) {
   const meta = LOCALE_META[locale]
+  const homeUrl = locale === 'tr' ? `${site}/tr/` : `${site}/`
+  const homeLabel = locale === 'tr' ? 'Ana Sayfa' : 'Home'
+  const breadcrumbItems = [
+    {
+      '@type': 'ListItem',
+      position: 1,
+      name: homeLabel,
+      item: homeUrl,
+    },
+  ]
+  if (!breadcrumb.isHome) {
+    breadcrumbItems.push({
+      '@type': 'ListItem',
+      position: 2,
+      name: breadcrumb.label,
+      item: breadcrumb.canonical,
+    })
+  }
   return {
     '@context': 'https://schema.org',
     '@graph': [
@@ -77,6 +118,10 @@ function structuredData(locale: SiteLocale) {
         logo: `${site}/fcode-mark.svg`,
         sameAs: ['https://github.com/ftooling', github],
       },
+      {
+        '@type': 'BreadcrumbList',
+        itemListElement: breadcrumbItems,
+      },
     ],
   }
 }
@@ -100,7 +145,7 @@ function themeConfigFor(locale: SiteLocale) {
           { text: 'ftooling.dev', link: `${rootSite}/tr/`, target: '_self' },
           { text: 'Blog', link: `${rootSite}/tr/blog/`, target: '_self' },
           {
-            text: 'v1.0.10',
+            text: `v${softwareVersion}`,
             link: 'https://github.com/ftooling/fcode/releases',
             target: '_blank',
             rel: 'noopener noreferrer',
@@ -114,7 +159,7 @@ function themeConfigFor(locale: SiteLocale) {
           { text: 'ftooling.dev', link: `${rootSite}/`, target: '_self' },
           { text: 'Blog', link: `${rootSite}/blog/`, target: '_self' },
           {
-            text: 'v1.0.10',
+            text: `v${softwareVersion}`,
             link: 'https://github.com/ftooling/fcode/releases',
             target: '_blank',
             rel: 'noopener noreferrer',
@@ -233,8 +278,7 @@ function buildPageHead(relativePath: string, title: string | undefined, descript
   const isTr = relativePath.startsWith('tr/')
   const locale: SiteLocale = isTr ? 'tr' : 'en'
   const meta = LOCALE_META[locale]
-  const stripped = relativePath.replace(/^tr\//, '').replace(/\.md$/, '')
-  const route = stripped === 'index' ? '' : stripped
+  const route = pageRoute(relativePath)
   const enUrl = route ? `${site}/${route}` : `${site}/`
   const trUrl = route ? `${site}/tr/${route}` : `${site}/tr/`
   const canonical = isTr ? trUrl : enUrl
@@ -245,13 +289,19 @@ function buildPageHead(relativePath: string, title: string | undefined, descript
       ? `${title} · fcode`
       : meta.homeTitle
   const pageDescription = description || meta.description
-  const pageOgImage = isTr ? ogImageTr : ogImage
+  const pageOgImage = `${site}/${previewOutputPath(relativePath)}`
+  const previewLabel = title || meta.homeTitle
+  const previewAlt = isTr
+    ? `${previewLabel} dokümantasyon önizlemesi`
+    : `${previewLabel} documentation preview`
+  const markdownHref = pageMarkdownUrl(relativePath)
   const head: HeadConfig[] = [
     ['meta', { name: 'robots', content: 'index, follow, max-image-preview:large' }],
     ['link', { rel: 'canonical', href: canonical }],
     ['link', { rel: 'alternate', hreflang: 'en', href: enUrl }],
     ['link', { rel: 'alternate', hreflang: 'tr', href: trUrl }],
     ['link', { rel: 'alternate', hreflang: 'x-default', href: enUrl }],
+    ['link', { rel: 'alternate', type: 'text/markdown', href: markdownHref }],
     ['link', { rel: 'describedby', href: `${site}/llms.txt` }],
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:site_name', content: 'fcode' }],
@@ -263,15 +313,21 @@ function buildPageHead(relativePath: string, title: string | undefined, descript
     ['meta', { property: 'og:image', content: pageOgImage }],
     ['meta', { property: 'og:image:secure_url', content: pageOgImage }],
     ['meta', { property: 'og:image:type', content: 'image/png' }],
-    ['meta', { property: 'og:image:width', content: '1200' }],
-    ['meta', { property: 'og:image:height', content: '630' }],
-    ['meta', { property: 'og:image:alt', content: meta.homeTitle }],
+    ['meta', { property: 'og:image:width', content: String(PREVIEW_WIDTH) }],
+    ['meta', { property: 'og:image:height', content: String(PREVIEW_HEIGHT) }],
+    ['meta', { property: 'og:image:alt', content: previewAlt }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:title', content: pageTitle }],
     ['meta', { name: 'twitter:description', content: pageDescription }],
     ['meta', { name: 'twitter:image', content: pageOgImage }],
-    ['meta', { name: 'twitter:image:alt', content: meta.homeTitle }],
-    ['script', { type: 'application/ld+json' }, JSON.stringify(structuredData(locale)).replace(/</g, '\\u003c')],
+    ['meta', { name: 'twitter:image:alt', content: previewAlt }],
+    [
+      'script',
+      { type: 'application/ld+json' },
+      JSON.stringify(
+        structuredData(locale, { isHome, canonical, label: title || meta.homeTitle }),
+      ).replace(/</g, '\\u003c'),
+    ],
   ]
   if (isTr) {
     head.push([
@@ -408,5 +464,17 @@ export default defineConfig({
       return [['meta', { name: 'robots', content: 'noindex, follow' }]]
     }
     return buildPageHead(pageData.relativePath, pageData.title, pageData.description)
+  },
+  async buildEnd(siteConfig) {
+    const srcDir = siteConfig.srcDir || websiteRoot
+    const outDir = siteConfig.outDir || `${websiteRoot}/.vitepress/dist`
+    const pages = discoverPages(srcDir)
+    await generateMarkdownAndLlms({ pages, outDir, version: softwareVersion, base: SITE_BASE })
+    await generatePreviews({
+      pages,
+      outDir,
+      publicDir: `${websiteRoot}/public`,
+      version: softwareVersion,
+    })
   },
 })

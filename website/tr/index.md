@@ -3,7 +3,7 @@ layout: home
 homeShowcase: true
 title: fcode
 titleTemplate: yerel kodlama ajanı harness'ı
-description: Tek olay kaynaklı daemon, Ratatui TUI, Tauri v2 masaüstü uygulaması, yerleşik swarm ve sıkı model izin listesi sunan Rust ile yazılmış yerel kodlama ajanı harness'ı.
+description: "Açık kaynak Rust kodlama ajanı fcode: tek olay kaynaklı daemon, Ratatui terminal arayüzü, Tauri v2 masaüstü, sıkı model izin listesi ve yerleşik /swarm."
 ---
 
 # fcode

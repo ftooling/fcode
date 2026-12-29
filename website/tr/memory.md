@@ -1,3 +1,7 @@
+---
+description: "fcode'un yalnızca eklemeli SQLite oturum günlüğünü ve dört CoALA bellek katmanını, arama altyapısını, CLI araçlarını ve TUI ya da masaüstü incelemesini öğrenin."
+---
+
 # Bellek
 
 Durum: v1.0.10. fcode, yalnızca eklemeli **oturum journal'ını** (her tur için doğruluk kaynağı) ve onun üzerine **CoALA bellek** katmanlarını tek bir SQLite veritabanında, daemon'ın veri dizini altında WAL modunda tutar. Yerel bir SQLite **`TelemetryStore`** yapısı da yanlarında durur.

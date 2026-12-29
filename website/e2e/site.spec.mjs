@@ -6,10 +6,34 @@
 // keyboard accessibility, reduced motion, search, links, images, freshness,
 // console errors, HTTP failures, third-party requests, and overflow.
 
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { test, expect } from "playwright/test";
 
 const SITE_ORIGIN = "http://127.0.0.1:4174";
 const BASE = `${SITE_ORIGIN}/fcode/`;
+const SITE_URL = "https://ftooling.dev/fcode";
+const RELEASES = JSON.parse(
+  readFileSync(new URL("../public/releases.json", import.meta.url), "utf8"),
+);
+const LATEST_RELEASE = RELEASES.releases?.[0];
+const LATEST_VERSION = LATEST_RELEASE?.version;
+const DOC_PATHS = [
+  "",
+  "getting-started",
+  "cli-tui",
+  "desktop",
+  "swarm",
+  "providers",
+  "extensions",
+  "memory",
+  "security",
+  "benchmarks",
+  "standards",
+  "harness-bridges",
+  "contributing",
+  "privacy",
+];
 const VIEWPORTS = [
   { width: 1280, height: 720 },
   { width: 1440, height: 900 },
@@ -39,6 +63,56 @@ const DEMO_FILES = [
   "card/verticals-pack.webp",
   "card/verticals-status.webp",
 ];
+
+function decodeHtml(value) {
+  return value
+    .replaceAll("&amp;", "&")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">");
+}
+
+function tagAttr(tag, name) {
+  const match = new RegExp(`\\s${name}="([^"]*)"`).exec(tag);
+  return match ? decodeHtml(match[1]) : null;
+}
+
+function metaContent(html, key) {
+  const tags = [...html.matchAll(/<meta\b[^>]*>/g)].map((match) => match[0]);
+  const attribute = key.startsWith("og:") || key.startsWith("article:") ? "property" : "name";
+  const match = tags.find((tag) => tagAttr(tag, attribute) === key);
+  return match ? tagAttr(match, "content") : null;
+}
+
+function alternateMarkdownHrefs(html) {
+  return [...html.matchAll(/<link\b[^>]*>/g)]
+    .map((match) => match[0])
+    .filter((tag) => tagAttr(tag, "rel") === "alternate" && tagAttr(tag, "type") === "text/markdown")
+    .map((tag) => tagAttr(tag, "href"));
+}
+
+function jsonLdGraph(html) {
+  const match = /<script[^>]*type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/.exec(html);
+  if (!match) return [];
+  const data = JSON.parse(match[1]);
+  return Array.isArray(data["@graph"]) ? data["@graph"] : [];
+}
+
+function pageUrl(locale, path) {
+  if (locale === "tr") return path ? `${BASE}tr/${path}` : `${BASE}tr/`;
+  return path ? `${BASE}${path}` : BASE;
+}
+
+function canonicalUrl(locale, path) {
+  if (locale === "tr") return path ? `${SITE_URL}/tr/${path}` : `${SITE_URL}/tr/`;
+  return path ? `${SITE_URL}/${path}` : `${SITE_URL}/`;
+}
+
+function relativeMarkdownPath(locale, path) {
+  const page = path || "index";
+  return locale === "tr" ? `tr/${page}.md` : `${page}.md`;
+}
 
 function trackPage(page) {
   const errors = [];
@@ -613,29 +687,12 @@ test("theme toggle, code copy, nav/sidebar navigation, and mobile menus work", a
 
 test("all internal links, images, demo captures, and page resources resolve without errors", async ({ page, request }) => {
   const tracker = trackPage(page);
-  const pages = [
-    "",
-    "getting-started",
-    "cli-tui",
-    "desktop",
-    "swarm",
-    "providers",
-    "extensions",
-    "memory",
-    "security",
-    "benchmarks",
-    "standards",
-    "harness-bridges",
-    "contributing",
-    "privacy",
-  ];
+  const pages = DOC_PATHS;
   const seenLinks = new Set();
   const seenAssets = new Set();
   for (const locale of ["en", "tr"]) {
     for (const path of pages) {
-      const url = locale === "tr"
-        ? path ? `${BASE}tr/${path}` : `${BASE}tr/`
-        : path ? `${BASE}${path}` : BASE;
+      const url = pageUrl(locale, path);
       const response = await request.get(url);
       expect(response.status(), `${url} status`).toBeLessThan(400);
       const html = await response.text();
@@ -684,6 +741,113 @@ test("all internal links, images, demo captures, and page resources resolve with
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
+test("every page has a unique description, Markdown alternate, preview picture, and release-version structured data", async ({ request }) => {
+  expect(LATEST_VERSION, "releases.json latest version").toMatch(/^\d+\.\d+\.\d+/);
+  const descriptions = new Map();
+  const previews = new Map();
+  const previewHashes = new Map();
+  const previewAlts = new Map();
+  const markdownAlts = [];
+  for (const locale of ["en", "tr"]) {
+    for (const path of DOC_PATHS) {
+      const label = `${locale}/${path || "home"}`;
+      const url = pageUrl(locale, path);
+      const response = await request.get(url);
+      expect(response.status(), `${label}: status`).toBeLessThan(400);
+      const html = await response.text();
+
+      const description = metaContent(html, "description");
+      expect(description, `${label}: meta description`).toBeTruthy();
+      const length = [...description].length;
+      expect(length, `${label}: description length`).toBeGreaterThanOrEqual(110);
+      expect(length, `${label}: description length`).toBeLessThanOrEqual(160);
+      expect(
+        descriptions.has(description),
+        `${label}: description duplicates ${descriptions.get(description)}`,
+      ).toBe(false);
+      descriptions.set(description, label);
+      expect(metaContent(html, "og:description"), `${label}: og:description`).toBe(description);
+      expect(metaContent(html, "twitter:description"), `${label}: twitter:description`).toBe(description);
+
+      const relativeMarkdown = relativeMarkdownPath(locale, path);
+      const markdownLinks = alternateMarkdownHrefs(html);
+      expect(markdownLinks, `${label}: markdown alternate`).toEqual([`/fcode/${relativeMarkdown}`]);
+      const markdownResponse = await request.get(`${BASE}${relativeMarkdown}`);
+      expect(markdownResponse.status(), `${label}: markdown status`).toBeLessThan(400);
+      const markdown = await markdownResponse.text();
+      expect(markdown, `${label}: markdown body`).toContain(description);
+      markdownAlts.push({ label, canonical: canonicalUrl(locale, path), description, relativeMarkdown });
+
+      const ogImage = metaContent(html, "og:image");
+      expect(ogImage, `${label}: og:image`).toBeTruthy();
+      expect(metaContent(html, "twitter:image"), `${label}: twitter:image`).toBe(ogImage);
+      expect(metaContent(html, "og:image:type"), `${label}: og:image:type`).toBe("image/png");
+      expect(metaContent(html, "og:image:width"), `${label}: og:image:width`).toBe("1200");
+      expect(metaContent(html, "og:image:height"), `${label}: og:image:height`).toBe("630");
+      expect(metaContent(html, "twitter:card"), `${label}: twitter:card`).toBe("summary_large_image");
+      const imageUrl = new URL(ogImage);
+      expect(imageUrl.origin, `${label}: preview host`).toBe("https://ftooling.dev");
+      expect(imageUrl.pathname.startsWith("/fcode/og/"), `${label}: preview path`).toBe(true);
+      expect(previews.has(imageUrl.pathname), `${label}: preview duplicates ${previews.get(imageUrl.pathname)}`).toBe(false);
+      previews.set(imageUrl.pathname, label);
+      const imageResponse = await request.get(`${SITE_ORIGIN}${imageUrl.pathname}`);
+      expect(imageResponse.status(), `${label}: preview status`).toBeLessThan(400);
+      expect(imageResponse.headers()["content-type"], `${label}: preview content type`).toContain("image/png");
+      const png = await imageResponse.body();
+      expect(png.byteLength, `${label}: preview not blank`).toBeGreaterThan(1024);
+      expect(png.byteLength, `${label}: preview under 200KB`).toBeLessThan(200 * 1024);
+      expect(
+        png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])),
+        `${label}: PNG signature`,
+      ).toBe(true);
+      expect(png.readUInt32BE(16), `${label}: PNG width`).toBe(1200);
+      expect(png.readUInt32BE(20), `${label}: PNG height`).toBe(630);
+      const digest = createHash("sha256").update(png).digest("hex");
+      expect(previewHashes.has(digest), `${label}: preview bytes duplicate ${previewHashes.get(digest)}`).toBe(false);
+      previewHashes.set(digest, label);
+      const imageAlt = metaContent(html, "og:image:alt");
+      expect(imageAlt, `${label}: og:image:alt`).toBeTruthy();
+      expect(metaContent(html, "twitter:image:alt"), `${label}: twitter:image:alt`).toBe(imageAlt);
+      expect(previewAlts.has(imageAlt), `${label}: preview alt duplicates ${previewAlts.get(imageAlt)}`).toBe(false);
+      previewAlts.set(imageAlt, label);
+
+      const graph = jsonLdGraph(html);
+      const software = graph.find((node) => node["@type"] === "SoftwareApplication");
+      expect(software?.softwareVersion, `${label}: JSON-LD softwareVersion`).toBe(LATEST_VERSION);
+      expect(graph.some((node) => node["@type"] === "FAQPage"), `${label}: FAQ markup`).toBe(false);
+      const breadcrumbs = graph.find((node) => node["@type"] === "BreadcrumbList");
+      expect(breadcrumbs, `${label}: BreadcrumbList`).toBeTruthy();
+      const items = breadcrumbs.itemListElement;
+      expect(Array.isArray(items), `${label}: breadcrumb items`).toBe(true);
+      expect(items.length, `${label}: breadcrumb depth`).toBe(path === "" ? 1 : 2);
+      expect(items[0].name, `${label}: breadcrumb home name`).toBe(locale === "tr" ? "Ana Sayfa" : "Home");
+      expect(items[0].item, `${label}: breadcrumb home url`).toBe(canonicalUrl(locale, ""));
+      if (path !== "") {
+        expect(items[1].position, `${label}: breadcrumb position`).toBe(2);
+        expect(items[1].item, `${label}: breadcrumb page url`).toBe(canonicalUrl(locale, path));
+      }
+    }
+  }
+  expect(descriptions.size, "unique descriptions").toBe(DOC_PATHS.length * 2);
+  expect(previews.size, "unique preview paths").toBe(DOC_PATHS.length * 2);
+  expect(previewHashes.size, "unique preview pictures").toBe(DOC_PATHS.length * 2);
+  expect(previewAlts.size, "unique preview alt texts").toBe(DOC_PATHS.length * 2);
+
+  const llmsResponse = await request.get(`${BASE}llms.txt`);
+  expect(llmsResponse.status(), "llms.txt status").toBeLessThan(400);
+  const llmsText = await llmsResponse.text();
+  const llmsFullResponse = await request.get(`${BASE}llms-full.txt`);
+  expect(llmsFullResponse.status(), "llms-full.txt status").toBeLessThan(400);
+  const llmsFullText = await llmsFullResponse.text();
+  for (const entry of markdownAlts) {
+    expect(llmsText, `${entry.label}: llms.txt entry`).toContain(`](${entry.canonical}): ${entry.description}`);
+    expect(
+      llmsFullText,
+      `${entry.label}: llms-full page marker`,
+    ).toContain(`<!-- page: ${SITE_URL}/${entry.relativeMarkdown} -->`);
+  }
+});
+
 test("EN and TR locale switcher persists ftooling-locale, maps routes, and never hard-redirects explicit URLs", async ({ page }) => {
   const tracker = trackPage(page);
   await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
@@ -699,7 +863,7 @@ test("EN and TR locale switcher persists ftooling-locale, maps routes, and never
   await expect(page.locator("meta[property='og:locale:alternate']")).toHaveAttribute("content", "tr_TR");
   const jsonLd = JSON.parse(await page.locator("script[type='application/ld+json']").first().textContent());
   const software = jsonLd["@graph"].find((node) => node["@type"] === "SoftwareApplication");
-  expect(software.softwareVersion).toBe("1.0.10");
+  expect(software.softwareVersion).toBe(LATEST_VERSION);
   expect(software.url).toBe("https://ftooling.dev/fcode/");
 
   const enSwitch = page.locator(".VPNavBar .lang-switch a[data-locale-switch='en']");

@@ -1,3 +1,7 @@
+---
+description: "Install fcode from source, launch the zero-config daemon, connect a provider, and run your first verified coding-agent task from the CLI or TUI."
+---
+
 # Getting Started (v1.0.10)
 
 fcode is a native Rust coding-agent harness. One daemon owns the journal and the

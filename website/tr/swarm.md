@@ -1,3 +1,7 @@
+---
+description: "Yerleşik /swarm orkestrasyonunu anlayın: planlayıcı ve eleştirmen sözleşmeleri, paralel worktree'ler, dosya kilitleri ve büyük görevler için salt okunur roller."
+---
+
 # Swarm Orkestrasyonu
 
 Durum: v1.0.10. Tek bir ajan döngüsü tek bir iş parçacığını iyi yönetir. Daha büyük görevler ayrıştırma, bağımsız bir eleştirmen ve paralel keşif gerektirir; fcode bunları yerleşik `/swarm` olarak sunar: istem hileleri değil, birinci sınıf motor oturumları.

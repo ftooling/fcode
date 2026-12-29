@@ -1,3 +1,7 @@
+---
+description: "fcode güvenlik modelini okuyun: güven sınırları, model izin listesi, sandbox'lı shell ve yollar, SSRF koruması, izin modları ve eklenti yetenekleri."
+---
+
 # Güvenlik Modeli
 
 Bu sayfa v1.0.10 kodunda var olan sınırları anlatır: arzu edilen kontrolleri değil. Tam sözleşme [`docs/SECURITY_MODEL.md`](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md) dosyasında yaşar.

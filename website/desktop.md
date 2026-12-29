@@ -1,3 +1,7 @@
+---
+description: "Explore the fcode desktop app: AppShell layout, composer shortcuts, slash commands, settings hub, updates, and the daemon log for coding sessions."
+---
+
 # Desktop App
 
 `fcode-desktop` is a Tauri v2 application with a TypeScript client over the same

@@ -1,3 +1,7 @@
+---
+description: "İsteğe bağlı harness köprüleri sınırlı görevleri MCP üzerinden başka kodlama ajanlarına devreder; günlük, kapsam ve onay sınırının nasıl korunduğunu öğrenin."
+---
+
 # Düzenek Köprüleri
 
 fcode, başka bir ajanın etrafındaki bir sarmalayıcı değil, yerel bir düzenektir. Bir **düzenek köprüsü**, fcode çalışma alanı kapsamını, journal'ı ve onay sınırını korurken sınırlı bir görevi başka bir kodlama düzeneğine devreden isteğe bağlı bir MCP sunucusudur.

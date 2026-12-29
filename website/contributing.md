@@ -1,3 +1,7 @@
+---
+description: "Contribute to fcode: repository rules, Rust code invariants, local setup, formatting, just ci gates, docs workflow, commit hygiene, and ADR expectations."
+---
+
 # Contributing
 
 Status: v1.0.10. fcode is developed under AGPL-3.0-or-later. The contributor

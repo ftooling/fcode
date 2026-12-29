@@ -1,3 +1,7 @@
+---
+description: "Understand built-in /swarm orchestration: planner and critic contracts, parallel worktrees, file-lock coordination, and read-only roles for larger tasks."
+---
+
 # Swarm Orchestration
 
 Status: v1.0.10. A single agent loop handles one thread of work well. Larger tasks

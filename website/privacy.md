@@ -1,3 +1,7 @@
+---
+description: "Learn what fcode collects only with opt-in telemetry, what is never collected, how local binaries stay tracker-free, and the controls for your data."
+---
+
 # Privacy Policy
 
 Last updated: 2026-12-26

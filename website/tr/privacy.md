@@ -1,3 +1,7 @@
+---
+description: "İsteğe bağlı telemetriyle nelerin toplandığını, nelerin asla toplanmadığını, yerel ikili dosyaların nasıl takipçisiz kaldığını ve veri kontrollerinizi öğrenin."
+---
+
 # Gizlilik Politikası
 
 Son güncelleme: 2026-12-26

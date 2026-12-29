@@ -1,3 +1,7 @@
+---
+description: "See how fcode keeps an append-only SQLite session journal and four CoALA memory layers, with search, CLI tools, and desktop or TUI inspection."
+---
+
 # Memory
 
 Status: v1.0.10. fcode keeps the append-only **session journal** (the source of

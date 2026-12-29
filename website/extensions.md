@@ -1,3 +1,7 @@
+---
+description: "Extend fcode with pinned skills, Cordis-style plugins, one-click connectors, and MCP servers, plus the CLI commands and manifest rules that keep them safe."
+---
+
 # Extensions: MCP, Plugins, Skills
 
 Status: v1.0.10. fcode's extension surfaces are small and declarative: skills are
