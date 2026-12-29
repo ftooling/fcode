@@ -114,17 +114,17 @@ jobs:
           corepack prepare pnpm@10.15.0 --activate
       - name: Build CLI binaries
         shell: bash
-        run: cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp
+        run: cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp -p fcode-winjob
       - name: Verify baked commit and version
         shell: bash
-        run: bash scripts/check-release-fidelity.sh target/release/fcode.exe target/release/fcode-daemon.exe target/release/fcode-tui.exe target/release/fcode-mcp.exe
+        run: bash scripts/check-release-fidelity.sh target/release/fcode.exe target/release/fcode-daemon.exe target/release/fcode-tui.exe target/release/fcode-mcp.exe target/release/fcode-sandbox.exe
       - name: Stage SignPath production input
         if: ${{ vars.SIGNPATH_RELEASE_ENABLED == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p signpath-release-input
-          for name in fcode fcode-daemon fcode-tui fcode-mcp; do
+          for name in fcode fcode-daemon fcode-tui fcode-mcp fcode-sandbox; do
             cp "target/release/${name}.exe" "signpath-release-input/${name}.exe"
           done
       - name: Upload SignPath production artifact
@@ -170,7 +170,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p apps/desktop/src-tauri/binaries
-          for name in fcode fcode-daemon fcode-tui fcode-mcp; do
+          for name in fcode fcode-daemon fcode-tui fcode-mcp fcode-sandbox; do
             cp "target/release/${name}.exe" "apps/desktop/src-tauri/binaries/${name}-x86_64-pc-windows-msvc.exe"
           done
       - name: Install desktop dependencies
@@ -186,7 +186,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           dir="fcode-v${version}-x86_64-pc-windows-msvc"
           mkdir -p "dist/${dir}"
-          cp target/release/fcode.exe target/release/fcode-daemon.exe target/release/fcode-tui.exe target/release/fcode-mcp.exe "dist/${dir}/"
+          cp target/release/fcode.exe target/release/fcode-daemon.exe target/release/fcode-tui.exe target/release/fcode-mcp.exe target/release/fcode-sandbox.exe "dist/${dir}/"
           cp README.md LICENSE "dist/${dir}/"
           (cd dist && 7z a "${dir}.zip" "${dir}")
           rm -rf "dist/${dir}"

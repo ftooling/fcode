@@ -64,64 +64,9 @@ impl SandboxPolicy {
 }
 
 fn default_read_only_roots() -> Vec<PathBuf> {
-    #[cfg(windows)]
-    let mut roots = Vec::new();
-    #[cfg(not(windows))]
-    let mut roots = [
-        "/bin", "/usr", "/lib", "/lib64", "/etc", "/sys", "/run", "/opt",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .collect::<Vec<_>>();
-    #[cfg(windows)]
-    {
-        // Deliberately empty. Stock Windows already grants
-        // `ALL RESTRICTED APPLICATION PACKAGES` (present in every
-        // AppContainer token) read+execute on the system roots with proper
-        // inheritance, which is the designed mechanism for package binaries
-        // to reach system DLLs. Re-granting those trees recursively from
-        // every sandbox launch forced Windows to re-propagate the inherited
-        // ACEs across hundreds of thousands of files, costing seconds per
-        // launch; a host stripped of the stock grants simply fails the
-        // sandboxed call closed.
-    }
-    // Device nodes and toolchain caches are allowlisted individually. In
-    // particular, /proc is not mounted into the sandbox (it exposes another
-    // process's environment), and the cargo/git config roots are not exposed
-    // wholesale because they can contain registry or URL credentials.
-    for device in [
-        "/dev/urandom",
-        "/dev/random",
-        "/dev/zero",
-        "/dev/full",
-        "/dev/tty",
-    ] {
-        let path = PathBuf::from(device);
-        if path.exists() {
-            roots.push(path);
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-    {
-        for relative in [
-            ".cargo/bin",
-            ".cargo/registry",
-            ".cargo/git/db",
-            ".cargo/git/checkouts",
-            ".rustup",
-            ".rustup/settings.toml",
-            ".rustup/toolchains",
-            ".rustup/update-hashes",
-        ] {
-            let path = home.join(relative);
-            if path.exists() {
-                roots.push(path);
-            }
-        }
-    }
-    roots.into_iter().filter(|path| path.exists()).collect()
+    // The sandbox helper binary must grant the same roots as this library
+    // path, so the defaults live in `fcode-winjob::sandbox_spec` next to it.
+    fcode_winjob::sandbox_spec::default_read_only_roots()
 }
 
 fn sbpl_literal(path: &Path) -> Result<String, ToolsError> {
@@ -173,7 +118,8 @@ fn build_seatbelt_profile(
         ))
     })?;
     let workspace = sbpl_literal(&canonical_workspace)?;
-    let temp = sbpl_literal(&canonical_workspace.join(".fcode-tmp"))?;
+    let temp =
+        sbpl_literal(&canonical_workspace.join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME))?;
     let mut profile = String::from("(version 1)\n(allow default)\n");
     if !policy.allow_network {
         profile.push_str("(deny network*)\n");
@@ -276,7 +222,9 @@ pub fn run_windows_sandboxed(
 ) -> Result<i32, ToolsError> {
     #[cfg(target_os = "windows")]
     {
-        let temp = policy.workspace.join(".fcode-tmp");
+        let temp = policy
+            .workspace
+            .join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
         fcode_winjob::appcontainer::run(fcode_winjob::appcontainer::SandboxRequest {
             program,
             args,

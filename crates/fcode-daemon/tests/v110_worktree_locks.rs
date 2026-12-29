@@ -632,11 +632,11 @@ async fn worktree_session_isolation_review_and_safe_teardown() {
     // one worktree list request at 15 process spawns before the enumeration
     // fix (9 direct git plus 6 sandbox helpers for the two worktrees listed
     // here) and 8 after it (4 plus 4), with the per-entry configuration
-    // re-probes removed. Windows CI spent over 10 seconds on the 15-spawn
-    // shape, which timed the request out; at that per-process cost the
-    // 8-spawn shape needs roughly 6 seconds. 30 seconds leaves more than
-    // four times of headroom for slower runners while still failing on a
-    // genuine hang.
+    // re-probes removed. The diff path carried the same waste: it re-probed
+    // the repository configuration before every git call; it now shares one
+    // probe across the whole request. Windows CI spent over 10 seconds on
+    // the 15-spawn shape, which timed the request out. 30 seconds leaves
+    // headroom for slower runners while still failing on a genuine hang.
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()

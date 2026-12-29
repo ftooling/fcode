@@ -475,7 +475,7 @@ impl LspServer {
             .and_then(|name| name.to_str())
             .unwrap_or("workspace")
             .to_string();
-        let temp_dir = root.join(".fcode-tmp");
+        let temp_dir = root.join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
         let _ = std::fs::create_dir_all(&temp_dir);
 
         // Servers always run through the same sandbox helper as `run_command`,

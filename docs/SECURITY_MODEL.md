@@ -202,7 +202,9 @@ sandboxing, permissions, or a VM for adversarial repositories.
 - destructive patterns are rejected;
 - a hard 180-second timeout and `kill_on_drop`;
 - the child environment is sanitized;
-- local shell commands run through the `fcode-daemon sandbox-exec` helper:
+- local shell commands run through the sandbox helper: the `fcode-sandbox`
+  binary, or `fcode-daemon sandbox-exec` on installs that predate ADR 0021
+  (the same launcher and policy behind a smaller image):
   - on Linux, Landlock (`HardRequirement`) restricts writes to the workspace
     and read-only system roots;
   - on macOS, a Seatbelt SBPL profile executed with `/usr/bin/sandbox-exec`
@@ -258,8 +260,8 @@ value (`1`, `true`, `yes`, `on`, or `enabled`); it is off by default.
   `FCODE_SHELL_ALLOWLIST`). Otherwise no server is started, no approval question
   or tool error is produced, no diagnostics text is appended, and any warm
   server for that workspace and language is terminated instead of reused.
-- When allowed, the server runs through the `fcode-daemon sandbox-exec` helper
-  with the same workspace and read-only toolchain/system access as
+- When allowed, the server runs through the sandbox helper (`fcode-sandbox`,
+  or `fcode-daemon sandbox-exec` before ADR 0021) with the same workspace and read-only toolchain/system access as
   `run_command`, and with `allow_network = false`. On Linux, Landlock denies
   writes outside the workspace and refuses TCP bind/connect; UDP and other
   socket families are not covered by Landlock and remain reachable there
@@ -350,7 +352,8 @@ requests, so a restart cannot silently execute a privileged call.
   environment later cannot move it onto a remote host.
   Worktrees live under the shared sibling directory
   `<repo-parent>/.fcode-worktrees/<name>` on branch `fcode/<name>`.
-- Managed worktree git commands run through `fcode-daemon sandbox-exec` with
+- Managed worktree git commands run through the sandbox helper
+  (`fcode-sandbox`, or `fcode-daemon sandbox-exec` before ADR 0021) with
   networking restricted (fully denied by Seatbelt on macOS and by the absent
   `internetClient` capability under the Windows AppContainer; on Linux Landlock
   network rules deny every TCP connect and bind, but Landlock's network class

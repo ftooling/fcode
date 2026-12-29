@@ -493,8 +493,14 @@ impl WorktreeManager {
     /// Returns [`ToolsError::WorktreeNotFound`] for unmanaged entries and
     /// [`ToolsError::Git`] when git diff fails.
     pub fn diff(&self, name: &str) -> Result<WorktreeDiff, ToolsError> {
-        let worktree = self.find_managed(name)?;
-        let inspection = self.inspect_entry(&worktree);
+        // One repository-configuration probe for the whole diff: each call
+        // below reuses the same overrides. A diff used to re-probe before
+        // every git call, and each probe is a full sandboxed process start;
+        // on a loaded runner the duplicated starts alone pushed a two-file
+        // diff past the client timeout.
+        let overrides = self.discover_overrides()?;
+        let worktree = self.find_managed_with(name, &overrides)?;
+        let inspection = self.inspect_entry_with(&worktree, &overrides);
         match inspection.state {
             WorktreeState::Stale => {
                 return Err(ToolsError::Git(format!(
@@ -507,7 +513,7 @@ impl WorktreeManager {
             }
             WorktreeState::Ready | WorktreeState::Detached => {}
         }
-        let base = self.base_commit(&worktree)?;
+        let base = self.base_commit_with(&worktree, &overrides)?;
         let sandbox = self.sandbox();
         let untracked_args = [
             OsStr::new("ls-files"),
@@ -515,7 +521,8 @@ impl WorktreeManager {
             OsStr::new("--others"),
             OsStr::new("--exclude-standard"),
         ];
-        let untracked_raw = git_bytes_output(&worktree.path, &sandbox, &untracked_args)?;
+        let untracked_raw =
+            git_bytes_output_with(&worktree.path, &sandbox, &overrides, &untracked_args)?;
         let untracked: Vec<OsString> = untracked_raw
             .stdout
             .split(|byte| *byte == 0)
@@ -533,7 +540,12 @@ impl WorktreeManager {
             OsString::from(&base),
             OsString::from("--"),
         ]);
-        let changed_raw = git_bytes_output(&worktree.path, &sandbox, &os_refs(&changed_args))?;
+        let changed_raw = git_bytes_output_with(
+            &worktree.path,
+            &sandbox,
+            &overrides,
+            &os_refs(&changed_args),
+        )?;
         let changed_paths: Vec<OsString> = changed_raw
             .stdout
             .split(|byte| *byte == 0)
@@ -543,8 +555,8 @@ impl WorktreeManager {
         let mut attribute_paths: Vec<&OsStr> =
             changed_paths.iter().map(OsString::as_os_str).collect();
         attribute_paths.extend(untracked.iter().map(OsString::as_os_str));
-        reject_gitlink_changes(&worktree.path, &sandbox, &base, name)?;
-        reject_filtered_paths(&worktree.path, &sandbox, &attribute_paths, name)?;
+        reject_gitlink_changes(&worktree.path, &sandbox, &overrides, &base, name)?;
+        reject_filtered_paths(&worktree.path, &sandbox, &overrides, &attribute_paths, name)?;
         let mut changed_files: Vec<String> = changed_paths
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
@@ -557,7 +569,7 @@ impl WorktreeManager {
             OsString::from(&base),
             OsString::from("--"),
         ]);
-        let mut stat = git_output(&worktree.path, &sandbox, &os_refs(&stat_args))?;
+        let mut stat = git_output_with(&worktree.path, &sandbox, &overrides, &os_refs(&stat_args))?;
         let mut patch_args = vec![OsString::from("diff"), OsString::from("--binary")];
         // Pin the a/ and b/ prefixes explicitly: a repository that sets
         // `diff.noprefix=true` must not make the reviewed patch name bare paths,
@@ -574,7 +586,8 @@ impl WorktreeManager {
             OsString::from("--"),
         ]);
         let mut patch_bytes =
-            git_bytes_output(&worktree.path, &sandbox, &os_refs(&patch_args))?.stdout;
+            git_bytes_output_with(&worktree.path, &sandbox, &overrides, &os_refs(&patch_args))?
+                .stdout;
         let mut skipped_untracked = Vec::new();
         for file in &untracked {
             let path = worktree.path.join(file);
@@ -596,8 +609,13 @@ impl WorktreeManager {
             ];
             file_stat_args.extend(DIFF_SAFETY.iter().map(OsString::from));
             file_stat_args.extend([OsString::from("--"), OsString::from(NULL_DEV), file.clone()]);
-            let file_stat =
-                git_no_index_diff_output(&worktree.path, &sandbox, &os_refs(&file_stat_args))?;
+            let file_stat = String::from_utf8_lossy(&git_no_index_diff_bytes_output(
+                &worktree.path,
+                &sandbox,
+                &overrides,
+                &os_refs(&file_stat_args),
+            )?)
+            .into_owned();
             if !file_stat.is_empty() {
                 stat.push_str(&file_stat);
                 if !stat.ends_with('\n') {
@@ -618,6 +636,7 @@ impl WorktreeManager {
             let file_patch = git_no_index_diff_bytes_output(
                 &worktree.path,
                 &sandbox,
+                &overrides,
                 &os_refs(&file_patch_args),
             )?;
             if !file_patch.is_empty() {
@@ -835,10 +854,14 @@ impl WorktreeManager {
     }
 
     fn find_managed(&self, name: &str) -> Result<Worktree, ToolsError> {
+        self.find_managed_with(name, &self.discover_overrides()?)
+    }
+
+    fn find_managed_with(&self, name: &str, overrides: &[String]) -> Result<Worktree, ToolsError> {
         validate_name(name)?;
         let expected_path = canonical_worktree_path(&self.base_dir.join(name))?;
         let expected_branch = format!("fcode/{name}");
-        self.list()?
+        self.list_with(overrides)?
             .into_iter()
             .find(|worktree| {
                 worktree.path == expected_path
@@ -848,22 +871,29 @@ impl WorktreeManager {
             .ok_or_else(|| ToolsError::WorktreeNotFound(name.to_string()))
     }
 
-    fn base_commit(&self, worktree: &Worktree) -> Result<String, ToolsError> {
-        let root_head = git_output(
+    fn base_commit_with(
+        &self,
+        worktree: &Worktree,
+        overrides: &[String],
+    ) -> Result<String, ToolsError> {
+        let sandbox = self.sandbox();
+        let root_head = git_output_with(
             &self.root,
-            &self.sandbox(),
+            &sandbox,
+            overrides,
             &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
         )?
         .trim()
         .to_string();
-        let worktree_head = git_output(
+        let worktree_head = git_output_with(
             &worktree.path,
-            &self.sandbox(),
+            &sandbox,
+            overrides,
             &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
         )?
         .trim()
         .to_string();
-        let output = git_command(&self.root, &self.sandbox())?
+        let output = git_command_with(&self.root, &sandbox, overrides)?
             .args(["merge-base", &root_head, &worktree_head])
             .output()?;
         if output.status.success() {
@@ -1156,36 +1186,9 @@ fn os_string_from_bytes(bytes: &[u8]) -> OsString {
 }
 
 fn sandbox_helper() -> Option<PathBuf> {
-    let helper_name = if cfg!(windows) {
-        "fcode-daemon.exe"
-    } else {
-        "fcode-daemon"
-    };
-    let helper = std::env::var("FCODE_SANDBOX_HELPER")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe().ok().and_then(|exe| {
-                if exe.file_name().is_some_and(|name| name == helper_name) {
-                    return Some(exe);
-                }
-                let parent = exe.parent()?;
-                let sibling = parent.join(helper_name);
-                if sibling.is_file() {
-                    return Some(sibling);
-                }
-                if parent.file_name().is_some_and(|name| name == "deps")
-                    && let Some(grandparent) = parent.parent()
-                {
-                    let candidate = grandparent.join(helper_name);
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                }
-                None
-            })
-        })?;
-    helper.is_file().then_some(helper)
+    // Shared with the daemon's shell path and the `fcode-sandbox` helper
+    // binary: the small helper is preferred, the daemon is the fallback.
+    fcode_winjob::sandbox_spec::resolve_sandbox_helper()
 }
 
 const STATIC_GIT_CONFIG: &[(&str, &str)] = &[
@@ -1604,18 +1607,6 @@ fn inspection_base(
     }
 }
 
-fn git_bytes_output(
-    cwd: &Path,
-    sandbox: &GitSandbox,
-    args: &[&OsStr],
-) -> Result<Output, ToolsError> {
-    if sandbox.helper.is_none() {
-        return git_bytes_output_with(cwd, sandbox, &[], args);
-    }
-    let overrides = discover_repo_command_overrides(cwd, sandbox)?;
-    git_bytes_output_with(cwd, sandbox, &overrides, args)
-}
-
 /// Forward the sandbox launcher's slow-launch reports. The managed
 /// spawn captures the helper's stderr, which would otherwise throw the
 /// phase timings away with a successful call.
@@ -1671,9 +1662,12 @@ fn git_output_with(
 fn git_no_index_diff_bytes_output(
     cwd: &Path,
     sandbox: &GitSandbox,
+    overrides: &[String],
     args: &[&OsStr],
 ) -> Result<Vec<u8>, ToolsError> {
-    let output = git_command(cwd, sandbox)?.args(args).output()?;
+    let output = git_command_with(cwd, sandbox, overrides)?
+        .args(args)
+        .output()?;
     surface_sandbox_diagnostics(&output.stderr);
     if !output.status.success() && (output.status.code() != Some(1) || output.stdout.is_empty()) {
         return Err(ToolsError::Git(
@@ -1681,14 +1675,6 @@ fn git_no_index_diff_bytes_output(
         ));
     }
     Ok(output.stdout)
-}
-
-fn git_no_index_diff_output(
-    cwd: &Path,
-    sandbox: &GitSandbox,
-    args: &[&OsStr],
-) -> Result<String, ToolsError> {
-    Ok(String::from_utf8_lossy(&git_no_index_diff_bytes_output(cwd, sandbox, args)?).into_owned())
 }
 
 #[cfg(unix)]
@@ -1740,6 +1726,7 @@ fn run_git_with_stdin(mut command: Command, input: &[u8]) -> Result<Output, Tool
 fn reject_gitlink_changes(
     cwd: &Path,
     sandbox: &GitSandbox,
+    overrides: &[String],
     base: &str,
     name: &str,
 ) -> Result<(), ToolsError> {
@@ -1763,7 +1750,7 @@ fn reject_gitlink_changes(
         // `--raw` reports entry modes without recursing into submodules and
         // without running any external diff or textconv driver, so this probe
         // stays inside the managed git guarantees.
-        let raw = git_bytes_output(cwd, sandbox, &args)?;
+        let raw = git_bytes_output_with(cwd, sandbox, overrides, &args)?;
         for record in raw
             .stdout
             .split(|byte| *byte == 0)
@@ -1792,13 +1779,14 @@ fn reject_gitlink_changes(
 fn reject_filtered_paths(
     cwd: &Path,
     sandbox: &GitSandbox,
+    overrides: &[String],
     paths: &[&OsStr],
     name: &str,
 ) -> Result<(), ToolsError> {
     if paths.is_empty() {
         return Ok(());
     }
-    let mut command = git_command(cwd, sandbox)?;
+    let mut command = git_command_with(cwd, sandbox, overrides)?;
     command.args(["check-attr", "-z", "--stdin", "filter"]);
     let mut input = Vec::new();
     for path in paths {
@@ -2034,14 +2022,15 @@ mod tests {
         let dir = repo();
         let root = dir.path().join("main-repo");
         let manager = WorktreeManager::open(&root).expect("manager");
-        assert!(
-            manager.helper.is_none(),
-            "this test exercises the helper-less fallback"
-        );
+        // Force the helper-less mode: a development or CI build tree may
+        // legitimately contain a helper binary, and this test must exercise
+        // the fallback whether one exists or not.
+        let mut sandbox = manager.sandbox();
+        sandbox.helper = None;
         let marker = dir.path().join("executed.marker");
 
         // The listing shape probes the shared repository configuration once.
-        let shared = manager.discover_overrides().expect("clean probe");
+        let shared = discover_repo_command_overrides(&root, &sandbox).expect("clean probe");
         assert!(
             shared.iter().all(|entry| !entry.starts_with("filter.")),
             "the probe must start from a clean configuration: {shared:?}"
@@ -2063,7 +2052,7 @@ mod tests {
         // A command built from the now-stale shared probe must neutralise the
         // newly gained driver itself: in helper-less mode nothing outside the
         // `-c` overrides contains repository-configured programs.
-        let command = git_command_with(&root, &manager.sandbox(), &shared).expect("command");
+        let command = git_command_with(&root, &sandbox, &shared).expect("command");
         let args: Vec<String> = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
