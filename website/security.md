@@ -32,6 +32,12 @@ sandbox, SSRF checks, plugin capability checks, and automation planning all fail
 closed: a denied resolution or missing capability stops the operation rather than
 falling back to a weaker path.
 
+<figure class="shot">
+  <img class="dark-only" src="/diagrams/tool-call-path-dark.svg" alt="Diagram titled Five steps of every tool call: five steps on the left: write-ahead claim, approval (ask mode), role, mode and plugins, policy and sandbox, and journal outcome; with notes on the right for plan and deny, fail closed, and recovery. Model output is untrusted; what cannot be checked is refused." width="1120" height="760" />
+  <img class="light-only" src="/diagrams/tool-call-path-light.svg" alt="Light-theme diagram titled Five steps of every tool call: five steps on the left: write-ahead claim, approval (ask mode), role, mode and plugins, policy and sandbox, and journal outcome; with notes on the right for plan and deny, fail closed, and recovery. Model output is untrusted; what cannot be checked is refused." width="1120" height="760" />
+  <figcaption>The request is journaled first; user denials stop before dispatch, plan denials come from the dispatcher, sandbox setup failure exits 126 without running the command, and interrupted requests close indeterminate and are never re-executed.</figcaption>
+</figure>
+
 ## Credentials
 
 - Keys come from environment variables (a preset's variable such as

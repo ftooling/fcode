@@ -6,8 +6,8 @@ tagline: "How fcode stores sessions and memory, searches them and lets you inspe
 # Memory
 
 Status: v1.0.10. fcode keeps the append-only **session journal** (the source of
-truth for every turn) and the **CoALA memory** layers on top of it in one SQLite
-database, in WAL mode under the daemon's data directory. A local SQLite
+truth for every turn) and the **CoALA memory** layers on top of it in a local
+SQLite database, in WAL mode under the daemon's data directory. A local SQLite
 **`TelemetryStore`** sits alongside them.
 
 ## The four layers
@@ -117,3 +117,8 @@ Inspector Notes panel. Notes are normalized (120 character single-line title,
 10,000 character body, terminal escapes stripped) and included in Markdown
 transcript exports. CoALA memory layers remain the shared long-term knowledge
 store; notes are scoped to one session.
+
+<figure class="shot">
+  <img src="/demo/card/desktop-notes.webp" alt="fcode desktop inspector showing the Notes pane with saved per-session notes." width="720" height="450" />
+  <figcaption>Desktop Inspector Notes panel with saved per-session notes.</figcaption>
+</figure>

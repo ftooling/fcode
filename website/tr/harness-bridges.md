@@ -45,6 +45,11 @@ Birini daemon MCP kayıt defterine kurun:
 fcode mcp install fcode-filesystem
 ```
 
+<figure class="shot">
+  <img src="/demo/card/desktop-mcp.webp" alt="fcode masaüstü MCP sayfası bağlı araçları, yerel ön ayarları ve stdio sunucularını listeliyor." width="720" height="450" />
+  <figcaption>Yerel ön ayarları ve stdio sunucularını gösteren Masaüstü MCP sayfası; köprü kurulumu ve durumu yalnızca CLI'dadır.</figcaption>
+</figure>
+
 ## Köprü manifesti
 
 ```json

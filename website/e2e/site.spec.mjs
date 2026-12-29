@@ -146,11 +146,24 @@ async function expectNoOverflow(page, label) {
 }
 
 async function brokenImages(page) {
-  return page.evaluate(() =>
-    [...document.images]
-      .map((image) => ({ src: image.src, ok: image.complete && image.naturalWidth > 0 }))
-      .filter((item) => !item.ok),
-  );
+  return page.evaluate(async () => {
+    const visible = [...document.images].filter((image) => {
+      const style = getComputedStyle(image);
+      const rect = image.getBoundingClientRect();
+      return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
+    });
+    const broken = [];
+    for (const image of visible) {
+      let ok = true;
+      try {
+        await image.decode();
+      } catch {
+        ok = false;
+      }
+      if (!ok || !image.complete || image.naturalWidth <= 0) broken.push({ src: image.src, ok: false });
+    }
+    return broken;
+  });
 }
 
 function parseRgb(value) {
