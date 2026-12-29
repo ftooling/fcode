@@ -129,7 +129,13 @@ async fn http_json(
     if let Some(body) = body {
         builder = builder.json(&body);
     }
-    let response = builder.send().await.expect("request");
+    let response = match builder.send().await {
+        Ok(response) => response,
+        Err(error) => panic!(
+            "request failed: {error}\ndaemon log tail:\n{}",
+            daemon_log_tail(60)
+        ),
+    };
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     (status, serde_json::from_str(&text).unwrap_or(Value::Null))
@@ -169,6 +175,25 @@ fn init_repo(repo: &Path) {
     git(repo, &["commit", "-q", "-m", "initial"]);
 }
 
+/// Log file of the daemon whose request failed, so a transport-level
+/// failure carries the daemon-side diagnostics (slow-launch reports
+/// included) into the CI log instead of dying as a bare reqwest error.
+static DAEMON_LOG: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+fn daemon_log_tail(lines: usize) -> String {
+    let path = DAEMON_LOG.lock().expect("log guard").clone();
+    let Some(path) = path else {
+        return "no daemon log registered".to_string();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return format!("{}: unreadable", path.display());
+    };
+    text.lines().rev().take(lines).collect::<Vec<_>>().join(
+        "
+",
+    )
+}
+
 struct DaemonProcess {
     child: Child,
     base: String,
@@ -194,6 +219,7 @@ impl DaemonProcess {
         let port = free_port();
         let base = format!("http://127.0.0.1:{port}");
         let child = spawn_daemon_process(&data_dir, &config_dir, port);
+        *DAEMON_LOG.lock().expect("log guard") = Some(data_dir.join("daemon.err"));
         Self {
             child,
             base,

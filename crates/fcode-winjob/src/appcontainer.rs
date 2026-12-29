@@ -1514,6 +1514,7 @@ mod imp {
     }
 
     pub(super) fn run(request: super::SandboxRequest<'_>) -> io::Result<i32> {
+        let __started = std::time::Instant::now();
         let super::SandboxRequest {
             program,
             args,
@@ -1552,9 +1553,11 @@ mod imp {
 
         let profile_name = profile_name_for_workspace(&workspace);
         let sid = create_or_derive_profile(&profile_name)?;
+        let __t_profile = __started.elapsed();
         ensure_null_device_access(sid.0);
         grant_mount_manager_access(sid.0, &workspace);
         grant_ancestor_traverse(&workspace, sid.0);
+        let __t_traverse = __started.elapsed();
         grant_access(
             &workspace,
             sid.0,
@@ -1562,6 +1565,7 @@ mod imp {
             SUB_CONTAINERS_AND_OBJECTS_INHERIT,
             true,
         )?;
+        let __t_workspace = __started.elapsed();
         grant_access(
             &temp_dir,
             sid.0,
@@ -1569,6 +1573,7 @@ mod imp {
             SUB_CONTAINERS_AND_OBJECTS_INHERIT,
             true,
         )?;
+        let __t_temp = __started.elapsed();
         // Declared before `extra_active_locks`: locals drop in reverse order,
         // so every user lock closes before the first grant guard attempts the
         // exclusive probe that decides whether to revoke.
@@ -1660,6 +1665,7 @@ mod imp {
             }
         }
 
+        let __t_roots = __started.elapsed();
         let program_text = clean_path(&program_path);
         let mut command_line = quote_windows_arg(&program_text);
         for arg in args {
@@ -1815,6 +1821,26 @@ mod imp {
             }
             return Err(error);
         }
+        let __t_spawn = __started.elapsed();
+        // A launch whose pre-execution overhead grew past a second carries
+        // no end-to-end clue about which phase owned it: the child's own
+        // runtime is not ours to attribute. Name the phase, because slow
+        // pre-launch overhead belongs to the machine or its ACLs, not to
+        // the command, and CI runners have shown it once already.
+        if __t_spawn > std::time::Duration::from_secs(1) {
+            eprintln!(
+                "fcode-winjob: slow sandbox launch for {program_text}: total {:.1}s \
+                 (profile+sid {:.1}s, traverse+devices {:.1}s, workspace grant {:.1}s, \
+                 temp grant {:.1}s, extra+program+read-only grants {:.1}s, process spawn {:.1}s)",
+                __t_spawn.as_secs_f64(),
+                __t_profile.as_secs_f64(),
+                (__t_traverse - __t_profile).as_secs_f64(),
+                (__t_workspace - __t_traverse).as_secs_f64(),
+                (__t_temp - __t_workspace).as_secs_f64(),
+                (__t_roots - __t_temp).as_secs_f64(),
+                (__t_spawn - __t_roots).as_secs_f64(),
+            );
+        }
         // SAFETY: process handle is valid; INFINITE waits for exit.
         let wait = unsafe { WaitForSingleObject(process_info.hProcess, INFINITE) };
         if wait != WAIT_OBJECT_0 {
@@ -1825,6 +1851,15 @@ mod imp {
                 CloseHandle(process_info.hProcess);
             }
             return Err(error);
+        }
+        let __t_exit = __started.elapsed();
+        if __t_exit - __t_spawn > std::time::Duration::from_secs(3) {
+            eprintln!(
+                "fcode-winjob: slow sandboxed child {program_text} ran {:.1}s \
+                 (launch overhead {:.1}s before it started)",
+                (__t_exit - __t_spawn).as_secs_f64(),
+                __t_spawn.as_secs_f64(),
+            );
         }
         let mut exit_code: u32 = 1;
         // SAFETY: process handle is valid and exited.
