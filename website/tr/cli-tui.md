@@ -22,7 +22,7 @@ Bu sayfada belgelenen CLI yüzeylerinin üç kısa VHS terminal kaydı. GIF'ler 
 
 ## `fcode --help`
 
-v1.0.6 üzerinde `fcode --help` çıktısı birebir:
+v1.0.10 üzerinde `fcode --help` çıktısı birebir:
 
 ```text
 fcode: native coding-agent harness
@@ -193,7 +193,7 @@ Tamamlama menüsünü açmak için <kbd>/</kbd> yazın; <kbd>↑</kbd>/<kbd>↓<
 | `/mcp`, `/mcp config` | canlı oturum MCP sunucuları ve araçları, yerel ön ayarlar ve yapılandırılmış MCP sunucuları; ham MCP yapılandırmasını yazdırır |
 | `/plugins`, `/skills` | uzantı merkezleri (ayrı eklenti listesi ve beceri kaynakları) |
 | `/rename <title>` | etkin oturumu yeniden adlandırır |
-| `/schedule` | zamanlanmış, kapalı başarısız işler |
+| `/schedule` | zamanlanmış, güvenli tarafta kalıp reddeden işler (fail-closed) |
 | `/theme` | tema isteği (terminal paleti belirleyici kalır) |
 | `/mascot` | resmi maskot animasyon modunu açar/kapatır |
 | `/cost` | token kullanımı ve geçen süre |

@@ -5,7 +5,7 @@ tagline: "fcode oturumları ve belleği nasıl saklar, arar ve incelemenize nas�
 
 # Bellek
 
-Durum: v1.0.10. fcode, yalnızca eklemeli **oturum journal'ını** (her tur için doğruluk kaynağı) ve onun üzerine **CoALA bellek** katmanlarını tek bir SQLite veritabanında, daemon'ın veri dizini altında WAL modunda tutar. Yerel bir SQLite **`TelemetryStore`** yapısı da yanlarında durur.
+Durum: v1.0.10. fcode, yalnızca eklemeli **oturum journal'ını** (her tur için doğruluk kaynağı) ve onun üzerine **CoALA bellek** katmanlarını yerel bir SQLite veritabanında, daemon'ın veri dizini altında WAL modunda tutar. Yerel bir SQLite **`TelemetryStore`** yapısı da yanlarında durur.
 
 ## Dört katman
 
@@ -49,7 +49,7 @@ fcode memory inspect 019b3f2c-...
 fcode memory prune --layer working --yes
 ```
 
-Alt komutlar: `remember`, `search`, `list`, `inspect`, `prune`. `prune` varsayılan olarak `working` katmanına yönelir ve `refusing to delete '<layer>' memory without --yes` mesajıyla kapalı biçimde başarısız olur.
+Alt komutlar: `remember`, `search`, `list`, `inspect`, `prune`. `prune` varsayılan olarak `working` katmanına yönelir ve `refusing to delete '<layer>' memory without --yes` mesajıyla çalışmayı reddeder (fail-closed).
 
 ## TUI ve masaüstü
 

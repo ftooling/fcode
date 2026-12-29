@@ -24,12 +24,12 @@ semi-trusted: local user, editor/ACP client, desktop webview
 trusted:      daemon process, journal, built-in allowlist, policy root
 ```
 
-Model, yolları, komutları veya modelleri serbestçe seçmek konusunda **güvenilir değildir**. Her yan etki daemon tarafındaki bir kapıdan geçer. Yol politikası, shell izin listesi ve sandbox, SSRF kontrolleri, eklenti yetenek kontrolleri ve otomasyon planlama hepsi kapalı biçimde başarısız olur: reddedilen bir çözümleme veya eksik bir yetenek, işlemi daha zayıf bir yola düşmek yerine durdurur.
+Model, yolları, komutları veya modelleri serbestçe seçmek konusunda **güvenilir değildir**. Her yan etki daemon tarafındaki bir kapıdan geçer. Yol politikası, shell izin listesi ve sandbox, SSRF kontrolleri, eklenti yetenek kontrolleri ve otomasyon planlama hepsi güvenli tarafta kalıp reddeder (fail-closed): reddedilen bir çözümleme veya eksik bir yetenek, işlemi daha zayıf bir yola düşmek yerine durdurur.
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/tool-call-path-dark-tr.svg" alt="fcode araç çağrısı yolunun diyagramı: solda beş kapı: write-ahead claim, ask modunda onay, dağıtıcı rol, mod ve eklenti denetimleri, politika ve sandbox, günlük sonucu; sağda plan ve ret, kapalı başarısız sandbox kurulumu ve kurtarma için notlar." width="1120" height="760" />
-  <img class="light-only" src="/diagrams/tool-call-path-light-tr.svg" alt="Açık temada fcode araç çağrısı yolunun diyagramı: solda beş kapı: write-ahead claim, ask modunda onay, dağıtıcı rol, mod ve eklenti denetimleri, politika ve sandbox, günlük sonucu; sağda plan ve ret, kapalı başarısız sandbox kurulumu ve kurtarma için notlar." width="1120" height="760" />
-  <figcaption>Önce claim yazılır; kullanıcı retleri dağıtımdan önce durur, plan retlerini dağıtıcı verir, eksik sandbox yardımcıları veya kesilen claim'ler kapalı başarısız olur.</figcaption>
+  <img class="dark-only" src="/diagrams/tool-call-path-dark-tr.svg" alt="Her araç çağrısında olan beş adım diyagramı: solda beş adım: önce kayıt, onay (sorma modu), rol, mod ve eklentiler, kurallar ve sandbox, sonuç günlüğe; sağda plan ve ret, güvenli hata ve çökme sonrası notları. Model çıktısına güvenilmez; kontrol edilemeyen istek reddedilir." width="1120" height="760" />
+  <img class="light-only" src="/diagrams/tool-call-path-light-tr.svg" alt="Açık temada Her araç çağrısında olan beş adım diyagramı: solda beş adım: önce kayıt, onay (sorma modu), rol, mod ve eklentiler, kurallar ve sandbox, sonuç günlüğe; sağda plan ve ret, güvenli hata ve çökme sonrası notları. Model çıktısına güvenilmez; kontrol edilemeyen istek reddedilir." width="1120" height="760" />
+  <figcaption>İstek ilk olarak günlüğe yazılır; kullanıcı retleri gönderimden önce durur, plan retlerini dağıtıcı verir, sandbox kurulamazsa komut çalışmaz (çıkış kodu 126) ve yarım kalan istekler belirsiz sayılıp yeniden çalıştırılmaz.</figcaption>
 </figure>
 
 ## Kimlik bilgileri
@@ -55,7 +55,7 @@ Model, yolları, komutları veya modelleri serbestçe seçmek konusunda **güven
 Eklentiler `crates/fcode-plugin` Cordis bağımlılık enjeksiyonu kapsayıcısı içinde çalışır:
 
 - Her eklenti bir yetenek manifesti bildirir; yalnızca manifestte bildirilen ve host tarafından verilen yetenekler enjekte edilir.
-- Bildirilmemiş veya verilmemiş yetenek erişimi kapalı biçimde başarısız olur.
+- Bildirilmemiş veya verilmemiş yetenek erişimi güvenli tarafta kalıp reddedilir.
 - Eklenti araçları ve kancalar yine de çalışma alanı yol politikasından, shell sınırından, SSRF korumasından, oturum izin modundan ve onay kapısından geçer.
 - Eklenti yapılandırması ve durumu `workspace/.fcode/` dışında yaşar; sağlayıcı anahtarları eklenti bağlamına asla enjekte edilmez ve arındırılmış kalır.
 
@@ -63,16 +63,16 @@ Eklentiler `crates/fcode-plugin` Cordis bağımlılık enjeksiyonu kapsayıcıs�
 
 Doğal dil otomasyon istekleri, herhangi bir şey kaydolmadan önce açık bir iş spesifikasyonuna planlanır:
 
-- Planlayıcı önerilen `cwd` değerini çözer ve gösterir; bu, onaylı bir çalışma alanı kökü içinde mevcut, kanonik bir dizin olmalıdır. Dizin dolaşma, sembolik bağlantı kaçışları ve kanonikleştirme hataları kapalı biçimde başarısız olur.
+- Planlayıcı önerilen `cwd` değerini çözer ve gösterir; bu, onaylı bir çalışma alanı kökü içinde mevcut, kanonik bir dizin olmalıdır. Dizin dolaşma, sembolik bağlantı kaçışları ve kanonikleştirme hataları güvenli tarafta kalıp reddedilir.
 - Bir otomasyonu kaydetmek, güncellemek veya etkinleştirmek açık kullanıcı onayı gerektirir; planlama asla sessizce iş zamanlamaz veya yürütmez.
-- Zamanlanmış çalıştırmalar yine oturum izin modunu ve onay kapısını kullanır ve bozuk zamanlamalar veya bozuk otomasyon dosyaları kapalı biçimde başarısız olur.
+- Zamanlanmış çalıştırmalar yine oturum izin modunu ve onay kapısını kullanır ve bozuk zamanlamalar veya bozuk otomasyon dosyaları güvenli tarafta kalıp reddedilir.
 
 ## Dosya sistemi politikası
 
 Her araç çağrısı kanonik oturum çalışma alanını taşır. Dağıtıcı:
 
 1. o kök için bir `Policy` oluşturur;
-2. mevcut yollar için hedefi `canonicalize` ile çözer: bir ret, çözülmemiş sözcüksel bir yola düşmek yerine kapalı biçimde başarısız olur;
+2. mevcut yollar için hedefi `canonicalize` ile çözer: bir ret, çözülmemiş sözcüksel bir yola düşmek yerine işlemi durdurur;
 3. `..` değerini köke göre sözcüksel olarak normalize eder ve ondan çıkacak herhangi bir dizin dolaşmasını reddeder;
 4. bozuk sembolik bağlantıları ve kök dışındaki sembolik bağlantı hedeflerini reddeder;
 5. işlemi yalnızca yetkilendirmeden sonra gerçekleştirir.
@@ -118,7 +118,7 @@ Her oturum dört moddan birini taşır; bu mod `PermissionRegistry` içinde tutu
   - macOS'ta `/usr/bin/sandbox-exec` üzerinden bir Seatbelt SBPL profili, çalışma alanı, `workspace/.fcode-tmp` ve null/terminal aygıtları dışındaki yazmaları reddeder; SSH/bulut kimlik bilgisi dizinleri ile fcode yapılandırma depolarının okunmasını reddeder ve `allow_network` false olduğunda ağı reddeder;
   - Windows'ta çalışma alanı başına bir AppContainer profili, yalnızca çalışma alanı ve kapsamlı geçici dizin için yazma ACL'leri ile isteğe bağlı `internetClient` yeteneği verir, `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` ile başlatır ve kill-on-close Job Object ile sonlandırır. Kendi profil depolamasına ve `ALL APPLICATION PACKAGES` veren konumlara standart AppContainer erişimi sürer; CI kaçış testi verilen çalışma alanı dışındaki olağan kullanıcı geçici konumlarının reddedildiğini doğrular;
   - eksik yardımcılar veya yerel sandbox kurulum hataları komutu sandbox olmadan çalıştırmadan 126 koduyla çıkar;
-- `FCODE_DENY_SHELL` kapalı biçimde başarısız olur: `0`, `false`, `no`, `off` veya `allow` dışındaki herhangi bir değer shell'i devre dışı bırakır.
+- `FCODE_DENY_SHELL` güvenli tarafta kalıp reddeder: `0`, `false`, `no`, `off` veya `allow` dışındaki herhangi bir değer shell'i devre dışı bırakır.
 
 Zaten başlamış bir işlem için iptal en iyi çaba iledir. Kesilen bir claim `indeterminate` olarak kapatılır ve asla yeniden yürütülmez; eşzamanlı bir dosya sistemi değişikliği yine de tamamlanmış olabilir. Journal, değişikliğin geri alındığını iddia etmek yerine sonucun bilinmediğini söyler.
 
@@ -158,7 +158,7 @@ Salt okunur swarm rolleri `read_file`, `search`, `web_fetch` ve `docs_lookup` ç
 - Masaüstü `add_custom_provider` komutu özel, link-local ve metadata IP literal'lerini (loopback dışında) ve metadata benzeri host adlarını reddeder.
 - MCP OAuth kaynak meta verileri HTTPS, aynı kaynak olmalıdır ve özel/IMDS adresleri engellenir. Uzak MCP sunucuları ilk bağlantıdan önce aynı kaynak ve özel adres doğrulamasından geçer.
 - Daemon HTTP API'si yalnızca loopback `Host` değerlerini kabul eder, açık loopback dışı `Origin` değerlerini ve siteler arası tarayıcı isteklerini reddeder ve `FCODE_API_TOKEN` boşluktan ibaret olmayan bir değer taşıyorsa her bağlamada `Authorization: Bearer <token>` gerektirir. Loopback dışı bağlamalar ayrıca `FCODE_ALLOW_REMOTE_API=1` ve bir token gerektirir. Daemon izin verici bir CORS başlığı göndermez, böylece bir tarayıcı yanıtları okuyamaz.
-- SSRF, dosya sistemi sınırı ve shell politikası hataları hepsi kapalı biçimde başarısız olur; DNS doğrulaması istek adresine sabitlenir ve reddedilen bir kanonikleştirme asla çözülmemiş sözcüksel bir yola düşmez.
+- SSRF, dosya sistemi sınırı ve shell politikası hataları hepsi güvenli tarafta kalıp reddeder; DNS doğrulaması istek adresine sabitlenir ve reddedilen bir kanonikleştirme asla çözülmemiş sözcüksel bir yola düşmez.
 
 ::: warning Artık risk
 Loopback üzerinde HTTP API, `FCODE_API_TOKEN` en az bir görünür karakter içermedikçe token gerektirmez. Loopback `Host` koruması, loopback dışı bağlamalarda normal uzak ana bilgisayar adlarını yine de reddeder; bugün uzak erişim için SSH tüneli kullanın. Tek kullanıcılı bir makinede kullanıcı başına bir daemon çalıştırın ve `8899` portunu bir ağa açmayın.

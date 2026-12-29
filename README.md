@@ -12,7 +12,7 @@
   <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7dd3a8.svg" /></a>
 </p>
 
-fcode is an open source, local-first coding agent written in Rust. Use it in the terminal, as a desktop app, or from your editor; every session stays in one database on your own machine.
+fcode is an open source, local-first coding agent written in Rust. Use it in the terminal, as a desktop app, or from your editor; every session stays in a local database on your own machine.
 
 <p align="center">
   <picture>
@@ -51,13 +51,21 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 
 SignPath Foundation has approved fcode; test-signing CI is active, and production Authenticode signing turns on once the HSM release certificate is issued. Until then releases are unsigned and verified with `SHA256SUMS.txt` (see [SECURITY.md](SECURITY.md)).
 
+## First steps
+
+```bash
+fcode                # interactive TUI in the current workspace
+fcode doctor         # check binaries, data dir, and provider keys
+fcode run "..."      # single-shot headless run
+```
+
 ## What it can do
 
 - **Native Rust, one local database:** one daemon owns the agent loop and append-only SQLite journal for terminal and desktop. Warm startup is 1.27 ms; the idle daemon uses 15.1 MiB.
 - **Safe edits, sandboxed shell:** writes use `LINE#HASH` anchors and fail closed on drift. Allowlisted commands run in Landlock, Seatbelt, or AppContainer with no fallback when a helper is missing.
 - **Providers, zero-config start:** use existing environment keys or local Ollama, LM Studio, llama.cpp, and vLLM servers, or pick from the searchable 330-provider `/connect` catalog with Vertex AI ADC and custom gateways. Unsupported dialects are marked unavailable.
 - **Built-in `/swarm`:** orchestrator, planner, cross-family critic, and git worktree workers run as real sessions with logical file locks and critic veto.
-- **Desktop and TUI:** both use runtime modes, per-session notes, memory, automations, vertical packs, image paste, WSL and SSH shells, EN/TR locales, and 9 themes. Desktop adds multi-window sessions and SHA-256 verified updates; detached turns survive window closes, and Windows ends child process trees.
+- **Desktop and TUI:** both use runtime modes, per-session notes, memory, automations, vertical packs, WSL and SSH shells, EN/TR locales, and 9 themes. Desktop adds multi-window sessions, image paste, and SHA-256 verified updates; detached turns survive window closes, and Windows ends child process trees.
 - **Extensions:** skills, plugins, connectors, and vertical packs add tools and panels without plugin HTML or script.
 
 <p align="center">
@@ -72,7 +80,7 @@ SignPath Foundation has approved fcode; test-signing CI is active, and productio
 v1.0.6 evidence ([run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json)): 1.27 ms warm startup on Ubuntu (30.92 ms on Windows), 4.1 MiB peak RSS, 46,269 `LINE#HASH` edits/s, and 7/7 (100.0%) on Hermes Harness-Bench. Full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 <details>
-<summary>How fcode compares (upstream docs checked 2026-12-23; measured CLI versions from [run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json))</summary>
+<summary>How fcode compares (upstream docs checked 2026-12-23; measured CLI versions from run 51396888809 and results.json)</summary>
 
 | Tool | Runtime | Surfaces | Providers | Edits & Multi-agent | Protocols |
 |---|---|---|---|---|---|
@@ -86,6 +94,8 @@ v1.0.6 evidence ([run 51396888809](https://github.com/ftooling/fcode/actions/run
 | **Zed Agent** | Native Rust | Zed IDE | Zed / BYOK / local | Editor buffer review; editor threads | ACP, MCP |
 | **Gemini CLI** | Node.js / TypeScript | Terminal CLI, ACP | Google Gemini + Vertex AI (ADC/key) | Tool-driven edits / shell | MCP, ACP |
 | **Aider** | Python CLI | Terminal CLI | LiteLLM | Search/replace + auto-commits; architect/editor + repo map | Repo map only (no MCP/ACP) |
+
+Measured CLI versions come from [run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809) and [results.json](benchmarks/results.json).
 
 </details>
 

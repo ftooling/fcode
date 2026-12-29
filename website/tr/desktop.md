@@ -126,7 +126,7 @@ Efor etiketi oturum rotasında `#variant` son eki olarak saklanır (`openai/gpt-
 - **Ham yapılandırmayı aç**: MCP, eklentiler ve sağlayıcı panelleri arkalarındaki tam `mcp.json` / `plugins.json` / `providers.toml` dosyasına bağlantı verir; doğrulanmış uygulama içi düzenleyici, **Open in system editor** ve klasörü açma sunar. Ham dosya doğruluk kaynağıdır; her kayıt onu yeniden doğrular ve geçersiz bir dosya yarı yarıya uygulanmak yerine reddedilir.
 - **Bellek**: ekleme ve silme eylemleriyle aranabilir çalışma alanı anlamsal belleği.
 - **Beceriler, eklentiler, bağlayıcılar**: [Uzantılar](./extensions.md) sayfasında anlatılan uzantı yüzeyleri için keşif ve yönetim; Eklentiler ve Beceriler sekmeleri arasında temiz biçimde ayrılmıştır.
-- **Zamanlamalar**: kapalı başarısız cron işlerini ekleyin, listeleyin, etkinleştirin, devre dışı bırakın, kaldırın.
+- **Zamanlamalar**: güvenli tarafta kalıp reddeden (fail-closed) cron işlerini ekleyin, listeleyin, etkinleştirin, devre dışı bırakın, kaldırın.
 - **Dil**: EN/TR anahtarı. `/language` oturumlar arasında kalıcı olarak değiştirir.
 - **Otomasyon Planlayıcısı**: doğal dildeki hedeflerden rutinler planlayın. TUI veya masaüstünden `/automations` ile açın. Otomasyon rutinlerini oluşturun, listeleyin, çalıştırın, açıp kapatın ve kaldırın.
 - **Telemetri**: `sqlite-vec` (v0.1.9) + FTS5 RRF (`k=60`) içeren yerel SQLite deposu. `FCODE_OTEL_PROMPT_CAPTURE` ile isteğe bağlı OTLP dışa aktarımı. `/usage` oturum başına token tüketimini gösterir.

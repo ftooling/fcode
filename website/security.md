@@ -33,9 +33,9 @@ closed: a denied resolution or missing capability stops the operation rather tha
 falling back to a weaker path.
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/tool-call-path-dark.svg" alt="Diagram of the fcode tool-call path: five gates on the left: write-ahead claim, ask-mode approval, dispatcher role, mode, and plugin checks, policy and sandbox, and journal outcome; with notes on the right for plan and deny, fail-closed sandbox setup, and recovery." width="1120" height="760" />
-  <img class="light-only" src="/diagrams/tool-call-path-light.svg" alt="Light-theme diagram of the fcode tool-call path: five gates on the left: write-ahead claim, ask-mode approval, dispatcher role, mode, and plugin checks, policy and sandbox, and journal outcome; with notes on the right for plan and deny, fail-closed sandbox setup, and recovery." width="1120" height="760" />
-  <figcaption>Claim first; user denials stop before dispatch, plan denials come from the dispatcher, and missing sandbox helpers or interrupted claims fail closed.</figcaption>
+  <img class="dark-only" src="/diagrams/tool-call-path-dark.svg" alt="Diagram titled Five steps of every tool call: five steps on the left: write-ahead claim, approval (ask mode), role, mode and plugins, policy and sandbox, and journal outcome; with notes on the right for plan and deny, fail closed, and recovery. Model output is untrusted; what cannot be checked is refused." width="1120" height="760" />
+  <img class="light-only" src="/diagrams/tool-call-path-light.svg" alt="Light-theme diagram titled Five steps of every tool call: five steps on the left: write-ahead claim, approval (ask mode), role, mode and plugins, policy and sandbox, and journal outcome; with notes on the right for plan and deny, fail closed, and recovery. Model output is untrusted; what cannot be checked is refused." width="1120" height="760" />
+  <figcaption>The request is journaled first; user denials stop before dispatch, plan denials come from the dispatcher, sandbox setup failure exits 126 without running the command, and interrupted requests close indeterminate and are never re-executed.</figcaption>
 </figure>
 
 ## Credentials

@@ -83,7 +83,7 @@ Bunları `~/.config/fcode/secrets.env` konumunda, `600` modunda, yerel ve commit
 
 Ön ayar sağlayıcıları kendi değişkenlerini kullanır (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` ve benzerleri: bkz. [Sağlayıcılar ve Modeller](./providers.md)). Özel sağlayıcılar kendi değişken adlarını `providers.toml` içinde belirtir.
 
-Anahtar eksik olsa bile daemon başlar. O sağlayıcıya yönelik istekler bunun ardından görünür bir `missing credential` hatasıyla kapalı biçimde başarısız olur. Sessiz bir yedek yoktur.
+Anahtar eksik olsa bile daemon başlar. O sağlayıcıya yönelik istekler bunun ardından görünür bir `missing credential` hatasıyla reddedilir (fail-closed). Sessiz bir yedek yoktur.
 
 ## İki adımlı sağlayıcı kurulumu
 
