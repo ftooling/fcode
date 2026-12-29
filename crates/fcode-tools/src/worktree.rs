@@ -2068,6 +2068,10 @@ mod tests {
             !marker.exists(),
             "a driver the repository gained after a shared probe must never execute outside the sandbox"
         );
+        // git enumerates canonical paths, and a macOS tempdir lives behind
+        // the `/var` -> `/private/var` symlink, so the raw temp path is not
+        // what the entry for this repository carries.
+        let root = canonical_worktree_path(&root).expect("canonical root");
         let main = listed
             .iter()
             .find(|entry| entry.path == root)
