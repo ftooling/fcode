@@ -8,6 +8,12 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 - Token-level assistant streaming: OpenAI-compatible and Ollama SSE deltas propagate through `EngineNotification::Delta` into daemon SSE `event: delta` frames, IPC `AssistantDelta` notifications, ACP `AgentMessageChunk` updates, TUI provisional bubbles, and batched Desktop rendering. Non-streaming providers degrade to a single final message without errors or duplicate text on retry. The authoritative journal reply is reconciled against the streamed text: suppression only on an exact match, the missing tail under the same per-message id for a truncated stream, and the whole reply for a divergent one. Cancelled and failed turns journal their streamed partial text before the terminal event, within the journal's event size budget, so every client reloads to what the journal records.
 
+### Fixes & Security Hardening
+
+- **Behaviour change — installed plugins no longer start by themselves:** on earlier releases the daemon started every plugin found in `~/.config/fcode/plugins/` even while `fcode plugins list` showed it as `off`. The CLI and the daemon now obey one shared enabled-state file, and a plugin runs only after you explicitly enable it: run `fcode plugins enable <name>` for each plugin you want started. Plugins installed before this change are off until you run that command; `fcode plugins list` and `GET /api/v1/plugins` say so and name the command.
+- **A repository can no longer enable plugins for you:** a plugin name in the shared enabled-state file enables only the user plugin of that name, never a `<workspace>/.fcode/plugins/` directory that happens to share it. Enabling a workspace plugin records its exact canonical directory and the sha256 of its manifest, so editing the manifest turns the plugin off again, the same directory in another repository stays off, and a workspace plugin never replaces a user plugin of the same name.
+- `fcode plugins list` and the daemon now run the same plugin file validation (existence, containment, symlink, size and UTF-8 checks for `vertical.system_prompt_file`) through the one shared `fcode-plugin` function, so a manifest the daemon refuses is reported broken by the CLI too; `no plugins installed` is no longer printed when only broken plugin directories exist.
+
 ## [1.0.10] - 2026-12-28
 
 ### Fixes & Security Hardening

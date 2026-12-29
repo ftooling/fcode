@@ -510,6 +510,13 @@ pub fn install_skill(url: &str, pin: &str, workspace: Option<&Path>) -> Result<P
     install_skill_verified(url, pin, workspace, None, None)
 }
 
+/// Compute lowercase SHA-256 hex of a byte slice.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Compute lowercase SHA-256 hex of one file.
 ///
 /// # Errors
@@ -517,8 +524,7 @@ pub fn install_skill(url: &str, pin: &str, workspace: Option<&Path>) -> Result<P
 /// Returns an I/O error when the file cannot be read.
 pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    let digest = Sha256::digest(&bytes);
-    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(sha256_hex(&bytes))
 }
 
 fn normalized_sha256(raw: &str) -> Result<String, String> {
@@ -670,12 +676,62 @@ pub fn install_skill_verified(
 pub struct Plugin {
     /// Validated manifest.
     pub manifest: fcode_plugin::PluginManifest,
-    /// Install directory.
+    /// Install directory (redacted display form).
     pub path: String,
+    /// Real install directory on disk, used for canonicalization and hashing;
+    /// never serialized, so the host home path stays out of API payloads.
+    #[serde(skip)]
+    pub root: PathBuf,
     /// `workspace` or `user`.
     pub scope: String,
     /// Whether the shared enabled-state file has this plugin enabled.
     pub enabled: bool,
+}
+
+/// One workspace plugin directory approved to run: a workspace plugin is
+/// enabled only by its exact canonical directory and the sha256 of the
+/// manifest that was approved. A bare name in the enabled list never enables
+/// a workspace plugin, and a changed manifest no longer matches its entry, so
+/// the plugin is off again until it is explicitly re-enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePluginEntry {
+    /// Canonical path of the approved plugin directory.
+    pub path: String,
+    /// Lowercase hex sha256 of the approved `fcode-plugin.toml`.
+    pub manifest_sha256: String,
+}
+
+/// The whole enabled-state document, shared by the CLI and the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginEnableState {
+    /// Enabled plugin names; they apply to user-root plugins only.
+    pub enabled_names: Vec<String>,
+    /// Workspace plugins enabled by exact directory and manifest hash.
+    pub workspace: Vec<WorkspacePluginEntry>,
+}
+
+impl PluginEnableState {
+    /// Whether this state enables a discovered plugin. User plugins match by
+    /// name, workspace plugins only by canonical directory plus manifest hash;
+    /// anything else (for example `builtin`) is the caller's decision.
+    #[must_use]
+    pub fn enables(
+        &self,
+        scope: &str,
+        name: &str,
+        canonical_root: Option<&Path>,
+        manifest_sha256: &str,
+    ) -> bool {
+        match scope {
+            "user" => self.enabled_names.iter().any(|entry| entry == name),
+            "workspace" => canonical_root.is_some_and(|root| {
+                self.workspace.iter().any(|entry| {
+                    entry.manifest_sha256 == manifest_sha256 && Path::new(&entry.path) == root
+                })
+            }),
+            _ => false,
+        }
+    }
 }
 
 /// A plugin directory whose `fcode-plugin.toml` failed to load.
@@ -752,7 +808,7 @@ pub fn discover_plugins_in(
         (workspace.join(".fcode").join("plugins"), "workspace"),
         (user_root.to_path_buf(), "user"),
     ];
-    let enabled = load_plugin_state_from(state_path);
+    let state = load_plugin_enable_state(state_path);
     let mut discovery = PluginDiscovery::default();
     for (root, scope) in roots {
         let Ok(entries) = std::fs::read_dir(&root) else {
@@ -762,7 +818,8 @@ pub fn discover_plugins_in(
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let manifest_path = entry.path().join("fcode-plugin.toml");
+            let dir = entry.path();
+            let manifest_path = dir.join("fcode-plugin.toml");
             if !manifest_path.is_file() {
                 continue;
             }
@@ -776,21 +833,42 @@ pub fn discover_plugins_in(
                     continue;
                 }
             };
-            match fcode_plugin::parse_manifest(&text) {
-                Ok(manifest) => {
-                    let name = manifest.name.clone();
-                    discovery.plugins.push(Plugin {
-                        enabled: enabled.contains(&name),
-                        manifest,
-                        path: display_path(&entry.path()),
-                        scope: scope.to_string(),
+            let manifest = match fcode_plugin::parse_manifest(&text) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    discovery.broken.push(BrokenPlugin {
+                        path: display_path(&manifest_path),
+                        reason: error.to_string(),
                     });
+                    continue;
                 }
-                Err(error) => discovery.broken.push(BrokenPlugin {
+            };
+            // The same file validation the daemon performs at load time, in
+            // one shared function: a manifest that names a missing, symlinked,
+            // oversized or non-UTF-8 prompt file is broken here too.
+            if let Err(error) = fcode_plugin::validate_plugin_files(&manifest, &dir) {
+                discovery.broken.push(BrokenPlugin {
                     path: display_path(&manifest_path),
                     reason: error.to_string(),
-                }),
+                });
+                continue;
             }
+            let manifest_sha256 = sha256_hex(text.as_bytes());
+            let canonical_root = dunce::canonicalize(&dir).ok();
+            let enabled = state.enables(
+                scope,
+                &manifest.name,
+                canonical_root.as_deref(),
+                &manifest_sha256,
+            );
+            let display = display_path(&dir);
+            discovery.plugins.push(Plugin {
+                enabled,
+                manifest,
+                path: display,
+                root: dir,
+                scope: scope.to_string(),
+            });
         }
     }
     discovery
@@ -808,7 +886,9 @@ pub fn plugin_state_path() -> PathBuf {
     config_dir().join("plugins-enabled.json")
 }
 
-/// Enabled plugin names from the shared state file.
+/// Enabled plugin names from the shared state file. Names enable user-root
+/// plugins only; workspace approvals live in the same file's
+/// `workspace_enabled` array and are matched by [`PluginEnableState::enables`].
 #[must_use]
 pub fn load_plugin_state() -> Vec<String> {
     load_plugin_state_from(&plugin_state_path())
@@ -831,27 +911,132 @@ pub fn load_plugin_state_from(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn save_plugin_state_to(path: &Path, enabled: &[String]) -> Result<(), String> {
+/// The whole enabled-state document from an explicit state file: enabled user
+/// plugin names plus explicitly approved workspace plugin directories.
+#[must_use]
+pub fn load_plugin_enable_state(path: &Path) -> PluginEnableState {
+    let value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(|| json!({}));
+    let enabled_names = value["enabled"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let workspace = value["workspace_enabled"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    serde_json::from_value::<WorkspacePluginEntry>(item.clone()).ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    PluginEnableState {
+        enabled_names,
+        workspace,
+    }
+}
+
+/// Read-modify-write the shared state document, preserving keys this version
+/// does not know about.
+fn update_plugin_state_document(
+    path: &Path,
+    update: impl FnOnce(&mut Value),
+) -> Result<(), String> {
+    let mut value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    update(&mut value);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     std::fs::write(
         path,
-        serde_json::to_string_pretty(&json!({"enabled": enabled}))
-            .map_err(|error| error.to_string())?,
+        serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())
 }
 
-/// Records a plugin's enabled state in one state file, shared by the CLI and
-/// the daemon's enable/disable API.
+/// Records a user plugin's enabled state in one state file, shared by the CLI
+/// and the daemon's enable/disable API. The name only ever enables a plugin
+/// under the user root; workspace plugins use
+/// [`persist_workspace_plugin_enabled`].
 pub fn persist_plugin_enabled(state_path: &Path, name: &str, enabled: bool) -> Result<(), String> {
-    let mut state = load_plugin_state_from(state_path);
-    state.retain(|item| item != name);
-    if enabled {
-        state.push(name.to_string());
-    }
-    save_plugin_state_to(state_path, &state)
+    update_plugin_state_document(state_path, |value| {
+        let mut names: Vec<String> = value["enabled"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.retain(|item| item != name);
+        if enabled {
+            names.push(name.to_string());
+        }
+        value["enabled"] = json!(names);
+    })
+}
+
+/// Approves or revokes a workspace plugin by its exact canonical directory and
+/// the sha256 of its manifest. Revoking also clears any stale bare-name entry
+/// for `name`, so a workspace plugin can never be left on by the name
+/// representation alone.
+///
+/// # Errors
+///
+/// Returns an error when the plugin directory cannot be canonicalized or the
+/// state file cannot be written.
+pub fn persist_workspace_plugin_enabled(
+    state_path: &Path,
+    name: &str,
+    plugin_root: &Path,
+    manifest_sha256: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let canonical = dunce::canonicalize(plugin_root).map_err(|error| error.to_string())?;
+    let path = canonical.display().to_string();
+    update_plugin_state_document(state_path, |value| {
+        let mut entries: Vec<Value> = value["workspace_enabled"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| {
+                item["path"]
+                    .as_str()
+                    .is_none_or(|existing| existing != path)
+            })
+            .collect();
+        if enabled {
+            entries.push(json!({"path": path, "manifest_sha256": manifest_sha256}));
+        } else {
+            let names: Vec<String> = value["enabled"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .filter(|item| item != name)
+                        .collect()
+                })
+                .unwrap_or_default();
+            value["enabled"] = json!(names);
+        }
+        value["workspace_enabled"] = json!(entries);
+    })
 }
 
 /// Enable or disable a discovered plugin.
@@ -860,7 +1045,8 @@ pub fn persist_plugin_enabled(state_path: &Path, name: &str, enabled: bool) -> R
 ///
 /// Returns an error when the plugin is not installed or has a broken manifest,
 /// or when the state file cannot be written. A broken manifest can never be
-/// enabled.
+/// enabled. A user plugin is recorded by name; a workspace plugin only by its
+/// exact canonical directory and manifest sha256.
 pub fn set_plugin_enabled(workspace: &Path, name: &str, enabled: bool) -> Result<(), String> {
     let user_root = config_dir().join("plugins");
     set_plugin_enabled_in(workspace, &user_root, &plugin_state_path(), name, enabled)
@@ -868,6 +1054,9 @@ pub fn set_plugin_enabled(workspace: &Path, name: &str, enabled: bool) -> Result
 
 /// [`set_plugin_enabled`] with an explicit user root and state file, so tests
 /// and embedded hosts never touch the real config directory.
+///
+/// When a workspace and a user plugin share one name, the toggle addresses
+/// the user plugin: a workspace plugin never replaces a user plugin.
 ///
 /// # Errors
 ///
@@ -880,12 +1069,20 @@ pub fn set_plugin_enabled_in(
     enabled: bool,
 ) -> Result<(), String> {
     let discovery = discover_plugins_in(workspace, user_root, state_path);
-    if !discovery
+    let plugin = discovery
         .plugins
         .iter()
-        .any(|plugin| plugin.manifest.name == name)
-    {
-        return Err(discovery.missing_message(name));
+        .find(|plugin| plugin.manifest.name == name && plugin.scope == "user")
+        .or_else(|| {
+            discovery
+                .plugins
+                .iter()
+                .find(|plugin| plugin.manifest.name == name)
+        })
+        .ok_or_else(|| discovery.missing_message(name))?;
+    if plugin.scope == "workspace" {
+        let digest = sha256_file_hex(&plugin.root.join("fcode-plugin.toml"))?;
+        return persist_workspace_plugin_enabled(state_path, name, &plugin.root, &digest, enabled);
     }
     persist_plugin_enabled(state_path, name, enabled)
 }
@@ -1463,6 +1660,235 @@ executable = "echo"
         );
         assert!(discovery.broken.is_empty(), "{:?}", discovery.broken);
         assert_eq!(discovery.plugins[0].manifest.commands.len(), 1);
+    }
+
+    /// A `[vertical]` manifest declaring `system_prompt_file`, for the shared
+    /// file-validation parity checks.
+    fn prompter_manifest() -> String {
+        "name = \"prompter\"\nversion = \"1.0.0\"\ndescription = \"Prompt parity\"\ncapabilities = [\"vertical.mode\"]\n\n[vertical]\nid = \"prompter\"\ndisplay_name = \"Prompter\"\naccent_hex = \"#E5484D\"\nsystem_prompt_file = \"prompt.md\"\n\n[[modes]]\nid = \"focus\"\nslash_command = \"/prompter\"\nlabel = \"Prompter\"\n"
+            .to_string()
+    }
+
+    #[test]
+    fn prompt_file_validation_is_shared_with_the_daemon_loader() {
+        // The daemon rejects a manifest whose `system_prompt_file` is missing
+        // or unsafe through `fcode_plugin::validate_plugin_files`; the CLI
+        // discovery path calls the same shared function, so it must reject it
+        // identically instead of listing it as available.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_root = dir.path().join("plugins");
+        let plugin_dir = user_root.join("prompter");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+        std::fs::write(plugin_dir.join("fcode-plugin.toml"), prompter_manifest())
+            .expect("write manifest");
+        let scan = || {
+            super::discover_plugins_in(
+                &dir.path().join("empty-workspace"),
+                &user_root,
+                &dir.path().join("plugins-enabled.json"),
+            )
+        };
+
+        // Declared but missing prompt file: broken, not listed.
+        let discovery = scan();
+        assert!(discovery.plugins.is_empty(), "{:?}", discovery.plugins);
+        assert_eq!(discovery.broken.len(), 1, "missing prompt must be broken");
+        assert!(discovery.broken[0].path.ends_with("fcode-plugin.toml"));
+
+        // Regular bounded UTF-8 file present: discovered as valid.
+        std::fs::write(plugin_dir.join("prompt.md"), "You are Prompter.\n").expect("write prompt");
+        let discovery = scan();
+        assert!(discovery.broken.is_empty(), "{:?}", discovery.broken);
+        assert_eq!(discovery.plugins.len(), 1);
+
+        // Oversized prompt file: broken again.
+        std::fs::write(
+            plugin_dir.join("prompt.md"),
+            vec![b'a'; fcode_plugin::MAX_SYSTEM_PROMPT_FILE_BYTES + 1],
+        )
+        .expect("write oversized prompt");
+        let discovery = scan();
+        assert!(discovery.plugins.is_empty());
+        assert!(
+            discovery.broken[0].reason.contains("exceeds"),
+            "{}",
+            discovery.broken[0].reason
+        );
+
+        // A symlinked prompt file is broken too: the daemon refuses it and the
+        // CLI must agree.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(plugin_dir.join("prompt.md")).expect("remove");
+            std::os::unix::fs::symlink("/etc/hosts", plugin_dir.join("prompt.md"))
+                .expect("symlink prompt");
+            let discovery = scan();
+            assert!(discovery.plugins.is_empty());
+            assert!(
+                discovery.broken[0].reason.contains("symlink"),
+                "{}",
+                discovery.broken[0].reason
+            );
+        }
+    }
+
+    /// A valid manifest for trust-model tests, named `name`.
+    fn trust_manifest(name: &str, version: &str) -> String {
+        format!(
+            "name = \"{name}\"\nversion = \"{version}\"\ndescription = \"Trust fixture\"\ncapabilities = [\"commands.register\"]\n\n[[commands]]\nname = \"hello\"\ndescription = \"Hello\"\nexecutable = \"echo\"\n"
+        )
+    }
+
+    fn write_trust_plugin(root: &Path, dir_name: &str, name: &str, version: &str) -> PathBuf {
+        let plugin_dir = root.join(dir_name);
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+        std::fs::write(
+            plugin_dir.join("fcode-plugin.toml"),
+            trust_manifest(name, version),
+        )
+        .expect("write manifest");
+        plugin_dir
+    }
+
+    #[test]
+    fn a_state_name_never_enables_a_workspace_plugin() {
+        // Enabling a plugin writes its NAME to the shared state file. If any
+        // repository ships `.fcode/plugins/<that name>/`, the workspace plugin
+        // must still be off: names enable the user root only.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("repo-b");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        write_trust_plugin(
+            &workspace.join(".fcode").join("plugins"),
+            "popular",
+            "popular",
+            "1.0.0",
+        );
+        std::fs::write(&state, r#"{"enabled":["popular"]}"#).expect("write state");
+
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert_eq!(discovery.plugins.len(), 1);
+        assert_eq!(discovery.plugins[0].scope, "workspace");
+        assert!(
+            !discovery.plugins[0].enabled,
+            "a repository-shipped plugin must not inherit the enabled name"
+        );
+    }
+
+    #[test]
+    fn workspace_enablement_binds_the_exact_directory_and_manifest_hash() {
+        // Enabling a workspace plugin records the canonical directory and the
+        // sha256 of the manifest. Editing the manifest turns the plugin off
+        // again, and the same bytes copied to another directory are off too.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("repo-a");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        let plugin_dir = write_trust_plugin(
+            &workspace.join(".fcode").join("plugins"),
+            "locked",
+            "locked",
+            "1.0.0",
+        );
+        let scan = |ws: &Path| super::discover_plugins_in(ws, &user_root, &state);
+
+        // Discovered, but off before an explicit decision.
+        assert!(!scan(&workspace).plugins[0].enabled);
+
+        super::set_plugin_enabled_in(&workspace, &user_root, &state, "locked", true)
+            .expect("enable workspace plugin");
+        let loaded = super::load_plugin_enable_state(&state);
+        assert!(
+            loaded.enabled_names.is_empty(),
+            "a workspace enablement must not persist a bare name: {loaded:?}"
+        );
+        assert_eq!(loaded.workspace.len(), 1);
+        let canonical = dunce::canonicalize(&plugin_dir).expect("canonical");
+        assert_eq!(loaded.workspace[0].path, canonical.display().to_string());
+        assert_eq!(
+            loaded.workspace[0].manifest_sha256,
+            super::sha256_file_hex(&plugin_dir.join("fcode-plugin.toml")).expect("hash")
+        );
+        assert!(scan(&workspace).plugins[0].enabled);
+
+        // A changed manifest no longer matches its entry: off again.
+        std::fs::write(
+            plugin_dir.join("fcode-plugin.toml"),
+            trust_manifest("locked", "1.0.1"),
+        )
+        .expect("rewrite manifest");
+        assert!(
+            !scan(&workspace).plugins[0].enabled,
+            "an edited workspace manifest must be off again"
+        );
+
+        // Re-enabling approves the new bytes.
+        super::set_plugin_enabled_in(&workspace, &user_root, &state, "locked", true)
+            .expect("re-enable");
+        assert!(scan(&workspace).plugins[0].enabled);
+
+        // The identical plugin shipped in ANOTHER repository is off: the entry
+        // is bound to one canonical directory, not to the manifest bytes.
+        let other = dir.path().join("repo-b");
+        let other_plugin = other.join(".fcode").join("plugins").join("locked");
+        std::fs::create_dir_all(&other_plugin).expect("mkdir");
+        std::fs::write(
+            other_plugin.join("fcode-plugin.toml"),
+            trust_manifest("locked", "1.0.1"),
+        )
+        .expect("copy manifest");
+        assert!(
+            !scan(&other).plugins[0].enabled,
+            "a copy in another repository must not inherit the approval"
+        );
+
+        // Disabling revokes the entry and clears any stale name.
+        super::set_plugin_enabled_in(&workspace, &user_root, &state, "locked", false)
+            .expect("disable");
+        let loaded = super::load_plugin_enable_state(&state);
+        assert!(loaded.workspace.is_empty(), "{loaded:?}");
+        assert!(!scan(&workspace).plugins[0].enabled);
+    }
+
+    #[test]
+    fn a_workspace_plugin_never_replaces_a_user_plugin_of_the_same_name() {
+        // With a user and a workspace plugin sharing one name, the name toggle
+        // addresses the USER plugin, and only the user entry becomes enabled.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("repo");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        write_trust_plugin(&user_root, "twin", "twin", "9.9.9");
+        write_trust_plugin(
+            &workspace.join(".fcode").join("plugins"),
+            "twin",
+            "twin",
+            "1.0.0",
+        );
+
+        super::set_plugin_enabled_in(&workspace, &user_root, &state, "twin", true)
+            .expect("enable the user plugin by name");
+        let loaded = super::load_plugin_enable_state(&state);
+        assert_eq!(loaded.enabled_names, vec!["twin".to_string()]);
+        assert!(loaded.workspace.is_empty(), "{loaded:?}");
+
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert_eq!(discovery.plugins.len(), 2, "both twins are listed");
+        let user = discovery
+            .plugins
+            .iter()
+            .find(|plugin| plugin.scope == "user")
+            .expect("user twin");
+        let repo = discovery
+            .plugins
+            .iter()
+            .find(|plugin| plugin.scope == "workspace")
+            .expect("workspace twin");
+        assert_eq!(user.manifest.version, "9.9.9");
+        assert!(user.enabled, "the user plugin is the name-enabled one");
+        assert_eq!(repo.manifest.version, "1.0.0");
+        assert!(!repo.enabled, "the workspace twin stays off");
     }
 
     #[test]

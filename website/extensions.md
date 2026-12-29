@@ -103,6 +103,9 @@ agree about what is installed and what is broken.
 - manifest is capped at 256 KiB, and each manifest declares bounded numbers of
   commands, tools, middlewares, triggers, bridges, modes and panels
 - `version` follows semver
+- files a manifest references (`vertical.system_prompt_file`) must exist, stay
+  inside the plugin directory, not be a symlink, fit the size cap and be
+  UTF-8 — checked by the same shared function in the CLI and the daemon
 
 A manifest that fails validation is never skipped silently: `fcode plugins
 list` prints it with its path and reason, `fcode plugins enable` refuses it,
@@ -118,8 +121,16 @@ and the daemon logs the same path and reason.
 Enabled state lives in `~/.config/fcode/plugins-enabled.json`: one file that
 both `fcode plugins enable|disable` and the daemon's enable/disable API write,
 and both the CLI listing and `GET /api/v1/plugins` read. A plugin that is
-discovered but not enabled is listed as `off`. The empty state hint is
-`no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml`. The desktop
+discovered but not enabled is listed as `off` and never runs until you enable
+it with `fcode plugins enable <name>`; both list surfaces name that command
+while a plugin is off. A plugin name in the file enables the **user** plugin
+of that name only: a workspace plugin is never trusted because a repository
+ships a directory with an enabled name. Enabling a workspace plugin records
+its exact canonical directory and the sha256 of its manifest, so editing the
+manifest turns it off again, and a workspace plugin never replaces a user
+plugin of the same name. The empty state hint is
+`no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml`; it is not
+printed when broken plugin directories exist. The desktop
 Plugins tab lists each plugin with its version, scope, enabled state and
 declared permissions (`process`, `files`, `network`), and offers raw config and
 global/workspace folder actions without mixing built-in skills into the list.

@@ -99,7 +99,10 @@ must match `[a-z0-9_-]` and fit in 1..=48 bytes, capabilities must be one of
 `middleware.tool`, `ui.settings`, `ui.panels`, `vertical.mode`,
 `automation.trigger` or `mcp.bridge`, command names must match `[a-zA-Z0-9_-]`,
 and executables must be bare program names: a path separator or `..` is
-rejected. A manifest that fails validation is listed by `fcode plugins list`
+rejected. Files a manifest references (`vertical.system_prompt_file`: must
+exist, stay inside the plugin directory, not be a symlink, fit the size cap
+and be UTF-8) are validated by the same shared function in both surfaces. A
+manifest that fails validation is listed by `fcode plugins list`
 with its path and reason and can never be enabled.
 
 ```bash
@@ -115,7 +118,14 @@ fcode plugins install https://github.com/example/fcode-plugin \
 
 Enabled state lives in `~/.config/fcode/plugins-enabled.json` (third-party
 plugins) and `plugins.json` (built-ins). A plugin that is discovered but not
-enabled is listed as `off`. The empty-state hint is
+enabled is listed as `off` and never runs until you enable it with
+`fcode plugins enable <name>`. A plugin name in that file enables the
+**user** plugin of that name only: a workspace plugin under
+`<workspace>/.fcode/plugins/` is never trusted because a repository ships a
+directory with an enabled name. Enabling a workspace plugin records its exact
+canonical directory and the sha256 of its manifest, so editing the manifest
+turns the plugin off again, and a workspace plugin never replaces a user
+plugin of the same name. The empty-state hint is
 `no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml`.
 
 ### Examples

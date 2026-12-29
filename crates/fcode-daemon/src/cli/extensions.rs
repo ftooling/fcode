@@ -75,6 +75,37 @@ pub(super) fn cmd_skills(mut args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Render the `fcode plugins list` output for one discovery run: every valid
+/// plugin, every broken manifest, and, when something is installed but off,
+/// the command that starts it.
+fn plugin_list_lines(discovery: &extensions::PluginDiscovery) -> Vec<String> {
+    let mut lines = Vec::new();
+    if discovery.plugins.is_empty() && discovery.broken.is_empty() {
+        lines.push("no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml".to_string());
+    }
+    for plugin in &discovery.plugins {
+        lines.push(format!(
+            "{}  {:<9}  {:<3}  {}  {}",
+            plugin.manifest.name,
+            plugin.scope,
+            if plugin.enabled { "on" } else { "off" },
+            plugin.manifest.version,
+            plugin.manifest.description
+        ));
+    }
+    for broken in &discovery.broken {
+        let reason = broken.reason.replace('\n', " ");
+        lines.push(format!("broken  {}  {}", broken.path, reason.trim()));
+    }
+    if discovery.plugins.iter().any(|plugin| !plugin.enabled) {
+        lines.push(
+            "off  a plugin listed as off never runs until `fcode plugins enable <name>`"
+                .to_string(),
+        );
+    }
+    lines
+}
+
 pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
     let command = args.first().cloned().unwrap_or_else(|| "list".to_string());
     if !args.is_empty() {
@@ -95,23 +126,8 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
                     .map_err(|error| error.to_string())?
                 );
             } else {
-                if discovery.plugins.is_empty() {
-                    println!("no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml");
-                } else {
-                    for plugin in discovery.plugins {
-                        println!(
-                            "{}  {:<9}  {:<3}  {}  {}",
-                            plugin.manifest.name,
-                            plugin.scope,
-                            if plugin.enabled { "on" } else { "off" },
-                            plugin.manifest.version,
-                            plugin.manifest.description
-                        );
-                    }
-                }
-                for broken in discovery.broken {
-                    let reason = broken.reason.replace('\n', " ");
-                    println!("broken  {}  {}", broken.path, reason.trim());
+                for line in plugin_list_lines(&discovery) {
+                    println!("{line}");
                 }
             }
         }
@@ -178,6 +194,10 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
             let root = fcode_provider::config_store::config_dir().join("plugins");
             let path = fcode_plugin::scaffold_plugin(&root, &name, &template)
                 .map_err(|e| e.to_string())?;
+            // The daemon's create API enables at once and `docs/PLUGIN_SDK.md`
+            // documents the scaffold as loading immediately, so the CLI writes
+            // the same user-name entry to the shared enabled-state file.
+            extensions::persist_plugin_enabled(&extensions::plugin_state_path(), &name, true)?;
             println!("scaffolded plugin `{name}` at {}", path.display());
         }
         "reload" => {
@@ -736,5 +756,82 @@ fn plugin_panel_demo(kind: &str) -> Result<Value, String> {
         other => Err(format!(
             "unknown panel demo kind `{other}`; use status_ledger, key_value, table, log_stream, or action_bar"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed(name: &str, enabled: bool) -> extensions::Plugin {
+        extensions::Plugin {
+            manifest: fcode_plugin::parse_manifest(&format!(
+                "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"List fixture\"\ncapabilities = [\"commands.register\"]\n\n[[commands]]\nname = \"hello\"\ndescription = \"Hello\"\nexecutable = \"echo\"\n"
+            ))
+            .expect("manifest"),
+            path: format!("/plugins/{name}"),
+            root: PathBuf::from(format!("/plugins/{name}")),
+            scope: "user".to_string(),
+            enabled,
+        }
+    }
+
+    #[test]
+    fn only_broken_plugins_is_not_reported_as_none_installed() {
+        let discovery = extensions::PluginDiscovery {
+            plugins: Vec::new(),
+            broken: vec![extensions::BrokenPlugin {
+                path: "/plugins/ghost/fcode-plugin.toml".to_string(),
+                reason: "invalid TOML".to_string(),
+            }],
+        };
+        let lines = plugin_list_lines(&discovery);
+        assert!(
+            lines.iter().any(|line| line.starts_with("broken ")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("no plugins installed")),
+            "a directory full of broken manifests must not say none are installed: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn empty_state_still_prints_the_hint_and_off_plugins_show_the_command() {
+        let lines = plugin_list_lines(&extensions::PluginDiscovery::default());
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("no plugins installed"), "{lines:?}");
+
+        let discovery = extensions::PluginDiscovery {
+            plugins: vec![listed("quiet", false), listed("loud", true)],
+            broken: Vec::new(),
+        };
+        let lines = plugin_list_lines(&discovery);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("quiet") && line.contains("off"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("loud") && line.contains("on"))
+        );
+        assert!(
+            lines
+                .last()
+                .is_some_and(|line| line.contains("fcode plugins enable <name>")),
+            "off plugins must show how to enable them: {lines:?}"
+        );
+
+        // Everything enabled: no hint.
+        let discovery = extensions::PluginDiscovery {
+            plugins: vec![listed("loud", true)],
+            broken: Vec::new(),
+        };
+        let lines = plugin_list_lines(&discovery);
+        assert_eq!(lines.len(), 1, "{lines:?}");
     }
 }
