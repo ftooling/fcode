@@ -1,3 +1,8 @@
+---
+description: "fcode'u kurun, yerel servisi başlatın, bir model sağlayıcısı bağlayın ve ilk doğrulanmış kodlama görevinizi terminal ya da masaüstü uygulamasından çalıştırın."
+tagline: "fcode'u kurun ve ilk doğrulanmış kodlama görevinizi komut satırından çalıştırın."
+---
+
 # Başlangıç (v1.0.10)
 
 fcode, Rust ile yazılmış yerel bir kodlama ajanı düzeneğidir. Journal'ın ve ajan döngüsünün sahibi tek bir daemon'dur; terminal, masaüstü uygulaması ve düzenleyici entegrasyonları bu daemon'un istemcileridir. Bu sayfa v1.0.10 sürümünü kapsar ve sizi bir klondan başlayıp doğrulanmış bir değişikliğe kadar götürür.

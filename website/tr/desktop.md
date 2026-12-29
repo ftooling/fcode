@@ -1,3 +1,8 @@
+---
+description: "fcode masaüstü uygulamasını kullanın: pencere yerleşimi, Composer kısayolları, slash komutları, ayarlar, güncellemeler ve yerel servis günlüğü."
+tagline: "Masaüstü uygulaması: yerleşim, kısayollar, ayarlar ve güncellemeler tek pencerede."
+---
+
 # Masaüstü Uygulaması
 
 `fcode-desktop`, TUI'nin kullandığı aynı loopback daemon üzerinden çalışan TypeScript istemcili bir Tauri v2 uygulamasıdır. Bu sayfa v1.0.6 sürümünü anlatır. Her panel (transkript, diff, swarm grafiği, bellek, zamanlamalar) özel bir kopya değil, daemon durumunun bir yansımasıdır.

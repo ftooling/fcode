@@ -1,3 +1,8 @@
+---
+description: "Beceriler, eklentiler, tek tıkla bağlayıcılar ve yerel ya da uzak MCP sunucularıyla fcode'a yetenek ekleyin; güvenli tutan kuralları görün."
+tagline: "Beceriler, eklentiler, bağlayıcılar ve MCP sunucularıyla yetenek ekleyin."
+---
+
 # Uzantılar: MCP, Eklentiler, Beceriler
 
 Durum: v1.0.10. fcode'un uzantı yüzeyleri küçük ve bildirimseldir: beceriler markdown'dır, eklentiler bir TOML manifesti artı bir komut listesidir, bağlayıcılar MCP kayıt defterine tek tıkla eklenen şablonlardır. Her uzak kurulum 40 karakterlik tam bir commit SHA'sına sabitlenir, böylece değişebilir bir üst kaynak sonraki başlatmada çalışan şeyi değiştiremez.

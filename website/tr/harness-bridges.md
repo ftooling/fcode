@@ -1,3 +1,8 @@
+---
+description: "İsteğe bağlı köprülerin küçük ve sınırlı bir görevi başka bir kodlama ajanına nasıl devrettiğini; dosya, günlük ve onay denetiminin fcode'da kaldığını öğrenin."
+tagline: "İsteğe bağlı köprüler, küçük bir görevi başka bir kodlama ajanına güvenle devreder."
+---
+
 # Düzenek Köprüleri
 
 fcode, başka bir ajanın etrafındaki bir sarmalayıcı değil, yerel bir düzenektir. Bir **düzenek köprüsü**, fcode çalışma alanı kapsamını, journal'ı ve onay sınırını korurken sınırlı bir görevi başka bir kodlama düzeneğine devreden isteğe bağlı bir MCP sunucusudur.

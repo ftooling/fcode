@@ -1,3 +1,8 @@
+---
+description: "Add capabilities to fcode with skills, plugins, one-click connectors and local or remote MCP servers, and see the rules that keep them safe."
+tagline: "Add abilities with skills, plugins, connectors and MCP servers."
+---
+
 # Extensions: MCP, Plugins, Skills
 
 Status: v1.0.10. fcode's extension surfaces are small and declarative: skills are
