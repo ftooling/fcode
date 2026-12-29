@@ -39,6 +39,23 @@ pub const MAX_TOOL_OUTPUT: usize = 32 * 1024;
 /// Maximum shell runtime.
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(180);
 
+#[cfg(test)]
+type TestRemoteCanonicalizeFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CoreError>> + Send>>;
+
+#[cfg(test)]
+type TestRemoteCanonicalizeFn =
+    dyn Fn(String, String) -> TestRemoteCanonicalizeFuture + Send + Sync;
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestRemoteCanonicalizer(Arc<TestRemoteCanonicalizeFn>);
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_REMOTE_CANONICALIZER: TestRemoteCanonicalizer;
+}
+
 /// Real filesystem, search, and shell dispatcher.
 #[derive(Debug, Clone)]
 pub struct WorkspaceDispatcher {
@@ -1686,6 +1703,10 @@ async fn canonicalize_remote_path(env_id: &str, path: &str) -> Result<String, Co
         return Err(CoreError::Workspace(format!(
             "remote path canonicalize `{path}`: remote paths containing a newline or carriage return are not supported"
         )));
+    }
+    #[cfg(test)]
+    if let Ok(canonicalizer) = TEST_REMOTE_CANONICALIZER.try_with(Clone::clone) {
+        return canonicalizer.0(env_id.to_string(), path.to_string()).await;
     }
     let script = format!("cd -P -- {} && pwd -P", environments::shell_quote(path));
     let output = remote_stdout(env_id, Path::new("/"), &script)
@@ -3615,6 +3636,88 @@ mod phase4_tests {
                 || diag_err.to_string().contains("remote")
                 || diag_err.to_string().contains("ssh"),
             "unexpected diagnostics error for pinned remote env: {diag_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn environment_swap_during_remote_validation_stays_on_the_pinned_env() {
+        let environments = Arc::new(EnvironmentRegistry::new());
+        let permissions = Arc::new(PermissionRegistry::new());
+        let session = SessionId::new();
+        environments.bind_session(session, "ssh:env-a");
+        permissions.set(session, PermissionMode::Ask);
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let canonicalizer = TestRemoteCanonicalizer(Arc::new({
+            let environments = Arc::clone(&environments);
+            let calls = Arc::clone(&calls);
+            let swapped = Arc::clone(&swapped);
+            move |env_id: String, path: String| -> TestRemoteCanonicalizeFuture {
+                let environments = Arc::clone(&environments);
+                let calls = Arc::clone(&calls);
+                let swapped = Arc::clone(&swapped);
+                Box::pin(async move {
+                    calls
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push((env_id, path.clone()));
+                    if !swapped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        environments.bind_session(session, DEFAULT_ENVIRONMENT_ID);
+                    }
+                    Ok(path)
+                })
+            }
+        }));
+
+        let dispatcher = WorkspaceDispatcher::new()
+            .with_environments(Arc::clone(&environments))
+            .with_permissions(permissions);
+        let mut request = invocation(
+            Path::new("/srv/app"),
+            session,
+            "run_command",
+            serde_json::json!({"program": "python", "args": ["-c", "print(1)"]}),
+        );
+        request.bound_cwd = Some(PathBuf::from("/srv/app/repo-a"));
+
+        let error = TEST_REMOTE_CANONICALIZER
+            .scope(canonicalizer, dispatcher.dispatch(request))
+            .await
+            .expect_err("a remote validation must keep refusing local approval fallback");
+        match &error {
+            CoreError::ToolPolicyDenied(denial) => {
+                assert_eq!(denial.tool, "run_command");
+                assert!(
+                    denial.hint.contains("remote environment"),
+                    "pinned remote denial lost its remote hint: {denial:?}"
+                );
+                assert!(
+                    !denial.hint.contains("Approve the request"),
+                    "call fell back to the swapped local environment: {denial:?}"
+                );
+            }
+            other => panic!("expected ToolPolicyDenied, got {other:?}"),
+        }
+        assert!(
+            swapped.load(std::sync::atomic::Ordering::SeqCst),
+            "environment swap did not run during validation"
+        );
+        assert_eq!(
+            dispatcher.environment_for(session),
+            DEFAULT_ENVIRONMENT_ID,
+            "session environment must be swapped during validation"
+        );
+        let calls = calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            *calls,
+            vec![
+                ("ssh:env-a".to_string(), "/srv/app".to_string()),
+                ("ssh:env-a".to_string(), "/srv/app/repo-a".to_string()),
+            ],
+            "validation must canonicalize the repository with the pinned environment"
         );
     }
 
