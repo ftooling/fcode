@@ -96,17 +96,40 @@ function applyApprovalEvent(
   return pending;
 }
 
+export interface TraySessionSummary {
+  last_seq?: number;
+}
+
+/** Snapshot envelope as served by the daemon and tolerated by the desktop store. */
+export interface TraySnapshot {
+  summary?: TraySessionSummary | null;
+  session?: (TraySessionSummary & { summary?: TraySessionSummary | null }) | null;
+  events?: TrayEvent[];
+}
+
+/// Mirror of `loadSessionSummary`'s envelope resolution in the desktop store.
+function snapshotSummary(snapshot: TraySnapshot | null | undefined): TraySessionSummary | null {
+  if (!snapshot) return null;
+  return snapshot.summary ?? snapshot.session?.summary ?? snapshot.session ?? null;
+}
+
 /**
  * Replay approval events across the snapshot page and later event pages so a
  * pending request near or past the first page is still found or cleared.
  */
 export async function loadPendingApproval(options: {
+  snapshot?: TraySnapshot | null;
   initialEvents?: TrayEvent[];
   lastSeq?: number;
   fetchPage?: (afterSeq: number, limit: number) => Promise<TrayEvent[]>;
   fallbackSummary: string;
 }): Promise<PendingApproval | null> {
-  const { initialEvents = [], lastSeq = 0, fetchPage, fallbackSummary } = options;
+  const { snapshot = null, fetchPage, fallbackSummary } = options;
+  const initialEvents =
+    options.initialEvents ?? (Array.isArray(snapshot?.events) ? snapshot.events : []);
+  const summary = snapshotSummary(snapshot);
+  const summarySeq = Number(summary?.last_seq ?? Number.NaN);
+  const lastSeq = options.lastSeq ?? (Number.isFinite(summarySeq) ? summarySeq : 0);
   let pending: PendingApproval | null = null;
   let cursor = 0;
   const apply = (events: TrayEvent[]) => {

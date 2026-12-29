@@ -235,6 +235,48 @@ test("popover approval replay pages beyond the snapshot's first event page", asy
   assert.ok(mainTs.includes("/events?after_seq="));
 });
 
+test("popover approval replay reads the summary from every snapshot envelope", async () => {
+  const popover = loadTsModule("src/lib/tray-popover.ts");
+  const approvalEvent = {
+    seq: 101,
+    kind: {
+      type: "approval_requested",
+      data: { approval_id: "approval-101", summary: "run command" },
+    },
+  };
+  const fetchPage = async () => [approvalEvent];
+
+  const daemon = await popover.loadPendingApproval({
+    snapshot: {
+      summary: { last_seq: 101 },
+      events: [{ seq: 1, kind: { type: "user_message", data: {} } }],
+    },
+    fetchPage,
+    fallbackSummary: "tool call",
+  });
+  assert.deepEqual(daemon, { approvalId: "approval-101", summary: "run command" });
+
+  const wrapped = await popover.loadPendingApproval({
+    snapshot: {
+      session: { summary: { last_seq: 101 } },
+      events: [{ seq: 1, kind: { type: "user_message", data: {} } }],
+    },
+    fetchPage,
+    fallbackSummary: "tool call",
+  });
+  assert.deepEqual(wrapped, { approvalId: "approval-101", summary: "run command" });
+
+  const summaryOnly = await popover.loadPendingApproval({
+    snapshot: {
+      session: { last_seq: 101 },
+      events: [{ seq: 1, kind: { type: "user_message", data: {} } }],
+    },
+    fetchPage,
+    fallbackSummary: "tool call",
+  });
+  assert.deepEqual(summaryOnly, { approvalId: "approval-101", summary: "run command" });
+});
+
 test("hidden idle ticks observe completion before skipping API polling", () => {
   const activity = loadTsModule("src/lib/tray-activity.ts");
   const tracker = new activity.TrayActivityTracker();

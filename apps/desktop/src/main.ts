@@ -66,6 +66,7 @@ import {
   type PendingApproval,
   type PopoverSession,
   type PopoverSessionStatus,
+  type TraySnapshot,
 } from "./lib/tray-popover";
 import {
   applyUpdate,
@@ -178,13 +179,9 @@ function popoverButton(label: string, primary: boolean): HTMLButtonElement {
 
 async function fetchPendingApproval(sessionId: string): Promise<PendingApproval | null> {
   try {
-    const snapshot = await apiGet<{
-      summary?: { last_seq?: number };
-      events?: Array<{ seq?: number; kind?: { type?: string; data?: Record<string, unknown> } }>;
-    }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
+    const snapshot = await apiGet<TraySnapshot>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
     return await loadPendingApproval({
-      initialEvents: snapshot.events ?? [],
-      lastSeq: Number(snapshot.summary?.last_seq ?? 0),
+      snapshot,
       fallbackSummary: t("approval.toolCallFallback"),
       fetchPage: async (afterSeq, limit) => {
         const page = await apiGet<{
