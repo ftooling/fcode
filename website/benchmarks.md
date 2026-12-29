@@ -1,3 +1,8 @@
+---
+description: "Review measured startup time, memory use, binary size and coding agent benchmark results, plus the test machine, method and caveats behind every number."
+tagline: "Measured startup time, memory use, binary size and coding agent benchmark results."
+---
+
 # Benchmarks
 
 Every number on this page was measured in one CI job, from a release build of

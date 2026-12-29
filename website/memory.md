@@ -1,3 +1,8 @@
+---
+description: "Learn how fcode keeps every session in a local database log, builds searchable memory on top and lets you inspect it from the CLI or app."
+tagline: "How fcode stores sessions and memory, searches them and lets you inspect them."
+---
+
 # Memory
 
 Status: v1.0.10. fcode keeps the append-only **session journal** (the source of

@@ -1,3 +1,8 @@
+---
+description: "Connect a model provider, store its key and choose which models fcode may use. Every route is explicit, with no silent fallback."
+tagline: "Connect model providers, manage keys and set explicit model lists."
+---
+
 # Providers & Models
 
 Status: v1.0.10. Model routing in fcode stays explicit, and two rules hold

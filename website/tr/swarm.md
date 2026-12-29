@@ -1,3 +1,8 @@
+---
+description: "fcode'un büyük görevleri planlayıcı, denetçi ve paralel çalışanlara nasıl böldüğünü okuyun. Kilitler bildirilen yolları korur, diğer çakışmalar raporlanır."
+tagline: "/swarm büyük görevleri bir denetçiyle birlikte paralel çalışanlara nasıl böler?"
+---
+
 # Swarm Orkestrasyonu
 
 Durum: v1.0.10. Tek bir ajan döngüsü tek bir iş parçacığını iyi yönetir. Daha büyük görevler ayrıştırma, bağımsız bir eleştirmen ve paralel keşif gerektirir; fcode bunları yerleşik `/swarm` olarak sunar: istem hileleri değil, birinci sınıf motor oturumları.

@@ -1,3 +1,8 @@
+---
+description: "fcode'u güvende tutan sınırları okuyun: açık model listeleri, kısıtlı komut ve dosyalar, ağ denetimi, izinler ve kod imzalama politikası; v1.0.10 imzasız."
+tagline: "İzole komutlar, izinler, izin listeleri ve kod imzalama politikası; v1.0.10 imzasız."
+---
+
 # Güvenlik Modeli
 
 Bu sayfa v1.0.10 kodunda var olan sınırları anlatır: arzu edilen kontrolleri değil. Tam sözleşme [`docs/SECURITY_MODEL.md`](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md) dosyasında yaşar.

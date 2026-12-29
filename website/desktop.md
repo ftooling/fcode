@@ -1,3 +1,8 @@
+---
+description: "Use the fcode desktop app: window layout, message shortcuts, slash commands, settings, updates and the local service log for coding sessions."
+tagline: "The desktop app: layout, shortcuts, settings, updates and logs in one window."
+---
+
 # Desktop App
 
 `fcode-desktop` is a Tauri v2 application with a TypeScript client over the same
