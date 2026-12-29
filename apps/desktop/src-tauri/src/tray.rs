@@ -941,8 +941,8 @@ fn session_status_map(sessions: &[TraySession]) -> SessionStatusMap {
 }
 
 /// Compare one daemon snapshot with the last remembered snapshot. The first
-/// observation only establishes a baseline, so startup, returning from a
-/// visible window and a daemon that comes back never replay old transitions.
+/// observation only establishes a baseline, so startup and a daemon that comes
+/// back never replay old transitions.
 fn background_notices(
     previous: Option<&SessionStatusMap>,
     sessions: &[TraySession],
@@ -975,15 +975,26 @@ struct BackgroundMonitor {
 
 impl BackgroundMonitor {
     /// Forget the previous snapshot so the next snapshot only becomes a new
-    /// baseline. Used while a window is visible and while the daemon is away.
+    /// baseline. Used when the daemon is away.
     fn reset(&mut self) {
         self.statuses = None;
     }
 
-    fn observe(&mut self, sessions: &[TraySession]) -> Vec<(BackgroundNotice, TraySession)> {
+    /// Remember the snapshot and return notices only when `announce` is true.
+    /// A visible window still needs the remembered states so a turn that ends
+    /// just after hiding is reported.
+    fn observe(
+        &mut self,
+        sessions: &[TraySession],
+        announce: bool,
+    ) -> Vec<(BackgroundNotice, TraySession)> {
         let notices = background_notices(self.statuses.as_ref(), sessions);
         self.statuses = Some(session_status_map(sessions));
-        notices
+        if announce {
+            notices
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -1002,18 +1013,14 @@ fn start_background_monitor(app: &AppHandle) {
                 if QUIT_REQUESTED.load(Ordering::SeqCst) {
                     break;
                 }
-                if !is_hidden_from_ordinary_windows(&app) {
-                    monitor.reset();
-                    interval = TRAY_MONITOR_INTERVAL;
-                    continue;
-                }
+                let hidden = is_hidden_from_ordinary_windows(&app);
                 let Some(sessions) = refresh_sessions_capture(&app) else {
                     monitor.reset();
                     interval = (interval * 2).min(TRAY_MONITOR_MAX_BACKOFF);
                     continue;
                 };
                 interval = TRAY_MONITOR_INTERVAL;
-                for (notice, session) in monitor.observe(&sessions) {
+                for (notice, session) in monitor.observe(&sessions, hidden) {
                     let kind = match notice {
                         BackgroundNotice::TurnFinished => "turn_finished",
                         BackgroundNotice::ApprovalRequired => "approval_required",
@@ -1373,6 +1380,7 @@ pub fn notify_locale_changed(app: &AppHandle, locale: &str) {
 /// Install the system tray icon and context menu. Returns `Ok(())` even when
 /// the host environment does not provide a tray watcher so startup never fails.
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    start_background_monitor(app);
     let sessions = SESSIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1451,7 +1459,6 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     locale: TrayLocale::current(),
                 });
             refresh_sessions_in_background(app);
-            start_background_monitor(app);
         }
         Err(error) => {
             TRAY_ACTIVE.store(false, Ordering::SeqCst);
@@ -1638,9 +1645,11 @@ mod tests {
         let done = test_session("run", "Run", TraySessionStatus::Idle);
 
         let mut monitor = BackgroundMonitor::default();
-        assert!(monitor.observe(&[idle.clone(), running.clone()]).is_empty());
+        assert!(monitor
+            .observe(&[idle.clone(), running.clone()], true)
+            .is_empty());
 
-        let notices = monitor.observe(&[idle.clone(), done.clone(), awaiting.clone()]);
+        let notices = monitor.observe(&[idle.clone(), done.clone(), awaiting.clone()], true);
         assert_eq!(notices.len(), 2);
         assert!(notices.iter().any(|(notice, session)| {
             *notice == BackgroundNotice::TurnFinished && session.id == "run"
@@ -1649,18 +1658,40 @@ mod tests {
             *notice == BackgroundNotice::ApprovalRequired && session.id == "ask"
         }));
 
-        assert!(monitor.observe(&[idle.clone(), done.clone(), awaiting.clone()]).is_empty());
-        assert!(monitor.observe(&[idle.clone(), done, awaiting]).is_empty());
+        assert!(monitor
+            .observe(&[idle.clone(), done.clone(), awaiting.clone()], true)
+            .is_empty());
+        assert!(monitor
+            .observe(&[idle.clone(), done, awaiting], true)
+            .is_empty());
 
         let idle_again = test_session("run", "Run", TraySessionStatus::Idle);
         let approval_again = test_session("ask", "Ask", TraySessionStatus::AwaitingApproval);
         let cleared = test_session("ask", "Ask", TraySessionStatus::Idle);
-        assert!(monitor.observe(&[idle.clone(), idle_again, cleared]).is_empty());
-        let reopened = monitor.observe(&[idle.clone(), test_session("run", "Run", TraySessionStatus::Idle), approval_again.clone()]);
+        assert!(monitor
+            .observe(&[idle.clone(), idle_again, cleared], true)
+            .is_empty());
+        let reopened = monitor.observe(
+            &[
+                idle.clone(),
+                test_session("run", "Run", TraySessionStatus::Idle),
+                approval_again.clone(),
+            ],
+            true,
+        );
         assert_eq!(reopened.len(), 1);
         assert_eq!(reopened[0].0, BackgroundNotice::ApprovalRequired);
         assert_eq!(reopened[0].1.id, "ask");
-        assert!(monitor.observe(&[idle, test_session("run", "Run", TraySessionStatus::Idle), approval_again]).is_empty());
+        assert!(monitor
+            .observe(
+                &[
+                    idle,
+                    test_session("run", "Run", TraySessionStatus::Idle),
+                    approval_again,
+                ],
+                true,
+            )
+            .is_empty());
     }
 
     #[test]
@@ -1670,34 +1701,81 @@ mod tests {
         let awaiting = test_session("ask", "Ask", TraySessionStatus::AwaitingApproval);
 
         let mut monitor = BackgroundMonitor::default();
-        assert!(monitor.observe(&[running.clone(), awaiting.clone()]).is_empty());
-        let finished = monitor.observe(&[
-            idle.clone(),
-            test_session("run", "Run", TraySessionStatus::Idle),
-            awaiting.clone(),
-        ]);
+        assert!(monitor
+            .observe(&[running.clone(), awaiting.clone()], true)
+            .is_empty());
+        let finished = monitor.observe(
+            &[
+                idle.clone(),
+                test_session("run", "Run", TraySessionStatus::Idle),
+                awaiting.clone(),
+            ],
+            true,
+        );
         assert_eq!(finished.len(), 1);
         assert_eq!(finished[0].0, BackgroundNotice::TurnFinished);
 
         monitor.reset();
-        assert!(monitor.observe(&[idle.clone(), awaiting.clone()]).is_empty());
-        let next = monitor.observe(&[
-            idle,
-            test_session("ask", "Ask", TraySessionStatus::Idle),
-        ]);
+        assert!(monitor
+            .observe(&[idle.clone(), awaiting.clone()], true)
+            .is_empty());
+        let next = monitor.observe(
+            &[idle, test_session("ask", "Ask", TraySessionStatus::Idle)],
+            true,
+        );
         assert!(next.is_empty());
 
         let mut interval = BackgroundMonitor::default();
-        assert!(interval.observe(std::slice::from_ref(&running)).is_empty());
+        assert!(interval
+            .observe(std::slice::from_ref(&running), true)
+            .is_empty());
         interval.reset();
-        let after_away = interval.observe(&[
-            test_session("run", "Run", TraySessionStatus::Idle),
-        ]);
+        let after_away =
+            interval.observe(&[test_session("run", "Run", TraySessionStatus::Idle)], true);
         assert!(after_away.is_empty());
         assert!(interval
-            .observe(&[test_session("run", "Run", TraySessionStatus::AwaitingApproval)])
+            .observe(
+                &[test_session(
+                    "run",
+                    "Run",
+                    TraySessionStatus::AwaitingApproval
+                )],
+                true,
+            )
             .iter()
             .any(|(notice, _)| *notice == BackgroundNotice::ApprovalRequired));
+    }
+
+    #[test]
+    fn running_while_visible_then_hidden_turn_finish_is_announced_once() {
+        let running = test_session("run", "Run", TraySessionStatus::Running);
+        let idle = test_session("run", "Run", TraySessionStatus::Idle);
+
+        let mut monitor = BackgroundMonitor::default();
+        assert!(monitor
+            .observe(std::slice::from_ref(&running), false)
+            .is_empty());
+        assert!(monitor
+            .observe(std::slice::from_ref(&running), true)
+            .is_empty());
+        let notices = monitor.observe(std::slice::from_ref(&idle), true);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].0, BackgroundNotice::TurnFinished);
+        assert_eq!(notices[0].1.id, "run");
+        assert!(monitor
+            .observe(std::slice::from_ref(&idle), true)
+            .is_empty());
+
+        let mut visible = BackgroundMonitor::default();
+        assert!(visible
+            .observe(std::slice::from_ref(&running), false)
+            .is_empty());
+        assert!(visible
+            .observe(std::slice::from_ref(&idle), false)
+            .is_empty());
+        assert!(visible
+            .observe(std::slice::from_ref(&idle), true)
+            .is_empty());
     }
 
     #[test]

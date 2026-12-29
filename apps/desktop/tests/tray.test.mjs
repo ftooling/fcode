@@ -111,7 +111,7 @@ test("tray menu exposes up to five dynamic sessions with per-session actions", (
   assert.match(trayRs, /Some\(SessionMenuAction::ContinueTui\(id\)\) => \{[\s\S]*?continue_session_in_tui/);
 });
 
-test("Rust tray monitor runs only while no ordinary WebView window is visible", () => {
+test("Rust tray monitor always remembers states and announces only while hidden", () => {
   assert.ok(!trayRs.includes("setInterval"), "tray.rs must not install a JS polling timer");
   assert.ok(trayRs.includes("pub fn refresh_sessions"));
   assert.ok(trayRs.includes("button: MouseButton::Right"));
@@ -119,9 +119,17 @@ test("Rust tray monitor runs only while no ordinary WebView window is visible", 
   assert.ok(trayRs.includes("tray-popover-refresh"));
   assert.ok(trayRs.includes("start_background_monitor"));
   assert.ok(trayRs.includes("BackgroundMonitor"));
-  assert.ok(trayRs.includes("!is_hidden_from_ordinary_windows(&app)"));
+  assert.ok(trayRs.includes("let hidden = is_hidden_from_ordinary_windows(&app);"));
+  assert.ok(trayRs.includes("monitor.observe(&sessions, hidden)"));
   assert.ok(trayRs.includes('filter(|(label, _)| label != POPOVER_LABEL)'));
   assert.ok(!trayRs.includes("There is deliberately no background timer"));
+  const setupBody = trayRs.slice(trayRs.indexOf("pub fn setup(app: &AppHandle)"));
+  const monitorCall = setupBody.indexOf("start_background_monitor(app);");
+  const linuxCheck = setupBody.indexOf("linux_tray_library_available()");
+  assert.ok(
+    monitorCall >= 0 && monitorCall < linuxCheck,
+    "background monitor must start before the Linux tray early return",
+  );
 });
 
 test("tray session fetch failures keep the cache and render an unavailable item", () => {
