@@ -2087,9 +2087,30 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf, ToolsError> {
             // The path exists (possibly as a symlink). A canonicalization
             // failure here is a permission or reparse-point failure; fail
             // closed instead of degrading to an unresolved lexical path.
-            return std::fs::canonicalize(path).map_err(|_| {
+            // The failure is first given a brief chance to clear: on Windows
+            // an anti-malware scan, the search indexer, or a directory that
+            // a sandboxed child just created (and whose parent ACL the
+            // sandbox has just finished adjusting) can hold the final open
+            // denied for a few milliseconds before it succeeds. Retrying the
+            // canonicalization changes nothing about what may pass: only a
+            // path that resolves is ever authorised, and a persistent
+            // failure still fails closed with the last error.
+            return canonicalize_existing(path).map_err(|error| {
+                // Name the state a support engineer would otherwise have to
+                // reproduce to read: the OS error of the final attempt plus
+                // the security descriptors of the path and its parents.
+                let mut targets: Vec<&Path> = Vec::new();
+                let mut cursor = path;
+                for _ in 0..3 {
+                    targets.push(cursor);
+                    match cursor.parent() {
+                        Some(parent) => cursor = parent,
+                        None => break,
+                    }
+                }
+                let report = report_descriptors(&targets);
                 ToolsError::PolicyDenied(format!(
-                    "cannot canonically resolve existing path {}",
+                    "cannot canonically resolve existing path {} (last attempt: {error}; descriptors: {report})",
                     path.display()
                 ))
             });
@@ -2107,6 +2128,74 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf, ToolsError> {
         return Ok(parent.join(name));
     }
     normalize_lexical(path)
+}
+
+/// `std::fs::canonicalize` with a short bounded retry for transient
+/// platform races; see [`resolve_path`]. Every attempt is a real
+/// canonicalization, so a path that only becomes resolvable after the retry
+/// budget is exhausted still reports the error of the final attempt.
+/// The budget (~1.9 s worst case) covers anti-malware "block at first
+/// sight" holds, which on fresh CI runners can stall the first real open of
+/// a newly created directory for seconds; a request that genuinely races
+/// that hold should wait briefly rather than fail.
+fn canonicalize_existing(path: &Path) -> std::io::Result<PathBuf> {
+    canonicalize_existing_with(path.to_path_buf(), std::fs::canonicalize)
+}
+
+/// Security-relevant state of `paths` for denial forensics: on Windows the
+/// owner, DACL protection and ACEs via the winjob summariser; elsewhere the
+/// POSIX mode and ownership. It never changes a decision; it annotates a
+/// failure that already happened.
+fn report_descriptors(paths: &[&Path]) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        fcode_winjob::appcontainer::dacl_report(paths).join(" | ")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        paths
+            .iter()
+            .map(|path| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) => format!(
+                            "{}: mode=0o{:o} uid={} gid={}",
+                            path.display(),
+                            meta.mode(),
+                            meta.uid(),
+                            meta.gid()
+                        ),
+                        Err(error) => format!("{}: metadata failed: {error}", path.display()),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    format!("{}: no descriptor probe", path.display())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+}
+
+fn canonicalize_existing_with(
+    path: PathBuf,
+    mut canonicalize: impl FnMut(PathBuf) -> std::io::Result<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    let mut last = match canonicalize(path.clone()) {
+        Ok(resolved) => return Ok(resolved),
+        Err(error) => error,
+    };
+    for delay_ms in [25u64, 100, 300, 600, 900] {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        last = match canonicalize(path.clone()) {
+            Ok(resolved) => return Ok(resolved),
+            Err(error) => error,
+        };
+    }
+    Err(last)
 }
 
 fn normalize_lexical(path: &Path) -> Result<PathBuf, ToolsError> {
@@ -3867,5 +3956,138 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
         let long = "*".repeat(65_536);
         assert!(glob_match(&long, "some/path", true, true));
         assert!(!glob_match("a*b", "ac", true, false));
+    }
+
+    #[test]
+    fn denial_names_the_os_error_and_the_descriptor_state() {
+        // A persistent denial must say what the machine is actually doing:
+        // the failing OS error and the security state of the path and its
+        // parents, so a CI failure names its cause from the log alone.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dangling = dir.path().join("dangling");
+            std::os::unix::fs::symlink(dir.path().join("absent-target"), &dangling)
+                .expect("symlink");
+            // The link exists (so resolution must not take the lexical path)
+            // yet no canonical form can ever be produced, in any harness.
+            let message = match resolve_path(&dangling) {
+                Err(ToolsError::PolicyDenied(message)) => message,
+                other => panic!("expected a denial, got {other:?}"),
+            };
+            assert!(message.contains("last attempt:"), "{message}");
+            assert!(message.contains("mode="), "{message}");
+        }
+    }
+
+    #[test]
+    fn existing_path_canonicalization_retries_transient_failures_and_keeps_failing_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("present.txt");
+        std::fs::write(&file, "x").expect("file");
+
+        // A failure that clears after two attempts, like the anti-malware
+        // scan or parent-ACL update that can race a freshly created sandbox
+        // directory on Windows, still resolves to the real path.
+        let attempts = AtomicUsize::new(0);
+        let resolved = canonicalize_existing_with(file.to_path_buf(), |_| {
+            match attempts.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Err(std::io::Error::other("transient denial")),
+                _ => std::fs::canonicalize(&file),
+            }
+        })
+        .expect("a transient denial must be retried before failing");
+        assert_eq!(resolved, std::fs::canonicalize(&file).expect("canonical"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // A persistent failure still fails closed, reporting the last
+        // attempt's error; no lexical fallback is ever taken here.
+        let attempts = AtomicUsize::new(0);
+        let error = canonicalize_existing_with(file.to_path_buf(), |_| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            ))
+        })
+        .expect_err("a persistent denial must fail closed");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(attempts.load(Ordering::SeqCst), 6);
+
+        // End to end: a path that exists but can never be canonicalised is
+        // still denied. On Linux the cwd link of another uid's process is
+        // exactly that; the check skips where it does not apply.
+        #[cfg(target_os = "linux")]
+        {
+            let foreign_cwd = std::path::Path::new("/proc/1/cwd");
+            if foreign_cwd.symlink_metadata().is_ok() && std::fs::canonicalize(foreign_cwd).is_err()
+            {
+                assert!(matches!(
+                    resolve_path(foreign_cwd),
+                    Err(ToolsError::PolicyDenied(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn hard_denies_keep_a_managed_worktree_lane_open_and_its_git_file_closed() {
+        use crate::WorktreeManager;
+
+        let parent = tempfile::tempdir().expect("parent");
+        let repo = parent.path().join("main-repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "fcode")
+                .env("GIT_AUTHOR_EMAIL", "fcode@example.test")
+                .env("GIT_COMMITTER_NAME", "fcode")
+                .env("GIT_COMMITTER_EMAIL", "fcode@example.test")
+                .stdin(std::process::Stdio::null())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "seed\n").expect("seed");
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "initial"]);
+
+        let manager = WorktreeManager::open(&repo).expect("manager");
+        let lane = manager.create("lane", "HEAD").expect("managed lane");
+        std::fs::write(lane.path.join("lane.txt"), "lane work\n").expect("lane file");
+
+        // The dispatcher gives a worktree session a policy rooted at the lane
+        // path and authorizes candidates joined onto that root. The shared
+        // base directory is spelled `.fcode-worktrees`, so the `.fcode` hard
+        // deny must not swallow the session by prefix, and lane files stay
+        // readable and writable.
+        let policy = Policy::new(&lane.path).expect("lane policy");
+        policy
+            .authorize_path(lane.path.join("lane.txt"), Access::Read)
+            .expect("lane file readable");
+        policy
+            .authorize_path(lane.path.join("new-file.txt"), Access::Write)
+            .expect("lane file writable");
+        policy
+            .authorize_path(lane.path.join("lane.txt"), Access::Write)
+            .expect("lane file writable for edits");
+
+        // The linked worktree's `.git` file points at the real gitdir, so it
+        // is exactly as protected as a `.git` directory, for reading as well
+        // as writing.
+        for access in [Access::Read, Access::Write] {
+            let error = policy
+                .authorize_path(lane.path.join(".git"), access)
+                .expect_err(".git pointer must stay denied");
+            assert!(
+                matches!(error, ToolsError::PolicyDenied(ref message) if message.contains("protected")),
+                ".git denial must come from the hard deny set, got {error:?}"
+            );
+        }
     }
 }
