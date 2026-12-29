@@ -41,6 +41,9 @@ impl fmt::Display for SandboxKind {
 pub struct SandboxPolicy {
     /// Writable workspace root.
     pub workspace: PathBuf,
+    /// Additional writable roots scoped to one command (for example a managed
+    /// worktree directory outside the repository root).
+    pub extra_writable: Vec<PathBuf>,
     /// Read-only roots (typically language toolchains and system paths).
     pub read_only: Vec<PathBuf>,
     /// Allow outbound/inbound sockets.
@@ -53,6 +56,7 @@ impl SandboxPolicy {
     pub fn workspace(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: workspace.into(),
+            extra_writable: Vec::new(),
             read_only: default_read_only_roots(),
             allow_network: true,
         }
@@ -60,62 +64,9 @@ impl SandboxPolicy {
 }
 
 fn default_read_only_roots() -> Vec<PathBuf> {
-    #[cfg(windows)]
-    let mut roots = Vec::new();
-    #[cfg(not(windows))]
-    let mut roots = [
-        "/bin", "/usr", "/lib", "/lib64", "/etc", "/sys", "/run", "/opt",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .collect::<Vec<_>>();
-    #[cfg(windows)]
-    {
-        for key in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(path) = std::env::var_os(key).map(PathBuf::from)
-                && path.exists()
-            {
-                roots.push(path);
-            }
-        }
-    }
-    // Device nodes and toolchain caches are allowlisted individually. In
-    // particular, /proc is not mounted into the sandbox (it exposes another
-    // process's environment), and the cargo/git config roots are not exposed
-    // wholesale because they can contain registry or URL credentials.
-    for device in [
-        "/dev/urandom",
-        "/dev/random",
-        "/dev/zero",
-        "/dev/full",
-        "/dev/tty",
-    ] {
-        let path = PathBuf::from(device);
-        if path.exists() {
-            roots.push(path);
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-    {
-        for relative in [
-            ".cargo/bin",
-            ".cargo/registry",
-            ".cargo/git/db",
-            ".cargo/git/checkouts",
-            ".rustup",
-            ".rustup/settings.toml",
-            ".rustup/toolchains",
-            ".rustup/update-hashes",
-        ] {
-            let path = home.join(relative);
-            if path.exists() {
-                roots.push(path);
-            }
-        }
-    }
-    roots.into_iter().filter(|path| path.exists()).collect()
+    // The sandbox helper binary must grant the same roots as this library
+    // path, so the defaults live in `fcode-winjob::sandbox_spec` next to it.
+    fcode_winjob::sandbox_spec::default_read_only_roots()
 }
 
 fn sbpl_literal(path: &Path) -> Result<String, ToolsError> {
@@ -167,7 +118,8 @@ fn build_seatbelt_profile(
         ))
     })?;
     let workspace = sbpl_literal(&canonical_workspace)?;
-    let temp = sbpl_literal(&canonical_workspace.join(".fcode-tmp"))?;
+    let temp =
+        sbpl_literal(&canonical_workspace.join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME))?;
     let mut profile = String::from("(version 1)\n(allow default)\n");
     if !policy.allow_network {
         profile.push_str("(deny network*)\n");
@@ -176,6 +128,23 @@ fn build_seatbelt_profile(
     profile.push_str(&format!(
         "(allow file-write* (subpath {workspace}) (subpath {temp})"
     ));
+    for extra in &policy.extra_writable {
+        if !extra.exists() {
+            continue;
+        }
+        let canonical_extra = std::fs::canonicalize(extra).map_err(|error| {
+            ToolsError::Sandbox(format!(
+                "cannot canonicalize writable path {}: {error}",
+                extra.display()
+            ))
+        })?;
+        if canonical_extra == canonical_workspace
+            || canonical_extra.starts_with(&canonical_workspace)
+        {
+            continue;
+        }
+        profile.push_str(&format!(" (subpath {})", sbpl_literal(&canonical_extra)?));
+    }
     for device in [
         "/dev/null",
         "/dev/zero",
@@ -253,11 +222,14 @@ pub fn run_windows_sandboxed(
 ) -> Result<i32, ToolsError> {
     #[cfg(target_os = "windows")]
     {
-        let temp = policy.workspace.join(".fcode-tmp");
+        let temp = policy
+            .workspace
+            .join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
         fcode_winjob::appcontainer::run(fcode_winjob::appcontainer::SandboxRequest {
             program,
             args,
             workspace: &policy.workspace,
+            extra_writable: &policy.extra_writable,
             cwd,
             temp_dir: &temp,
             read_only: &policy.read_only,
@@ -312,44 +284,69 @@ fn apply_landlock(policy: &SandboxPolicy) -> Result<(), ToolsError> {
     };
 
     let abi = ABI::V5;
-    let mut ruleset = Ruleset::default()
+    let fs_ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::from_all(abi))
         .map_err(|error: RulesetError| ToolsError::Sandbox(error.to_string()))?;
-    if !policy.allow_network {
-        ruleset = ruleset
+
+    // Enforce `--no-network` on Linux by additionally handling network access
+    // while adding no network rules: Landlock then denies every TCP connect and
+    // bind that is not explicitly allowed. Network is Landlock ABI 4 and the
+    // filesystem ruleset already hard-requires ABI 5, so any kernel where this
+    // sandbox can run can also restrict TCP. A kernel that cannot fails `create`
+    // and the caller then refuses to run the command unsandboxed. Handling
+    // network access changes the crate's ruleset type, so the shared
+    // create/rules/restrict body is expanded once per branch by a macro rather
+    // than merged into one differently-typed `if/else` value.
+    macro_rules! restrict_with {
+        ($ruleset:expr) => {{
+            let ruleset = $ruleset;
+            let created = ruleset
+                .create()
+                .map_err(|error| ToolsError::SandboxUnavailable(error.to_string()))?;
+            let mut created = created
+                .add_rules(path_beneath_rules(
+                    [&policy.workspace],
+                    AccessFs::from_all(abi),
+                ))
+                .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
+            for extra in &policy.extra_writable {
+                if !extra.exists() {
+                    continue;
+                }
+                created = created
+                    .add_rules(path_beneath_rules([extra], AccessFs::from_all(abi)))
+                    .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
+            }
+            let created = created
+                .add_rules(path_beneath_rules(
+                    policy.read_only.iter(),
+                    AccessFs::from_read(abi),
+                ))
+                .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
+            // Git and many language toolchains open /dev/null read-write. Grant
+            // that one device path explicitly instead of widening all of /dev.
+            let created = if std::path::Path::new("/dev/null").exists() {
+                created
+                    .add_rules(path_beneath_rules(["/dev/null"], AccessFs::from_all(abi)))
+                    .map_err(|error| ToolsError::Sandbox(error.to_string()))?
+            } else {
+                created
+            };
+            created
+                .restrict_self()
+                .map_err(|error| ToolsError::SandboxUnavailable(error.to_string()))?;
+        }};
+    }
+
+    if policy.allow_network {
+        restrict_with!(fs_ruleset);
+    } else {
+        let fs_net_ruleset = fs_ruleset
             .handle_access(AccessNet::from_all(ABI::V4))
             .map_err(|error: RulesetError| ToolsError::Sandbox(error.to_string()))?;
+        restrict_with!(fs_net_ruleset);
     }
-    let created = ruleset
-        .create()
-        .map_err(|error| ToolsError::SandboxUnavailable(error.to_string()))?;
-    let created = created
-        .add_rules(path_beneath_rules(
-            [&policy.workspace],
-            AccessFs::from_all(abi),
-        ))
-        .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
-    let created = created
-        .add_rules(path_beneath_rules(
-            policy.read_only.iter(),
-            AccessFs::from_read(abi),
-        ))
-        .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
-    // Git and many language toolchains open /dev/null read-write. Grant that
-    // one device path explicitly instead of widening all of /dev.
-    if std::path::Path::new("/dev/null").exists() {
-        let created = created
-            .add_rules(path_beneath_rules(["/dev/null"], AccessFs::from_all(abi)))
-            .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
-        created
-            .restrict_self()
-            .map_err(|error| ToolsError::SandboxUnavailable(error.to_string()))?;
-        return Ok(());
-    }
-    created
-        .restrict_self()
-        .map_err(|error| ToolsError::SandboxUnavailable(error.to_string()))?;
     Ok(())
 }
 
@@ -366,6 +363,32 @@ pub fn landlock_supported() -> bool {
             return false;
         };
         ruleset.create().is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Whether a Landlock ruleset that also restricts TCP can be created (without
+/// applying it) on this kernel. Enforcement itself needs no probe: the
+/// `--no-network` ruleset in [`apply`] hard-requires network handling, so a
+/// kernel that cannot restrict TCP fails the ruleset creation and the caller
+/// refuses to run the command unsandboxed. This function answers the same
+/// question ahead of any command, which is what the fail-closed gate test
+/// asserts.
+#[must_use]
+pub fn landlock_network_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use landlock::{
+            ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr,
+        };
+        Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessFs::from_all(ABI::V5))
+            .and_then(|ruleset| ruleset.handle_access(AccessNet::from_all(ABI::V5)))
+            .is_ok_and(|ruleset| ruleset.create().is_ok())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -428,6 +451,23 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_network_is_enforceable_wherever_the_linux_sandbox_applies() {
+        // The managed git sandbox hard-requires Landlock filesystem ABI 5; on
+        // every kernel where it can run, the TCP network restriction (ABI 4,
+        // which covers TCP bind/connect only) must be enforceable too, so
+        // `--no-network` is never silently ignored. If the host has no
+        // Landlock at all, the helper refuses to run the command unsandboxed.
+        if !landlock_supported() {
+            return;
+        }
+        assert!(
+            landlock_network_supported(),
+            "a Landlock filesystem sandbox that applies must also be able to restrict TCP"
+        );
+    }
+
     #[test]
     fn seatbelt_profile_rejects_unsafe_path_quotes() {
         let mut policy = SandboxPolicy::workspace("/tmp/bad\"path");
@@ -448,5 +488,30 @@ mod tests {
             build_seatbelt_profile(&policy, Some(bad_home)),
             Err(ToolsError::Sandbox(_))
         ));
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::SandboxPolicy;
+    use std::path::PathBuf;
+
+    #[test]
+    fn workspace_policy_never_re_grants_the_system_roots() {
+        // Stock Windows already carries the `ALL RESTRICTED APPLICATION
+        // PACKAGES` grants every AppContainer needs on the system roots.
+        // Asking for those trees again makes every sandbox launch rewrite
+        // the inherited ACEs across hundreds of thousands of files, costing
+        // seconds per call; the workspace policy must not include them.
+        let policy = SandboxPolicy::workspace(std::env::temp_dir());
+        for key in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"] {
+            let Some(root) = std::env::var_os(key).map(PathBuf::from) else {
+                continue;
+            };
+            assert!(
+                !policy.read_only.iter().any(|granted| granted == &root),
+                "the sandbox must not re-grant the system root {root:?}"
+            );
+        }
     }
 }

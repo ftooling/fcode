@@ -3,11 +3,12 @@
 
 //! Multi-repo git discovery and WSL/SSH remote environments.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use axum::Router;
@@ -386,13 +387,98 @@ pub fn discover_all_environments() -> Vec<DiscoveredEnvironment> {
     entries
 }
 
+/// Whether a session cwd names an fcode-managed worktree path, either
+/// lexically under `.fcode-worktrees` or through the linked-worktree gitfile
+/// after canonicalization resolved a symlinked worktree root. A path that is
+/// nested below a managed worktree (for example `.fcode-worktrees/lane/src`) is
+/// recognized through its containing worktree root.
+#[must_use]
+pub fn is_managed_worktree_path(path: &Path) -> bool {
+    path.ancestors().any(is_managed_worktree_root)
+}
+
+/// Whether `path` is itself an fcode-managed worktree root (one directory under
+/// `.fcode-worktrees`, or a linked-worktree gitfile that names its own
+/// directory under a `.git/worktrees` directory).
+#[must_use]
+fn is_managed_worktree_root(path: &Path) -> bool {
+    let lexical = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        == Some(".fcode-worktrees")
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(valid_worktree_name);
+    if lexical {
+        return true;
+    }
+    let Ok(gitfile) = fs::read_to_string(path.join(".git")) else {
+        return false;
+    };
+    let Some(gitdir) = gitfile
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+    else {
+        return false;
+    };
+    let raw = Path::new(gitdir.trim());
+    let gitdir = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        path.join(raw)
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !valid_worktree_name(name) {
+        return false;
+    }
+    gitdir.file_name().and_then(|entry| entry.to_str()) == Some(name)
+        && gitdir
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .is_some_and(|entry| entry == "worktrees")
+        && gitdir
+            .parent()
+            .and_then(|parent| parent.parent())
+            .and_then(|parent| parent.file_name())
+            .is_some_and(|entry| entry == ".git")
+}
+
+fn valid_worktree_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Whether a persisted session cwd belongs to a managed worktree.
+#[must_use]
+pub fn session_cwd_is_managed_worktree(cwd: &str) -> bool {
+    let path = Path::new(cwd);
+    if is_managed_worktree_path(path) {
+        return true;
+    }
+    dunce::canonicalize(path).is_ok_and(|resolved| is_managed_worktree_path(&resolved))
+}
+
 /// Active and per-session execution-environment selection shared by the
 /// dispatcher and the HTTP API. The default is `local`; a session binding
-/// overrides the default for one session only.
+/// overrides the default for one session only. Sessions created in a managed
+/// worktree carry a local-only constraint derived from their persisted cwd and
+/// can never be rebound or switched to a remote environment.
 #[derive(Debug)]
 pub struct EnvironmentRegistry {
     active: RwLock<String>,
     sessions: Mutex<BTreeMap<SessionId, String>>,
+    local_only: Mutex<BTreeSet<SessionId>>,
+    /// Fail-closed latch: set when worktree constraints could not be restored at
+    /// startup, so every session is treated as local-only until a clean restore.
+    local_only_all: AtomicBool,
 }
 
 impl Default for EnvironmentRegistry {
@@ -408,6 +494,8 @@ impl EnvironmentRegistry {
         Self {
             active: RwLock::new(DEFAULT_ENVIRONMENT_ID.to_string()),
             sessions: Mutex::new(BTreeMap::new()),
+            local_only: Mutex::new(BTreeSet::new()),
+            local_only_all: AtomicBool::new(false),
         }
     }
 
@@ -429,18 +517,57 @@ impl EnvironmentRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = id.to_string();
     }
 
-    /// Bind one session to an environment id, overriding the default.
+    /// Mark one session as local-only. It stays on `local` even when the
+    /// active environment changes, and non-local bindings are ignored.
+    pub fn restrict_local(&self, session: SessionId) {
+        self.local_only
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session);
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session, DEFAULT_ENVIRONMENT_ID.to_string());
+    }
+
+    /// Mark the registry degraded: every session is treated as local-only. Used
+    /// when worktree constraints could not be restored, so a worktree session is
+    /// never routed to a remote environment because it was not recognised.
+    pub fn restrict_local_all(&self) {
+        self.local_only_all.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether one session is constrained to the local environment.
+    #[must_use]
+    pub fn is_local_only(&self, session: SessionId) -> bool {
+        if self.local_only_all.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.local_only
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&session)
+    }
+
+    /// Bind one session to an environment id, overriding the default. A
+    /// local-only session ignores non-local bindings.
     pub fn bind_session(&self, session: SessionId, id: &str) {
+        if self.is_local_only(session) && id != DEFAULT_ENVIRONMENT_ID {
+            return;
+        }
         self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(session, id.to_string());
     }
 
-    /// Environment in effect for one session: the session binding, else the
-    /// default.
+    /// Environment in effect for one session: `local` for a local-only
+    /// session, else the session binding, else the default.
     #[must_use]
     pub fn for_session(&self, session: SessionId) -> String {
+        if self.is_local_only(session) {
+            return DEFAULT_ENVIRONMENT_ID.to_string();
+        }
         self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -945,7 +1072,21 @@ async fn bind_session_environment(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let session = SessionId::from_str(&id)
         .map_err(|error| bad_request(format!("invalid session id: {error}")))?;
+    let local_only = state.session_is_local_only(session);
+    let requested = body.environment_id.trim();
+    if local_only && requested != DEFAULT_ENVIRONMENT_ID {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "code": "worktree_requires_local",
+                "error": "worktree sessions require the local environment",
+            })),
+        ));
+    }
     let environment = lookup_environment(&body.environment_id).await?;
+    if local_only {
+        state.environments.restrict_local(session);
+    }
     state.environments.bind_session(session, &environment.id);
     Ok(Json(json!({
         "session_id": id,
@@ -1433,6 +1574,44 @@ mod tests {
         assert_eq!(registry.for_session(session), "ssh:web");
         assert_eq!(registry.active(), "wsl:Ubuntu");
         assert_eq!(registry.for_session(SessionId::new()), "wsl:Ubuntu");
+
+        registry.restrict_local(session);
+        registry.bind_session(session, "ssh:web");
+        registry.set_active("ssh:other");
+        assert_eq!(registry.for_session(session), "local");
+        assert!(registry.is_local_only(session));
+    }
+
+    #[test]
+    fn managed_worktree_detection_recognizes_subdirectories() {
+        assert!(is_managed_worktree_path(Path::new(
+            "/repo/.fcode-worktrees/lane"
+        )));
+        assert!(is_managed_worktree_path(Path::new(
+            "/repo/.fcode-worktrees/lane/src"
+        )));
+        assert!(is_managed_worktree_path(Path::new(
+            "/repo/.fcode-worktrees/lane/src/deep/dir"
+        )));
+        assert!(session_cwd_is_managed_worktree(
+            "/repo/.fcode-worktrees/lane/src"
+        ));
+        assert!(!is_managed_worktree_path(Path::new("/home/user/proj/src")));
+        assert!(!is_managed_worktree_path(Path::new("/repo/other/lane/src")));
+    }
+
+    #[test]
+    fn degraded_registry_pins_every_session_local() {
+        let registry = EnvironmentRegistry::new();
+        let session = SessionId::new();
+        registry.set_active("ssh:dev");
+        assert_eq!(registry.for_session(session), "ssh:dev");
+        registry.restrict_local_all();
+        assert!(registry.is_local_only(session));
+        assert_eq!(registry.for_session(session), "local");
+        registry.bind_session(session, "ssh:dev");
+        assert_eq!(registry.for_session(session), "local");
+        assert_eq!(registry.for_session(SessionId::new()), "local");
     }
 
     #[test]

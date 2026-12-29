@@ -65,9 +65,39 @@ pub enum ToolsError {
     /// The worktree name is invalid.
     #[error("invalid worktree name: {0}")]
     InvalidWorktreeName(String),
+    /// A git revision argument is unsafe or malformed.
+    #[error("invalid git revision: {0}")]
+    InvalidRevision(String),
     /// The worktree does not exist.
     #[error("worktree not found: {0}")]
     WorktreeNotFound(String),
+    /// The worktree has uncommitted changes and requires explicit force.
+    #[error(
+        "worktree `{0}` has uncommitted changes: {1}; review, commit, or pass force to discard them"
+    )]
+    WorktreeDirty(String, String),
+    /// The worktree holds gitignored local files that removal would delete.
+    /// Gitignored files are invisible to `git status`, so `git worktree
+    /// remove` without `--force` deletes them silently; an explicit force is
+    /// required instead.
+    #[error(
+        "worktree `{0}` contains gitignored local files: {1}; they are not part of any commit, review them or pass force to discard them"
+    )]
+    WorktreeIgnored(String, String),
+    /// The managed worktree exists but its state cannot be read.
+    #[error("worktree `{0}` is unreadable; pass force to remove it after checking its contents")]
+    WorktreeUnreadable(String),
+    /// A detached worktree `HEAD` is contained in no branch or tag and needs explicit force.
+    #[error(
+        "worktree `{0}` has a detached HEAD at {1} contained in no branch or tag; its commits would become unreachable, save them on a branch first or pass force to remove it anyway"
+    )]
+    WorktreeDetachedUnreachable(String, String),
+    /// A worktree patch needs explicit human approval before it may be applied.
+    #[error("worktree `{0}` patch requires explicit human approval after diff review")]
+    WorktreeApprovalRequired(String),
+    /// The worktree changed after the reviewed patch digest was issued.
+    #[error("worktree `{0}` changed after review; re-review the patch before applying")]
+    WorktreePatchChanged(String),
     /// The operating-system sandbox is unavailable on this host.
     #[error("sandbox unavailable: {0}")]
     SandboxUnavailable(String),

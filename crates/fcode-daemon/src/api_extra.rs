@@ -68,6 +68,7 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .merge(crate::verticals::router())
         .merge(crate::notes_api::router())
         .merge(crate::workspace_lock::router())
+        .merge(crate::worktree_api::router())
         .merge(crate::telemetry_api::router())
         .merge(crate::posthog::router())
         .merge(crate::updater::router())
