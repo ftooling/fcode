@@ -1,0 +1,18 @@
+pkgbase = fcode-bin
+	pkgdesc = Native Rust coding-agent harness with TUI, desktop app, swarm and MCP/ACP
+	pkgver = 1.0.10
+	pkgrel = 1
+	url = https://github.com/ftooling/fcode
+	arch = x86_64
+	arch = aarch64
+	license = AGPL-3.0-or-later
+	depends = glibc
+	depends = gcc-libs
+	provides = fcode
+	conflicts = fcode
+	source_x86_64 = https://github.com/ftooling/fcode/releases/download/v1.0.10/fcode-v1.0.10-x86_64-unknown-linux-gnu.tar.gz
+	sha256sums_x86_64 = 9b10eef9fc437c6323c45eb024d07c3a5b09dfe6558bea16843591f48093f835
+	source_aarch64 = https://github.com/ftooling/fcode/releases/download/v1.0.10/fcode-v1.0.10-aarch64-unknown-linux-gnu.tar.gz
+	sha256sums_aarch64 = 46359d535dfd8e180e4b105dc43ba4d54a3d840d0ae23c086b07887c15fe685e
+
+pkgname = fcode-bin

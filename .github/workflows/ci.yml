@@ -320,6 +320,37 @@ jobs:
           sudo apt-get install -y --no-install-recommends imagemagick librsvg2-bin
           bash scripts/check-brand-assets.sh
 
+  aur:
+    name: AUR package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    container:
+      image: archlinux:base-devel@sha256:b24d40a3edadc14246e3a45f250e92e4f3b64a2ba56d0ba9af91e22e3f5f9dd8
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install namcap
+        run: |
+          pacman -Syu --noconfirm --needed namcap
+          useradd --home-dir /var/lib/builder --create-home builder
+
+      - name: Validate PKGBUILD, build package and run namcap
+        run: |
+          cp -r packaging/aur /var/lib/builder/aur
+          chown -R builder:builder /var/lib/builder/aur
+          su - builder -c 'set -eu
+            cd aur
+            makepkg --printsrcinfo > .SRCINFO.generated
+            diff -u .SRCINFO .SRCINFO.generated
+            makepkg --noconfirm --cleanbuild
+            namcap PKGBUILD
+            namcap fcode-bin-*.pkg.tar.zst'
+
   workflow-hardening:
     name: Workflow hardening
     runs-on: ubuntu-24.04

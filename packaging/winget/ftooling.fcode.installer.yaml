@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.31.0.schema.json
 PackageIdentifier: ftooling.fcode
 PackageVersion: 1.0.10
 InstallerType: nullsoft
@@ -8,12 +9,17 @@ InstallModes:
   - interactive
   - silent
   - silentWithProgress
+InstallerSwitches:
+  Silent: /S
+  SilentWithProgress: /P
 UpgradeBehavior: install
-InstallLocation: "%LOCALAPPDATA%\fcode"
+ReleaseDate: "2026-12-28"
+InstallationMetadata:
+  DefaultInstallLocation: "%LOCALAPPDATA%\\fcode"
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/ftooling/fcode/releases/download/v1.0.10/fcode_1.0.10_x64-setup.exe
-    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+    InstallerSha256: 3622e77fbaff0542d5e0381d466b5b743494608339e3c7d593298d77820619fb
     ProductCode: fcode
 ManifestType: installer
-ManifestVersion: 1.10.0
+ManifestVersion: 1.31.0

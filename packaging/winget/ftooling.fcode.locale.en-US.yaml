@@ -1,15 +1,28 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.31.0.schema.json
 PackageIdentifier: ftooling.fcode
 PackageVersion: 1.0.10
 PackageLocale: en-US
 Publisher: ftooling
 PublisherUrl: https://ftooling.dev
 PublisherSupportUrl: https://github.com/ftooling/fcode/issues
-PackageUrl: https://github.com/ftooling/fcode
-Repository: https://github.com/ftooling/fcode
+Author: Furkan Köykıran
 PackageName: fcode
+PackageUrl: https://github.com/ftooling/fcode
 License: AGPL-3.0-or-later
+LicenseUrl: https://github.com/ftooling/fcode/blob/main/LICENSE
+Copyright: Copyright (C) 2026 Furkan Köykıran
 ShortDescription: Native Rust coding-agent harness
-ManifestType: locale
-ManifestVersion: 1.10.0
+Description: Native Rust coding-agent harness with terminal UI, desktop app, swarm orchestration and MCP/ACP support.
+Moniker: fcode
+Tags:
+  - ai
+  - coding-agent
+  - mcp
+  - acp
+  - rust
+  - tui
+ReleaseNotesUrl: https://github.com/ftooling/fcode/releases/tag/v1.0.10
+ManifestType: defaultLocale
+ManifestVersion: 1.31.0

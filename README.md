@@ -35,6 +35,19 @@ curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 ```
 
+**Homebrew (macOS and Linux)**
+
+```bash
+brew install ftooling/tap/fcode
+```
+
+**Scoop (Windows)**
+
+```powershell
+scoop bucket add ftooling https://github.com/ftooling/scoop-bucket
+scoop install fcode
+```
+
 **Desktop installer**
 
 Windows Desktop installer (`fcode_1.0.7_x64-setup.exe`, bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp` with `SHA256SUMS.txt`) is published under [Releases](https://github.com/ftooling/fcode/releases/tag/v1.0.7).
@@ -45,7 +58,7 @@ Windows Desktop installer (`fcode_1.0.7_x64-setup.exe`, bundling Desktop + `fcod
 cargo install --git https://github.com/ftooling/fcode.git fcode-cli
 ```
 
-Package-manager packaging (Homebrew, Scoop, WinGet, AUR, crates.io) is tracked in [#66](https://github.com/ftooling/fcode/issues/66) and [#67](https://github.com/ftooling/fcode/issues/67).
+Package-manager packaging (WinGet, AUR, crates.io) is tracked in [#66](https://github.com/ftooling/fcode/issues/66) and [#67](https://github.com/ftooling/fcode/issues/67).
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 

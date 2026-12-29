@@ -41,10 +41,12 @@ need_version apps/desktop/src-tauri/tauri.conf.json '"version"[[:space:]]*:[[:sp
 need_version apps/desktop/src-tauri/Cargo.toml 'version = "[0-9][^"]*"' "fcode-desktop Cargo.toml"
 need_version website/package.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "website package.json"
 need_version packaging/scoop/fcode.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "scoop manifest"
-need_version packaging/homebrew/fcode.rb 'version "[0-9][^"]*"' "homebrew formula"
+need_version packaging/homebrew/fcode.rb 'releases/download/v[0-9][^/"]*' "homebrew formula"
 need_version packaging/winget/ftooling.fcode.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget manifest"
 need_version packaging/winget/ftooling.fcode.installer.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget installer"
 need_version packaging/winget/ftooling.fcode.locale.en-US.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget locale"
+need_version packaging/aur/PKGBUILD 'pkgver=[0-9][^[:space:]]*' "AUR PKGBUILD"
+need_version packaging/aur/.SRCINFO 'pkgver = [0-9][^[:space:]]*' "AUR .SRCINFO"
 need_version apps/desktop/src/brand/mascot-sprites.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "mascot sprites"
 
 # Version-coupled build paths must derive from the same field.
