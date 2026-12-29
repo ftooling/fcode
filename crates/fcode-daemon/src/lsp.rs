@@ -309,15 +309,23 @@ enum DiagnosticsError {
 #[derive(Default)]
 struct DocumentVersions {
     entries: VecDeque<(String, i64)>,
+    /// Per-server monotonic version source. A reopened document must never
+    /// receive a version an earlier open already used: the server may still
+    /// publish a late `publishDiagnostics` for that open, and a repeated
+    /// version would let the client attribute it to the reopened document.
+    next: i64,
 }
 
 impl DocumentVersions {
     /// Registers `uri` as the most recently used document. Returns whether it
     /// was already open, the version to send, and a URI that must be closed.
+    /// The version comes from the per-server counter, so it never repeats for
+    /// one server, not even across a close and reopen.
     fn touch(&mut self, uri: &str) -> (bool, i64, Option<String>) {
+        self.next += 1;
+        let version = self.next;
         if let Some(index) = self.entries.iter().position(|(open, _)| open == uri) {
-            let (open, mut version) = self.entries.remove(index).expect("index from position");
-            version += 1;
+            let (open, _) = self.entries.remove(index).expect("index from position");
             self.entries.push_back((open, version));
             return (true, version, None);
         }
@@ -326,8 +334,8 @@ impl DocumentVersions {
         } else {
             None
         };
-        self.entries.push_back((uri.to_string(), 1));
-        (false, 1, evicted)
+        self.entries.push_back((uri.to_string(), version));
+        (false, version, evicted)
     }
 }
 
@@ -874,12 +882,16 @@ impl LspServer {
             {
                 continue;
             }
-            let diagnostics = params
+            let Some(diagnostics) = params
                 .and_then(|params| params.get("diagnostics"))
                 .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let formatted = format_diagnostics(workspace_root, path, &diagnostics);
+            else {
+                // The protocol requires a diagnostics array; `null`, a missing
+                // field, or a non-array proves the server does not follow the
+                // contract, so the file may not be reported as clean.
+                return Err(DiagnosticsError::Failed);
+            };
+            let formatted = format_diagnostics(workspace_root, path, diagnostics);
             if self.dropped.load(Ordering::Acquire) {
                 return Err(DiagnosticsError::Failed);
             }
@@ -1867,6 +1879,62 @@ done
             .expect("mock server starts")
     }
 
+    /// Whether the `run_command` OS sandbox is available on this host. Every
+    /// test that starts a server shares this gate because servers run only
+    /// through the sandbox helper. A Linux host without Landlock must show
+    /// the documented fail-safe no-op instead of a started server; on CI the
+    /// sandbox must exist, so a test may never skip silently there.
+    #[cfg(unix)]
+    fn sandbox_available() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if fcode_tools::landlock_supported() {
+                return true;
+            }
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI on Linux must provide Landlock: the LSP sandbox tests may not skip"
+            );
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
+
+    /// Without the sandbox, `LspServer::start` must refuse to spawn and edits
+    /// must proceed without diagnostics. Used by every gated test on hosts
+    /// that lack the sandbox (which `sandbox_available` guarantees is never
+    /// CI).
+    #[cfg(unix)]
+    async fn assert_no_server_without_sandbox(script: &Path, args: &[String], root: &Path) {
+        let command = ServerCommand {
+            program: script.to_string_lossy().into_owned(),
+            args: args.to_vec(),
+        };
+        assert!(
+            LspServer::start(command, root.to_path_buf(), LspLanguage::Rust)
+                .await
+                .is_none(),
+            "without the command sandbox no server may start"
+        );
+        let manager = LspManager::new().with_command(
+            LspLanguage::Rust,
+            script.to_string_lossy().into_owned(),
+            args.to_vec(),
+        );
+        let probe = root.join("no-sandbox-probe.rs");
+        std::fs::write(&probe, "fn main() {}\n").expect("probe file");
+        assert!(
+            manager
+                .diagnostics_after_edit(root, &probe, allow_all)
+                .await
+                .is_none(),
+            "without the command sandbox the edit must proceed with no diagnostics"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn mock_lsp_injects_diagnostics_and_reaps_process_group() {
@@ -2249,6 +2317,302 @@ done
     }
 
     #[cfg(unix)]
+    const MOCK_LSP_VERSION_SCRIPT: &str = r#"#!/bin/sh
+marker="$1"
+cr=$(printf '\r')
+send_frame() {
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}
+send_diag() {
+  uri="$1"
+  ver="$2"
+  message="$3"
+  body="{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"version\":$ver,\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"message\":\"$message\"}]}}"
+  send_frame "$body"
+}
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%"$cr"}
+  case "$line" in
+    [Cc]ontent-[Ll]ength:*)
+      len=${line#*:}
+      len=$(printf '%s' "$len" | tr -d ' \r')
+      ;;
+    '') continue ;;
+    *) continue ;;
+  esac
+  IFS= read -r blank || exit 0
+  blank=${blank%"$cr"}
+  while [ -n "$blank" ]; do
+    IFS= read -r blank || exit 0
+    blank=${blank%"$cr"}
+  done
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  case "$body" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      send_frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}"
+      ;;
+    *'"method":"textDocument/didOpen"'*)
+      uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+      ver=$(printf '%s' "$body" | sed -n 's/.*"version":\([0-9][0-9]*\).*/\1/p')
+      case "$uri" in
+        *target.rs*)
+          n=$(cat "$marker" 2>/dev/null || printf 0)
+          printf '%s' "$((n + 1))" > "$marker"
+          if [ "$n" -eq 0 ]; then
+            send_diag "$uri" "$ver" "target-fresh"
+            ( sleep 1
+              send_diag "$uri" "$ver" "late-pub" ) &
+          else
+            send_diag "$uri" "$ver" "target-reopened"
+          fi
+          ;;
+        *) send_diag "$uri" "$ver" "ack" ;;
+      esac
+      ;;
+    *) ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    const MOCK_LSP_BADPUB_SCRIPT: &str = r#"#!/bin/sh
+mode="$1"
+cr=$(printf '\r')
+send_frame() {
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%"$cr"}
+  case "$line" in
+    [Cc]ontent-[Ll]ength:*)
+      len=${line#*:}
+      len=$(printf '%s' "$len" | tr -d ' \r')
+      ;;
+    '') continue ;;
+    *) continue ;;
+  esac
+  IFS= read -r blank || exit 0
+  blank=${blank%"$cr"}
+  while [ -n "$blank" ]; do
+    IFS= read -r blank || exit 0
+    blank=${blank%"$cr"}
+  done
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  case "$body" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      send_frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}"
+      ;;
+    *'"method":"textDocument/didOpen"'*)
+      uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+      case "$mode" in
+        null)
+          out="{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":null}}"
+          ;;
+        missing)
+          out="{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\"}}"
+          ;;
+        *)
+          out="{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":[]}}"
+          ;;
+      esac
+      send_frame "$out"
+      ;;
+    *) ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reopened_document_versions_never_repeat_after_eviction() {
+        let root = tempfile::tempdir().expect("root");
+        let script = write_mock_script(root.path(), "version_lsp.sh", MOCK_LSP_VERSION_SCRIPT);
+        let marker = root.path().join("marker");
+        let args = vec![marker.to_string_lossy().into_owned()];
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(&script, &args, root.path()).await;
+            return;
+        }
+        let manager = LspManager::new().with_command(
+            LspLanguage::Rust,
+            script.to_string_lossy().into_owned(),
+            args,
+        );
+        let target = root.path().join("target.rs");
+        std::fs::write(&target, "fn main() {}\n").expect("write");
+        let first = manager
+            .diagnostics_after_edit(root.path(), &target, allow_all)
+            .await
+            .expect("first open reports");
+        assert!(first.contains("target-fresh"), "{first}");
+        // Evict `target.rs` from the open-document LRU with fresh documents.
+        for index in 0..MAX_OPEN_DOCUMENTS {
+            let filler = root.path().join(format!("f{index}.rs"));
+            std::fs::write(&filler, "fn main() {}\n").expect("write");
+            let ack = manager
+                .diagnostics_after_edit(root.path(), &filler, allow_all)
+                .await
+                .expect("filler edit reports");
+            assert!(ack.contains("ack"), "filler {index}: {ack}");
+        }
+        // The delayed publication for the first open now sits in the queue
+        // while the client is idle; the reopen must not accept it.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        let reopened = manager
+            .diagnostics_after_edit(root.path(), &target, allow_all)
+            .await
+            .expect("reopened edit reports");
+        assert!(reopened.contains("target-reopened"), "{reopened}");
+        assert!(
+            !reopened.contains("late-pub"),
+            "a publication for the earlier open was attributed to the reopened document: {reopened}"
+        );
+        manager.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn malformed_diagnostics_field_fails_the_server() {
+        let root = tempfile::tempdir().expect("root");
+        let file = root.path().join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("write");
+        for mode in ["null", "missing", "empty"] {
+            let script = write_mock_script(
+                root.path(),
+                &format!("bad_{mode}_lsp.sh"),
+                MOCK_LSP_BADPUB_SCRIPT,
+            );
+            let args = vec![mode.to_string()];
+            if !sandbox_available() {
+                assert_no_server_without_sandbox(&script, &args, root.path()).await;
+                return;
+            }
+            let mut server = start_mock_server(&script, &args, root.path().to_path_buf()).await;
+            let result = server.diagnostics(root.path(), &file).await;
+            server.shutdown();
+            if mode == "empty" {
+                assert!(
+                    matches!(result, Ok(None)),
+                    "an empty diagnostics array is a valid clean result, got {result:?}"
+                );
+            } else {
+                assert_eq!(
+                    result,
+                    Err(DiagnosticsError::Failed),
+                    "`diagnostics` {mode} must fail the server, never look clean"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lsp_permission_is_reread_after_the_workspace_lock_wait() {
+        use crate::dispatcher::WorkspaceDispatcher;
+        use crate::permission::{PermissionMode, PermissionRegistry};
+        use crate::workspace_lock::WorkspaceLockRegistry;
+        use fcode_core::{ToolDispatcher, ToolInvocation};
+        use fcode_protocol::{SessionId, ToolCallId, TurnId};
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let script = write_mock_script(workspace.path(), "cargo", MOCK_LSP_SCRIPT);
+        let pidfile = workspace.path().join("mock.pid");
+        let logfile = workspace.path().join("mock.log");
+        let args = vec![
+            pidfile.to_string_lossy().into_owned(),
+            logfile.to_string_lossy().into_owned(),
+        ];
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(&script, &args, workspace.path()).await;
+            return;
+        }
+        let manager = Arc::new(LspManager::new().with_command(
+            LspLanguage::Rust,
+            script.to_string_lossy().into_owned(),
+            args,
+        ));
+        let permissions = Arc::new(PermissionRegistry::new());
+        let lock_dir = tempfile::tempdir().expect("lock dir");
+        let locks = Arc::new(WorkspaceLockRegistry::with_config(
+            lock_dir.path().to_path_buf(),
+            Duration::from_secs(30),
+        ));
+        let session = SessionId::new();
+        permissions.set(session, PermissionMode::SwarmAuto);
+        let dispatcher = Arc::new(
+            WorkspaceDispatcher::new()
+                .with_permissions(Arc::clone(&permissions))
+                .with_workspace_locks(Arc::clone(&locks))
+                .with_lsp(Arc::clone(&manager)),
+        );
+        let invocation = |content: &str| ToolInvocation {
+            session_id: session,
+            cwd: workspace.path().to_path_buf(),
+            bound_cwd: None,
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new(),
+            tool: "write_file".to_string(),
+            arguments: json!({"path": "main.rs", "content": content}),
+            approved_by_user: false,
+        };
+
+        // Warm a server while the session still has prompt-free shell.
+        let output = dispatcher
+            .dispatch(invocation("fn main() {}\n"))
+            .await
+            .expect("warm edit with diagnostics");
+        assert!(output.contains("[lsp]"), "{output}");
+        let warm_pid: u32 = std::fs::read_to_string(&pidfile)
+            .expect("pidfile")
+            .lines()
+            .next()
+            .and_then(|line| line.trim().parse().ok())
+            .expect("warm server pid");
+        assert!(process_alive(warm_pid));
+
+        // Another session holds the workspace mutation lock; this session's
+        // edit queues behind it and captures the mode at dispatch entry.
+        let _held = locks
+            .acquire(SessionId::new(), workspace.path())
+            .await
+            .expect("blocker holds the lock");
+        let pending = {
+            let dispatcher = Arc::clone(&dispatcher);
+            let invocation = invocation("fn main() { let late = 1; }\n");
+            tokio::spawn(async move { dispatcher.dispatch(invocation).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The session loses prompt-free shell while the edit waits.
+        permissions.set(session, PermissionMode::AutoEdit);
+        drop(_held);
+
+        let output = pending
+            .await
+            .expect("task")
+            .expect("edit still succeeds once the lock is free");
+        assert!(
+            !output.contains("[lsp]"),
+            "revoked permission must not yield diagnostics: {output}"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while process_alive(warm_pid) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !process_alive(warm_pid),
+            "the warm server must be retired when authorization is denied"
+        );
+        manager.shutdown().await;
+        let _ = std::fs::remove_file(&logfile);
+    }
+
+    #[cfg(unix)]
     const MOCK_LSP_STALL_SCRIPT: &str = r#"#!/bin/sh
 # Responds to initialize, then never reads or writes again: client stdin
 # writes only complete until the OS pipe buffer is full.
@@ -2568,21 +2932,35 @@ done
     #[test]
     fn document_versions_bounds_open_documents_and_evicts_lru() {
         let mut docs = DocumentVersions::default();
+        let mut last_version = 0;
         for index in 0..MAX_OPEN_DOCUMENTS {
             let (open, version, evicted) = docs.touch(&format!("file{index}"));
             assert!(!open);
-            assert_eq!(version, 1);
+            assert!(version > last_version, "versions must increase");
+            last_version = version;
             assert!(evicted.is_none());
         }
         let (open, version, evicted) = docs.touch("file0");
         assert!(open);
-        assert_eq!(version, 2);
+        assert!(version > last_version);
+        last_version = version;
         assert!(evicted.is_none());
         // file0 was just touched, so file1 is the least recently used.
         let (open, version, evicted) = docs.touch("extra");
         assert!(!open);
-        assert_eq!(version, 1);
+        assert!(version > last_version);
+        last_version = version;
         assert_eq!(evicted.as_deref(), Some("file1"));
+        // Reopening the evicted document must not restart the numbering: a
+        // late publication for the earlier open still carries those versions.
+        let (open, version, evicted) = docs.touch("file1");
+        assert!(!open);
+        assert!(
+            version > last_version,
+            "a reopened document must never reuse a version"
+        );
+        // The table is full, so the reopen evicts its own LRU (`file2`).
+        assert_eq!(evicted.as_deref(), Some("file2"));
     }
 
     #[test]

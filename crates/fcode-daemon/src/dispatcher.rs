@@ -1448,6 +1448,15 @@ impl ToolDispatcher for WorkspaceDispatcher {
             && let Ok(path) = Self::authorize(&policy, raw_path, Access::Read, "lsp_diagnostics")
             && let Some(diagnostics) = lsp
                 .diagnostics_after_edit(policy.root(), &path, |program, args| {
+                    // The edit may have queued on the workspace mutation lock
+                    // long after this dispatch captured `mode`; authorize
+                    // against the session's current mode so a permission
+                    // revoked during the wait denies the server instead of
+                    // the stale entry-time grant authorizing it.
+                    let mode = self
+                        .permission
+                        .as_ref()
+                        .map(|registry| registry.mode(invocation.session_id));
                     self.authorize_lsp_command(&policy, program, args, mode)
                 })
                 .await
