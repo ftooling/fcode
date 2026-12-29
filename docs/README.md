@@ -11,6 +11,7 @@ Start here for the guides in this folder.
 ## Core guides
 
 - [Architecture](ARCHITECTURE.md)
+- [Roadmap](ROADMAP.md)
 - [MCP and ACP](MCP_AND_ACP.md)
 - [Security model](SECURITY_MODEL.md)
 - [Providers](PROVIDERS.md)
