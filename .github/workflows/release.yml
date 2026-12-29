@@ -172,6 +172,10 @@ jobs:
           mkdir -p apps/desktop/src-tauri/binaries
           for name in fcode fcode-daemon fcode-tui fcode-mcp fcode-sandbox; do
             cp "target/release/${name}.exe" "apps/desktop/src-tauri/binaries/${name}-x86_64-pc-windows-msvc.exe"
+            grep -q "\"binaries/${name}\"" apps/desktop/src-tauri/tauri.windows.conf.json" || {
+              echo "sidecar ${name} is staged but not listed in tauri.windows.conf.json externalBin"
+              exit 1
+            }
           done
       - name: Install desktop dependencies
         shell: bash
