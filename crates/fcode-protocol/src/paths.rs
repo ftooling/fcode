@@ -1,12 +1,135 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
-//! Shared, display-only path normalization.
+//! Shared path resolution: display-only normalization and the single data /
+//! config folder resolvers used by every fcode surface.
 //!
 //! Windows extended-length (`\\?\`) and UNC (`\\?\UNC\`) prefixes are an
 //! implementation detail of the OS path APIs. They must never leak into the
 //! Desktop UI, the TUI, session titles, or logs. Every crate calls this one
 //! function instead of maintaining its own copy of the prefix stripping rules.
+//!
+//! [`data_dir`] and [`config_dir`] are the only folder resolvers in the
+//! workspace (issue #114): the daemon, CLI, TUI, Desktop shell, and MCP
+//! server all return the same folder for the same environment. The
+//! environment-reading entry points are thin wrappers over pure cores that
+//! take the environment map, the host platform, and the active profile, so
+//! every rule of the table is testable on every platform.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use crate::profile::{Profile, active_profile, profile_dir_name};
+
+/// Environment variable names that select the data folder.
+pub const FCODE_DATA_DIR_ENV: &str = "FCODE_DATA_DIR";
+/// Environment variable names that select the config folder.
+pub const FCODE_CONFIG_DIR_ENV: &str = "FCODE_CONFIG_DIR";
+
+/// Read `key` from the environment, treating empty as unset.
+fn env_nonempty(get: &dyn Fn(&str) -> Option<OsString>, key: &str) -> Option<OsString> {
+    get(key).filter(|value| !value.is_empty())
+}
+
+/// Home directory candidate used by the fallback branches, in the historical
+/// order: `HOME` first, then `USERPROFILE`.
+fn home_dir(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    env_nonempty(get, "HOME")
+        .or_else(|| env_nonempty(get, "USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// The single data folder rule for every surface and platform:
+///
+/// 1. `FCODE_DATA_DIR`, when set to a non-empty value.
+/// 2. On Windows, `%LOCALAPPDATA%\<app>`, when `LOCALAPPDATA` is non-empty.
+/// 3. Elsewhere, `$XDG_DATA_HOME/<app>` when set, non-empty, and absolute.
+/// 4. `~/.local/share/<app>` from `HOME`, then `USERPROFILE`; `.` as last resort.
+///
+/// `<app>` carries the active profile suffix (`fcode`, `fcode-dev`, `fcode-rc`).
+#[must_use]
+pub fn data_dir() -> PathBuf {
+    data_dir_with(
+        &|key| std::env::var_os(key),
+        cfg!(windows),
+        active_profile(),
+    )
+}
+
+/// The single config folder rule for every surface and platform. This is the
+/// rule `fcode-provider` always followed; every other surface now uses it too:
+///
+/// 1. `FCODE_CONFIG_DIR`, when set to a non-empty value.
+/// 2. On Windows, `%APPDATA%\<app>`, when `APPDATA` is non-empty.
+/// 3. Elsewhere, `$XDG_CONFIG_HOME/<app>` when set to a non-empty value.
+/// 4. `~/.config/<app>` from `HOME`, then `USERPROFILE`.
+/// 5. The relative fallback `.config/<app>`.
+#[must_use]
+pub fn config_dir() -> PathBuf {
+    config_dir_with(
+        &|key| std::env::var_os(key),
+        cfg!(windows),
+        active_profile(),
+    )
+}
+
+fn data_dir_with(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    on_windows: bool,
+    profile: Profile,
+) -> PathBuf {
+    if let Some(dir) = env_nonempty(get, FCODE_DATA_DIR_ENV) {
+        return PathBuf::from(dir);
+    }
+    let app_dir = profile_dir_name("fcode", profile);
+    if on_windows {
+        if let Some(local_appdata) = env_nonempty(get, "LOCALAPPDATA") {
+            return PathBuf::from(local_appdata).join(app_dir);
+        }
+    } else if let Some(xdg) = env_nonempty(get, "XDG_DATA_HOME") {
+        let path = PathBuf::from(&xdg);
+        if path.is_absolute() {
+            return path.join(app_dir);
+        }
+    }
+    home_dir(get)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local")
+        .join("share")
+        .join(app_dir)
+}
+
+fn config_dir_with(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    on_windows: bool,
+    profile: Profile,
+) -> PathBuf {
+    if let Some(dir) = env_nonempty(get, FCODE_CONFIG_DIR_ENV) {
+        return PathBuf::from(dir);
+    }
+    let app_dir = profile_dir_name("fcode", profile);
+    if on_windows {
+        if let Some(appdata) = env_nonempty(get, "APPDATA") {
+            return PathBuf::from(appdata).join(&app_dir);
+        }
+    } else if let Some(xdg) = env_nonempty(get, "XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join(&app_dir);
+    }
+    if let Some(home) = home_dir(get) {
+        return home.join(".config").join(app_dir);
+    }
+    PathBuf::from(".config").join(app_dir)
+}
+
+/// Build a fake environment getter for tests.
+#[cfg(test)]
+fn fake_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + use<> {
+    let map: std::collections::HashMap<String, OsString> = pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), OsString::from(*value)))
+        .collect();
+    move |key| map.get(key).cloned()
+}
 
 fn strip_prefix_ascii_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     let bytes = value.as_bytes();
@@ -180,5 +303,203 @@ mod tests {
             "wsl://Ubuntu/home/user"
         );
         assert_eq!(normalize_display_path(""), "");
+    }
+}
+
+#[cfg(test)]
+mod resolver_tests {
+    use super::*;
+    use std::path::Path;
+
+    const HOME: [(&str, &str); 1] = [("HOME", "/home/user")];
+
+    #[test]
+    fn fcode_data_dir_wins_on_every_platform_and_profile() {
+        for on_windows in [false, true] {
+            for profile in Profile::ALL {
+                let env = fake_env(&[
+                    ("FCODE_DATA_DIR", "/tmp/explicit-data"),
+                    ("LOCALAPPDATA", "C:/Users/user/AppData/Local"),
+                    ("XDG_DATA_HOME", "/tmp/xdg-data"),
+                    ("HOME", "/home/user"),
+                ]);
+                assert_eq!(
+                    data_dir_with(&env, on_windows, profile),
+                    PathBuf::from("/tmp/explicit-data")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_fcode_data_dir_is_ignored() {
+        let env = fake_env(&[("FCODE_DATA_DIR", ""), ("HOME", "/home/user")]);
+        assert_eq!(
+            data_dir_with(&env, false, Profile::Stable),
+            PathBuf::from("/home/user/.local/share/fcode")
+        );
+    }
+
+    #[test]
+    fn windows_data_dir_uses_localappdata() {
+        let env = fake_env(&[
+            ("LOCALAPPDATA", "C:/Users/user/AppData/Local"),
+            ("HOME", "/home/user"),
+        ]);
+        assert_eq!(
+            data_dir_with(&env, true, Profile::Stable),
+            PathBuf::from("C:/Users/user/AppData/Local/fcode")
+        );
+        assert_eq!(
+            data_dir_with(&env, true, Profile::Dev),
+            PathBuf::from("C:/Users/user/AppData/Local/fcode-dev")
+        );
+        assert_eq!(
+            data_dir_with(&env, true, Profile::Rc),
+            PathBuf::from("C:/Users/user/AppData/Local/fcode-rc")
+        );
+    }
+
+    #[test]
+    fn windows_without_localappdata_falls_back_to_home_local_share() {
+        let env = fake_env(&[("USERPROFILE", "C:/Users/user")]);
+        let dir = data_dir_with(&env, true, Profile::Stable);
+        assert!(
+            dir.ends_with(Path::new(".local").join("share").join("fcode")),
+            "unexpected fallback {dir:?}"
+        );
+    }
+
+    #[test]
+    fn unix_data_dir_prefers_absolute_xdg_data_home() {
+        let env = fake_env(&[("XDG_DATA_HOME", "/tmp/xdg-data"), ("HOME", "/home/user")]);
+        assert_eq!(
+            data_dir_with(&env, false, Profile::Stable),
+            PathBuf::from("/tmp/xdg-data/fcode")
+        );
+        assert_eq!(
+            data_dir_with(&env, false, Profile::Dev),
+            PathBuf::from("/tmp/xdg-data/fcode-dev")
+        );
+    }
+
+    #[test]
+    fn unix_relative_or_empty_xdg_data_home_is_ignored() {
+        for xdg in ["", "relative/data", ""] {
+            let env = fake_env(&[("XDG_DATA_HOME", xdg), ("HOME", "/home/user")]);
+            assert_eq!(
+                data_dir_with(&env, false, Profile::Stable),
+                PathBuf::from("/home/user/.local/share/fcode"),
+                "XDG_DATA_HOME={xdg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unix_data_dir_falls_back_to_home_then_userprofile() {
+        assert_eq!(
+            data_dir_with(&fake_env(&HOME), false, Profile::Stable),
+            PathBuf::from("/home/user/.local/share/fcode")
+        );
+        let env = fake_env(&[("USERPROFILE", "C:/Users/user")]);
+        let dir = data_dir_with(&env, false, Profile::Dev);
+        assert!(
+            dir.ends_with(Path::new(".local").join("share").join("fcode-dev")),
+            "unexpected fallback {dir:?}"
+        );
+        assert_eq!(
+            data_dir_with(&fake_env(&[]), false, Profile::Stable),
+            Path::new(".").join(".local").join("share").join("fcode")
+        );
+    }
+
+    #[test]
+    fn fcode_config_dir_wins_on_every_platform_and_profile() {
+        for on_windows in [false, true] {
+            for profile in Profile::ALL {
+                let env = fake_env(&[
+                    ("FCODE_CONFIG_DIR", "/tmp/explicit-config"),
+                    ("APPDATA", "C:/Users/user/AppData/Roaming"),
+                    ("XDG_CONFIG_HOME", "/tmp/xdg-config"),
+                    ("HOME", "/home/user"),
+                ]);
+                assert_eq!(
+                    config_dir_with(&env, on_windows, profile),
+                    PathBuf::from("/tmp/explicit-config")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_config_dir_uses_appdata() {
+        let env = fake_env(&[
+            ("APPDATA", "C:/Users/user/AppData/Roaming"),
+            ("HOME", "/home/user"),
+        ]);
+        assert_eq!(
+            config_dir_with(&env, true, Profile::Stable),
+            PathBuf::from("C:/Users/user/AppData/Roaming/fcode")
+        );
+        assert_eq!(
+            config_dir_with(&env, true, Profile::Dev),
+            PathBuf::from("C:/Users/user/AppData/Roaming/fcode-dev")
+        );
+    }
+
+    #[test]
+    fn unix_config_dir_follows_provider_rule() {
+        let env = fake_env(&[
+            ("XDG_CONFIG_HOME", "/tmp/xdg-config"),
+            ("HOME", "/home/user"),
+        ]);
+        assert_eq!(
+            config_dir_with(&env, false, Profile::Stable),
+            PathBuf::from("/tmp/xdg-config/fcode")
+        );
+        assert_eq!(
+            config_dir_with(&fake_env(&HOME), false, Profile::Rc),
+            PathBuf::from("/home/user/.config/fcode-rc")
+        );
+        let env = fake_env(&[("USERPROFILE", "C:/Users/user")]);
+        let dir = config_dir_with(&env, false, Profile::Stable);
+        assert!(
+            dir.ends_with(Path::new(".config").join("fcode")),
+            "unexpected fallback {dir:?}"
+        );
+        assert_eq!(
+            config_dir_with(&fake_env(&[]), false, Profile::Stable),
+            PathBuf::from(".config/fcode")
+        );
+    }
+
+    #[test]
+    fn data_and_config_roots_stay_distinct() {
+        let env = fake_env(&HOME);
+        let data = data_dir_with(&env, false, Profile::Stable);
+        let config = config_dir_with(&env, false, Profile::Stable);
+        assert_eq!(data, PathBuf::from("/home/user/.local/share/fcode"));
+        assert_eq!(config, PathBuf::from("/home/user/.config/fcode"));
+        assert_ne!(data, config);
+    }
+
+    #[test]
+    fn public_resolvers_match_their_pure_cores_on_the_live_environment() {
+        assert_eq!(
+            data_dir(),
+            data_dir_with(
+                &|key| std::env::var_os(key),
+                cfg!(windows),
+                active_profile()
+            )
+        );
+        assert_eq!(
+            config_dir(),
+            config_dir_with(
+                &|key| std::env::var_os(key),
+                cfg!(windows),
+                active_profile()
+            )
+        );
     }
 }

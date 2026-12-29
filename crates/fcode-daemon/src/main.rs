@@ -119,6 +119,12 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
     let allow_remote = std::env::var("FCODE_ALLOW_REMOTE_API").is_ok_and(|value| value == "1");
     let api_token = std::env::var("FCODE_API_TOKEN").ok();
     validate_http_bind(&options.http, allow_remote, api_token.as_deref())?;
+    // Issue #114: relocate a pre-unification default data folder before the
+    // journal (and its telemetry sibling) is opened. Returns log lines only.
+    for line in fcode_daemon::migration::migrate_before_journal(&options.db) {
+        tracing::warn!(line = %line, "data folder migration");
+        eprintln!("fcode-daemon: {line}");
+    }
     let mcp = fcode_daemon::McpSessionRegistry::new();
     let backend =
         std::sync::Arc::new(ProviderBackend::from_env()?.with_mcp(std::sync::Arc::clone(&mcp)));

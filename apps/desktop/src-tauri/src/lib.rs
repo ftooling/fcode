@@ -345,8 +345,12 @@ async fn ensure_daemon_running() {
                 "FCODE_PROFILE",
                 fcode_protocol::profile::active_profile().as_str(),
             )
-            .env("FCODE_DATA_DIR", &data)
             .stdin(std::process::Stdio::null());
+        // Issue #114: FCODE_DATA_DIR is deliberately not injected here. The
+        // --db path above is exactly the unified resolver's default journal,
+        // so the daemon can still recognise a default start and move an old
+        // pre-unification data folder. A user-set FCODE_DATA_DIR is inherited
+        // normally and keeps the move disabled.
         #[cfg(unix)]
         cmd.arg("--socket").arg(data.join("ipc").join("fcode.sock"));
         if let Some(ref f) = log {
@@ -1736,21 +1740,6 @@ fn ensure_config_file(
 /// Paths are derived only from fixed config/data roots (or the active
 /// canonical workspace), never from daemon-supplied path strings or arbitrary
 /// renderer-provided directories.
-fn daemon_data_dir() -> PathBuf {
-    if let Ok(explicit) = std::env::var("FCODE_DATA_DIR") {
-        if !explicit.is_empty() {
-            return PathBuf::from(explicit);
-        }
-    }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".local")
-        .join("share")
-        .join("fcode")
-}
-
 fn resolve_config_target(
     workspace: &Path,
     kind: &str,
@@ -1758,10 +1747,8 @@ fn resolve_config_target(
 ) -> Result<PathBuf, String> {
     let config = fcode_provider::config_store::config_dir();
     match kind {
-        "mcp_file" => {
-            ensure_config_file(&daemon_data_dir(), "mcp.json", "{\n  \"servers\": []\n}\n")
-        }
-        "mcp_folder" => ensure_config_dir(&daemon_data_dir(), &[]),
+        "mcp_file" => ensure_config_file(&data_dir(), "mcp.json", "{\n  \"servers\": []\n}\n"),
+        "mcp_folder" => ensure_config_dir(&data_dir(), &[]),
         "plugins_file" => ensure_config_file(&config, "plugins.json", "{\n  \"plugins\": {}\n}\n"),
         "providers_file" => ensure_config_file(&config, "providers.toml", "[providers]\n"),
         "skills_global" => ensure_config_dir(&config, &["skills"]),
@@ -2583,39 +2570,11 @@ fn detect_branch(cwd: &Path) -> String {
         .unwrap_or_else(|| "detached".to_string())
 }
 
+/// The data folder: the single resolver from `fcode-protocol` shared by the
+/// daemon, CLI, TUI, and this shell (issue #114), so all surfaces read and
+/// write the same journal and the same `mcp.json`.
 fn data_dir() -> PathBuf {
-    if let Ok(explicit) = std::env::var("FCODE_DATA_DIR") {
-        if !explicit.is_empty() {
-            return PathBuf::from(explicit);
-        }
-    }
-    let app_dir = fcode_protocol::profile::profile_dir_name(
-        "fcode",
-        fcode_protocol::profile::active_profile(),
-    );
-    #[cfg(windows)]
-    {
-        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
-            if !local_appdata.is_empty() {
-                return PathBuf::from(local_appdata).join(&app_dir);
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg).join(&app_dir);
-            }
-        }
-    }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".local")
-        .join("share")
-        .join(app_dir)
+    fcode_protocol::paths::data_dir()
 }
 
 fn provider_config_path() -> PathBuf {
@@ -2625,6 +2584,40 @@ fn provider_config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_shares_the_unified_data_folder() {
+        // Issue #114: the desktop shell, its spawned daemon, the CLI, and the
+        // TUI must agree on one journal folder. The expectation restates the
+        // issue table independently of the shared resolver.
+        let app = format!("fcode{}", fcode_protocol::profile::active_profile().dir_suffix());
+        let expected = std::env::var_os("FCODE_DATA_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let base = if cfg!(windows) {
+                    std::env::var_os("LOCALAPPDATA")
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from)
+                } else {
+                    std::env::var_os("XDG_DATA_HOME")
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from)
+                        .filter(|value| value.is_absolute())
+                }
+                .unwrap_or_else(|| {
+                    std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join(".local")
+                        .join("share")
+                });
+                base.join(app)
+            });
+        assert_eq!(data_dir(), expected);
+        assert_eq!(data_dir(), fcode_protocol::paths::data_dir());
+    }
 
     #[cfg(windows)]
     #[test]

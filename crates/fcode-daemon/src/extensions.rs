@@ -23,24 +23,13 @@ use crate::schedule;
 /// Maximum accepted manifest size (256 KiB).
 pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 
-/// `~/.config/fcode`, or `%APPDATA%\fcode` on Windows.
+/// The unified config folder (issue #114): `FCODE_CONFIG_DIR`, else
+/// `%APPDATA%\<app>` on Windows, `$XDG_CONFIG_HOME/<app>`, else `~/.config/<app>`,
+/// always with the active profile suffix. Delegates to the single resolver in
+/// `fcode-protocol`; the old copy ignored the profile and `XDG_CONFIG_HOME`.
 #[must_use]
 pub fn config_dir() -> PathBuf {
-    if let Ok(path) = std::env::var("FCODE_CONFIG_DIR") {
-        return PathBuf::from(path);
-    }
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("fcode");
-        }
-    }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config")
-        .join("fcode")
+    fcode_protocol::paths::config_dir()
 }
 
 /// One discovered skill.

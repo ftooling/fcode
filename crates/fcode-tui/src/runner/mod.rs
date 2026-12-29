@@ -749,21 +749,10 @@ pub(super) fn mcp_rows() -> Vec<String> {
     rows
 }
 
+/// fcode data directory: the single resolver from `fcode-protocol` shared by
+/// every surface (issue #114).
 pub(super) fn data_dir() -> PathBuf {
-    if let Ok(path) = std::env::var("FCODE_DATA_DIR") {
-        return PathBuf::from(path);
-    }
-    let app_dir = fcode_protocol::profile::profile_dir_name(
-        "fcode",
-        fcode_protocol::profile::active_profile(),
-    );
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".local")
-        .join("share")
-        .join(app_dir)
+    fcode_protocol::paths::data_dir()
 }
 
 pub(super) fn detect_branch(cwd: &std::path::Path) -> String {
@@ -795,6 +784,46 @@ mod tests {
     #[test]
     fn default_model_carries_no_vendor_bias() {
         assert!(DEFAULT_MODEL.is_empty());
+    }
+
+    #[test]
+    fn tui_shares_the_unified_data_folder() {
+        // Issue #114: the TUI must see the same journal folder as the daemon.
+        // The expectation restates the issue table independently.
+        let app = format!(
+            "fcode{}",
+            fcode_protocol::profile::active_profile().dir_suffix()
+        );
+        let expected = std::env::var_os("FCODE_DATA_DIR")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    std::env::var_os("LOCALAPPDATA")
+                        .filter(|value| !value.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| {
+                            std::path::PathBuf::from(".").join(".local").join("share")
+                        })
+                        .join(&app)
+                } else {
+                    std::env::var_os("XDG_DATA_HOME")
+                        .filter(|value| !value.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .filter(|value| std::path::Path::new(value).is_absolute())
+                        .unwrap_or_else(|| {
+                            std::env::var_os("HOME")
+                                .or_else(|| std::env::var_os("USERPROFILE"))
+                                .map(std::path::PathBuf::from)
+                                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                                .join(".local")
+                                .join("share")
+                        })
+                        .join(&app)
+                }
+            });
+        assert_eq!(data_dir(), expected);
+        assert_eq!(data_dir(), fcode_protocol::paths::data_dir());
     }
 
     #[test]

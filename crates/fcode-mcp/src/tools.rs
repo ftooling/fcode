@@ -1175,7 +1175,7 @@ Notes:
 - `fcode doctor` checks provider readiness, MCP config, and local dependencies."#;
 
 const DOCS_MCP: &str = r#"# MCP
-Config: ~/.config/fcode/mcp.json (global) and project-scoped entries when selected.
+Config: mcp.json in the data folder (`$XDG_DATA_HOME/fcode`, else `~/.local/share/fcode`; `%LOCALAPPDATA%\fcode` on Windows) and project-scoped entries when selected.
 TUI: `/mcp` opens MCP manager. CLI: `fcode mcp list|presets|add|remove|toggle|inspect|serve`.
 
 Example mcp.json:
@@ -1362,18 +1362,19 @@ Typical inputs:
 - provider/model preferences
 
 Outputs:
-- updates ~/.config/fcode/mcp.json or project config as selected
+- updates the data folder's mcp.json or project config as selected
 - preserves explicit user choices; no hidden route changes
 
 CLI support:
 - `fcode mcp add ...` / `fcode providers add ...` for explicit imports."#;
 
 const DOCS_ARTIFACTS: &str = r#"# Artifacts
-fcode stores local operational artifacts under the config/data dir:
-- ~/.config/fcode/providers.toml   provider/model config
+fcode stores local operational artifacts under the config/data dirs (issue #114: one resolver for all surfaces):
+- ~/.config/fcode/providers.toml   provider/model config (config dir; Windows %APPDATA%\fcode, else $XDG_CONFIG_HOME/fcode)
 - ~/.config/fcode/settings.toml    UI/telemetry/settings
-- ~/.config/fcode/mcp.json         MCP server registry
-- ~/.config/fcode/schedules.toml   automations (or schedules config)
+- <data dir>/mcp.json              MCP server registry (Windows %LOCALAPPDATA%\fcode, else $XDG_DATA_HOME/fcode or ~/.local/share/fcode)
+- <data dir>/schedules.json        automations
+- <data dir>/fcode.sqlite3         session journal
 - ~/.config/fcode/plugins/         user plugins
 - .fcode/plugins/                  workspace plugins (project-local)
 - .agents/skills/                  workspace skills

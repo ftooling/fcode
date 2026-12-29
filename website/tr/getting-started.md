@@ -118,9 +118,15 @@ fcode mcp serve
 
 | Yol | İçerik |
 |---|---|
-| `$XDG_DATA_HOME/fcode` veya `~/.local/share/fcode` | journal (`fcode.sqlite3`), zamanlamalar, `mcp.json`, `daemon.log` |
-| `~/.config/fcode` | `providers.toml`, beceriler, eklentiler, `workspaces.json` |
-| Windows'ta `%APPDATA%\fcode` | aynı yapılandırma dizini |
+| Veri dizini: Windows `%LOCALAPPDATA%\fcode`; diğer sistemlerde mutlak yolda `$XDG_DATA_HOME/fcode`, yoksa `~/.local/share/fcode` | journal (`fcode.sqlite3`), zamanlamalar, `mcp.json`, `daemon.log` |
+| Yapılandırma dizini: Windows `%APPDATA%\fcode`; diğer sistemlerde `$XDG_CONFIG_HOME/fcode`, yoksa `~/.config/fcode` | `providers.toml`, beceriler, eklentiler, `workspaces.json` |
+
+`FCODE_PROFILE` ya da `--profile` stabil olmayan bir profil seçtiğinde her iki
+dizine de profil soneki eklenir (`fcode-dev`, `fcode-rc`); tek çözümleyici
+`fcode-protocol` içindedir ve daemon, CLI, TUI, Masaüstü ve MCP sunucusu aynı
+dizini döndürür. Eski bir sürüm verileri başka bir dizinde tuttuysa daemon
+varsayılan açılışta verileri taşır; iki dizinde de journal varsa hiçbir şey
+birleştirilmez ya da silinmez ve `fcode doctor` iki dizini de bildirir.
 | `http://127.0.0.1:8899` | daemon HTTP + SSE API'si |
 
 Ortam değişkeni geçersiz kılmaları:

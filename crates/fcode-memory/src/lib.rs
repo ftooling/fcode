@@ -19,7 +19,7 @@ pub use notes::{
 };
 pub use store::{
     EMBEDDING_DIM, FusedRank, HybridHit, MemoryStore, RRF_K, SCHEMA_VERSION, SearchHit, VectorHit,
-    new_summary, rrf_fuse, user_event,
+    journal_contains_sessions, new_summary, rrf_fuse, user_event,
 };
 pub use telemetry_store::{
     ModelUsageRow, TelemetrySpanRecord, TelemetryStore, TelemetrySummary, estimate_cost_usd,

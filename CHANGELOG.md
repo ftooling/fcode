@@ -4,6 +4,10 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ## [Unreleased]
 
+### Fixes
+
+- One data folder and one config folder for every surface (#114): the daemon, CLI, TUI, Desktop shell, and MCP server now resolve the journal and configuration through one resolver in `fcode-protocol` — Windows `%LOCALAPPDATA%\fcode` (config: `%APPDATA%\fcode`), elsewhere `$XDG_DATA_HOME/fcode` (config: `$XDG_CONFIG_HOME/fcode`), else `~/.local/share/fcode` (config: `~/.config/fcode`), always with the profile suffix. The Desktop app and the CLI/TUI no longer split session history across two journals. Before opening a default journal, the daemon moves a pre-unification `~/.local/share/fcode` folder crash-safely (WAL before main database, resumable marker, no overwrites, journals never merged); an empty journal is not data, a running daemon defers the move, and `fcode doctor` names both folders when each holds a journal. Legacy `~/.config/fcode` plugins and skills are copied (never deleted) into the unified config folder. See ADR 0022.
+
 ### New Features
 
 - Token-level assistant streaming: OpenAI-compatible and Ollama SSE deltas propagate through `EngineNotification::Delta` into daemon SSE `event: delta` frames, IPC `AssistantDelta` notifications, ACP `AgentMessageChunk` updates, TUI provisional bubbles, and batched Desktop rendering. Non-streaming providers degrade to a single final message without errors or duplicate text on retry. The authoritative journal reply is reconciled against the streamed text: suppression only on an exact match, the missing tail under the same per-message id for a truncated stream, and the whole reply for a divergent one. Cancelled and failed turns journal their streamed partial text before the terminal event, within the journal's event size budget, so every client reloads to what the journal records.

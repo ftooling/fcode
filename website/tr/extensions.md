@@ -148,7 +148,7 @@ fcode mcp inspect local-tools
 fcode mcp remove local-tools
 ```
 
-Yapılandırma: `~/.local/share/fcode/mcp.json`.
+Yapılandırma: veri dizinindeki `mcp.json` (`$XDG_DATA_HOME/fcode`, yoksa `~/.local/share/fcode`; Windows'ta `%LOCALAPPDATA%\fcode`).
 
 ```json
 {

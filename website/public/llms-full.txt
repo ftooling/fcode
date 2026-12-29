@@ -73,9 +73,9 @@ fcode mcp serve
 
 Storage and configuration paths:
 
-- `$XDG_DATA_HOME/fcode` or `~/.local/share/fcode`: journal (`fcode.sqlite3`), schedules, `mcp.json`, `daemon.log`
-- `~/.config/fcode`: `providers.toml`, skills, plugins, `workspaces.json`
-- `%APPDATA%\fcode` on Windows: same config directory
+- Data folder: Windows `%LOCALAPPDATA%\fcode`; otherwise `$XDG_DATA_HOME/fcode` when absolute, else `~/.local/share/fcode`: journal (`fcode.sqlite3`), schedules, `mcp.json`, `daemon.log`
+- Config folder: Windows `%APPDATA%\fcode`; otherwise `$XDG_CONFIG_HOME/fcode`, else `~/.config/fcode`: `providers.toml`, skills, plugins, `workspaces.json`
+- One resolver in `fcode-protocol` answers for every surface (daemon, CLI, TUI, Desktop, MCP server); both folders carry the profile suffix (`fcode-dev`, `fcode-rc`)
 - Environment overrides: `FCODE_DATA_DIR`, `FCODE_CONFIG_DIR`, `FCODE_DAEMON_URL`, `FCODE_MODEL`, `FCODE_PROVIDERS_FILE`, `FCODE_MAX_TOKENS`, `FCODE_DISABLE_PRESETS`, `FCODE_SHELL_ALLOWLIST`, `FCODE_DENY_SHELL`, `FCODE_OTEL_PROMPT_CAPTURE`
 - Provider keys come from environment variables or `~/.config/fcode/secrets.env` (mode 600); workspace files are never used for credential lookup.
 
@@ -270,7 +270,7 @@ context7, playwright, sqlite, postgres, sentry, linear.
 
 MCP server: `fcode mcp serve` runs the stdio server; management commands include
 list, add, toggle, inspect, remove, add-connector, install, presets, and bridges.
-Config lives in `~/.local/share/fcode/mcp.json`. Remote MCP servers use
+Config lives in `mcp.json` in the data folder (Windows `%LOCALAPPDATA%\fcode`, else `$XDG_DATA_HOME/fcode` or `~/.local/share/fcode`). Remote MCP servers use
 Streamable HTTP/SSE with HTTPS-only, same-origin validation, DNS pinning, and
 private/IMDS address rejection. Native zero-credential internal presets:
 fcode-filesystem, fcode-git, fcode-memory, fcode-web, fcode-diagnostics,

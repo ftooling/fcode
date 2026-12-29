@@ -127,6 +127,16 @@ pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
             );
         }
     }
+    // Issue #114: name both folders when a legacy journal still sits next to
+    // the unified one (the daemon refuses to merge or delete journals).
+    if let Some(legacy) = crate::migration::legacy_data_dir()
+        && let Some(note) = crate::migration::legacy_journal_note(&legacy, &data)
+    {
+        println!(
+            "  ! {}",
+            clean(&fcode_protocol::normalize_display_path(&note))
+        );
+    }
     match ensure_daemon().await {
         Ok(api) => println!("  ✓ daemon {}", clean(&api.base)),
         Err(error) => {
