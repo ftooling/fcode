@@ -116,9 +116,9 @@ fn redact_display_path(text: &str, home: Option<&std::path::Path>) -> String {
     crate::posthog::scrub_text(&hide_home_prefix(text, home))
 }
 
-/// Replace every whole-path-segment occurrence of `home` — the resolver's
+/// Replace every whole-path-segment occurrence of `home` (the resolver's
 /// home folder, exactly as [`fcode_protocol::paths`] holds it (issue #114:
-/// `HOME`, then `USERPROFILE`) — with the `<HOME>` placeholder. The scrubber
+/// `HOME`, then `USERPROFILE`)) with the `<HOME>` placeholder. The scrubber
 /// only recognises `/home/…`, `/Users/…` and `<drive>:\Users\…`, so a home
 /// such as `/srv/people/alice` or `C:\Profiles\alice` would otherwise keep
 /// the account name visible in a redacted report (review thread on #114).

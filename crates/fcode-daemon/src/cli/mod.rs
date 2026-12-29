@@ -15,7 +15,7 @@ mod worktree;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use fcode_core::SessionEngine;
@@ -660,15 +660,42 @@ pub(super) async fn ensure_daemon() -> Result<Api, String> {
             "FCODE_PROFILE",
             fcode_protocol::profile::active_profile().as_str(),
         )
+        .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(|error| error.to_string())?)
         .stderr(log);
     #[cfg(unix)]
     command
         .arg("--socket")
         .arg(data.join("ipc").join("fcode.sock"));
-    command.spawn().map_err(|error| {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group so Ctrl+C in the caller's terminal cannot stop
+        // a shared daemon, matching the desktop app.
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        // Hidden console in a new process group, matching the desktop app.
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    // The daemon outlives this command. On Windows a plain spawn also hands
+    // it every inheritable handle of the caller, including both ends of a
+    // pipeline, so `fcode doctor | Out-Null` never saw the end of its output
+    // (issue #112). Take the inherit flag off this process's standard
+    // handles right before the spawn; std gives the child fresh copies of
+    // the stdin and log handles above.
+    fcode_winjob::clear_standard_handle_inheritance()
+        .map_err(|error| format!("cannot detach daemon launch: {error}"))?;
+    let child = command.spawn().map_err(|error| {
         format!("daemon is offline and cannot be started ({error}); run `fcode-daemon` manually")
     })?;
+    // Deliberately hand the child to the OS: dropping the handle never
+    // stops the daemon. The daemon writes its own pid once it is listening.
+    drop(child);
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_millis(200)).await;
         if api.health().await {

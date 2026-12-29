@@ -9,18 +9,98 @@
 //! tree, matching Unix process-group teardown. The crate is a no-op on
 //! non-Windows hosts and isolates the audited Win32 FFI from crates that
 //! forbid unsafe code. The `appcontainer` module provides the workspace
-//! AppContainer child-process launcher used by the shell sandbox. On Unix,
+//! AppContainer child-process launcher used by the shell sandbox, and
+//! [`clear_standard_handle_inheritance`] stops Windows child processes from
+//! inheriting the caller's standard handles. On Unix,
 //! [`kill_process_group`] is the shared safe wrapper around the kernel
 //! process-group `kill` syscall.
 
 pub mod appcontainer;
+mod process;
 pub mod sandbox_spec;
+
+pub use process::{process_exists, terminate_process};
 
 #[cfg(unix)]
 mod process_group;
 
 #[cfg(unix)]
 pub use process_group::kill_process_group;
+
+/// Take the inherit flag off this process's own three standard handles.
+///
+/// On Windows, `std::process::Command` creates children with handle
+/// inheritance enabled so they can receive their stdio handles. Any
+/// inheritable handle in this process, including its own stdin, stdout and
+/// stderr, would therefore also reach every child. Clearing
+/// `HANDLE_FLAG_INHERIT` on those three handles right before spawning a
+/// detached child keeps unrelated handles such as a caller's pipeline write
+/// end out of the child (issue #112).
+///
+/// This is safe for `std::process::Command` children that need a standard
+/// handle: the standard library converts every `Stdio` configuration to a
+/// fresh inheritable handle for the child (`Stdio::Inherit` duplicates the
+/// current standard handle with inheritance, `Stdio::Null` opens the NUL
+/// device with inheritance, and pipes and explicit handles are duplicated
+/// or created inheritable too), so they do not depend on the parent's own
+/// handle already carrying the inherit flag. Checked against the Windows
+/// implementation of `Stdio::to_handle` in the Rust standard library.
+///
+/// This is a no-op on non-Windows hosts.
+///
+/// # Errors
+///
+/// Returns the last OS error when `SetHandleInformation` fails for a live
+/// standard handle. `ERROR_INVALID_HANDLE` on a stale, already closed handle
+/// means there is nothing to clear and is not an error.
+pub fn clear_standard_handle_inheritance() -> std::io::Result<()> {
+    platform_inheritance::clear_standard_handle_inheritance()
+}
+
+#[cfg(windows)]
+mod platform_inheritance {
+    use std::io;
+
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    pub(super) fn clear_standard_handle_inheritance() -> io::Result<()> {
+        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: GetStdHandle is side-effect free for these constants
+            // and does not transfer ownership of the handle.
+            let handle = unsafe { GetStdHandle(id) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            // SAFETY: the handle is one of this process's own standard
+            // handles; only its inherit flag changes and ownership stays
+            // with the process.
+            let cleared = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+            if cleared == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_INVALID_HANDLE as i32) {
+                    // A stale handle is already closed and cannot be inherited.
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+mod platform_inheritance {
+    use std::io;
+
+    pub(super) fn clear_standard_handle_inheritance() -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// A Windows Job Object configured to kill all assigned processes when the
 /// last handle closes.

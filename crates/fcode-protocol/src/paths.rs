@@ -212,7 +212,7 @@ pub fn unshared_plugins_dirs() -> Vec<PathBuf> {
 
 /// Production content probe for [`unshared_plugins_dirs`] (review thread on
 /// issue #114): a candidate folder that is the current config folder after
-/// canonicalization — e.g. `~/.config/fcode` symlinked to that folder —
+/// canonicalization, e.g. `~/.config/fcode` symlinked to that folder,
 /// holds plugins and skills that *are* read, so it is not a candidate. The
 /// pure core keeps its filesystem-free lexical comparison.
 pub fn plugins_or_skills_probe(
