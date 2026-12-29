@@ -61,7 +61,7 @@ irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | 
 cargo install --git https://github.com/ftooling/fcode.git fcode-cli
 ```
 
-Package-manager packaging is tracked in [issue #66](https://github.com/ftooling/fcode/issues/66).
+Package-manager packaging is listed in the [Roadmap](docs/ROADMAP.md).
 
 Windows Desktop installer (`fcode_1.0.7_x64-setup.exe`, bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp` with `SHA256SUMS.txt`) is published under [Releases](https://github.com/ftooling/fcode/releases/tag/v1.0.7).
 
@@ -127,7 +127,7 @@ Comparison notes checked against upstream docs on 2026-12-23; measured CLI versi
 
 ## Documentation & security
 
-- Site & Guides: [English](https://ftooling.dev/fcode/) · [Türkçe](https://ftooling.dev/fcode/tr/) · [Architecture](docs/ARCHITECTURE.md) · [Standards](docs/STANDARDS.md) · [Providers](docs/PROVIDERS.md) · [Swarm](docs/SWARM.md) · [MCP & ACP](docs/MCP_AND_ACP.md)
+- Site & Guides: [English](https://ftooling.dev/fcode/) · [Türkçe](https://ftooling.dev/fcode/tr/) · [Architecture](docs/ARCHITECTURE.md) · [Roadmap](docs/ROADMAP.md) · [Standards](docs/STANDARDS.md) · [Providers](docs/PROVIDERS.md) · [Swarm](docs/SWARM.md) · [MCP & ACP](docs/MCP_AND_ACP.md)
 - Contributing & ADR policy: [CONTRIBUTING.md](CONTRIBUTING.md) · [Licensing](LICENSING.md)
 - Security disclosures: read [SECURITY.md](SECURITY.md) and report privately via GitHub Private Vulnerability Reporting or `security@ftooling.dev`.
 
