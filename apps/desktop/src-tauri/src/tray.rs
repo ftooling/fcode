@@ -7,10 +7,9 @@
 //! bar, Linux StatusNotifierItem/AppIndicator) and degrades gracefully on
 //! headless or Wayland sessions without a tray watcher.
 //!
-//! While the main WebView window exists, the renderer drives session refreshes
-//! and background notifications. When Lightweight tray mode has destroyed that
-//! window, a Rust background monitor refreshes tray statuses and emits turn or
-//! approval notifications without the UI.
+//! Whenever no ordinary WebView window is visible and unminimized, a Rust
+//! background monitor refreshes tray statuses and emits turn or approval
+//! notifications without the UI. The renderer never sends notifications itself.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -61,10 +60,7 @@ static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LOCALE_TR: AtomicBool = AtomicBool::new(false);
 static SESSIONS: Mutex<Vec<TraySession>> = Mutex::new(Vec::new());
 static SESSIONS_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
-static MAIN_WINDOW_LOCK: Mutex<()> = Mutex::new(());
 static PENDING_SESSION: Mutex<Option<(String, String)>> = Mutex::new(None);
-static POPOVER_TOGGLE_LOCK: Mutex<()> = Mutex::new(());
-static POPOVER_WINDOW_LOCK: Mutex<()> = Mutex::new(());
 static SESSION_REFRESH_LOCK: Mutex<()> = Mutex::new(());
 static RENDERED_MENU: Mutex<Option<TrayMenuState>> = Mutex::new(None);
 static MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
@@ -291,6 +287,45 @@ pub fn should_prevent_exit() -> bool {
     )
 }
 
+/// Decide whether a still-open quick panel must be destroyed after the last
+/// ordinary window closed so the application can exit instead of lingering.
+fn should_destroy_popover_on_last_window(
+    remaining_ordinary_windows: usize,
+    popover_open: bool,
+    tray_active: bool,
+    lightweight: bool,
+    quit_requested: bool,
+) -> bool {
+    remaining_ordinary_windows == 0
+        && popover_open
+        && !should_prevent_exit_for(tray_active, quit_requested, lightweight)
+}
+
+/// React to a destroyed WebView window. If it was the last ordinary window
+/// and the app should exit, remove a lingering popover window so Tauri can
+/// finish exiting; in Lightweight tray mode the tray process stays alive.
+pub fn on_window_destroyed(app: &AppHandle, label: &str) {
+    if label == POPOVER_LABEL {
+        return;
+    }
+    let remaining_ordinary = app
+        .webview_windows()
+        .keys()
+        .filter(|other| other.as_str() != POPOVER_LABEL)
+        .count();
+    let popover = app.get_webview_window(POPOVER_LABEL);
+    let should_destroy = should_destroy_popover_on_last_window(
+        remaining_ordinary,
+        popover.is_some(),
+        TRAY_ACTIVE.load(Ordering::SeqCst),
+        LIGHTWEIGHT_MODE.load(Ordering::SeqCst),
+        QUIT_REQUESTED.load(Ordering::SeqCst),
+    );
+    if let (true, Some(popover)) = (should_destroy, popover) {
+        let _ = popover.destroy();
+    }
+}
+
 /// Update the language used by tray menus, tooltips, and notifications.
 pub fn set_locale(locale: &str) {
     let is_tr = matches!(TrayLocale::from_tag(locale), TrayLocale::Tr);
@@ -319,6 +354,26 @@ fn focus_existing_window(window: &tauri::WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
+/// Run a task on the main thread and wait for its result without holding any
+/// lock, so a background thread never blocks the main thread while owning a
+/// mutex the main thread may need.
+fn run_on_main_thread_blocking<T, F>(app: &AppHandle, task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppHandle) -> T + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let result = task(&handle);
+        let _ = sender.send(result);
+    })
+    .map_err(|error| format!("cannot schedule main-thread task: {error}"))?;
+    receiver
+        .recv()
+        .map_err(|error| format!("main-thread task failed: {error}"))
+}
+
 /// Run a window or network task on Tauri's blocking thread pool so the main
 /// thread and tray event loop stay free.
 async fn run_off_main_thread<F, T>(task: F) -> Result<T, String>
@@ -342,10 +397,7 @@ where
     });
 }
 
-fn restore_main_window_blocking(app: &AppHandle) -> Result<(), String> {
-    let _guard = MAIN_WINDOW_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+fn restore_main_window_on_main(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = target_window(app) {
         return focus_existing_window(&window);
     }
@@ -356,6 +408,10 @@ fn restore_main_window_blocking(app: &AppHandle) -> Result<(), String> {
         .build()
         .map_err(|error| format!("cannot create desktop window: {error}"))?;
     Ok(())
+}
+
+fn restore_main_window_blocking(app: &AppHandle) -> Result<(), String> {
+    run_on_main_thread_blocking(app, restore_main_window_on_main)?
 }
 
 fn encode_query_component(value: &str) -> String {
@@ -780,34 +836,45 @@ fn apply_menu_if_changed(
     unavailable: bool,
     force: bool,
 ) {
-    let mut rendered = RENDERED_MENU
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let next = if force {
-        Some(TrayMenuState {
-            sessions: sessions.to_vec(),
-            unavailable,
-            locale: TrayLocale::current(),
-        })
-    } else {
-        changed_menu_state(
-            rendered.as_ref(),
-            sessions,
-            unavailable,
-            TrayLocale::current(),
-        )
-    };
-    let Some(next) = next else {
-        return;
-    };
-    let Ok(menu) = build_tray_menu(app, sessions, unavailable) else {
-        return;
-    };
-    let Some(tray) = app.tray_by_id("fcode-tray") else {
-        return;
-    };
-    if tray.set_menu(Some(menu)).is_ok() {
-        *rendered = Some(next);
+    let handle = app.clone();
+    let sessions = sessions.to_vec();
+    let scheduled = app.run_on_main_thread(move || {
+        let next = {
+            let rendered = RENDERED_MENU
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if force {
+                Some(TrayMenuState {
+                    sessions: sessions.clone(),
+                    unavailable,
+                    locale: TrayLocale::current(),
+                })
+            } else {
+                changed_menu_state(
+                    rendered.as_ref(),
+                    &sessions,
+                    unavailable,
+                    TrayLocale::current(),
+                )
+            }
+        };
+        let Some(next) = next else {
+            return;
+        };
+        let Ok(menu) = build_tray_menu(&handle, &sessions, unavailable) else {
+            return;
+        };
+        let Some(tray) = handle.tray_by_id("fcode-tray") else {
+            return;
+        };
+        if tray.set_menu(Some(menu)).is_ok() {
+            *RENDERED_MENU
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(next);
+        }
+    });
+    if let Err(error) = scheduled {
+        eprintln!("fcode-desktop: cannot schedule tray menu update: {error}");
     }
 }
 
@@ -864,50 +931,58 @@ pub async fn refresh_sessions_off_thread(app: &AppHandle) -> Result<(), String> 
     .await
 }
 
+type SessionStatusMap = HashMap<String, TraySessionStatus>;
+
+fn session_status_map(sessions: &[TraySession]) -> SessionStatusMap {
+    sessions
+        .iter()
+        .map(|session| (session.id.clone(), session.status))
+        .collect()
+}
+
+/// Compare one daemon snapshot with the last remembered snapshot. The first
+/// observation only establishes a baseline, so startup, returning from a
+/// visible window and a daemon that comes back never replay old transitions.
+fn background_notices(
+    previous: Option<&SessionStatusMap>,
+    sessions: &[TraySession],
+) -> Vec<(BackgroundNotice, TraySession)> {
+    let Some(previous) = previous else {
+        return Vec::new();
+    };
+    let mut notices = Vec::new();
+    for session in sessions {
+        let prior = previous.get(&session.id).copied();
+        match session.status {
+            TraySessionStatus::Idle if prior == Some(TraySessionStatus::Running) => {
+                notices.push((BackgroundNotice::TurnFinished, session.clone()));
+            }
+            TraySessionStatus::AwaitingApproval
+                if prior != Some(TraySessionStatus::AwaitingApproval) =>
+            {
+                notices.push((BackgroundNotice::ApprovalRequired, session.clone()));
+            }
+            _ => {}
+        }
+    }
+    notices
+}
+
 #[derive(Default)]
 struct BackgroundMonitor {
-    initialized: bool,
-    statuses: HashMap<String, TraySessionStatus>,
+    statuses: Option<SessionStatusMap>,
 }
 
 impl BackgroundMonitor {
-    fn adopt_statuses(&mut self, sessions: &[TraySession]) {
-        self.initialized = true;
-        self.statuses = sessions
-            .iter()
-            .map(|session| (session.id.clone(), session.status))
-            .collect();
+    /// Forget the previous snapshot so the next snapshot only becomes a new
+    /// baseline. Used while a window is visible and while the daemon is away.
+    fn reset(&mut self) {
+        self.statuses = None;
     }
 
     fn observe(&mut self, sessions: &[TraySession]) -> Vec<(BackgroundNotice, TraySession)> {
-        let mut notices = Vec::new();
-        if !self.initialized {
-            for session in sessions {
-                if session.status == TraySessionStatus::AwaitingApproval {
-                    notices.push((BackgroundNotice::ApprovalRequired, session.clone()));
-                }
-            }
-            self.initialized = true;
-        } else {
-            for session in sessions {
-                let previous = self.statuses.get(&session.id).copied();
-                match session.status {
-                    TraySessionStatus::Idle if previous == Some(TraySessionStatus::Running) => {
-                        notices.push((BackgroundNotice::TurnFinished, session.clone()));
-                    }
-                    TraySessionStatus::AwaitingApproval
-                        if previous != Some(TraySessionStatus::AwaitingApproval) =>
-                    {
-                        notices.push((BackgroundNotice::ApprovalRequired, session.clone()));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        self.statuses = sessions
-            .iter()
-            .map(|session| (session.id.clone(), session.status))
-            .collect();
+        let notices = background_notices(self.statuses.as_ref(), sessions);
+        self.statuses = Some(session_status_map(sessions));
         notices
     }
 }
@@ -927,16 +1002,13 @@ fn start_background_monitor(app: &AppHandle) {
                 if QUIT_REQUESTED.load(Ordering::SeqCst) {
                     break;
                 }
-                if app.get_webview_window("main").is_some() {
-                    let cached = SESSIONS
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone();
-                    monitor.adopt_statuses(&cached);
+                if !is_hidden_from_ordinary_windows(&app) {
+                    monitor.reset();
                     interval = TRAY_MONITOR_INTERVAL;
                     continue;
                 }
                 let Some(sessions) = refresh_sessions_capture(&app) else {
+                    monitor.reset();
                     interval = (interval * 2).min(TRAY_MONITOR_MAX_BACKOFF);
                     continue;
                 };
@@ -1020,9 +1092,6 @@ fn position_popover_window(
 }
 
 fn ensure_popover_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
-    let _guard = POPOVER_WINDOW_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(window) = app.get_webview_window(POPOVER_LABEL) {
         return Some(window);
     }
@@ -1060,25 +1129,35 @@ fn toggle_popover(app: &AppHandle, click_point: Option<(f64, f64)>) {
     spawn_tray_task(move || toggle_popover_blocking(&app, click_point));
 }
 
-fn toggle_popover_blocking(
+fn toggle_popover_on_main(
     app: &AppHandle,
     click_point: Option<(f64, f64)>,
-) -> Result<(), String> {
-    let _guard = POPOVER_TOGGLE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+) -> Result<bool, String> {
     let Some(window) = ensure_popover_window(app) else {
-        return restore_main_window_blocking(app);
+        restore_main_window_on_main(app)?;
+        return Ok(false);
     };
     if window.is_visible().unwrap_or(false) {
         let _ = window.hide();
-        return Ok(());
+        return Ok(false);
     }
     position_popover_window(app, &window, click_point);
     let _ = window.show();
     let _ = window.set_focus();
     let _ = app.emit("tray-popover-refresh", ());
-    refresh_sessions(app);
+    Ok(true)
+}
+
+fn toggle_popover_blocking(
+    app: &AppHandle,
+    click_point: Option<(f64, f64)>,
+) -> Result<(), String> {
+    let shown = run_on_main_thread_blocking(app, move |app| {
+        toggle_popover_on_main(app, click_point)
+    })??;
+    if shown {
+        refresh_sessions(app);
+    }
     Ok(())
 }
 
@@ -1122,16 +1201,19 @@ pub async fn open_session_in_desktop(app: &AppHandle, session_id: &str) -> Resul
 }
 
 fn open_session_in_desktop_blocking(app: &AppHandle, session_id: &str) -> Result<(), String> {
-    let id = session_id.trim();
+    let id = session_id.trim().to_string();
+    run_on_main_thread_blocking(app, move |app| {
+        open_session_in_desktop_on_main(app, &id)
+    })?
+}
+
+fn open_session_in_desktop_on_main(app: &AppHandle, id: &str) -> Result<(), String> {
     if let Some(popover) = app.get_webview_window(POPOVER_LABEL) {
         let _ = popover.hide();
     }
     if id.is_empty() {
-        return restore_main_window_blocking(app);
+        return restore_main_window_on_main(app);
     }
-    let _guard = MAIN_WINDOW_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(window) = target_window(app) {
         focus_existing_window(&window)?;
         remember_pending_session(window.label(), id);
@@ -1155,13 +1237,23 @@ pub fn continue_session_in_tui(session_id: &str) -> Result<(), String> {
     launch_tui_for(Some(session_id))
 }
 
+/// True when no ordinary window (the main window or any secondary window) is
+/// visible and unminimized. The quick panel does not count as a foreground
+/// window for notifications.
 fn is_main_hidden(app: &AppHandle) -> bool {
-    match app.get_webview_window("main") {
-        Some(window) => {
+    !is_hidden_from_ordinary_windows(app)
+}
+
+/// True when every ordinary window (all labels except the quick panel) is
+/// absent, hidden, or minimized. The popover never counts as a foreground
+/// window for notifications.
+fn is_hidden_from_ordinary_windows(app: &AppHandle) -> bool {
+    app.webview_windows()
+        .into_iter()
+        .filter(|(label, _)| label != POPOVER_LABEL)
+        .all(|(_, window)| {
             !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false)
-        }
-        None => true,
-    }
+        })
 }
 
 #[cfg(unix)]
@@ -1237,7 +1329,7 @@ fn send_native_notification(_app_id: &str, _title: &str, _body: &str) -> Result<
 }
 
 /// Send a native OS notification when a background turn finishes or pauses on
-/// approval while the main window is hidden or unloaded. Returns whether a
+/// approval while no ordinary window is visible. Returns whether a
 /// notification was actually emitted.
 pub fn notify_background(
     app: &AppHandle,
@@ -1530,23 +1622,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn background_monitor_notifies_on_first_awaiting_and_observed_transitions() {
-        fn session(id: &str, title: &str, status: TraySessionStatus) -> TraySession {
-            TraySession {
-                id: id.to_string(),
-                title: title.to_string(),
-                status,
-            }
+    fn test_session(id: &str, title: &str, status: TraySessionStatus) -> TraySession {
+        TraySession {
+            id: id.to_string(),
+            title: title.to_string(),
+            status,
         }
+    }
 
-        let idle = session("idle", "Idle", TraySessionStatus::Idle);
-        let running = session("run", "Run", TraySessionStatus::Running);
-        let awaiting = session("ask", "Ask", TraySessionStatus::AwaitingApproval);
-        let done = session("run", "Run", TraySessionStatus::Idle);
+    #[test]
+    fn background_notices_fire_once_for_running_to_idle_and_new_pending_approval() {
+        let idle = test_session("idle", "Idle", TraySessionStatus::Idle);
+        let running = test_session("run", "Run", TraySessionStatus::Running);
+        let awaiting = test_session("ask", "Ask", TraySessionStatus::AwaitingApproval);
+        let done = test_session("run", "Run", TraySessionStatus::Idle);
 
         let mut monitor = BackgroundMonitor::default();
         assert!(monitor.observe(&[idle.clone(), running.clone()]).is_empty());
+
         let notices = monitor.observe(&[idle.clone(), done.clone(), awaiting.clone()]);
         assert_eq!(notices.len(), 2);
         assert!(notices.iter().any(|(notice, session)| {
@@ -1555,16 +1648,66 @@ mod tests {
         assert!(notices.iter().any(|(notice, session)| {
             *notice == BackgroundNotice::ApprovalRequired && session.id == "ask"
         }));
-        assert!(monitor.observe(&[idle.clone(), done, awaiting.clone()]).is_empty());
 
-        monitor.adopt_statuses(std::slice::from_ref(&awaiting));
-        assert!(monitor.observe(&[awaiting.clone(), idle.clone()]).is_empty());
+        assert!(monitor.observe(&[idle.clone(), done.clone(), awaiting.clone()]).is_empty());
+        assert!(monitor.observe(&[idle.clone(), done, awaiting]).is_empty());
 
-        let mut fresh = BackgroundMonitor::default();
-        assert_eq!(
-            fresh.observe(&[awaiting.clone(), idle]),
-            vec![(BackgroundNotice::ApprovalRequired, awaiting)]
-        );
+        let idle_again = test_session("run", "Run", TraySessionStatus::Idle);
+        let approval_again = test_session("ask", "Ask", TraySessionStatus::AwaitingApproval);
+        let cleared = test_session("ask", "Ask", TraySessionStatus::Idle);
+        assert!(monitor.observe(&[idle.clone(), idle_again, cleared]).is_empty());
+        let reopened = monitor.observe(&[idle.clone(), test_session("run", "Run", TraySessionStatus::Idle), approval_again.clone()]);
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened[0].0, BackgroundNotice::ApprovalRequired);
+        assert_eq!(reopened[0].1.id, "ask");
+        assert!(monitor.observe(&[idle, test_session("run", "Run", TraySessionStatus::Idle), approval_again]).is_empty());
+    }
+
+    #[test]
+    fn first_look_after_start_visible_windows_or_daemon_absence_only_remembers() {
+        let idle = test_session("idle", "Idle", TraySessionStatus::Idle);
+        let running = test_session("run", "Run", TraySessionStatus::Running);
+        let awaiting = test_session("ask", "Ask", TraySessionStatus::AwaitingApproval);
+
+        let mut monitor = BackgroundMonitor::default();
+        assert!(monitor.observe(&[running.clone(), awaiting.clone()]).is_empty());
+        let finished = monitor.observe(&[
+            idle.clone(),
+            test_session("run", "Run", TraySessionStatus::Idle),
+            awaiting.clone(),
+        ]);
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].0, BackgroundNotice::TurnFinished);
+
+        monitor.reset();
+        assert!(monitor.observe(&[idle.clone(), awaiting.clone()]).is_empty());
+        let next = monitor.observe(&[
+            idle,
+            test_session("ask", "Ask", TraySessionStatus::Idle),
+        ]);
+        assert!(next.is_empty());
+
+        let mut interval = BackgroundMonitor::default();
+        assert!(interval.observe(std::slice::from_ref(&running)).is_empty());
+        interval.reset();
+        let after_away = interval.observe(&[
+            test_session("run", "Run", TraySessionStatus::Idle),
+        ]);
+        assert!(after_away.is_empty());
+        assert!(interval
+            .observe(&[test_session("run", "Run", TraySessionStatus::AwaitingApproval)])
+            .iter()
+            .any(|(notice, _)| *notice == BackgroundNotice::ApprovalRequired));
+    }
+
+    #[test]
+    fn quit_destroys_a_lingering_popover_only_when_the_app_should_exit() {
+        assert!(should_destroy_popover_on_last_window(0, true, true, false, false));
+        assert!(!should_destroy_popover_on_last_window(1, true, true, false, false));
+        assert!(!should_destroy_popover_on_last_window(0, false, true, false, false));
+        assert!(!should_destroy_popover_on_last_window(0, true, true, true, false));
+        assert!(should_destroy_popover_on_last_window(0, true, true, true, true));
+        assert!(should_destroy_popover_on_last_window(0, true, false, true, false));
     }
 
     #[test]

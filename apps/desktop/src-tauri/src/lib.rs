@@ -2485,19 +2485,6 @@ fn tray_ack_pending_session(window: Window, expected: String) -> Result<(), Stri
     Ok(())
 }
 
-#[tauri::command]
-#[specta::specta]
-async fn tray_notify_background(
-    app: AppHandle,
-    kind: String,
-    session_id: Option<String>,
-    title: Option<String>,
-) -> Result<bool, String> {
-    let notified = tray::notify_background(&app, &kind, session_id.as_deref(), title.as_deref());
-    tray::refresh_sessions_off_thread(&app).await?;
-    notified
-}
-
 fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
@@ -2534,7 +2521,6 @@ fn specta_builder() -> Builder<tauri::Wry> {
             tray_set_locale,
             tray_refresh,
             tray_session_action,
-            tray_notify_background,
             tray_take_pending_session,
             tray_ack_pending_session,
         ])
@@ -2621,12 +2607,16 @@ pub fn run() {
         })
         .build(context)
         .expect("build fcode desktop")
-        .run(|_app, event| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
-                if tray::should_prevent_exit() {
-                    api.prevent_exit();
-                }
+        .run(|app, event| match event {
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::Destroyed,
+                ..
+            } => tray::on_window_destroyed(app, &label),
+            tauri::RunEvent::ExitRequested { api, .. } if tray::should_prevent_exit() => {
+                api.prevent_exit();
             }
+            _ => {}
         });
 }
 

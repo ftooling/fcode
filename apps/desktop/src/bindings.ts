@@ -300,14 +300,6 @@ async traySessionAction(action: string, sessionId: string) : Promise<Result<null
     else return { status: "error", error: e  as any };
 }
 },
-async trayNotifyBackground(kind: string, sessionId: string | null, title: string | null) : Promise<Result<boolean, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("tray_notify_background", { kind, sessionId, title }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
 async trayTakePendingSession() : Promise<string | null> {
     return await TAURI_INVOKE("tray_take_pending_session");
 },

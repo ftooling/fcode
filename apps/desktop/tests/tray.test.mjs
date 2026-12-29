@@ -111,7 +111,7 @@ test("tray menu exposes up to five dynamic sessions with per-session actions", (
   assert.match(trayRs, /Some\(SessionMenuAction::ContinueTui\(id\)\) => \{[\s\S]*?continue_session_in_tui/);
 });
 
-test("Rust tray monitor runs only while the main WebView is absent", () => {
+test("Rust tray monitor runs only while no ordinary WebView window is visible", () => {
   assert.ok(!trayRs.includes("setInterval"), "tray.rs must not install a JS polling timer");
   assert.ok(trayRs.includes("pub fn refresh_sessions"));
   assert.ok(trayRs.includes("button: MouseButton::Right"));
@@ -119,7 +119,8 @@ test("Rust tray monitor runs only while the main WebView is absent", () => {
   assert.ok(trayRs.includes("tray-popover-refresh"));
   assert.ok(trayRs.includes("start_background_monitor"));
   assert.ok(trayRs.includes("BackgroundMonitor"));
-  assert.match(trayRs, /get_webview_window\("main"\)\.is_some\(\)/);
+  assert.ok(trayRs.includes("!is_hidden_from_ordinary_windows(&app)"));
+  assert.ok(trayRs.includes('filter(|(label, _)| label != POPOVER_LABEL)'));
   assert.ok(!trayRs.includes("There is deliberately no background timer"));
 });
 
@@ -171,12 +172,13 @@ test("compact tray quick-popover supports one-click approvals and session action
   assert.ok(mainTs.includes("tray-state".replace("state", "open-session")) || mainTs.includes("tray-open-session"));
 });
 
-test("desktop background transitions notify the Rust tray bridge only when hidden", () => {
-  assert.ok(mainTs.includes("observeBackgroundActivity"));
-  assert.ok(mainTs.includes("document.hidden"));
-  assert.ok(mainTs.includes("trayNotifyBackground"));
-  assert.ok(trayActivityTs.includes('"approval_required"'));
-  assert.ok(trayActivityTs.includes('"turn_finished"'));
+test("Rust monitor is the only background notification source", () => {
+  assert.ok(!mainTs.includes("observeBackgroundActivity"));
+  assert.ok(!mainTs.includes("trayNotifyBackground"));
+  assert.ok(!trayActivityTs.includes("TrayActivityTracker"));
+  assert.ok(trayRs.includes("fn background_notices("));
+  assert.ok(trayRs.includes("BackgroundMonitor"));
+  assert.ok(trayRs.includes("start_background_monitor"));
   assert.ok(mainTs.includes("traySetLocale"));
   assert.ok(mainTs.includes("trayRefresh"));
 });
@@ -186,11 +188,12 @@ test("Rust bridge registers tray commands and exports them through specta", () =
     "tray_set_locale",
     "tray_refresh",
     "tray_session_action",
-    "tray_notify_background",
   ]) {
     assert.ok(libRs.includes(`fn ${command}(`), `missing command ${command}`);
     assert.ok(libRs.includes(`${command},`), `command ${command} must be registered in collect_commands`);
   }
+  assert.ok(!libRs.includes("fn tray_notify_background("));
+  assert.ok(!bindingsTs.includes("trayNotifyBackground"));
   assert.ok(libRs.includes("tray::set_locale"));
   assert.ok(libRs.includes("tray::setup"));
 });
@@ -327,45 +330,24 @@ test("popover approval replay preserves pending and resolved tail semantics", as
   assert.deepEqual(wrappedSnapshot, { approvalId: "approval-101", summary: "wrapped" });
 });
 
-test("hidden idle ticks observe completion before skipping API polling", () => {
+test("hidden idle ticks skip API polling while active or pending sessions keep refreshing", () => {
   const activity = loadTsModule("src/lib/tray-activity.ts");
-  const tracker = new activity.TrayActivityTracker();
-  const active = tracker.observe({
-    hidden: true,
-    active: true,
-    approvalPending: false,
-    approvalId: "",
-    sessionId: "ses-1",
-    title: "Fix tray",
-  });
-  assert.equal(active.refresh, true);
-  assert.equal(active.notice, null);
-  const finished = tracker.observe({
-    hidden: true,
-    active: false,
-    approvalPending: false,
-    approvalId: "",
-    sessionId: "ses-1",
-    title: "Fix tray",
-  });
-  assert.equal(finished.notice?.kind, "turn_finished");
-  assert.equal(finished.notice?.sessionId, "ses-1");
-
-  let observed = 0;
-  let polled = 0;
-  activity.runSessionPollTick({
-    hidden: true,
-    pending: false,
-    approvalPending: false,
-    observe: () => {
-      observed += 1;
-    },
-    poll: () => {
-      polled += 1;
-    },
-  });
-  assert.equal(observed, 1);
-  assert.equal(polled, 0);
+  const tick = (hidden, pending, approvalPending) => {
+    let polled = 0;
+    activity.runSessionPollTick({
+      hidden,
+      pending,
+      approvalPending,
+      poll: () => {
+        polled += 1;
+      },
+    });
+    return polled;
+  };
+  assert.equal(tick(true, false, false), 0);
+  assert.equal(tick(true, true, false), 1);
+  assert.equal(tick(true, false, true), 1);
+  assert.equal(tick(false, false, false), 1);
   assert.ok(mainTs.includes("runSessionPollTick({"));
 });
 
@@ -383,37 +365,20 @@ test("tray rust bridge uses installed app identity and off-thread commands", () 
   assert.match(libRs, /async fn tray_set_locale\(/);
   assert.match(libRs, /async fn tray_refresh\(/);
   assert.match(libRs, /async fn tray_session_action\(/);
-  assert.match(libRs, /async fn tray_notify_background\(/);
+  assert.ok(!libRs.includes("tray_notify_background"));
   assert.ok(libRs.includes("refresh_sessions_off_thread"));
 });
 
-test("hidden completion notices re-arm per new active period and follow session switches", () => {
-  const activity = loadTsModule("src/lib/tray-activity.ts");
-  const tracker = new activity.TrayActivityTracker();
-  const base = { hidden: true, approvalPending: false, approvalId: "", sessionId: "ses-1", title: "Fix tray" };
-  tracker.observe({ ...base, active: true });
-  const first = tracker.observe({ ...base, active: false });
-  assert.equal(first.notice?.kind, "turn_finished");
-  const repeat = tracker.observe({ ...base, active: false });
-  assert.equal(repeat.notice, null);
-  tracker.observe({ ...base, active: true });
-  const second = tracker.observe({ ...base, active: false });
-  assert.equal(second.notice?.kind, "turn_finished");
-
-  const switcher = new activity.TrayActivityTracker();
-  switcher.observe({ ...base, active: true });
-  const other = switcher.observe({ ...base, active: false, sessionId: "ses-2" });
-  assert.equal(other.notice, null);
-
-  const approvalTracker = new activity.TrayActivityTracker();
-  const asked = approvalTracker.observe({
-    ...base, active: true, approvalPending: true, approvalId: "approval-1",
-  });
-  assert.equal(asked.notice?.kind, "approval_required");
-  const askedAgain = approvalTracker.observe({
-    ...base, active: true, approvalPending: true, approvalId: "approval-1",
-  });
-  assert.equal(askedAgain.notice, null);
+test("tray menu updates run on the main thread and popover creation happens there too", () => {
+  assert.match(trayRs, /fn apply_menu_if_changed[\s\S]*?app\.run_on_main_thread\(move \|\|/);
+  assert.ok(trayRs.includes("fn run_on_main_thread_blocking"));
+  assert.ok(trayRs.includes("fn toggle_popover_on_main"));
+  assert.ok(trayRs.includes("fn open_session_in_desktop_on_main"));
+  assert.ok(!trayRs.includes("POPOVER_TOGGLE_LOCK"));
+  assert.ok(!trayRs.includes("POPOVER_WINDOW_LOCK"));
+  assert.ok(!trayRs.includes("MAIN_WINDOW_LOCK"));
+  assert.ok(trayRs.includes("fn should_destroy_popover_on_last_window("));
+  assert.ok(libRs.includes("tray::on_window_destroyed(app, &label)"));
 });
 
 test("popover suppresses approvals the user already resolved in this popover", () => {

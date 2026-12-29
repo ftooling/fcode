@@ -58,7 +58,7 @@ import { openRenameSessionDialog } from "./components/shell-events";
 import { initTerminal, toggleTerminal } from "./components/terminal";
 import { getLocale, setLocale, t } from "./i18n";
 import { displayWorkspacePath, sessionDisplayTitle, workspaceName } from "./lib/format";
-import { TrayActivityTracker, runSessionPollTick } from "./lib/tray-activity";
+import { runSessionPollTick } from "./lib/tray-activity";
 import {
   POPOVER_BODY_STYLE,
   buildPopoverSessions,
@@ -104,40 +104,6 @@ import {
 } from "./state/actions";
 import { persistLocale, rememberWorkspace, saveWorkspaces, setStreamingRenderCallback, state } from "./state/store";
 
-const trayActivity = new TrayActivityTracker();
-
-async function observeBackgroundActivity(): Promise<void> {
-  const status = String(state.sessionStatus ?? "");
-  const approval = state.approval;
-  const approvalPending = approval?.state === "pending" && Boolean(approval?.approval_id);
-  const activeNow =
-    Boolean(state.pending)
-    || status === "active"
-    || status === "running"
-    || status === "awaiting_approval"
-    || approvalPending;
-  const decision = trayActivity.observe({
-    hidden: document.hidden,
-    active: activeNow,
-    approvalPending,
-    approvalId: String(approval?.approval_id ?? ""),
-    sessionId: state.session ?? "",
-    title: state.title ?? "",
-  });
-  if (decision.refresh) {
-    void commands.trayRefresh().catch(() => {});
-  }
-  if (decision.notice) {
-    await commands
-      .trayNotifyBackground(
-        decision.notice.kind,
-        decision.notice.sessionId,
-        decision.notice.title,
-      )
-      .catch(() => null);
-  }
-}
-
 async function poll(): Promise<void> {
   if (state.polling) return;
   state.polling = true;
@@ -147,9 +113,6 @@ async function poll(): Promise<void> {
       await loadSessionSummary();
     }
     await loadSwarm();
-    if (document.hidden) {
-      await observeBackgroundActivity();
-    }
   } catch {
     // Daemon may be restarting; retry cleanly.
   } finally {
@@ -632,7 +595,6 @@ async function boot(): Promise<void> {
       void commands.trayRefresh().catch(() => {});
     }
     wasHidden = hidden;
-    void observeBackgroundActivity();
   };
   document.addEventListener("visibilitychange", syncVisibility);
   syncVisibility();
@@ -644,9 +606,6 @@ async function boot(): Promise<void> {
       hidden: document.hidden,
       pending: Boolean(state.pending),
       approvalPending: state.approval?.state === "pending",
-      observe: () => {
-        void observeBackgroundActivity();
-      },
       poll: () => {
         void poll();
       },
