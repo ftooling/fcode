@@ -257,13 +257,16 @@ value (`1`, `true`, `yes`, `on`, or `enabled`); it is off by default.
   server for that workspace and language is terminated instead of reused.
 - When allowed, the server runs through the `fcode-daemon sandbox-exec` helper
   with the same workspace and read-only toolchain/system access as
-  `run_command`, and with network disabled (`allow_network = false`): Landlock
-  denies writes outside the workspace and TCP bind/connect on Linux, Seatbelt
-  denies `network*` and writes outside the workspace on macOS, and AppContainer
-  omits the `internetClient` capability and grants writes only to the workspace
-  and scoped temp directory on Windows. If the helper, native sandbox, or
-  platform support is missing or setup fails, no server starts and the edit
-  proceeds without diagnostics; there is no unsandboxed fallback.
+  `run_command`, and with `allow_network = false`. On Linux, Landlock denies
+  writes outside the workspace and refuses TCP bind/connect; UDP and other
+  socket families are not covered by Landlock and remain reachable there
+  (closing that gap needs a socket filter or network namespace and is tracked
+  separately). Seatbelt denies `network*` and writes outside the workspace on
+  macOS, and AppContainer omits the `internetClient` capability and grants
+  writes only to the workspace and scoped temp directory on Windows. If the
+  helper, native sandbox, or platform support is missing or setup fails, no
+  server starts and the edit proceeds without diagnostics; there is no
+  unsandboxed fallback.
 - The child environment is cleared to an explicit allowlist, `PATH` is filtered
   to absolute non-workspace directories, and `TMPDIR`/`TMP`/`TEMP` point at
   `workspace/.fcode-tmp`.

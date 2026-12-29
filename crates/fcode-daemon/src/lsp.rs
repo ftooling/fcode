@@ -12,9 +12,11 @@
 //! question under the same `run_command` authorization (shell enabled, a
 //! prompt-free permission mode, and an allowlisted resolved server name). The
 //! process always runs inside the `run_command` OS sandbox helper with
-//! workspace access and no network capability, and a warm server is retired
-//! instead of reused when that permission is gone. rust-analyzer settings
-//! additionally disable build scripts, proc macros, and check-on-save.
+//! workspace access and restricted network (on Linux Landlock refuses TCP
+//! bind/connect; UDP and other socket families are not covered there), and a
+//! warm server is retired instead of reused when that permission is gone.
+//! rust-analyzer settings additionally disable build scripts, proc macros,
+//! and check-on-save.
 //!
 //! Each warm server runs in its own process group on Unix and inside a
 //! kill-on-close Windows Job Object, created suspended and assigned before it
@@ -460,7 +462,8 @@ impl LspServer {
         let _ = std::fs::create_dir_all(&temp_dir);
 
         // Servers always run through the same sandbox helper as `run_command`,
-        // with workspace access and no network capability.
+        // with workspace access and restricted network (see the module
+        // documentation: Landlock refuses TCP on Linux, not UDP).
         let mut child_command =
             crate::dispatcher::sandboxed_command(&command.program, &command.args, &root, false)
                 .ok()?;
