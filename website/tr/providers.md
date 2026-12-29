@@ -1,3 +1,8 @@
+---
+description: "Bir model sağlayıcısı bağlayın, anahtarını saklayın ve fcode'un hangi modelleri kullanabileceğini seçin. Her rota açıktır, sessiz yedek yoktur."
+tagline: "Model sağlayıcılarını bağlayın, anahtarları yönetin ve açık model listeleri belirleyin."
+---
+
 # Sağlayıcılar ve Modeller
 
 Durum: v1.0.10. fcode'da model yönlendirme açık kalır ve iki kural her yerde geçerlidir:

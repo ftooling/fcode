@@ -1,3 +1,8 @@
+---
+description: "Check which open protocols and formats fcode uses, how each version is pinned in the code, and what the project does not claim to support."
+tagline: "Protocols and formats fcode follows, with pinned versions you can check."
+---
+
 # Open Standards
 
 Status: v1.0.10. fcode speaks protocols it does not own. This page records what

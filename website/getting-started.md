@@ -1,3 +1,8 @@
+---
+description: "Install fcode, start the local service, connect a model provider and run your first checked coding task from the terminal or desktop app."
+tagline: "Install fcode and run your first verified coding task from the command line."
+---
+
 # Getting Started (v1.0.10)
 
 fcode is a native Rust coding-agent harness. One daemon owns the journal and the
