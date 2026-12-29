@@ -282,7 +282,8 @@ value (`1`, `true`, `yes`, `on`, or `enabled`); it is off by default.
   reusing it for the next edit. A result accepted from a publication without
   a `version` also retires it, and an exchange cancelled before completion
   poisons its server, so an unattributable late publication can never be
-  reported for a later edit.
+  reported for a later edit; an edit that finds a poisoned entry retries
+  once against a fresh server.
 - Diagnostics text is bounded in size and stripped of control characters
   before it is appended to the tool result, so a compromised server cannot
   inject terminal escape sequences; dropped or malformed server messages
