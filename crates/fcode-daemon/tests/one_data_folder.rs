@@ -209,6 +209,35 @@ fn the_production_probe_follows_symlinks_before_naming_a_folder() {
     std::fs::create_dir_all(old.join("skills")).expect("create skills");
     assert_eq!(
         unshared_plugins_dirs_with(&env, false, Profile::Stable, &probe),
+        vec![old.clone()]
+    );
+
+    // A legacy folder holding only the plugins.json toggle file is also
+    // named by the production probe.
+    std::fs::remove_dir_all(old.join("skills")).expect("remove skills");
+    std::fs::write(old.join("plugins.json"), b"{}").expect("write plugins.json");
+    assert_eq!(
+        unshared_plugins_dirs_with(&env, false, Profile::Stable, &probe),
         vec![old]
+    );
+}
+
+/// A data folder symlinked onto the legacy folder holds the same journal
+/// physically, so `split_data_journals` must not report two journals.
+#[cfg(unix)]
+#[test]
+fn split_data_journals_compare_journals_physically() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let home = root.path().join("home");
+    let xdg = root.path().join("xdg-data");
+    let preferred = xdg.join("fcode");
+    let legacy = home.join(".local").join("share").join("fcode");
+    write_journal(&legacy);
+    std::fs::create_dir_all(&xdg).expect("create xdg data");
+    std::os::unix::fs::symlink(&legacy, &preferred).expect("symlink");
+    let env = fake_env(&[("HOME", home.as_path()), ("XDG_DATA_HOME", xdg.as_path())]);
+    assert_eq!(
+        split_data_journals_with(&env, false, Profile::Stable, &has_journal),
+        None
     );
 }

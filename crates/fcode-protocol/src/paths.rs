@@ -154,8 +154,8 @@ fn legacy_data_dir(get: &dyn Fn(&str) -> Option<OsString>, profile: Profile) -> 
 /// `~/.local/share/<app>` folder hold a journal (issue #114). Nothing is
 /// merged: the platform folder is in use and this lets the daemon log one
 /// line and `fcode doctor` name both folders with the command that opens the
-/// other. `None` when an explicit `FCODE_DATA_DIR` is set, the folders
-/// coincide, or at most one folder holds a journal.
+/// other. `None` when an explicit `FCODE_DATA_DIR` is set, the journals are
+/// the same physical file, or at most one folder holds a journal.
 #[must_use]
 pub fn split_data_journals() -> Option<(PathBuf, PathBuf)> {
     split_data_journals_with(
@@ -179,7 +179,12 @@ pub fn split_data_journals_with(
     }
     let preferred = preferred_data_dir(get, on_windows, profile);
     let legacy = legacy_data_dir(get, profile)?;
-    if legacy != preferred && has_journal(&preferred) && has_journal(&legacy) {
+    let preferred_journal = preferred.join(JOURNAL_FILE);
+    let legacy_journal = legacy.join(JOURNAL_FILE);
+    if !same_physical_path(&preferred_journal, &legacy_journal)
+        && has_journal(&preferred)
+        && has_journal(&legacy)
+    {
         Some((preferred, legacy))
     } else {
         None
@@ -187,8 +192,8 @@ pub fn split_data_journals_with(
 }
 
 /// Old profile-less config folders that are no longer read, when they differ
-/// from the unified [`config_dir`] and still hold a `plugins` or `skills`
-/// folder (issue #114):
+/// from the unified [`config_dir`] and still hold a `plugins` folder, a
+/// `skills` folder, or a `plugins.json` file (issue #114):
 ///
 /// * `~/.config/fcode`, the pre-#114 fallback written without
 ///   `XDG_CONFIG_HOME` and without the profile suffix;
@@ -213,8 +218,9 @@ pub fn unshared_plugins_dirs() -> Vec<PathBuf> {
 /// Production content probe for [`unshared_plugins_dirs`] (review thread on
 /// issue #114): a candidate folder that is the current config folder after
 /// canonicalization, e.g. `~/.config/fcode` symlinked to that folder,
-/// holds plugins and skills that *are* read, so it is not a candidate. The
-/// pure core keeps its filesystem-free lexical comparison.
+/// holds plugins, skills, or a `plugins.json` file that *are* read, so it is
+/// not a candidate. The pure core keeps its filesystem-free lexical
+/// comparison.
 pub fn plugins_or_skills_probe(
     get: &dyn Fn(&str) -> Option<OsString>,
     on_windows: bool,
@@ -222,16 +228,18 @@ pub fn plugins_or_skills_probe(
 ) -> impl Fn(&Path) -> bool + use<> {
     let current = config_dir_with(get, on_windows, profile);
     move |candidate| {
-        !same_physical_folder(candidate, &current)
-            && (candidate.join("plugins").exists() || candidate.join("skills").exists())
+        !same_physical_path(candidate, &current)
+            && (candidate.join("plugins").exists()
+                || candidate.join("skills").exists()
+                || candidate.join("plugins.json").exists())
     }
 }
 
-/// True when both paths name the same folder: their canonical forms are
-/// equal when both can be computed (a symlink then resolves to the folder it
+/// True when both paths name the same entry: their canonical forms are
+/// equal when both can be computed (a symlink then resolves to the entry it
 /// points at), falling back to lexical equality while either path is missing
 /// or cannot be canonicalized.
-fn same_physical_folder(left: &Path, right: &Path) -> bool {
+fn same_physical_path(left: &Path, right: &Path) -> bool {
     match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right,

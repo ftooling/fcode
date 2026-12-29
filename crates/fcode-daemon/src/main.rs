@@ -115,13 +115,24 @@ fn validate_http_bind(addr: &str, allow_remote: bool, token: Option<&str>) -> Re
     Ok(())
 }
 
+/// True when both paths name the same entry: their canonical forms are equal
+/// when both can be computed (so a relative `--db fcode.sqlite3` resolves to
+/// the working folder's journal), falling back to lexical equality while
+/// either path is missing or cannot be canonicalized.
+fn same_physical_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
 /// True when `db` is the journal file of `folder`, the path the CLI launcher
 /// of `ensure_daemon` passes when it starts the daemon on the resolver's
 /// data folder. Another `--db` selects a journal in neither default folder
 /// (issue #114 review thread: the split-journal notice may not name a folder
 /// this daemon does not open).
 fn opens_journal_of(db: &std::path::Path, folder: &std::path::Path) -> bool {
-    db == folder.join(fcode_protocol::paths::JOURNAL_FILE)
+    same_physical_path(db, &folder.join(fcode_protocol::paths::JOURNAL_FILE))
 }
 
 async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -512,12 +523,30 @@ mod tests {
             std::path::Path::new("/srv/chosen/custom.sqlite3"),
             folder
         ));
-        // The bare default and a different file name open nothing here.
+        // A relative name outside that folder and a different file name
+        // open nothing here.
         assert!(!opens_journal_of(
             std::path::Path::new("fcode.sqlite3"),
             folder
         ));
         assert!(!opens_journal_of(&folder.join("telemetry.sqlite3"), folder));
+    }
+
+    #[test]
+    fn the_split_journal_notice_accepts_a_relative_db_in_the_preferred_folder() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let folder = root.path().join("fcode");
+        std::fs::create_dir_all(&folder).expect("create folder");
+        std::fs::write(folder.join(fcode_protocol::paths::JOURNAL_FILE), b"journal")
+            .expect("write journal");
+        let original = std::env::current_dir().expect("current dir");
+        std::env::set_current_dir(&folder).expect("enter folder");
+        let opened = opens_journal_of(
+            std::path::Path::new(fcode_protocol::paths::JOURNAL_FILE),
+            &folder,
+        );
+        std::env::set_current_dir(&original).expect("restore current dir");
+        assert!(opened);
     }
 
     #[test]

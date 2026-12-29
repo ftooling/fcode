@@ -35,15 +35,18 @@ read.
    `$XDG_CONFIG_HOME/<app>` elsewhere, else `~/.config/<app>`, relative
    fallback `.config/<app>`.
 4. **Nothing moves; the doctor explains the rest.** When both folders hold a
-   journal the platform folder is used, the daemon prints one line to its
-   stderr (the wrapper redirects that to `daemon.log`), and `fcode doctor`
-   names both folders and states how to open the other one: end fcode and
-   its daemon, set `FCODE_DATA_DIR` to the other folder, start fcode again.
-   No shell command is printed: it breaks with paths containing spaces or
-   `$`, and a running daemon keeps the other folder open. When plugins or
-   skills sit in an old profile-less config folder (the `~/.config/fcode`
-   fallback, or `%APPDATA%\fcode` on Windows dev and rc runs), `fcode doctor`
-   names that folder too. No copy, no merge, no delete.
+   journal the platform folder is used. A daemon started without
+   `FCODE_DATA_DIR` prints one line to its stderr when it opens that folder's
+   journal (the wrapper redirects that to `daemon.log`); a daemon started by
+   the Desktop app receives `FCODE_DATA_DIR` and does not print it, so there
+   only `fcode doctor` reports. `fcode doctor` names both folders and states
+   how to open the other one: end fcode and its daemon, set `FCODE_DATA_DIR`
+   to the other folder, start fcode again. No shell command is printed: it
+   breaks with paths containing spaces or `$`, and a running daemon keeps the
+   other folder open. When plugins, skills, or a `plugins.json` file sit in
+   an old profile-less config folder (the `~/.config/fcode` fallback, or
+   `%APPDATA%\fcode` on Windows dev and rc runs), `fcode doctor` names that
+   folder too. No copy, no merge, no delete.
 
 ## Why not a move
 
@@ -77,7 +80,8 @@ Linux with and without `XDG_DATA_HOME`, both journals, neither journal,
 legacy-only, `FCODE_DATA_DIR`, and the profile suffix against an injected
 journal probe, and names the old profile-less config folders (the
 `~/.config/fcode` fallback and Windows `%APPDATA%\fcode` for dev and rc
-profiles) against an injected plugins-or-skills probe.
+profiles) against an injected probe that counts plugins, skills, or a
+`plugins.json` file.
 `crates/fcode-daemon/tests/one_data_folder.rs` repeats the
 rows against real files in temporary folders only (never the folders of the
 host, no daemon started) and asserts every surface returns the same folder.

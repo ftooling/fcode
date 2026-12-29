@@ -99,20 +99,19 @@ pub(super) fn cmd_tree(_args: Vec<String>) -> Result<(), String> {
 fn doctor_path_text(path: &std::path::Path, redact: bool) -> String {
     let normalized = fcode_protocol::normalize_display_path(&path.display().to_string());
     if redact {
-        let hidden = hide_home_prefix(
+        redact_text_with_home(
             &normalized,
             fcode_protocol::paths::home_dir_env().as_deref(),
-        );
-        crate::posthog::scrub_text(&hidden)
+        )
     } else {
         normalized
     }
 }
 
-/// The doctor's redaction chain for a normalized display path: first the
-/// home folder becomes `<HOME>`, then the report scrubber runs.
-#[cfg(test)]
-fn redact_display_path(text: &str, home: Option<&std::path::Path>) -> String {
+/// The doctor's redaction chain for any display text: first the home folder
+/// becomes `<HOME>`, then the report scrubber runs. Path lines and the daemon
+/// error text both use this chain so no line can leak the account name.
+fn redact_text_with_home(text: &str, home: Option<&std::path::Path>) -> String {
     crate::posthog::scrub_text(&hide_home_prefix(text, home))
 }
 
@@ -135,18 +134,25 @@ fn hide_home_prefix(text: &str, home: Option<&std::path::Path>) -> String {
         return text.to_string();
     };
     let bytes = text.as_bytes();
-    let is_sep = |byte: Option<&u8>| matches!(byte, Some(b'/' | b'\\'));
+    let is_path_char = |byte: Option<&u8>| match byte {
+        Some(byte) => {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'_' | b'-' | b'.' | b'~')
+                || !byte.is_ascii()
+        }
+        None => false,
+    };
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
     while let Some(offset) = text[from..].find(home.as_str()) {
         let start = from + offset;
         let end = start + home.len();
-        // Only whole path segments count: the home must start at a text
-        // edge or after a separator and end the same way, so
-        // `/srv/people/alice2` and `/not/srv/people/alice` keep their
-        // segments while `/srv/people/alice/.local` is replaced.
-        let whole_segment = (start == 0 || is_sep(bytes.get(start - 1)))
-            && (end == text.len() || is_sep(bytes.get(end)));
+        // Only whole path segments count: the home must not be flanked by a
+        // character that continues a path segment, so `/srv/people/alice2`
+        // and `/not/srv/people/alice` keep their segments while a path inside
+        // a sentence such as `see /srv/people/alice/.local` is replaced.
+        let whole_segment =
+            !is_path_char(bytes.get(start.wrapping_sub(1))) && !is_path_char(bytes.get(end));
         if whole_segment {
             out.push_str(&text[from..start]);
             out.push_str("<HOME>");
@@ -190,9 +196,10 @@ pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
     if let Some(unknown) = args.iter().find(|arg| !matches!(arg.as_str(), "--redact")) {
         return Err(format!("unknown doctor flag `{unknown}`"));
     }
+    let home = fcode_protocol::paths::home_dir_env();
     let clean = |text: &str| {
         if redact {
-            crate::posthog::scrub_text(text)
+            redact_text_with_home(text, home.as_deref())
         } else {
             text.to_string()
         }
@@ -226,10 +233,10 @@ pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
             println!("{line}");
         }
     }
-    // Issue #114: plugins or skills left in an old profile-less config folder
-    // (the `~/.config/fcode` fallback, or `%APPDATA%\fcode` on Windows dev
-    // and rc runs) are not read and are never copied automatically; name
-    // each folder.
+    // Issue #114: plugins, skills, or a plugins.json file left in an old
+    // profile-less config folder (the `~/.config/fcode` fallback, or
+    // `%APPDATA%\fcode` on Windows dev and rc runs) are not read and are
+    // never copied automatically; name each folder.
     for legacy in fcode_protocol::paths::unshared_plugins_dirs() {
         println!(
             "  ! plugins or skills in {} are not read; the config folder is {}",
@@ -407,11 +414,11 @@ mod tests {
         // no account name behind (review thread on #114).
         let home = std::path::Path::new("/srv/people/alice");
         assert_eq!(
-            redact_display_path("/srv/people/alice/.local/share/fcode", Some(home)),
+            redact_text_with_home("/srv/people/alice/.local/share/fcode", Some(home)),
             "<HOME>/.local/share/fcode"
         );
         assert_eq!(
-            redact_display_path(
+            redact_text_with_home(
                 r"C:\Profiles\alice\AppData\Local\fcode",
                 Some(std::path::Path::new(r"C:\Profiles\alice"))
             ),
@@ -421,12 +428,28 @@ mod tests {
         // segments, and a path without a known home reaches the scrubber
         // unchanged.
         assert_eq!(
-            redact_display_path("/srv/people/alice2/fcode", Some(home)),
+            redact_text_with_home("/srv/people/alice2/fcode", Some(home)),
             "/srv/people/alice2/fcode"
         );
         assert_eq!(
-            redact_display_path("/srv/people/alice/fcode", None),
+            redact_text_with_home("/srv/people/alice/fcode", None),
             "/srv/people/alice/fcode"
+        );
+        // Sentence text from the daemon timeout error names daemon.log under
+        // the data folder, so the home is not at a text edge.
+        assert_eq!(
+            redact_text_with_home(
+                "daemon did not become healthy; see /srv/people/alice/.local/share/fcode/daemon.log",
+                Some(home)
+            ),
+            "daemon did not become healthy; see <HOME>/.local/share/fcode/daemon.log"
+        );
+        assert_eq!(
+            redact_text_with_home(
+                r"daemon did not become healthy; see C:\Profiles\alice\AppData\Local\fcode\daemon.log",
+                Some(std::path::Path::new(r"C:\Profiles\alice"))
+            ),
+            r"daemon did not become healthy; see <HOME>\AppData\Local\fcode\daemon.log"
         );
     }
 
@@ -454,7 +477,7 @@ mod tests {
         let text = split_lines(true);
         assert!(!text.contains("/home/user"), "home path leaked: {text}");
         assert!(
-            text.contains("<USER>"),
+            text.contains("<HOME>") || text.contains("<USER>"),
             "redaction placeholder missing: {text}"
         );
         assert!(
