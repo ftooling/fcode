@@ -10,7 +10,7 @@ use std::sync::Arc;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse, ContentBlock,
-    ContentChunk, InitializeRequest, InitializeResponse, McpCapabilities, McpServer,
+    ContentChunk, InitializeRequest, InitializeResponse, McpCapabilities, McpServer, MessageId,
     NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionCapabilities,
     SessionNotification, SessionSystemPromptCapabilities, SessionUpdate, StopReason, SystemPrompt,
     SystemPromptMode, TextContent, ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate,
@@ -220,6 +220,7 @@ async fn execute_turn(
         Cancelled,
         SendError(Error),
     }
+    let mut streamed = crate::executor::StreamReplay::default();
     let exit = loop {
         tokio::select! {
             biased;
@@ -232,7 +233,16 @@ async fn execute_turn(
                 });
             }
             Some(event) = event_rx.recv() => {
-                if let Err(error) = send_v1_event(&connection, &request.session_id, event) {
+                match &event {
+                    ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                        streamed.record(turn_id, text);
+                    }
+                    ExecutorEvent::ToolCallStarted { .. } | ExecutorEvent::StepCompleted { .. } => {
+                        streamed.break_message()
+                    }
+                    _ => {}
+                }
+                if let Err(error) = send_v1_event(&connection, &request.session_id, &streamed, event) {
                     cancel.cancel();
                     break Exit::SendError(error);
                 }
@@ -242,33 +252,72 @@ async fn execute_turn(
             }
         }
     };
-    let reply = match exit {
-        Exit::Cancelled => {
-            // Answer the client promptly, but keep the foreground slot until
-            // the cooperative executor has actually exited.
-            let result = responder.respond(PromptResponse::new(StopReason::Cancelled));
-            let _ = task.await;
-            sessions.finish_prompt(&session_id, &cancel);
-            return result;
-        }
-        Exit::SendError(error) => {
-            // A failed client notification must not leave a detached executor
-            // running after the paper slot is released.
-            let _ = task.await;
-            let result = responder.respond_with_error(error);
-            sessions.finish_prompt(&session_id, &cancel);
-            return result;
-        }
-        Exit::Reply(Ok(reply)) => reply,
-        Exit::Reply(Err(error)) => {
-            let result =
-                responder.respond_with_error(Error::internal_error().data(error.to_string()));
-            sessions.finish_prompt(&session_id, &cancel);
-            return result;
-        }
-    };
+    let reply =
+        match exit {
+            Exit::Cancelled => {
+                // Answer the client promptly, but keep the foreground slot
+                // until the cooperative executor has actually exited. Then
+                // flush what it streamed before releasing the slot: the
+                // engine journals this partial text, so delivering it keeps
+                // the client from reloading to text it was never shown.
+                let result = responder.respond(PromptResponse::new(StopReason::Cancelled));
+                let _ = task.await;
+                while let Ok(event) = event_rx.try_recv() {
+                    match &event {
+                        ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                            streamed.record(turn_id, text);
+                        }
+                        ExecutorEvent::ToolCallStarted { .. }
+                        | ExecutorEvent::StepCompleted { .. } => streamed.break_message(),
+                        _ => {}
+                    }
+                    let _ = send_v1_event(&connection, &request.session_id, &streamed, event);
+                }
+                sessions.finish_prompt(&session_id, &cancel);
+                return result;
+            }
+            Exit::SendError(error) => {
+                // A failed client notification must not leave a detached executor
+                // running after the paper slot is released.
+                let _ = task.await;
+                let result = responder.respond_with_error(error);
+                sessions.finish_prompt(&session_id, &cancel);
+                return result;
+            }
+            Exit::Reply(Ok(reply)) => reply,
+            Exit::Reply(Err(error)) => {
+                // A fast executor can enqueue deltas and fail before the biased
+                // select reaches them. Deliver the retained partial text first:
+                // the engine journals it, and a client that only sees the error
+                // would reload to text it was never shown.
+                while let Ok(event) = event_rx.try_recv() {
+                    match &event {
+                        ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                            streamed.record(turn_id, text);
+                        }
+                        ExecutorEvent::ToolCallStarted { .. }
+                        | ExecutorEvent::StepCompleted { .. } => streamed.break_message(),
+                        _ => {}
+                    }
+                    let _ = send_v1_event(&connection, &request.session_id, &streamed, event);
+                }
+                let result =
+                    responder.respond_with_error(Error::internal_error().data(error.to_string()));
+                sessions.finish_prompt(&session_id, &cancel);
+                return result;
+            }
+        };
     while let Ok(event) = event_rx.try_recv() {
-        if let Err(error) = send_v1_event(&connection, &request.session_id, event) {
+        match &event {
+            ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                streamed.record(turn_id, text);
+            }
+            ExecutorEvent::ToolCallStarted { .. } | ExecutorEvent::StepCompleted { .. } => {
+                streamed.break_message()
+            }
+            _ => {}
+        }
+        if let Err(error) = send_v1_event(&connection, &request.session_id, &streamed, event) {
             let result = responder.respond_with_error(error);
             sessions.finish_prompt(&session_id, &cancel);
             return result;
@@ -285,18 +334,29 @@ async fn execute_turn(
         }
     };
     if !cancelled && !reply.text.is_empty() {
-        let message_id = Uuid::new_v4().to_string();
-        if let Err(error) = connection.send_notification(SessionNotification::new(
-            request.session_id.clone(),
-            SessionUpdate::AgentMessageChunk(
-                ContentChunk::new(ContentBlock::Text(TextContent::new(reply.text))).message_id(
-                    agent_client_protocol::v1::schema::MessageId::new(message_id),
+        // The durable reply is authoritative. Suppress it only when the stream
+        // delivered exactly that text; a shorter stream must be completed,
+        // otherwise the client loses the tail of the answer.
+        let pending = match streamed.missing(&reply.text) {
+            crate::executor::MissingReply::Complete => None,
+            crate::executor::MissingReply::Tail { message_id, text } => Some((message_id, text)),
+            crate::executor::MissingReply::Whole => {
+                Some((Uuid::new_v4().to_string(), reply.text.as_str()))
+            }
+        };
+        if let Some((message_id, text)) = pending {
+            let message_id = MessageId::new(message_id);
+            if let Err(error) = connection.send_notification(SessionNotification::new(
+                request.session_id.clone(),
+                SessionUpdate::AgentMessageChunk(
+                    ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
+                        .message_id(message_id),
                 ),
-            ),
-        )) {
-            let result = responder.respond_with_error(error);
-            sessions.finish_prompt(&session_id, &cancel);
-            return result;
+            )) {
+                let result = responder.respond_with_error(error);
+                sessions.finish_prompt(&session_id, &cancel);
+                return result;
+            }
         }
     }
     // Keep turn ownership through response delivery. The next prompt starts
@@ -313,9 +373,14 @@ fn meta_map(value: Value) -> Option<Map<String, Value>> {
 fn send_v1_event(
     connection: &ConnectionTo<Client>,
     session_id: &agent_client_protocol::v1::schema::SessionId,
+    streamed: &crate::executor::StreamReplay,
     event: ExecutorEvent,
 ) -> Result<()> {
     let update = match event {
+        ExecutorEvent::AssistantDelta { turn_id, text, .. } => SessionUpdate::AgentMessageChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
+                .message_id(MessageId::new(streamed.message_id(&turn_id))),
+        ),
         ExecutorEvent::ToolCallStarted {
             turn_id,
             call_id,

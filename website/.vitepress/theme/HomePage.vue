@@ -22,7 +22,6 @@ const ui = computed(() => SHARED_UI[locale.value])
 const installRows = computed(() => [
   { id: 'unix', label: copy.value.install.rowsLabel.unix, command: INSTALL_COMMANDS.unix },
   { id: 'windows', label: copy.value.install.rowsLabel.windows, command: INSTALL_COMMANDS.windows },
-  { id: 'brew', label: copy.value.install.rowsLabel.brew, command: INSTALL_COMMANDS.brew },
 ])
 
 const heroInstallKind = ref<'unix' | 'windows'>('unix')
@@ -128,17 +127,17 @@ onBeforeUnmount(() => {
                 <img :src="withBase('/fcode-mascot.svg')" width="44" height="44" :alt="copy.hero.mascotAlt" decoding="async" />
               </span>
               <span class="status-pill is-stable">{{ copy.hero.latestRelease }}</span>
-              <a class="mono-tag hero-version" href="https://github.com/ftooling/fcode/releases/tag/v1.0.9" target="_blank" rel="noopener noreferrer">
-                v1.0.9<span class="sr-only"> {{ copy.hero.releaseNotes }} ({{ copy.hero.externalNewTab }})</span>
+              <a class="mono-tag hero-version" href="https://github.com/ftooling/fcode/releases/tag/v1.0.10" target="_blank" rel="noopener noreferrer">
+                v1.0.10<span class="sr-only"> {{ copy.hero.releaseNotes }} ({{ copy.hero.externalNewTab }})</span>
               </a>
-              <span class="hero-release-date">2026-12-23</span>
+              <span class="hero-release-date">2026-12-28</span>
             </div>
             <a class="hero-release-meta hero-release-pre" :href="copy.hero.prereleaseHref" target="_blank" rel="noopener noreferrer">
               <span class="status-pill">{{ copy.hero.prereleaseLabel }}</span>
               <span class="mono-tag">{{ copy.hero.prereleaseTag }}</span>
               <span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
             </a>
-            <a class="hero-release-link" href="https://github.com/ftooling/fcode/releases/tag/v1.0.9" target="_blank" rel="noopener noreferrer">
+            <a class="hero-release-link" href="https://github.com/ftooling/fcode/releases/tag/v1.0.10" target="_blank" rel="noopener noreferrer">
               {{ copy.hero.releaseNotes }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
             </a>
           </div>
@@ -214,7 +213,7 @@ onBeforeUnmount(() => {
             <h2 class="section-title">{{ copy.install.title }}</h2>
             <p class="section-lead">
               {{ copy.install.lead }}
-              <a class="text-link" href="https://github.com/ftooling/fcode/releases/tag/v1.0.9" target="_blank" rel="noopener noreferrer">
+              <a class="text-link" href="https://github.com/ftooling/fcode/releases/tag/v1.0.10" target="_blank" rel="noopener noreferrer">
                 {{ copy.install.openRelease }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
               </a>
             </p>

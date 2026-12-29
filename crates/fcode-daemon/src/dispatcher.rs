@@ -28,6 +28,7 @@ use tokio::io::AsyncReadExt;
 use crate::active_repo::ActiveRepoRegistry;
 use crate::checkpoints::CheckpointStore;
 use crate::environments::{self, DEFAULT_ENVIRONMENT_ID, EnvironmentRegistry};
+use crate::lsp::LspManager;
 use crate::mcp_session::McpSessionRegistry;
 use crate::permission::{PermissionMode, PermissionRegistry};
 use crate::read_only::ReadOnlyRegistry;
@@ -50,6 +51,7 @@ pub struct WorkspaceDispatcher {
     mcp: Option<Arc<McpSessionRegistry>>,
     workspace_locks: Option<Arc<WorkspaceLockRegistry>>,
     active_repos: Option<Arc<ActiveRepoRegistry>>,
+    lsp: Option<Arc<LspManager>>,
 }
 
 impl Default for WorkspaceDispatcher {
@@ -80,6 +82,7 @@ impl WorkspaceDispatcher {
             mcp: None,
             workspace_locks: None,
             active_repos: None,
+            lsp: LspManager::from_env().map(Arc::new),
         }
     }
 
@@ -116,6 +119,13 @@ impl WorkspaceDispatcher {
     #[must_use]
     pub fn with_active_repos(mut self, repos: Arc<ActiveRepoRegistry>) -> Self {
         self.active_repos = Some(repos);
+        self
+    }
+
+    /// Attach an optional LSP manager for post-edit diagnostics.
+    #[must_use]
+    pub fn with_lsp(mut self, lsp: Arc<LspManager>) -> Self {
+        self.lsp = Some(lsp);
         self
     }
 
@@ -298,7 +308,7 @@ impl WorkspaceDispatcher {
         let args: Args = parse(arguments)?;
         if env_id != DEFAULT_ENVIRONMENT_ID {
             let root = remote_posix_cwd(env_id, cwd);
-            let path = resolve_remote_under_root(&root, &args.path, env_id)?;
+            let path = authorize_remote_target(&root, &args.path, env_id, "read_file").await?;
             let script = format!("cat -- {}", environments::shell_quote(&path));
             let output = remote_stdout(env_id, &PathBuf::from(&root), &script)
                 .await
@@ -585,7 +595,7 @@ impl WorkspaceDispatcher {
         if env_id != DEFAULT_ENVIRONMENT_ID {
             let root = remote_posix_cwd(env_id, cwd);
             let target = match args.path {
-                Some(path) => resolve_remote_under_root(&root, &path, env_id)?,
+                Some(path) => authorize_remote_target(&root, &path, env_id, "list_dir").await?,
                 None => root,
             };
             let script = format!(
@@ -862,7 +872,9 @@ impl WorkspaceDispatcher {
             Some(path) => {
                 if is_remote {
                     let root = remote_posix_cwd(env_id, cwd);
-                    PathBuf::from(resolve_remote_under_root(&root, path, env_id)?)
+                    PathBuf::from(
+                        authorize_remote_target(&root, path, env_id, "project_diagnostics").await?,
+                    )
                 } else {
                     Self::authorize(policy, path, Access::Read, "project_diagnostics")?
                 }
@@ -884,7 +896,12 @@ impl WorkspaceDispatcher {
                 } else if target_text.starts_with('/') {
                     target_text
                 } else {
-                    resolve_remote_under_root(&root, &target_text, env_id)?
+                    resolve_remote_under_root_for_tool(
+                        &root,
+                        &target_text,
+                        env_id,
+                        "project_diagnostics",
+                    )?
                 };
                 let script = remote_manifest_scan_script(&target_remote);
                 let output = remote_stdout(env_id, &PathBuf::from(&root), &script)
@@ -911,7 +928,12 @@ impl WorkspaceDispatcher {
                             && let Some(kind) = manifest_kind_name(manifest)
                         {
                             let dir = single.rsplit_once('/').map_or(".", |(dir, _)| dir);
-                            let joined = resolve_remote_under_root(&target_remote, dir, env_id)?;
+                            let joined = resolve_remote_under_root_for_tool(
+                                &target_remote,
+                                dir,
+                                env_id,
+                                "project_diagnostics",
+                            )?;
                             (kind.to_string(), PathBuf::from(joined))
                         } else {
                             let mut summary = format!("kind: multi-repo\nrepos: {}\n", many.len());
@@ -1027,6 +1049,62 @@ impl WorkspaceDispatcher {
         )
     }
 
+    fn authorize_shell_command(
+        &self,
+        policy: &Policy,
+        program: &str,
+        args: &[String],
+        approved: bool,
+        mode: Option<&str>,
+        is_remote: bool,
+    ) -> Result<(), CoreError> {
+        if !self.allow_shell {
+            return Err(policy_denial_with_approval(
+                "run_command",
+                Some(program),
+                mode,
+                "shell execution is disabled by FCODE_DENY_SHELL",
+                !is_remote,
+            ));
+        }
+        // Human approval may only admit the Python interpreter exception in
+        // ask mode on the local OS-sandboxed executor. Remote WSL/SSH sessions
+        // use remote_command without that sandbox, so deny the exception there.
+        let approved = approved && mode == Some("ask") && !is_remote;
+        let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
+        policy
+            .authorize_command_with_approval(program, &borrowed, approved)
+            .map_err(|error| {
+                tools_error_for_with_approval(error, "run_command", Some(program), mode, !is_remote)
+            })
+    }
+
+    /// Language servers run through the same shell authorization as
+    /// `run_command`, but only when the session may run shell commands without
+    /// an interactive approval question. Approval is never requested for LSP.
+    fn authorize_lsp_command(
+        &self,
+        policy: &Policy,
+        program: &str,
+        args: &[String],
+        mode: Option<PermissionMode>,
+    ) -> bool {
+        if let Some(mode) = mode
+            && !mode.allows_shell_without_approval()
+        {
+            return false;
+        }
+        self.authorize_shell_command(
+            policy,
+            lsp_program_name(program),
+            args,
+            false,
+            mode.map(PermissionMode::as_str),
+            false,
+        )
+        .is_ok()
+    }
+
     async fn run_command(
         &self,
         policy: &Policy,
@@ -1046,35 +1124,13 @@ impl WorkspaceDispatcher {
         }
         let args: Args = parse(arguments)?;
         let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
-        if !self.allow_shell {
-            return Err(policy_denial_with_approval(
-                "run_command",
-                Some(&args.program),
-                mode,
-                "shell execution is disabled by FCODE_DENY_SHELL",
-                !is_remote,
-            ));
-        }
-        // Human approval may only admit the Python interpreter exception in
-        // ask mode on the local OS-sandboxed executor. Remote WSL/SSH sessions
-        // use remote_command without that sandbox, so deny the exception there.
-        let approved = approved && mode == Some("ask") && !is_remote;
-        let borrowed = args.args.iter().map(String::as_str).collect::<Vec<_>>();
-        policy
-            .authorize_command_with_approval(&args.program, &borrowed, approved)
-            .map_err(|error| {
-                tools_error_for_with_approval(
-                    error,
-                    "run_command",
-                    Some(&args.program),
-                    mode,
-                    !is_remote,
-                )
-            })?;
+        self.authorize_shell_command(policy, &args.program, &args.args, approved, mode, is_remote)?;
         let cwd = if is_remote {
             let root = remote_posix_cwd(env_id, session_cwd);
             match args.cwd {
-                Some(cwd) => PathBuf::from(resolve_remote_under_root(&root, &cwd, env_id)?),
+                Some(cwd) => PathBuf::from(
+                    authorize_remote_target(&root, &cwd, env_id, "run_command").await?,
+                ),
                 None => PathBuf::from(&root),
             }
         } else {
@@ -1085,7 +1141,7 @@ impl WorkspaceDispatcher {
         };
         let mut command = match remote_command(env_id, &cwd, &args.program, &args.args)? {
             Some(command) => command,
-            None => sandboxed_command(&args.program, &args.args, policy.root())?,
+            None => sandboxed_command(&args.program, &args.args, policy.root(), true)?.into(),
         };
         if !is_remote {
             command.current_dir(&cwd);
@@ -1384,6 +1440,30 @@ impl ToolDispatcher for WorkspaceDispatcher {
             other => Err(CoreError::InvalidRequest(format!("unknown tool `{other}`"))),
         };
         let mut result = result;
+        if env_id == DEFAULT_ENVIRONMENT_ID
+            && matches!(invocation.tool.as_str(), "edit_file" | "write_file")
+            && result.is_ok()
+            && let Some(lsp) = &self.lsp
+            && let Some(raw_path) = invocation.arguments.get("path").and_then(Value::as_str)
+            && let Ok(path) = Self::authorize(&policy, raw_path, Access::Read, "lsp_diagnostics")
+            && let Some(diagnostics) = lsp
+                .diagnostics_after_edit(policy.root(), &path, |program, args| {
+                    // The edit may have queued on the workspace mutation lock
+                    // long after this dispatch captured `mode`; authorize
+                    // against the session's current mode so a permission
+                    // revoked during the wait denies the server instead of
+                    // the stale entry-time grant authorizing it.
+                    let mode = self
+                        .permission
+                        .as_ref()
+                        .map(|registry| registry.mode(invocation.session_id));
+                    self.authorize_lsp_command(&policy, program, args, mode)
+                })
+                .await
+            && let Ok(output) = &mut result
+        {
+            append_bounded(output, &diagnostics);
+        }
         let mut post_note: Option<String> = None;
         if let Some(plugins) = &self.plugins {
             let output_for_middleware = match &result {
@@ -1419,11 +1499,28 @@ impl ToolDispatcher for WorkspaceDispatcher {
     }
 }
 
-fn sandboxed_command(
+fn lsp_program_name(program: &str) -> &str {
+    let name = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program);
+    #[cfg(windows)]
+    if name.len() > 4
+        && name
+            .get(name.len() - 4..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe"))
+    {
+        return &name[..name.len() - 4];
+    }
+    name
+}
+
+pub(crate) fn sandboxed_command(
     program: &str,
     args: &[String],
     workspace: &Path,
-) -> Result<tokio::process::Command, CoreError> {
+    allow_network: bool,
+) -> Result<std::process::Command, CoreError> {
     let helper_name = if cfg!(windows) {
         "fcode-daemon.exe"
     } else {
@@ -1479,13 +1576,12 @@ fn sandboxed_command(
             "sandbox helper is not available; shell fails closed".to_string(),
         ));
     }
-    let mut command = tokio::process::Command::new(helper);
-    command
-        .arg("sandbox-exec")
-        .arg(workspace)
-        .arg("--")
-        .arg(program)
-        .args(args);
+    let mut command = std::process::Command::new(helper);
+    command.arg("sandbox-exec");
+    if !allow_network {
+        command.arg("--no-network");
+    }
+    command.arg(workspace).arg("--").arg(program).args(args);
     Ok(command)
 }
 
@@ -1586,6 +1682,11 @@ fn remote_active_repo_contained(root: &str, selected: &str) -> bool {
 /// Resolve a POSIX path on the target WSL/SSH host so symlink escapes are
 /// visible before policy construction or tool dispatch.
 async fn canonicalize_remote_path(env_id: &str, path: &str) -> Result<String, CoreError> {
+    if remote_path_has_line_break(path) {
+        return Err(CoreError::Workspace(format!(
+            "remote path canonicalize `{path}`: remote paths containing a newline or carriage return are not supported"
+        )));
+    }
     let script = format!("cd -P -- {} && pwd -P", environments::shell_quote(path));
     let output = remote_stdout(env_id, Path::new("/"), &script)
         .await
@@ -1595,13 +1696,160 @@ async fn canonicalize_remote_path(env_id: &str, path: &str) -> Result<String, Co
                 remote_output_message(error)
             ))
         })?;
-    let canonical = output.trim_end_matches(['\r', '\n']);
-    if canonical.is_empty() || !canonical.starts_with('/') {
+    // The script prints exactly one line. Remove only its line terminator: a
+    // name containing a line break (reached through a symlink) must be refused
+    // instead of trimmed into a different path.
+    let Some(body) = output.strip_suffix('\n') else {
         return Err(CoreError::Workspace(format!(
-            "remote path canonicalize `{path}` returned `{canonical}`"
+            "remote path canonicalize `{path}` returned incomplete output"
+        )));
+    };
+    let Some(canonical) = parse_remote_canonical_path(body) else {
+        return Err(CoreError::Workspace(format!(
+            "remote path canonicalize `{path}` returned ambiguous output"
+        )));
+    };
+    Ok(environments::normalize_remote_base(canonical))
+}
+
+/// Validate one canonical path line printed by a remote canonicalizer.
+///
+/// POSIX file names may end in a carriage return; whether such a line used
+/// CRLF framing cannot be told apart on the wire, so a carriage return is
+/// interpreted as part of the name. Trimming it would silently authorize a
+/// different path, so such names are refused like in
+/// [`parse_remote_canonical_pair`].
+fn parse_remote_canonical_path(body: &str) -> Option<&str> {
+    if body.is_empty() || !body.starts_with('/') || body.contains(['\r', '\n']) {
+        return None;
+    }
+    Some(body)
+}
+
+fn remote_canonical_pair_script(root: &str, path: &str) -> String {
+    format!(
+        "root=$(cd -P -- {} && pwd -P) || exit 1\ntarget=$(readlink -f -- {}) || exit 1\nprintf '%s\\n%s\\n' \"$root\" \"$target\"",
+        environments::shell_quote(root),
+        environments::shell_quote(path)
+    )
+}
+
+/// Parse the two lines printed by [`remote_canonical_pair_script`].
+///
+/// POSIX file names may contain newlines, so line framing is only unambiguous
+/// when the output holds exactly two lines and the names carry no carriage
+/// returns: anything else could silently authorize a different path and is
+/// refused.
+fn parse_remote_canonical_pair(output: &str) -> Option<(&str, &str)> {
+    let body = output.strip_suffix('\n')?;
+    let mut lines = body.split('\n');
+    let root = lines.next()?;
+    let target = lines.next()?;
+    if lines.next().is_some() || root.contains('\r') || target.contains('\r') {
+        return None;
+    }
+    Some((root, target))
+}
+
+/// Whether a remote path is a line-based protocol hazard. POSIX names may
+/// contain newlines and carriage returns; the canonicalization round-trip is
+/// line-framed and shell command substitution strips trailing newlines, so
+/// such names cannot be authorized as the exact path requested.
+fn remote_path_has_line_break(path: &str) -> bool {
+    path.contains(['\n', '\r'])
+}
+
+async fn canonicalize_remote_pair(
+    env_id: &str,
+    root: &str,
+    path: &str,
+) -> Result<(String, String), CoreError> {
+    if remote_path_has_line_break(path) || remote_path_has_line_break(root) {
+        return Err(CoreError::Workspace(format!(
+            "remote path canonicalize `{path}`: remote paths containing a newline or carriage return are not supported"
         )));
     }
-    Ok(environments::normalize_remote_base(canonical))
+    let script = remote_canonical_pair_script(root, path);
+    let output = remote_stdout(env_id, Path::new("/"), &script)
+        .await
+        .map_err(|error| {
+            CoreError::Workspace(format!(
+                "remote path canonicalize `{path}`: {}",
+                remote_output_message(error)
+            ))
+        })?;
+    let Some((canonical_root, canonical_target)) = parse_remote_canonical_pair(&output) else {
+        return Err(CoreError::Workspace(format!(
+            "remote path canonicalize `{path}` returned ambiguous output"
+        )));
+    };
+    if canonical_root.is_empty()
+        || !canonical_root.starts_with('/')
+        || canonical_target.is_empty()
+        || !canonical_target.starts_with('/')
+    {
+        return Err(CoreError::Workspace(format!(
+            "remote path canonicalize `{path}` returned incomplete output"
+        )));
+    }
+    Ok((
+        environments::normalize_remote_base(canonical_root),
+        environments::normalize_remote_base(canonical_target),
+    ))
+}
+
+async fn authorize_remote_target_with<F, Fut>(
+    root: &str,
+    raw: &str,
+    env_id: &str,
+    tool: &str,
+    canonicalize: F,
+) -> Result<String, CoreError>
+where
+    F: Fn(&str, &str) -> Fut,
+    Fut: std::future::Future<Output = Result<(String, String), CoreError>>,
+{
+    let lexical = resolve_remote_under_root_for_tool(root, raw, env_id, tool)?;
+    let (canonical_root, canonical_target) = canonicalize(root, &lexical).await?;
+    let canonical_root = environments::normalize_remote_base(&canonical_root);
+    let canonical_target = environments::normalize_remote_base(&canonical_target);
+    if !canonical_target.starts_with('/')
+        || !remote_active_repo_contained(&canonical_root, &canonical_target)
+    {
+        return Err(policy_denial(
+            tool,
+            None,
+            None,
+            format!(
+                "remote path `{raw}` resolves to `{canonical_target}` outside `{canonical_root}`"
+            ),
+        ));
+    }
+    if fcode_tools::HardDenySet::builtin().denies_posix(&canonical_root, &canonical_target) {
+        return Err(policy_denial(
+            tool,
+            None,
+            None,
+            format!("remote path `{raw}` resolves to a protected path and cannot be accessed"),
+        ));
+    }
+    Ok(canonical_target)
+}
+
+async fn authorize_remote_target(
+    root: &str,
+    raw: &str,
+    env_id: &str,
+    tool: &str,
+) -> Result<String, CoreError> {
+    let env_owned = env_id.to_string();
+    authorize_remote_target_with(root, raw, env_id, tool, |root, path| {
+        let env_owned = env_owned.clone();
+        let root = root.to_string();
+        let path = path.to_string();
+        async move { canonicalize_remote_pair(&env_owned, &root, &path).await }
+    })
+    .await
 }
 
 pub(crate) fn remote_posix_cwd(env_id: &str, cwd: &Path) -> String {
@@ -1646,6 +1894,24 @@ pub(crate) fn resolve_remote_under_root(
     root: &str,
     raw: &str,
     env_id: &str,
+) -> Result<String, CoreError> {
+    resolve_remote_under_root_with_tool(root, raw, env_id, None)
+}
+
+pub(crate) fn resolve_remote_under_root_for_tool(
+    root: &str,
+    raw: &str,
+    env_id: &str,
+    tool: &str,
+) -> Result<String, CoreError> {
+    resolve_remote_under_root_with_tool(root, raw, env_id, Some(tool))
+}
+
+fn resolve_remote_under_root_with_tool(
+    root: &str,
+    raw: &str,
+    env_id: &str,
+    tool: Option<&str>,
 ) -> Result<String, CoreError> {
     let root_clean = if root.trim().is_empty() {
         "/".to_string()
@@ -1698,6 +1964,13 @@ pub(crate) fn resolve_remote_under_root(
         return Err(CoreError::Workspace(format!(
             "remote path `{raw}` escapes `{root_boundary}`"
         )));
+    }
+    if fcode_tools::HardDenySet::builtin().denies_posix(root_boundary, &normalized) {
+        let reason = format!("remote path `{raw}` is a protected path and cannot be accessed");
+        return Err(match tool {
+            Some(tool) => policy_denial(tool, None, None, reason),
+            None => CoreError::Workspace(reason),
+        });
     }
     Ok(normalized)
 }
@@ -1845,7 +2118,8 @@ pub async fn read_workspace_file(
     let max_bytes = max_bytes.clamp(1, 256 * 1024);
     if env_id != DEFAULT_ENVIRONMENT_ID {
         let root = remote_posix_cwd(env_id, Path::new(cwd));
-        let path = resolve_remote_under_root(&root, raw_path, env_id)
+        let path = authorize_remote_target(&root, raw_path, env_id, "read_file")
+            .await
             .map_err(|error| error.to_string())?;
         let script = format!("cat -- {}", environments::shell_quote(&path));
         let output = remote_stdout(env_id, Path::new(&root), &script)
@@ -2279,6 +2553,22 @@ fn bounded(mut text: String) -> String {
     text
 }
 
+fn append_bounded(output: &mut String, block: &str) {
+    let addition = format!("\n{block}");
+    if addition.len() >= MAX_TOOL_OUTPUT {
+        return;
+    }
+    let max_base = MAX_TOOL_OUTPUT - addition.len();
+    if output.len() > max_base {
+        let mut end = max_base;
+        while end > 0 && !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.truncate(end);
+    }
+    output.push_str(&addition);
+}
+
 fn truncate_utf8(text: &mut String, max: usize) {
     if text.len() <= max {
         return;
@@ -2549,6 +2839,50 @@ mod permission_tests {
                 ),
                 "raw={raw:?} should escape"
             );
+        }
+    }
+
+    #[test]
+    fn remote_paths_apply_hard_deny_names_for_wsl_and_ssh() {
+        let root = "/home/user/work/fcode";
+        for env_id in ["wsl:fcode-dev", "ssh:prod"] {
+            for raw in [
+                ".env",
+                "src/.env.local",
+                "nested/.env.production",
+                ".git/config",
+                "vendor/repo/.git/config",
+                ".fcode/policy.toml",
+                "pkg/.fcode/config",
+                ".ssh/id_rsa",
+                "nested/.ssh/config",
+                "server.pem",
+                "keys/id_ed25519",
+            ] {
+                let error = resolve_remote_under_root_for_tool(root, raw, env_id, "read_file")
+                    .expect_err("hard-denied remote path must fail");
+                match error {
+                    CoreError::ToolPolicyDenied(denial) => {
+                        assert_eq!(denial.tool, "read_file", "{env_id} {raw}");
+                        assert!(
+                            denial.reason.contains("protected path"),
+                            "{env_id} {raw}: {denial:?}"
+                        );
+                    }
+                    other => panic!("{env_id} {raw}: expected ToolPolicyDenied, got {other:?}"),
+                }
+            }
+            for raw in [
+                "src/main.rs",
+                ".env.example",
+                ".env.sample",
+                ".env.template",
+                ".gitignore",
+                ".fcode-notes/readme.txt",
+            ] {
+                resolve_remote_under_root(root, raw, env_id)
+                    .unwrap_or_else(|error| panic!("{env_id} {raw} must stay allowed: {error}"));
+            }
         }
     }
 
@@ -3282,5 +3616,206 @@ mod phase4_tests {
                 || diag_err.to_string().contains("ssh"),
             "unexpected diagnostics error for pinned remote env: {diag_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn remote_protected_paths_return_structured_denial_for_the_calling_tool() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let environments = Arc::new(EnvironmentRegistry::new());
+        let session = SessionId::new();
+        environments.bind_session(session, "ssh:prod");
+        let dispatcher = WorkspaceDispatcher::new().with_environments(environments);
+        let cases: Vec<(&str, Value)> = vec![
+            ("read_file", serde_json::json!({"path": ".env"})),
+            ("list_dir", serde_json::json!({"path": ".env"})),
+            (
+                "project_diagnostics",
+                serde_json::json!({"kind": "auto", "path": ".env"}),
+            ),
+        ];
+        for (tool, arguments) in cases {
+            let error = dispatcher
+                .dispatch(invocation(workspace.path(), session, tool, arguments))
+                .await
+                .expect_err("remote protected path denied");
+            match error {
+                CoreError::ToolPolicyDenied(denial) => {
+                    assert_eq!(denial.tool, tool, "{tool}: {denial:?}");
+                    assert!(denial.reason.contains("protected path"), "{denial:?}");
+                }
+                other => panic!("{tool}: expected ToolPolicyDenied, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_canonical_target_rejects_symlink_to_protected_or_outside_path() {
+        let canonicalize = |_root: &str, path: &str| {
+            let target = match path {
+                "/srv/app/public.txt" => "/srv/app/.env.local",
+                "/srv/app/escape.txt" => "/srv/outside.txt",
+                "/srv/app/readme.txt" => "/srv/app/readme.txt",
+                other => other,
+            }
+            .to_string();
+            async move { Ok(("/srv/app".to_string(), target)) }
+        };
+        let protected = authorize_remote_target_with(
+            "/srv/app",
+            "public.txt",
+            "ssh:prod",
+            "read_file",
+            &canonicalize,
+        )
+        .await
+        .expect_err("symlink to protected path must be denied");
+        match protected {
+            CoreError::ToolPolicyDenied(denial) => {
+                assert_eq!(denial.tool, "read_file", "{denial:?}");
+                assert!(denial.reason.contains("protected path"), "{denial:?}");
+            }
+            other => panic!("expected ToolPolicyDenied, got {other:?}"),
+        }
+        let escaped = authorize_remote_target_with(
+            "/srv/app",
+            "escape.txt",
+            "ssh:prod",
+            "read_file",
+            &canonicalize,
+        )
+        .await
+        .expect_err("symlink escape must be denied");
+        match escaped {
+            CoreError::ToolPolicyDenied(denial) => {
+                assert_eq!(denial.tool, "read_file", "{denial:?}");
+                assert!(denial.reason.contains("outside"), "{denial:?}");
+            }
+            other => panic!("expected ToolPolicyDenied, got {other:?}"),
+        }
+        let allowed = authorize_remote_target_with(
+            "/srv/app",
+            "readme.txt",
+            "ssh:prod",
+            "read_file",
+            &canonicalize,
+        )
+        .await
+        .expect("contained non-protected target");
+        assert_eq!(allowed, "/srv/app/readme.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_canonical_pair_script_resolves_symlink_to_protected_target() {
+        let root = tempfile::tempdir().expect("root");
+        std::fs::write(root.path().join(".env.local"), "SECRET=1\n").expect("secret");
+        std::os::unix::fs::symlink(
+            root.path().join(".env.local"),
+            root.path().join("public.txt"),
+        )
+        .expect("symlink");
+        let canonical_root = dunce::canonicalize(root.path()).expect("canonical root");
+        let script = remote_canonical_pair_script(
+            &root.path().display().to_string(),
+            &root.path().join("public.txt").display().to_string(),
+        );
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .expect("sh");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], canonical_root.display().to_string());
+        assert_eq!(
+            lines[1],
+            canonical_root.join(".env.local").display().to_string()
+        );
+    }
+
+    #[test]
+    fn remote_canonical_pair_parser_requires_two_clean_lines() {
+        assert_eq!(
+            parse_remote_canonical_pair("/srv/app\n/srv/app/readme.txt\n"),
+            Some(("/srv/app", "/srv/app/readme.txt"))
+        );
+        // A newline inside the target name must not be read as two paths.
+        assert_eq!(
+            parse_remote_canonical_pair("/srv/app\n/srv/app/wanted\nname\n"),
+            None
+        );
+        // A trailing carriage return belongs to the name; trimming it would
+        // silently authorize a different path.
+        assert_eq!(
+            parse_remote_canonical_pair("/srv/app\n/srv/app/x\r\n"),
+            None
+        );
+        assert_eq!(parse_remote_canonical_pair("/srv/app\n/srv/a\rb/x\n"), None);
+        assert_eq!(parse_remote_canonical_pair("/srv/app\n"), None);
+        assert_eq!(parse_remote_canonical_pair(""), None);
+    }
+
+    #[test]
+    fn remote_canonical_path_parser_requires_one_clean_line() {
+        assert_eq!(
+            parse_remote_canonical_path("/srv/app/readme.txt"),
+            Some("/srv/app/readme.txt")
+        );
+        // A trailing carriage return belongs to the name: trimming it would
+        // silently authorize a different path, exactly like in the pair.
+        assert_eq!(parse_remote_canonical_path("/srv/app\r"), None);
+        assert_eq!(parse_remote_canonical_path("/srv/a\rb"), None);
+        assert_eq!(parse_remote_canonical_path("/a\n/b"), None);
+        assert_eq!(parse_remote_canonical_path(""), None);
+        assert_eq!(parse_remote_canonical_path("srv/app"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_canonical_pair_rejects_file_name_containing_a_newline() {
+        let root = tempfile::tempdir().expect("root");
+        std::fs::write(root.path().join("wanted"), "public").expect("wanted");
+        std::fs::write(root.path().join("wanted\nname"), "victim").expect("newline name");
+        let requested = root.path().join("wanted\nname");
+        let script = remote_canonical_pair_script(
+            &root.path().display().to_string(),
+            &requested.display().to_string(),
+        );
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .expect("sh");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            parse_remote_canonical_pair(&stdout),
+            None,
+            "a resolved target name containing a newline must not parse as another path"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_canonicalizers_refuse_line_breaks_in_paths() {
+        for path in ["/srv/app/x\ny", "/srv/app/x\ry"] {
+            let pair = canonicalize_remote_pair("bogus:env", "/srv/app", path)
+                .await
+                .expect_err("line breaks must be refused before remote execution");
+            assert!(pair.to_string().contains("newline"), "{pair}");
+            let single = canonicalize_remote_path("bogus:env", path)
+                .await
+                .expect_err("line breaks must be refused before remote execution");
+            assert!(single.to_string().contains("newline"), "{single}");
+        }
     }
 }

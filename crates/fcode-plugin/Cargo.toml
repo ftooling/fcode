@@ -16,6 +16,7 @@ categories = ["development-tools"]
 rust-version.workspace = true
 
 [dependencies]
+fcode-winjob.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -29,6 +30,3 @@ unsafe_code = "forbid"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-fcode-winjob.workspace = true

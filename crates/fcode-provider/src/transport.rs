@@ -203,6 +203,27 @@ pub trait HttpTransport: Send + Sync {
     ///
     /// Returns [`ProviderError::Transport`] when the request cannot be sent.
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, ProviderError>;
+
+    /// Send one request and forward response-body bytes to `on_chunk` as they
+    /// arrive.
+    ///
+    /// The default implementation buffers through [`Self::send`] and degrades
+    /// cleanly for transports that do not expose incremental bodies.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same transport errors as [`Self::send`].
+    async fn send_streaming(
+        &self,
+        request: HttpRequest,
+        on_chunk: &(dyn for<'a> Fn(&'a [u8]) + Send + Sync),
+    ) -> Result<HttpResponse, ProviderError> {
+        let response = self.send(request).await?;
+        if !response.body.is_empty() {
+            on_chunk(&response.body);
+        }
+        Ok(response)
+    }
 }
 
 #[cfg(test)]

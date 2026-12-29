@@ -17,6 +17,7 @@ pub mod extensions;
 pub mod http;
 pub mod importer;
 pub mod ipc;
+pub mod lsp;
 pub mod mcp_session;
 pub mod net_tools;
 pub mod notes_api;
@@ -39,6 +40,7 @@ pub mod workspace_lock;
 
 pub use acp_executor::EngineAcpExecutor;
 pub use dispatcher::WorkspaceDispatcher;
+pub use lsp::{LspLanguage, LspManager};
 pub use mcp_session::McpSessionRegistry;
 pub use provider_backend::{ProviderBackend, ReqwestTransport};
 pub use state::DaemonState;

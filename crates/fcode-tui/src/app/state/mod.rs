@@ -157,6 +157,17 @@ pub struct AppState {
     pub mention_files: Vec<String>,
     /// Whether the mention file index is loading.
     pub mention_loading: bool,
+    /// Whether the trailing assistant message is a provisional stream target.
+    pub streaming_provisional: bool,
+    /// Turn the provisional stream belongs to, when the daemon reported one.
+    pub streaming_turn: Option<String>,
+    /// Recent turns whose durable terminal event was applied, oldest first.
+    pub finalized_turns: std::collections::VecDeque<String>,
+    /// Failure note the prompt response already showed for the current turn.
+    /// The durable `Error` event arrives after the prompt response and must
+    /// not render the same failure a second time; it is cleared when a note
+    /// is consumed or a new prompt starts.
+    pub last_prompt_error: Option<String>,
 }
 
 impl Default for AppState {
@@ -245,6 +256,10 @@ impl Default for AppState {
             remote_cd: false,
             mention_files: Vec::new(),
             mention_loading: false,
+            streaming_provisional: false,
+            streaming_turn: None,
+            finalized_turns: std::collections::VecDeque::new(),
+            last_prompt_error: None,
         }
     }
 }

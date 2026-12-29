@@ -169,12 +169,18 @@ fcode acp --protocol 2
 
 Structured notifications over ACP:
 
+- `AgentMessageChunk`: incremental assistant text with a per-turn message id as
+  provider deltas arrive;
 - `ToolCall` / `ToolCallUpdate`: name, raw input, status, `rawOutput`
   (`ok`, `output`, `duration_ms`) and `_meta`;
 - `UsageUpdate`: per-step input/output/reasoning/cached token counts in `_meta`
   with step index and model;
 - daemon SSE emits the same `tool_call_requested`, `tool_call_completed`, and
   `step_completed` journal events.
+
+Non-streaming fallback: when the provider emits no deltas, the whole journal
+answer is delivered as one message at prompt completion: a single complete
+`AgentMessageChunk` on v1, an `AgentMessage` on v2.
 
 ACP sessions default to non-interactive `auto`; explicit `approval-required`
 uses a fail-closed headless approval gate (deny immediately, never stall).
@@ -189,7 +195,19 @@ protocol test suite only.
 - Cancellation returns the user message id and a cancelled/idle terminal state.
 - Close releases the session; a later prompt is rejected.
 - Streamed agent text is emitted as chunks; tool execution stays inside the
-  engine.
+  engine. Each engine message of a turn gets its own concatenation id: the
+  first streamed message uses `fcode-turn-{turn_id}` and every later step
+  message rotates to `fcode-turn-{turn_id}-{n}`, so a client merging chunks by
+  id never joins two engine messages. The journal reply is authoritative and
+  is reconciled against the last streamed message when the turn completes:
+  suppression happens only when that message delivered exactly that text; a
+  stream cut short receives the missing tail under the same message id; a
+  stream that diverged (or never started) receives the whole reply. A client
+  is never left with less than the journaled answer. When a turn is cancelled
+  or fails, the text that was streamed is journaled as the turn's assistant
+  message before the terminal event, as far as the journal's event size budget
+  allows (only text beyond that budget is dropped), so every client keeps
+  showing what the journal records after a reload.
 
 ### Editor configuration
 

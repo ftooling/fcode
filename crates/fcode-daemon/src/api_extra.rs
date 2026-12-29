@@ -1516,6 +1516,66 @@ fn swarm_sse(event: &SwarmEvent) -> Event {
         .data(serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string()))
 }
 
+/// Bounded memory of turns whose durable terminal event a stream delivered.
+///
+/// Deltas are never journaled, so one can still be in flight after the stream
+/// sent the authoritative `assistant_message` for the same turn (a client that
+/// subscribes as a turn completes, a lag replay, or a backend task that
+/// outlived its turn). Forwarding such a straggler would append text the client
+/// already holds, so the stream drops deltas whose turn it has settled.
+#[derive(Default)]
+struct SettledTurns {
+    ids: std::collections::VecDeque<fcode_protocol::TurnId>,
+    /// Turn opened by the most recent durable user_message that has not been
+    /// closed yet. An `Error` carries no turn id, so this is how the tracker
+    /// knows which turn that error ended.
+    current: Option<fcode_protocol::TurnId>,
+}
+
+/// Number of settled turns one stream remembers.
+const SETTLED_TURN_MEMORY: usize = 64;
+
+impl SettledTurns {
+    /// Remembers the turn of a durable event that closes a turn.
+    fn note(&mut self, event: &fcode_protocol::SessionEvent) {
+        match &event.kind {
+            fcode_protocol::SessionEventKind::UserMessage { turn_id, .. } => {
+                self.current = Some(*turn_id);
+            }
+            fcode_protocol::SessionEventKind::AssistantMessage { turn_id, .. }
+            | fcode_protocol::SessionEventKind::TurnCancelled { turn_id, .. }
+            | fcode_protocol::SessionEventKind::TurnPaused { turn_id, .. } => {
+                self.settle(*turn_id);
+            }
+            fcode_protocol::SessionEventKind::Error { .. } => {
+                // An error ends the turn in flight. Without settling it, a
+                // queued delta of the failed turn could reach the client
+                // after the error and reopen a provisional answer.
+                if let Some(turn_id) = self.current.take() {
+                    self.settle(turn_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn settle(&mut self, turn_id: fcode_protocol::TurnId) {
+        self.current = None;
+        if self.contains(turn_id) {
+            return;
+        }
+        if self.ids.len() == SETTLED_TURN_MEMORY {
+            self.ids.pop_front();
+        }
+        self.ids.push_back(turn_id);
+    }
+
+    /// Whether forwarding a delta for this turn would duplicate delivered text.
+    fn contains(&self, turn_id: fcode_protocol::TurnId) -> bool {
+        self.ids.contains(&turn_id)
+    }
+}
+
 async fn session_stream(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
@@ -1528,7 +1588,7 @@ async fn session_stream(
             error.to_string(),
         )
     })?;
-    let after = query.after_seq.unwrap_or(0);
+    let requested_after = query.after_seq.unwrap_or(0);
     // Subscribe first, then paginate the durable replay to the caught-up
     // watermark. A concurrent end/cancel batch can no longer be missed.
     let receiver = state.engine.subscribe();
@@ -1537,11 +1597,20 @@ async fn session_stream(
         .snapshot(session_id)
         .map_err(|error| api_error(StatusCode::NOT_FOUND, "session", error.to_string()))?
         .summary;
+    // Normalize a cursor that is ahead of the journal (clients use a live-only
+    // sentinel) to the captured tail. A raw sentinel would make the live filter
+    // drop every durable event and make lag recovery re-read the same page
+    // forever, because no sequence can exceed it.
+    let after = requested_after.min(summary.last_seq);
     let stream = async_stream::stream! {
         // Lazy, page-by-page replay through the captured watermark. No fixed
         // event cap and no gap between replay and the live subscription.
         let mut last = after;
         let mut cursor = after;
+        // Turns whose durable terminal event already reached this client. A live
+        // delta for such a turn is stale: its text is already on the wire inside
+        // the authoritative message, and forwarding it would duplicate text.
+        let mut settled_turns = SettledTurns::default();
         while cursor < summary.last_seq {
             let page = match engine.events(session_id, cursor, 500) {
                 Ok(page) => page,
@@ -1562,6 +1631,7 @@ async fn session_stream(
                 cursor = event.seq;
                 if event.seq > last {
                     last = event.seq;
+                    settled_turns.note(&event);
                     yield Ok(session_sse(&event));
                 }
             }
@@ -1572,6 +1642,7 @@ async fn session_stream(
                 Ok(EngineNotification::Event(update)) => {
                     if update.event.session_id == session_id && update.event.seq > last {
                         last = update.event.seq;
+                        settled_turns.note(&update.event);
                         yield Ok(session_sse(&update.event));
                     }
                 }
@@ -1579,8 +1650,30 @@ async fn session_stream(
                     for event in events {
                         if event.session_id == session_id && event.seq > last {
                             last = event.seq;
+                            settled_turns.note(&event);
                             yield Ok(session_sse(&event));
                         }
+                    }
+                }
+                Ok(EngineNotification::Delta {
+                    session_id: delta_session,
+                    turn_id,
+                    text,
+                    reasoning,
+                }) => {
+                    // A session match is not enough: a delta whose turn already
+                    // reached this stream as a durable message is stale, and
+                    // forwarding it would append text the client already has.
+                    if delta_session == session_id && !settled_turns.contains(turn_id) {
+                        yield Ok(Event::default().event("delta").data(
+                            json!({
+                                "session_id": delta_session,
+                                "turn_id": turn_id,
+                                "text": text,
+                                "reasoning": reasoning,
+                            })
+                            .to_string(),
+                        ));
                     }
                 }
                 Ok(_) => {}
@@ -1602,11 +1695,19 @@ async fn session_stream(
                         if page.is_empty() {
                             break;
                         }
+                        let mut advanced = false;
                         for event in page {
                             if event.seq > last {
                                 last = event.seq;
+                                advanced = true;
+                                settled_turns.note(&event);
                                 yield Ok(session_sse(&event));
                             }
+                        }
+                        if !advanced {
+                            // A page entirely at or below the watermark cannot
+                            // make progress; re-reading it would spin a worker.
+                            break;
                         }
                     }
                 }
@@ -1626,4 +1727,74 @@ fn session_sse(event: &fcode_protocol::SessionEvent) -> Event {
         .id(event.seq.to_string())
         .event("session")
         .data(serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string()))
+}
+
+#[cfg(test)]
+mod settled_turns_tests {
+    use super::SettledTurns;
+    use fcode_protocol::{EventId, SessionEvent, SessionEventKind, SessionId, TurnId};
+
+    fn durable(kind: SessionEventKind) -> SessionEvent {
+        SessionEvent {
+            schema_version: 1,
+            id: EventId::new(),
+            session_id: SessionId::new(),
+            seq: 1,
+            at: jiff::Timestamp::now(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn an_error_settles_the_turn_in_flight() {
+        // A stream that subscribed mid-turn replays the user_message and the
+        // error before its live delta; without settling the failed turn here,
+        // that queued delta would reopen a provisional answer after the error.
+        let turn = TurnId::new();
+        let mut settled = SettledTurns::default();
+        settled.note(&durable(SessionEventKind::UserMessage {
+            turn_id: turn,
+            text: "go".to_string(),
+        }));
+        settled.note(&durable(SessionEventKind::Error {
+            error: fcode_protocol::ProtocolError::new(
+                fcode_protocol::ErrorCode::Internal,
+                "backend exploded",
+            ),
+        }));
+        assert!(
+            settled.contains(turn),
+            "the failed turn must count as settled"
+        );
+    }
+
+    #[test]
+    fn an_assistant_message_still_settles_its_own_turn() {
+        let turn = TurnId::new();
+        let mut settled = SettledTurns::default();
+        settled.note(&durable(SessionEventKind::UserMessage {
+            turn_id: turn,
+            text: "go".to_string(),
+        }));
+        settled.note(&durable(SessionEventKind::AssistantMessage {
+            turn_id: turn,
+            text: "done".to_string(),
+            reasoning: None,
+            model: "m".to_string(),
+            usage: None,
+        }));
+        assert!(settled.contains(turn));
+    }
+
+    #[test]
+    fn an_error_without_a_turn_in_flight_settles_nothing() {
+        let mut settled = SettledTurns::default();
+        settled.note(&durable(SessionEventKind::Error {
+            error: fcode_protocol::ProtocolError::new(
+                fcode_protocol::ErrorCode::Internal,
+                "startup failure",
+            ),
+        }));
+        assert!(settled.ids.is_empty());
+    }
 }

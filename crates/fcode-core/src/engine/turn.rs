@@ -8,7 +8,90 @@ use super::*;
 /// Tool-less instruction appended for the graceful wrap-up turn.
 const WRAP_UP_INSTRUCTION: &str = "The tool step budget for this turn is exhausted. Do not call any tools. Write a concise progress summary of what you found and did, the current state, and the next concrete steps so the user can continue in a new turn.";
 
+/// Abort a spawned backend task and wait until its future has been dropped.
+///
+/// Aborting only marks the task cancelled: a task that is already running a
+/// synchronous delta callback keeps publishing until that callback returns and
+/// its future is finally dropped. Joining the aborted handle therefore makes
+/// every delta the backend still publishes land *before* the terminal
+/// cancellation event, so a client can never receive text after `TurnCancelled`.
+async fn abort_and_join<T>(task: &mut tokio::task::JoinHandle<T>) {
+    task.abort();
+    let _ = task.await;
+}
+
+/// Journals the text the client actually streamed when a turn ends without a
+/// complete assistant reply, so the partial answer the client already shows
+/// is the durable truth for every client after a reload. As much text as the
+/// journal frame budget allows is preserved; only what cannot fit is dropped.
+pub(super) fn partial_events_locked(
+    projected: &mut fcode_protocol::SessionSummary,
+    turn_id: TurnId,
+    state: &TurnState,
+    events: &mut Vec<fcode_protocol::SessionEvent>,
+) -> Result<(), CoreError> {
+    let text = state
+        .streamed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if text.is_empty() {
+        return Ok(());
+    }
+    let model = state.model_name();
+    // Fit-to-budget: try the full text, then halve it while the journal
+    // frame rejects it, so a partial that fits is preserved verbatim.
+    let mut limit = text.chars().count();
+    while limit > 0 {
+        let kind = SessionEventKind::AssistantMessage {
+            turn_id,
+            text: truncate(&text, limit),
+            reasoning: None,
+            model: model.clone(),
+            usage: None,
+        };
+        match next_event(projected, kind) {
+            Ok(event) => {
+                events.push(event);
+                return Ok(());
+            }
+            // Halving converges: an empty draft must never block the turn's
+            // own terminal event.
+            Err(CoreError::EventTooLarge(_)) => limit /= 2,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 impl SessionEngine {
+    fn delta_sink(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        state: &Arc<TurnState>,
+    ) -> DeltaSink {
+        let engine = self.clone();
+        let streamed = Arc::clone(state);
+        Arc::new(move |delta: ModelDelta| {
+            let has_reasoning = delta
+                .reasoning
+                .as_deref()
+                .is_some_and(|reasoning| !reasoning.is_empty());
+            if delta.text.is_empty() && !has_reasoning {
+                return;
+            }
+            if !delta.text.is_empty() {
+                streamed
+                    .streamed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push_str(&delta.text);
+            }
+            engine.publish_delta(session_id, turn_id, delta.text, delta.reasoning);
+        })
+    }
+
     pub(super) async fn run_turn(&self, request: TurnRequest) -> Result<TurnOutcome, CoreError> {
         let TurnRequest {
             session_id,
@@ -132,6 +215,7 @@ impl SessionEngine {
                 (updates, rename_update, projected.model.clone())
             };
             turn_model = resolved_model;
+            state.set_model(&turn_model);
             for update in updates.drain(..) {
                 self.publish_event(update)?;
             }
@@ -218,7 +302,7 @@ impl SessionEngine {
 
         for round in 0..step_limit {
             if gate.is_cancelled() {
-                self.finalize_cancelled(session_id, turn_id)?;
+                self.finalize_cancelled(session_id, turn_id, &state)?;
                 return Ok(cancelled_outcome(turn_id, step_count, usage_total));
             }
             let request = ModelRequest {
@@ -229,11 +313,12 @@ impl SessionEngine {
             let backend = Arc::clone(&backend);
             let span_for_task = span.clone();
             let step_started = Instant::now();
+            let delta_sink = Some(self.delta_sink(session_id, turn_id, &state));
             // Own the backend step in a task so cancellation can abort it
             // instead of leaving a stuck provider call wedged in the turn.
             let mut backend_task = tokio::spawn(
                 async move {
-                    AssertUnwindSafe(backend.step(request))
+                    AssertUnwindSafe(backend.step_streaming(request, delta_sink))
                         .catch_unwind()
                         .await
                         .unwrap_or_else(|_| {
@@ -275,8 +360,8 @@ impl SessionEngine {
                     );
                 }
                 None => {
-                    backend_task.abort();
-                    self.finalize_cancelled(session_id, turn_id)?;
+                    abort_and_join(&mut backend_task).await;
+                    self.finalize_cancelled(session_id, turn_id, &state)?;
                     return Ok(cancelled_outcome(turn_id, step_count, usage_total));
                 }
             };
@@ -355,7 +440,7 @@ impl SessionEngine {
             ));
             for call in &step.calls {
                 if gate.is_cancelled() {
-                    self.finalize_cancelled(session_id, turn_id)?;
+                    self.finalize_cancelled(session_id, turn_id, &state)?;
                     return Ok(cancelled_outcome(turn_id, step_count, usage_total));
                 }
                 let result = self
@@ -385,7 +470,7 @@ impl SessionEngine {
 
         if let Some(limit) = paused_limit {
             if gate.is_cancelled() {
-                self.finalize_cancelled(session_id, turn_id)?;
+                self.finalize_cancelled(session_id, turn_id, &state)?;
                 return Ok(cancelled_outcome(turn_id, step_count, usage_total));
             }
             let mut wrap_context = tool_context;
@@ -399,9 +484,10 @@ impl SessionEngine {
             };
             let backend = Arc::clone(&backend);
             let span_for_task = span.clone();
+            let wrap_delta = Some(self.delta_sink(session_id, turn_id, &state));
             let mut wrap_task = tokio::spawn(
                 async move {
-                    AssertUnwindSafe(backend.complete(wrap_request))
+                    AssertUnwindSafe(backend.complete_streaming(wrap_request, wrap_delta))
                         .catch_unwind()
                         .await
                         .unwrap_or_else(|_| {
@@ -420,8 +506,8 @@ impl SessionEngine {
             }
             return match wrap_result {
                 None => {
-                    wrap_task.abort();
-                    self.finalize_cancelled(session_id, turn_id)?;
+                    abort_and_join(&mut wrap_task).await;
+                    self.finalize_cancelled(session_id, turn_id, &state)?;
                     Ok(cancelled_outcome(turn_id, step_count, usage_total))
                 }
                 Some(Ok(Ok(reply))) => {
@@ -571,31 +657,45 @@ impl SessionEngine {
         }
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
-            let event = next_event(
+            let mut events = Vec::new();
+            partial_events_locked(&mut projected, turn_id, state, &mut events)?;
+            events.push(next_event(
                 &mut projected,
                 SessionEventKind::TurnCancelled {
                     turn_id,
                     reason: "client cancelled".to_string(),
                 },
-            )?;
-            store.append_event_and_summary(&event, &projected)?;
-            self.publish_event(JournalUpdate {
-                event,
-                summary: projected,
-            })?;
+            )?);
+            store.append_events_and_summary(&events, &projected)?;
+            self.publish_batch(events, projected)?;
             return Ok(cancelled_outcome(turn_id, step_count, usage_total));
         }
         projected.status = SessionStatus::Idle;
         let (summary_text, reasoning, usage) = match reply {
             Ok(reply) => (reply.text, reply.reasoning, reply.usage),
-            Err(error) => (
-                format!(
+            Err(error) => {
+                // The wrap-up call streamed text before it failed: that text
+                // is what clients already show, so the durable pause answer
+                // must start with it, not replace it with the generic note.
+                let streamed = state
+                    .streamed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let note = format!(
                     "The step budget was reached before a wrap-up summary could be written ({}). Continue to resume from the saved context.",
                     truncate(&error.to_string(), 240)
-                ),
-                None,
-                None,
-            ),
+                );
+                (
+                    if streamed.is_empty() {
+                        note
+                    } else {
+                        format!("{streamed}\n\n{note}")
+                    },
+                    None,
+                    None,
+                )
+            }
         };
         let summary_text = truncate(&summary_text, 16_000);
         let mut events = Vec::new();
@@ -679,18 +779,17 @@ impl SessionEngine {
         }
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
-            let event = next_event(
+            let mut events = Vec::new();
+            partial_events_locked(&mut projected, turn_id, state, &mut events)?;
+            events.push(next_event(
                 &mut projected,
                 SessionEventKind::TurnCancelled {
                     turn_id,
                     reason: "client cancelled".to_string(),
                 },
-            )?;
-            store.append_event_and_summary(&event, &projected)?;
-            self.publish_event(JournalUpdate {
-                event,
-                summary: projected,
-            })?;
+            )?);
+            store.append_events_and_summary(&events, &projected)?;
+            self.publish_batch(events, projected)?;
             return Ok(cancelled_outcome(turn_id, step_count, usage_total));
         }
         projected.status = SessionStatus::Idle;
@@ -745,43 +844,32 @@ impl SessionEngine {
                 })
             }
             Err(error) => {
+                let mut events = Vec::new();
+                partial_events_locked(&mut projected, turn_id, state, &mut events)?;
                 let protocol = error.protocol_error();
-                let event =
-                    next_event(&mut projected, SessionEventKind::Error { error: protocol })?;
-                store.append_event_and_summary(&event, &projected)?;
-                self.publish_event(JournalUpdate {
-                    event,
-                    summary: projected,
-                })?;
+                events.push(next_event(
+                    &mut projected,
+                    SessionEventKind::Error { error: protocol },
+                )?);
+                store.append_events_and_summary(&events, &projected)?;
+                self.publish_batch(events, projected)?;
                 Err(error)
             }
         }
     }
 
-    fn finalize_cancelled(&self, session_id: SessionId, turn_id: TurnId) -> Result<(), CoreError> {
-        let _ = self.finalize_turn(
-            session_id,
-            SessionStatus::Idle,
-            SessionEventKind::TurnCancelled {
-                turn_id,
-                reason: "client cancelled".to_string(),
-            },
-        )?;
-        Ok(())
-    }
-
-    fn finalize_turn(
+    fn finalize_cancelled(
         &self,
         session_id: SessionId,
-        status: SessionStatus,
-        kind: SessionEventKind,
-    ) -> Result<Option<SessionSummary>, CoreError> {
+        turn_id: TurnId,
+        state: &TurnState,
+    ) -> Result<(), CoreError> {
         let _transition = self
             .inner
             .transition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let update = {
+        let batch = {
             let store = self
                 .inner
                 .store
@@ -789,17 +877,23 @@ impl SessionEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut projected = store.session(session_id)?;
             if projected.status.is_terminal() {
-                return Ok(None);
+                return Ok(());
             }
-            projected.status = status;
-            let event = append_locked(&store, &mut projected, kind)?;
-            JournalUpdate {
-                event,
-                summary: projected,
-            }
+            let mut events = Vec::new();
+            partial_events_locked(&mut projected, turn_id, state, &mut events)?;
+            events.push(next_event(
+                &mut projected,
+                SessionEventKind::TurnCancelled {
+                    turn_id,
+                    reason: "client cancelled".to_string(),
+                },
+            )?);
+            projected.status = SessionStatus::Idle;
+            store.append_events_and_summary(&events, &projected)?;
+            (events, projected)
         };
-        self.publish_event(update.clone())?;
-        Ok(Some(update.summary))
+        self.publish_batch(batch.0, batch.1)?;
+        Ok(())
     }
 
     pub(super) fn publish_event(&self, update: JournalUpdate) -> Result<(), CoreError> {

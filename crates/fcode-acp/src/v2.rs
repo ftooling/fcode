@@ -10,12 +10,12 @@ use std::sync::Arc;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v2::schema::{
     AgentCapabilities, AgentMessage, CancelSessionNotification, CloseSessionRequest,
-    CloseSessionResponse, ContentBlock, IdleStateUpdate, Implementation, InitializeRequest,
-    InitializeResponse, McpCapabilities, McpHttpCapabilities, McpServer, McpStdioCapabilities,
-    MessageId, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-    RunningStateUpdate, SessionCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
-    StateUpdate, StopReason, SystemPrompt, TextContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
-    UpdateSessionNotification, UsageUpdate, UserMessage,
+    CloseSessionResponse, ContentBlock, ContentChunk, IdleStateUpdate, Implementation,
+    InitializeRequest, InitializeResponse, McpCapabilities, McpHttpCapabilities, McpServer,
+    McpStdioCapabilities, MessageId, NewSessionRequest, NewSessionResponse, PromptRequest,
+    PromptResponse, RunningStateUpdate, SessionCapabilities, SessionSystemPromptCapabilities,
+    SessionUpdate, StateUpdate, StopReason, SystemPrompt, TextContent, ToolCallId, ToolCallStatus,
+    ToolCallUpdate, UpdateSessionNotification, UsageUpdate, UserMessage,
 };
 use agent_client_protocol::v2::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -258,6 +258,7 @@ async fn execute_turn(
         Cancelled,
         SendError(Error),
     }
+    let mut streamed = crate::executor::StreamReplay::default();
     let exit = loop {
         tokio::select! {
             biased;
@@ -270,7 +271,16 @@ async fn execute_turn(
                 });
             }
             Some(event) = event_rx.recv() => {
-                if let Err(error) = send_v2_event(&connection, &request.session_id, event) {
+                match &event {
+                    ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                        streamed.record(turn_id, text);
+                    }
+                    ExecutorEvent::ToolCallStarted { .. } | ExecutorEvent::StepCompleted { .. } => {
+                        streamed.break_message()
+                    }
+                    _ => {}
+                }
+                if let Err(error) = send_v2_event(&connection, &request.session_id, &streamed, event) {
                     cancel.cancel();
                     break Exit::SendError(error);
                 }
@@ -280,36 +290,83 @@ async fn execute_turn(
             }
         }
     };
-    let reply = match exit {
-        Exit::Cancelled => {
-            // The prompt response and terminal idle state are sent before the
-            // slot is released, but the slot stays owned until the executor
-            // has actually observed cancellation and returned.
-            let result = finish_cancelled(&connection, &request, user_message_id, responder);
-            let _ = task.await;
-            sessions.finish_prompt(&session_id, &cancel);
-            return result;
-        }
-        Exit::SendError(error) => {
-            // A failed client notification must not leave a detached executor
-            // running after the prompt slot is released.
-            let _ = task.await;
-            let _ = send_idle(&connection, &request, None);
-            let response = responder.respond_with_error(error);
-            sessions.finish_prompt(&session_id, &cancel);
-            return response;
-        }
-        Exit::Reply(Ok(reply)) => reply,
-        Exit::Reply(Err(error)) => {
-            let _ = send_idle(&connection, &request, None);
-            let response =
-                responder.respond_with_error(Error::internal_error().data(error.to_string()));
-            sessions.finish_prompt(&session_id, &cancel);
-            return response;
-        }
-    };
+    let reply =
+        match exit {
+            Exit::Cancelled => {
+                // The prompt response resolves first so the waiting client is not
+                // held back, but the cancelled Idle state update must not precede
+                // the flushed content: ACP v2 orders produced content ahead of the
+                // idle that reports the cancellation, and clients may stop reading
+                // content once idle arrived. Join the executor, flush its queued
+                // stream, and only then publish the cancelled idle and release the
+                // slot.
+                let responded = responder.respond(PromptResponse::new(user_message_id));
+                let _ = task.await;
+                while let Ok(event) = event_rx.try_recv() {
+                    match &event {
+                        ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                            streamed.record(turn_id, text);
+                        }
+                        ExecutorEvent::ToolCallStarted { .. }
+                        | ExecutorEvent::StepCompleted { .. } => streamed.break_message(),
+                        _ => {}
+                    }
+                    let _ = send_v2_event(&connection, &request.session_id, &streamed, event);
+                }
+                let result = match responded {
+                    Ok(()) => {
+                        let _ = send_idle(&connection, &request, Some(StopReason::Cancelled));
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                };
+                sessions.finish_prompt(&session_id, &cancel);
+                return result;
+            }
+            Exit::SendError(error) => {
+                // A failed client notification must not leave a detached executor
+                // running after the prompt slot is released.
+                let _ = task.await;
+                let _ = send_idle(&connection, &request, None);
+                let response = responder.respond_with_error(error);
+                sessions.finish_prompt(&session_id, &cancel);
+                return response;
+            }
+            Exit::Reply(Ok(reply)) => reply,
+            Exit::Reply(Err(error)) => {
+                // A fast executor can enqueue deltas and fail before the biased
+                // select reaches them. Deliver the retained partial text first:
+                // the engine journals it, and a client that only sees the error
+                // would reload to text it was never shown.
+                while let Ok(event) = event_rx.try_recv() {
+                    match &event {
+                        ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                            streamed.record(turn_id, text);
+                        }
+                        ExecutorEvent::ToolCallStarted { .. }
+                        | ExecutorEvent::StepCompleted { .. } => streamed.break_message(),
+                        _ => {}
+                    }
+                    let _ = send_v2_event(&connection, &request.session_id, &streamed, event);
+                }
+                let _ = send_idle(&connection, &request, None);
+                let response =
+                    responder.respond_with_error(Error::internal_error().data(error.to_string()));
+                sessions.finish_prompt(&session_id, &cancel);
+                return response;
+            }
+        };
     while let Ok(event) = event_rx.try_recv() {
-        if let Err(error) = send_v2_event(&connection, &request.session_id, event) {
+        match &event {
+            ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                streamed.record(turn_id, text);
+            }
+            ExecutorEvent::ToolCallStarted { .. } | ExecutorEvent::StepCompleted { .. } => {
+                streamed.break_message()
+            }
+            _ => {}
+        }
+        if let Err(error) = send_v2_event(&connection, &request.session_id, &streamed, event) {
             let _ = send_idle(&connection, &request, None);
             let response = responder.respond_with_error(error);
             sessions.finish_prompt(&session_id, &cancel);
@@ -323,14 +380,30 @@ async fn execute_turn(
         return result;
     }
     if !reply.text.is_empty() {
-        let agent_message_id = MessageId::new(Uuid::new_v4().to_string());
-        if let Err(error) = connection.send_notification(UpdateSessionNotification::new(
-            request.session_id.clone(),
-            SessionUpdate::AgentMessage(
-                AgentMessage::new(agent_message_id)
-                    .content(vec![ContentBlock::Text(TextContent::new(reply.text))]),
-            ),
-        )) {
+        // The journal reply is authoritative. Suppress it only when the stream
+        // delivered exactly that text; a shorter stream gets the missing tail
+        // under the streamed message id, and a divergent stream gets the whole
+        // reply. Losing part of the answer is never acceptable.
+        let pending = match streamed.missing(&reply.text) {
+            crate::executor::MissingReply::Complete => None,
+            crate::executor::MissingReply::Tail { message_id, text } => {
+                Some(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                    ContentBlock::Text(TextContent::new(text)),
+                    MessageId::new(message_id),
+                )))
+            }
+            crate::executor::MissingReply::Whole => Some(SessionUpdate::AgentMessage(
+                AgentMessage::new(MessageId::new(Uuid::new_v4().to_string())).content(vec![
+                    ContentBlock::Text(TextContent::new(reply.text.clone())),
+                ]),
+            )),
+        };
+        if let Some(update) = pending
+            && let Err(error) = connection.send_notification(UpdateSessionNotification::new(
+                request.session_id.clone(),
+                update,
+            ))
+        {
             let _ = send_idle(&connection, &request, None);
             let response = responder.respond_with_error(error);
             sessions.finish_prompt(&session_id, &cancel);
@@ -357,9 +430,16 @@ fn meta_map(value: Value) -> Map<String, Value> {
 fn send_v2_event(
     connection: &ConnectionTo<agent_client_protocol::Client>,
     session_id: &agent_client_protocol::v2::schema::SessionId,
+    streamed: &crate::executor::StreamReplay,
     event: ExecutorEvent,
 ) -> Result<()> {
     let update = match event {
+        ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                ContentBlock::Text(TextContent::new(text)),
+                MessageId::new(streamed.message_id(&turn_id)),
+            ))
+        }
         ExecutorEvent::ToolCallStarted {
             turn_id,
             call_id,

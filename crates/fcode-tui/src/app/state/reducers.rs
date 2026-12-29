@@ -85,6 +85,96 @@ impl AppState {
             .collect();
     }
 
+    /// Maximum number of finished turns remembered for delta reconciliation.
+    const FINALIZED_TURNS: usize = 32;
+
+    /// Marks a turn as finished so a late delta cannot reopen it.
+    fn finalize_turn(&mut self, turn_id: &str) {
+        if self.is_finalized_turn(turn_id) {
+            return;
+        }
+        if self.finalized_turns.len() == Self::FINALIZED_TURNS {
+            self.finalized_turns.pop_front();
+        }
+        self.finalized_turns.push_back(turn_id.to_string());
+    }
+
+    /// Ends the provisional stream. Its turn becomes finished, so a delta that
+    /// only that turn can name can no longer create or extend a bubble.
+    pub fn close_streaming_turn(&mut self) {
+        if let Some(turn_id) = self.streaming_turn.take() {
+            self.finalize_turn(&turn_id);
+        }
+        self.streaming_provisional = false;
+    }
+
+    /// Whether a durable terminal event for `turn_id` was already applied.
+    fn is_finalized_turn(&self, turn_id: &str) -> bool {
+        self.finalized_turns
+            .iter()
+            .any(|known| known.as_str() == turn_id)
+    }
+
+    /// Clears every provisional-stream state, used when the transcript resets.
+    fn reset_stream_state(&mut self) {
+        self.streaming_provisional = false;
+        self.streaming_turn = None;
+        self.finalized_turns.clear();
+        // Error suppression is scoped to one transcript: a pending note from
+        // the previous session must never silence a matching error elsewhere.
+        self.last_prompt_error = None;
+    }
+
+    /// Append one live assistant delta to the provisional assistant message.
+    ///
+    /// Deltas and durable events arrive through independent tasks, so a delta
+    /// whose turn already finished durably is dropped: appending it would append
+    /// text to an answer the client has already settled.
+    pub fn apply_assistant_delta(
+        &mut self,
+        turn_id: Option<&str>,
+        text: &str,
+        reasoning: Option<&str>,
+    ) {
+        let has_reasoning = reasoning.is_some_and(|value| !value.is_empty());
+        if text.is_empty() && !has_reasoning {
+            return;
+        }
+        if let Some(turn_id) = turn_id
+            && self.is_finalized_turn(turn_id)
+        {
+            return;
+        }
+        let last_is_assistant = self
+            .messages
+            .last()
+            .is_some_and(|message| message.role == Role::Assistant);
+        // Runs are matched by turn id, and an unknown id on either side joins
+        // the in-flight run instead of splitting one answer across bubbles.
+        let same_turn = match (self.streaming_turn.as_deref(), turn_id) {
+            (Some(current), Some(incoming)) => current == incoming,
+            (None, _) | (_, None) => true,
+        } && self.streaming_provisional
+            && last_is_assistant;
+        if !same_turn {
+            // A provisional bubble for another turn is settled as-is instead of
+            // mixing two turns into one message.
+            self.messages.push(Message::assistant());
+            self.streaming_provisional = true;
+            self.streaming_turn = turn_id.map(str::to_string);
+        } else if self.streaming_turn.is_none() {
+            self.streaming_turn = turn_id.map(str::to_string);
+        }
+        if let Some(last) = self.messages.last_mut() {
+            last.text.push_str(text);
+            if let Some(reasoning) = reasoning.filter(|value| !value.is_empty()) {
+                last.reasoning
+                    .get_or_insert_with(String::new)
+                    .push_str(reasoning);
+            }
+        }
+    }
+
     /// Apply durable session events in sequence order.
     pub fn apply_session_events(&mut self, events: &[Value]) {
         for event in events {
@@ -121,7 +211,23 @@ impl AppState {
                     }
                 }
                 Some("user_message") => {
-                    self.messages.push(Message {
+                    // A new user message closes the provisional stream of the
+                    // previous turn. A stream that belongs to this same turn
+                    // (deltas raced ahead of the durable event) must keep
+                    // streaming, or the answer would freeze mid-turn.
+                    let message_turn = data["turn_id"].as_str();
+                    let streaming_turn = self.streaming_turn.clone();
+                    let same_stream = matches!(
+                        (streaming_turn.as_deref(), message_turn),
+                        (Some(streaming), Some(turn)) if streaming == turn
+                    );
+                    if !same_stream {
+                        match streaming_turn.as_deref() {
+                            Some(_) => self.close_streaming_turn(),
+                            None => self.streaming_provisional = false,
+                        }
+                    }
+                    let user_message = Message {
                         role: Role::User,
                         text: data["text"].as_str().unwrap_or("").to_string(),
                         reasoning: None,
@@ -129,7 +235,24 @@ impl AppState {
                         tools: Vec::new(),
                         model: None,
                         usage: None,
-                    });
+                    };
+                    if same_stream
+                        && self
+                            .messages
+                            .last()
+                            .is_some_and(|message| message.role == Role::Assistant)
+                    {
+                        // The trailing bubble belongs to this very turn: the
+                        // journal orders the user row before the answer, so
+                        // insert it under the bubble and keep the stream tail.
+                        let bubble = self.messages.pop();
+                        self.messages.push(user_message);
+                        if let Some(bubble) = bubble {
+                            self.messages.push(bubble);
+                        }
+                    } else {
+                        self.messages.push(user_message);
+                    }
                     self.follow = true;
                 }
                 Some("assistant_message") => {
@@ -153,15 +276,56 @@ impl AppState {
                     }
                     let reasoning = data["reasoning"].as_str().map(str::to_string);
                     let text = data["text"].as_str().unwrap_or("").to_string();
-                    if let Some(last) = self.messages.last_mut()
-                        && last.role == Role::Assistant
-                        && last.text.is_empty()
-                    {
-                        last.text = text;
-                        last.reasoning = reasoning;
-                        last.model = data["model"].as_str().map(str::to_string);
-                        last.usage = usage;
+                    let turn_id = data["turn_id"].as_str();
+                    // The provisional bubble is only replaced by the durable
+                    // message of the turn it is streaming, and only that
+                    // message ends the stream. A durable message for another
+                    // (older) turn may still be catching up from the journal:
+                    // it must never overwrite the live bubble nor finalize
+                    // the turn that is still streaming.
+                    let ends_stream = self
+                        .streaming_turn
+                        .as_deref()
+                        .is_none_or(|streaming| turn_id.is_none_or(|turn| turn == streaming));
+                    let provisional = self.streaming_provisional && ends_stream;
+                    if let Some(turn_id) = turn_id {
+                        self.finalize_turn(turn_id);
+                    }
+                    if ends_stream {
+                        if let Some(last) = self.messages.last_mut()
+                            && last.role == Role::Assistant
+                            && (last.text.is_empty() || provisional)
+                        {
+                            last.text = text;
+                            last.reasoning = reasoning;
+                            last.model = data["model"].as_str().map(str::to_string);
+                            last.usage = usage;
+                        } else {
+                            self.messages.push(Message {
+                                role: Role::Assistant,
+                                text,
+                                reasoning,
+                                reasoning_open: false,
+                                tools: Vec::new(),
+                                model: data["model"].as_str().map(str::to_string),
+                                usage,
+                            });
+                        }
+                        self.close_streaming_turn();
                     } else {
+                        // The journal orders the older answer before the turn
+                        // that is already streaming live; insert it under the
+                        // live bubble so the transcript keeps journal order.
+                        let bubble = if self.streaming_provisional
+                            && self
+                                .messages
+                                .last()
+                                .is_some_and(|last| last.role == Role::Assistant)
+                        {
+                            self.messages.pop()
+                        } else {
+                            None
+                        };
                         self.messages.push(Message {
                             role: Role::Assistant,
                             text,
@@ -171,6 +335,9 @@ impl AppState {
                             model: data["model"].as_str().map(str::to_string),
                             usage,
                         });
+                        if let Some(bubble) = bubble {
+                            self.messages.push(bubble);
+                        }
                     }
                     self.follow = true;
                 }
@@ -251,6 +418,10 @@ impl AppState {
                     });
                 }
                 Some("turn_cancelled") => {
+                    if let Some(turn_id) = data["turn_id"].as_str() {
+                        self.finalize_turn(turn_id);
+                    }
+                    self.close_streaming_turn();
                     for message in &mut self.messages {
                         for tool in &mut message.tools {
                             if tool.ok.is_none() {
@@ -271,6 +442,10 @@ impl AppState {
                     self.follow = true;
                 }
                 Some("turn_paused") => {
+                    if let Some(turn_id) = data["turn_id"].as_str() {
+                        self.finalize_turn(turn_id);
+                    }
+                    self.close_streaming_turn();
                     let limit = data["step_limit"].as_u64().unwrap_or(0);
                     for message in &mut self.messages {
                         for tool in &mut message.tools {
@@ -297,6 +472,14 @@ impl AppState {
                     self.follow = true;
                 }
                 Some("error") => {
+                    // An error has no turn id, so the turn that was streaming
+                    // is the one this error terminated: closing it stops a
+                    // straggler delta from reopening a bubble for a finished
+                    // turn. Whether a live bubble was open is captured first:
+                    // it distinguishes this client's own settled stream from
+                    // another client's newer turn.
+                    let had_live_bubble = self.streaming_provisional;
+                    self.close_streaming_turn();
                     for message in &mut self.messages {
                         for tool in &mut message.tools {
                             if tool.ok.is_none() {
@@ -308,15 +491,45 @@ impl AppState {
                     let raw = data["error"]["message"].as_str().unwrap_or("agent error");
                     let text = crate::i18n::localize_spend_cap(self.locale, raw)
                         .unwrap_or_else(|| raw.to_string());
-                    self.messages.push(Message {
-                        role: Role::Error,
-                        text,
-                        reasoning: None,
-                        reasoning_open: false,
-                        tools: Vec::new(),
-                        model: None,
-                        usage: None,
-                    });
+                    // The failed prompt's PromptDone may already have shown the
+                    // very same message before this durable event arrived.
+                    let suppressed_by_prompt =
+                        self.last_prompt_error.as_deref() == Some(text.as_str());
+                    let already_shown = suppressed_by_prompt
+                        || self
+                            .messages
+                            .last()
+                            .is_some_and(|last| last.role == Role::Error && last.text == text);
+                    self.last_prompt_error = None;
+                    if suppressed_by_prompt {
+                        // The note was rendered before the provisional bubble
+                        // (the only position that kept late deltas binding to
+                        // it). Journal order puts the error after the settled
+                        // answer, so move that note to the transcript end -
+                        // but never past a bubble that is still streaming:
+                        // another client may have started a newer turn in this
+                        // session, and an old error must stay above its live
+                        // reply.
+                        if !had_live_bubble
+                            && let Some(index) = self.messages.iter().rposition(|message| {
+                                message.role == Role::Error && message.text == text
+                            })
+                            && index + 1 < self.messages.len()
+                        {
+                            let note = self.messages.remove(index);
+                            self.messages.push(note);
+                        }
+                    } else if !already_shown {
+                        self.messages.push(Message {
+                            role: Role::Error,
+                            text,
+                            reasoning: None,
+                            reasoning_open: false,
+                            tools: Vec::new(),
+                            model: None,
+                            usage: None,
+                        });
+                    }
                     self.follow = true;
                 }
                 Some("approval_requested") => {
@@ -364,6 +577,7 @@ impl AppState {
                     }
                 }
                 Some("session_ended") => {
+                    self.close_streaming_turn();
                     self.session_status = "ended".to_string();
                 }
                 _ => {}
@@ -385,6 +599,7 @@ impl AppState {
         self.pending = false;
         self.local_pending = false;
         self.workspace_confirmed = false;
+        self.reset_stream_state();
         self.tokens_in = 0;
         self.tokens_out = 0;
         self.session_status = "loading".to_string();
@@ -405,6 +620,7 @@ impl AppState {
         self.pending = false;
         self.local_pending = false;
         self.workspace_confirmed = false;
+        self.reset_stream_state();
         self.tokens_in = 0;
         self.tokens_out = 0;
         self.title = "new session".to_string();
@@ -537,7 +753,7 @@ impl AppState {
 
     /// Push a local error note.
     pub fn push_error(&mut self, text: impl Into<String>) {
-        self.messages.push(Message {
+        let message = Message {
             role: Role::Error,
             text: text.into(),
             reasoning: None,
@@ -545,7 +761,25 @@ impl AppState {
             tools: Vec::new(),
             model: None,
             usage: None,
-        });
+        };
+        if self.streaming_provisional
+            && self
+                .messages
+                .last()
+                .is_some_and(|last| last.role == Role::Assistant)
+        {
+            // A provisional stream is still open (its durable closing event
+            // has not arrived). Keep the live bubble last: deltas that are
+            // already on the wire and the turn's own durable message must
+            // still find and bind to the bubble, not to a note behind it.
+            let bubble = self.messages.pop();
+            self.messages.push(message);
+            if let Some(bubble) = bubble {
+                self.messages.push(bubble);
+            }
+        } else {
+            self.messages.push(message);
+        }
         self.follow = true;
     }
 
@@ -825,5 +1059,344 @@ mod tests {
         })]);
         assert_eq!(state.title, "Renamed elsewhere");
         assert_eq!(state.sessions[0].title, "Renamed elsewhere");
+    }
+
+    #[test]
+    fn streaming_deltas_are_replaced_by_final_assistant_message() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            selection_generation: 7,
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t1"), "Hel", None);
+        state.apply_assistant_delta(Some("t1"), "lo", Some("think "));
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].text, "Hello");
+        assert_eq!(state.messages[0].reasoning.as_deref(), Some("think "));
+        assert!(state.streaming_provisional);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "assistant_message",
+                "data": {
+                    "text": "Hello",
+                    "reasoning": "think ",
+                    "model": "mock/model"
+                }
+            }
+        })]);
+        assert_eq!(
+            state.messages.len(),
+            1,
+            "final message replaces provisional"
+        );
+        assert_eq!(state.messages[0].text, "Hello");
+        assert_eq!(state.messages[0].model.as_deref(), Some("mock/model"));
+        assert!(!state.streaming_provisional);
+    }
+
+    #[test]
+    fn late_deltas_for_a_finalized_turn_cannot_reopen_the_answer() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t1"), "Hello", None);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "assistant_message", "data": { "turn_id": "t1", "text": "Hello" } }
+        })]);
+        state.apply_assistant_delta(Some("t1"), " STALE", None);
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(
+            state.messages[0].text, "Hello",
+            "deltas for a durably finished turn must be dropped"
+        );
+
+        // A different turn still streams into its own bubble.
+        state.apply_assistant_delta(Some("t2"), "Next", None);
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[1].text, "Next");
+    }
+
+    #[test]
+    fn deltas_mixing_turns_split_bubbles_and_unknown_ids_adopt_the_run() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        // Deltas without turn ids join the run that is already open.
+        state.apply_assistant_delta(None, "He", None);
+        state.apply_assistant_delta(Some("t1"), "llo", None);
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].text, "Hello");
+        // A delta naming another turn starts a separate bubble instead of
+        // mixing two answers together.
+        state.apply_assistant_delta(Some("t2"), "Other", None);
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[0].text, "Hello");
+        assert_eq!(state.messages[1].text, "Other");
+    }
+
+    #[test]
+    fn assistant_deltas_no_longer_force_scroll_follow() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.follow = false;
+        state.apply_assistant_delta(Some("t1"), "quiet", None);
+        assert!(
+            !state.follow,
+            "a token delta must not drag a scrolled-up user back down"
+        );
+        assert_eq!(state.messages[0].text, "quiet");
+    }
+
+    #[test]
+    fn durable_message_from_another_turn_does_not_overwrite_the_stream() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t2"), "Live answer", None);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "assistant_message", "data": { "turn_id": "t1", "text": "Old turn" } }
+        })]);
+        let live = state
+            .messages
+            .iter()
+            .any(|message| message.text == "Live answer");
+        assert!(live, "the live turn's bubble must survive");
+        let other = state
+            .messages
+            .iter()
+            .any(|message| message.text == "Old turn");
+        assert!(other, "the durable message is still recorded");
+    }
+
+    #[test]
+    fn cancelled_turn_rejects_its_late_deltas() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t1"), "partial", None);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "turn_cancelled", "data": { "turn_id": "t1", "reason": "user" } }
+        })]);
+        assert!(!state.streaming_provisional);
+        state.apply_assistant_delta(Some("t1"), " late", None);
+        assert!(
+            state
+                .messages
+                .iter()
+                .all(|message| !message.text.contains("late")),
+            "a cancelled turn must not accept more streamed text"
+        );
+    }
+
+    #[test]
+    fn user_message_of_the_streaming_turn_does_not_freeze_it() {
+        // Deltas can race ahead of the durable user_message for the same turn;
+        // that event must not close the stream that belongs to its own turn.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t1"), "Hel", None);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "user_message", "data": { "turn_id": "t1", "text": "prompt" } }
+        })]);
+        assert!(state.streaming_provisional, "the stream stays open");
+        state.apply_assistant_delta(Some("t1"), "lo", None);
+        assert_eq!(state.messages.last().expect("bubble").text, "Hello");
+    }
+
+    fn rendered_text(state: &AppState) -> String {
+        state
+            .transcript_lines(80)
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.clone().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn the_streaming_label_never_marks_a_non_assistant_message() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t1"), "answer", None);
+        assert!(
+            rendered_text(&state).contains("streaming"),
+            "the live assistant bubble carries the label"
+        );
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "error", "data": { "error": { "message": "boom", "code": "backend" } } }
+        })]);
+        // Simulate a stale flag: even then, a trailing error note must not be
+        // rendered as if it were streaming.
+        state.streaming_provisional = true;
+        assert_eq!(
+            state.messages.last().expect("error note").role,
+            Role::Error,
+            "the error event ended the provisional stream"
+        );
+        assert!(
+            !rendered_text(&state).contains("streaming"),
+            "only an assistant bubble can carry the streaming label"
+        );
+    }
+
+    #[test]
+    fn a_durable_message_of_an_older_turn_cannot_finalize_the_running_stream() {
+        // SSE deltas for the new turn can race ahead of the poller applying
+        // the previous turn's durable answer. That older message must land in
+        // journal order under the live bubble and must not finalize the turn
+        // that is still streaming.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t2"), "t2 live", None);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "assistant_message", "data": { "turn_id": "t1", "text": "t1 durable" } }
+        })]);
+        let texts: Vec<&str> = state
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["t1 durable", "t2 live"],
+            "the older answer lands above the live bubble"
+        );
+        assert!(state.streaming_provisional, "the running stream stays open");
+        state.apply_assistant_delta(Some("t2"), " tail", None);
+        assert_eq!(state.messages.last().expect("bubble").text, "t2 live tail");
+        state.apply_assistant_delta(Some("t1"), " stale", None);
+        assert!(
+            state
+                .messages
+                .iter()
+                .all(|message| !message.text.contains("stale")),
+            "the finalized turn cannot extend any bubble"
+        );
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 2,
+            "kind": { "type": "assistant_message", "data": { "turn_id": "t2", "text": "t2 live tail" } }
+        })]);
+        assert_eq!(state.messages.len(), 2, "no duplicate answer for t2");
+        assert!(!state.streaming_provisional);
+    }
+
+    #[test]
+    fn a_repeat_of_the_last_error_note_is_not_shown_twice() {
+        // The prompt response already shows the failure when the poller then
+        // delivers the same durable error; the transcript keeps one note.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        let event = serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "error", "data": { "error": { "message": "backend exploded", "code": "backend" } } }
+        });
+        state.apply_session_events(std::slice::from_ref(&event));
+        state.apply_session_events(&[event]);
+        let errors = state
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Error)
+            .count();
+        assert_eq!(errors, 1);
+    }
+
+    #[test]
+    fn error_suppression_does_not_follow_into_another_session() {
+        // The suppression marker belongs to one transcript. After switching
+        // sessions, a matching durable error in the new session must render.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "error", "data": { "error": { "message": "backend exploded", "code": "backend" } } }
+        })]);
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::Error)
+                .count(),
+            1
+        );
+        state.last_prompt_error = Some("backend exploded".to_string());
+        state.switch_session("s2".to_string());
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "error", "data": { "error": { "message": "backend exploded", "code": "backend" } } }
+        })]);
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::Error)
+                .count(),
+            1,
+            "the new session's identical error must not be suppressed by the old transcript"
+        );
+    }
+
+    #[test]
+    fn an_old_error_note_stays_above_another_turns_live_reply() {
+        // This client's t1 failed (note shown by the prompt response, and the
+        // stream waits for the durable error). Meanwhile another client
+        // started t2 in the same session and its live bubble must not end up
+        // below the older failure note when that error settles.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t1"), "t1 partial", None);
+        state.push_error("backend exploded");
+        state.last_prompt_error = Some("backend exploded".to_string());
+        state.apply_assistant_delta(Some("t2"), "t2 live", None);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "error", "data": { "error": { "message": "backend exploded", "code": "backend" } } }
+        })]);
+        let error_at = state
+            .messages
+            .iter()
+            .position(|message| message.role == Role::Error)
+            .expect("the failure note");
+        let live_at = state
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::Assistant && message.text == "t2 live")
+            .expect("the newer turn's reply");
+        assert!(
+            error_at < live_at,
+            "an older failure note must not move past another client's newer reply"
+        );
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::Error)
+                .count(),
+            1,
+            "the durable error is still deduped against the shown note"
+        );
     }
 }

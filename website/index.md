@@ -10,7 +10,7 @@ description: Native Rust coding-agent harness with one event-sourced daemon, Rat
 
 Native coding-agent harness. Human intent in, verified software change out. One
 event-sourced Rust daemon behind a Ratatui terminal, a Tauri v2 desktop app, a
-headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.9.
+headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.10.
 
 ## One engine, every front end
 
@@ -26,32 +26,33 @@ headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.9.
 - **Rust-only runtime:** no Python, LiteLLM, Node, or Electron. `jiff`, `rmcp`,
   `gix`, `ratatui 0.30`, SQLite, and Tauri v2 in one Cargo workspace.
 
-## New in v1.0.9
+## New in v1.0.10
 
-- **Cross-platform OS sandboxing:** `fcode-daemon sandbox-exec` confines local shell commands with Linux Landlock `HardRequirement` (filesystem confinement without socket filtering), macOS Seatbelt SBPL, and Windows per-workspace AppContainer plus a kill-on-close Job Object. Setup failure exits 126 and never runs unsandboxed.
-- **Native black-box evals (`crates/fcode-eval`):** zero-Python Rust harness driving real daemon and CLI binaries across `multi_repo`, `policy_denied`, `active_turn_queue`, `edit_verify_undo`, and `swarm_dedup`, emitting CTRF JSON.
-- **Multi-repo, policy, and queue hardening:** structured `ToolPolicyDenied` classification, active-repo `cwd` routing, multi-repo `project_diagnostics`, HTTP 409 `SessionBusy` queueing, atomic `/undo` checkpoint containment (including sibling symlink swaps), and strict `llamacpp` loopback probing.
-- **Installer and TUI polish:** bare `SHA256SUMS.txt` filenames with backwards-compatible Unix/Windows checksum parsing, clean neutral TUI welcome path and Signal Red palette, and mathematical visual anomaly gates.
-- **Signing status:** SignPath Foundation has approved fcode; test-signing CI is verified and active, production Authenticode signing turns on once the HSM release certificate is issued. Releases are verified with `SHA256SUMS.txt` until then.
+- **Linux process-group teardown fix:** On Ubuntu 24.04, procps 4.0.4 could make fcode 1.0.5 to 1.0.9 end other processes of the same user when an MCP server closed or a plugin command timed out. Process-group teardown now uses the kernel `kill` syscall through one shared `fcode-winjob::kill_process_group` helper that refuses pid 0 and 1, so MCP client close/drop and plugin command timeouts signal only the child's own process group; timeout teardown no longer signals a process group after the child was reaped.
+- **Hidden console for the Windows daemon:** The Desktop daemon keeps a hidden console so its console children (`git`, `wsl.exe`, `ssh`) no longer open visible windows.
 
-## Previous highlights (v1.0.6)
+## Earlier highlights
 
-- **Vertical Pack v2 and declarative UI panels:** optional `[vertical]`,
+- **Cross-platform OS sandboxing (v1.0.7):** `fcode-daemon sandbox-exec` confines local shell commands with Linux Landlock `HardRequirement` (filesystem confinement without socket filtering), macOS Seatbelt SBPL, and Windows per-workspace AppContainer plus a kill-on-close Job Object. Setup failure exits 126 and never runs unsandboxed.
+- **Native black-box evals (`crates/fcode-eval`, v1.0.7):** zero-Python Rust harness driving real daemon and CLI binaries across `multi_repo`, `policy_denied`, `active_turn_queue`, `edit_verify_undo`, and `swarm_dedup`, emitting CTRF JSON.
+- **Multi-repo, policy, and queue hardening (v1.0.7):** structured `ToolPolicyDenied` classification, active-repo `cwd` routing, multi-repo `project_diagnostics`, HTTP 409 `SessionBusy` queueing, atomic `/undo` checkpoint containment (including sibling symlink swaps), and strict `llamacpp` loopback probing.
+- **Installer and TUI polish (v1.0.7):** bare `SHA256SUMS.txt` filenames with backwards-compatible Unix/Windows checksum parsing, clean neutral TUI welcome path and Signal Red palette, and mathematical visual anomaly gates.
+- **Vertical Pack v2 and declarative UI panels (v1.0.6):** optional `[vertical]`,
   slash-command `[[modes]]`, and host-rendered `[[ui_panels]]` across `sidebar`,
   `inspector`, `topbar_badge`, and `workbench_tab` slots from bounded
   schema_version=1 JSON. Escaped host rendering, validated accents, and
   per-session activation.
-- **Session Notes:** SQLite `session_notes` (schema v5), CLI
+- **Session Notes (v1.0.6):** SQLite `session_notes` (schema v5), CLI
   `fcode notes list|add|delete|export`, TUI `/note` and `/notes`, Desktop
   Inspector Notes, and Markdown transcript export.
-- **Detached daemon turns:** prompts run in daemon-owned tasks and survive
+- **Detached daemon turns (v1.0.6):** prompts run in daemon-owned tasks and survive
   client disconnects; `async: true`, turn status endpoint, and journal/SSE
   replay recover results.
-- **Canonical workspace mutation locks:** serialize file writes, edits, deletes,
+- **Canonical workspace mutation locks (v1.0.6):** serialize file writes, edits, deletes,
   and mutating git commands per canonical git worktree root with bounded
   queueing, structured `workspace_lock_busy` errors, and OS advisory locks
   released on SIGKILL.
-- **MCP bridge session `cwd`:** vertical MCP bridges inherit the canonical
+- **MCP bridge session `cwd` (v1.0.6):** vertical MCP bridges inherit the canonical
   session workspace `cwd`; panel sources require trust in approval-required
   sessions.
 - **Signing status:** SignPath Foundation has approved fcode; test-signing CI is
@@ -72,7 +73,7 @@ headless CLI, MCP, ACP, and built-in `/swarm` orchestration. Release v1.0.9.
 
 ## Install
 
-Installers and checksums for v1.0.9 are published on the
+Installers and checksums for v1.0.10 are published on the
 [GitHub releases page](https://github.com/ftooling/fcode/releases). The install
 scripts fetch a release and verify `SHA256SUMS.txt` before touching your `PATH`.
 
@@ -84,8 +85,6 @@ irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | 
 ```bash
 # Linux / macOS
 curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
-brew tap ftooling/tap
-brew install fcode
 ```
 
 ## First commands

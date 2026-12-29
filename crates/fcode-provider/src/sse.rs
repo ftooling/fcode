@@ -75,6 +75,115 @@ pub fn parse_sse(input: &str) -> Vec<SseEvent> {
     events
 }
 
+/// Incremental SSE line/event decoder that tolerates arbitrary byte splits.
+#[derive(Debug, Default)]
+pub struct SseStreamDecoder {
+    buffer: Vec<u8>,
+    data: Vec<String>,
+    event: Option<String>,
+    id: Option<String>,
+}
+
+impl SseStreamDecoder {
+    /// Create an empty decoder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed arbitrary response bytes, returning every completed event in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::InvalidResponse`] when a complete line is not
+    /// valid UTF-8.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, ProviderError> {
+        // Scan with a cursor and drop the consumed prefix once. Re-shifting the
+        // buffer after every line would make a burst of short lines quadratic,
+        // which a gateway sending many keep-alive lines can reach.
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        let mut scanned = 0usize;
+        let mut failure = None;
+        while let Some(offset) = buffer[scanned..].iter().position(|byte| *byte == b'\n') {
+            let end = scanned + offset;
+            if let Err(error) = self.process_line(&buffer[scanned..end], &mut events) {
+                failure = Some(error);
+                // Consume the offending line as the previous implementation
+                // did, so a later `finish` cannot reprocess it.
+                scanned = end + 1;
+                break;
+            }
+            scanned = end + 1;
+        }
+        buffer.drain(..scanned);
+        self.buffer = buffer;
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(events),
+        }
+    }
+
+    /// Flush a trailing line or pending event at end of stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::InvalidResponse`] when a trailing line is not
+    /// valid UTF-8.
+    pub fn finish(&mut self) -> Result<Vec<SseEvent>, ProviderError> {
+        let mut events = Vec::new();
+        if !self.buffer.is_empty() {
+            let line = std::mem::take(&mut self.buffer);
+            self.process_line(&line, &mut events)?;
+        }
+        if !self.data.is_empty() {
+            events.push(SseEvent {
+                event: self.event.take(),
+                id: self.id.take(),
+                data: self.data.join("\n"),
+            });
+            self.data.clear();
+        }
+        Ok(events)
+    }
+
+    fn process_line(
+        &mut self,
+        raw: &[u8],
+        events: &mut Vec<SseEvent>,
+    ) -> Result<(), ProviderError> {
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let line = std::str::from_utf8(raw)
+            .map_err(|_| ProviderError::InvalidResponse("SSE line is not UTF-8".to_string()))?;
+        if line.is_empty() {
+            if !self.data.is_empty() {
+                events.push(SseEvent {
+                    event: self.event.take(),
+                    id: self.id.take(),
+                    data: self.data.join("\n"),
+                });
+                self.data.clear();
+            }
+            self.event = None;
+            self.id = None;
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        let (field, raw_value) = line.split_once(':').unwrap_or((line, ""));
+        let value = raw_value.strip_prefix(' ').unwrap_or(raw_value);
+        match field {
+            "data" => self.data.push(value.to_string()),
+            "event" => self.event = Some(value.to_string()),
+            "id" => self.id = Some(value.to_string()),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 /// Whether a response should be decoded as SSE.
 #[must_use]
 pub fn is_event_stream(content_type: Option<&str>, body: &[u8]) -> bool {
@@ -144,6 +253,108 @@ pub fn merge_sse_chat(body: &str) -> Result<ChatResponse, ProviderError> {
     merger.finish(saw_done)
 }
 
+/// Incremental OpenAI SSE chunk merger that reports unseen text as it arrives.
+#[derive(Debug, Default)]
+pub struct SseDeltaEmitter {
+    decoder: SseStreamDecoder,
+    merger: ChunkMerger,
+    saw_chunk: bool,
+    saw_done: bool,
+}
+
+impl SseDeltaEmitter {
+    /// Create an empty emitter.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one raw response-body chunk.
+    ///
+    /// Complete SSE events are decoded and unseen text or reasoning fragments
+    /// are forwarded to `on_delta` before this method returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::InvalidResponse`] for malformed UTF-8, invalid
+    /// JSON, an upstream error frame, or conflicting models.
+    pub fn feed(
+        &mut self,
+        bytes: &[u8],
+        on_delta: &(dyn for<'a, 'b> Fn(&'a str, Option<&'b str>) + Send + Sync),
+    ) -> Result<(), ProviderError> {
+        let events = self.decoder.feed(bytes)?;
+        for event in events {
+            if self.saw_done {
+                break;
+            }
+            self.handle_event(event, on_delta)?;
+        }
+        Ok(())
+    }
+
+    /// Flush buffered bytes and return the merged chat completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::InvalidResponse`] when the stream is malformed
+    /// or contains no completion chunks.
+    pub fn finish(
+        mut self,
+        on_delta: &(dyn for<'a, 'b> Fn(&'a str, Option<&'b str>) + Send + Sync),
+    ) -> Result<ChatResponse, ProviderError> {
+        let events = self.decoder.finish()?;
+        for event in events {
+            if self.saw_done {
+                break;
+            }
+            self.handle_event(event, on_delta)?;
+        }
+        if !self.saw_chunk {
+            return Err(ProviderError::InvalidResponse(
+                "SSE body contained no completion chunks".to_string(),
+            ));
+        }
+        self.merger.finish(self.saw_done)
+    }
+
+    fn handle_event(
+        &mut self,
+        event: SseEvent,
+        on_delta: &(dyn for<'a, 'b> Fn(&'a str, Option<&'b str>) + Send + Sync),
+    ) -> Result<(), ProviderError> {
+        if let Some(name) = event.event.as_deref()
+            && name.eq_ignore_ascii_case("error")
+        {
+            return Err(ProviderError::InvalidResponse(
+                "SSE emitted a named error event".to_string(),
+            ));
+        }
+        let data = event.data.trim();
+        if data.is_empty() {
+            return Ok(());
+        }
+        if data == SSE_DONE {
+            self.saw_done = true;
+            return Ok(());
+        }
+        let chunk: ChatChunk = serde_json::from_str(data).map_err(|_| {
+            ProviderError::InvalidResponse("SSE data is not a valid chat chunk".to_string())
+        })?;
+        if chunk.error.is_some() {
+            return Err(ProviderError::InvalidResponse(
+                "SSE emitted an error frame".to_string(),
+            ));
+        }
+        let (text, reasoning) = self.merger.merge_with_delta(chunk);
+        self.saw_chunk = true;
+        if !text.is_empty() || reasoning.as_deref().is_some_and(|value| !value.is_empty()) {
+            on_delta(&text, reasoning.as_deref());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
 struct ChunkMerger {
     id: Option<String>,
@@ -192,6 +403,12 @@ impl PartialToolCall {
 
 impl ChunkMerger {
     fn merge(&mut self, chunk: ChatChunk) {
+        let _ = self.merge_with_delta(chunk);
+    }
+
+    fn merge_with_delta(&mut self, chunk: ChatChunk) -> (String, Option<String>) {
+        let mut emitted_text = String::new();
+        let mut emitted_reasoning: Option<String> = None;
         if chunk.id.is_some() {
             self.id = chunk.id;
         }
@@ -209,17 +426,28 @@ impl ChunkMerger {
             self.usage = chunk.usage;
         }
         for choice in chunk.choices {
-            let partial = self.choices.entry(choice.index).or_default();
+            let choice_index = choice.index;
+            let partial = self.choices.entry(choice_index).or_default();
             if let Some(delta) = choice.delta {
                 if delta.role.is_some() {
                     partial.role = delta.role;
                 }
                 if let Some(content) = delta.content {
+                    let before = partial.content.len();
                     append_fragment(&mut partial.content, &content);
+                    if choice_index == 0 && partial.content.len() > before {
+                        emitted_text.push_str(&partial.content[before..]);
+                    }
                 }
                 if let Some(reasoning) = delta.reasoning_content {
                     partial.reasoning_seen = true;
+                    let before = partial.reasoning.len();
                     append_fragment(&mut partial.reasoning, &reasoning);
+                    if choice_index == 0 && partial.reasoning.len() > before {
+                        emitted_reasoning
+                            .get_or_insert_with(String::new)
+                            .push_str(&partial.reasoning[before..]);
+                    }
                 }
                 for (fallback_index, tool_call) in delta.tool_calls.into_iter().enumerate() {
                     let index = tool_call.index.unwrap_or(fallback_index as u32);
@@ -244,6 +472,7 @@ impl ChunkMerger {
                 partial.finish_reason = choice.finish_reason;
             }
         }
+        (emitted_text, emitted_reasoning)
     }
 
     fn finish(self, saw_done: bool) -> Result<ChatResponse, ProviderError> {
@@ -406,21 +635,72 @@ fn append_fragment(target: &mut String, fragment: &str) {
     }
     if target.is_empty() {
         target.push_str(fragment);
-    } else if fragment == target {
-        // Some gateways repeat the complete value in every chunk.
-    } else if fragment.starts_with(target.as_str()) {
-        // A complete replay of a longer prefix replaces the partial value.
-        *target = fragment.to_string();
-    } else if target.ends_with(fragment) {
-        // A repeated tail fragment is a duplicate, not new content.
-    } else {
-        target.push_str(fragment);
+        return;
     }
+    let tlen = target.len();
+    let flen = fragment.len();
+    if flen == tlen && fragment == target.as_str() {
+        // Some gateways repeat the complete value in every chunk.
+        return;
+    }
+    if flen > tlen && fragment.starts_with(target.as_str()) {
+        // A complete replay of a longer prefix appends only the unseen tail
+        // instead of reallocating the full string.
+        target.push_str(&fragment[tlen..]);
+        return;
+    }
+    if flen <= tlen && target.ends_with(fragment) {
+        // A repeated tail fragment is a duplicate, not new content.
+        return;
+    }
+    target.push_str(fragment);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_feeds_survive_a_mebibyte_keep_alive_burst() {
+        // A gateway can flush thousands of keep-alive lines in one chunk. The
+        // decoder must scan with a cursor, not re-shift the buffer per line:
+        // the old per-line drain made this burst quadratic and stalled the
+        // stream for many seconds.
+        use std::time::Instant;
+        let mut decoder = SseStreamDecoder::new();
+        let burst = vec![b'\n'; 1024 * 1024];
+        let start = Instant::now();
+        let events = decoder.feed(&burst).expect("keep-alive burst parses");
+        assert!(events.is_empty(), "empty lines produce no events");
+        // A real event still decodes after the burst, from a clean cursor.
+        let events = decoder
+            .feed(b"data: after burst\n\n")
+            .expect("event after burst parses");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "after burst");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "1 MiB of keep-alive lines took {elapsed:?}; per-line buffer shifting is quadratic"
+        );
+    }
+
+    #[test]
+    fn decoder_cursor_keeps_partial_lines_across_feeds() {
+        let mut decoder = SseStreamDecoder::new();
+        assert!(decoder.feed(b"event: del").expect("partial").is_empty());
+        let events = decoder
+            .feed(b"ta\ndata: {\"a\":1}\n\nevent: sess")
+            .expect("split feed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.as_deref(), Some("delta"));
+        assert_eq!(events[0].data, "{\"a\":1}");
+        let events = decoder
+            .feed(b"ion\ndata: {\"seq\":2}\n\n")
+            .expect("closing feed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.as_deref(), Some("session"));
+    }
 
     #[test]
     fn parse_single_and_multi_line_data() {
@@ -676,5 +956,130 @@ mod duplicate_fragment_tests {
         let message = response.assistant_message().expect("message");
         assert_eq!(message.tool_calls.len(), 1);
         assert_eq!(message.tool_calls[0].function.arguments, "{\"path\":\"a\"}");
+    }
+
+    #[test]
+    fn append_fragment_handles_large_incremental_and_cumulative_streams() {
+        let mut target = String::new();
+        for idx in 0..4_000usize {
+            append_fragment(&mut target, &format!("tok{idx} "));
+        }
+        assert!(target.starts_with("tok0 tok1 "));
+        assert!(target.ends_with("tok3999 "));
+
+        let mut cumulative = String::new();
+        append_fragment(&mut cumulative, "hello");
+        append_fragment(&mut cumulative, "hello");
+        append_fragment(&mut cumulative, "hello world");
+        append_fragment(&mut cumulative, "world");
+        assert_eq!(cumulative, "hello world");
+    }
+
+    #[test]
+    fn incremental_emitter_reports_deltas_before_stream_end() {
+        let events = std::sync::Mutex::new(Vec::<(String, Option<String>)>::new());
+        let on_delta = |text: &str, reasoning: Option<&str>| {
+            events
+                .lock()
+                .expect("events")
+                .push((text.to_string(), reasoning.map(str::to_string)));
+        };
+        let mut emitter = SseDeltaEmitter::new();
+        let first = b"data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think \",\"content\":\"Hel\"}}]}\n\n";
+        emitter.feed(first, &on_delta).expect("first chunk");
+        assert_eq!(
+            events.lock().expect("events").as_slice(),
+            &[("Hel".to_string(), Some("think ".to_string()))]
+        );
+        let second =
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo ✓\"}}]}\n\n"
+                .as_bytes();
+        let emoji = second
+            .iter()
+            .position(|byte| *byte >= 0x80)
+            .expect("multibyte character");
+        let mut offset = 0;
+        for end in [7usize, emoji + 1, second.len()] {
+            emitter
+                .feed(&second[offset..end], &on_delta)
+                .expect("split chunk");
+            offset = end;
+        }
+        assert_eq!(
+            events.lock().expect("events").len(),
+            2,
+            "delta arrives as soon as its frame completes"
+        );
+        let last = "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        emitter
+            .feed(last.as_bytes(), &on_delta)
+            .expect("tail frames");
+        let response = emitter.finish(&on_delta).expect("finish");
+        assert_eq!(
+            events.lock().expect("events").as_slice(),
+            &[
+                ("Hel".to_string(), Some("think ".to_string())),
+                ("lo ✓".to_string(), None),
+            ]
+        );
+        let message = response.assistant_message().expect("message");
+        assert_eq!(message.content.as_deref(), Some("Hello ✓"));
+        assert_eq!(message.reasoning_content.as_deref(), Some("think "));
+    }
+
+    #[test]
+    fn incremental_emitter_suppresses_replayed_prefixes_and_reports_errors() {
+        let deltas = std::sync::Mutex::new(Vec::<String>::new());
+        let on_delta = |text: &str, _reasoning: Option<&str>| {
+            deltas.lock().expect("deltas").push(text.to_string());
+        };
+        let mut emitter = SseDeltaEmitter::new();
+        emitter
+            .feed(
+                b"data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"foo\"}}]}\n\n",
+                &on_delta,
+            )
+            .expect("first");
+        emitter
+            .feed(
+                b"data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"foobar\"}}]}\n\n",
+                &on_delta,
+            )
+            .expect("replayed prefix");
+        emitter
+            .feed(
+                b"data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"bar\"}}]}\n\n",
+                &on_delta,
+            )
+            .expect("duplicate tail");
+        emitter
+            .feed(
+                b"data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                &on_delta,
+            )
+            .expect("finish frames");
+        let response = emitter.finish(&on_delta).expect("finish");
+        assert_eq!(
+            deltas.lock().expect("deltas").as_slice(),
+            &["foo".to_string(), "bar".to_string()]
+        );
+        assert_eq!(
+            response
+                .assistant_message()
+                .ok()
+                .and_then(|message| message.content.clone())
+                .as_deref(),
+            Some("foobar")
+        );
+
+        let mut failing = SseDeltaEmitter::new();
+        let error = failing
+            .feed(
+                b"event: error\ndata: {\"message\":\"Bearer secret\"}\n\n",
+                &on_delta,
+            )
+            .expect_err("named error");
+        assert!(matches!(error, ProviderError::InvalidResponse(_)));
+        assert!(!format!("{error}").contains("secret"));
     }
 }

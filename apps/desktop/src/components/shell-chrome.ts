@@ -404,6 +404,7 @@ function messageRenderSignature(message: MessageView): string {
     message.reasoning ?? "",
     message.model ?? "",
     message.usage ?? "",
+    message.streaming ?? false,
     images,
     message.tools.map((tool) => [
       tool.callId,

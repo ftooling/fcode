@@ -8,11 +8,12 @@
 //! `portable-pty` child, and custom provider config is validated before it is
 //! written to `providers.toml`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Mutex;
 
@@ -22,10 +23,23 @@ use reqwest::redirect::Policy;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use specta::Type;
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_specta::{collect_commands, collect_events, Builder};
 
 mod tray;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The daemon must own a hidden console that its `git`, `wsl.exe` and `ssh`
+/// children inherit. Never add `DETACHED_PROCESS`: Windows then ignores
+/// `CREATE_NO_WINDOW`, and every console child opens a visible window.
+#[cfg(windows)]
+const DAEMON_CREATION_FLAGS: u32 = {
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+};
 
 #[cfg(windows)]
 fn windows_powershell_exe() -> PathBuf {
@@ -73,6 +87,58 @@ pub(crate) fn daemon_url() -> String {
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize, Type, tauri_specta::Event)]
 struct PtyOutput(String);
+
+/// Registration state for daemon SSE bridge streams.
+///
+/// A single lock covers both the pending-stop set and the live registrations, so
+/// a stop can never slip between "was this already stopped?" and "register the
+/// new stream" and leave a stream running after its client was disposed.
+#[derive(Default)]
+struct StreamRegistry {
+    active: HashMap<String, Arc<AtomicBool>>,
+    stopped: HashSet<String>,
+}
+
+/// Stop requests remembered for streams that have not registered yet.
+const PENDING_STOP_LIMIT: usize = 64;
+
+impl StreamRegistry {
+    /// Registers `stream_id` and returns its cancellation flag. `None` means a
+    /// stop already arrived, so the stream must not start at all.
+    fn register(&mut self, stream_id: &str) -> Option<Arc<AtomicBool>> {
+        if self.stopped.remove(stream_id) {
+            return None;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.active
+            .insert(stream_id.to_string(), Arc::clone(&cancelled));
+        Some(cancelled)
+    }
+
+    /// Signals a live stream, or remembers the stop until it registers.
+    fn stop(&mut self, stream_id: &str) {
+        match self.active.remove(stream_id) {
+            Some(cancelled) => cancelled.store(true, Ordering::Relaxed),
+            None => {
+                if self.stopped.len() < PENDING_STOP_LIMIT {
+                    self.stopped.insert(stream_id.to_string());
+                }
+            }
+        }
+    }
+
+    /// Drops the registration of a stream that ended on its own.
+    fn finish(&mut self, stream_id: &str) {
+        self.active.remove(stream_id);
+    }
+}
+
+/// One named SSE frame forwarded from the daemon session stream.
+#[derive(Debug, Clone, serde::Serialize, Type)]
+struct DaemonStreamEvent {
+    event: String,
+    data: String,
+}
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize, Type)]
 struct ClipboardImage {
@@ -132,6 +198,8 @@ struct DesktopState {
     workspace: Mutex<PathBuf>,
     /// Per-window launch route (`cwd` / `session`) consumed by a new window.
     window_routes: Mutex<HashMap<String, String>>,
+    /// Daemon SSE bridge streams plus stops that outran their registration.
+    streams: Mutex<StreamRegistry>,
     next_window_id: AtomicU64,
 }
 
@@ -141,6 +209,7 @@ impl Default for DesktopState {
             pty: Mutex::new(HashMap::new()),
             workspace: Mutex::new(resolve_initial_workspace()),
             window_routes: Mutex::new(HashMap::new()),
+            streams: Mutex::new(StreamRegistry::default()),
             next_window_id: AtomicU64::new(1),
         }
     }
@@ -295,10 +364,7 @@ async fn ensure_daemon_running() {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+            cmd.creation_flags(DAEMON_CREATION_FLAGS);
         }
         if let Ok(child) = cmd.spawn() {
             // Record the spawned PID so an update restart can stop exactly the
@@ -528,6 +594,136 @@ async fn daemon_delete(path: String) -> Result<String, String> {
 
 #[tauri::command]
 #[specta::specta]
+async fn daemon_stream(
+    state: State<'_, DesktopState>,
+    path: String,
+    stream_id: String,
+    on_event: Channel<DaemonStreamEvent>,
+) -> Result<(), String> {
+    validate_path(&path)?;
+    let trimmed = stream_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed != stream_id {
+        return Err("stream_id must be 1..=128 non-padded characters".to_string());
+    }
+    // Registration and pending-stop consumption happen under one lock, so a
+    // stop can never slip between the two and leave this stream running.
+    let cancelled = {
+        let mut registry = state
+            .streams
+            .lock()
+            .map_err(|error| error.to_string())?;
+        match registry.register(&stream_id) {
+            Some(cancelled) => cancelled,
+            None => return Ok(()),
+        }
+    };
+    let result = forward_daemon_stream(&path, &cancelled, &on_event).await;
+    if let Ok(mut registry) = state.streams.lock() {
+        registry.finish(&stream_id);
+    }
+    result
+}
+
+#[tauri::command]
+#[specta::specta]
+fn daemon_stream_stop(
+    state: State<'_, DesktopState>,
+    stream_id: String,
+) -> Result<(), String> {
+    state
+        .streams
+        .lock()
+        .map_err(|error| error.to_string())?
+        .stop(&stream_id);
+    Ok(())
+}
+
+/// Completes once the stream's stop flag is raised. Polls while an await that
+/// the daemon controls (response headers, error body) is pending, so closing
+/// the client interrupts those waits too instead of holding the request open
+/// until headers arrive or the client timeout expires.
+async fn await_cancellation(cancelled: &AtomicBool) {
+    while !cancelled.load(Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn forward_daemon_stream(
+    path: &str,
+    cancelled: &AtomicBool,
+    on_event: &Channel<DaemonStreamEvent>,
+) -> Result<(), String> {
+    let request = client()?
+        .get(format!("{}{path}", daemon_url()))
+        .header("accept", "text/event-stream");
+    let mut response = tokio::select! {
+        result = request.send() => result.map_err(|error| error.to_string())?,
+        () = await_cancellation(cancelled) => return Ok(()),
+    };
+    let status = response.status();
+    if !status.is_success() {
+        let text = tokio::select! {
+            body = response.text() => body.unwrap_or_default(),
+            () = await_cancellation(cancelled) => return Ok(()),
+        };
+        return Err(format!(
+            "daemon HTTP {}: {}",
+            status.as_u16(),
+            text.chars().take(600).collect::<String>()
+        ));
+    }
+    let mut decoder = fcode_provider::SseStreamDecoder::new();
+    while !cancelled.load(Ordering::Relaxed) {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            response.chunk(),
+        )
+        .await
+        {
+            Ok(Ok(Some(chunk))) => {
+                let events = decoder.feed(&chunk).map_err(|error| error.to_string())?;
+                if !forward_stream_events(events, on_event) {
+                    break;
+                }
+            }
+            Ok(Ok(None)) => {
+                let events = decoder.finish().map_err(|error| error.to_string())?;
+                let _ = forward_stream_events(events, on_event);
+                break;
+            }
+            Ok(Err(error)) => return Err(error.to_string()),
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn forward_stream_events(
+    events: Vec<fcode_provider::SseEvent>,
+    on_event: &Channel<DaemonStreamEvent>,
+) -> bool {
+    for event in events {
+        let Some(name) = event.event else {
+            continue;
+        };
+        if !matches!(name.as_str(), "delta" | "session" | "lag" | "error") {
+            continue;
+        }
+        if on_event
+            .send(DaemonStreamEvent {
+                event: name,
+                data: event.data,
+            })
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[tauri::command]
+#[specta::specta]
 fn workspace_info(state: State<'_, DesktopState>) -> Result<String, String> {
     let workspace = state
         .workspace
@@ -564,6 +760,11 @@ fn set_workspace(state: State<'_, DesktopState>, path: String) -> Result<String,
 fn git_command() -> std::process::Command {
     let mut command = std::process::Command::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
 }
 
@@ -2076,8 +2277,6 @@ fn write_relaunch_trampoline(
     desktop_pid: u32,
 ) -> Result<PathBuf, String> {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     let dir = data_dir().join("updates");
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let script = dir.join("relaunch-update.ps1");
@@ -2115,7 +2314,7 @@ if (Test-Path -LiteralPath $Exe) { Start-Process -FilePath $Exe | Out-Null }
         .arg(exe)
         .arg("-ProcessId")
         .arg(desktop_pid.to_string())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        .creation_flags(CREATE_NO_WINDOW);
     command
         .spawn()
         .map_err(|error| format!("cannot launch update relaunch trampoline: {error}"))?;
@@ -2292,6 +2491,8 @@ fn specta_builder() -> Builder<tauri::Wry> {
             daemon_post,
             daemon_patch,
             daemon_delete,
+            daemon_stream,
+            daemon_stream_stop,
             workspace_info,
             set_workspace,
             spawn_shell,
@@ -2477,6 +2678,99 @@ fn provider_config_path() -> PathBuf {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn daemon_keeps_a_hidden_console_for_its_children() {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        assert_ne!(DAEMON_CREATION_FLAGS & CREATE_NO_WINDOW, 0);
+        assert_eq!(DAEMON_CREATION_FLAGS & DETACHED_PROCESS, 0);
+    }
+
+    #[test]
+    fn stream_registry_signals_a_stop_that_arrived_after_registration() {
+        let mut registry = StreamRegistry::default();
+        let cancelled = registry.register("s-1").expect("registers");
+        assert!(!cancelled.load(Ordering::Relaxed));
+        registry.stop("s-1");
+        assert!(
+            cancelled.load(Ordering::Relaxed),
+            "the live stream must observe the stop"
+        );
+        // Registering the same id again after its stop is a fresh registration:
+        // the stop was consumed by the live stream, not remembered.
+        registry.finish("s-1");
+        assert!(registry.register("s-1").is_some());
+    }
+
+    #[test]
+    fn closing_a_stream_interrupts_the_header_wait() {
+        // A daemon that accepts the connection but never sends headers must
+        // not keep the request alive until its timeout: the stop flag has to
+        // interrupt the header wait itself.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().filter_map(Result::ok).take(1).collect();
+            // Park forever, keeping the accepted connection open so the
+            // request can neither complete nor fail; only the stop flag may
+            // end this test's forward call.
+            std::thread::park();
+            drop(held);
+        });
+        std::env::set_var("FCODE_DAEMON_URL", format!("http://{addr}"));
+        let channel = Channel::new(|_| Ok(()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let started = std::time::Instant::now();
+        let outcome = runtime.block_on(async move {
+            let forward = std::pin::pin!(forward_daemon_stream(
+                "/api/v1/sessions/s1/stream",
+                &flag,
+                &channel
+            ));
+            tokio::pin!(forward);
+            tokio::select! {
+                result = &mut forward => Some(result),
+                () = tokio::time::sleep(std::time::Duration::from_millis(300)) => {
+                    flag.store(true, Ordering::Relaxed);
+                    Some(
+                        tokio::time::timeout(std::time::Duration::from_secs(5), forward)
+                            .await
+                            .expect("the stop flag must interrupt the header wait"),
+                    )
+                }
+            }
+        });
+        std::env::remove_var("FCODE_DAEMON_URL");
+        assert!(
+            outcome.is_some_and(|result| result.is_ok()),
+            "cancelling while waiting for response headers ended the stream cleanly"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the header wait was interrupted, not awaited to completion"
+        );
+    }
+
+    #[test]
+    fn stream_registry_remembers_a_stop_that_outran_registration() {
+        // The old design kept pending stops in a second mutex; a stop landing
+        // between the pending check and the registration left a stream running
+        // after its client was disposed. One lock must consume both orderings.
+        let mut registry = StreamRegistry::default();
+        registry.stop("s-2");
+        assert!(
+            registry.register("s-2").is_none(),
+            "a stream whose id was already stopped must never start"
+        );
+        // The remembered stop is single-use: the next stream with the id runs.
+        assert!(registry.register("s-2").is_some());
+    }
+
     #[test]
     fn specta_bindings_export_with_daemon_patch() {
         export_bindings("../src/bindings.ts").expect("export bindings");
@@ -2594,6 +2888,76 @@ mod tests {
         let parsed: WindowBoundsState =
             serde_json::from_str(&text).expect("deserialize window bounds");
         assert_eq!(parsed, saved);
+    }
+
+    #[test]
+    fn forward_stream_events_keeps_named_daemon_frames_and_stops_when_closed() {
+        let forwarded = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&forwarded);
+        let channel = Channel::new(move |body| {
+            let text = match body {
+                tauri::ipc::InvokeResponseBody::Json(text) => text,
+                tauri::ipc::InvokeResponseBody::Raw(bytes) => {
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+            };
+            sink.lock().expect("sink").push(text);
+            Ok(())
+        });
+        let events = vec![
+            fcode_provider::SseEvent {
+                event: Some("delta".to_string()),
+                id: None,
+                data: "{\"text\":\"hi\"}".to_string(),
+            },
+            fcode_provider::SseEvent {
+                event: None,
+                id: None,
+                data: "ignored".to_string(),
+            },
+            fcode_provider::SseEvent {
+                event: Some("other".to_string()),
+                id: None,
+                data: "ignored".to_string(),
+            },
+            fcode_provider::SseEvent {
+                event: Some("session".to_string()),
+                id: Some("7".to_string()),
+                data: "{\"seq\":7}".to_string(),
+            },
+        ];
+        assert!(forward_stream_events(events, &channel));
+        let captured = forwarded.lock().expect("forwarded");
+        assert_eq!(captured.len(), 2);
+        assert!(captured[0].contains("delta"));
+        assert!(captured[0].contains("hi"));
+        assert!(captured[1].contains("session"));
+        assert!(captured[1].contains("seq"));
+        drop(captured);
+
+        let closed = Channel::new(|_body| {
+            Err(tauri::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed",
+            )))
+        });
+        assert!(!forward_stream_events(
+            vec![fcode_provider::SseEvent {
+                event: Some("delta".to_string()),
+                id: None,
+                data: "{}".to_string(),
+            }],
+            &closed,
+        ));
+    }
+
+    #[test]
+    fn stream_path_validation_accepts_session_stream_only_under_api_v1() {
+        assert!(validate_path("/api/v1/sessions/s1/stream").is_ok());
+        assert!(validate_path("/api/v1/sessions/s1/stream?after_seq=0").is_ok());
+        assert!(validate_path("/stream").is_err());
+        assert!(validate_path("/api/v1/sessions/../stream").is_err());
+        assert!(validate_path("/api/v1/sessions/s1/stream?x=://").is_err());
     }
 
     #[test]

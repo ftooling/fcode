@@ -78,6 +78,94 @@ Regression tests cover:
 - broken symlinks used as write escapes;
 - writes disabled.
 
+Built-in hard deny patterns cover credential stores and key material (`~/.ssh`,
+`~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gh`, fcode config
+directories, `.npmrc`, `.netrc`, `.pypirc`, `.git-credentials`, password stores),
+key and certificate files (`*.pem`, `*.key`, `*.ppk`, `*.p12`, `*.pfx`, `*.kdbx`,
+`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`), and `.git`/`.fcode` directories at
+every depth. Basename patterns such as `.env*` deny protected directory
+ancestors as well as the leaf file, so a public template inside `.env/` stays
+denied. `.env*` denies the leaf only for the public, secret-free convention
+names `.env.example`, `.env.sample`, and `.env.template` when no ancestor is
+protected. On Windows, hard deny matching rejects NTFS alternate data stream
+suffixes (`name::$DATA`, `name:stream`) on both existing and missing leaves,
+and normalizes trailing dots and spaces of path names so a deny rule cannot be
+bypassed through such a spelling.
+
+The same built-in hard deny names are applied to WSL and SSH paths using POSIX
+path semantics: requested paths are normalized, clamped to the session workspace
+root, and matched lexically before dispatch. For explicit remote file,
+directory, diagnostics, and command working-directory paths, the daemon also
+canonicalizes the workspace root and target on the remote host (`cd -P` /
+`readlink -f`), then repeats containment and hard-deny checks on the canonical
+target and returns `ToolPolicyDenied` with the calling tool name. Remote
+symlinks that resolve to a protected or outside path are therefore rejected for
+those explicit paths. Remote paths whose names contain a newline or carriage
+return are refused outright: the canonicalization round-trip is line-framed, so
+such a name could otherwise be authorized as a different path.
+
+Remote limits: canonicalization and the subsequent remote operation are separate
+remote calls, so a concurrent writer on the remote host can still swap a path
+between the check and the operation; remote checks are not tied to one remote
+file handle. Remote `search` runs `grep -RIn` inside the target environment
+without hard-deny filtering, remote `glob_files` and `list_dir` list names
+without per-entry hard-deny checks, and an allowlisted remote shell command can
+read hard-denied files. Remote hard links are not detected. Repository
+`.fcode/policy.toml` rules are not read from the remote workspace and do not
+apply to remote checks. Use remote filesystem permissions, OS-level sandboxing,
+or a VM for adversarial remote workspaces.
+
+### Repository policy (`.fcode/policy.toml`)
+
+A workspace may add repo-scoped rules in `.fcode/policy.toml`. The file must be
+a regular file in a real `.fcode` directory (neither may be a symlink; FIFOs,
+devices, and directories are rejected without blocking, and the opened handle is
+rechecked as a regular file), must not be larger than 256 KiB, and fails closed
+when malformed. Repository policy can only tighten the boundary: it adds hard
+deny patterns and can restrict writes to workspace paths. It cannot remove
+built-in hard deny patterns, widen path access, or grant shell commands;
+`allow_shell`/command allowlist entries from the repository are ignored. Hard
+deny entries from the repository file must be relative to the workspace:
+absolute paths, `~` patterns, and `..` components are rejected with an error.
+Saving refuses to replace the existing file when the serialized policy would
+exceed the 256 KiB limit, when a hard deny rule cannot be persisted, or when
+the serialized text fails the same loader that reads it back (empty or
+overlong patterns); absolute in-workspace hard deny rules are converted to
+workspace-relative rules on save.
+
+Schema:
+
+- `hard_deny = ["..."]` or `[hard_deny] paths = ["..."]` (alias `patterns`):
+  workspace-relative hard deny patterns supporting path component prefixes and
+  `*`/`?`/`**` globs.
+- `allowlist = ["..."]` or `[allowlist]`: `paths`, `write`, or `writes` lists of
+  workspace-relative patterns; when any non-shell entry is present, writes are
+  limited to matching entries. `restrict_writes = true` restricts writes to the
+  listed entries (an empty list denies all writes). `entries`/`rules` accept
+  strings or tables with `pattern`, `allow_write`, and `allow_shell`; the
+  top-level `allow` key accepts the same entries. Reads remain allowed for
+  workspace files outside the write allowlist except for hard deny matches.
+
+Example:
+
+```toml
+# .fcode/policy.toml
+[hard_deny]
+paths = ["secrets", "*.vault"]
+
+[allowlist]
+paths = ["src/**", "tests/**"]
+```
+
+Not covered: hard deny checks apply to tool path authorization, not to file
+access performed by an allowed shell command, so an allowlisted command can
+still read a hard-denied file inside the workspace. A hard link to a hard-denied
+file is not detected. Local authorization and the filesystem operation are
+separate steps, so a concurrent local writer can replace an authorized path with
+a symlink or different file between the check and the operation; file reads are
+not tied to a handle verified against the authorization result. Use OS-level
+sandboxing, permissions, or a VM for adversarial repositories.
+
 ---
 
 ## 5. Shell
@@ -90,8 +178,11 @@ Regression tests cover:
 - in a WSL (`wsl:<distro>`) or SSH (`ssh:<host>`) session, already-authorized
   argv and remote read/search/glob/git tools run inside that target environment
   (`wsl.exe -d <distro>` or `ssh -o BatchMode=yes`) with POSIX-quoted arguments
-  and sanitized environment; remote paths are normalized and clamped to the
-  session workspace root;
+  and sanitized environment; remote paths are normalized, clamped to the
+  session workspace root, and checked lexically against the built-in hard deny
+  names with POSIX path semantics; explicit remote tool targets are also
+  canonicalized on the remote host and rechecked before use (see section 4 for
+  remote limits);
 - absolute paths and workspace binaries are rejected;
 - direct interpreters (`bash`, `sh`, `cmd`, `powershell`, `python`, `node`,
   `perl`, `ruby`, `php`) and network fetchers (`curl`, `wget`) are denied by
@@ -145,6 +236,58 @@ says the outcome is unknown rather than claiming the change was rolled back.
 
 `FCODE_DENY_SHELL` fails closed: any value other than `0`, `false`, `no`, `off`,
 or `allow` disables shell.
+
+### Post-edit LSP diagnostics
+
+`FCODE_LSP` enables optional post-edit diagnostics only when set to a truthy
+value (`1`, `true`, `yes`, `on`, or `enabled`); it is off by default.
+
+- After a successful local `edit_file` or `write_file`, the dispatcher
+  considers `rust-analyzer`, `typescript-language-server`, or
+  `pyright-langserver`/`pyright` from absolute `PATH` directories outside the
+  workspace.
+- The dispatcher starts or reuses a server only when the same authorization as
+  `run_command` permits shell execution without an interactive question: shell
+  is enabled (`FCODE_DENY_SHELL` does not disable it), the session permission
+  mode allows prompt-free shell (`swarm-auto`, or a dispatcher without a
+  permission registry; `ask`, `plan`, and `auto-edit` do not), and the resolved
+  server program name is on the `run_command` allowlist (the default list or
+  `FCODE_SHELL_ALLOWLIST`). Otherwise no server is started, no approval question
+  or tool error is produced, no diagnostics text is appended, and any warm
+  server for that workspace and language is terminated instead of reused.
+- When allowed, the server runs through the `fcode-daemon sandbox-exec` helper
+  with the same workspace and read-only toolchain/system access as
+  `run_command`, and with `allow_network = false`. On Linux, Landlock denies
+  writes outside the workspace and refuses TCP bind/connect; UDP and other
+  socket families are not covered by Landlock and remain reachable there
+  (closing that gap needs a socket filter or network namespace and is tracked
+  separately). Seatbelt denies `network*` and writes outside the workspace on
+  macOS, and AppContainer omits the `internetClient` capability and grants
+  writes only to the workspace and scoped temp directory on Windows. If the
+  helper, native sandbox, or platform support is missing or setup fails, no
+  server starts and the edit proceeds without diagnostics; there is no
+  unsandboxed fallback.
+- The child environment is cleared to an explicit allowlist, `PATH` is filtered
+  to absolute non-workspace directories, and `TMPDIR`/`TMP`/`TEMP` point at
+  `workspace/.fcode-tmp`.
+- rust-analyzer receives settings disabling `cargo.buildScripts.enable`,
+  `procMacro.enable`, and `checkOnSave` through `initializationOptions`,
+  `workspace/didChangeConfiguration`, and `workspace/configuration` replies.
+  This is a second layer only: TypeScript plugins and pyright's project
+  interpreter can still run repository code inside the sandbox.
+- A Unix server runs in its own process group; a self-exited leader is detected
+  with `waitid(WNOWAIT)` and the group is killed before the child is reaped. On
+  Windows the process is created suspended, assigned to a kill-on-close Job
+  Object, then resumed. A diagnostics timeout retires the server instead of
+  reusing it for the next edit. A result accepted from a publication without
+  a `version` also retires it, and an exchange cancelled before completion
+  poisons its server, so an unattributable late publication can never be
+  reported for a later edit; an edit that finds a poisoned entry retries
+  once against a fresh server.
+- Diagnostics text is bounded in size and stripped of control characters
+  before it is appended to the tool result, so a compromised server cannot
+  inject terminal escape sequences; dropped or malformed server messages
+  never surface as a clean file.
 
 Known residual risk: allowlisted build tools (`cargo`, `pnpm`, `git`) can execute
 project-defined build scripts. Landlock, Seatbelt, and AppContainer limit

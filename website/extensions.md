@@ -1,6 +1,6 @@
 # Extensions: MCP, Plugins, Skills
 
-Status: v1.0.9. fcode's extension surfaces are small and declarative: skills are
+Status: v1.0.10. fcode's extension surfaces are small and declarative: skills are
 markdown, plugins are a TOML manifest plus a command list, connectors are
 one-click templates into the MCP registry. Every remote install is pinned to a
 full 40-character commit SHA, so a mutable upstream cannot change what runs on
@@ -305,3 +305,8 @@ applies the mode permission profile, and attaches declared MCP bridges. Vertical
 MCP bridges inherit the canonical session workspace `cwd`; panel sources require
 trust in approval-required sessions. See `examples/plugins/example-vertical` and
 ADR 0017.
+
+
+## Build your own vertical pack
+
+To build a domain plugin from the template, follow the [5-minute vertical pack guide](https://github.com/ftooling/fcode/blob/main/docs/VERTICAL_PACK_QUICKSTART.md). It walks through cloning `ftooling/vertical-template`, the manifest v2 fields, the MCP server smoke test and installing the finished pack.

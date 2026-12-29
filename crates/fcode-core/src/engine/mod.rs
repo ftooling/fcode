@@ -32,7 +32,9 @@ use serde_json::Value;
 use tokio::sync::{Notify, broadcast};
 use tracing::Instrument;
 
-use crate::backend::{ModelRequest, ModelTurn, PromptImage, SharedBackend, validate_images};
+use crate::backend::{
+    DeltaSink, ModelDelta, ModelRequest, ModelTurn, PromptImage, SharedBackend, validate_images,
+};
 use crate::error::CoreError;
 use crate::telemetry;
 use crate::tool::{ApprovalGate, ToolClaim, ToolDispatcher, ToolInvocation};
@@ -89,6 +91,17 @@ pub enum EngineNotification {
     },
     /// Session metadata changed without a new journal event.
     Status(SessionSummary),
+    /// Token-level streaming delta emitted before the final journaled event.
+    Delta {
+        /// Session producing the delta.
+        session_id: SessionId,
+        /// Turn producing the delta.
+        turn_id: TurnId,
+        /// Incremental assistant text chunk.
+        text: String,
+        /// Optional incremental reasoning chunk.
+        reasoning: Option<String>,
+    },
 }
 
 struct TurnRequest {
@@ -339,11 +352,33 @@ const PHASE_FINALIZING: u8 = 2;
 #[derive(Debug, Default)]
 struct TurnState {
     phase: AtomicU8,
+    /// Text streamed to clients during this turn. When the turn ends without a
+    /// complete assistant reply (cancellation or error) this is journaled as
+    /// the turn's assistant message, so every client keeps showing exactly
+    /// what the journal records.
+    streamed: std::sync::Mutex<String>,
+    /// Model the turn runs on, set once the route is resolved; the durable
+    /// partial reply is recorded under it.
+    model: std::sync::Mutex<String>,
 }
 
 impl TurnState {
     fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    fn set_model(&self, model: &str) {
+        *self
+            .model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = model.to_string();
+    }
+
+    fn model_name(&self) -> String {
+        self.model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn try_cancel(&self) -> bool {
@@ -1101,6 +1136,42 @@ impl SessionEngine {
             .map_err(|error| CoreError::Backend(format!("turn task failed: {error}")))?
     }
 
+    /// Publish an ephemeral token-level streaming delta to live subscribers.
+    ///
+    /// Deltas are best-effort push notifications and are never persisted to the
+    /// SQLite journal; the final `AssistantMessage` event remains authoritative.
+    pub fn publish_delta(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        text: impl Into<String>,
+        reasoning: Option<String>,
+    ) {
+        let text = text.into();
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Deltas are live-only, and end_session journals its terminal events
+        // under this same store lock. Publishing while holding it means the
+        // delta either precedes the terminal batch completely or is dropped
+        // because the session is already terminal; otherwise an in-flight
+        // backend callback could order a Delta after TurnCancelled.
+        let live = store
+            .session(session_id)
+            .is_ok_and(|summary| !summary.status.is_terminal());
+        if !live {
+            return;
+        }
+        let _ = self.inner.bus.send(EngineNotification::Delta {
+            session_id,
+            turn_id,
+            text,
+            reasoning,
+        });
+    }
+
     /// Cancel the session's active turn and return its identifier.
     #[must_use]
     pub fn cancel_active_turn(&self, session_id: SessionId) -> Option<TurnId> {
@@ -1193,6 +1264,12 @@ impl SessionEngine {
                             || (phase == PHASE_RUNNING && turn.state.try_cancel()));
                     if cancel_owns {
                         turn.gate.cancel();
+                        turn::partial_events_locked(
+                            &mut projected,
+                            turn.turn_id,
+                            &turn.state,
+                            &mut events,
+                        )?;
                         let event = next_event(
                             &mut projected,
                             SessionEventKind::TurnCancelled {

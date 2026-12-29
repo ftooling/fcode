@@ -702,7 +702,7 @@ impl McpClient {
                 if !guard.closed {
                     #[cfg(unix)]
                     if let Some(pid) = guard.child.id() {
-                        kill_process_group(pid);
+                        let _ = fcode_winjob::kill_process_group(pid);
                     }
                     #[cfg(windows)]
                     {
@@ -811,17 +811,6 @@ async fn read_bounded_line(
         .map_err(|_| McpClientError::Transport("MCP stdout is not valid UTF-8".to_string()))
 }
 
-#[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    let _ = std::process::Command::new("kill")
-        .arg("-KILL")
-        .arg(format!("-{pid}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
 impl Drop for StdioTransport {
     fn drop(&mut self) {
         if self.closed {
@@ -829,7 +818,7 @@ impl Drop for StdioTransport {
         }
         #[cfg(unix)]
         if let Some(pid) = self.child.id() {
-            kill_process_group(pid);
+            let _ = fcode_winjob::kill_process_group(pid);
         }
         #[cfg(windows)]
         {

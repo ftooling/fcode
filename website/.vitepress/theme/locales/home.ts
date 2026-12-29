@@ -62,7 +62,7 @@ export interface HomeCopy {
     binariesLabel: string
     binaries: string
     buildFromSource: string
-    rowsLabel: { unix: string; windows: string; brew: string }
+    rowsLabel: { unix: string; windows: string }
   }
   benchmarks: {
     kicker: string
@@ -112,13 +112,12 @@ export const BENCHMARK_ROWS = [
 export const INSTALL_COMMANDS = {
   unix: 'curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash',
   windows: 'irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex',
-  brew: 'brew tap ftooling/tap && brew install fcode',
 } as const
 
 export const HOME_COPY: Record<Locale, HomeCopy> = {
   en: {
     hero: {
-      kicker: 'FCODE / v1.0.9 STABLE / NATIVE RUST',
+      kicker: 'FCODE / v1.0.10 STABLE / NATIVE RUST',
       titleLead: 'One daemon.',
       titleAccent: 'Every surface.',
       lead: 'One event-sourced daemon behind a Ratatui terminal, a Tauri v2 desktop app, a CLI, MCP, ACP, and built-in /swarm. Human intent in, verified software change out.',
@@ -165,9 +164,9 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       },
     ],
     release: {
-      kicker: '03 / SHIPPED IN v1.0.9',
+      kicker: '03 / SHIPPED IN v1.0.6',
       title: 'Vertical substrate, notes, detached turns, locks.',
-      lead: 'Every item below is implemented and tested in the v1.0.9 tree. Historical release notes stay in the changelog and releases feed.',
+      lead: 'Every item below is implemented and tested in the v1.0.6 tree. Historical release notes stay in the changelog and releases feed.',
     },
     releaseItems: [
       {
@@ -197,7 +196,7 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
     ],
     install: {
       kicker: '04 / INSTALL',
-      title: 'Install v1.0.9 and verify SHA256SUMS.txt.',
+      title: 'Install v1.0.10 and verify SHA256SUMS.txt.',
       lead: 'Release installers, archives, checksums, and the Windows NSIS desktop bundle are published on GitHub Releases.',
       openRelease: 'Open release',
       copy: 'Copy',
@@ -206,7 +205,7 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       binariesLabel: 'Binaries:',
       binaries: 'fcode, fcode-daemon, fcode-tui, fcode-mcp, and the Tauri v2 desktop app.',
       buildFromSource: 'Build from source',
-      rowsLabel: { unix: 'macOS / Linux', windows: 'Windows', brew: 'Homebrew' },
+      rowsLabel: { unix: 'macOS / Linux', windows: 'Windows' },
     },
     benchmarks: {
       kicker: '05 / BENCHMARKS',
@@ -302,7 +301,7 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
   },
   tr: {
     hero: {
-      kicker: 'FCODE / v1.0.9 KARARLI / YEREL RUST',
+      kicker: 'FCODE / v1.0.10 KARARLI / YEREL RUST',
       titleLead: 'Tek daemon.',
       titleAccent: 'Her yüzey.',
       lead: 'fcode, yerel Rust ile yazılmış tek daemon mimarili bir kodlama ajanıdır. Ratatui terminali, Tauri v2 masaüstü uygulaması, CLI, MCP, ACP ve yerleşik /swarm aynı olay kaynaklı çekirdek üzerinde çalışır.',
@@ -349,9 +348,9 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       },
     ],
     release: {
-      kicker: '03 / v1.0.9 İLE GELENLER',
+      kicker: '03 / v1.0.6 İLE GELENLER',
       title: 'Dikey altyapı, notlar, arka plan turları, kilitler.',
-      lead: 'Aşağıdaki her madde v1.0.9 ağacında uygulanmış ve test edilmiştir. Geçmiş sürüm notları değişiklik günlüğünde ve sürüm akışında kalır.',
+      lead: 'Aşağıdaki her madde v1.0.6 ağacında uygulanmış ve test edilmiştir. Geçmiş sürüm notları değişiklik günlüğünde ve sürüm akışında kalır.',
     },
     releaseItems: [
       {
@@ -381,7 +380,7 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
     ],
     install: {
       kicker: '04 / KURULUM',
-      title: 'v1.0.9 sürümünü kurun ve SHA256SUMS.txt dosyasını doğrulayın.',
+      title: 'v1.0.10 sürümünü kurun ve SHA256SUMS.txt dosyasını doğrulayın.',
       lead: 'Sürüm kurulum dosyaları, arşivler, sağlama toplamları ve Windows NSIS masaüstü paketi GitHub Sürümler sayfasında yayımlanır.',
       openRelease: 'Sürümü aç',
       copy: 'Kopyala',
@@ -390,7 +389,7 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       binariesLabel: 'İkililer:',
       binaries: 'fcode, fcode-daemon, fcode-tui, fcode-mcp ve Tauri v2 masaüstü uygulaması.',
       buildFromSource: 'Kaynaktan derle',
-      rowsLabel: { unix: 'macOS / Linux', windows: 'Windows', brew: 'Homebrew' },
+      rowsLabel: { unix: 'macOS / Linux', windows: 'Windows' },
     },
     benchmarks: {
       kicker: '05 / KIYASLAMALAR',

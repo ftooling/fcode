@@ -6,7 +6,7 @@ These rules apply to every human or AI contributor in this repository.
 
 ## 1. Repository rules
 
-1. The repository is **private**. Never change visibility.
+1. The repository is **public**. Everything you commit is published. Never change its visibility.
 2. Never push directly to `main`. Work on a branch and land through a PR.
 3. Never rewrite published history or force-push unless the maintainer explicitly
    instructs it.

@@ -302,9 +302,18 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
 
 fn sandbox_exec(args: Vec<String>) -> std::process::ExitCode {
     let mut args = args.into_iter();
-    let Some(workspace) = args.next() else {
+    let Some(first) = args.next() else {
         eprintln!("fcode-daemon sandbox-exec: workspace is required");
         return std::process::ExitCode::from(126);
+    };
+    let (no_network, workspace) = if first == "--no-network" {
+        let Some(workspace) = args.next() else {
+            eprintln!("fcode-daemon sandbox-exec: workspace is required");
+            return std::process::ExitCode::from(126);
+        };
+        (true, workspace)
+    } else {
+        (false, first)
     };
     if args.next().as_deref() != Some("--") {
         eprintln!("fcode-daemon sandbox-exec: expected `--` before the program");
@@ -315,7 +324,8 @@ fn sandbox_exec(args: Vec<String>) -> std::process::ExitCode {
         return std::process::ExitCode::from(126);
     };
     let program_args: Vec<String> = args.collect();
-    let policy = fcode_tools::SandboxPolicy::workspace(&workspace);
+    let mut policy = fcode_tools::SandboxPolicy::workspace(&workspace);
+    policy.allow_network = !no_network;
 
     #[cfg(target_os = "linux")]
     {

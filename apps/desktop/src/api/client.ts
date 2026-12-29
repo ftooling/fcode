@@ -4,7 +4,8 @@
 //! Typed daemon & Tauri transport client with automatic loopback HTTP fallback.
 
 import desktopPkg from "../../package.json";
-import { commands } from "../bindings";
+import { Channel } from "@tauri-apps/api/core";
+import { commands, type DaemonStreamEvent } from "../bindings";
 import type { Json } from "../lib/format";
 import type { Result } from "../state/types";
 
@@ -390,24 +391,97 @@ export async function fetchDaemonLogTail(lines = 200): Promise<string> {
   return JSON.stringify(telemetry, null, 2);
 }
 
+/** Named SSE frames emitted by the daemon session stream. */
+const NAMED_SSE_EVENTS = ["delta", "session", "lag", "error"] as const;
+
+let sseStreamCounter = 0;
+
 export function openSseStream(
   path: string,
   onEvent: (payload: Json) => void,
   onError?: () => void,
 ): () => void {
-  if (isTauri() && typeof EventSource === "undefined") {
-    return () => {};
+  if (isTauri()) {
+    // The webview CSP forbids direct daemon HTTP; stream through the typed
+    // Tauri channel bridge instead of EventSource. Unlike EventSource the
+    // bridge does not survive the daemon closing the upstream connection, so
+    // reconnect with backoff until the disposer runs. Without this, a idle
+    // timeout or daemon restart would silently kill live deltas until the
+    // next session switch.
+    let closed = false;
+    let attempt = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let activeStreamId = "";
+    const connect = (): void => {
+      if (closed) return;
+      const streamId = `sse-${Date.now()}-${++sseStreamCounter}`;
+      activeStreamId = streamId;
+      const channel = new Channel<DaemonStreamEvent>();
+      channel.onmessage = (message) => {
+        if (closed) return;
+        attempt = 0;
+        try {
+          onEvent(JSON.parse(message.data) as Json);
+        } catch {
+          // Ignore keep-alive comments or malformed chunks.
+        }
+      };
+      const reschedule = (): void => {
+        if (closed || retryTimer !== null) return;
+        // This stream id has finished; forget it so a later disposer does not
+        // stop an id the registry already removed. Such stops would pile up
+        // in the registry's pre-registration memory and eventually displace
+        // stops that really do precede a new registration.
+        if (activeStreamId === streamId) activeStreamId = "";
+        const delay = Math.min(250 * 2 ** Math.min(attempt, 4), 5000);
+        attempt += 1;
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          connect();
+        }, delay);
+        if (onError) onError();
+      };
+      void commands
+        .daemonStream(path, streamId, channel)
+        .then(() => {
+          // Both a normal end-of-stream (daemon closed the response) and an
+          // error need a reconnect; the durable journal replays from the new
+          // connection.
+          reschedule();
+        })
+        .catch(() => {
+          reschedule();
+        });
+    };
+    connect();
+    return () => {
+      if (closed) return;
+      closed = true;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (activeStreamId) {
+        void commands.daemonStreamStop(activeStreamId).catch(() => {});
+      }
+    };
   }
   const url = `${daemonBaseUrl()}${path.startsWith("/") ? path : `/${path}`}`;
   try {
     const source = new EventSource(url);
-    source.onmessage = (event) => {
+    const forward = (event: Event) => {
+      const data = (event as MessageEvent).data;
+      if (typeof data !== "string" || !data.trim()) return;
       try {
-        onEvent(JSON.parse(event.data) as Json);
+        onEvent(JSON.parse(data) as Json);
       } catch {
         // Ignore keep-alive comments or malformed chunks.
       }
     };
+    source.onmessage = forward;
+    for (const name of NAMED_SSE_EVENTS) {
+      source.addEventListener(name, forward);
+    }
     source.onerror = () => {
       if (onError) onError();
     };

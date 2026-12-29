@@ -397,6 +397,19 @@ pub(super) fn apply_ui_event(
     active_session: &Arc<Mutex<Option<String>>>,
 ) {
     match event {
+        UiEvent::AssistantDelta {
+            session,
+            generation,
+            turn_id,
+            text,
+            reasoning,
+        } => {
+            if state.selection_generation == generation
+                && state.session.as_deref() == Some(session.as_str())
+            {
+                state.apply_assistant_delta(turn_id.as_deref(), &text, reasoning.as_deref());
+            }
+        }
         UiEvent::Snapshot(snapshot) => {
             if snapshot.generation != state.selection_generation {
                 return;
@@ -429,17 +442,35 @@ pub(super) fn apply_ui_event(
         UiEvent::PromptDone {
             ok,
             paused,
+            cancelled,
             session,
             message,
         } => {
             if state.session.as_deref() == Some(session.as_str()) {
                 state.pending = false;
                 state.local_pending = false;
+                // The provisional stream is owned by durable events alone.
+                // A prompt response can arrive before the poller applied the
+                // journal: for a paused or cancelled turn (both journal an
+                // assistant message that must consume the bubble, not be
+                // duplicated by it) and even for a request the daemon
+                // rejected with 409 while another client streams a turn that
+                // this client must not finalize. Closing here orphaned or
+                // duplicated text that the journal still delivers.
                 state.session_status = "idle".to_string();
                 if ok {
+                    state.last_prompt_error = None;
                     state.set_status("turn completed");
                 } else if paused {
+                    state.last_prompt_error = None;
                     state.set_status("paused at step limit · /continue to resume");
+                } else if cancelled {
+                    // A cancellation is an outcome, not a failure. The durable
+                    // turn_cancelled event renders the transcript note; adding
+                    // an error bubble here would show the same stop twice and
+                    // label it a failure.
+                    state.last_prompt_error = None;
+                    state.set_status("turn cancelled");
                 } else {
                     // Spend-cap failures cross the IPC boundary as the stable
                     // English core message; render the localized status here.
@@ -451,6 +482,11 @@ pub(super) fn apply_ui_event(
                         .is_some_and(|last| last.role == Role::Error && last.text == shown);
                     if !already_shown {
                         state.push_error(shown.clone());
+                        // The durable Error event arrives after this response
+                        // and must not repeat the note; the durable path
+                        // consumes it. When the durable note came first there
+                        // is nothing left to suppress.
+                        state.last_prompt_error = Some(shown.clone());
                     }
                     if shown == message {
                         state.set_status("turn failed");
@@ -647,6 +683,7 @@ pub(super) fn submit_text(
     };
     state.pending = true;
     state.local_pending = true;
+    state.last_prompt_error = None;
     state.set_status("agent is working");
     runtime.spawn(client::submit_prompt(
         client.clone(),
@@ -855,5 +892,334 @@ mod tests {
         let text = String::from_utf8(bytes).expect("utf8");
         assert!(text.starts_with("\x1b[?2026h"));
         assert!(text.ends_with("\x1b[?2026l"));
+    }
+
+    #[test]
+    fn assistant_delta_only_applies_to_matching_session_and_generation() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            selection_generation: 7,
+            ..Default::default()
+        };
+        let active = Arc::new(Mutex::new(Some("s1".to_string())));
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "s1".to_string(),
+                generation: 6,
+                turn_id: Some("t0".to_string()),
+                text: "stale".to_string(),
+                reasoning: None,
+            },
+            &active,
+        );
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "other".to_string(),
+                generation: 7,
+                turn_id: Some("t1".to_string()),
+                text: "wrong session".to_string(),
+                reasoning: None,
+            },
+            &active,
+        );
+        assert!(state.messages.is_empty());
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "s1".to_string(),
+                generation: 7,
+                turn_id: Some("t1".to_string()),
+                text: "live".to_string(),
+                reasoning: Some("plan".to_string()),
+            },
+            &active,
+        );
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].text, "live");
+        assert_eq!(state.messages[0].reasoning.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn successful_prompt_done_keeps_the_provisional_until_the_durable_message() {
+        // PromptDone arrives before the poller has fetched the durable
+        // assistant event. Clearing the provisional flag here would let the
+        // durable message append a second copy of the answer next to the
+        // bubble instead of replacing it.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            selection_generation: 7,
+            pending: true,
+            ..Default::default()
+        };
+        let active = Arc::new(Mutex::new(Some("s1".to_string())));
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "s1".to_string(),
+                generation: 7,
+                turn_id: Some("t1".to_string()),
+                text: "answer".to_string(),
+                reasoning: None,
+            },
+            &active,
+        );
+        apply_ui_event(
+            &mut state,
+            UiEvent::PromptDone {
+                ok: true,
+                paused: false,
+                cancelled: false,
+                session: "s1".to_string(),
+                message: String::new(),
+            },
+            &active,
+        );
+        assert!(!state.pending);
+        assert!(
+            state.streaming_provisional,
+            "the durable assistant message must be the one to consume the bubble"
+        );
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "assistant_message", "data": { "turn_id": "t1", "text": "answer" } }
+        })]);
+        assert_eq!(state.messages.len(), 1, "no duplicate assistant message");
+        assert!(!state.streaming_provisional);
+    }
+
+    #[test]
+    fn failed_prompt_done_leaves_the_stream_to_durable_events() {
+        // A failed turn journals an assistant message for the streamed partial
+        // (plus the Error), so the prompt response must not close the stream:
+        // only the durable events know the right moment. The prompt response
+        // still clears pending and shows the failure.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            selection_generation: 7,
+            pending: true,
+            ..Default::default()
+        };
+        let active = Arc::new(Mutex::new(Some("s1".to_string())));
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "s1".to_string(),
+                generation: 7,
+                turn_id: Some("t1".to_string()),
+                text: "partial".to_string(),
+                reasoning: None,
+            },
+            &active,
+        );
+        apply_ui_event(
+            &mut state,
+            UiEvent::PromptDone {
+                ok: false,
+                paused: false,
+                cancelled: false,
+                session: "s1".to_string(),
+                message: "backend exploded".to_string(),
+            },
+            &active,
+        );
+        assert!(!state.pending);
+        assert!(
+            state.streaming_provisional,
+            "the durable assistant message of the failed turn still has to consume the bubble"
+        );
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "s1".to_string(),
+                generation: 7,
+                turn_id: Some("t1".to_string()),
+                text: " text".to_string(),
+                reasoning: None,
+            },
+            &active,
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|message| message.text == "partial text"),
+            "deltas of the still-unsettled turn keep applying until the journal closes it"
+        );
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "assistant_message", "data": { "turn_id": "t1", "text": "partial text" } }
+        })]);
+        assert!(!state.streaming_provisional);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 2,
+            "kind": { "type": "error", "data": { "error": { "message": "backend exploded", "code": "backend" } } }
+        })]);
+        let shown = state
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Error)
+            .count();
+        assert_eq!(
+            shown, 1,
+            "the same failure must not be shown by both the prompt response and the durable error"
+        );
+        let answer_at = state
+            .messages
+            .iter()
+            .position(|message| message.role == Role::Assistant)
+            .expect("the settled answer");
+        let error_at = state
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::Error)
+            .expect("the failure note");
+        assert!(
+            answer_at < error_at,
+            "the failure note keeps its journal position after the answer it follows"
+        );
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "s1".to_string(),
+                generation: 7,
+                turn_id: Some("t1".to_string()),
+                text: " late".to_string(),
+                reasoning: None,
+            },
+            &active,
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .all(|message| !message.text.contains("late")),
+            "a straggler delta must not reopen the failed turn's stream"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_prompt_shows_no_error_note() {
+        // Cancelling is an outcome, not a failure. The durable turn_cancelled
+        // event renders the transcript note; the prompt response must not add
+        // an error bubble for the stop, and the stream stays open until the
+        // durable event finalizes the turn.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            selection_generation: 7,
+            pending: true,
+            ..Default::default()
+        };
+        let active = Arc::new(Mutex::new(Some("s1".to_string())));
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "s1".to_string(),
+                generation: 7,
+                turn_id: Some("t1".to_string()),
+                text: "partial".to_string(),
+                reasoning: None,
+            },
+            &active,
+        );
+        apply_ui_event(
+            &mut state,
+            UiEvent::PromptDone {
+                ok: false,
+                paused: false,
+                cancelled: true,
+                session: "s1".to_string(),
+                message: "cancelled".to_string(),
+            },
+            &active,
+        );
+        assert!(!state.pending);
+        assert!(
+            state
+                .messages
+                .iter()
+                .all(|message| message.role != Role::Error),
+            "a user cancellation must not be shown as a failure"
+        );
+        assert!(
+            state.streaming_provisional,
+            "the durable turn_cancelled event closes the stream"
+        );
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "assistant_message", "data": { "turn_id": "t1", "text": "partial" } }
+        })]);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 2,
+            "kind": { "type": "turn_cancelled", "data": { "turn_id": "t1", "reason": "client cancelled" } }
+        })]);
+        assert!(!state.streaming_provisional);
+        let answers = state
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .count();
+        assert_eq!(answers, 1, "the partial answer is shown exactly once");
+    }
+
+    #[test]
+    fn a_rejected_prompt_does_not_finalize_another_turns_stream() {
+        // Another client's running turn streams into a provisional bubble
+        // without this client ever owning pending; the daemon rejects this
+        // client's own prompt with a conflict. The rejection must leave the
+        // other turn's stream alive.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            selection_generation: 7,
+            pending: true,
+            ..Default::default()
+        };
+        let active = Arc::new(Mutex::new(Some("s1".to_string())));
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "s1".to_string(),
+                generation: 7,
+                turn_id: Some("t-foreign".to_string()),
+                text: "foreign answer".to_string(),
+                reasoning: None,
+            },
+            &active,
+        );
+        apply_ui_event(
+            &mut state,
+            UiEvent::PromptDone {
+                ok: false,
+                paused: false,
+                cancelled: false,
+                session: "s1".to_string(),
+                message: "session busy (409)".to_string(),
+            },
+            &active,
+        );
+        assert!(!state.pending);
+        assert!(
+            state.streaming_provisional,
+            "a rejected request must not finalize the turn that is still running"
+        );
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "s1".to_string(),
+                generation: 7,
+                turn_id: Some("t-foreign".to_string()),
+                text: " continues".to_string(),
+                reasoning: None,
+            },
+            &active,
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|message| message.text == "foreign answer continues"),
+            "the running turn's stream survives the rejection of an unrelated prompt"
+        );
     }
 }

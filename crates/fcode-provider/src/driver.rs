@@ -113,11 +113,83 @@ impl<T: HttpTransport> OpenAiChatDriver<T> {
         self.decode_response(&response, &request.model)
     }
 
-    async fn send(
+    /// Send a chat completion and emit incremental text/reasoning deltas as
+    /// SSE chunks arrive.
+    ///
+    /// The final merged response preserves reasoning and assembled tool calls.
+    /// Gateways that answer with plain JSON return the parsed completion
+    /// without emitting any deltas.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::chat_merged`].
+    pub async fn stream_chat(
+        &self,
+        request: &ChatRequest,
+        on_delta: &(dyn for<'a, 'b> Fn(&'a str, Option<&'b str>) + Send + Sync),
+    ) -> Result<ChatResponse, ProviderError> {
+        const MAX_STREAM_RAW_BYTES: usize = 16 * 1024 * 1024;
+        let http_request = self.build_http_request(request, true)?;
+        let collector = std::sync::Mutex::new(StreamCollector::default());
+        let response = self
+            .transport
+            .send_streaming(http_request, &|chunk: &[u8]| {
+                let mut guard = collector
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.error.is_some() {
+                    return;
+                }
+                if guard.raw.len().saturating_add(chunk.len()) > MAX_STREAM_RAW_BYTES {
+                    guard.error = Some(ProviderError::InvalidResponse(
+                        "streaming response body exceeds the size limit".to_string(),
+                    ));
+                    return;
+                }
+                guard.raw.extend_from_slice(chunk);
+                if let Err(error) = guard.emitter.feed(chunk, on_delta) {
+                    guard.error = Some(error);
+                }
+            })
+            .await?;
+        if !response.is_success() {
+            return Err(self.http_error(&response));
+        }
+        let mut guard = collector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let is_sse = crate::sse::is_event_stream(response.header("content-type"), &guard.raw);
+        if is_sse {
+            if let Some(error) = guard.error.take() {
+                return Err(error);
+            }
+            let emitter = std::mem::take(&mut guard.emitter);
+            drop(guard);
+            let parsed = emitter.finish(on_delta)?;
+            return self.validate_model(parsed, &request.model);
+        }
+        if let Some(error) = guard.error.take() {
+            return Err(error);
+        }
+        let raw = std::mem::take(&mut guard.raw);
+        drop(guard);
+        let parsed: ChatResponse = serde_json::from_slice(&raw).map_err(|error| {
+            ProviderError::InvalidResponse(format!(
+                "HTTP {} body is not chat-completions JSON ({:?} at line {} column {}); body withheld",
+                response.status,
+                error.classify(),
+                error.line(),
+                error.column()
+            ))
+        })?;
+        self.validate_model(parsed, &request.model)
+    }
+
+    fn build_http_request(
         &self,
         request: &ChatRequest,
         allow_stream: bool,
-    ) -> Result<crate::transport::HttpResponse, ProviderError> {
+    ) -> Result<HttpRequest, ProviderError> {
         self.policy
             .authorize(&request.model, ModelCapability::Chat)?;
         if request.stream && !allow_stream {
@@ -127,7 +199,7 @@ impl<T: HttpTransport> OpenAiChatDriver<T> {
         }
         let body = request.to_body()?;
         let url = format!("{}/chat/completions", self.base_url);
-        let http_request = HttpRequest::post_json(url, body)
+        Ok(HttpRequest::post_json(url, body)
             .header("authorization", format!("Bearer {}", self.api_key.expose()))
             .header(
                 "accept",
@@ -137,31 +209,56 @@ impl<T: HttpTransport> OpenAiChatDriver<T> {
                     "application/json"
                 },
             )
-            .header("user-agent", concat!("fcode/", env!("CARGO_PKG_VERSION")));
+            .header("user-agent", concat!("fcode/", env!("CARGO_PKG_VERSION"))))
+    }
 
+    fn http_error(&self, response: &crate::transport::HttpResponse) -> ProviderError {
+        let retry_after_secs = response
+            .header("retry-after")
+            .and_then(|value| parse_retry_after(value, jiff::Timestamp::now()));
+        let hint = classify_http_error_body(&response.body)
+            .map(|category| format!(" ({category})"))
+            .unwrap_or_default();
+        let status_hint = if response.status == 404 {
+            "; verify the base URL, model route, or local server port (possible port conflict or unsupported endpoint), and run `/connect` or `fcode doctor`"
+        } else {
+            ""
+        };
+        ProviderError::Http {
+            provider: self.provider.clone(),
+            status: response.status,
+            message: format!(
+                "non-success response{hint}{status_hint}; body withheld to avoid echoing credentials"
+            ),
+            retry_after_secs,
+        }
+    }
+
+    async fn send(
+        &self,
+        request: &ChatRequest,
+        allow_stream: bool,
+    ) -> Result<crate::transport::HttpResponse, ProviderError> {
+        let http_request = self.build_http_request(request, allow_stream)?;
         let response = self.transport.send(http_request).await?;
         if !response.is_success() {
-            let retry_after_secs = response
-                .header("retry-after")
-                .and_then(|value| parse_retry_after(value, jiff::Timestamp::now()));
-            let hint = classify_http_error_body(&response.body)
-                .map(|category| format!(" ({category})"))
-                .unwrap_or_default();
-            let status_hint = if response.status == 404 {
-                "; verify the base URL, model route, or local server port (possible port conflict or unsupported endpoint), and run `/connect` or `fcode doctor`"
-            } else {
-                ""
-            };
-            return Err(ProviderError::Http {
-                provider: self.provider.clone(),
-                status: response.status,
-                message: format!(
-                    "non-success response{hint}{status_hint}; body withheld to avoid echoing credentials"
-                ),
-                retry_after_secs,
-            });
+            return Err(self.http_error(&response));
         }
         Ok(response)
+    }
+
+    fn validate_model(
+        &self,
+        parsed: ChatResponse,
+        requested_model: &str,
+    ) -> Result<ChatResponse, ProviderError> {
+        if self.provider == ProviderId::Vultr && parsed.model != requested_model {
+            return Err(ProviderError::ModelMismatch {
+                provider: self.provider.clone(),
+                requested: requested_model.to_string(),
+            });
+        }
+        Ok(parsed)
     }
 
     fn decode_response(
@@ -185,14 +282,15 @@ impl<T: HttpTransport> OpenAiChatDriver<T> {
                 ))
             })?
         };
-        if self.provider == ProviderId::Vultr && parsed.model != requested_model {
-            return Err(ProviderError::ModelMismatch {
-                provider: self.provider.clone(),
-                requested: requested_model.to_string(),
-            });
-        }
-        Ok(parsed)
+        self.validate_model(parsed, requested_model)
     }
+}
+
+#[derive(Default)]
+struct StreamCollector {
+    emitter: crate::sse::SseDeltaEmitter,
+    raw: Vec<u8>,
+    error: Option<ProviderError>,
 }
 
 /// Build a chat driver for the serverless inference provider with the strict
@@ -743,5 +841,35 @@ mod tests {
             ),
             Err(ProviderError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn stream_chat_emits_deltas_and_returns_merged_completion() {
+        let body = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"mock-model-fast\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"mock-model-fast\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (driver, transport) = streaming_driver(sse_response(body));
+        let deltas = Mutex::new(Vec::<String>::new());
+        let on_delta = |text: &str, _reasoning: Option<&str>| {
+            deltas.lock().expect("deltas").push(text.to_string());
+        };
+        let mut request = request("mock-model-fast");
+        request.stream = true;
+        let response = block_on(driver.stream_chat(&request, &on_delta)).expect("stream");
+        assert_eq!(
+            response
+                .assistant_message()
+                .ok()
+                .and_then(|message| message.content.clone())
+                .as_deref(),
+            Some("Hello")
+        );
+        assert_eq!(deltas.lock().expect("deltas").as_slice(), &["Hel", "lo"]);
+        let seen = transport.seen();
+        assert_eq!(seen.len(), 1);
+        let sent: serde_json::Value = serde_json::from_slice(&seen[0].body).expect("request body");
+        assert_eq!(sent["stream"], true);
     }
 }

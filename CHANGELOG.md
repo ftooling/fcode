@@ -2,6 +2,22 @@
 
 All notable changes to fcode are documented here. Release entries are generated from categorized GitHub release notes on every tag.
 
+## [Unreleased]
+
+### New Features
+
+- Token-level assistant streaming: OpenAI-compatible and Ollama SSE deltas propagate through `EngineNotification::Delta` into daemon SSE `event: delta` frames, IPC `AssistantDelta` notifications, ACP `AgentMessageChunk` updates, TUI provisional bubbles, and batched Desktop rendering. Non-streaming providers degrade to a single final message without errors or duplicate text on retry. The authoritative journal reply is reconciled against the streamed text: suppression only on an exact match, the missing tail under the same per-message id for a truncated stream, and the whole reply for a divergent one. Cancelled and failed turns journal their streamed partial text before the terminal event, within the journal's event size budget, so every client reloads to what the journal records.
+
+## [1.0.10] - 2026-12-28
+
+### Fixes & Security Hardening
+
+- **Important for Linux users on Ubuntu 24.04:** fcode 1.0.5 to 1.0.9 could end other processes of the same user when an MCP server was closed or a plugin command timed out, because procps 4.0.4 misreads the external `kill -KILL -<pid>` form. Please update. Process-group teardown now uses the kernel `kill` syscall through one shared `fcode-winjob::kill_process_group` helper that refuses pid 0 and 1, so MCP client close/drop and plugin command timeouts signal only the child's own process group; timeout teardown no longer signals a process group after the child was reaped.
+- Desktop on Windows: the daemon keeps a hidden console so its console children (`git`, `wsl.exe`, `ssh`) no longer open visible windows (#94, #98).
+- Documentation: added FAQ (#88), SUPPORT.md (#93), and a docs index linking the vertical pack guide (#87), all by @zaiduuxd; corrected the local setup steps in CONTRIBUTING.md (#101).
+
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.9...v1.0.10
+
 ## [1.0.9] - 2026-12-26
 
 ### New Features
@@ -17,8 +33,6 @@ All notable changes to fcode are documented here. Release entries are generated 
 - (to be filled during release preparation)
 
 **Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.8...v1.0.9
-
-## [Unreleased]
 
 ## [1.0.8] - 2026-12-26
 

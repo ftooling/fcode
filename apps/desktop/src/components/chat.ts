@@ -246,7 +246,7 @@ export function messageActionsMarkup(message: MessageView): string {
 /** Render a single conversation turn element with unified sprite-sheet mascot avatar. */
 export function renderMessageElement(message: MessageView, messageKey = ""): HTMLElement {
   const wrapper = document.createElement("article");
-  wrapper.className = `message ${message.role}`;
+  wrapper.className = `message ${message.role}${message.streaming ? " streaming" : ""}`;
   if (messageKey) wrapper.dataset.messageKey = messageKey;
   const labels: Record<MessageView["role"], string> = {
     user: t("chat.roleYou"),
