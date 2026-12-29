@@ -238,7 +238,7 @@ the bridge contract, the per-session external MCP client over stdio,
 Streamable HTTP, and HTTP+SSE, and vertical MCP bridges that inherit the
 canonical session workspace `cwd`. External MCP tools are namespaced
 `mcp__<server>__<tool>`, bounded by per-server timeouts, and torn down when the
-session ends. See `docs/ROADMAP.md`.
+session ends. See the [Roadmap](https://github.com/ftooling/fcode/blob/main/docs/ROADMAP.md).
 :::
 
 ## Raw config editing

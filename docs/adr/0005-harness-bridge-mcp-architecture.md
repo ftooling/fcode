@@ -53,5 +53,5 @@ fcode engine still journals the request and asks the user.
 - fcode does not need to ship another harness or a language runtime.
 - A future remote registry requires a separate ADR covering signing, revocation,
   and network policy.
-- The planned bridge names remain roadmap items until those repositories
-  exist and pass the same manifest validation.
+- The planned bridge names remain ideas in the [Roadmap](../ROADMAP.md) until
+  those repositories exist and pass the same manifest validation.

@@ -72,7 +72,7 @@ Masaüstünün **Memory** denetçi sekmesi etkin çalışma alanı için katman 
 | `GET /api/v1/memory/oplog?limit=` | yalnızca eklemeli işlem geçmişi (≤ 1000) |
 | `DELETE /api/v1/memory/{id}` | bir öğeyi siler |
 
-Hepsi `http://127.0.0.1:8899` adresindeki loopback daemon üzerinde çalışır. API token ile kimlik doğrulamalı değildir: ifşa etmeden önce [Güvenlik Modeli](./security.md) sayfasına bakın.
+Hepsi `http://127.0.0.1:8899` adresindeki loopback daemon üzerinde çalışır. `FCODE_API_TOKEN` ayarlıysa `Authorization: Bearer <token>` ekleyin; daemon ayrıca loopback `Host`, `Origin` ve siteler arası kontrolleri uygular. [Güvenlik Modeli](./security.md) sayfasına bakın.
 
 ## Telemetri ve kullanım
 

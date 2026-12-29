@@ -83,8 +83,10 @@ the active workspace; `/memory` switches to it.
 | `GET /api/v1/memory/oplog?limit=` | append-only op history (≤ 1000) |
 | `DELETE /api/v1/memory/{id}` | delete one item |
 
-All of them run on the loopback daemon at `http://127.0.0.1:8899`. The API is not
-token-authenticated: see [Security Model](./security.md) before exposing it.
+All of them run on the loopback daemon at `http://127.0.0.1:8899`. If
+`FCODE_API_TOKEN` is set, include `Authorization: Bearer <token>`; the daemon
+also enforces loopback `Host`, `Origin`, and cross-site checks. See
+[Security Model](./security.md).
 
 ## Telemetry and usage
 

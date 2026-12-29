@@ -246,15 +246,19 @@ inside their worktree.
 - MCP OAuth resource metadata is HTTPS, same-origin, and private/IMDS addresses
   are blocked. Remote MCP servers pass the same same-origin and private-address
   validation before the first connection.
-- The daemon HTTP API accepts loopback `Host` values only and rejects explicit
-  non-loopback `Origin` values. The daemon sends no permissive CORS header, so a
-  browser cannot read responses.
+- The daemon HTTP API accepts loopback `Host` values only, rejects explicit
+  non-loopback `Origin` values and cross-site browser requests, and requires
+  `Authorization: Bearer <token>` on every bind when `FCODE_API_TOKEN` holds a non-blank value.
+  Non-loopback binds also require `FCODE_ALLOW_REMOTE_API=1` and a token. The
+  daemon sends no permissive CORS header, so a browser cannot read responses.
 - SSRF, filesystem-boundary, and shell policy failures all fail closed; DNS
   validation is pinned to the request address and a denied canonicalization never
   falls back to an unresolved lexical path.
 
 ::: warning Residual risk
-The HTTP API is not token-authenticated. Run one daemon per user on a
+On loopback the HTTP API needs no token unless `FCODE_API_TOKEN` holds a non-blank value. The
+loopback `Host` guard still rejects normal remote hostnames on non-loopback
+binds; use an SSH tunnel for remote access today. Run one daemon per user on a
 single-user machine, and do not expose port `8899` to a network.
 :::
 
@@ -298,7 +302,7 @@ Telemetry is local-first and opt-in, with nothing to undo afterwards:
 - The Unix socket is created with mode `0600`; socket type and dev/ino are
   checked before removal.
 - Windows named pipes rely on the default user security descriptor in v1.x; a
-  dedicated ACL is a roadmap item.
+  dedicated ACL is listed in the [Roadmap](https://github.com/ftooling/fcode/blob/main/docs/ROADMAP.md).
 - A crash never re-executes an orphaned tool side effect; the claim is closed as
   failed.
 

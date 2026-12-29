@@ -372,12 +372,16 @@ requests, so a restart cannot silently execute a privileged call.
   cannot read responses without a permissive CORS header, which the daemon does
   not send.
 
-Loopback binds are not token-authenticated by default for local clients, while
-cross-site browser requests are rejected through Host/Origin/Sec-Fetch-Site
-checks. Non-loopback binds are refused unless `FCODE_ALLOW_REMOTE_API=1` and a
-non-empty `FCODE_API_TOKEN` are configured; when set, every HTTP client must
-send `Authorization: Bearer <token>`. Run one daemon per user on a single-user
-machine and never expose the loopback port to a network.
+Every API request passes through one guard on every bind: when `FCODE_API_TOKEN`
+is set and non-empty, the client must send `Authorization: Bearer <token>` or
+receives 401; `Sec-Fetch-Site` rejects cross-site browser requests; `Host` must
+be loopback when present; and `Origin` must be loopback or Tauri. On loopback the
+token is optional. Non-loopback binds are refused unless
+`FCODE_ALLOW_REMOTE_API=1` and a non-empty `FCODE_API_TOKEN` are configured, but
+the loopback `Host` guard still rejects normal remote hostnames; use an SSH
+tunnel to the loopback port for remote access today (device pairing is planned
+in #125). Run one daemon per user on a single-user machine and never expose the
+loopback port to a network.
 
 ---
 
@@ -417,7 +421,7 @@ it into the DOM; do not add unsanitized HTML.
   socket itself is mode `0600`. Socket type and dev/ino are checked before
   removal.
 - Windows named pipes rely on the default user security descriptor in v1.0; a
-  dedicated ACL is a roadmap item.
+  dedicated ACL is listed in the [Roadmap](ROADMAP.md).
 - A crash never re-executes an orphaned tool side effect; the claim is closed as
   failed.
 
@@ -515,9 +519,10 @@ vulnerability. Use GitHub Private Vulnerability Reporting.
   approval-required/ask sessions (`mcp_trust_required`) instead of bypassing the
   approval gate.
 - Non-loopback `--http` binds are refused unless `FCODE_ALLOW_REMOTE_API=1` and a
-  non-empty `FCODE_API_TOKEN` are configured; when set, every API request must
-  send `Authorization: Bearer <token>`. Loopback binds keep the existing Host and
-  Origin guards.
+  non-empty `FCODE_API_TOKEN` are configured; when `FCODE_API_TOKEN` is set,
+  every API request on every bind must send `Authorization: Bearer <token>`.
+  Loopback binds keep the existing Host and Origin guards, which also reject
+  normal remote hostnames on non-loopback binds.
 - Panel and plugin command working directories reject the fcode config and data
   directories; panel `cwd` must match the bound session workspace.
 - Plugin directory deletion canonicalizes and verifies strict containment under
