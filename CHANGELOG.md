@@ -4,6 +4,10 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ## [Unreleased]
 
+### Fixes & Security Hardening
+
+- On Windows, a CLI command that starts the daemon no longer keeps the caller's stdout and stderr pipes open, so pipelines such as `fcode doctor | Out-Null` reach the end of their output (#112). The daemon starts detached from the caller's input, output and process group, with its own `daemon.log`. The daemon writes `daemon.pid` next to its database only after binding its port and IPC listener, so a concurrent start cannot replace the running daemon's pid.
+
 ### New Features
 
 - Token-level assistant streaming: OpenAI-compatible and Ollama SSE deltas propagate through `EngineNotification::Delta` into daemon SSE `event: delta` frames, IPC `AssistantDelta` notifications, ACP `AgentMessageChunk` updates, TUI provisional bubbles, and batched Desktop rendering. Non-streaming providers degrade to a single final message without errors or duplicate text on retry. The authoritative journal reply is reconciled against the streamed text: suppression only on an exact match, the missing tail under the same per-message id for a truncated stream, and the whole reply for a divergent one. Cancelled and failed turns journal their streamed partial text before the terminal event, within the journal's event size budget, so every client reloads to what the journal records.

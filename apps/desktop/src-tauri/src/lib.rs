@@ -367,12 +367,10 @@ async fn ensure_daemon_running() {
             cmd.creation_flags(DAEMON_CREATION_FLAGS);
         }
         if let Ok(child) = cmd.spawn() {
-            // Record the spawned PID so an update restart can stop exactly the
-            // daemon owned by this desktop profile.
-            let _ = std::fs::write(data.join("daemon.pid"), child.id().to_string());
             // Deliberately hand the child to the OS: dropping the handle never
             // kills the daemon. Reopen attaches to the healthy daemon via the
-            // health probe above and replays journal events.
+            // health probe above and replays journal events. The daemon writes
+            // its own pid once it holds the port and IPC listener.
             drop(child);
             for _ in 0..40 {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -2354,18 +2352,23 @@ async fn shutdown_daemon_for_update() {
     }
     #[cfg(windows)]
     {
-        if let Ok(pid) = std::fs::read_to_string(data_dir().join("daemon.pid"))
+        let data = data_dir();
+        if let Ok(pid) = std::fs::read_to_string(data.join("daemon.pid"))
             .map(|text| text.trim().to_string())
             .and_then(|text| text.parse::<u32>().map_err(|_| std::io::Error::other("pid")))
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            // Verify the PID still belongs to fcode-daemon.exe before killing
-            // its process tree so a stale PID file can never target another app.
+            // Verify the PID still belongs to fcode-daemon.exe for this exact
+            // data folder before killing it so a stale or reused PID can never
+            // target another app or a daemon serving a different data folder.
+            // Pass the database path in the environment so PowerShell quoting
+            // can never alter or break the script.
             let script = format!(
-                "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction SilentlyContinue;                  if ($p -and $p.Name -eq 'fcode-daemon.exe') {{ Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue }}"
+                "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction SilentlyContinue;                  if ($p -and $p.Name -eq 'fcode-daemon.exe' -and $p.CommandLine -and $p.CommandLine.IndexOf('--db', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $p.CommandLine.IndexOf($env:FCODE_SHUTDOWN_DB, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {{ Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue }}"
             );
             let _ = std::process::Command::new(windows_powershell_exe())
+                .env("FCODE_SHUTDOWN_DB", data.join("fcode.sqlite3"))
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
