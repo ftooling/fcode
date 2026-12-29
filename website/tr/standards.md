@@ -11,7 +11,7 @@ Durum: v1.0.10. fcode, sahibi olmadığı protokolleri konuşur. Bu sayfa, ağa�
 
 | Standart | Durum | Yer |
 |---|---|---|
-| Cordis eklenti DI | Yetenek manifestli eklenti kapsayıcısı; yalnızca bildirilen ve verilen yetenekler enjekte edilir ve bildirilmemiş erişim kapalı biçimde başarısız olur | `crates/fcode-plugin` |
+| Cordis eklenti DI | Yetenek manifestli eklenti kapsayıcısı; yalnızca bildirilen ve verilen yetenekler enjekte edilir ve bildirilmemiş erişim güvenli tarafta kalıp reddedilir (fail-closed) | `crates/fcode-plugin` |
 | Hermes Harness-Bench | Doğrulanmış v1.0.6 çalıştırmasında `7/7 (100.0%)` | `crates/fcode-bench`, `benchmarks/harness-bench-v1.0.6.json` |
 | OpenTelemetry GenAI | `/usage` ile yerel SQLite `TelemetryStore`; OTLP dışa aktarımı isteğe bağlı ve varsayılan olarak kapalı; sırlar arındırılır | `crates/fcode-core/src/telemetry.rs` |
 | `jiff` | Tüm tarih/saat işleri için 1.x; `chrono` `deny.toml` tarafından yasaklanmış | `Cargo.lock`, `deny.toml` |

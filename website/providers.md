@@ -176,7 +176,9 @@ Rules enforced at load time:
 - `wire` defaults to `openai_chat`; supported values are `openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_native`, `vertex` (ADC), and `ollama` (loopback alias for `openai_chat`). Unsupported catalog wires (Bedrock, Azure, Vertex Anthropic rawPredict) are visibly marked unavailable.
 - The route is `provider/model`, for example `ollama/llama3.2:3b`.
 - The desktop Settings panel writes this file through a validated Tauri command.
-  Restart the daemon to load changes.
+  Restart the daemon to load changes. The same panel imports providers from
+  existing AI CLI configs and deletes saved providers through the shared daemon
+  APIs.
 
 ## Request path
 

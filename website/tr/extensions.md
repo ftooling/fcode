@@ -173,6 +173,11 @@ Yapılandırma: veri dizinindeki `mcp.json` (`$XDG_DATA_HOME/fcode`, yoksa `~/.l
 
 Masaüstü MCP sayfası ekleme akışını iki net sekmede tutar: **Local (stdio)** ad, komut ve argümanlar isterken **Remote (HTTP/SSE)** ad, URL ve isteğe bağlı Bearer/OAuth kimlik bilgileri ister. Ortam değişkenleri, özel başlıklar, kapsam ve proje yolu bir **Advanced** katlanır bölümü altında yer alır. Liste `Ready` / `Offline` / devre dışı durumunu, aktarım ve kimlik doğrulama rozetlerini ve açma/kapatma ile kaldırma eylemlerini gösterir. **Open Raw Config** şema doğrulamalı bir uygulama içi düzenleyici ile bir **Open in system editor** eylemini açar; **Open config folder** canlı `mcp.json` konumunu gösterir.
 
+<figure class="shot">
+  <img src="/demo/card/desktop-mcp.webp" alt="fcode masaüstü MCP sayfası bağlı araçları, yerel ön ayarları ve stdio sunucularını listeliyor." width="720" height="450" />
+  <figcaption>Bağlı araçları, yerel ön ayarları ve stdio sunucularını listeleyen Masaüstü MCP sayfası.</figcaption>
+</figure>
+
 ### Uzak MCP sunucuları
 
 `fcode mcp add` uzak bir uç noktayı da kabul eder:
@@ -235,3 +240,13 @@ fcode acp --protocol 2
 ## v1.0.6 dikey paketleri ve güvenli bildirimsel paneller
 
 v2 manifesti isteğe bağlı `[vertical]` meta verisini, slash komutu `[[modes]]` ve `sidebar`, `inspector`, `topbar_badge` ve `workbench_tab` yuvalarında host tarafından oluşturulan `[[ui_panels]]` desteğini ekler. Paneller yalnızca bildirilen bir eklenti komutundan veya MCP aracından sınırlı schema_version=1 JSON'u döndürür (256 KiB sınırı, 15 saniye zaman aşımı). Vurgu renkleri `#RRGGBB` olarak doğrulanır; her değer kaçışlanır ve hiçbir eklenti HTML, CSS veya JavaScript'i değerlendirilmez. `POST /api/v1/sessions/{id}/vertical` üzerinden oturum başına etkinleştirme, doğrulanmış istem parçalarını enjekte eder, mod izin profilini uygular ve bildirilen MCP köprülerini ekler. Dikey MCP köprüleri kanonik oturum çalışma alanı `cwd` değerini devralır; panel kaynakları onay gerektiren oturumlarda güven gerektirir. Bkz. `examples/plugins/example-vertical` ve ADR 0017.
+
+<figure class="shot">
+  <img src="/demo/card/verticals-pack.webp" alt="fcode masaüstü bildirimsel sürüm durumu, ayrıntı ve denetim panelleriyle bir Vertical Pack çalışma tezgahı gösteriyor." width="720" height="450" />
+  <figcaption>Sürüm durumu, ayrıntı ve denetim panelleriyle bir Vertical Pack çalışma tezgahı.</figcaption>
+</figure>
+
+<figure class="shot">
+  <img src="/demo/card/verticals-status.webp" alt="fcode Release Status durum defteri panelinin testler, inceleme dizileri ve çalışma alanı kilitleriyle yakın planı." width="540" height="338" />
+  <figcaption>Testler, inceleme dizileri ve çalışma alanı kilitleriyle Release Status defterinin yakın planı.</figcaption>
+</figure>

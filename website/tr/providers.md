@@ -138,7 +138,7 @@ Yükleme anında uygulanan kurallar:
 - Özel bir sağlayıcı yerleşik bir ön ayar adını alamaz.
 - `wire` varsayılan olarak `openai_chat` değerini alır; desteklenen değerler `openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_native`, `vertex` (ADC) ve `ollama` (loopback için `openai_chat` takma adı). Desteklenmeyen katalog wire'ları (Bedrock, Azure, Vertex Anthropic rawPredict) görünür biçimde kullanılamaz olarak işaretlenir.
 - Rota `provider/model` biçimindedir, örneğin `ollama/llama3.2:3b`.
-- Masaüstü Ayarlar paneli bu dosyayı doğrulanmış bir Tauri komutuyla yazar. Değişiklikleri yüklemek için daemon'u yeniden başlatın.
+- Masaüstü Ayarlar paneli bu dosyayı doğrulanmış bir Tauri komutuyla yazar. Değişiklikleri yüklemek için daemon'u yeniden başlatın. Aynı panel mevcut AI CLI yapılandırmalarından sağlayıcıları içe aktarır ve kayıtlı sağlayıcıları paylaşılan daemon API'leri üzerinden siler.
 
 ## İstek yolu
 
