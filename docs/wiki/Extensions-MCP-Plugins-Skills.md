@@ -91,10 +91,16 @@ runtime; they are registered in `~/.config/fcode/middlewares.toml`.
 | workspace | `<workspace>/.fcode/plugins/<name>/fcode-plugin.toml` |
 | user | `~/.config/fcode/plugins/<name>/fcode-plugin.toml` |
 
-Validation is strict: the manifest is capped at 256 KiB, `name` must match
-`[a-z0-9_-]` and fit in 1..=48 bytes, capabilities must be one of `process`,
-`files`, `network`, command names must match `[a-z0-9-]`, and executables must
-be bare program names: a path separator or `..` is rejected.
+Validation is strict and shared: one `fcode-plugin` reader validates every
+manifest for the CLI and the daemon, so both always agree. The manifest is
+capped at 256 KiB, `name`, `version` and `description` are required, `name`
+must match `[a-z0-9_-]` and fit in 1..=48 bytes, capabilities must be one of
+`process`, `files`, `network`, `tools.register`, `commands.register`,
+`middleware.tool`, `ui.settings`, `ui.panels`, `vertical.mode`,
+`automation.trigger` or `mcp.bridge`, command names must match `[a-zA-Z0-9_-]`,
+and executables must be bare program names: a path separator or `..` is
+rejected. A manifest that fails validation is listed by `fcode plugins list`
+with its path and reason and can never be enabled.
 
 ```bash
 fcode plugins list                # name, scope, enabled flag, version, description

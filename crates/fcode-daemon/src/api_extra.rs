@@ -215,14 +215,14 @@ async fn extensions_list(
     });
     let roots_for_paths = roots.clone();
     let env_id_for_scope = env_id.clone();
-    let (skills, plugins, workspaces, skill_roots, cwd_text) =
+    let (skills, plugin_scan, workspaces, skill_roots, cwd_text) =
         tokio::task::spawn_blocking(move || {
             let cwd_text = crate::dispatcher::workspace_scope(&env_id_for_scope, &raw_cwd)
                 .map_err(|error| api_error(StatusCode::BAD_REQUEST, "cwd", error))?;
             let cwd = std::path::PathBuf::from(&cwd_text);
             Ok::<_, (StatusCode, Json<Value>)>((
                 crate::extensions::discover_skills_from(&cwd, &roots.plugins_file),
-                crate::extensions::discover_plugins(&cwd),
+                crate::extensions::discover_plugins_detailed(&cwd),
                 crate::extensions::load_workspaces(),
                 crate::extensions::skill_roots_display(&cwd),
                 cwd_text,
@@ -264,7 +264,8 @@ async fn extensions_list(
             "plugins_global": crate::extensions::display_path(&global.join("plugins")),
             "mcp": crate::extensions::display_path(&roots_for_paths.mcp_file),
         },
-        "plugins": plugins,
+        "plugins": plugin_scan.plugins,
+        "broken_plugins": plugin_scan.broken,
         "connectors": connectors,
         "workspaces": workspaces,
         "files": files,

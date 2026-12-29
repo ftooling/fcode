@@ -864,6 +864,13 @@ async fn vertical_mcp_bridge_uses_canonical_session_workspace_cwd() {
     std::fs::create_dir_all(&session_dir).expect("session dir");
     std::fs::create_dir_all(data_dir.join("ipc")).expect("data dir");
     std::fs::create_dir_all(&plugin_dir).expect("plugin dir");
+    // The daemon enables user plugins only from the shared enabled-state file,
+    // the same file `fcode plugins enable` writes.
+    std::fs::write(
+        config_dir.join("plugins-enabled.json"),
+        r#"{"enabled":["cwd-vertical"]}"#,
+    )
+    .expect("enable plugin");
     let canonical_session = dunce::canonicalize(&session_dir).expect("canonical session dir");
     let canonical_launch = dunce::canonicalize(&launch_dir).expect("canonical launch dir");
     assert_ne!(canonical_session, canonical_launch);
@@ -1129,6 +1136,13 @@ async fn sigkill_mid_mutation_recovers_journal_and_leaves_no_stale_locks() {
     let bin_dir = root.path().join("bin");
     std::fs::create_dir_all(data_dir.join("ipc")).expect("data");
     std::fs::create_dir_all(config_dir.join("plugins")).expect("config");
+    // The daemon enables user plugins only from the shared enabled-state file,
+    // the same file `fcode plugins enable` writes.
+    std::fs::write(
+        config_dir.join("plugins-enabled.json"),
+        r#"{"enabled":["example-vertical"]}"#,
+    )
+    .expect("enable plugin");
     std::fs::create_dir_all(&repo).expect("repo");
     std::fs::create_dir_all(&bin_dir).expect("bin");
 

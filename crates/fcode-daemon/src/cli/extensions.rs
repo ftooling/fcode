@@ -84,25 +84,34 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
     match command.as_str() {
         "list" => {
             let json = args.iter().any(|arg| arg == "--json");
-            let plugins = extensions::discover_plugins(&cwd);
+            let discovery = extensions::discover_plugins_detailed(&cwd);
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({"plugins": plugins}))
-                        .map_err(|error| error.to_string())?
+                    serde_json::to_string_pretty(&json!({
+                        "plugins": discovery.plugins,
+                        "broken_plugins": discovery.broken,
+                    }))
+                    .map_err(|error| error.to_string())?
                 );
-            } else if plugins.is_empty() {
-                println!("no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml");
             } else {
-                for plugin in plugins {
-                    println!(
-                        "{}  {:<9}  {:<3}  {}  {}",
-                        plugin.manifest.name,
-                        plugin.scope,
-                        if plugin.enabled { "on" } else { "off" },
-                        plugin.manifest.version,
-                        plugin.manifest.description
-                    );
+                if discovery.plugins.is_empty() {
+                    println!("no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml");
+                } else {
+                    for plugin in discovery.plugins {
+                        println!(
+                            "{}  {:<9}  {:<3}  {}  {}",
+                            plugin.manifest.name,
+                            plugin.scope,
+                            if plugin.enabled { "on" } else { "off" },
+                            plugin.manifest.version,
+                            plugin.manifest.description
+                        );
+                    }
+                }
+                for broken in discovery.broken {
+                    let reason = broken.reason.replace('\n', " ");
+                    println!("broken  {}  {}", broken.path, reason.trim());
                 }
             }
         }
@@ -223,13 +232,15 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
         }
         "inspect" => {
             let name = args.first().ok_or("plugins inspect requires a name")?;
-            let plugin = extensions::discover_plugins(&cwd)
-                .into_iter()
+            let discovery = extensions::discover_plugins_detailed(&cwd);
+            let plugin = discovery
+                .plugins
+                .iter()
                 .find(|plugin| plugin.manifest.name == *name)
-                .ok_or_else(|| format!("plugin `{name}` is not installed"))?;
+                .ok_or_else(|| discovery.missing_message(name))?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&plugin).map_err(|error| error.to_string())?
+                serde_json::to_string_pretty(plugin).map_err(|error| error.to_string())?
             );
         }
         other => return Err(format!("unknown plugins command `{other}`")),

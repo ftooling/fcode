@@ -87,12 +87,26 @@ args = ["--from-journal"]
 
 ### Plugin manifest strict validation
 
-- `name` must match `[a-z0-9_-]` and fit in 1..=48 bytes
-- `capabilities` must be one of: `process`, `files`, `network`
-- command names must match `[a-z0-9-]`
+One shared reader (`fcode-plugin`) validates every manifest, in the CLI and in
+the daemon alike, so `fcode plugins list` and `GET /api/v1/plugins` always
+agree about what is installed and what is broken.
+
+- `name`, `version` and `description` are required; `name` must match
+  `[a-z0-9_-]` and fit in 1..=48 bytes
+- `capabilities` must be one of: `process`, `files`, `network`,
+  `tools.register`, `commands.register`, `middleware.tool`, `ui.settings`,
+  `ui.panels`, `vertical.mode`, `automation.trigger`, `mcp.bridge`, and each
+  contributed extension (tools, commands, panels, modes, bridges, triggers,
+  middleware) must declare its capability
+- command names must match `[a-zA-Z0-9_-]`
 - executables must be bare program names: a path separator or `..` is rejected
-- manifest is capped at 256 KiB
+- manifest is capped at 256 KiB, and each manifest declares bounded numbers of
+  commands, tools, middlewares, triggers, bridges, modes and panels
 - `version` follows semver
+
+A manifest that fails validation is never skipped silently: `fcode plugins
+list` prints it with its path and reason, `fcode plugins enable` refuses it,
+and the daemon logs the same path and reason.
 
 ### Scope
 
@@ -101,7 +115,9 @@ args = ["--from-journal"]
 | workspace | `<workspace>/.fcode/plugins/<name>/fcode-plugin.toml` |
 | user | `~/.config/fcode/plugins/<name>/fcode-plugin.toml` |
 
-Enabled state lives in `~/.config/fcode/plugins-enabled.json`. A plugin that is
+Enabled state lives in `~/.config/fcode/plugins-enabled.json`: one file that
+both `fcode plugins enable|disable` and the daemon's enable/disable API write,
+and both the CLI listing and `GET /api/v1/plugins` read. A plugin that is
 discovered but not enabled is listed as `off`. The empty state hint is
 `no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml`. The desktop
 Plugins tab lists each plugin with its version, scope, enabled state and

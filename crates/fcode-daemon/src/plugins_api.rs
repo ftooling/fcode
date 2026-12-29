@@ -88,7 +88,26 @@ fn examples_plugins_dir() -> Option<PathBuf> {
 
 /// Discover plugins from built-in examples, the (read-only) workspace scope and
 /// the user config scope, then start everything that was registered.
+///
+/// Enabled state comes from the single `plugins-enabled.json` file shared with
+/// the CLI. Built-in example plugins are always enabled; user and workspace
+/// plugins are enabled exactly when they appear in that file.
 pub fn discover_and_load_runtime(workspace: Option<&FsPath>) -> fcode_plugin::CordisRuntime {
+    discover_and_load_runtime_in(
+        workspace,
+        &plugins_root(),
+        &crate::extensions::plugin_state_path(),
+    )
+}
+
+/// Runtime-loading variant with explicit plugin root and enabled-state file,
+/// so tests and embedded hosts never touch the real config directory.
+fn discover_and_load_runtime_in(
+    workspace: Option<&FsPath>,
+    user_root: &FsPath,
+    state_path: &FsPath,
+) -> fcode_plugin::CordisRuntime {
+    let enabled_names = crate::extensions::load_plugin_state_from(state_path);
     let mut runtime = fcode_plugin::CordisRuntime::new();
 
     // (root, scope). Later entries override earlier ones by manifest name.
@@ -103,7 +122,7 @@ pub fn discover_and_load_runtime(workspace: Option<&FsPath>) -> fcode_plugin::Co
             sources.push((dir, "workspace"));
         }
     }
-    sources.push((plugins_root(), "user"));
+    sources.push((user_root.to_path_buf(), "user"));
 
     // Collect every manifest, keeping the LAST registration of a given name.
     let mut records: Vec<(String, fcode_plugin::PluginManifest, PathBuf, &'static str)> =
@@ -153,8 +172,10 @@ pub fn discover_and_load_runtime(workspace: Option<&FsPath>) -> fcode_plugin::Co
     }
 
     for (_, manifest, root, scope) in records {
-        // Treat workspace plugins as untrusted until explicitly enabled by the user.
-        let enabled = scope != "workspace";
+        // User and workspace plugins are enabled exactly when the single
+        // state file shared with the CLI lists them; bundled examples are
+        // always enabled.
+        let enabled = scope == "builtin" || enabled_names.contains(&manifest.name);
         runtime.register(manifest, root, scope, enabled);
     }
 
@@ -234,6 +255,14 @@ fn lock_plugins_read(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The one `plugins-enabled.json` shared with the CLI: it lives next to the
+/// plugins root the router was built with.
+fn plugin_state_path_for(root: &FsPath) -> PathBuf {
+    root.parent()
+        .map(|parent| parent.join("plugins-enabled.json"))
+        .unwrap_or_else(crate::extensions::plugin_state_path)
+}
+
 fn lock_plugins_write(
     state: &DaemonState,
 ) -> std::sync::RwLockWriteGuard<'_, fcode_plugin::CordisRuntime> {
@@ -268,6 +297,8 @@ async fn create_plugin(
             tracing::warn!(%err, "scaffolded plugin failed to start");
         }
     }
+    crate::extensions::persist_plugin_enabled(&plugin_state_path_for(&root), &body.name, true)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
 
     let runtime = lock_plugins_read(&state);
     Ok(Json(json!({
@@ -280,6 +311,7 @@ async fn create_plugin(
 async fn enable_plugin(
     State(state): State<Arc<DaemonState>>,
     Path(name): Path<String>,
+    Extension(root): Extension<PathBuf>,
 ) -> ApiResult {
     {
         let mut runtime = lock_plugins_write(&state);
@@ -287,6 +319,9 @@ async fn enable_plugin(
             .enable(&name)
             .map_err(|err| ApiError::internal(err.to_string()))?;
     }
+    // Persist to the one enabled-state file so the CLI shows the same state.
+    crate::extensions::persist_plugin_enabled(&plugin_state_path_for(&root), &name, true)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
     let runtime = lock_plugins_read(&state);
     Ok(Json(json!({ "ok": true, "snapshot": runtime.snapshot() })))
 }
@@ -294,6 +329,7 @@ async fn enable_plugin(
 async fn disable_plugin(
     State(state): State<Arc<DaemonState>>,
     Path(name): Path<String>,
+    Extension(root): Extension<PathBuf>,
 ) -> ApiResult {
     {
         let mut runtime = lock_plugins_write(&state);
@@ -301,6 +337,8 @@ async fn disable_plugin(
             .disable(&name)
             .map_err(|err| ApiError::internal(err.to_string()))?;
     }
+    crate::extensions::persist_plugin_enabled(&plugin_state_path_for(&root), &name, false)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
     let runtime = lock_plugins_read(&state);
     Ok(Json(json!({ "ok": true, "snapshot": runtime.snapshot() })))
 }
@@ -876,7 +914,9 @@ command = "echo"
     #[tokio::test]
     async fn create_then_enable_disable_lifecycle() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = router_with_root(tmp.path().to_path_buf()).with_state(test_state(tmp.path()));
+        let plugins_root = tmp.path().join("plugins");
+        std::fs::create_dir_all(&plugins_root).expect("mkdir");
+        let app = router_with_root(plugins_root).with_state(test_state(tmp.path()));
 
         let response = app
             .clone()
@@ -894,7 +934,7 @@ command = "echo"
         assert_eq!(status, StatusCode::OK, "body: {body}");
         assert_eq!(body["ok"], json!(true));
         assert!(body.get("path").is_some());
-        assert!(tmp.path().join("demo").exists());
+        assert!(tmp.path().join("plugins").join("demo").exists());
 
         for action in ["enable", "disable"] {
             let uri = format!("/api/v1/plugins/demo/{action}");
@@ -913,10 +953,181 @@ command = "echo"
             assert_eq!(status, StatusCode::OK, "body: {body}");
             assert_eq!(body["ok"], json!(true));
             assert!(body.get("snapshot").is_some());
+            // Every toggle persists to the one enabled-state file the CLI reads.
+            let persisted =
+                std::fs::read_to_string(tmp.path().join("plugins-enabled.json")).expect("state");
+            let value: Value = serde_json::from_str(&persisted).expect("state json");
+            let names: Vec<&str> = value["enabled"]
+                .as_array()
+                .expect("enabled list")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(
+                names.contains(&"demo"),
+                action == "enable",
+                "state after {action}: {persisted}"
+            );
         }
 
         // The scaffolded manifest must remain on disk after the lifecycle.
-        assert!(tmp.path().join("demo").join("fcode-plugin.toml").is_file());
+        assert!(
+            tmp.path()
+                .join("plugins")
+                .join("demo")
+                .join("fcode-plugin.toml")
+                .is_file()
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_plugin_reports_the_same_state_to_the_cli_and_the_api() {
+        // Issue 111 acceptance: one v2 plugin declaring `ui.panels` and
+        // `vertical.mode` must give the same answer from the CLI discovery
+        // path and from `GET /api/v1/plugins`, including the enabled state
+        // from the single shared state file.
+        let tmp = tempfile::tempdir().unwrap();
+        let user_root = tmp.path().join("plugins");
+        std::fs::create_dir_all(user_root.join("freverse")).expect("mkdir");
+        std::fs::write(
+            user_root.join("freverse").join("fcode-plugin.toml"),
+            r##"
+name = "freverse"
+version = "1.0.0"
+description = "Reverse engineering vertical"
+capabilities = ["commands.register", "process", "ui.panels", "vertical.mode"]
+
+[[commands]]
+name = "status_json"
+description = "Return status"
+executable = "echo"
+args = ["{}"]
+
+[vertical]
+id = "freverse"
+display_name = "Freverse"
+accent_hex = "#E5484D"
+default_mode = "focus"
+
+[[modes]]
+id = "focus"
+slash_command = "/freverse"
+label = "Freverse"
+
+[[ui_panels]]
+id = "status"
+title = "Status"
+slot = "inspector"
+kind = "status_ledger"
+source_command = "status_json"
+"##,
+        )
+        .expect("write manifest");
+        let state_path = tmp.path().join("plugins-enabled.json");
+        let workspace = tmp.path().join("workspace");
+        let engine = fcode_core::SessionEngine::open(
+            tmp.path().join("v2-parity.sqlite3"),
+            Arc::new(DummyBackend),
+        )
+        .expect("open test engine");
+
+        type View = (String, String, bool, Vec<String>);
+        let cli_view = || -> View {
+            let discovery =
+                crate::extensions::discover_plugins_in(&workspace, &user_root, &state_path);
+            assert!(discovery.broken.is_empty(), "{:?}", discovery.broken);
+            discovery
+                .plugins
+                .iter()
+                .find(|plugin| plugin.manifest.name == "freverse")
+                .map(|plugin| {
+                    (
+                        plugin.manifest.name.clone(),
+                        plugin.scope.clone(),
+                        plugin.enabled,
+                        plugin.manifest.capabilities.clone(),
+                    )
+                })
+                .expect("the CLI must discover the v2 plugin")
+        };
+        let api_view = || async {
+            let runtime = discover_and_load_runtime_in(None, &user_root, &state_path);
+            let state = Arc::new(
+                DaemonState::new(engine.clone())
+                    .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+            );
+            let app = router_with_root(user_root.clone()).with_state(state);
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/plugins")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (status, body) = json_response(response).await;
+            assert_eq!(status, StatusCode::OK);
+            body["snapshot"]["plugins"]
+                .as_array()
+                .expect("plugins")
+                .iter()
+                .find(|plugin| plugin["name"] == json!("freverse"))
+                .map(|plugin| {
+                    (
+                        plugin["name"].as_str().unwrap_or_default().to_string(),
+                        plugin["scope"].as_str().unwrap_or_default().to_string(),
+                        plugin["enabled"].as_bool().unwrap_or(false),
+                        plugin["capabilities"]
+                            .as_array()
+                            .expect("capabilities")
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect(),
+                    )
+                })
+                .expect("the API must show the v2 plugin")
+        };
+
+        // Discovered but not enabled: both views say `off`.
+        assert_eq!(cli_view(), api_view().await);
+        assert!(!cli_view().2);
+
+        // Enabled from the CLI: both views say `on`.
+        crate::extensions::set_plugin_enabled_in(
+            &workspace,
+            &user_root,
+            &state_path,
+            "freverse",
+            true,
+        )
+        .expect("enable");
+        assert!(cli_view().2);
+        assert_eq!(cli_view(), api_view().await);
+
+        // Disabled through the API: persisted to the same file, and the CLI
+        // sees the change.
+        let runtime = discover_and_load_runtime_in(None, &user_root, &state_path);
+        let state = Arc::new(
+            DaemonState::new(engine.clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(user_root.clone()).with_state(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/freverse/disable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(!cli_view().2, "the API disable must reach the shared file");
+        assert_eq!(cli_view(), api_view().await);
     }
 
     #[cfg(unix)]
