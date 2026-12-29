@@ -70,6 +70,14 @@ export function buildPopoverSessions(
     .map(({ session }) => session);
 }
 
+/** Disable every approval control so a second decision cannot be sent
+ * when the refresh after a successful decision fails. */
+export function markApprovalDecided(container: HTMLElement): void {
+  for (const button of container.querySelectorAll("button")) {
+    button.disabled = true;
+  }
+}
+
 /** Drop a replayed pending approval that this popover already decided. */
 export function filterResolvedApproval(
   pending: PendingApproval | null,

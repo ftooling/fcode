@@ -414,3 +414,36 @@ test("pending tray request is scoped to its target window", () => {
   assert.match(libRs, /tray::take_pending_session\(window\.label\(\)\)/);
   assert.match(libRs, /tray::ack_pending_session\(window\.label\(\), &expected\)/);
 });
+
+test("startup applies the pending tray session once, ahead of the restored session", () => {
+  assert.ok(mainTs.includes("startupPendingSession"));
+  assert.match(mainTs, /const pendingTraySession = commands[\s\S]{0,220}?startupPendingSession = /);
+  assert.ok(mainTs.includes("await pendingTraySession;"));
+  assert.match(
+    mainTs,
+    /const linked =\s*startupPendingSession\s*\|\|\s*windowRoute\.session_id/,
+  );
+  assert.match(mainTs, /const epochBeforeStartupSelection = state\.selectionEpoch;/);
+  assert.match(
+    mainTs,
+    /if \(state\.selectionEpoch === epochBeforeStartupSelection\)[\s\S]{0,340}?if \(state\.session !== linked\) await switchSession\(linked\);/,
+  );
+  assert.doesNotMatch(
+    mainTs,
+    /trayTakePendingSession\(\)[\s\S]{0,240}?void switchSession\(sessionId\)/,
+  );
+});
+
+test("deciding an approval disables every sibling control before the refresh", () => {
+  const popover = loadTsModule("src/lib/tray-popover.ts");
+  const buttons = [{ disabled: false }, { disabled: false }, { disabled: false }];
+  const container = {
+    querySelectorAll: (selector) => {
+      assert.equal(selector, "button");
+      return buttons;
+    },
+  };
+  popover.markApprovalDecided(container);
+  assert.ok(buttons.every((button) => button.disabled));
+  assert.ok(mainTs.includes("markApprovalDecided(container)"));
+});

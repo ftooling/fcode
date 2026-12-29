@@ -64,6 +64,7 @@ import {
   buildPopoverSessions,
   filterResolvedApproval,
   loadPendingApproval,
+  markApprovalDecided,
   type PendingApproval,
   type PopoverSession,
   type PopoverSessionStatus,
@@ -277,6 +278,7 @@ async function bootPopover(): Promise<void> {
             decision,
           });
           resolvedApprovals.add(pending.approvalId);
+          markApprovalDecided(container);
           setFeedback(t("tray.popover.approved"));
           await refresh();
         } catch (error) {
@@ -587,11 +589,11 @@ async function boot(): Promise<void> {
       void switchSession(sessionId);
     }
   }).catch(() => {});
-  void commands
+  let startupPendingSession: string | null = null;
+  const pendingTraySession = commands
     .trayTakePendingSession()
     .then((pending) => {
-      const sessionId = String(pending ?? "").trim();
-      if (sessionId && sessionId !== state.session) void switchSession(sessionId);
+      startupPendingSession = String(pending ?? "").trim() || null;
     })
     .catch(() => {});
   installWebViewContextMenuLockdown();
@@ -715,14 +717,20 @@ async function boot(): Promise<void> {
     } catch {
       storedActiveSession = "";
     }
-    const linked = windowRoute.session_id
+    await pendingTraySession;
+    const epochBeforeStartupSelection = state.selectionEpoch;
+    const linked =
+      startupPendingSession
+      || windowRoute.session_id
       || new URLSearchParams(location.search).get("session")
       || restoreState.active_session_id
       || storedActiveSession;
-    if (typeof linked === "string" && linked && state.sessions.some((row) => row.id === linked)) {
-      await switchSession(linked);
-    } else {
-      newDraft();
+    if (state.selectionEpoch === epochBeforeStartupSelection) {
+      if (typeof linked === "string" && linked && state.sessions.some((row) => row.id === linked)) {
+        if (state.session !== linked) await switchSession(linked);
+      } else {
+        newDraft();
+      }
     }
     // Initial main-view render.
     renderShellView("chat");
