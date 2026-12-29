@@ -348,16 +348,15 @@ impl WorktreeManager {
         self.list_with(&overrides)
     }
 
-    /// List every managed worktree together with its inspection, sharing one
-    /// configuration probe across the whole enumeration.
+    /// List every managed worktree together with its inspection.
     ///
-    /// Every managed git invocation must carry the overrides that neutralize
-    /// repository-defined filters, aliases and helpers, and computing them is
-    /// itself one git invocation. Listing N worktrees one call at a time
-    /// would re-read the same repository configuration 2N+ times; the
-    /// repository configuration is the same for every worktree of one
-    /// repository, so this probe runs once and each entry's `HEAD` comes from
-    /// the porcelain enumeration instead of a second read-only call.
+    /// The enumeration itself runs in the repository root and probes that
+    /// repository's configuration once. Each entry is then inspected with
+    /// overrides derived from the entry's own path: worktrees normally
+    /// share the root's configuration, but a worktree whose `.git`
+    /// pointer was replaced answers to a different repository, and
+    /// commands must never be trusted to a configuration the path does
+    /// not actually read.
     ///
     /// # Errors
     ///
@@ -367,7 +366,7 @@ impl WorktreeManager {
         let listed = self.list_with(&overrides)?;
         Ok(listed
             .iter()
-            .map(|worktree| self.inspect_entry_with(worktree, &overrides))
+            .map(|worktree| self.inspect_entry(worktree))
             .collect())
     }
 
@@ -493,14 +492,16 @@ impl WorktreeManager {
     /// Returns [`ToolsError::WorktreeNotFound`] for unmanaged entries and
     /// [`ToolsError::Git`] when git diff fails.
     pub fn diff(&self, name: &str) -> Result<WorktreeDiff, ToolsError> {
-        // One repository-configuration probe for the whole diff: each call
-        // below reuses the same overrides. A diff used to re-probe before
-        // every git call, and each probe is a full sandboxed process start;
-        // on a loaded runner the duplicated starts alone pushed a two-file
-        // diff past the client timeout.
+        // Two probes, one per repository involved. The root-side probe
+        // covers the enumeration and the merge base (each is one git
+        // call, and re-probing per root-side call is what once pushed a
+        // two-file diff past the client timeout on a loaded runner). The
+        // lane-side probe comes from the worktree's own path: every
+        // command below runs there, and a lane whose `.git` pointer was
+        // replaced reads a configuration the root probe cannot see.
         let overrides = self.discover_overrides()?;
         let worktree = self.find_managed_with(name, &overrides)?;
-        let inspection = self.inspect_entry_with(&worktree, &overrides);
+        let (inspection, lane_overrides) = self.inspect_entry_probe(&worktree);
         match inspection.state {
             WorktreeState::Stale => {
                 return Err(ToolsError::Git(format!(
@@ -513,7 +514,11 @@ impl WorktreeManager {
             }
             WorktreeState::Ready | WorktreeState::Detached => {}
         }
-        let base = self.base_commit_with(&worktree, &overrides)?;
+        let lane_overrides = match lane_overrides {
+            Some(overrides) => overrides,
+            None => return Err(ToolsError::WorktreeUnreadable(name.to_string())),
+        };
+        let base = self.base_commit_with(&worktree, &overrides, &lane_overrides)?;
         let sandbox = self.sandbox();
         let untracked_args = [
             OsStr::new("ls-files"),
@@ -522,7 +527,7 @@ impl WorktreeManager {
             OsStr::new("--exclude-standard"),
         ];
         let untracked_raw =
-            git_bytes_output_with(&worktree.path, &sandbox, &overrides, &untracked_args)?;
+            git_bytes_output_with(&worktree.path, &sandbox, &lane_overrides, &untracked_args)?;
         let untracked: Vec<OsString> = untracked_raw
             .stdout
             .split(|byte| *byte == 0)
@@ -543,7 +548,7 @@ impl WorktreeManager {
         let changed_raw = git_bytes_output_with(
             &worktree.path,
             &sandbox,
-            &overrides,
+            &lane_overrides,
             &os_refs(&changed_args),
         )?;
         let changed_paths: Vec<OsString> = changed_raw
@@ -555,8 +560,14 @@ impl WorktreeManager {
         let mut attribute_paths: Vec<&OsStr> =
             changed_paths.iter().map(OsString::as_os_str).collect();
         attribute_paths.extend(untracked.iter().map(OsString::as_os_str));
-        reject_gitlink_changes(&worktree.path, &sandbox, &overrides, &base, name)?;
-        reject_filtered_paths(&worktree.path, &sandbox, &overrides, &attribute_paths, name)?;
+        reject_gitlink_changes(&worktree.path, &sandbox, &lane_overrides, &base, name)?;
+        reject_filtered_paths(
+            &worktree.path,
+            &sandbox,
+            &lane_overrides,
+            &attribute_paths,
+            name,
+        )?;
         let mut changed_files: Vec<String> = changed_paths
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
@@ -569,7 +580,12 @@ impl WorktreeManager {
             OsString::from(&base),
             OsString::from("--"),
         ]);
-        let mut stat = git_output_with(&worktree.path, &sandbox, &overrides, &os_refs(&stat_args))?;
+        let mut stat = git_output_with(
+            &worktree.path,
+            &sandbox,
+            &lane_overrides,
+            &os_refs(&stat_args),
+        )?;
         let mut patch_args = vec![OsString::from("diff"), OsString::from("--binary")];
         // Pin the a/ and b/ prefixes explicitly: a repository that sets
         // `diff.noprefix=true` must not make the reviewed patch name bare paths,
@@ -585,9 +601,13 @@ impl WorktreeManager {
             OsString::from(&base),
             OsString::from("--"),
         ]);
-        let mut patch_bytes =
-            git_bytes_output_with(&worktree.path, &sandbox, &overrides, &os_refs(&patch_args))?
-                .stdout;
+        let mut patch_bytes = git_bytes_output_with(
+            &worktree.path,
+            &sandbox,
+            &lane_overrides,
+            &os_refs(&patch_args),
+        )?
+        .stdout;
         let mut skipped_untracked = Vec::new();
         for file in &untracked {
             let path = worktree.path.join(file);
@@ -612,7 +632,7 @@ impl WorktreeManager {
             let file_stat = String::from_utf8_lossy(&git_no_index_diff_bytes_output(
                 &worktree.path,
                 &sandbox,
-                &overrides,
+                &lane_overrides,
                 &os_refs(&file_stat_args),
             )?)
             .into_owned();
@@ -636,7 +656,7 @@ impl WorktreeManager {
             let file_patch = git_no_index_diff_bytes_output(
                 &worktree.path,
                 &sandbox,
-                &overrides,
+                &lane_overrides,
                 &os_refs(&file_patch_args),
             )?;
             if !file_patch.is_empty() {
@@ -724,39 +744,57 @@ impl WorktreeManager {
     /// Missing paths are reported as stale and git failures as unreadable
     /// instead of failing the caller, so a listing stays complete.
     pub fn inspect_entry(&self, worktree: &Worktree) -> WorktreeInspection {
+        self.inspect_entry_probe(worktree).0
+    }
+
+    /// [`Self::inspect_entry`] together with the overrides derived from the
+    /// entry's own path, which the diff flow reuses for its own commands.
+    /// `None` accompanies every inspection that could not reach a
+    /// successful probe, so callers never mix a failed probe with
+    /// lane-side commands.
+    fn inspect_entry_probe(
+        &self,
+        worktree: &Worktree,
+    ) -> (WorktreeInspection, Option<Vec<String>>) {
         // The stale check runs before the probe: a hand-deleted worktree has
         // no repository to probe, and its state is Stale, not Unreadable.
         if std::fs::symlink_metadata(&worktree.path)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
-            return inspection_base(
-                worktree,
-                WorktreeState::Stale,
-                Some(format!(
-                    "worktree path `{}` does not exist",
-                    worktree.path.display()
-                )),
+            return (
+                inspection_base(
+                    worktree,
+                    WorktreeState::Stale,
+                    Some(format!(
+                        "worktree path `{}` does not exist",
+                        worktree.path.display()
+                    )),
+                ),
+                None,
             );
         }
-        // A standalone inspection probes this path's configuration freshly so
-        // a repository configuration change between two calls is always seen.
+        // The probe reads this path's own configuration, so the overrides
+        // describe the repository the path actually answers to, and a
+        // configuration change between two calls is always seen.
         let overrides = match discover_repo_command_overrides(&worktree.path, &self.sandbox()) {
             Ok(overrides) => overrides,
             Err(error) => {
-                return inspection_base(
-                    worktree,
-                    WorktreeState::Unreadable,
-                    Some(error.to_string()),
+                return (
+                    inspection_base(worktree, WorktreeState::Unreadable, Some(error.to_string())),
+                    None,
                 );
             }
         };
-        self.inspect_entry_with(worktree, &overrides)
+        (
+            self.inspect_entry_with(worktree, &overrides),
+            Some(overrides),
+        )
     }
 
-    /// Shared body of [`Self::inspect_entry`] and [`Self::list_inspected`].
-    /// `overrides` come from a configuration probe the caller reused across
-    /// the enumeration so listing N worktrees reads the shared repository
-    /// configuration once instead of once per entry.
+    /// Shared body of [`Self::inspect_entry_probe`]. `overrides` must come
+    /// from a probe of the entry's own path: the commands here run inside
+    /// it, and overrides from another repository would leave drivers that
+    /// only the entry's configuration defines unneutralised.
     fn inspect_entry_with(&self, worktree: &Worktree, overrides: &[String]) -> WorktreeInspection {
         let base =
             |state: WorktreeState, error: Option<String>| inspection_base(worktree, state, error);
@@ -875,6 +913,7 @@ impl WorktreeManager {
         &self,
         worktree: &Worktree,
         overrides: &[String],
+        lane_overrides: &[String],
     ) -> Result<String, ToolsError> {
         let sandbox = self.sandbox();
         let root_head = git_output_with(
@@ -888,7 +927,7 @@ impl WorktreeManager {
         let worktree_head = git_output_with(
             &worktree.path,
             &sandbox,
-            overrides,
+            lane_overrides,
             &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
         )?
         .trim()
@@ -2014,6 +2053,59 @@ mod tests {
                 "a directory owned by another account must never become safe.directory"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lane_that_replaced_its_own_gitdir_cannot_run_filters_through_the_root_probe() {
+        // A session owns its lane and can replace `<lane>/.git` with a
+        // repository of its own: the lane then answers to a config the
+        // root probe never read. Commands run inside that lane must carry
+        // overrides derived from the repository the lane actually is, or
+        // a filter defined only there executes with the managed call's
+        // broader write roots.
+        let dir = repo();
+        let root = dir.path().join("main-repo");
+        let manager = WorktreeManager::open(&root).expect("manager");
+        let created = manager.create("solo", "HEAD").expect("create");
+        let lane = created.path.clone();
+        // Replace the worktree pointer with a repository of the lane's
+        // own: the lane now answers to a configuration the root probe
+        // never reads.
+        std::fs::remove_file(lane.join(".git")).expect("gitfile");
+        git(&lane, &["init", "-q"]);
+        git(&lane, &["add", "README.md"]);
+        git(&lane, &["commit", "-q", "-m", "lane history"]);
+        let marker = lane.join("lane-filter.marker");
+        let poisoned = lane.join(".git").join("config");
+        let mut config = std::fs::read_to_string(&poisoned).expect("config");
+        config.push_str("[filter \"x\"]\n\tclean = touch '");
+        config.push_str(&marker.display().to_string());
+        config.push_str("'\n");
+        std::fs::write(&poisoned, config).expect("poisoned config");
+        std::fs::write(lane.join(".gitattributes"), "* filter=x\n").expect("attributes");
+        // Same-size edit: the clean filter must run when git re-hashes.
+        std::fs::write(lane.join("README.md"), "hellp\n").expect("same-size edit");
+
+        let inspections = manager.list_inspected().expect("listing");
+        assert!(
+            inspections.iter().any(|entry| entry.name == "solo"),
+            "the hijacked lane must still be enumerated: {inspections:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "a filter defined only in the lane's own repository must be neutralised"
+        );
+
+        // The same derivation must hold for the diff flow. The lane's
+        // unrelated history then has no merge base, so the call fails,
+        // but it must fail without executing anything.
+        let diff = manager.diff("solo");
+        assert!(diff.is_err(), "an unrelated lane history has no merge base");
+        assert!(
+            !marker.exists(),
+            "the diff flow must neutralise lane-defined drivers too"
+        );
     }
 
     #[cfg(unix)]
