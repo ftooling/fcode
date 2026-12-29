@@ -16,7 +16,7 @@ Open:
 - A CLI command that starts the daemon exits with piped output on Windows ([#112](https://github.com/ftooling/fcode/issues/112)).
 - `fcode plugins` sees the manifest v2 plugins that the daemon loads ([#111](https://github.com/ftooling/fcode/issues/111)).
 - Command groups answer `--help`, and a near miss names the closest command ([#113](https://github.com/ftooling/fcode/issues/113)).
-- Pin the execution environment across remote repository validation and dispatch ([#73](https://github.com/ftooling/fcode/issues/73)).
+- Regression test for an environment change during remote repository validation ([#73](https://github.com/ftooling/fcode/issues/73)); the pinned environment dispatch fix shipped in v1.0.8.
 - CI formats, lints, and tests the desktop Rust crate ([#97](https://github.com/ftooling/fcode/issues/97)).
 - Website pages show the product with real pictures ([#128](https://github.com/ftooling/fcode/issues/128)).
 - Website pages have their own description and preview picture ([#127](https://github.com/ftooling/fcode/issues/127)).
@@ -36,9 +36,9 @@ Milestone: [v1.2.0](https://github.com/ftooling/fcode/milestone/2)
 - Follow a project's `AGENTS.md` without granting permissions ([#118](https://github.com/ftooling/fcode/issues/118)).
 - Let the agent load enabled installed skills ([#119](https://github.com/ftooling/fcode/issues/119)).
 - Keep long sessions inside the model context window ([#120](https://github.com/ftooling/fcode/issues/120)).
-- Cache MCP tool lists, reconnect when needed, and allow per-server tool toggles ([#64](https://github.com/ftooling/fcode/issues/64)).
-- Hand off or fork a session with a clean summary, without destructive auto-compaction ([#62](https://github.com/ftooling/fcode/issues/62)).
-- Add per-session and per-turn spend caps with a live token readout ([#63](https://github.com/ftooling/fcode/issues/63)).
+- Start sessions without waiting for offline MCP servers, use cached tool lists, and cover offline startup, reconnect, and disabled tools with mocked daemon tests ([#64](https://github.com/ftooling/fcode/issues/64)).
+- Review and edit the handoff summary before the new session starts, plus a CLI command, parent link, pre-compaction hint, and tests ([#62](https://github.com/ftooling/fcode/issues/62)).
+- Set spend caps in CLI, TUI, and Desktop, with a typed budget error and a soft warning before the hard stop ([#63](https://github.com/ftooling/fcode/issues/63)).
 - Install a plugin's programs together with the plugin ([#115](https://github.com/ftooling/fcode/issues/115)).
 - Import sessions from other coding agents ([#121](https://github.com/ftooling/fcode/issues/121)).
 - Sign in to remote MCP servers with OAuth ([#124](https://github.com/ftooling/fcode/issues/124)).
@@ -218,7 +218,7 @@ Milestone: [v1.3.0](https://github.com/ftooling/fcode/milestone/4)
   `claude-bridge` repositories with signed manifests and revocation; no remote
   code execution without a reviewed manifest.
 - Desktop terminal sandboxing on Windows and macOS.
-- Signed Windows installer and release provenance (SLSA-style attestations).
+- Release provenance (SLSA-style attestations).
 - Reproducible builds and SBOM.
 - Pagination for very large sessions in the TUI.
 - Dedicated ACLs for Windows named pipes.

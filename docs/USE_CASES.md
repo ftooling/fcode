@@ -222,5 +222,6 @@ Good for:
 - Unattended merges to `main`; human review is required.
 - Adversarial repositories without a VM/container: allowlisted build tools can
   execute project build scripts.
-- Public multi-tenant daemon hosting: the v1.0 HTTP API is loopback-oriented and
-  not token-authenticated.
+- Public multi-tenant daemon hosting: the v1.0 HTTP API targets one local user,
+  enforces loopback `Host`/`Origin` checks, and offers only a single optional
+  bearer token, not multi-tenant isolation or authorization.

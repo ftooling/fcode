@@ -155,15 +155,22 @@ sent. OTLP export is a separate opt-in, and `DO_NOT_TRACK=1` or
 PII/secret/path scrubber before capture, and `fcode bug-report` creates a
 scrubbed issue bundle locally on demand.
 
-## Why is the HTTP API unauthenticated?
+## How is the HTTP API protected?
 
-By default it binds to loopback only and the product targets a single-user
-machine. It accepts loopback `Host` values, rejects non-loopback `Origin`
-values, and sends no permissive CORS header. Do not expose port `8899` to a
-network. Non-loopback binds require `FCODE_ALLOW_REMOTE_API=1` and
-`FCODE_API_TOKEN`, and then every request needs `Authorization: Bearer <token>`;
-see the [Security Model](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
-Planned remote access is in the [Roadmap](https://github.com/ftooling/fcode/blob/main/docs/ROADMAP.md).
+By default it binds to loopback (`127.0.0.1:8899`) and targets a single user on
+one machine. Every request goes through a token and loopback guard: if
+`FCODE_API_TOKEN` is set (non-empty), all requests on every bind require
+`Authorization: Bearer <token>`. The guard also accepts only loopback `Host`
+values (`127.0.0.1`, `localhost`, `[::1]`), rejects cross-site `Sec-Fetch-Site`
+and non-loopback `Origin` values, and sends no permissive CORS header. Do not
+expose port `8899` to a network.
+
+Non-loopback `--http` binds are refused unless `FCODE_ALLOW_REMOTE_API=1` and a
+non-empty `FCODE_API_TOKEN` are configured, but the loopback `Host` guard still
+applies. Use an SSH tunnel to the loopback port when you need remote access
+today; encrypted device pairing ([#125](https://github.com/ftooling/fcode/issues/125))
+is planned in the [Roadmap](https://github.com/ftooling/fcode/blob/main/docs/ROADMAP.md).
+See the [Security Model](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
 
 ## Which platforms are supported?
 

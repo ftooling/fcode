@@ -21,16 +21,17 @@ All notable changes to fcode are documented here. Release entries are generated 
 ## [1.0.9] - 2026-12-26
 
 ### New Features
-- MCP manifest cache & toggles (#64)
-- spend caps (#63)
-- /handoff (#62)
-- /attach (#78)
-- Lightweight Tray Mode WebView unload & TUI resume
-- Microsoft Clarity zyxkvr3xge on docs website
-- VHS terminal demos
+
+- Per-session and per-turn estimated USD spend caps enforced by the engine from journal-reconstructed spend with exact micro-USD accounting, `max_session_cost_usd` and `max_turn_cost_usd` on session creation and prompt requests, schema v6 `session_options` persistence, `GET /api/v1/sessions/{id}/spend`, CLI/TUI/Desktop spend readouts (TUI `/cost` and Desktop session info), and localized EN/TR cap errors.
+- Session handoff: `POST /api/v1/sessions/{id}/handoff` with optional `title`, `summary_override`, and `model` creates a child session from a structured summary, inherits the parent's session options, permission mode, policy, and environment, and leaves the parent SQLite journal untouched; TUI `/handoff [title]` invokes it.
+- MCP per-tool toggles: `disabled_tools` on each server and `POST /api/v1/mcp/{name}/tools/toggle`, with disabled tools filtered from tool definitions, calls, trust, status, and overview; TUI and Desktop render MCP server error status and reason.
+- TUI `/attach <session_id>` for live attach to another daemon session.
+- Desktop tray Lightweight Mode (default) destroys the WebView window on hide so WebView2 memory and GPU drop while the tray and daemon stay alive, prevents exit while active, and Continue latest session in Terminal (TUI) now passes the latest session id via `--resume`.
+- Documentation website: privacy-configured Microsoft Clarity analytics with Do Not Track, Global Privacy Control, and localhost opt-out; EN/TR privacy policy updates; VHS terminal demo recordings with tape sources and a README Demonstration section; version and docs updates.
 
 ### Fixes & Security Hardening
-- (to be filled during release preparation)
+
+- MCP `web_fetch` now follows redirects manually up to 5 hops, revalidates scheme, host, SSRF rules, DNS pinning, and redirect loops on every hop, enforces a 10-second overall deadline, and returns the final URL.
 
 **Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.8...v1.0.9
 
@@ -45,9 +46,9 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ### Fixes & Security Hardening
 
-- Pinned execution environment (`env_id`) across remote active-repository validation and every remote dispatcher helper (`read_file`, `search`, `list_dir`, `glob_files`, `git_read`, `project_diagnostics`, `run_command`), closing issue #73.
-- Hardened `web_fetch` / `docs_lookup` with SSRF-safe manual redirect following (max 5 hops, re-validating URL and DNS pinning on every hop), bounded exponential backoff retries for 429/502/503/504/connect/timeout errors, and actionable HTTP error hints.
-- Recorded unavailable static MCP servers in session state (`status: "error"`) instead of silently dropping them, and added single lazy reconnect on dropped MCP transport errors (issue #64).
+- Pinned execution environment (`env_id`) through remote active-repository validation and the remote dispatcher helpers (`read_file`, `search`, `list_dir`, `glob_files`, `git_read`, `project_diagnostics`, `run_command`) (partial #73; the full-dispatch environment-swap regression test is still open).
+- Daemon network tools (`web_fetch` / `docs_lookup`): SSRF-safe manual redirect following (max 5 hops, re-validating scheme, host, and DNS pinning on every hop), bounded exponential backoff retries for 429/502/503/504/connect/timeout errors, and actionable HTTP error hints.
+- Recorded unavailable static MCP servers in session state (`status: "error"`) instead of silently dropping them, and added single lazy reconnect on dropped MCP transport errors (partial #64; parallel startup, cached tool-list use in production, and mocked daemon integration tests remain).
 - Fixed mixed EN/TR localization in Desktop (`working.ts`, `shell-chrome.ts`, `repos.count`, `repos.none`, `mode.*.label`) and replaced arbitrary multi-repo branch selection with a neutral count badge when unpinned.
 - Updated stale `v1.0.6` Ratatui welcome alt text in `website/.vitepress/theme/locales/site.ts`.
 
