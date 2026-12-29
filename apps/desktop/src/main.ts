@@ -59,6 +59,7 @@ import { initTerminal, toggleTerminal } from "./components/terminal";
 import { getLocale, setLocale, t } from "./i18n";
 import { displayWorkspacePath, sessionDisplayTitle, workspaceName } from "./lib/format";
 import { runSessionPollTick } from "./lib/tray-activity";
+import { createTraySessionCoordinator } from "./lib/tray-session";
 import {
   POPOVER_BODY_STYLE,
   buildPopoverSessions,
@@ -143,13 +144,23 @@ function popoverButton(label: string, primary: boolean): HTMLButtonElement {
   return button;
 }
 
-async function fetchPendingApproval(sessionId: string): Promise<PendingApproval | null> {
+async function fetchPendingApproval(
+  sessionId: string,
+  awaitingApproval: boolean,
+): Promise<PendingApproval | null> {
   try {
     return await loadPendingApproval({
+      awaitingApproval,
       fallbackSummary: t("approval.toolCallFallback"),
       fetchRecent: async () => {
         const page = await apiGet<{ events?: TrayEvent[] }>(
           `/api/v1/sessions/${encodeURIComponent(sessionId)}/events?tail=true&limit=${POPOVER_RECENT_EVENT_LIMIT}`,
+        );
+        return page.events ?? [];
+      },
+      fetchPage: async (afterSeq, limit) => {
+        const page = await apiGet<{ events?: TrayEvent[] }>(
+          `/api/v1/sessions/${encodeURIComponent(sessionId)}/events?after_seq=${afterSeq}&limit=${limit}`,
         );
         return page.events ?? [];
       },
@@ -213,9 +224,13 @@ async function bootPopover(): Promise<void> {
   const renderApproval = async (
     container: HTMLElement,
     sessionId: string,
+    awaitingApproval: boolean,
     refresh: () => Promise<void>,
   ) => {
-    const pending = filterResolvedApproval(await fetchPendingApproval(sessionId), resolvedApprovals);
+    const pending = filterResolvedApproval(
+      await fetchPendingApproval(sessionId, awaitingApproval),
+      resolvedApprovals,
+    );
     if (!pending) return;
     container.textContent = "";
     const label = document.createElement("div");
@@ -283,7 +298,7 @@ async function bootPopover(): Promise<void> {
       if (session.status === "awaiting") {
         const approvalSlot = document.createElement("div");
         card.appendChild(approvalSlot);
-        void renderApproval(approvalSlot, session.id, refresh);
+        void renderApproval(approvalSlot, session.id, session.status === "awaiting", refresh);
       }
       list.appendChild(card);
     }
@@ -342,6 +357,26 @@ async function boot(): Promise<void> {
       context: "unhandled-rejection",
     });
   });
+
+  const traySessions = createTraySessionCoordinator({
+    isDaemonOnline: () => state.daemonOnline,
+    currentSession: () => state.session,
+    switchSession: (sessionId) => switchSession(sessionId),
+    ack: async (sessionId) => {
+      await commands.trayAckPendingSession(sessionId);
+    },
+  });
+  void listen<string>("tray-open-session", (event) => {
+    const sessionId = String(event.payload ?? "").trim();
+    if (sessionId) void traySessions.request(sessionId);
+  }).catch(() => {});
+  const pendingTraySession = commands
+    .trayTakePendingSession()
+    .then(async (pending) => {
+      const sessionId = String(pending ?? "").trim();
+      if (sessionId) await traySessions.request(sessionId);
+    })
+    .catch(() => {});
 
   const restoreState = await getRestoreState().catch(() => ({} as Record<string, unknown>));
   const windowRoute = await getWindowContext().catch(() => ({} as { cwd?: string | null; session_id?: string | null }));
@@ -453,7 +488,10 @@ async function boot(): Promise<void> {
     closeModal,
     openRenameSession: () => openRenameSessionDialog(),
     showShellView,
-    onDaemonConnectionChanged: () => invalidateActiveRepoConfirmations(),
+    onDaemonConnectionChanged: (online) => {
+      invalidateActiveRepoConfirmations();
+      if (online) void traySessions.drain();
+    },
   });
   setStreamingRenderCallback(renderChat);
 
@@ -544,20 +582,6 @@ async function boot(): Promise<void> {
   applyTheme();
   applyLocaleToChrome();
   void commands.traySetLocale(getLocale()).catch(() => {});
-  void listen<string>("tray-open-session", (event) => {
-    const sessionId = String(event.payload ?? "").trim();
-    if (sessionId) {
-      void commands.trayAckPendingSession(sessionId).catch(() => {});
-      void switchSession(sessionId);
-    }
-  }).catch(() => {});
-  let startupPendingSession: string | null = null;
-  const pendingTraySession = commands
-    .trayTakePendingSession()
-    .then((pending) => {
-      startupPendingSession = String(pending ?? "").trim() || null;
-    })
-    .catch(() => {});
   installWebViewContextMenuLockdown();
   bindImagePreviewClicks();
   bindEvents(showShellView);
@@ -602,6 +626,7 @@ async function boot(): Promise<void> {
   // Keep background pollers active even if the daemon is offline at initial launch,
   // but skip non-essential UI churn while the window is hidden/minimized to tray.
   setInterval(() => {
+    if (state.daemonOnline && traySessions.hasPending()) void traySessions.drain();
     runSessionPollTick({
       hidden: document.hidden,
       pending: Boolean(state.pending),
@@ -676,15 +701,15 @@ async function boot(): Promise<void> {
       storedActiveSession = "";
     }
     await pendingTraySession;
+    await traySessions.drain();
     const epochBeforeStartupSelection = state.selectionEpoch;
     const startupCandidates = [
-      startupPendingSession,
       windowRoute.session_id,
       new URLSearchParams(location.search).get("session"),
       restoreState.active_session_id,
       storedActiveSession,
     ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "");
-    if (state.selectionEpoch === epochBeforeStartupSelection) {
+    if (!traySessions.hasRequest() && state.selectionEpoch === epochBeforeStartupSelection) {
       const linked = startupCandidates.find((candidate) =>
         state.sessions.some((row) => row.id === candidate),
       );

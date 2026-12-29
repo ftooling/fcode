@@ -16,6 +16,7 @@ const libRs = read("src-tauri/src/lib.rs");
 const mainTs = read("src/main.ts");
 const storeTs = read("src/state/store.ts");
 const trayActivityTs = read("src/lib/tray-activity.ts");
+const traySessionTs = read("src/lib/tray-session.ts");
 const bindingsTs = read("src/bindings.ts");
 const mockDaemonTs = read("e2e/mock-daemon.mjs");
 
@@ -103,7 +104,9 @@ test("tray menu exposes up to five dynamic sessions with per-session actions", (
   assert.ok(trayRs.includes("SESSION_TUI_PREFIX"));
   assert.ok(trayRs.includes("strings.action_open_desktop"));
   assert.ok(trayRs.includes("strings.action_continue_tui"));
-  assert.ok(trayRs.includes("sessions.truncate(MAX_TRAY_SESSIONS)"));
+  assert.ok(trayRs.includes("for session in menu_sessions(sessions)"));
+  assert.ok(trayRs.includes("sessions.len().min(MAX_TRAY_SESSIONS)"));
+  assert.ok(!trayRs.includes("sessions.truncate(MAX_TRAY_SESSIONS)"));
   assert.ok(trayRs.includes("tray.set_menu(Some(menu))"));
   assert.ok(trayRs.includes("fn session_menu_action(menu_id: &str)"));
   assert.ok(trayRs.includes("session_menu_action(other)"));
@@ -161,7 +164,11 @@ test("tray includes EN/TR localization and native background notifications", () 
   assert.ok(trayRs.includes("osascript"));
   assert.ok(trayRs.includes("ToastNotificationManager"));
   assert.ok(trayRs.includes("pub fn notify_background"));
-  assert.ok(trayRs.includes("is_main_hidden"));
+  assert.match(
+    trayRs,
+    /pub fn notify_background\([\s\S]*?if !is_hidden_from_ordinary_windows\(app\) \{\s*return Ok\(false\);/,
+  );
+  assert.ok(!trayRs.includes("fn is_main_hidden"));
 });
 
 test("compact tray quick-popover supports one-click approvals and session actions", () => {
@@ -228,10 +235,7 @@ test("popover styles allow scrolling and prioritize active sessions before trunc
 
 test("popover approval replay reads one bounded recent window from the tail endpoint", async () => {
   const popover = loadTsModule("src/lib/tray-popover.ts");
-  const popoverSource = read("src/lib/tray-popover.ts");
   assert.equal(popover.POPOVER_RECENT_EVENT_LIMIT, 200);
-  assert.ok(!popoverSource.includes("while (cursor < targetSeq)"));
-  assert.ok(!popoverSource.includes("fetchPage"));
 
   const calls = [];
   const pending = await popover.loadPendingApproval({
@@ -275,8 +279,66 @@ test("popover approval replay reads one bounded recent window from the tail endp
 
   assert.ok(mainTs.includes("loadPendingApproval("));
   assert.ok(mainTs.includes("/events?tail=true&limit="));
-  assert.ok(!mainTs.includes("/events?after_seq="));
+  assert.ok(mainTs.includes("/events?after_seq="));
   assert.ok(!mainTs.includes("apiGet<TraySnapshot>"));
+});
+
+test("popover scans older journal pages only when the session awaits approval", async () => {
+  const popover = loadTsModule("src/lib/tray-popover.ts");
+  const older = [
+    {
+      seq: 25,
+      kind: { type: "approval_requested", data: { approval_id: "approval-old", summary: "old tool" } },
+    },
+  ];
+  const pageCalls = [];
+  const pending = await popover.loadPendingApproval({
+    fallbackSummary: "tool call",
+    awaitingApproval: true,
+    fetchRecent: async () => [{ seq: 1200, kind: { type: "assistant_message", data: {} } }],
+    fetchPage: async (afterSeq, limit) => {
+      pageCalls.push([afterSeq, limit]);
+      return afterSeq === 0 ? older : [];
+    },
+  });
+  assert.deepEqual(pending, { approvalId: "approval-old", summary: "old tool" });
+  assert.deepEqual(pageCalls[0], [0, popover.POPOVER_EVENT_PAGE_SIZE]);
+
+  const idleCalls = [];
+  const idle = await popover.loadPendingApproval({
+    fallbackSummary: "tool call",
+    awaitingApproval: false,
+    fetchRecent: async () => [{ seq: 1200, kind: { type: "assistant_message", data: {} } }],
+    fetchPage: async (afterSeq, limit) => {
+      idleCalls.push([afterSeq, limit]);
+      return older;
+    },
+  });
+  assert.equal(idle, null);
+  assert.deepEqual(idleCalls, []);
+
+  const idleWithoutFlag = await popover.loadPendingApproval({
+    fallbackSummary: "tool call",
+    fetchRecent: async () => [],
+    fetchPage: async () => older,
+  });
+  assert.equal(idleWithoutFlag, null);
+
+  const resolvedOld = await popover.loadPendingApproval({
+    fallbackSummary: "tool call",
+    snapshot: { summary: { status: "awaiting_approval", last_seq: 40 } },
+    fetchRecent: async () => [],
+    fetchPage: async (afterSeq) => afterSeq === 0
+      ? [
+          ...older,
+          { seq: 30, kind: { type: "approval_resolved", data: { approval_id: "approval-old" } } },
+        ]
+      : [],
+  });
+  assert.equal(resolvedOld, null);
+  assert.ok(mainTs.includes("fetchPage: async (afterSeq, limit)"));
+  assert.ok(mainTs.includes("awaitingApproval"));
+  assert.match(mainTs, /session\.status === "awaiting"/);
 });
 
 test("popover approval replay preserves pending and resolved tail semantics", async () => {
@@ -438,12 +500,15 @@ test("pending tray request is scoped to its target window", () => {
 });
 
 test("startup applies the pending tray session once, ahead of the restored session", () => {
-  assert.ok(mainTs.includes("startupPendingSession"));
-  assert.match(mainTs, /const pendingTraySession = commands[\s\S]{0,220}?startupPendingSession = /);
-  assert.ok(mainTs.includes("await pendingTraySession;"));
   assert.match(
     mainTs,
-    /const startupCandidates = \[[\s\S]*?startupPendingSession,[\s\S]*?windowRoute\.session_id,[\s\S]*?storedActiveSession,\s*\]/,
+    /const pendingTraySession = commands[\s\S]{0,260}?traySessions\.request\(sessionId\)/,
+  );
+  assert.ok(mainTs.includes("await pendingTraySession;"));
+  assert.ok(mainTs.includes("await traySessions.drain();"));
+  assert.match(
+    mainTs,
+    /const startupCandidates = \[[\s\S]*?windowRoute\.session_id,[\s\S]*?storedActiveSession,\s*\]/,
   );
   assert.match(
     mainTs,
@@ -453,12 +518,76 @@ test("startup applies the pending tray session once, ahead of the restored sessi
   assert.match(mainTs, /const epochBeforeStartupSelection = state\.selectionEpoch;/);
   assert.match(
     mainTs,
-    /if \(state\.selectionEpoch === epochBeforeStartupSelection\)[\s\S]{0,340}?if \(linked && linked !== state\.session\) \{\s*await switchSession\(linked\);/,
+    /if \(!traySessions\.hasRequest\(\) && state\.selectionEpoch === epochBeforeStartupSelection\)[\s\S]{0,420}?if \(linked && linked !== state\.session\) \{\s*await switchSession\(linked\);/,
+  );
+  assert.match(
+    mainTs,
+    /listen<string>\("tray-open-session",[\s\S]{0,260}?traySessions\.request\(sessionId\)/,
   );
   assert.doesNotMatch(
     mainTs,
     /trayTakePendingSession\(\)[\s\S]{0,240}?void switchSession\(sessionId\)/,
   );
+  assert.doesNotMatch(
+    mainTs,
+    /listen<string>\("tray-open-session",[\s\S]{0,280}?trayAckPendingSession\(sessionId\)[\s\S]{0,120}?switchSession\(sessionId\)/,
+  );
+});
+
+test("tray session coordinator keeps a pick until the daemon opens it and only then acks", async () => {
+  assert.ok(mainTs.includes("createTraySessionCoordinator"));
+  assert.ok(traySessionTs.includes("isDaemonOnline"));
+  const { createTraySessionCoordinator: create } = loadTsModule("src/lib/tray-session.ts");
+  let online = false;
+  let current = null;
+  const switches = [];
+  const acks = [];
+  let failSwitch = true;
+  const coordinator = create({
+    isDaemonOnline: () => online,
+    currentSession: () => current,
+    switchSession: async (id) => {
+      switches.push(id);
+      if (failSwitch) throw new Error("daemon offline");
+      current = id;
+    },
+    ack: async (id) => {
+      acks.push(id);
+    },
+  });
+
+  await coordinator.request("ses-picked");
+  assert.equal(coordinator.hasRequest(), true);
+  assert.equal(coordinator.hasPending(), true);
+  assert.deepEqual(switches, []);
+  assert.deepEqual(acks, []);
+
+  online = true;
+  assert.equal(await coordinator.drain(), false);
+  assert.deepEqual(switches, ["ses-picked"]);
+  assert.deepEqual(acks, []);
+  assert.equal(coordinator.hasPending(), true);
+
+  failSwitch = false;
+  assert.equal(await coordinator.drain(), true);
+  assert.deepEqual(switches, ["ses-picked", "ses-picked"]);
+  assert.deepEqual(acks, ["ses-picked"]);
+  assert.equal(coordinator.hasPending(), false);
+  assert.equal(coordinator.hasRequest(), true);
+
+  const offlineCoordinator = create({
+    isDaemonOnline: () => false,
+    currentSession: () => null,
+    switchSession: async () => {
+      throw new Error("must not switch while offline");
+    },
+    ack: async () => {
+      throw new Error("must not ack while offline");
+    },
+  });
+  await offlineCoordinator.request("ses-later");
+  assert.equal(offlineCoordinator.hasPending(), true);
+  assert.equal(offlineCoordinator.hasRequest(), true);
 });
 
 test("deciding an approval disables every sibling control before the POST and restores on failure", () => {

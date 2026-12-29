@@ -8,6 +8,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 - One data folder and one config folder for every surface (#114): the daemon, CLI, TUI, Desktop app, and MCP server now agree on one data rule (Windows `%LOCALAPPDATA%\fcode`, elsewhere `$XDG_DATA_HOME/fcode` when set, else `~/.local/share/fcode`) and one config rule (the `fcode-provider` rule: `%APPDATA%\fcode`, `$XDG_CONFIG_HOME/fcode`, else `~/.config/fcode`), both with the profile suffix, so your session history no longer depends on which program started the daemon. fcode never moves or merges data: if only the old `~/.local/share/fcode` folder holds a journal it stays in use, and when both folders hold one `fcode doctor` names both and explains how to open the other: end fcode and its daemon, set `FCODE_DATA_DIR` to the other folder and start fcode again.
 - On Windows, a CLI command that starts the daemon no longer keeps the caller's stdout and stderr pipes open, so pipelines such as `fcode doctor | Out-Null` reach the end of their output (#112). The daemon starts detached from the caller's input, output and process group, with its own `daemon.log`. The daemon writes `daemon.pid` next to its database only after binding its port and IPC listener, so a concurrent start cannot replace the running daemon's pid.
+- Linux shell sandbox: Landlock now also refuses TCP bind/connect when network access is denied; UDP and other socket families remain uncovered.
 
 ### New Features
 
@@ -63,7 +64,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ### New Features
 
-- Cross-platform OS-native shell sandboxing behind `fcode-daemon sandbox-exec`: Linux Landlock `HardRequirement` (filesystem confinement and TCP bind/connect denial when network access is denied; UDP and other socket families are not covered), macOS Seatbelt SBPL via `/usr/bin/sandbox-exec`, and Windows per-workspace AppContainer with ACL grants and a kill-on-close Job Object. Helper or setup failure exits 126 and never runs unsandboxed.
+- Cross-platform OS-native shell sandboxing behind `fcode-daemon sandbox-exec`: Linux Landlock `HardRequirement` (filesystem confinement without socket filtering), macOS Seatbelt SBPL via `/usr/bin/sandbox-exec`, and Windows per-workspace AppContainer with ACL grants and a kill-on-close Job Object. Helper or setup failure exits 126 and never runs unsandboxed.
 - Native zero-Python black-box evaluation suite (`crates/fcode-eval`) running `multi_repo`, `policy_denied`, `active_turn_queue`, `edit_verify_undo`, and `swarm_dedup` against real daemon and CLI binaries with CTRF JSON output.
 - Multi-repo-aware active repository `cwd` routing, bounded multi-repo `project_diagnostics`, structured `ToolPolicyDenied` error taxonomy, and HTTP 409 `SessionBusy` prompt queueing with backoff and native Tauri `status: 0` handling.
 - Bilingual `/fcode/` GEO updates (`robots.txt` AI crawler policy, `llms.txt` and `llms-full.txt` sandbox parity) and wider TR `.hero-install` layout.
