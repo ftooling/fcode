@@ -120,6 +120,9 @@ impl AppState {
         self.streaming_provisional = false;
         self.streaming_turn = None;
         self.finalized_turns.clear();
+        // Error suppression is scoped to one transcript: a pending note from
+        // the previous session must never silence a matching error elsewhere.
+        self.last_prompt_error = None;
     }
 
     /// Append one live assistant delta to the provisional assistant message.
@@ -486,13 +489,27 @@ impl AppState {
                         .unwrap_or_else(|| raw.to_string());
                     // The failed prompt's PromptDone may already have shown the
                     // very same message before this durable event arrived.
-                    let already_shown = self.last_prompt_error.as_deref() == Some(text.as_str())
+                    let suppressed_by_prompt =
+                        self.last_prompt_error.as_deref() == Some(text.as_str());
+                    let already_shown = suppressed_by_prompt
                         || self
                             .messages
                             .last()
                             .is_some_and(|last| last.role == Role::Error && last.text == text);
                     self.last_prompt_error = None;
-                    if !already_shown {
+                    if suppressed_by_prompt {
+                        // The note was rendered before the provisional bubble
+                        // (the only position that kept late deltas binding to
+                        // it). Journal order puts the error after the settled
+                        // answer, so move that note to the transcript end.
+                        if let Some(index) = self.messages.iter().rposition(|message| {
+                            message.role == Role::Error && message.text == text
+                        }) && index + 1 < self.messages.len()
+                        {
+                            let note = self.messages.remove(index);
+                            self.messages.push(note);
+                        }
+                    } else if !already_shown {
                         self.messages.push(Message {
                             role: Role::Error,
                             text,
@@ -1291,5 +1308,42 @@ mod tests {
             .filter(|message| message.role == Role::Error)
             .count();
         assert_eq!(errors, 1);
+    }
+
+    #[test]
+    fn error_suppression_does_not_follow_into_another_session() {
+        // The suppression marker belongs to one transcript. After switching
+        // sessions, a matching durable error in the new session must render.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "error", "data": { "error": { "message": "backend exploded", "code": "backend" } } }
+        })]);
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::Error)
+                .count(),
+            1
+        );
+        state.last_prompt_error = Some("backend exploded".to_string());
+        state.switch_session("s2".to_string());
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "error", "data": { "error": { "message": "backend exploded", "code": "backend" } } }
+        })]);
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::Error)
+                .count(),
+            1,
+            "the new session's identical error must not be suppressed by the old transcript"
+        );
     }
 }

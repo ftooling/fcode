@@ -1065,6 +1065,20 @@ mod tests {
             shown, 1,
             "the same failure must not be shown by both the prompt response and the durable error"
         );
+        let answer_at = state
+            .messages
+            .iter()
+            .position(|message| message.role == Role::Assistant)
+            .expect("the settled answer");
+        let error_at = state
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::Error)
+            .expect("the failure note");
+        assert!(
+            answer_at < error_at,
+            "the failure note keeps its journal position after the answer it follows"
+        );
         apply_ui_event(
             &mut state,
             UiEvent::AssistantDelta {
