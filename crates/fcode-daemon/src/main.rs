@@ -239,6 +239,16 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
     }
 
     let listener = tokio::net::TcpListener::bind(&options.http).await?;
+    // Only the daemon that owns both the IPC listener and the HTTP port
+    // writes the pid file, so a loser of a concurrent start cannot overwrite
+    // the running daemon's pid with its own.
+    let pid_path = options.db.with_file_name("daemon.pid");
+    if let Err(error) = std::fs::write(&pid_path, std::process::id().to_string()) {
+        eprintln!(
+            "fcode-daemon: cannot write pid file {}: {error}",
+            pid_path.display()
+        );
+    }
     let address = listener.local_addr()?;
     eprintln!(
         "fcode-daemon {} ready: http={address} ipc={}",
