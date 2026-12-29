@@ -2,8 +2,10 @@
 layout: home
 homeShowcase: true
 title: fcode
+previewTitle: "Rust ile yazılmış açık kaynak kodlama ajanı"
 titleTemplate: yerel kodlama ajanı harness'ı
-description: Tek olay kaynaklı daemon, Ratatui TUI, Tauri v2 masaüstü uygulaması, yerleşik swarm ve sıkı model izin listesi sunan Rust ile yazılmış yerel kodlama ajanı harness'ı.
+description: "fcode, Rust ile yazılmış açık kaynak, yerel öncelikli bir kodlama ajanı: terminal, masaüstü uygulaması, CLI ve MCP tek bir yerel servisi paylaşır."
+tagline: "Tüm arayüzler kendi makinenizdeki tek bir yerel servisi kullanır."
 ---
 
 # fcode
