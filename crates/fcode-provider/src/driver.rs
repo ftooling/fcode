@@ -199,7 +199,7 @@ impl<T: HttpTransport> OpenAiChatDriver<T> {
         }
         let body = request.to_body()?;
         let url = format!("{}/chat/completions", self.base_url);
-        Ok(HttpRequest::post_json(url, body)
+        let mut http = HttpRequest::post_json(url, body)
             .header("authorization", format!("Bearer {}", self.api_key.expose()))
             .header(
                 "accept",
@@ -209,7 +209,11 @@ impl<T: HttpTransport> OpenAiChatDriver<T> {
                     "application/json"
                 },
             )
-            .header("user-agent", concat!("fcode/", env!("CARGO_PKG_VERSION"))))
+            .header("user-agent", concat!("fcode/", env!("CARGO_PKG_VERSION")));
+        if is_perplexity_api_base(&self.base_url) {
+            http = http.header("x-pplx-integration", "fcode");
+        }
+        Ok(http)
     }
 
     fn http_error(&self, response: &crate::transport::HttpResponse) -> ProviderError {
@@ -411,6 +415,19 @@ fn is_loopback_url(url: &str) -> bool {
         authority.split(':').next().unwrap_or_default()
     };
     matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+
+fn is_perplexity_api_base(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case("api.perplexity.ai")
 }
 
 #[cfg(test)]
