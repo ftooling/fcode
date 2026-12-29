@@ -49,8 +49,8 @@ fn home_dir(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 /// 1. `FCODE_DATA_DIR`, when set to a non-empty value.
 /// 2. `preferred`, the platform rule: on Windows `%LOCALAPPDATA%\<app>` when
 ///    `LOCALAPPDATA` is non-empty; elsewhere `$XDG_DATA_HOME/<app>` when set,
-///    non-empty, and absolute; else `~/.local/share/<app>` from `HOME`, then
-///    `USERPROFILE`.
+///    non-empty, and absolute (rooted at `/` or absolute on the running
+///    host); else `~/.local/share/<app>` from `HOME`, then `USERPROFILE`.
 /// 3. `legacy` = `~/.local/share/<app>`, the folder every surface used before
 ///    issue #114. When it differs from `preferred`, holds a journal, and
 ///    `preferred` does not, `legacy` stays in use: existing data is never
@@ -110,7 +110,14 @@ fn preferred_data_dir(
         }
     } else if let Some(xdg) = env_nonempty(get, "XDG_DATA_HOME") {
         let path = PathBuf::from(&xdg);
-        if path.is_absolute() {
+        // The non-Windows rule reads the value with unix syntax, so a root
+        // `/` counts as absolute on every host; a host-native absolute path
+        // counts as well (integration tests inject real temporary folders of
+        // the running host with an injected unix rule). On a unix host this
+        // is exactly the previous host rule; Windows production traffic
+        // answers from `LOCALAPPDATA` above and never reaches this branch,
+        // so no production outcome changes (review thread on #114).
+        if path.starts_with("/") || path.is_absolute() {
             return path.join(app_dir);
         }
     }
