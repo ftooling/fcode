@@ -64,6 +64,7 @@ USAGE:
     fcode doctor [--redact]      Diagnose credentials, daemon, and data dir
     fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
     fcode update [--check|--yes] Check and verify GitHub Releases updates
+    fcode help [COMMAND]         Print this help, or the help of a command
     --profile <NAME>             Runtime profile: dev (8900), rc (8898), stable (8899)
     --version, -h, --help
 
@@ -614,6 +615,19 @@ OPTIONS:
     -h, --help                       Show this help
 ",
     ),
+    (
+        "help",
+        "\
+fcode help: print the general help, or the help of one command
+
+USAGE:
+    fcode help                       Same text as fcode --help
+    fcode help <COMMAND>             Help for that command
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
 ];
 
 /// Every top-level command the dispatcher accepts. Drives the typo hint in
@@ -630,6 +644,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "connectors",
     "daemon",
     "doctor",
+    "help",
     "mcp",
     "memory",
     "models",
@@ -676,14 +691,18 @@ fn forwarded_args_start(command: &str, args: &[String]) -> Option<usize> {
 /// Whether the arguments ask for help: `--help` or `-h` at any position of
 /// the group's own arguments, or the bare word `help` as the first argument
 /// (never for free-text groups). Scanning stops at a `--` separator and at
-/// arguments forwarded to another program ([`forwarded_args_start`]), so a
-/// `--help` behind `--`, or one the target program owns, stays data.
-/// Anywhere else a help flag is a help request, even in an option-value
-/// position: this preflight cannot consult the group's own parser, and a
-/// table of value-taking options drifts from it (`workspaces add . --pin`
-/// treats `--pin` as a boolean, so it was already wrong). Whoever needs the
-/// literal text writes it after `--` or it belongs to a forwarded command.
-/// Free-text groups only look at the first argument.
+/// arguments forwarded to another program ([`forwarded_args_start`], clamped
+/// to the arguments that are present, so a routing word alone scans
+/// nothing), so a `--help` behind `--`, or one the target program owns, is
+/// not intercepted here. Anywhere else a help flag is a help request, even
+/// in an option-value position: this preflight cannot consult the group's
+/// own parser, and a table of value-taking options drifts from it
+/// (`workspaces add . --pin` treats `--pin` as a boolean, so it was already
+/// wrong). The `--` separation is this scan's own rule; whether literal text
+/// behind it survives depends on the group's parser, and `statusline` and
+/// `notes` have no separator at all, so a literal `--help` as a statusline
+/// label or note text is given up on purpose. Free-text groups only look at
+/// the first argument.
 fn args_ask_for_help(command: &str, args: &[String]) -> bool {
     let Some(first) = args.first().map(String::as_str) else {
         return false;
@@ -694,7 +713,9 @@ fn args_ask_for_help(command: &str, args: &[String]) -> bool {
     if first == "help" {
         return true;
     }
-    let limit = forwarded_args_start(command, args).unwrap_or(args.len());
+    let limit = forwarded_args_start(command, args)
+        .unwrap_or(args.len())
+        .min(args.len());
     args[..limit]
         .iter()
         .map(String::as_str)
@@ -715,6 +736,46 @@ fn group_help_preflight(command: &str, args: &[String]) -> Option<std::process::
     }
     print!("{text}");
     Some(std::process::ExitCode::SUCCESS)
+}
+
+/// What `fcode help [COMMAND]` answers with.
+#[derive(Debug, PartialEq)]
+enum HelpReply {
+    /// Text to print: [`HELP`] for the bare invocation, the [`GROUP_HELP`]
+    /// row of the named command otherwise.
+    Text(&'static str),
+    /// `daemon` and `serve` print their own help from the sibling binary.
+    DaemonSibling,
+    /// No command of that name; the string is the error, shared with the
+    /// dispatch fallback.
+    Unknown(String),
+}
+
+/// The `fcode help [COMMAND]` answer, decided without printing or spawning
+/// so tests can pin it: the bare invocation prints exactly the text of
+/// `fcode --help`, `fcode help <command>` prints that command's row,
+/// `daemon` and `serve` keep answering from their own binary, and an
+/// unknown topic fails like an unknown command.
+fn help_reply(topic: Option<&str>) -> HelpReply {
+    match topic {
+        None => HelpReply::Text(HELP),
+        Some("daemon" | "serve") => HelpReply::DaemonSibling,
+        Some(name) => GROUP_HELP.iter().find(|(row, _)| *row == name).map_or_else(
+            || HelpReply::Unknown(unknown_command_error(name)),
+            |(_, text)| HelpReply::Text(text),
+        ),
+    }
+}
+
+/// The unknown-command error, shared by the dispatch fallback and
+/// `fcode help <unknown topic>`; the caller prefixes it with `fcode: `.
+fn unknown_command_error(name: &str) -> String {
+    match closest_command(name) {
+        Some(suggestion) => {
+            format!("unknown command `{name}`; did you mean `{suggestion}`? try --help")
+        }
+        None => format!("unknown command `{name}`; try --help"),
+    }
 }
 
 /// Levenshtein edit distance, computed with two rows. Only runs on the
@@ -818,6 +879,15 @@ pub fn main_entry() -> std::process::ExitCode {
         "tui" => exit(run_tui(args)),
         "attach" => exit(cmd_attach(args)),
         "doctor" => exit(run_async(ops::cmd_doctor(args))),
+        "help" => match help_reply(args.first().map(String::as_str)) {
+            HelpReply::Text(text) => {
+                print!("{text}");
+                std::process::ExitCode::SUCCESS
+            }
+            // daemon and serve answer from their own binary (see their arm).
+            HelpReply::DaemonSibling => exit(exec_sibling("fcode-daemon", &["--help".to_string()])),
+            HelpReply::Unknown(error) => exit(Err(error)),
+        },
         "--version" | "-V" => {
             println!(
                 "fcode {} (commit {})",
@@ -835,15 +905,7 @@ pub fn main_entry() -> std::process::ExitCode {
             tui_args.extend(args);
             exit(run_tui(tui_args))
         }
-        other => {
-            match closest_command(other) {
-                Some(suggestion) => eprintln!(
-                    "fcode: unknown command `{other}`; did you mean `{suggestion}`? try --help"
-                ),
-                None => eprintln!("fcode: unknown command `{other}`; try --help"),
-            }
-            std::process::ExitCode::FAILURE
-        }
+        other => exit(Err(unknown_command_error(other))),
     }
 }
 
@@ -1637,12 +1699,19 @@ mod tests {
             ("mcp", &["serve", "--help"], false),
             ("mcp", &["--list-presets", "--help"], false),
             ("plugins", &["run", "demo", "greet", "--help"], false),
+            // The routing word with nothing behind it: the forwarding index
+            // is clamped to the arguments present, so the scan is empty
+            // instead of slicing past the end, and the missing name stays
+            // the group parser's error.
+            ("plugins", &["run"], false),
+            ("commands", &["run"], false),
             // A help flag answers even behind an option. This preflight
             // cannot consult the group's own parser, and a table of
             // value-taking options drifts from it: `workspaces add . --pin`
             // treats `--pin` as a boolean, so the old table was already
-            // wrong. Whoever needs the literal text writes it after `--`
-            // or it belongs to a forwarded command.
+            // wrong. A literal `--help` as an option value is given up on
+            // purpose: only this scan stops at `--`, and `statusline` and
+            // `notes` have no separator their parsers honour.
             ("mcp", &["add", "srv", "--command", "--help"], true),
             ("notes", &["export", "sess", "--output", "--help"], true),
             ("workspaces", &["add", ".", "--pin", "--help"], true),
@@ -1665,6 +1734,41 @@ mod tests {
                     "fcode {command} {args:?} must reach the group parser untouched"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn help_command_prints_general_help_or_the_named_command_row() {
+        // `fcode help` answers with exactly the text of `fcode --help`.
+        match help_reply(None) {
+            HelpReply::Text(text) => assert_eq!(text, HELP),
+            other => panic!("fcode help must answer with the top-level text, got {other:?}"),
+        }
+        // `fcode help <command>` answers with that command's row, every row.
+        for &(name, row) in GROUP_HELP {
+            match help_reply(Some(name)) {
+                HelpReply::Text(text) => assert_eq!(text, row, "fcode help {name}"),
+                other => panic!("fcode help {name} must answer with its row, got {other:?}"),
+            }
+        }
+        // The daemon-forwarded commands keep answering from their own binary.
+        assert_eq!(help_reply(Some("daemon")), HelpReply::DaemonSibling);
+        assert_eq!(help_reply(Some("serve")), HelpReply::DaemonSibling);
+        // An unknown topic fails like an unknown command, with the hint.
+        match help_reply(Some("plugns")) {
+            HelpReply::Unknown(error) => {
+                assert_eq!(
+                    error,
+                    "unknown command `plugns`; did you mean `plugins`? try --help"
+                )
+            }
+            other => panic!("fcode help plugns must be rejected, got {other:?}"),
+        }
+        match help_reply(Some("zzz-nothing")) {
+            HelpReply::Unknown(error) => {
+                assert_eq!(error, "unknown command `zzz-nothing`; try --help")
+            }
+            other => panic!("fcode help zzz-nothing must be rejected, got {other:?}"),
         }
     }
 
