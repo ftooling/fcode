@@ -121,11 +121,13 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
     validate_http_bind(&options.http, allow_remote, api_token.as_deref())?;
     // Issue #114: the platform data folder and the old default
     // ~/.local/share folder can each hold a journal. The platform folder is
-    // used and journals are never moved or merged; log this once here and
-    // let `fcode doctor` name both folders.
+    // used and journals are never moved or merged; note this once on stderr
+    // like the other start messages (the daemon binary installs no log
+    // subscriber, so tracing would go nowhere) and let `fcode doctor` name
+    // both folders.
     if let Some((used, other)) = fcode_protocol::paths::split_data_journals() {
-        tracing::warn!(
-            "two data journals: using {}, {} also holds one and is never merged (see `fcode doctor`)",
+        eprintln!(
+            "fcode-daemon: two data journals: using {}, {} also holds one and is never merged (see `fcode doctor`)",
             used.display(),
             other.display()
         );

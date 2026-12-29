@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use fcode_protocol::paths::{
-    JOURNAL_FILE, data_dir_with, split_data_journals_with, unshared_plugins_dir_with,
+    JOURNAL_FILE, data_dir_with, split_data_journals_with, unshared_plugins_dirs_with,
 };
 use fcode_protocol::profile::Profile;
 
@@ -117,17 +117,17 @@ fn resolver_rule_holds_on_a_real_temp_filesystem() {
         ("XDG_CONFIG_HOME", xdg_config.as_path()),
     ]);
     assert_eq!(
-        unshared_plugins_dir_with(&config_env, false, Profile::Stable, &has_plugins_or_skills),
-        Some(old_config)
+        unshared_plugins_dirs_with(&config_env, false, Profile::Stable, &has_plugins_or_skills),
+        vec![old_config]
     );
     let bare_home = root.path().join("bare-home");
     let bare_env = fake_env(&[
         ("HOME", bare_home.as_path()),
         ("XDG_CONFIG_HOME", xdg_config.as_path()),
     ]);
-    assert_eq!(
-        unshared_plugins_dir_with(&bare_env, false, Profile::Stable, &has_plugins_or_skills),
-        None
+    assert!(
+        unshared_plugins_dirs_with(&bare_env, false, Profile::Stable, &has_plugins_or_skills)
+            .is_empty()
     );
 }
 
@@ -148,9 +148,8 @@ fn default_folders_stay_distinct_under_a_temporary_home() {
         split_data_journals_with(&env, false, Profile::Stable, &has_journal),
         None
     );
-    assert_eq!(
-        unshared_plugins_dir_with(&env, false, Profile::Stable, &has_plugins_or_skills),
-        None
+    assert!(
+        unshared_plugins_dirs_with(&env, false, Profile::Stable, &has_plugins_or_skills).is_empty()
     );
     assert!(data.join("schedules.json").starts_with(&expected));
 }

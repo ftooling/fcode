@@ -35,10 +35,14 @@ read.
    `$XDG_CONFIG_HOME/<app>` elsewhere, else `~/.config/<app>`, relative
    fallback `.config/<app>`.
 4. **Nothing moves; the doctor explains the rest.** When both folders hold a
-   journal the platform folder is used, the daemon writes one line to its
-   log, and `fcode doctor` names both folders and shows how to open the other
-   one (`FCODE_DATA_DIR=<folder> fcode`, PowerShell form on Windows). When
-   plugins or skills sit in the old `~/.config/fcode` folder, `fcode doctor`
+   journal the platform folder is used, the daemon prints one line to its
+   stderr (the wrapper redirects that to `daemon.log`), and `fcode doctor`
+   names both folders and states how to open the other one: end fcode and
+   its daemon, set `FCODE_DATA_DIR` to the other folder, start fcode again.
+   No shell command is printed: it breaks with paths containing spaces or
+   `$`, and a running daemon keeps the other folder open. When plugins or
+   skills sit in an old profile-less config folder (the `~/.config/fcode`
+   fallback, or `%APPDATA%\fcode` on Windows dev and rc runs), `fcode doctor`
    names that folder too. No copy, no merge, no delete.
 
 ## Why not a move
@@ -61,8 +65,8 @@ for free.
 * Upgrading costs nothing and reverting is safe: data never moves, so an
   older release still finds the sessions in the folder it expects.
 * A machine that deliberately holds two journals keeps both; nothing merges
-  or vanishes, and `fcode doctor` names both folders plus the command that
-  opens the other.
+  or vanishes, and `fcode doctor` names both folders plus the manual steps
+  that open the other.
 * Windows `%LOCALAPPDATA%\fcode` is also the per-user install root; the Tauri
   NSIS uninstaller deletes only the files it installed and never the journal.
 
@@ -71,7 +75,10 @@ for free.
 The resolver table in `crates/fcode-protocol/src/paths.rs` covers Windows,
 Linux with and without `XDG_DATA_HOME`, both journals, neither journal,
 legacy-only, `FCODE_DATA_DIR`, and the profile suffix against an injected
-journal probe. `crates/fcode-daemon/tests/one_data_folder.rs` repeats the
+journal probe, and names the old profile-less config folders (the
+`~/.config/fcode` fallback and Windows `%APPDATA%\fcode` for dev and rc
+profiles) against an injected plugins-or-skills probe.
+`crates/fcode-daemon/tests/one_data_folder.rs` repeats the
 rows against real files in temporary folders only (never the folders of the
 host, no daemon started) and asserts every surface returns the same folder.
 The TUI, Desktop, provider, and daemon tests assert each surface delegates

@@ -6,7 +6,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ### Fixes
 
-- One data folder and one config folder for every surface (#114): the daemon, CLI, TUI, Desktop app, and MCP server now agree on one data rule (Windows `%LOCALAPPDATA%\fcode`, elsewhere `$XDG_DATA_HOME/fcode` when set, else `~/.local/share/fcode`) and one config rule (the `fcode-provider` rule: `%APPDATA%\fcode`, `$XDG_CONFIG_HOME/fcode`, else `~/.config/fcode`), both with the profile suffix, so your session history no longer depends on which program started the daemon. fcode never moves or merges data: if only the old `~/.local/share/fcode` folder holds a journal it stays in use, and when both folders hold one `fcode doctor` names both and shows the command that opens the other.
+- One data folder and one config folder for every surface (#114): the daemon, CLI, TUI, Desktop app, and MCP server now agree on one data rule (Windows `%LOCALAPPDATA%\fcode`, elsewhere `$XDG_DATA_HOME/fcode` when set, else `~/.local/share/fcode`) and one config rule (the `fcode-provider` rule: `%APPDATA%\fcode`, `$XDG_CONFIG_HOME/fcode`, else `~/.config/fcode`), both with the profile suffix, so your session history no longer depends on which program started the daemon. fcode never moves or merges data: if only the old `~/.local/share/fcode` folder holds a journal it stays in use, and when both folders hold one `fcode doctor` names both and explains how to open the other: end fcode and its daemon, set `FCODE_DATA_DIR` to the other folder and start fcode again.
 
 ### New Features
 

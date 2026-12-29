@@ -135,7 +135,9 @@ dizini döndürür. fcode verinizi taşımaz: önceki varsayılan dizin
 başka bir dizini gösteriyorsa fcode eski dizini kullanmayı sürdürür. İki
 dizin de journal içerdiğinde platform dizini kullanılır; hiçbir şey
 birleştirilmez ya da silinmez, `fcode doctor` iki dizini de bildirir ve
-diğerini açan komutu gösterir.
+diğerini nasıl açacağınızı anlatır: fcode'u ve daemon'unu sonlandırın,
+`FCODE_DATA_DIR` değişkenini diğer dizine ayarlayın ve fcode'u yeniden
+başlatın.
 
 Ortam değişkeni geçersiz kılmaları:
 

@@ -1153,7 +1153,7 @@ fn diagnostics_handler(context: &ToolContext, arguments: Value) -> Result<Value,
 }
 
 const DOCS_PROVIDERS: &str = r#"# Providers
-Config: ~/.config/fcode/providers.toml (global) and optional workspace override.
+Config: providers.toml in the config folder (`$XDG_CONFIG_HOME/fcode`, else `~/.config/fcode`; `%APPDATA%\fcode` on Windows) and optional workspace override.
 Use `fcode providers list|add|remove|default|login|logout|doctor` or Desktop/TUI Settings.
 
 Example providers.toml:
@@ -1198,10 +1198,10 @@ Toggle with `fcode mcp toggle <name>` or POST /api/v1/mcp/:name/toggle.
 Internal presets do not require credentials and do not clutter workspace .fcode/."#;
 
 const DOCS_AUTOMATIONS: &str = r#"# Automations
-Config: ~/.config/fcode/schedules.toml (or platform config dir used by fcode).
+Config: schedules.json in the data folder (`$XDG_DATA_HOME/fcode`, else `~/.local/share/fcode`; `%LOCALAPPDATA%\fcode` on Windows), the same folder as the session journal.
 TUI: `/automations` opens automation manager. CLI: `fcode automations list|add|remove|toggle|run`.
 
-Schedule shape (TOML/JSON equivalent):
+Schedule shape (JSON):
   {
     "id": "daily-review",
     "cron": "0 9 * * *",
@@ -1216,7 +1216,7 @@ Notes:
 - Automations run through the local fcode daemon and respect normal tool policy."#;
 
 const DOCS_PLUGINS: &str = r#"# Plugins
-Locations: ~/.config/fcode/plugins/ (user) and .fcode/plugins/ (workspace).
+Locations: plugins/ in the config folder (`$XDG_CONFIG_HOME/fcode`, else `~/.config/fcode`; `%APPDATA%\fcode` on Windows) and .fcode/plugins/ (workspace).
 TUI: `/plugins`. CLI: `fcode plugins list|install|create|run|reload|enable|disable|inspect`.
 
 Manifest: fcode-plugin.toml
@@ -1252,7 +1252,7 @@ Notes:
 
 const DOCS_TELEMETRY: &str = r#"# Telemetry
 TUI: `/telemetry`. Desktop: Settings > Telemetry.
-Config: ~/.config/fcode/settings.toml (telemetry section).
+Config: settings.toml in the config folder (`$XDG_CONFIG_HOME/fcode`, else `~/.config/fcode`; `%APPDATA%\fcode` on Windows), telemetry section.
 
 Example settings.toml fragment:
   [telemetry]
@@ -1274,12 +1274,12 @@ Key rules:
 - Sensitive config changes require explicit user action.
 
 Relevant paths/commands:
-- Config dir: ~/.config/fcode/
+- Config dir: `$XDG_CONFIG_HOME/fcode`, else `~/.config/fcode`; `%APPDATA%\fcode` on Windows
 - Check policy decisions with `fcode_policy_check` (MCP) or run `fcode doctor`."#;
 
 const DOCS_THEMES: &str = r#"# Themes
 TUI: `/theme` cycles/selects themes. Desktop: Settings > Appearance.
-Config: ~/.config/fcode/settings.toml.
+Config: settings.toml in the config folder (`$XDG_CONFIG_HOME/fcode`, else `~/.config/fcode`; `%APPDATA%\fcode` on Windows).
 
 Example settings.toml fragment:
   [ui]
@@ -1370,12 +1370,12 @@ CLI support:
 
 const DOCS_ARTIFACTS: &str = r#"# Artifacts
 fcode stores local operational artifacts under the config/data dirs (issue #114: one resolver for all surfaces):
-- ~/.config/fcode/providers.toml   provider/model config (config dir; Windows %APPDATA%\fcode, else $XDG_CONFIG_HOME/fcode)
-- ~/.config/fcode/settings.toml    UI/telemetry/settings
+- <config dir>/providers.toml      provider/model config (config dir: Windows %APPDATA%\fcode, else $XDG_CONFIG_HOME/fcode, else ~/.config/fcode)
+- <config dir>/settings.toml       UI/telemetry/settings
 - <data dir>/mcp.json              MCP server registry (Windows %LOCALAPPDATA%\fcode, else $XDG_DATA_HOME/fcode or ~/.local/share/fcode)
 - <data dir>/schedules.json        automations
 - <data dir>/fcode.sqlite3         session journal
-- ~/.config/fcode/plugins/         user plugins
+- <config dir>/plugins/            user plugins
 - .fcode/plugins/                  workspace plugins (project-local)
 - .agents/skills/                  workspace skills
 

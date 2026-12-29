@@ -93,6 +93,40 @@ pub(super) fn cmd_tree(_args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// The doctor's cleaning of a path for display: normalization first, then
+/// the report scrubber as well when `--redact` was requested. Every doctor
+/// line that carries a path goes through this one function.
+fn doctor_path_text(path: &std::path::Path, redact: bool) -> String {
+    let normalized = fcode_protocol::normalize_display_path(&path.display().to_string());
+    if redact {
+        crate::posthog::scrub_text(&normalized)
+    } else {
+        normalized
+    }
+}
+
+/// The doctor lines for a split journal pair (issue #114). No shell command
+/// is printed: it breaks with paths containing spaces or `$`, and a running
+/// daemon keeps the other folder open anyway, so the lines name both folders
+/// and state the manual steps instead. Both folders go through the same
+/// cleaning as every other doctor line.
+fn doctor_split_journal_lines(
+    used: &std::path::Path,
+    other: &std::path::Path,
+    redact: bool,
+) -> Vec<String> {
+    let used = doctor_path_text(used, redact);
+    let other = doctor_path_text(other, redact);
+    vec![
+        format!(
+            "  ! two journals: {used} is in use and {other} also holds one; fcode never merges or deletes journals"
+        ),
+        format!(
+            "    to see the sessions of the other folder, end fcode and its daemon, set the environment variable FCODE_DATA_DIR to {other} and start fcode again"
+        ),
+    ]
+}
+
 pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
     let redact = args.iter().any(|arg| arg == "--redact");
     if let Some(unknown) = args.iter().find(|arg| !matches!(arg.as_str(), "--redact")) {
@@ -105,10 +139,7 @@ pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
             text.to_string()
         }
     };
-    let clean_path = |path: &std::path::Path| {
-        let normalized = fcode_protocol::normalize_display_path(&path.display().to_string());
-        clean(&normalized)
-    };
+    let clean_path = |path: &std::path::Path| doctor_path_text(path, redact);
     let mut failures = 0;
     println!("fcode doctor{}", if redact { " (redacted)" } else { "" });
     let data = data_dir();
@@ -129,22 +160,19 @@ pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
     }
     // Issue #114: when both the platform folder and the old default folder
     // hold a journal, fcode uses the platform folder and never merges them.
-    // Name both folders and give the command that opens the other one.
+    // Name both folders and state the manual steps; a printed command would
+    // break with spaces and `$`, and a running daemon keeps the other folder
+    // open, so none is printed.
     if let Some((used, other)) = fcode_protocol::paths::split_data_journals() {
-        let open = if cfg!(windows) {
-            format!(r#"$env:FCODE_DATA_DIR = "{}"; fcode"#, other.display())
-        } else {
-            format!("FCODE_DATA_DIR={} fcode", other.display())
-        };
-        println!(
-            "  ! two journals: {} is in use and {} also holds one; open the other with `{open}` (fcode never merges or deletes journals)",
-            clean_path(&used),
-            clean_path(&other)
-        );
+        for line in doctor_split_journal_lines(&used, &other, redact) {
+            println!("{line}");
+        }
     }
-    // Issue #114: plugins or skills left in the old ~/.config/fcode folder
-    // are not read and are never copied automatically; name the folder.
-    if let Some(legacy) = fcode_protocol::paths::unshared_plugins_dir() {
+    // Issue #114: plugins or skills left in an old profile-less config folder
+    // (the `~/.config/fcode` fallback, or `%APPDATA%\fcode` on Windows dev
+    // and rc runs) are not read and are never copied automatically; name
+    // each folder.
+    for legacy in fcode_protocol::paths::unshared_plugins_dirs() {
         println!(
             "  ! plugins or skills in {} are not read; the config folder is {}",
             clean_path(&legacy),
@@ -286,4 +314,45 @@ fn local_first_ready_route(backend: &ProviderBackend) -> Option<String> {
             .split_once('/')
             .is_some_and(|(name, _)| ready.iter().any(|id| id == name))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split_lines(redact: bool) -> String {
+        doctor_split_journal_lines(
+            std::path::Path::new("/home/user/.local/share/fcode"),
+            std::path::Path::new("/home/user/My Documents/fcode"),
+            redact,
+        )
+        .join("\n")
+    }
+
+    #[test]
+    fn doctor_split_journal_lines_name_both_folders_and_print_no_command() {
+        let text = split_lines(false);
+        assert!(text.contains("/home/user/.local/share/fcode"), "{text}");
+        assert!(text.contains("/home/user/My Documents/fcode"), "{text}");
+        assert!(text.contains("end fcode and its daemon"), "{text}");
+        assert!(
+            !text.contains("FCODE_DATA_DIR="),
+            "no shell command: {text}"
+        );
+        assert!(!text.contains('$'), "no shell syntax: {text}");
+    }
+
+    #[test]
+    fn doctor_split_journal_lines_with_redact_leave_no_home_path() {
+        let text = split_lines(true);
+        assert!(!text.contains("/home/user"), "home path leaked: {text}");
+        assert!(
+            text.contains("<USER>"),
+            "redaction placeholder missing: {text}"
+        );
+        assert!(
+            text.contains("FCODE_DATA_DIR"),
+            "the environment variable must still be named: {text}"
+        );
+    }
 }

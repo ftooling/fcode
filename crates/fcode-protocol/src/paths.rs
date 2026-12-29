@@ -169,14 +169,20 @@ pub fn split_data_journals_with(
     }
 }
 
-/// The old config folder `~/.config/fcode` (written before issue #114 without
-/// the profile suffix and without `XDG_CONFIG_HOME`) when it differs from the
-/// unified [`config_dir`] and still holds a `plugins` or `skills` folder.
-/// Nothing is copied automatically; `fcode doctor` names it. `None` when
+/// Old profile-less config folders that are no longer read, when they differ
+/// from the unified [`config_dir`] and still hold a `plugins` or `skills`
+/// folder (issue #114):
+///
+/// * `~/.config/fcode`, the pre-#114 fallback written without
+///   `XDG_CONFIG_HOME` and without the profile suffix;
+/// * on Windows, `%APPDATA%\fcode`, which every dev or rc profile read
+///   before #114 because the old extensions resolver had no profile suffix.
+///
+/// Nothing is copied automatically; `fcode doctor` names them. Empty when
 /// there is nothing to report.
 #[must_use]
-pub fn unshared_plugins_dir() -> Option<PathBuf> {
-    unshared_plugins_dir_with(
+pub fn unshared_plugins_dirs() -> Vec<PathBuf> {
+    unshared_plugins_dirs_with(
         &|key| std::env::var_os(key),
         cfg!(windows),
         active_profile(),
@@ -184,20 +190,32 @@ pub fn unshared_plugins_dir() -> Option<PathBuf> {
     )
 }
 
-/// Pure core of [`unshared_plugins_dir`], with an injected content probe.
+/// Pure core of [`unshared_plugins_dirs`], with an injected content probe.
 #[must_use]
-pub fn unshared_plugins_dir_with(
+pub fn unshared_plugins_dirs_with(
     get: &dyn Fn(&str) -> Option<OsString>,
     on_windows: bool,
     profile: Profile,
     has_plugins_or_skills: &dyn Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    let legacy = home_dir(get)?.join(".config").join("fcode");
-    if legacy != config_dir_with(get, on_windows, profile) && has_plugins_or_skills(&legacy) {
-        Some(legacy)
-    } else {
-        None
+) -> Vec<PathBuf> {
+    let current = config_dir_with(get, on_windows, profile);
+    let mut candidates = Vec::new();
+    if on_windows && let Some(appdata) = env_nonempty(get, "APPDATA") {
+        candidates.push(PathBuf::from(appdata).join("fcode"));
     }
+    if let Some(home) = home_dir(get) {
+        candidates.push(home.join(".config").join("fcode"));
+    }
+    let mut reported: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        if candidate != current
+            && !reported.contains(&candidate)
+            && has_plugins_or_skills(&candidate)
+        {
+            reported.push(candidate);
+        }
+    }
+    reported
 }
 
 /// The single config folder rule for every surface and platform. This is the
@@ -648,7 +666,7 @@ mod resolver_tests {
     }
 
     #[test]
-    fn unshared_plugins_dir_names_the_old_config_folder() {
+    fn unshared_plugins_dirs_names_the_old_config_folders() {
         let yes = |_: &Path| true;
         let no = |_: &Path| false;
         // XDG_CONFIG_HOME moved the folder: old plugins or skills are named.
@@ -657,28 +675,46 @@ mod resolver_tests {
             ("HOME", "/home/user"),
         ]);
         assert_eq!(
-            unshared_plugins_dir_with(&env, false, Profile::Stable, &yes),
-            Some(PathBuf::from("/home/user/.config/fcode"))
+            unshared_plugins_dirs_with(&env, false, Profile::Stable, &yes),
+            vec![PathBuf::from("/home/user/.config/fcode")]
         );
         // The old folder is the current folder: nothing to name.
-        assert_eq!(
-            unshared_plugins_dir_with(&fake_env(&HOME), false, Profile::Stable, &yes),
-            None
+        assert!(
+            unshared_plugins_dirs_with(&fake_env(&HOME), false, Profile::Stable, &yes).is_empty()
         );
         // Different folder but no plugins or skills inside: nothing to say.
-        assert_eq!(
-            unshared_plugins_dir_with(&env, false, Profile::Stable, &no),
-            None
-        );
+        assert!(unshared_plugins_dirs_with(&env, false, Profile::Stable, &no).is_empty());
         // A dev profile reads ~/.config/fcode-dev: stable plugins are named.
         assert_eq!(
-            unshared_plugins_dir_with(&fake_env(&HOME), false, Profile::Dev, &yes),
-            Some(PathBuf::from("/home/user/.config/fcode"))
+            unshared_plugins_dirs_with(&fake_env(&HOME), false, Profile::Dev, &yes),
+            vec![PathBuf::from("/home/user/.config/fcode")]
         );
-        // No home directory known: nothing to report.
+        // Windows: before #114 the extensions folder had no profile suffix,
+        // so a dev or rc run read %APPDATA%\fcode. With the suffix that
+        // folder is no longer read, so a dev run names it (and the
+        // home-relative fallback) while plugins or skills sit inside.
+        let windows_env = fake_env(&[
+            ("APPDATA", "C:/Users/user/AppData/Roaming"),
+            ("USERPROFILE", "C:/Users/user"),
+        ]);
         assert_eq!(
-            unshared_plugins_dir_with(&fake_env(&[]), false, Profile::Stable, &yes),
-            None
+            unshared_plugins_dirs_with(&windows_env, true, Profile::Dev, &yes),
+            vec![
+                PathBuf::from("C:/Users/user/AppData/Roaming/fcode"),
+                PathBuf::from("C:/Users/user/.config/fcode"),
+            ]
+        );
+        // The stable profile still reads %APPDATA%\fcode: only the
+        // home-relative folder can be named there.
+        assert_eq!(
+            unshared_plugins_dirs_with(&windows_env, true, Profile::Stable, &yes),
+            vec![PathBuf::from("C:/Users/user/.config/fcode")]
+        );
+        // Windows dev with empty content everywhere: nothing to say.
+        assert!(unshared_plugins_dirs_with(&windows_env, true, Profile::Dev, &no).is_empty());
+        // No home directory and no APPDATA: nothing to report.
+        assert!(
+            unshared_plugins_dirs_with(&fake_env(&[]), false, Profile::Stable, &yes).is_empty()
         );
     }
 

@@ -164,8 +164,9 @@ MCP server. fcode never moves your data: if the previous default folder
 `~/.local/share/fcode` still holds the journal and the rule above points
 elsewhere, fcode keeps using the old folder. When both folders hold a
 journal, the platform folder is used, nothing is merged or deleted, and
-`fcode doctor` names both folders and shows the command that opens the other
-one.
+`fcode doctor` names both folders and explains how to open the other one:
+end fcode and its daemon, set `FCODE_DATA_DIR` to the other folder, and
+start fcode again.
 
 Environment overrides:
 
