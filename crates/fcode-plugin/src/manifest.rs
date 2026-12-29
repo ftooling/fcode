@@ -854,6 +854,54 @@ pub fn parse_manifest(text: &str) -> Result<PluginManifest, PluginError> {
     Ok(manifest)
 }
 
+/// Reads and bounds-checks a plugin manifest from disk.
+///
+/// Both the CLI discovery path and the daemon manifest loader call this
+/// helper, so a symlink, special file, oversized manifest or non-UTF-8 file is
+/// rejected before the content is loaded.
+///
+/// # Errors
+///
+/// Returns [`PluginError::Manifest`] when the path is not a regular file,
+/// exceeds [`MAX_MANIFEST_BYTES`], or is not UTF-8; returns
+/// [`PluginError::Io`] for filesystem errors.
+pub fn read_plugin_manifest(path: &Path) -> Result<String, PluginError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(PluginError::Io)?;
+    if !metadata.file_type().is_file() {
+        return Err(PluginError::Manifest(
+            "manifest is not a regular file".to_string(),
+        ));
+    }
+    if metadata.len() > MAX_MANIFEST_BYTES {
+        return Err(PluginError::Manifest(
+            "manifest exceeds MAX_MANIFEST_BYTES".to_string(),
+        ));
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(PluginError::Io)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).map_err(PluginError::Io)?;
+    let mut bytes = Vec::new();
+    use std::io::Read as _;
+    file.take(MAX_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(PluginError::Io)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(PluginError::Manifest(
+            "manifest exceeds MAX_MANIFEST_BYTES".to_string(),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| PluginError::Manifest("manifest is not valid UTF-8".to_string()))
+}
+
 /// Validates files referenced by a manifest against its plugin directory.
 ///
 /// # Errors

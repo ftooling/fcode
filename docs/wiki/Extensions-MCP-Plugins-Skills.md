@@ -91,10 +91,19 @@ runtime; they are registered in `~/.config/fcode/middlewares.toml`.
 | workspace | `<workspace>/.fcode/plugins/<name>/fcode-plugin.toml` |
 | user | `~/.config/fcode/plugins/<name>/fcode-plugin.toml` |
 
-Validation is strict: the manifest is capped at 256 KiB, `name` must match
-`[a-z0-9_-]` and fit in 1..=48 bytes, capabilities must be one of `process`,
-`files`, `network`, command names must match `[a-z0-9-]`, and executables must
-be bare program names: a path separator or `..` is rejected.
+Validation is strict and shared: one `fcode-plugin` reader validates every
+manifest for the CLI and the daemon. The manifest is capped at 256 KiB,
+`name`, `version` and `description` are required, `name`
+must match `[a-z0-9_-]` and fit in 1..=48 bytes, capabilities must be one of
+`process`, `files`, `network`, `tools.register`, `commands.register`,
+`middleware.tool`, `ui.settings`, `ui.panels`, `vertical.mode`,
+`automation.trigger` or `mcp.bridge`, command names must match `[a-zA-Z0-9_-]`,
+and executables must be bare program names: a path separator or `..` is
+rejected. Files a manifest references (`vertical.system_prompt_file`: must
+exist, stay inside the plugin directory, not be a symlink, fit the size cap
+and be UTF-8) are validated by the same shared function in both surfaces. A
+manifest that fails validation is listed by `fcode plugins list`
+with its path and reason and can never be enabled.
 
 ```bash
 fcode plugins list                # name, scope, enabled flag, version, description
@@ -108,8 +117,20 @@ fcode plugins install https://github.com/example/fcode-plugin \
 ```
 
 Enabled state lives in `~/.config/fcode/plugins-enabled.json` (third-party
-plugins) and `plugins.json` (built-ins). A plugin that is discovered but not
-enabled is listed as `off`. The empty-state hint is
+plugins) and `plugins.json` (built-ins). `fcode plugins list` reads enabled
+state from the running daemon when one is reachable at the same daemon URL
+that `enable` and `disable` use, and otherwise reads the file. A user plugin
+that is discovered but not enabled is listed as `off` and never runs until you
+enable it with `fcode plugins enable <name>`. A plugin name in that file
+enables the **user** plugin of that name only.
+
+Workspace plugins under `<workspace>/.fcode/plugins/` are listed but not
+started yet. `fcode plugins list` and `GET /api/v1/extensions` show such a
+plugin as `off` with the reason `workspace plugins are not started yet; install it for the user`;
+enabling one is refused with that reason and writes
+no state, and `fcode plugins install --workspace` prints that same reason. A
+workspace plugin never replaces a user plugin of the same name. The
+empty-state hint is
 `no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml`.
 
 ### Examples
