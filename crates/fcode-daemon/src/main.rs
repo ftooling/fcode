@@ -300,40 +300,40 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
     Ok(())
 }
 
-fn sandbox_exec(args: Vec<String>) -> std::process::ExitCode {
+fn sandbox_exec(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
+    // Argument collection stays in OsString end to end: managed worktree
+    // calls pass repository paths through the helper verbatim, and those
+    // bytes are only guaranteed to be valid on the host filesystem, not
+    // UTF-8 (a Latin-1 file name is legal on Linux).
     let mut args = args.into_iter();
     let mut workspace = None;
     let mut extra_writable = Vec::new();
     let mut allow_network = true;
     let mut program = None;
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--" => {
-                program = args.next();
-                break;
-            }
-            "--no-network" => allow_network = false,
-            "--rw" => {
-                let Some(path) = args.next() else {
-                    eprintln!("fcode-daemon sandbox-exec: --rw requires a path");
-                    return std::process::ExitCode::from(126);
-                };
-                extra_writable.push(std::path::PathBuf::from(path));
-            }
-            other if other.starts_with("--rw=") => {
-                extra_writable.push(std::path::PathBuf::from(&other["--rw=".len()..]));
-            }
-            other if other.starts_with("--") => {
-                eprintln!("fcode-daemon sandbox-exec: unknown option `{other}`");
+        let text = arg.to_string_lossy().into_owned();
+        if arg == "--" {
+            program = args.next();
+            break;
+        } else if arg == "--no-network" {
+            allow_network = false;
+        } else if arg == "--rw" {
+            let Some(path) = args.next() else {
+                eprintln!("fcode-daemon sandbox-exec: --rw requires a path");
+                return std::process::ExitCode::from(126);
+            };
+            extra_writable.push(std::path::PathBuf::from(path));
+        } else if let Some(rest) = text.strip_prefix("--rw=") {
+            extra_writable.push(std::path::PathBuf::from(rest));
+        } else if text.starts_with("--") {
+            eprintln!("fcode-daemon sandbox-exec: unknown option `{text}`");
+            return std::process::ExitCode::from(126);
+        } else {
+            if workspace.is_some() {
+                eprintln!("fcode-daemon sandbox-exec: expected `--` before the program");
                 return std::process::ExitCode::from(126);
             }
-            other => {
-                if workspace.is_some() {
-                    eprintln!("fcode-daemon sandbox-exec: expected `--` before the program");
-                    return std::process::ExitCode::from(126);
-                }
-                workspace = Some(other.to_string());
-            }
+            workspace = Some(arg);
         }
     }
     let Some(workspace) = workspace else {
@@ -344,7 +344,7 @@ fn sandbox_exec(args: Vec<String>) -> std::process::ExitCode {
         eprintln!("fcode-daemon sandbox-exec: program is required");
         return std::process::ExitCode::from(126);
     };
-    let program_args: Vec<String> = args.collect();
+    let program_args: Vec<std::ffi::OsString> = args.collect();
     let mut policy = fcode_tools::SandboxPolicy::workspace(&workspace);
     policy.extra_writable = extra_writable;
     policy.allow_network = allow_network;
@@ -370,6 +370,13 @@ fn sandbox_exec(args: Vec<String>) -> std::process::ExitCode {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::process::CommandExt;
+        // APFS stores names as valid UTF-8, so the lossy conversion is exact
+        // on this platform.
+        let program = program.to_string_lossy().into_owned();
+        let program_args: Vec<String> = program_args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
         let mut command =
             match fcode_tools::sandbox::seatbelt_command(&policy, &program, &program_args) {
                 Ok(command) => command,
@@ -395,6 +402,13 @@ fn sandbox_exec(args: Vec<String>) -> std::process::ExitCode {
                 return std::process::ExitCode::from(126);
             }
         };
+        // Windows argv is UTF-16; the OS already round-trips every path the
+        // managed calls pass, so the lossy conversion cannot mangle them here.
+        let program = program.to_string_lossy().into_owned();
+        let program_args: Vec<String> = program_args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
         match fcode_tools::sandbox::run_windows_sandboxed(
             &policy,
             &program,
@@ -422,8 +436,8 @@ fn sandbox_exec(args: Vec<String>) -> std::process::ExitCode {
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    let raw = std::env::args().skip(1).collect::<Vec<_>>();
-    if raw.first().map(String::as_str) == Some("sandbox-exec") {
+    let raw = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if raw.first().is_some_and(|arg| arg == "sandbox-exec") {
         return sandbox_exec(raw.into_iter().skip(1).collect());
     }
     let options = match parse_args() {
