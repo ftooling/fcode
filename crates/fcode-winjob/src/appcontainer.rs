@@ -683,18 +683,47 @@ mod imp {
     unsafe fn ace_grants_to(ace: *const std::ffi::c_void, sid: PSID) -> bool {
         // SAFETY: the caller guarantees a complete ACE header.
         let header = unsafe { &*(ace.cast::<ACE_HEADER>()) };
-        // An ACCESS_ALLOWED_ACE is header (4) + mask (4) + SID (at least 8
-        // bytes); a shorter ACE cannot embed the SID the check needs.
-        if usize::from(header.AceSize) < 16 {
-            return false;
+        header.AceType == ACCESS_ALLOWED_ACE_TYPE
+            // SAFETY: both pointers reference valid SID values when the
+            // trustee lookup accepts the entry.
+            && (unsafe { plain_ace_trustee(ace) }).is_some_and(|embedded| unsafe {
+                EqualSid(embedded.cast::<std::ffi::c_void>(), sid) != 0
+            })
+    }
+
+    /// The trustee SID of a plain allow or deny ACE, bounded by the ACE's
+    /// own recorded `AceSize`, or `None` when the entry cannot be read as
+    /// one. `EqualSid` reads as many bytes as the embedded SID's header
+    /// claims, so an entry whose declared SID exceeds its `AceSize` - or
+    /// an object ACE, whose bytes after the mask are flags and GUIDs and
+    /// only then possibly a SID - would send the comparison past the
+    /// entry and let garbage decide a trust question. Callers treat
+    /// `None` as "not interpretable" and fail closed.
+    ///
+    /// # Safety
+    ///
+    /// `ace` points at a complete ACE (at least its own recorded `AceSize`
+    /// bytes inside a live ACL).
+    unsafe fn plain_ace_trustee(ace: *const std::ffi::c_void) -> Option<PSID> {
+        // SAFETY: the caller guarantees a complete ACE header.
+        let header = unsafe { &*(ace.cast::<ACE_HEADER>()) };
+        if header.AceType != ACCESS_ALLOWED_ACE_TYPE && header.AceType != ACCESS_DENIED_ACE_TYPE {
+            return None;
         }
-        // SAFETY: the size check bounds the embedded-SID read to this ACE.
-        let embedded = unsafe { (ace as *mut u8).add(8) };
-        // SAFETY: both pointers reference valid SID values.
-        unsafe {
-            header.AceType == ACCESS_ALLOWED_ACE_TYPE
-                && EqualSid(embedded.cast::<std::ffi::c_void>(), sid) != 0
+        // header (4) + mask (4) + the two readable bytes of a SID header.
+        let size = usize::from(header.AceSize);
+        if size < 16 {
+            return None;
         }
+        // SAFETY: the size check bounds the SID header to this ACE.
+        let embedded: PSID = unsafe { (ace as *mut u8).add(8).cast() };
+        // SAFETY: GetLengthSid reads only that SID header; a structurally
+        // invalid one yields 0 rather than a length.
+        let declared = usize::try_from(unsafe { GetLengthSid(embedded) }).ok()?;
+        if declared < 8 || declared > size.checked_sub(8)? {
+            return None;
+        }
+        Some(embedded)
     }
 
     /// Whether the stored DACL already lets `sid`, or one of the two group
@@ -773,14 +802,12 @@ mod imp {
                 }
                 // SAFETY: GetAce returned a pointer to a complete ACE.
                 let header = unsafe { &*(ace.cast::<ACE_HEADER>()) };
-                if usize::from(header.AceSize) < 16 {
-                    // An allow or deny ACE shorter than header+mask+minimal
-                    // SID cannot be evaluated; treat the DACL as unknown.
+                let Some(embedded) = (unsafe { plain_ace_trustee(ace) }) else {
+                    // Not a readable plain allow/deny entry (object ACE,
+                    // truncated SID, inconsistent size): treat the DACL as
+                    // unknown rather than guess what it does not grant.
                     return false;
-                }
-                // SAFETY: the embedded SID starts at the fixed offset used
-                // by `ace_grants_to`, bounded by the size check above.
-                let embedded = unsafe { (ace as *mut u8).add(8) };
+                };
                 let matches = [sid]
                     .into_iter()
                     .chain(groups.iter().copied())
@@ -2821,6 +2848,63 @@ mod imp {
             assert!(
                 !predicate_inherit(&split_scopes, sid.0, read_execute, inherit_children),
                 "a bit that is granted in only one scope must not satisfy both"
+            );
+        }
+
+        fn lie_about_ace_size(ace: &mut [u8]) {
+            // Shrink the recorded AceSize below the embedded SID's real
+            // length: the bytes stay in the buffer (the ACL header still
+            // covers them), but any read driven by the ACE's own claim
+            // runs past what the entry is allowed to describe.
+            assert!(ace.len() > 16, "need a SID longer than the lie");
+            ace[2..4].copy_from_slice(&16u16.to_le_bytes());
+        }
+
+        #[test]
+        fn trustee_lookups_never_trust_a_sid_claimed_past_the_ace_size() {
+            // EqualSid reads as many bytes as the SID's own header claims.
+            // Without bounding that claim by the ACE's recorded AceSize,
+            // an inconsistent or object-shaped entry sends the comparison
+            // past the ACL buffer, and the entry can even match a trustee
+            // its bytes never actually grant.
+            let sid = create_or_derive_profile("fcode-dacl-bounds-test").expect("sid");
+            let read_execute = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+
+            let mut lying = make_ace(ACCESS_ALLOWED_ACE_TYPE, read_execute, sid.0);
+            lie_about_ace_size(&mut lying);
+            let acl = build_acl(&[lying]);
+            assert!(
+                !predicate(&acl, sid.0, read_execute),
+                "an entry whose declared SID exceeds its AceSize must not count"
+            );
+            // SAFETY: `sid.0` is valid and `acl` holds a complete ACL.
+            let backing = aligned_acl(&acl);
+            // SAFETY: the first ACE starts after the ACL header.
+            let first_ace = unsafe { backing.as_ptr().cast::<u8>().add(8) };
+            assert!(
+                !unsafe { ace_grants_to(first_ace.cast(), sid.0) },
+                "revocation must not act on an entry whose SID exceeds its AceSize"
+            );
+
+            // Object ACEs carry GUIDs before any SID, so neither question
+            // may read a trustee out of them at all.
+            let mut object = make_ace(5, read_execute, sid.0); // ACCESS_ALLOWED_OBJECT_ACE_TYPE
+            object.splice(8..8, std::iter::repeat_n(0xAB, 32)); // flags + GUID area
+            let object_acl = build_acl(&[
+                object,
+                make_ace(ACCESS_ALLOWED_ACE_TYPE, read_execute, sid.0),
+            ]);
+            assert!(
+                !predicate(&object_acl, sid.0, read_execute),
+                "an entry that cannot be interpreted must withhold the skip everywhere"
+            );
+            // SAFETY: `object_acl`'s backing lives below and the first ACE
+            // follows the header.
+            let object_backing = aligned_acl(&object_acl);
+            let object_ace = unsafe { object_backing.as_ptr().cast::<u8>().add(8) };
+            assert!(
+                !unsafe { ace_grants_to(object_ace.cast(), sid.0) },
+                "an object entry must not be read as a plain grant for revocation either"
             );
         }
 
