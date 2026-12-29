@@ -44,6 +44,16 @@ fn home_dir(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The resolver's home folder for this process: `HOME`, then `USERPROFILE`,
+/// exactly the value [`data_dir`] and [`config_dir`] build their folders
+/// from. Surfaces that must hide the account name in display text use this
+/// one accessor instead of inventing another home rule (review thread on
+/// issue #114: `fcode doctor --redact`).
+#[must_use]
+pub fn home_dir_env() -> Option<PathBuf> {
+    home_dir(&|key| std::env::var_os(key))
+}
+
 /// The single data folder rule for every surface and platform:
 ///
 /// 1. `FCODE_DATA_DIR`, when set to a non-empty value.
@@ -189,12 +199,43 @@ pub fn split_data_journals_with(
 /// there is nothing to report.
 #[must_use]
 pub fn unshared_plugins_dirs() -> Vec<PathBuf> {
+    let get = |key: &str| std::env::var_os(key);
+    let on_windows = cfg!(windows);
+    let profile = active_profile();
     unshared_plugins_dirs_with(
-        &|key| std::env::var_os(key),
-        cfg!(windows),
-        active_profile(),
-        &|dir| dir.join("plugins").exists() || dir.join("skills").exists(),
+        &get,
+        on_windows,
+        profile,
+        &plugins_or_skills_probe(&get, on_windows, profile),
     )
+}
+
+/// Production content probe for [`unshared_plugins_dirs`] (review thread on
+/// issue #114): a candidate folder that is the current config folder after
+/// canonicalization — e.g. `~/.config/fcode` symlinked to that folder —
+/// holds plugins and skills that *are* read, so it is not a candidate. The
+/// pure core keeps its filesystem-free lexical comparison.
+pub fn plugins_or_skills_probe(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    on_windows: bool,
+    profile: Profile,
+) -> impl Fn(&Path) -> bool + use<> {
+    let current = config_dir_with(get, on_windows, profile);
+    move |candidate| {
+        !same_physical_folder(candidate, &current)
+            && (candidate.join("plugins").exists() || candidate.join("skills").exists())
+    }
+}
+
+/// True when both paths name the same folder: their canonical forms are
+/// equal when both can be computed (a symlink then resolves to the folder it
+/// points at), falling back to lexical equality while either path is missing
+/// or cannot be canonicalized.
+fn same_physical_folder(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
 }
 
 /// Pure core of [`unshared_plugins_dirs`], with an injected content probe.

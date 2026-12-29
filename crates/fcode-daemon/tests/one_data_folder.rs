@@ -174,3 +174,41 @@ fn every_surface_agrees_with_the_shared_resolver() {
         fcode_protocol::paths::config_dir()
     );
 }
+
+/// The production probe names a legacy config folder by its physical
+/// location: `~/.config/fcode` symlinked onto the current config folder is
+/// that folder, so its plugins and skills are read and nothing is reported,
+/// while a genuinely different folder holding plugins is still named
+/// (issue #114 review thread).
+#[cfg(unix)]
+#[test]
+fn the_production_probe_follows_symlinks_before_naming_a_folder() {
+    use fcode_protocol::paths::plugins_or_skills_probe;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let home = root.path().join("home");
+    let xdg_config = root.path().join("xdg-config");
+    let current = xdg_config.join("fcode");
+    std::fs::create_dir_all(current.join("plugins")).expect("create plugins");
+    std::fs::create_dir_all(home.join(".config")).expect("create .config");
+    let old = home.join(".config").join("fcode");
+    std::os::unix::fs::symlink(&current, &old).expect("symlink");
+    let env = fake_env(&[
+        ("HOME", home.as_path()),
+        ("XDG_CONFIG_HOME", xdg_config.as_path()),
+    ]);
+    let probe = plugins_or_skills_probe(&env, false, Profile::Stable);
+    assert!(
+        unshared_plugins_dirs_with(&env, false, Profile::Stable, &probe).is_empty(),
+        "a symlink onto the current config folder must not be reported"
+    );
+
+    // The probe must not hide a genuinely unshared folder: a real folder of
+    // the same name with skills inside is named again.
+    std::fs::remove_file(&old).expect("remove symlink");
+    std::fs::create_dir_all(old.join("skills")).expect("create skills");
+    assert_eq!(
+        unshared_plugins_dirs_with(&env, false, Profile::Stable, &probe),
+        vec![old]
+    );
+}

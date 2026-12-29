@@ -115,6 +115,15 @@ fn validate_http_bind(addr: &str, allow_remote: bool, token: Option<&str>) -> Re
     Ok(())
 }
 
+/// True when `db` is the journal file of `folder`, the path the CLI launcher
+/// of `ensure_daemon` passes when it starts the daemon on the resolver's
+/// data folder. Another `--db` selects a journal in neither default folder
+/// (issue #114 review thread: the split-journal notice may not name a folder
+/// this daemon does not open).
+fn opens_journal_of(db: &std::path::Path, folder: &std::path::Path) -> bool {
+    db == folder.join(fcode_protocol::paths::JOURNAL_FILE)
+}
+
 async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let allow_remote = std::env::var("FCODE_ALLOW_REMOTE_API").is_ok_and(|value| value == "1");
     let api_token = std::env::var("FCODE_API_TOKEN").ok();
@@ -124,8 +133,13 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
     // used and journals are never moved or merged; note this once on stderr
     // like the other start messages (the daemon binary installs no log
     // subscriber, so tracing would go nowhere) and let `fcode doctor` name
-    // both folders.
-    if let Some((used, other)) = fcode_protocol::paths::split_data_journals() {
+    // both folders. The notice names the platform folder as in use, so it is
+    // printed only when this daemon opens that folder's journal: with
+    // another `--db` the daemon opens a journal in neither folder and must
+    // not claim either is active (review thread on #114).
+    if let Some((used, other)) = fcode_protocol::paths::split_data_journals()
+        && opens_journal_of(&options.db, &used)
+    {
         eprintln!(
             "fcode-daemon: two data journals: using {}, {} also holds one and is never merged (see `fcode doctor`)",
             used.display(),
@@ -473,6 +487,28 @@ async fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_split_journal_notice_only_names_the_journal_this_daemon_opens() {
+        let folder = std::path::Path::new("/home/user/.local/share/fcode");
+        // The launcher's `--db <data>/fcode.sqlite3`: the notice may speak.
+        assert!(opens_journal_of(
+            &folder.join(fcode_protocol::paths::JOURNAL_FILE),
+            folder
+        ));
+        // An explicit other `--db`: the daemon opens neither default
+        // folder's journal and must not claim either is in use.
+        assert!(!opens_journal_of(
+            std::path::Path::new("/srv/chosen/custom.sqlite3"),
+            folder
+        ));
+        // The bare default and a different file name open nothing here.
+        assert!(!opens_journal_of(
+            std::path::Path::new("fcode.sqlite3"),
+            folder
+        ));
+        assert!(!opens_journal_of(&folder.join("telemetry.sqlite3"), folder));
+    }
 
     #[test]
     fn non_loopback_bind_requires_explicit_opt_in_and_token() {
