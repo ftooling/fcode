@@ -15,10 +15,11 @@
 //! A second daemon on the same port must exit without replacing that pid.
 //!
 //! Isolation: the test runs the CLI with its own temporary data and config
-//! directories, its own profile and a free ephemeral port, and stops only
+//! directories, its own profile, a free ephemeral port and its own IPC
+//! socket or Windows named pipe through `FCODE_IPC_SOCKET`, and stops only
 //! the daemon it started, by the pid recorded in that temporary data
-//! directory. It never contacts a daemon on a profile or port a real user
-//! could be running.
+//! directory. It never contacts a daemon on a profile, pipe or port a real
+//! user could be running.
 
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -162,13 +163,33 @@ fn command_starting_the_daemon_leaves_no_writer_on_its_piped_output() {
     let port = listener.local_addr().expect("free port number").port();
     drop(listener);
 
+    let ipc_dir = data.join("ipc");
+    let first_socket = if cfg!(windows) {
+        PathBuf::from(format!(
+            r"\\.\pipe\fcode-daemon-test-{}-{port}-first",
+            std::process::id()
+        ))
+    } else {
+        ipc_dir.join("first.sock")
+    };
+    let second_socket = if cfg!(windows) {
+        PathBuf::from(format!(
+            r"\\.\pipe\fcode-daemon-test-{}-{port}-second",
+            std::process::id()
+        ))
+    } else {
+        ipc_dir.join("second.sock")
+    };
+
     let mut child = Command::new(cli_binary())
         .arg("doctor")
-        // Own profile, data dir, config dir and ephemeral port: a daemon a
-        // real user runs on another profile or port is never contacted.
+        // Own profile, data dir, config dir, IPC sock/pipe and ephemeral
+        // port: a daemon a real user runs on another profile, pipe or port
+        // is never contacted.
         .env("FCODE_PROFILE", "rc")
         .env("FCODE_DATA_DIR", &data)
         .env("FCODE_CONFIG_DIR", &config)
+        .env("FCODE_IPC_SOCKET", &first_socket)
         .env("FCODE_HTTP_PORT", port.to_string())
         .env("FCODE_DAEMON_URL", format!("http://127.0.0.1:{port}"))
         // Non-null stdin so an inherited stdin would differ from /dev/null.
@@ -294,19 +315,11 @@ fn command_starting_the_daemon_leaves_no_writer_on_its_piped_output() {
         .env("FCODE_PROFILE", "rc")
         .env("FCODE_DATA_DIR", &data)
         .env("FCODE_CONFIG_DIR", &config)
+        .env("FCODE_IPC_SOCKET", &second_socket)
         .env("FCODE_HTTP_PORT", port.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    second
-        .arg("--socket")
-        .arg(data.join("ipc").join("second.sock"));
-    #[cfg(windows)]
-    second.arg("--socket").arg(format!(
-        r"\\.\pipe\fcode-daemon-test-{}-{port}",
-        std::process::id()
-    ));
     let mut second = second
         .spawn()
         .expect("spawn a second fcode-daemon on the same port");

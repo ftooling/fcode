@@ -145,6 +145,7 @@ Environment overrides:
 |---|---|
 | `FCODE_DATA_DIR` | journal and runtime data directory |
 | `FCODE_CONFIG_DIR` | config directory (`providers.toml`, skills, plugins) |
+| `FCODE_IPC_SOCKET` | override the daemon IPC socket or Windows named-pipe path |
 | `FCODE_DAEMON_URL` | daemon base URL used by TUI and CLI clients |
 | `FCODE_MODEL` | default `provider/model` route |
 | `FCODE_PROVIDERS_FILE` | alternative path to `providers.toml` |

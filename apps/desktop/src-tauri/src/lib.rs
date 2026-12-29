@@ -2365,7 +2365,20 @@ async fn shutdown_daemon_for_update() {
             // Pass the database path in the environment so PowerShell quoting
             // can never alter or break the script.
             let script = format!(
-                "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction SilentlyContinue;                  if ($p -and $p.Name -eq 'fcode-daemon.exe' -and $p.CommandLine -and $p.CommandLine.IndexOf('--db', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $p.CommandLine.IndexOf($env:FCODE_SHUTDOWN_DB, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {{ Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue }}"
+                r#"$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction SilentlyContinue
+if ($p -and $p.Name -eq 'fcode-daemon.exe' -and $p.CommandLine) {{
+  $m = [regex]::Match($p.CommandLine, '(?:^|\s)--db(?:\s+|=)(?:"([^"]+)"|''([^'']+)''|(\S+))', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+  if ($m.Success) {{
+    $raw = $m.Groups[1].Value + $m.Groups[2].Value + $m.Groups[3].Value
+    try {{
+      $actual = [System.IO.Path]::GetFullPath($raw)
+      $want = [System.IO.Path]::GetFullPath($env:FCODE_SHUTDOWN_DB)
+      if ([string]::Equals($actual, $want, [System.StringComparison]::OrdinalIgnoreCase)) {{
+        Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue
+      }}
+    }} catch {{ }}
+  }}
+}}"#
             );
             let _ = std::process::Command::new(windows_powershell_exe())
                 .env("FCODE_SHUTDOWN_DB", data.join("fcode.sqlite3"))
