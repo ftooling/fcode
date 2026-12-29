@@ -68,10 +68,13 @@ pub fn run(_request: SandboxRequest<'_>) -> io::Result<i32> {
 /// `BUILTIN\Administrators` group also counts for an administrator caller:
 /// elevated sessions create files owned by that group, and git treats them
 /// as the caller's own (compat/mingw.c), so the same answer is given here.
-/// When ownership cannot be read at all the answer is `Ok(true)`, matching
-/// git's behaviour of skipping the ownership check rather than inventing a
-/// denial. Outside Windows the comparison is made by the caller from the
-/// file's uid, so this accepts.
+/// When ownership cannot be read, or the descriptor carries no valid
+/// owner, the answer is `Ok(false)`: git reports "failed to get owner",
+/// confines its comparison to a valid owner SID, and leaves the verdict at
+/// "not owned" - the same git invocation would refuse the directory, so
+/// accepting here would only diverge from the operator's own git. Outside
+/// Windows the comparison is made by the caller from the file's uid, and a
+/// metadata failure fails the comparison there.
 ///
 /// # Errors
 ///
@@ -154,7 +157,7 @@ mod imp {
     use windows_sys::Win32::Security::{
         ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CheckTokenMembership,
         DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid,
-        GetSecurityDescriptorControl, GetTokenInformation, IsWellKnownSid,
+        GetSecurityDescriptorControl, GetTokenInformation, IsValidSid, IsWellKnownSid,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
         PSID, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_CAPABILITIES,
         SECURITY_DESCRIPTOR_CONTROL, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
@@ -1376,12 +1379,20 @@ mod imp {
             )
         };
         if error != 0 {
-            // No ownership information (filesystem without owner semantics,
-            // or no read-control access): git skips its ownership check in
-            // exactly this situation, so accept here as well.
-            return Ok(true);
+            // Ownership cannot be read (missing descriptor access, a
+            // filesystem without owner semantics, a vanished path): git
+            // reports the failure and keeps its verdict at "not owned",
+            // and so does this probe - failing closed is also the answer
+            // that agrees with the same git invocation on the same path.
+            return Ok(false);
         }
         let result = (|| -> io::Result<bool> {
+            if owner.is_null() || unsafe { IsValidSid(owner) } == 0 {
+                // git compares only inside `sid && IsValidSid(sid)`; an
+                // absent or malformed owner is outside that comparison,
+                // which leaves it not owned.
+                return Ok(false);
+            }
             let mut token: HANDLE = std::ptr::null_mut();
             // SAFETY: pseudo-handle; valid out pointer.
             if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -2825,6 +2836,25 @@ mod imp {
             assert!(
                 path_owner_is_current_user(dir.path()).expect("probe"),
                 "a directory owned by the Administrators group must be accepted for an administrator"
+            );
+        }
+
+        #[test]
+        fn a_path_whose_owner_cannot_be_read_is_not_accepted() {
+            // git reports "failed to get owner" and leaves the verdict at
+            // "not owned" (compat/mingw.c, is_path_owned_by_current_sid),
+            // and a descriptor without a valid owner falls outside the
+            // `sid && IsValidSid(sid)` branch it trusts. A path whose
+            // ownership cannot be read is therefore not trusted here
+            // either: the same git invocation would refuse it, so
+            // accepting would only diverge from the operator's own git.
+            // A missing path fails GetNamedSecurityInfoW for the same
+            // reason any unreadable descriptor does.
+            let missing = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("definitely-not-here-fcode-owner-probe");
+            assert!(
+                !path_owner_is_current_user(&missing).expect("the probe must answer, not fail"),
+                "ownership that cannot be read must not be accepted"
             );
         }
 
