@@ -28,6 +28,7 @@ use tokio::io::AsyncReadExt;
 use crate::active_repo::ActiveRepoRegistry;
 use crate::checkpoints::CheckpointStore;
 use crate::environments::{self, DEFAULT_ENVIRONMENT_ID, EnvironmentRegistry};
+use crate::lsp::LspManager;
 use crate::mcp_session::McpSessionRegistry;
 use crate::permission::{PermissionMode, PermissionRegistry};
 use crate::read_only::ReadOnlyRegistry;
@@ -50,6 +51,7 @@ pub struct WorkspaceDispatcher {
     mcp: Option<Arc<McpSessionRegistry>>,
     workspace_locks: Option<Arc<WorkspaceLockRegistry>>,
     active_repos: Option<Arc<ActiveRepoRegistry>>,
+    lsp: Option<Arc<LspManager>>,
 }
 
 impl Default for WorkspaceDispatcher {
@@ -80,6 +82,7 @@ impl WorkspaceDispatcher {
             mcp: None,
             workspace_locks: None,
             active_repos: None,
+            lsp: LspManager::from_env().map(Arc::new),
         }
     }
 
@@ -116,6 +119,13 @@ impl WorkspaceDispatcher {
     #[must_use]
     pub fn with_active_repos(mut self, repos: Arc<ActiveRepoRegistry>) -> Self {
         self.active_repos = Some(repos);
+        self
+    }
+
+    /// Attach an optional LSP manager for post-edit diagnostics.
+    #[must_use]
+    pub fn with_lsp(mut self, lsp: Arc<LspManager>) -> Self {
+        self.lsp = Some(lsp);
         self
     }
 
@@ -1039,6 +1049,62 @@ impl WorkspaceDispatcher {
         )
     }
 
+    fn authorize_shell_command(
+        &self,
+        policy: &Policy,
+        program: &str,
+        args: &[String],
+        approved: bool,
+        mode: Option<&str>,
+        is_remote: bool,
+    ) -> Result<(), CoreError> {
+        if !self.allow_shell {
+            return Err(policy_denial_with_approval(
+                "run_command",
+                Some(program),
+                mode,
+                "shell execution is disabled by FCODE_DENY_SHELL",
+                !is_remote,
+            ));
+        }
+        // Human approval may only admit the Python interpreter exception in
+        // ask mode on the local OS-sandboxed executor. Remote WSL/SSH sessions
+        // use remote_command without that sandbox, so deny the exception there.
+        let approved = approved && mode == Some("ask") && !is_remote;
+        let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
+        policy
+            .authorize_command_with_approval(program, &borrowed, approved)
+            .map_err(|error| {
+                tools_error_for_with_approval(error, "run_command", Some(program), mode, !is_remote)
+            })
+    }
+
+    /// Language servers run through the same shell authorization as
+    /// `run_command`, but only when the session may run shell commands without
+    /// an interactive approval question. Approval is never requested for LSP.
+    fn authorize_lsp_command(
+        &self,
+        policy: &Policy,
+        program: &str,
+        args: &[String],
+        mode: Option<PermissionMode>,
+    ) -> bool {
+        if let Some(mode) = mode
+            && !mode.allows_shell_without_approval()
+        {
+            return false;
+        }
+        self.authorize_shell_command(
+            policy,
+            lsp_program_name(program),
+            args,
+            false,
+            mode.map(PermissionMode::as_str),
+            false,
+        )
+        .is_ok()
+    }
+
     async fn run_command(
         &self,
         policy: &Policy,
@@ -1058,31 +1124,7 @@ impl WorkspaceDispatcher {
         }
         let args: Args = parse(arguments)?;
         let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
-        if !self.allow_shell {
-            return Err(policy_denial_with_approval(
-                "run_command",
-                Some(&args.program),
-                mode,
-                "shell execution is disabled by FCODE_DENY_SHELL",
-                !is_remote,
-            ));
-        }
-        // Human approval may only admit the Python interpreter exception in
-        // ask mode on the local OS-sandboxed executor. Remote WSL/SSH sessions
-        // use remote_command without that sandbox, so deny the exception there.
-        let approved = approved && mode == Some("ask") && !is_remote;
-        let borrowed = args.args.iter().map(String::as_str).collect::<Vec<_>>();
-        policy
-            .authorize_command_with_approval(&args.program, &borrowed, approved)
-            .map_err(|error| {
-                tools_error_for_with_approval(
-                    error,
-                    "run_command",
-                    Some(&args.program),
-                    mode,
-                    !is_remote,
-                )
-            })?;
+        self.authorize_shell_command(policy, &args.program, &args.args, approved, mode, is_remote)?;
         let cwd = if is_remote {
             let root = remote_posix_cwd(env_id, session_cwd);
             match args.cwd {
@@ -1099,7 +1141,7 @@ impl WorkspaceDispatcher {
         };
         let mut command = match remote_command(env_id, &cwd, &args.program, &args.args)? {
             Some(command) => command,
-            None => sandboxed_command(&args.program, &args.args, policy.root())?,
+            None => sandboxed_command(&args.program, &args.args, policy.root(), true)?.into(),
         };
         if !is_remote {
             command.current_dir(&cwd);
@@ -1398,6 +1440,30 @@ impl ToolDispatcher for WorkspaceDispatcher {
             other => Err(CoreError::InvalidRequest(format!("unknown tool `{other}`"))),
         };
         let mut result = result;
+        if env_id == DEFAULT_ENVIRONMENT_ID
+            && matches!(invocation.tool.as_str(), "edit_file" | "write_file")
+            && result.is_ok()
+            && let Some(lsp) = &self.lsp
+            && let Some(raw_path) = invocation.arguments.get("path").and_then(Value::as_str)
+            && let Ok(path) = Self::authorize(&policy, raw_path, Access::Read, "lsp_diagnostics")
+            && let Some(diagnostics) = lsp
+                .diagnostics_after_edit(policy.root(), &path, |program, args| {
+                    // The edit may have queued on the workspace mutation lock
+                    // long after this dispatch captured `mode`; authorize
+                    // against the session's current mode so a permission
+                    // revoked during the wait denies the server instead of
+                    // the stale entry-time grant authorizing it.
+                    let mode = self
+                        .permission
+                        .as_ref()
+                        .map(|registry| registry.mode(invocation.session_id));
+                    self.authorize_lsp_command(&policy, program, args, mode)
+                })
+                .await
+            && let Ok(output) = &mut result
+        {
+            append_bounded(output, &diagnostics);
+        }
         let mut post_note: Option<String> = None;
         if let Some(plugins) = &self.plugins {
             let output_for_middleware = match &result {
@@ -1433,11 +1499,28 @@ impl ToolDispatcher for WorkspaceDispatcher {
     }
 }
 
-fn sandboxed_command(
+fn lsp_program_name(program: &str) -> &str {
+    let name = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program);
+    #[cfg(windows)]
+    if name.len() > 4
+        && name
+            .get(name.len() - 4..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe"))
+    {
+        return &name[..name.len() - 4];
+    }
+    name
+}
+
+pub(crate) fn sandboxed_command(
     program: &str,
     args: &[String],
     workspace: &Path,
-) -> Result<tokio::process::Command, CoreError> {
+    allow_network: bool,
+) -> Result<std::process::Command, CoreError> {
     let helper_name = if cfg!(windows) {
         "fcode-daemon.exe"
     } else {
@@ -1493,13 +1576,12 @@ fn sandboxed_command(
             "sandbox helper is not available; shell fails closed".to_string(),
         ));
     }
-    let mut command = tokio::process::Command::new(helper);
-    command
-        .arg("sandbox-exec")
-        .arg(workspace)
-        .arg("--")
-        .arg(program)
-        .args(args);
+    let mut command = std::process::Command::new(helper);
+    command.arg("sandbox-exec");
+    if !allow_network {
+        command.arg("--no-network");
+    }
+    command.arg(workspace).arg("--").arg(program).args(args);
     Ok(command)
 }
 
@@ -2469,6 +2551,22 @@ fn tools_error_for_with_approval(
 fn bounded(mut text: String) -> String {
     truncate_utf8(&mut text, MAX_TOOL_OUTPUT);
     text
+}
+
+fn append_bounded(output: &mut String, block: &str) {
+    let addition = format!("\n{block}");
+    if addition.len() >= MAX_TOOL_OUTPUT {
+        return;
+    }
+    let max_base = MAX_TOOL_OUTPUT - addition.len();
+    if output.len() > max_base {
+        let mut end = max_base;
+        while end > 0 && !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.truncate(end);
+    }
+    output.push_str(&addition);
 }
 
 fn truncate_utf8(text: &mut String, max: usize) {

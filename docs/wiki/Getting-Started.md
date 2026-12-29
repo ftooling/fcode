@@ -152,6 +152,7 @@ Environment overrides:
 | `FCODE_DISABLE_PRESETS` | set to `1` to skip preset provider registration |
 | `FCODE_SHELL_ALLOWLIST` | comma-separated extra allowlisted shell programs |
 | `FCODE_DENY_SHELL` | any value other than `0`/`false`/`no`/`off`/`allow` disables shell |
+| `FCODE_LSP` | `1`/`true`/`yes`/`on`/`enabled` enables post-edit LSP diagnostics; off by default. A server starts only when the session may run shell commands without an approval question and the server program is on the shell allowlist, and it always runs inside the command sandbox with restricted network (TCP connections and listeners refused on Linux; denied by the macOS Seatbelt and Windows AppContainer profiles) |
 | `FCODE_OTEL_PROMPT_CAPTURE` | opt-in prompt capture on `gen_ai.chat` spans |
 
 ## Verify the install

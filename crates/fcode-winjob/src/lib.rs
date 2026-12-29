@@ -108,6 +108,78 @@ impl JobObject {
         }
         Ok(())
     }
+
+    /// Assign a process that was created with `CREATE_SUSPENDED` to this
+    /// job, then resume it.
+    ///
+    /// The suspended process cannot run or create descendants before it
+    /// belongs to the job, closing the race where a child spawned in the
+    /// gap between spawn and assignment would escape teardown. On failure
+    /// the caller still owns the process and must terminate it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when job assignment or resume fails.
+    pub fn assign_and_resume(
+        &self,
+        process: std::os::windows::io::RawHandle,
+    ) -> std::io::Result<()> {
+        self.assign(process)?;
+        resume_process(process)
+    }
+
+    /// Spawn a suspended command, assign it to this job, then resume it.
+    ///
+    /// The child starts with `CREATE_NO_WINDOW | CREATE_SUSPENDED`, so it
+    /// cannot run or create descendants before it belongs to the job. On
+    /// failure the suspended or spawned child is terminated before returning.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when process creation, job assignment, or resume
+    /// fails.
+    pub fn spawn_suspended(
+        &self,
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::process::Child> {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        let mut child = command.spawn()?;
+        if let Err(error) = self.assign_and_resume(child.as_raw_handle()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok(child)
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtResumeProcess(process_handle: windows_sys::Win32::Foundation::HANDLE) -> i32;
+}
+
+/// Resumes every thread of a process created with `CREATE_SUSPENDED`.
+///
+/// `ResumeThread` needs the initial-thread handle, which `std` and `tokio`
+/// process handles do not expose, so this uses `ntdll!NtResumeProcess` on
+/// the process handle instead. A failure is surfaced, never ignored: the
+/// caller kills the still-suspended child.
+#[cfg(windows)]
+fn resume_process(process: std::os::windows::io::RawHandle) -> std::io::Result<()> {
+    // SAFETY: the handle is a live process handle owned by the child.
+    let status = unsafe { NtResumeProcess(process as windows_sys::Win32::Foundation::HANDLE) };
+    if status < 0 {
+        return Err(std::io::Error::other(format!(
+            "NtResumeProcess failed with status 0x{:08x}",
+            status as u32
+        )));
+    }
+    Ok(())
 }
 
 // SAFETY: JobObject owns a single kernel handle. Win32 job assignment and
@@ -140,5 +212,111 @@ impl JobObject {
     /// Never returns an error on non-Windows hosts.
     pub fn create() -> std::io::Result<Self> {
         Ok(Self)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    const LAUNCHER_ENV: &str = "FCODE_WINJOB_LAUNCHER_CHILD";
+    const WORKER_ENV: &str = "FCODE_WINJOB_WORKER_CHILD";
+    const PID_FILE_ENV: &str = "FCODE_WINJOB_WORKER_PID_FILE";
+
+    fn process_alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: OpenProcess only queries the identified process.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        // SAFETY: handle is owned and code is a valid out pointer.
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+        // SAFETY: handle was opened above and is closed once here.
+        unsafe {
+            CloseHandle(handle);
+        }
+        ok != 0 && code == STILL_ACTIVE as u32
+    }
+
+    #[test]
+    fn spawn_suspended_assigns_launcher_and_worker_to_job() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "fcode-winjob-{}-{}.pid",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let job = JobObject::create().expect("job");
+        let mut command = Command::new(std::env::current_exe().expect("current exe"));
+        command
+            .args(["--exact", "tests::launcher_child", "--nocapture"])
+            .env(LAUNCHER_ENV, "1")
+            .env(PID_FILE_ENV, &pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut launcher = job.spawn_suspended(&mut command).expect("spawn launcher");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let worker_pid: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "launcher never wrote worker pid");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_ne!(worker_pid, launcher.id());
+        assert!(process_alive(worker_pid), "worker should be running");
+        let _ = launcher.wait();
+        job.terminate().expect("terminate job");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_alive(worker_pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !process_alive(worker_pid),
+            "worker started by launcher escaped the job"
+        );
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    #[test]
+    fn launcher_child() {
+        if std::env::var(LAUNCHER_ENV).as_deref() != Ok("1") {
+            return;
+        }
+        let pid_file = std::env::var(PID_FILE_ENV).expect("pid file env");
+        let worker = Command::new(std::env::current_exe().expect("current exe"))
+            .args(["--exact", "tests::worker_child", "--nocapture"])
+            .env(WORKER_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn worker");
+        std::fs::write(&pid_file, worker.id().to_string()).expect("write worker pid");
+        // The launcher exits immediately, leaving the worker running: the
+        // test proves the job terminates a descendant that outlives the
+        // assigned process. The child handle is deliberately leaked instead
+        // of waited on, because waiting here would defeat the scenario.
+        std::mem::forget(worker);
+    }
+
+    #[test]
+    fn worker_child() {
+        if std::env::var(WORKER_ENV).as_deref() != Ok("1") {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(30));
     }
 }

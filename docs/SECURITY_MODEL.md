@@ -237,6 +237,58 @@ says the outcome is unknown rather than claiming the change was rolled back.
 `FCODE_DENY_SHELL` fails closed: any value other than `0`, `false`, `no`, `off`,
 or `allow` disables shell.
 
+### Post-edit LSP diagnostics
+
+`FCODE_LSP` enables optional post-edit diagnostics only when set to a truthy
+value (`1`, `true`, `yes`, `on`, or `enabled`); it is off by default.
+
+- After a successful local `edit_file` or `write_file`, the dispatcher
+  considers `rust-analyzer`, `typescript-language-server`, or
+  `pyright-langserver`/`pyright` from absolute `PATH` directories outside the
+  workspace.
+- The dispatcher starts or reuses a server only when the same authorization as
+  `run_command` permits shell execution without an interactive question: shell
+  is enabled (`FCODE_DENY_SHELL` does not disable it), the session permission
+  mode allows prompt-free shell (`swarm-auto`, or a dispatcher without a
+  permission registry; `ask`, `plan`, and `auto-edit` do not), and the resolved
+  server program name is on the `run_command` allowlist (the default list or
+  `FCODE_SHELL_ALLOWLIST`). Otherwise no server is started, no approval question
+  or tool error is produced, no diagnostics text is appended, and any warm
+  server for that workspace and language is terminated instead of reused.
+- When allowed, the server runs through the `fcode-daemon sandbox-exec` helper
+  with the same workspace and read-only toolchain/system access as
+  `run_command`, and with `allow_network = false`. On Linux, Landlock denies
+  writes outside the workspace and refuses TCP bind/connect; UDP and other
+  socket families are not covered by Landlock and remain reachable there
+  (closing that gap needs a socket filter or network namespace and is tracked
+  separately). Seatbelt denies `network*` and writes outside the workspace on
+  macOS, and AppContainer omits the `internetClient` capability and grants
+  writes only to the workspace and scoped temp directory on Windows. If the
+  helper, native sandbox, or platform support is missing or setup fails, no
+  server starts and the edit proceeds without diagnostics; there is no
+  unsandboxed fallback.
+- The child environment is cleared to an explicit allowlist, `PATH` is filtered
+  to absolute non-workspace directories, and `TMPDIR`/`TMP`/`TEMP` point at
+  `workspace/.fcode-tmp`.
+- rust-analyzer receives settings disabling `cargo.buildScripts.enable`,
+  `procMacro.enable`, and `checkOnSave` through `initializationOptions`,
+  `workspace/didChangeConfiguration`, and `workspace/configuration` replies.
+  This is a second layer only: TypeScript plugins and pyright's project
+  interpreter can still run repository code inside the sandbox.
+- A Unix server runs in its own process group; a self-exited leader is detected
+  with `waitid(WNOWAIT)` and the group is killed before the child is reaped. On
+  Windows the process is created suspended, assigned to a kill-on-close Job
+  Object, then resumed. A diagnostics timeout retires the server instead of
+  reusing it for the next edit. A result accepted from a publication without
+  a `version` also retires it, and an exchange cancelled before completion
+  poisons its server, so an unattributable late publication can never be
+  reported for a later edit; an edit that finds a poisoned entry retries
+  once against a fresh server.
+- Diagnostics text is bounded in size and stripped of control characters
+  before it is appended to the tool result, so a compromised server cannot
+  inject terminal escape sequences; dropped or malformed server messages
+  never surface as a clean file.
+
 Known residual risk: allowlisted build tools (`cargo`, `pnpm`, `git`) can execute
 project-defined build scripts. Landlock, Seatbelt, and AppContainer limit
 filesystem/network reach but do not review code. Treat untrusted repositories as untrusted input and use a VM or
