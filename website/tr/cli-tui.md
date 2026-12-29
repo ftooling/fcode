@@ -5,6 +5,13 @@ tagline: "Komutlar, kısayollar, slash komutları ve terminal demoları."
 
 # CLI ve TUI
 
+`fcode` tek bir ikili dosyadır: TUI'ı başlatır, headless turlar çalıştırır, swarm'ları orkestre eder ve daemon'u yönetir. TUI (`fcode-tui`), daemon ile HTTP ve SSE konuşan bir Ratatui istemcisidir: asla ikinci bir geçmiş tutmaz.
+
+<figure class="shot">
+  <img src="/demo/card/tui-welcome.webp" alt="fcode Ratatui terminal arayüzü karşılama ekranı çalışma alanını ve oturum istemini gösteriyor." width="900" height="540" />
+  <figcaption>Oturum istemiyle Ratatui terminal karşılama ekranı.</figcaption>
+</figure>
+
 ## Kayıtlı demolar
 
 Bu sayfada belgelenen CLI yüzeylerinin üç kısa VHS terminal kaydı. GIF'ler dokümantasyon sitesiyle birlikte geldiği için tarayıcınızda kalır ve yerel bir `fcode` ikili dosyası tarafından asla getirilmez.
@@ -12,8 +19,6 @@ Bu sayfada belgelenen CLI yüzeylerinin üç kısa VHS terminal kaydı. GIF'ler 
 ![fcode --version, fcode --help ve fcode attach --help komutlarını çalıştıran terminal kaydı](/demo/fcode-install-tui.gif)
 ![fcode daemon status, fcode session list ve fcode attach --help komutlarını çalıştıran terminal kaydı](/demo/fcode-attach.gif)
 ![fcode-mcp --version, fcode mcp --help, fcode plugin --help ve fcode swarm --help komutlarını çalıştıran terminal kaydı](/demo/fcode-swarm-mcp.gif)
-
-`fcode` tek bir ikili dosyadır: TUI'ı başlatır, headless turlar çalıştırır, swarm'ları orkestre eder ve daemon'u yönetir. TUI (`fcode-tui`), daemon ile HTTP ve SSE konuşan bir Ratatui istemcisidir: asla ikinci bir geçmiş tutmaz.
 
 ## `fcode --help`
 
@@ -129,11 +134,6 @@ fcode upgrade       # version, channel, install locations
 ## TUI
 
 `fcode`, `fcode tui` veya `fcode <directory>` ile başlatın. Başlatıcı `fcode-daemon` sürecini talep üzerine başlatır, TUI'ı `FCODE_DAEMON_URL` ile ona yönlendirir ve `--cwd` bayrağını iletir.
-
-<figure class="shot">
-  <img src="/demo/card/tui-welcome.webp" alt="fcode Ratatui terminal arayüzü karşılama ekranı çalışma alanını ve oturum istemini gösteriyor." width="900" height="540" />
-  <figcaption>Oturum istemiyle Ratatui terminal karşılama ekranı.</figcaption>
-</figure>
 
 ### Tuşlar
 

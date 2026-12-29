@@ -5,6 +5,15 @@ tagline: "Commands, shortcuts, slash commands and terminal demos for daily work.
 
 # CLI & TUI
 
+`fcode` is one binary: it starts the TUI, runs headless turns, orchestrates swarms,
+and manages the daemon. The TUI (`fcode-tui`) is a Ratatui client that speaks HTTP
+and SSE to the daemon: it never owns a second history.
+
+<figure class="shot">
+  <img src="/demo/card/tui-welcome.webp" alt="fcode Ratatui terminal UI welcome screen showing the workspace and a session prompt." width="900" height="540" />
+  <figcaption>Ratatui terminal welcome screen with the session prompt.</figcaption>
+</figure>
+
 ## Recorded demos
 
 Three short VHS terminal recordings of the CLI surfaces documented on this
@@ -14,10 +23,6 @@ browser and are never fetched by a local `fcode` binary.
 ![Terminal recording running fcode --version, fcode --help, and fcode attach --help](/demo/fcode-install-tui.gif)
 ![Terminal recording running fcode daemon status, fcode session list, and fcode attach --help](/demo/fcode-attach.gif)
 ![Terminal recording running fcode-mcp --version, fcode mcp --help, fcode plugin --help, and fcode swarm --help](/demo/fcode-swarm-mcp.gif)
-
-`fcode` is one binary: it starts the TUI, runs headless turns, orchestrates swarms,
-and manages the daemon. The TUI (`fcode-tui`) is a Ratatui client that speaks HTTP
-and SSE to the daemon: it never owns a second history.
 
 ## `fcode --help`
 
@@ -145,11 +150,6 @@ are reported, but do not fail the run.
 Start it with `fcode`, `fcode tui`, or `fcode <directory>`. The launcher starts
 `fcode-daemon` on demand, points the TUI at it with `FCODE_DAEMON_URL`, and
 forwards `--cwd`.
-
-<figure class="shot">
-  <img src="/demo/card/tui-welcome.webp" alt="fcode Ratatui terminal UI welcome screen showing the workspace and a session prompt." width="900" height="540" />
-  <figcaption>Ratatui terminal welcome screen with the session prompt.</figcaption>
-</figure>
 
 ### Keys
 

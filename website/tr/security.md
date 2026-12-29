@@ -27,9 +27,9 @@ trusted:      daemon process, journal, built-in allowlist, policy root
 Model, yolları, komutları veya modelleri serbestçe seçmek konusunda **güvenilir değildir**. Her yan etki daemon tarafındaki bir kapıdan geçer. Yol politikası, shell izin listesi ve sandbox, SSRF kontrolleri, eklenti yetenek kontrolleri ve otomasyon planlama hepsi kapalı biçimde başarısız olur: reddedilen bir çözümleme veya eksik bir yetenek, işlemi daha zayıf bir yola düşmek yerine durdurur.
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/tool-call-path-dark-tr.svg" alt="fcode araç çağrısı yolunun diyagramı: solda beş kapı: izin kapısı, politika çözümlemesi, ask modunda onay, write-ahead claim ve sandbox, günlük sonucu; sağda plan ve ret, kapalı başarısız sandbox kurulumu ve kurtarma için notlar." width="1120" height="760" />
-  <img class="light-only" src="/diagrams/tool-call-path-light-tr.svg" alt="Açık temada fcode araç çağrısı yolunun diyagramı: solda beş kapı: izin kapısı, politika çözümlemesi, ask modunda onay, write-ahead claim ve sandbox, günlük sonucu; sağda plan ve ret, kapalı başarısız sandbox kurulumu ve kurtarma için notlar." width="1120" height="760" />
-  <figcaption>Her araç çağrısı beş kapıdan geçer; retler, eksik sandbox yardımcıları ve kesilen claim'ler kapalı başarısız olur.</figcaption>
+  <img class="dark-only" src="/diagrams/tool-call-path-dark-tr.svg" alt="fcode araç çağrısı yolunun diyagramı: solda beş kapı: write-ahead claim, ask modunda onay, dağıtıcı rol, mod ve eklenti denetimleri, politika ve sandbox, günlük sonucu; sağda plan ve ret, kapalı başarısız sandbox kurulumu ve kurtarma için notlar." width="1120" height="760" />
+  <img class="light-only" src="/diagrams/tool-call-path-light-tr.svg" alt="Açık temada fcode araç çağrısı yolunun diyagramı: solda beş kapı: write-ahead claim, ask modunda onay, dağıtıcı rol, mod ve eklenti denetimleri, politika ve sandbox, günlük sonucu; sağda plan ve ret, kapalı başarısız sandbox kurulumu ve kurtarma için notlar." width="1120" height="760" />
+  <figcaption>Önce claim yazılır; kullanıcı retleri dağıtımdan önce durur, plan retlerini dağıtıcı verir, eksik sandbox yardımcıları veya kesilen claim'ler kapalı başarısız olur.</figcaption>
 </figure>
 
 ## Kimlik bilgileri
