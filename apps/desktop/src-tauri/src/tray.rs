@@ -523,10 +523,10 @@ fn launch_tui_for(session_id: Option<&str>) -> Result<(), String> {
         let mut cmd = std::process::Command::new(&program);
         cmd.args(&args).creation_flags(CREATE_NEW_CONSOLE);
         match cmd.spawn() {
-            Ok(_) => return Ok(()),
+            Ok(_) => Ok(()),
             Err(error) => {
                 eprintln!("fcode-desktop: failed to launch TUI in terminal: {error}");
-                return Err(format!("failed to launch TUI in terminal: {error}"));
+                Err(format!("failed to launch TUI in terminal: {error}"))
             }
         }
     }

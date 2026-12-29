@@ -1953,7 +1953,7 @@ fn spawn_project_terminal(path: &Path) -> Result<(), String> {
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
             .map_err(|error| format!("cannot open terminal: {error}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
