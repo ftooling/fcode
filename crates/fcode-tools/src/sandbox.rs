@@ -75,13 +75,15 @@ fn default_read_only_roots() -> Vec<PathBuf> {
     .collect::<Vec<_>>();
     #[cfg(windows)]
     {
-        for key in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(path) = std::env::var_os(key).map(PathBuf::from)
-                && path.exists()
-            {
-                roots.push(path);
-            }
-        }
+        // Deliberately empty. Stock Windows already grants
+        // `ALL RESTRICTED APPLICATION PACKAGES` (present in every
+        // AppContainer token) read+execute on the system roots with proper
+        // inheritance, which is the designed mechanism for package binaries
+        // to reach system DLLs. Re-granting those trees recursively from
+        // every sandbox launch forced Windows to re-propagate the inherited
+        // ACEs across hundreds of thousands of files, costing seconds per
+        // launch; a host stripped of the stock grants simply fails the
+        // sandboxed call closed.
     }
     // Device nodes and toolchain caches are allowlisted individually. In
     // particular, /proc is not mounted into the sandbox (it exposes another
@@ -535,5 +537,30 @@ mod tests {
             build_seatbelt_profile(&policy, Some(bad_home)),
             Err(ToolsError::Sandbox(_))
         ));
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::SandboxPolicy;
+    use std::path::PathBuf;
+
+    #[test]
+    fn workspace_policy_never_re_grants_the_system_roots() {
+        // Stock Windows already carries the `ALL RESTRICTED APPLICATION
+        // PACKAGES` grants every AppContainer needs on the system roots.
+        // Asking for those trees again makes every sandbox launch rewrite
+        // the inherited ACEs across hundreds of thousands of files, costing
+        // seconds per call; the workspace policy must not include them.
+        let policy = SandboxPolicy::workspace(std::env::temp_dir());
+        for key in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"] {
+            let Some(root) = std::env::var_os(key).map(PathBuf::from) else {
+                continue;
+            };
+            assert!(
+                !policy.read_only.iter().any(|granted| granted == &root),
+                "the sandbox must not re-grant the system root {root:?}"
+            );
+        }
     }
 }
