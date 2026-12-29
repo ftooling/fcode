@@ -64,10 +64,14 @@ pub fn run(_request: SandboxRequest<'_>) -> io::Result<i32> {
 ///
 /// This mirrors the ownership rule git itself applies before accepting a
 /// repository (a directory owned by the caller is accepted; anything else
-/// needs an explicit `safe.directory`). When ownership cannot be read at all
-/// the answer is `Ok(true)`, matching git's behaviour of skipping the
-/// ownership check rather than inventing a denial. Outside Windows the
-/// comparison is made by the caller from the file's uid, so this accepts.
+/// needs an explicit `safe.directory`). A directory owned by the
+/// `BUILTIN\Administrators` group also counts for an administrator caller:
+/// elevated sessions create files owned by that group, and git treats them
+/// as the caller's own (compat/mingw.c), so the same answer is given here.
+/// When ownership cannot be read at all the answer is `Ok(true)`, matching
+/// git's behaviour of skipping the ownership check rather than inventing a
+/// denial. Outside Windows the comparison is made by the caller from the
+/// file's uid, so this accepts.
 ///
 /// # Errors
 ///
@@ -148,13 +152,15 @@ mod imp {
         CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
     };
     use windows_sys::Win32::Security::{
-        ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
-        EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
-        GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
-        SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR_CONTROL, SID_AND_ATTRIBUTES,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TOKEN_USER, TokenUser,
-        UNPROTECTED_DACL_SECURITY_INFORMATION,
+        ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CheckTokenMembership,
+        DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid,
+        GetSecurityDescriptorControl, GetTokenInformation, IsWellKnownSid,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_CAPABILITIES,
+        SECURITY_DESCRIPTOR_CONTROL, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TOKEN_QUERY, TOKEN_USER, TokenElevationType,
+        TokenElevationTypeLimited, TokenLinkedToken, TokenUser,
+        UNPROTECTED_DACL_SECURITY_INFORMATION, WinBuiltinAdministratorsSid,
     };
     use windows_sys::Win32::Security::{
         InitializeSecurityDescriptor, MakeSelfRelativeSD, SECURITY_DESCRIPTOR, SetFileSecurityW,
@@ -1350,7 +1356,8 @@ mod imp {
     }
 
     /// Compare the owner SID of `path` against the current process token's
-    /// user SID; see the `path_owner_is_current_user` documentation above.
+    /// user SID, and against the administrator rule git applies; see the
+    /// `path_owner_is_current_user` documentation above.
     pub fn path_owner_is_current_user(path: &Path) -> io::Result<bool> {
         let path_w = wide(&clean_path(path));
         let mut owner: PSID = std::ptr::null_mut();
@@ -1411,13 +1418,97 @@ mod imp {
                     token_user.User.Sid.cast::<std::ffi::c_void>(),
                 )
             } != 0;
-            Ok(same)
+            if same {
+                return Ok(true);
+            }
+            // git's second rule: an elevated session creates files owned by
+            // `BUILTIN\\Administrators` rather than by its user, and git
+            // accepts such a directory for any administrator. Without this
+            // second half, managed git would distrust lanes that the
+            // operator's own git accepts on exactly the elevated sessions
+            // (CI runners among them) that create them.
+            // SAFETY: `owner` points into the live descriptor.
+            if unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } == 0 {
+                return Ok(false);
+            }
+            Ok(current_token_is_administrative(owner))
         })();
         // SAFETY: descriptor allocated by GetNamedSecurityInfoW.
         unsafe {
             LocalFree(descriptor.cast::<std::ffi::c_void>());
         }
         result
+    }
+
+    /// Whether the caller is an administrator in the sense git's ownership
+    /// rule uses: the Administrators group (whose SID the caller passes as
+    /// `administrators`, taken from the object's owner) is enabled in the
+    /// current token, or - when the session runs under UAC filtering, whose
+    /// own token keeps the group deny-only - it is enabled in the linked
+    /// elevated token. git checks the linked token for exactly that reason,
+    /// so a directory created by an elevated session stays trusted for the
+    /// same user's filtered session, as it is for the operator's own git.
+    fn current_token_is_administrative(administrators: PSID) -> bool {
+        let mut member = 0i32;
+        // SAFETY: a NULL handle means the current process token;
+        // `administrators` is a valid SID; `member` is a writable BOOL.
+        if unsafe { CheckTokenMembership(std::ptr::null_mut(), administrators, &mut member) } != 0
+            && member != 0
+        {
+            return true;
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: pseudo-handle; valid out pointer.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return false;
+        }
+        let granted = (|| {
+            let mut elevation: TOKEN_ELEVATION_TYPE = 0;
+            let mut size = 0u32;
+            // SAFETY: valid handle and sized out parameter.
+            if unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenElevationType,
+                    std::ptr::addr_of_mut!(elevation).cast(),
+                    std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+                    &mut size,
+                )
+            } == 0
+                || elevation != TokenElevationTypeLimited
+            {
+                return false;
+            }
+            let mut linked: TOKEN_LINKED_TOKEN = unsafe { std::mem::zeroed() };
+            // SAFETY: valid handle; `linked` is a writable out parameter.
+            if unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenLinkedToken,
+                    std::ptr::addr_of_mut!(linked).cast(),
+                    std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32,
+                    &mut size,
+                )
+            } == 0
+            {
+                return false;
+            }
+            if linked.LinkedToken.is_null() {
+                // A limited token without a linked elevated token (or with
+                // the link hidden by policy) has no administrator half.
+                return false;
+            }
+            // SAFETY: a successful query hands back a token handle owned by
+            // this frame; `member` is a writable BOOL.
+            let ok =
+                unsafe { CheckTokenMembership(linked.LinkedToken, administrators, &mut member) };
+            // SAFETY: closes the linked token handle obtained above.
+            unsafe { CloseHandle(linked.LinkedToken) };
+            ok != 0 && member != 0
+        })();
+        // SAFETY: closes the token handle opened above.
+        unsafe { CloseHandle(token) };
+        granted
     }
 
     /// Sid as its canonical `S-…` text; `?` when the conversion fails.
@@ -2001,6 +2092,9 @@ mod imp {
     mod tests {
         use super::*;
         use crate::appcontainer::SandboxRequest;
+        // Only the test helpers name the well-known-SID type; the library
+        // code uses the constants through `IsWellKnownSid` calls.
+        use windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE;
 
         #[test]
         fn dacl_report_names_the_owner_and_the_grants() {
@@ -2648,6 +2742,105 @@ mod imp {
                 read_dacl_bytes(dir.path()),
                 drifted,
                 "an already-granted DACL must not be rewritten"
+            );
+        }
+
+        fn try_set_owner(path: &Path, owner: PSID) -> bool {
+            let path_w = wide(&clean_path(path));
+            // SAFETY: valid path; `owner` is a valid SID; the remaining
+            // security identifiers are explicitly not being set.
+            let error = unsafe {
+                SetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    owner,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            error == 0
+        }
+
+        fn owner_is_well_known(path: &Path, kind: WELL_KNOWN_SID_TYPE) -> bool {
+            let path_w = wide(&clean_path(path));
+            let mut owner: PSID = std::ptr::null_mut();
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            // SAFETY: valid path and out pointers; descriptor freed below.
+            let error = unsafe {
+                GetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    &mut owner,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut descriptor,
+                )
+            };
+            assert_eq!(error, 0, "read owner of {}", path.display());
+            // SAFETY: `owner` points into the live descriptor.
+            let matched = !owner.is_null() && unsafe { IsWellKnownSid(owner, kind) } != 0;
+            // SAFETY: descriptor allocated by GetNamedSecurityInfoW.
+            unsafe { LocalFree(descriptor.cast::<std::ffi::c_void>()) };
+            matched
+        }
+
+        #[test]
+        fn a_path_owned_by_the_administrators_group_is_accepted_for_its_members() {
+            // Elevated Windows sessions create files owned by
+            // BUILTIN\Administrators, and git accepts such a directory for
+            // an administrator caller. That is the normal state on CI
+            // runners; the probe must agree or managed git distrusts lanes
+            // the operator's own git accepts.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let admins_text = wide("S-1-5-32-544");
+            let mut admins: PSID = std::ptr::null_mut();
+            // SAFETY: valid in/out pointers; success yields a LocalAlloc'd SID.
+            assert_ne!(
+                unsafe {
+                    windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW(
+                        admins_text.as_ptr(),
+                        std::ptr::addr_of_mut!(admins),
+                    )
+                },
+                0
+            );
+            // Re-owning to a group requires membership (or the take-
+            // ownership privilege, which standard users lack too). Sessions
+            // the OS refuses cannot observe the rule, so they stop here.
+            if !try_set_owner(dir.path(), admins) {
+                // SAFETY: allocated by ConvertStringSidToSidW (LocalAlloc).
+                unsafe { LocalFree(admins as HLOCAL) };
+                return;
+            }
+            // SAFETY: allocated by ConvertStringSidToSidW (LocalAlloc).
+            unsafe { LocalFree(admins as HLOCAL) };
+            assert!(
+                owner_is_well_known(dir.path(), WinBuiltinAdministratorsSid),
+                "the ownership change must have landed for this test to mean anything"
+            );
+            assert!(
+                path_owner_is_current_user(dir.path()).expect("probe"),
+                "a directory owned by the Administrators group must be accepted for an administrator"
+            );
+        }
+
+        #[test]
+        fn a_path_owned_by_a_foreign_principal_is_rejected() {
+            // The counterpart of the administrator rule: an owner that is
+            // neither the caller nor the administrators group stays
+            // distrusted (git's "dubious ownership").
+            let dir = tempfile::tempdir().expect("tempdir");
+            let foreign = create_or_derive_profile("fcode-foreign-owner-test").expect("sid");
+            if !try_set_owner(dir.path(), foreign.0) {
+                return;
+            }
+            assert!(
+                !path_owner_is_current_user(dir.path()).expect("probe"),
+                "a directory owned by an unrelated principal must not be trusted"
             );
         }
     }
