@@ -204,7 +204,12 @@ fcode plugins run <name> <command>       # invoke a declared [[commands]] entry
 ```
 
 Every command validates the manifest first; `install` never executes plugin
-code before the capability check passes.
+code before the capability check passes. A workspace plugin under
+`<workspace>/.fcode/plugins/` is listed as `off` with the reason
+`workspace plugins are not started yet; install it for the user`; the daemon
+does not start it, and `fcode plugins enable` refuses it with that reason
+without writing state. `fcode plugins install --workspace` prints that same
+reason; install the plugin for the user instead.
 
 ---
 
@@ -276,8 +281,9 @@ fcode statusline   # output returns to the built-in renderer after disable
 - Plugins are part of the same trust boundary as the desktop frontend: treat
   third-party manifests like third-party code and review them before
   `fcode plugins install`.
-- Approval of a workspace plugin covers its folder and its manifest, not the
-  content of the scripts the manifest starts.
+- Workspace plugins are listed but not started yet. Installed user plugins are
+  trusted as third-party code only after explicit enablement, and a workspace
+  plugin never replaces a user plugin of the same name.
 
 See [SECURITY_MODEL.md](SECURITY_MODEL.md) and
 [ADR-0009](adr/0009-cordis-plugin-architecture.md).

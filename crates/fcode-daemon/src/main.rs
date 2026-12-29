@@ -128,7 +128,7 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
     let provider_catalog = (*backend).clone();
     let pools = std::sync::Arc::new(provider_catalog.pools());
     let plugins = std::sync::Arc::new(std::sync::RwLock::new(
-        fcode_daemon::plugins_api::discover_and_load_runtime(None),
+        fcode_daemon::plugins_api::discover_and_load_runtime(),
     ));
     let telemetry_path = options.db.with_file_name("telemetry.sqlite3");
     if let Some(parent) = telemetry_path.parent()

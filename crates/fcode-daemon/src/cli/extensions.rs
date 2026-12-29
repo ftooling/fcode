@@ -76,34 +76,87 @@ pub(super) fn cmd_skills(mut args: Vec<String>) -> Result<(), String> {
 }
 
 /// Render the `fcode plugins list` output for one discovery run: every valid
-/// plugin, every broken manifest, and, when something is installed but off,
-/// the command that starts it.
+/// plugin, every broken manifest, the reason a workspace plugin cannot run,
+/// and, when a user plugin is installed but off, the command that starts it.
 fn plugin_list_lines(discovery: &extensions::PluginDiscovery) -> Vec<String> {
     let mut lines = Vec::new();
     if discovery.plugins.is_empty() && discovery.broken.is_empty() {
         lines.push("no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml".to_string());
     }
     for plugin in &discovery.plugins {
-        lines.push(format!(
+        let mut line = format!(
             "{}  {:<9}  {:<3}  {}  {}",
             plugin.manifest.name,
             plugin.scope,
             if plugin.enabled { "on" } else { "off" },
             plugin.manifest.version,
             plugin.manifest.description
-        ));
+        );
+        if let Some(reason) = &plugin.reason {
+            line.push_str("  · ");
+            line.push_str(reason);
+        }
+        lines.push(line);
     }
     for broken in &discovery.broken {
         let reason = broken.reason.replace('\n', " ");
         lines.push(format!("broken  {}  {}", broken.path, reason.trim()));
     }
-    if discovery.plugins.iter().any(|plugin| !plugin.enabled) {
+    if discovery
+        .plugins
+        .iter()
+        .any(|plugin| plugin.scope == "user" && !plugin.enabled)
+    {
         lines.push(
-            "off  a plugin listed as off never runs until `fcode plugins enable <name>`"
+            "off  a user plugin listed as off never runs until `fcode plugins enable <name>`"
                 .to_string(),
         );
     }
     lines
+}
+
+/// Fetch the running daemon's plugin overview, using the same `Api::new()` URL
+/// and health check as enable/disable so list and toggle address the same
+/// daemon. Returns `None` only when no daemon is reachable.
+async fn daemon_plugin_overview(api: &Api) -> Result<Option<Value>, String> {
+    if !api.health().await {
+        return Ok(None);
+    }
+    api.get("/api/v1/plugins").await.map(Some)
+}
+
+/// Replace the file-derived enabled state of user plugins with the state of
+/// the running daemon. Workspace plugins keep their off state and reason.
+fn apply_daemon_plugin_state(discovery: &mut extensions::PluginDiscovery, overview: &Value) {
+    let daemon_plugins = overview["snapshot"]["plugins"].as_array();
+    for plugin in &mut discovery.plugins {
+        if plugin.scope != "user" {
+            continue;
+        }
+        let enabled = daemon_plugins
+            .and_then(|plugins| {
+                plugins
+                    .iter()
+                    .find(|entry| entry["name"].as_str() == Some(plugin.manifest.name.as_str()))
+            })
+            .and_then(|entry| entry["enabled"].as_bool())
+            .unwrap_or(false);
+        plugin.enabled = enabled;
+    }
+}
+
+/// Message printed after `fcode plugins install`; a workspace install is
+/// listed but not started, so the output carries the same reason as list.
+fn plugin_install_message(path: &Path, workspace: bool) -> String {
+    if workspace {
+        format!(
+            "installed plugin at {}; {}",
+            path.display(),
+            extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON
+        )
+    } else {
+        format!("installed plugin at {}", path.display())
+    }
 }
 
 /// How `fcode plugins enable|disable` applied a toggle.
@@ -149,21 +202,28 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
     match command.as_str() {
         "list" => {
             let json = args.iter().any(|arg| arg == "--json");
-            let discovery = extensions::discover_plugins_detailed(&cwd);
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "plugins": discovery.plugins,
-                        "broken_plugins": discovery.broken,
-                    }))
-                    .map_err(|error| error.to_string())?
-                );
-            } else {
-                for line in plugin_list_lines(&discovery) {
-                    println!("{line}");
+            run_async(async move {
+                let mut discovery = extensions::discover_plugins_detailed(&cwd);
+                let api = Api::new()?;
+                if let Some(overview) = daemon_plugin_overview(&api).await? {
+                    apply_daemon_plugin_state(&mut discovery, &overview);
                 }
-            }
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "plugins": discovery.plugins,
+                            "broken_plugins": discovery.broken,
+                        }))
+                        .map_err(|error| error.to_string())?
+                    );
+                } else {
+                    for line in plugin_list_lines(&discovery) {
+                        println!("{line}");
+                    }
+                }
+                Ok(())
+            })?;
         }
         "panel-demo" => {
             let kind = args.first().map(String::as_str).unwrap_or("status_ledger");
@@ -205,7 +265,7 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
                 version.as_deref(),
                 sha256.as_deref(),
             )?;
-            println!("installed plugin at {}", path.display());
+            println!("{}", plugin_install_message(&path, workspace));
         }
         "create" => {
             let name = args
@@ -832,6 +892,16 @@ mod tests {
             root: PathBuf::from(format!("/plugins/{name}")),
             scope: "user".to_string(),
             enabled,
+            reason: None,
+        }
+    }
+
+    fn listed_workspace(name: &str) -> extensions::Plugin {
+        extensions::Plugin {
+            scope: "workspace".to_string(),
+            enabled: false,
+            reason: Some(extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON.to_string()),
+            ..listed(name, false)
         }
     }
 
@@ -893,6 +963,151 @@ mod tests {
         };
         let lines = plugin_list_lines(&discovery);
         assert_eq!(lines.len(), 1, "{lines:?}");
+    }
+
+    #[test]
+    fn workspace_plugins_list_as_off_with_the_reason_and_no_enable_hint() {
+        let discovery = extensions::PluginDiscovery {
+            plugins: vec![listed_workspace("repo-only")],
+            broken: Vec::new(),
+        };
+        let lines = plugin_list_lines(&discovery);
+        assert!(
+            lines.iter().any(|line| {
+                line.starts_with("repo-only")
+                    && line.contains("workspace")
+                    && line.contains("off")
+                    && line.contains(extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON)
+            }),
+            "workspace plugin line must show off and the exact reason: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("fcode plugins enable <name>")),
+            "a workspace plugin cannot be enabled, so no enable hint may be printed: {lines:?}"
+        );
+
+        let json = serde_json::to_value(&discovery.plugins[0]).expect("json");
+        assert_eq!(json["enabled"], json!(false));
+        assert_eq!(
+            json["reason"],
+            json!(extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON)
+        );
+    }
+
+    #[test]
+    fn workspace_install_message_prints_the_not_started_reason() {
+        let message = plugin_install_message(Path::new("/repo/.fcode/plugins/demo"), true);
+        assert!(
+            message.contains(extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON),
+            "{message}"
+        );
+        let user = plugin_install_message(Path::new("/plugins/demo"), false);
+        assert_eq!(user, "installed plugin at /plugins/demo");
+    }
+
+    #[tokio::test]
+    async fn list_takes_enabled_state_from_a_running_daemon() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        let app = Router::new()
+            .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
+            .route(
+                "/api/v1/plugins",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "snapshot": {
+                                "plugins": [
+                                    {
+                                        "name": "quiet",
+                                        "scope": "user",
+                                        "enabled": true
+                                    },
+                                    {
+                                        "name": "loud",
+                                        "scope": "user",
+                                        "enabled": false
+                                    },
+                                    {
+                                        "name": "repo-only",
+                                        "scope": "workspace",
+                                        "enabled": true
+                                    }
+                                ]
+                            }
+                        })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let api = Api::with_base(format!("http://{addr}")).expect("api");
+
+        // File states disagree with the daemon; the daemon state must win for
+        // user plugins, while a workspace plugin stays off with its reason.
+        let mut discovery = extensions::PluginDiscovery {
+            plugins: vec![
+                listed("quiet", false),
+                listed("loud", true),
+                listed_workspace("repo-only"),
+            ],
+            broken: Vec::new(),
+        };
+        let overview = daemon_plugin_overview(&api)
+            .await
+            .expect("daemon overview")
+            .expect("daemon reachable");
+        apply_daemon_plugin_state(&mut discovery, &overview);
+        let quiet = discovery
+            .plugins
+            .iter()
+            .find(|plugin| plugin.manifest.name == "quiet")
+            .expect("quiet");
+        assert!(quiet.enabled, "list must follow the running daemon");
+        let loud = discovery
+            .plugins
+            .iter()
+            .find(|plugin| plugin.manifest.name == "loud")
+            .expect("loud");
+        assert!(!loud.enabled, "list must follow the running daemon");
+        let repo = discovery
+            .plugins
+            .iter()
+            .find(|plugin| plugin.manifest.name == "repo-only")
+            .expect("repo-only");
+        assert!(!repo.enabled);
+        assert_eq!(
+            repo.reason.as_deref(),
+            Some(extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn list_falls_back_to_file_state_when_no_daemon_runs() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let api = Api::with_base(format!("http://{addr}")).expect("api");
+        assert!(
+            daemon_plugin_overview(&api)
+                .await
+                .expect("health failure is not an error")
+                .is_none(),
+            "an unreachable daemon must leave file-derived state in place"
+        );
+        drop(listener);
     }
 
     async fn spawn_plugin_daemon(

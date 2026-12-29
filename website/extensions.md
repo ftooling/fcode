@@ -124,21 +124,26 @@ and the daemon logs the same path and reason.
 | user | `~/.config/fcode/plugins/<name>/fcode-plugin.toml` |
 
 Enabled state lives in `~/.config/fcode/plugins-enabled.json`: one file that
-both `fcode plugins enable|disable` and the daemon's enable/disable API write,
-and both the CLI listing and `GET /api/v1/plugins` read. A plugin that is
-discovered but not enabled is listed as `off` and never runs until you enable
-it with `fcode plugins enable <name>`; both list surfaces name that command
-while a plugin is off. A plugin name in the file enables the **user** plugin
-of that name only: a workspace plugin is never trusted because a repository
-ships a directory with an enabled name. Enabling a workspace plugin records
-its exact canonical directory and the sha256 of its manifest, so editing the
-manifest turns it off again, and a workspace plugin never replaces a user
-plugin of the same name. The empty state hint is
-`no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml`; it is not
-printed when broken plugin directories exist. The desktop
-Plugins tab lists each plugin with its version, scope, enabled state and
-declared permissions (`process`, `files`, `network`), and offers raw config and
-global/workspace folder actions without mixing built-in skills into the list.
+`fcode plugins enable|disable` and the daemon's enable/disable API write, which
+the daemon reads when it starts. `fcode plugins list` reads enabled state from
+the running daemon when one is reachable at the same daemon URL that
+`enable` and `disable` use; when no daemon runs it reads the file. A user
+plugin that is discovered but not enabled is listed as `off` and never runs
+until you enable it with `fcode plugins enable <name>`; the CLI listing and
+`GET /api/v1/plugins` both name that command while a user plugin is off. A
+plugin name in the file enables the **user** plugin of that name only.
+
+Workspace plugins under `<workspace>/.fcode/plugins/` are listed but not
+started yet. `fcode plugins list` and `GET /api/v1/extensions` show such a
+plugin as `off` with the reason `workspace plugins are not started yet; install it for the user`;
+`fcode plugins enable` refuses it with that reason
+and writes no state, and `fcode plugins install --workspace` prints that same
+reason. A workspace plugin never replaces a user plugin of the same name. The
+empty state hint is `no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml`;
+it is not printed when broken plugin directories exist. The desktop Plugins tab lists each plugin with its version,
+scope, enabled state and declared permissions (`process`, `files`, `network`),
+and offers raw config and global/workspace folder actions without mixing
+built-in skills into the list.
 
 ### CLI commands
 
