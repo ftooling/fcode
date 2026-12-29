@@ -276,6 +276,8 @@ fcode statusline   # output returns to the built-in renderer after disable
 - Plugins are part of the same trust boundary as the desktop frontend: treat
   third-party manifests like third-party code and review them before
   `fcode plugins install`.
+- Approval of a workspace plugin covers its folder and its manifest, not the
+  content of the scripts the manifest starts.
 
 See [SECURITY_MODEL.md](SECURITY_MODEL.md) and
 [ADR-0009](adr/0009-cordis-plugin-architecture.md).

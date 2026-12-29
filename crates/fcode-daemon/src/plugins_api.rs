@@ -338,23 +338,25 @@ async fn create_plugin(
     let manifest =
         fcode_plugin::parse_manifest(&raw).map_err(|err| ApiError::bad_request(err.to_string()))?;
 
-    {
+    let snapshot = {
         let mut runtime = lock_plugins_write(&state);
+        // `docs/PLUGIN_SDK.md` documents `plugins create` as loading the plugin
+        // immediately, so creation of a user-scope plugin enables it at once.
+        // Save first while holding the runtime lock, so a failed save leaves
+        // the runtime untouched and concurrent transitions stay serialized.
+        crate::extensions::persist_plugin_enabled(&plugin_state_path_for(&root), &body.name, true)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
         runtime.register(manifest, path.clone(), "user", true);
         if let Err(err) = runtime.start_all() {
             tracing::warn!(%err, "scaffolded plugin failed to start");
         }
-    }
-    // `docs/PLUGIN_SDK.md` documents `plugins create` as loading the plugin
-    // immediately, so creation of a user-scope plugin enables it at once.
-    crate::extensions::persist_plugin_enabled(&plugin_state_path_for(&root), &body.name, true)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
+        runtime.snapshot()
+    };
 
-    let runtime = lock_plugins_read(&state);
     Ok(Json(json!({
         "ok": true,
         "path": path,
-        "snapshot": runtime.snapshot(),
+        "snapshot": snapshot,
     })))
 }
 
@@ -364,20 +366,17 @@ async fn create_plugin(
 /// canonical directory and manifest sha256, so persistence can never enable a
 /// workspace directory by bare name.
 fn persist_enabled_for_registered(
-    state: &Arc<DaemonState>,
+    runtime: &fcode_plugin::CordisRuntime,
     state_path: &FsPath,
     name: &str,
     enabled: bool,
 ) -> Result<(), String> {
-    let workspace_record = {
-        let runtime = lock_plugins_read(state);
-        runtime
-            .snapshot()
-            .plugins
-            .into_iter()
-            .find(|plugin| plugin.name == name && plugin.scope == "workspace")
-            .map(|plugin| PathBuf::from(plugin.path))
-    };
+    let workspace_record = runtime
+        .snapshot()
+        .plugins
+        .into_iter()
+        .find(|plugin| plugin.name == name && plugin.scope == "workspace")
+        .map(|plugin| PathBuf::from(plugin.path));
     if let Some(root) = workspace_record {
         let digest = crate::extensions::sha256_file_hex(&root.join("fcode-plugin.toml"))?;
         return crate::extensions::persist_workspace_plugin_enabled(
@@ -392,17 +391,21 @@ async fn enable_plugin(
     Path(name): Path<String>,
     Extension(root): Extension<PathBuf>,
 ) -> ApiResult {
-    {
-        let mut runtime = lock_plugins_write(&state);
-        runtime
-            .enable(&name)
-            .map_err(|err| ApiError::internal(err.to_string()))?;
+    let mut runtime = lock_plugins_write(&state);
+    if root_path_of(&runtime, &name).is_none() {
+        return Err(ApiError::not_found(format!(
+            "plugin resource not found: {name}"
+        )));
     }
-    // Persist to the one enabled-state file so the CLI shows the same state.
-    persist_enabled_for_registered(&state, &plugin_state_path_for(&root), &name, true)
+    // Persist first under the runtime lock so a failed save leaves the
+    // runtime unchanged and concurrent transitions stay serialized.
+    persist_enabled_for_registered(&runtime, &plugin_state_path_for(&root), &name, true)
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    let runtime = lock_plugins_read(&state);
-    Ok(Json(json!({ "ok": true, "snapshot": runtime.snapshot() })))
+    runtime
+        .enable(&name)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let snapshot = runtime.snapshot();
+    Ok(Json(json!({ "ok": true, "snapshot": snapshot })))
 }
 
 async fn disable_plugin(
@@ -410,16 +413,19 @@ async fn disable_plugin(
     Path(name): Path<String>,
     Extension(root): Extension<PathBuf>,
 ) -> ApiResult {
-    {
-        let mut runtime = lock_plugins_write(&state);
-        runtime
-            .disable(&name)
-            .map_err(|err| ApiError::internal(err.to_string()))?;
+    let mut runtime = lock_plugins_write(&state);
+    if root_path_of(&runtime, &name).is_none() {
+        return Err(ApiError::not_found(format!(
+            "plugin resource not found: {name}"
+        )));
     }
-    persist_enabled_for_registered(&state, &plugin_state_path_for(&root), &name, false)
+    persist_enabled_for_registered(&runtime, &plugin_state_path_for(&root), &name, false)
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    let runtime = lock_plugins_read(&state);
-    Ok(Json(json!({ "ok": true, "snapshot": runtime.snapshot() })))
+    runtime
+        .disable(&name)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let snapshot = runtime.snapshot();
+    Ok(Json(json!({ "ok": true, "snapshot": snapshot })))
 }
 
 async fn reload_plugin(
@@ -1056,6 +1062,79 @@ command = "echo"
                 .join("demo")
                 .join("fcode-plugin.toml")
                 .is_file()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_persistence_leaves_the_runtime_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins_root = tmp.path().join("plugins");
+        std::fs::create_dir_all(&plugins_root).expect("mkdir");
+        let state_path = tmp.path().join("plugins-enabled.json");
+        // A directory at the state-file path makes every save fail.
+        std::fs::create_dir_all(&state_path).expect("state path directory");
+        let engine = test_state(tmp.path());
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone()).with_plugins(Arc::new(
+                std::sync::RwLock::new(discover_and_load_runtime_in(
+                    None,
+                    &plugins_root,
+                    &state_path,
+                )),
+            )),
+        );
+        let app = router_with_root(plugins_root.clone()).with_state(Arc::clone(&state));
+
+        // Creation must fail before registering the scaffolded plugin.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/create")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"demo","template":"statusline"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {body}");
+        assert!(
+            snapshot_plugin(&state.plugins.read().unwrap(), "demo").is_none(),
+            "a failed save must not register the created plugin"
+        );
+
+        // Enablement of an installed disabled plugin must fail before
+        // changing the runtime.
+        std::fs::write(
+            plugins_root.join("demo").join("fcode-plugin.toml"),
+            trust_manifest("installed", "1.0.0"),
+        )
+        .expect("rewrite manifest");
+        let runtime = discover_and_load_runtime_in(None, &plugins_root, &state_path);
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(plugins_root).with_state(Arc::clone(&state));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/installed/enable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {body}");
+        assert!(
+            !snapshot_plugin(&state.plugins.read().unwrap(), "installed")
+                .expect("plugin registered")
+                .enabled,
+            "a failed save must leave the plugin disabled in the runtime"
         );
     }
 

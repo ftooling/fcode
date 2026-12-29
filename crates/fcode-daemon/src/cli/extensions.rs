@@ -106,6 +106,40 @@ fn plugin_list_lines(discovery: &extensions::PluginDiscovery) -> Vec<String> {
     lines
 }
 
+/// How `fcode plugins enable|disable` applied a toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PluginToggleOutcome {
+    /// A running daemon accepted the change through its enable/disable route.
+    Daemon,
+    /// No daemon answered; the shared state file was written directly.
+    File,
+    /// A daemon answered but did not know the plugin yet; the shared state
+    /// file was written and the daemon picks it up on its next start.
+    NextDaemonStart,
+}
+
+async fn toggle_plugin(
+    api: &Api,
+    name: &str,
+    enabled: bool,
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<PluginToggleOutcome, String> {
+    if api.health().await {
+        let action = if enabled { "enable" } else { "disable" };
+        let path = format!("/api/v1/plugins/{}/{action}", urlencode(name));
+        match api.post(&path, json!({})).await {
+            Ok(_) => return Ok(PluginToggleOutcome::Daemon),
+            Err(error) if error.contains("plugin resource not found") => {
+                save()?;
+                return Ok(PluginToggleOutcome::NextDaemonStart);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    save()?;
+    Ok(PluginToggleOutcome::File)
+}
+
 pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
     let command = args.first().cloned().unwrap_or_else(|| "list".to_string());
     if !args.is_empty() {
@@ -246,9 +280,34 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
         "enable" | "disable" => {
             let name = args
                 .first()
+                .cloned()
                 .ok_or("plugins enable/disable requires a name")?;
-            extensions::set_plugin_enabled(&cwd, name, command == "enable")?;
-            println!("{command}d {name}");
+            let enabled = command == "enable";
+            run_async(async move {
+                let api = Api::new()?;
+                let save_name = name.clone();
+                let save_cwd = cwd.clone();
+                let outcome = toggle_plugin(&api, &name, enabled, move || {
+                    extensions::set_plugin_enabled(&save_cwd, &save_name, enabled)
+                })
+                .await?;
+                match outcome {
+                    PluginToggleOutcome::Daemon | PluginToggleOutcome::File => {
+                        println!("{} {name}", if enabled { "enabled" } else { "disabled" });
+                    }
+                    PluginToggleOutcome::NextDaemonStart if enabled => {
+                        println!(
+                            "enabled {name}; the running daemon does not know this plugin yet, so it starts with the next daemon start"
+                        );
+                    }
+                    PluginToggleOutcome::NextDaemonStart => {
+                        println!(
+                            "disabled {name}; the running daemon does not know this plugin yet, so the change applies at the next daemon start"
+                        );
+                    }
+                }
+                Ok(())
+            })?;
         }
         "inspect" => {
             let name = args.first().ok_or("plugins inspect requires a name")?;
@@ -782,6 +841,7 @@ mod tests {
             plugins: Vec::new(),
             broken: vec![extensions::BrokenPlugin {
                 path: "/plugins/ghost/fcode-plugin.toml".to_string(),
+                name: None,
                 reason: "invalid TOML".to_string(),
             }],
         };
@@ -833,5 +893,87 @@ mod tests {
         };
         let lines = plugin_list_lines(&discovery);
         assert_eq!(lines.len(), 1, "{lines:?}");
+    }
+
+    async fn spawn_plugin_daemon(
+        error: Option<&'static str>,
+    ) -> (Api, tokio::task::JoinHandle<()>) {
+        use axum::extract::Path as AxumPath;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        let handler = move |AxumPath(_name): AxumPath<String>| {
+            let error = error.map(str::to_string);
+            async move {
+                match error {
+                    Some(error) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "ok": false, "error": error })),
+                    ),
+                    None => (StatusCode::OK, Json(json!({ "ok": true }))),
+                }
+            }
+        };
+        let app = Router::new()
+            .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
+            .route("/api/v1/plugins/{name}/enable", post(handler))
+            .route("/api/v1/plugins/{name}/disable", post(handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let api = Api::with_base(format!("http://{addr}")).expect("api");
+        (api, server)
+    }
+
+    #[tokio::test]
+    async fn toggle_uses_a_running_daemon_instead_of_writing_the_file() {
+        let (api, server) = spawn_plugin_daemon(None).await;
+        let outcome = toggle_plugin(&api, "known", true, || {
+            Err("the shared state file must not be touched".to_string())
+        })
+        .await
+        .expect("daemon toggle");
+        assert_eq!(outcome, PluginToggleOutcome::Daemon);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn toggle_of_plugin_unknown_to_the_daemon_writes_the_file_for_next_start() {
+        let (api, server) = spawn_plugin_daemon(Some("plugin resource not found: fresh")).await;
+        let saved = std::cell::Cell::new(false);
+        let outcome = toggle_plugin(&api, "fresh", true, || {
+            saved.set(true);
+            Ok(())
+        })
+        .await
+        .expect("fallback toggle");
+        assert_eq!(outcome, PluginToggleOutcome::NextDaemonStart);
+        assert!(saved.get());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn toggle_without_a_daemon_writes_the_file() {
+        // Bind and hold a listener without serving HTTP so health times out.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let api = Api::with_base(format!("http://{addr}")).expect("api");
+        let saved = std::cell::Cell::new(false);
+        let outcome = toggle_plugin(&api, "quiet", false, || {
+            saved.set(true);
+            Ok(())
+        })
+        .await
+        .expect("file toggle");
+        assert_eq!(outcome, PluginToggleOutcome::File);
+        assert!(saved.get());
+        drop(listener);
     }
 }

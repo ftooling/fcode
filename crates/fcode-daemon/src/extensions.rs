@@ -739,8 +739,24 @@ impl PluginEnableState {
 pub struct BrokenPlugin {
     /// Path of the `fcode-plugin.toml` that could not be loaded.
     pub path: String,
+    /// Declared manifest name when the TOML could be read, for matching a
+    /// readable manifest that failed validation in a differently named folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Why the shared reader rejected it.
     pub reason: String,
+}
+
+/// Best-effort read of the declared top-level `name` from manifest text that
+/// failed full parsing or validation.
+fn declared_manifest_name(text: &str) -> Option<String> {
+    let toml::Value::Table(table) = toml::from_str::<toml::Value>(text).ok()? else {
+        return None;
+    };
+    match table.get("name") {
+        Some(toml::Value::String(name)) => Some(name.clone()),
+        _ => None,
+    }
 }
 
 /// One scan of the plugin roots: every valid plugin plus every manifest that
@@ -754,16 +770,21 @@ pub struct PluginDiscovery {
 }
 
 impl PluginDiscovery {
-    /// The broken manifest that belongs to the plugin directory named `name`,
-    /// if the name failed to load rather than being absent.
+    /// The broken manifest that belongs to `name`, matching the declared
+    /// manifest name when readable and falling back to the directory name.
     #[must_use]
     pub fn broken_for(&self, name: &str) -> Option<&BrokenPlugin> {
-        self.broken.iter().find(|broken| {
-            Path::new(&broken.path)
-                .parent()
-                .and_then(|parent| parent.file_name())
-                .is_some_and(|dir| dir == name)
-        })
+        self.broken
+            .iter()
+            .find(|broken| broken.name.as_deref() == Some(name))
+            .or_else(|| {
+                self.broken.iter().find(|broken| {
+                    Path::new(&broken.path)
+                        .parent()
+                        .and_then(|parent| parent.file_name())
+                        .is_some_and(|dir| dir == name)
+                })
+            })
     }
 
     /// The error used when a plugin cannot be inspected or enabled: a missing
@@ -819,15 +840,28 @@ pub fn discover_plugins_in(
                 continue;
             }
             let dir = entry.path();
-            let manifest_path = dir.join("fcode-plugin.toml");
-            if !manifest_path.is_file() {
+            if !dir.is_dir() {
                 continue;
+            }
+            let manifest_path = dir.join("fcode-plugin.toml");
+            match std::fs::symlink_metadata(&manifest_path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    discovery.broken.push(BrokenPlugin {
+                        path: display_path(&manifest_path),
+                        name: None,
+                        reason: error.to_string(),
+                    });
+                    continue;
+                }
             }
             let text = match std::fs::read_to_string(&manifest_path) {
                 Ok(text) => text,
                 Err(error) => {
                     discovery.broken.push(BrokenPlugin {
                         path: display_path(&manifest_path),
+                        name: None,
                         reason: error.to_string(),
                     });
                     continue;
@@ -838,6 +872,7 @@ pub fn discover_plugins_in(
                 Err(error) => {
                     discovery.broken.push(BrokenPlugin {
                         path: display_path(&manifest_path),
+                        name: declared_manifest_name(&text),
                         reason: error.to_string(),
                     });
                     continue;
@@ -849,6 +884,7 @@ pub fn discover_plugins_in(
             if let Err(error) = fcode_plugin::validate_plugin_files(&manifest, &dir) {
                 discovery.broken.push(BrokenPlugin {
                     path: display_path(&manifest_path),
+                    name: Some(manifest.name),
                     reason: error.to_string(),
                 });
                 continue;
@@ -945,26 +981,53 @@ pub fn load_plugin_enable_state(path: &Path) -> PluginEnableState {
     }
 }
 
-/// Read-modify-write the shared state document, preserving keys this version
-/// does not know about.
+/// The sidecar file used for the cross-process enabled-state lock.
+fn plugin_state_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Read-modify-write the shared state document under one cross-process lock,
+/// preserving keys this version does not know about. Refuses an existing file
+/// that is not valid JSON rather than overwriting it.
 fn update_plugin_state_document(
     path: &Path,
     update: impl FnOnce(&mut Value),
 ) -> Result<(), String> {
-    let mut value = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    update(&mut value);
+    use fs2::FileExt;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    std::fs::write(
-        path,
-        serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(plugin_state_lock_path(path))
+        .map_err(|error| format!("cannot open plugin state lock: {error}"))?;
+    lock.lock_exclusive()
+        .map_err(|error| format!("cannot lock plugin state: {error}"))?;
+    let result = (|| {
+        let mut value = match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let parsed: Value = serde_json::from_str(&text)
+                    .map_err(|error| format!("{} must be valid JSON: {error}", path.display()))?;
+                if !parsed.is_object() {
+                    return Err(format!("{} must be a JSON object", path.display()));
+                }
+                parsed
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        };
+        update(&mut value);
+        let text = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+        crate::config_raw::atomic_write(path, &text)
+    })();
+    let _ = FileExt::unlock(&lock);
+    result
 }
 
 /// Records a user plugin's enabled state in one state file, shared by the CLI
@@ -1584,6 +1647,144 @@ args = ["fmt"]
                 broken.reason
             );
         }
+    }
+
+    #[test]
+    fn broken_manifest_matches_declared_name_then_falls_back_to_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("empty-workspace");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+
+        // Install directory derived from a repository URL differs from the
+        // declared manifest name. A readable manifest that fails validation is
+        // still matched by its declared name.
+        let renamed = user_root.join("freverse-plugin");
+        std::fs::create_dir_all(&renamed).expect("mkdir");
+        std::fs::write(
+            renamed.join("fcode-plugin.toml"),
+            "name = \"freverse\"\nversion = \"1.0.0\"\n",
+        )
+        .expect("write manifest");
+        // A manifest whose TOML cannot be read has no declared name and still
+        // matches by its directory name.
+        let unreadable = user_root.join("legacy");
+        std::fs::create_dir_all(&unreadable).expect("mkdir");
+        std::fs::write(unreadable.join("fcode-plugin.toml"), "not = [valid")
+            .expect("write invalid toml");
+
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert_eq!(discovery.broken.len(), 2, "{:?}", discovery.broken);
+
+        let by_name = discovery.missing_message("freverse");
+        assert!(by_name.contains("invalid manifest"), "{by_name}");
+        assert!(by_name.contains("freverse-plugin"), "{by_name}");
+        assert!(by_name.contains("description"), "{by_name}");
+        let error = super::set_plugin_enabled_in(&workspace, &user_root, &state, "freverse", true)
+            .expect_err("a broken manifest cannot be enabled");
+        assert!(error.contains("freverse-plugin"), "{error}");
+
+        let by_directory = discovery.missing_message("legacy");
+        assert!(by_directory.contains("invalid manifest"), "{by_directory}");
+        assert!(
+            by_directory.contains("legacy/fcode-plugin.toml"),
+            "{by_directory}"
+        );
+    }
+
+    #[test]
+    fn dangling_manifest_symlink_is_broken_and_stray_files_are_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("empty-workspace");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        std::fs::create_dir_all(&user_root).expect("mkdir");
+        std::fs::write(user_root.join("stray.txt"), "not a plugin").expect("write stray");
+
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert!(discovery.broken.is_empty(), "{:?}", discovery.broken);
+
+        #[cfg(unix)]
+        {
+            let plugin_dir = user_root.join("dangling");
+            std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+            std::os::unix::fs::symlink(
+                plugin_dir.join("missing.toml"),
+                plugin_dir.join("fcode-plugin.toml"),
+            )
+            .expect("symlink manifest");
+            let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+            assert_eq!(discovery.broken.len(), 1, "{:?}", discovery.broken);
+            assert!(
+                discovery.broken[0]
+                    .path
+                    .ends_with("dangling/fcode-plugin.toml")
+            );
+            assert!(
+                !discovery.broken[0].reason.is_empty(),
+                "dangling symlink must report its read error"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_state_refuses_invalid_json_without_overwriting_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("plugins-enabled.json");
+        let original = "{ not json";
+        std::fs::write(&state, original).expect("write corrupt state");
+        let error = super::persist_plugin_enabled(&state, "demo", true)
+            .expect_err("invalid JSON must be refused");
+        assert!(
+            error.contains(&state.display().to_string()),
+            "error must name the path: {error}"
+        );
+        assert!(error.contains("valid JSON"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&state).expect("read state"),
+            original,
+            "the corrupt file must not be overwritten"
+        );
+    }
+
+    #[test]
+    fn plugin_state_update_waits_for_the_cross_process_lock() {
+        use fs2::FileExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("plugins-enabled.json");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(super::plugin_state_lock_path(&state))
+            .expect("open lock");
+        lock.lock_exclusive().expect("hold lock");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || {
+            let result = super::persist_plugin_enabled(&worker_state, "demo", true);
+            let _ = sender.send(result);
+        });
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(150))
+                .is_err(),
+            "state update must wait for the cross-process lock"
+        );
+        assert!(!state.exists(), "nothing may be written while locked");
+        FileExt::unlock(&lock).expect("unlock");
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker finished")
+            .expect("persist succeeded");
+        worker.join().expect("worker thread");
+        assert_eq!(
+            super::load_plugin_state_from(&state),
+            vec!["demo".to_string()]
+        );
     }
 
     #[test]
