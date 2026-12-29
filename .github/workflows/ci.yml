@@ -336,7 +336,7 @@ jobs:
 
       - name: Install namcap
         run: |
-          pacman -Syu --noconfirm --needed namcap
+          pacman -Syu --noconfirm --needed namcap gcc-libs
           useradd --home-dir /var/lib/builder --create-home builder
 
       - name: Validate PKGBUILD, build package and run namcap
