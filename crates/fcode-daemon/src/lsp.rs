@@ -2463,6 +2463,8 @@ done
     #[cfg(unix)]
     const MOCK_LSP_VERSION_SCRIPT: &str = r#"#!/bin/sh
 marker="$1"
+release="$2"
+sent="$3"
 cr=$(printf '\r')
 send_frame() {
   body="$1"
@@ -2507,8 +2509,9 @@ while IFS= read -r line || [ -n "$line" ]; do
           printf '%s' "$((n + 1))" > "$marker"
           if [ "$n" -eq 0 ]; then
             send_diag "$uri" "$ver" "target-fresh"
-            ( sleep 1
-              send_diag "$uri" "$ver" "late-pub" ) &
+            ( while [ ! -e "$release" ]; do sleep 0.05; done
+              send_diag "$uri" "$ver" "late-pub"
+              printf done > "$sent" ) &
           else
             send_diag "$uri" "$ver" "target-reopened"
           fi
@@ -2578,7 +2581,13 @@ done
         let root = tempfile::tempdir().expect("root");
         let script = write_mock_script(root.path(), "version_lsp.sh", MOCK_LSP_VERSION_SCRIPT);
         let marker = root.path().join("marker");
-        let args = vec![marker.to_string_lossy().into_owned()];
+        let release = root.path().join("release");
+        let sent = root.path().join("sent");
+        let args = vec![
+            marker.to_string_lossy().into_owned(),
+            release.to_string_lossy().into_owned(),
+            sent.to_string_lossy().into_owned(),
+        ];
         if !sandbox_available() {
             assert_no_server_without_sandbox(&script, &args, root.path()).await;
             return;
@@ -2605,9 +2614,21 @@ done
                 .expect("filler edit reports");
             assert!(ack.contains("ack"), "filler {index}: {ack}");
         }
-        // The delayed publication for the first open now sits in the queue
-        // while the client is idle; the reopen must not accept it.
-        tokio::time::sleep(Duration::from_millis(1300)).await;
+        // Release the delayed publication only now, after every filler
+        // finished: no filler can consume it, and the reopen faces it in
+        // the queue for certain. The `sent` marker confirms the mock wrote
+        // it to the shared stdout pipe before the reopen sends its own
+        // bytes, and the pipe is FIFO, so the client reads `late-pub`
+        // first.
+        std::fs::write(&release, "go\n").expect("release");
+        let sent_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !sent.exists() && std::time::Instant::now() < sent_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            sent.exists(),
+            "the mock never released the delayed publication"
+        );
         let reopened = manager
             .diagnostics_after_edit(root.path(), &target, allow_all)
             .await
