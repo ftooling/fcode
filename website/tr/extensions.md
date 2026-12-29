@@ -1,5 +1,6 @@
 ---
-description: "fcode'u sabitlenmiş beceriler, Cordis tarzı eklentiler, tek tıkla bağlayıcılar ve MCP sunucularıyla genişletin; CLI komutlarını ve manifest kurallarını okuyun."
+description: "Beceriler, eklentiler, tek tıkla bağlayıcılar ve yerel ya da uzak MCP sunucularıyla fcode'a yetenek ekleyin; güvenli tutan kuralları görün."
+tagline: "Beceriler, eklentiler, bağlayıcılar ve MCP sunucularıyla yetenek ekleyin."
 ---
 
 # Uzantılar: MCP, Eklentiler, Beceriler

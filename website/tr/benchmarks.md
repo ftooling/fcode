@@ -1,5 +1,6 @@
 ---
-description: "fcode başlatma süresi, bellek ayak izi, ikili boyutu ve harness kıyaslama sonuçlarını; her sayının arkasındaki CI ortamı, yöntem ve uyarılarla inceleyin."
+description: "Ölçülen açılış süresi, bellek kullanımı, ikili boyut ve kodlama ajanı karşılaştırma sonuçlarını; her sayının arkasındaki ortam, yöntem ve uyarıları inceleyin."
+tagline: "Ölçülen açılış süresi, bellek kullanımı, ikili boyut ve kodlama ajanı sonuçları."
 ---
 
 # Kıyaslamalar

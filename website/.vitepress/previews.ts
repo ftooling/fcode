@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
-import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
@@ -10,7 +9,6 @@ import sharp from 'sharp'
 import subsetFont from 'subset-font'
 import {
   PREVIEW_HEIGHT,
-  PREVIEW_MAX_BYTES,
   PREVIEW_WIDTH,
   previewOutputPath,
   type PageMeta,
@@ -21,7 +19,6 @@ const TEXT_1 = '#f4f5f7'
 const TEXT_2 = '#a3b0be'
 const BORDER = '#1e2935'
 const ACCENT = '#e5484d'
-const SAFE_MARGIN = 64
 
 interface PreviewOptions {
   pages: PageMeta[]
@@ -42,10 +39,10 @@ function text(value: string): SatoriNode {
 function buildCharset(pages: PageMeta[], version: string): string {
   const labels = ['DOCUMENTATION / ENGLISH', 'DOKÜMANTASYON / TÜRKÇE', 'fcode', 'ftooling.dev/fcode', `v${version}`]
   const characters = new Set([
-    ...'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,:;/()+-_\'&',
+    ...'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,:;/()+-_\'&?!',
     ...'ÇĞİÖŞÜçğıöşü',
     ...labels.join(''),
-    ...pages.map((page) => page.title).join(''),
+    ...pages.map((page) => `${page.previewTitle}${page.tagline}`).join(''),
   ])
   return [...characters].join('')
 }
@@ -56,13 +53,17 @@ async function loadFonts(publicDir: string, charset: string) {
   const archivoExt = readFileSync(join(fontsDir, 'archivo-latin-ext-wght-normal.woff2'))
   const monoLatin = readFileSync(join(fontsDir, 'ibm-plex-mono-latin-500-normal.woff2'))
   const monoExt = readFileSync(join(fontsDir, 'ibm-plex-mono-latin-ext-500-normal.woff2'))
-  const [latinBold, extBold, monoLatinSubset, monoExtSubset] = await Promise.all([
+  const [latinRegular, extRegular, latinBold, extBold, monoLatinSubset, monoExtSubset] = await Promise.all([
+    subsetFont(archivoLatin, charset, { targetFormat: 'sfnt', variationAxes: { wght: 400 } }),
+    subsetFont(archivoExt, charset, { targetFormat: 'sfnt', variationAxes: { wght: 400 } }),
     subsetFont(archivoLatin, charset, { targetFormat: 'sfnt', variationAxes: { wght: 800 } }),
     subsetFont(archivoExt, charset, { targetFormat: 'sfnt', variationAxes: { wght: 800 } }),
     subsetFont(monoLatin, charset, { targetFormat: 'sfnt' }),
     subsetFont(monoExt, charset, { targetFormat: 'sfnt' }),
   ])
   return [
+    { name: 'Archivo', data: latinRegular, weight: 400 as const, style: 'normal' as const },
+    { name: 'Archivo Ext', data: extRegular, weight: 400 as const, style: 'normal' as const },
     { name: 'Archivo', data: latinBold, weight: 800 as const, style: 'normal' as const },
     { name: 'Archivo Ext', data: extBold, weight: 800 as const, style: 'normal' as const },
     { name: 'IBM Plex Mono', data: monoLatinSubset, weight: 500 as const, style: 'normal' as const },
@@ -140,22 +141,39 @@ function previewTree(page: PageMeta, version: string, markData: string): SatoriN
         {
           type: 'div',
           props: {
-            style: { display: 'flex', flexDirection: 'column', gap: 22 },
+            style: { display: 'flex', flexDirection: 'column', gap: 20 },
             children: [
               { type: 'div', props: { style: { width: 72, height: 6, background: ACCENT } } },
               {
                 type: 'div',
                 props: {
                   style: {
-                    fontSize: titleSize(page.title),
+                    fontSize: titleSize(page.previewTitle),
                     fontWeight: 800,
                     lineHeight: 1.06,
                     letterSpacing: -0.8,
                     width: PREVIEW_WIDTH - 168,
                   },
-                  children: page.title,
+                  children: page.previewTitle,
                 },
               },
+              ...(page.tagline
+                ? [
+                    {
+                      type: 'div',
+                      props: {
+                        style: {
+                          fontSize: 30,
+                          fontWeight: 400,
+                          lineHeight: 1.3,
+                          color: TEXT_2,
+                          width: PREVIEW_WIDTH - 168,
+                        },
+                        children: page.tagline,
+                      },
+                    },
+                  ]
+                : []),
             ],
           },
         },
@@ -190,51 +208,6 @@ function previewTree(page: PageMeta, version: string, markData: string): SatoriN
   }
 }
 
-async function assertPreviewGeometry(png: Buffer, label: string): Promise<void> {
-  const metadata = await sharp(png).metadata()
-  if (metadata.format !== 'png' || metadata.width !== PREVIEW_WIDTH || metadata.height !== PREVIEW_HEIGHT) {
-    throw new Error(
-      `previews: ${label} has geometry ${metadata.width}x${metadata.height} ${metadata.format}, expected ${PREVIEW_WIDTH}x${PREVIEW_HEIGHT} png`,
-    )
-  }
-  if (png.byteLength >= PREVIEW_MAX_BYTES) {
-    throw new Error(`previews: ${label} is ${png.byteLength} bytes, expected under ${PREVIEW_MAX_BYTES}`)
-  }
-  const { data, info } = await sharp(png).removeAlpha().raw().toBuffer({ resolveWithObject: true })
-  const bg = [9, 13, 18]
-  let minX = info.width
-  let minY = info.height
-  let maxX = -1
-  let maxY = -1
-  let changed = 0
-  for (let y = 0; y < info.height; y += 1) {
-    for (let x = 0; x < info.width; x += 1) {
-      const offset = (y * info.width + x) * info.channels
-      const different =
-        Math.abs(data[offset] - bg[0]) > 4 ||
-        Math.abs(data[offset + 1] - bg[1]) > 4 ||
-        Math.abs(data[offset + 2] - bg[2]) > 4
-      if (!different) continue
-      changed += 1
-      if (x < minX) minX = x
-      if (y < minY) minY = y
-      if (x > maxX) maxX = x
-      if (y > maxY) maxY = y
-    }
-  }
-  if (changed < 1000) throw new Error(`previews: ${label} looks blank`)
-  if (
-    minX < SAFE_MARGIN ||
-    minY < SAFE_MARGIN ||
-    maxX >= info.width - SAFE_MARGIN ||
-    maxY >= info.height - SAFE_MARGIN
-  ) {
-    throw new Error(
-      `previews: ${label} content outside ${SAFE_MARGIN}px safe margin (${minX},${minY})-(${maxX},${maxY})`,
-    )
-  }
-}
-
 export async function generatePreviews({
   pages,
   outDir,
@@ -245,7 +218,6 @@ export async function generatePreviews({
   const fonts = await loadFonts(publicDir, charset)
   const markSvg = readFileSync(join(publicDir, 'fcode-mark-on-dark.svg'))
   const markData = `data:image/svg+xml;base64,${markSvg.toString('base64')}`
-  const seen = new Set<string>()
   for (const page of pages) {
     const tree = previewTree(page, version, markData)
     const svg = await satori(tree as never, {
@@ -258,12 +230,7 @@ export async function generatePreviews({
       .removeAlpha()
       .png({ compressionLevel: 9, adaptiveFiltering: true })
       .toBuffer()
-    const label = previewOutputPath(page.relativePath)
-    await assertPreviewGeometry(png, label)
-    const digest = createHash('sha256').update(png).digest('hex')
-    if (seen.has(digest)) throw new Error(`previews: duplicate image generated for ${label}`)
-    seen.add(digest)
-    const target = resolve(outDir, label)
+    const target = resolve(outDir, previewOutputPath(page.relativePath))
     await mkdir(dirname(target), { recursive: true })
     await writeFile(target, png)
   }

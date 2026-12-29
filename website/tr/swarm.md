@@ -1,5 +1,6 @@
 ---
-description: "Yerleşik /swarm orkestrasyonunu anlayın: planlayıcı ve eleştirmen sözleşmeleri, paralel worktree'ler, dosya kilitleri ve büyük görevler için salt okunur roller."
+description: "fcode'un büyük görevleri planlayıcı, denetçi ve ayrı klasörlerdeki paralel çalışanlara nasıl böldüğünü; çakışan düzenlemeleri durduran kilitleri okuyun."
+tagline: "/swarm büyük görevleri bir denetçiyle birlikte paralel çalışanlara nasıl böler?"
 ---
 
 # Swarm Orkestrasyonu

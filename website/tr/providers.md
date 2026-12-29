@@ -1,5 +1,6 @@
 ---
-description: "fcode sağlayıcılarını ve modellerini yapılandırın: /connect kataloğu, açık model listeleri, gizli yedek yok, KeyPool, yerel uç noktalar ve wire protokolleri."
+description: "Bir model sağlayıcısı bağlayın, anahtarını saklayın ve fcode'un hangi modelleri kullanabileceğini seçin. Her rota açıktır, sessiz yedek yoktur."
+tagline: "Model sağlayıcılarını bağlayın, anahtarları yönetin ve açık model listeleri belirleyin."
 ---
 
 # Sağlayıcılar ve Modeller

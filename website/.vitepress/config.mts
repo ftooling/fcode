@@ -27,9 +27,9 @@ const softwareVersion = releaseData.releases?.[0]?.version
 if (!softwareVersion) throw new Error('website: releases.json is missing the latest release version')
 
 const descriptionEn =
-  'Open source Rust coding agent harness: one event-sourced daemon behind a Ratatui terminal TUI, Tauri v2 desktop app, MCP, strict model allowlist, and /swarm.'
+  'fcode is an open source, local-first coding agent written in Rust: terminal UI, desktop app, CLI and MCP share one daemon on your own machine.'
 const descriptionTr =
-  'Açık kaynak Rust kodlama ajanı fcode: tek olay kaynaklı daemon, Ratatui terminal arayüzü, Tauri v2 masaüstü, sıkı model izin listesi ve yerleşik /swarm.'
+  "fcode, Rust ile yazılmış açık kaynak, yerel öncelikli bir kodlama ajanı: terminal, masaüstü uygulaması, CLI ve MCP tek bir yerel servisi paylaşır."
 
 const github = 'https://github.com/ftooling/fcode'
 const site = SITE
@@ -44,7 +44,7 @@ const LOCALE_META: Record<
     ogLocale: 'en_US',
     description: descriptionEn,
     softwareDescription:
-      'Native Rust coding agent: one event-sourced daemon behind CLI, Ratatui TUI, Tauri v2 desktop, MCP, ACP, and built-in /swarm.',
+      'Open source, local-first coding agent written in Rust: terminal UI, desktop app, CLI and MCP share one daemon on your own machine.',
     homeTitle: 'fcode · native Rust coding agent',
   },
   tr: {
@@ -52,7 +52,7 @@ const LOCALE_META: Record<
     ogLocale: 'tr_TR',
     description: descriptionTr,
     softwareDescription:
-      'Yerel Rust kodlama ajanı: CLI, Ratatui TUI, Tauri v2 masaüstü, MCP, ACP ve yerleşik /swarm tek olay kaynaklı bir daemon üzerinde çalışır.',
+      'Rust ile yazılmış açık kaynak, yerel öncelikli kodlama ajanı: terminal, masaüstü uygulaması, CLI ve MCP tek bir yerel daemon üzerinde çalışır.',
     homeTitle: 'fcode · yerel Rust kodlama ajanı',
   },
 }

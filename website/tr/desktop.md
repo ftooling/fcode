@@ -1,5 +1,6 @@
 ---
-description: "fcode masaüstü uygulamasını tanıyın: AppShell yerleşimi, besteci kısayolları, komutlar, ayarlar merkezi, güncellemeler ve daemon günlüğü."
+description: "fcode masaüstü uygulamasını kullanın: pencere yerleşimi, mesaj kısayolları, eğik çizgi komutları, ayarlar, güncellemeler ve yerel servis günlüğü."
+tagline: "Masaüstü uygulaması: yerleşim, kısayollar, ayarlar ve güncellemeler tek pencerede."
 ---
 
 # Masaüstü Uygulaması

@@ -1,5 +1,6 @@
 ---
-description: "Understand built-in /swarm orchestration: planner and critic contracts, parallel worktrees, file-lock coordination, and read-only roles for larger tasks."
+description: "See how fcode splits larger tasks across a planner, a reviewer and parallel workers in separate folders, with locks that stop conflicting edits."
+tagline: "How /swarm splits larger tasks across parallel workers with a reviewer."
 ---
 
 # Swarm Orchestration

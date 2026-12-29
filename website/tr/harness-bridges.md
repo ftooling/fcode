@@ -1,5 +1,6 @@
 ---
-description: "İsteğe bağlı harness köprüleri sınırlı görevleri MCP üzerinden başka kodlama ajanlarına devreder; günlük, kapsam ve onay sınırının nasıl korunduğunu öğrenin."
+description: "İsteğe bağlı köprülerin küçük ve sınırlı bir görevi başka bir kodlama ajanına nasıl devrettiğini; dosya, günlük ve onay denetiminin fcode'da kaldığını öğrenin."
+tagline: "İsteğe bağlı köprüler, küçük bir görevi başka bir kodlama ajanına güvenle devreder."
 ---
 
 # Düzenek Köprüleri

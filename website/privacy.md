@@ -1,5 +1,6 @@
 ---
-description: "Learn what fcode collects only with opt-in telemetry, what is never collected, how local binaries stay tracker-free, and the controls for your data."
+description: "See what fcode sends only when you opt in to diagnostics, what it never collects, and how local binaries stay free of trackers and ads."
+tagline: "What fcode sends only when you opt in, and what stays on your machine."
 ---
 
 # Privacy Policy

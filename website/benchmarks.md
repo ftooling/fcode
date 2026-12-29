@@ -1,5 +1,6 @@
 ---
-description: "Review fcode startup time, memory footprint, binary size, and harness benchmark results with the CI environment, method, and caveats behind each number."
+description: "Review measured startup time, memory use, binary size and coding agent benchmark results, plus the test machine, method and caveats behind every number."
+tagline: "Measured startup time, memory use, binary size and coding agent benchmark results."
 ---
 
 # Benchmarks

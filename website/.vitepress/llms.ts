@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
+import { readFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import {
+  cleanTitle,
   markdownOutputPath,
   orderedPages,
   pageHtmlUrl,
@@ -27,7 +29,7 @@ function localizeLinks(markdown: string, base: string): string {
 
 function displayTitle(page: PageMeta): string {
   if (page.route === '') return page.locale === 'tr' ? 'Genel Bakış' : 'Overview'
-  return page.title.replace(/\s*\(v?\d+(?:\.\d+)+\)\s*$/, '').trim() || page.title
+  return cleanTitle(page.title)
 }
 
 function entriesFor(pages: PageMeta[]): string {
@@ -47,17 +49,12 @@ function indexPage(pages: PageMeta[], locale: SiteLocale): PageMeta {
   return found
 }
 
-function buildLlmsTxt(pages: PageMeta[], version: string): string {
+function buildLlmsTxt(pages: PageMeta[]): string {
   const english = pages.filter((page) => page.locale === 'en')
   const turkish = pages.filter((page) => page.locale === 'tr')
-  const summary = indexPage(pages, 'en').description
+  const intro = readFileSync(new URL('./llms-intro.md', import.meta.url), 'utf8').trim()
   return [
-    '# fcode',
-    '',
-    `> ${summary} Release v${version}. License: AGPL-3.0-or-later. Publisher: ftooling.`,
-    '',
-    `Base URL: ${SITE}/`,
-    `Full reference: ${SITE}/llms-full.txt`,
+    intro,
     '',
     localeSection('en', english),
     '',
@@ -104,6 +101,6 @@ export async function generateMarkdownAndLlms({
     await mkdir(dirname(target), { recursive: true })
     await writeFile(target, localizeLinks(page.source, base), 'utf8')
   }
-  await writeFile(resolve(outDir, 'llms.txt'), buildLlmsTxt(ordered, version), 'utf8')
+  await writeFile(resolve(outDir, 'llms.txt'), buildLlmsTxt(ordered), 'utf8')
   await writeFile(resolve(outDir, 'llms-full.txt'), buildLlmsFullTxt(ordered, version, base), 'utf8')
 }

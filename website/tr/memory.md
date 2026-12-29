@@ -1,5 +1,6 @@
 ---
-description: "fcode'un yalnızca eklemeli SQLite oturum günlüğünü ve dört CoALA bellek katmanını, arama altyapısını, CLI araçlarını ve TUI ya da masaüstü incelemesini öğrenin."
+description: "fcode her oturumu yalnızca eklenen bir yerel veritabanı günlüğünde nasıl tutar, aranabilir belleği nasıl kurar ve CLI ya da uygulamada nasıl incelenir?"
+tagline: "fcode oturumları ve belleği nasıl saklar, arar ve incelemenize nasıl izin verir?"
 ---
 
 # Bellek

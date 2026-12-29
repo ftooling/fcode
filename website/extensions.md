@@ -1,5 +1,6 @@
 ---
-description: "Extend fcode with pinned skills, Cordis-style plugins, one-click connectors, and MCP servers, plus the CLI commands and manifest rules that keep them safe."
+description: "Add capabilities to fcode with skills, plugins, one-click connectors and local or remote MCP servers, and see the rules that keep them safe."
+tagline: "Add abilities with skills, plugins, connectors and MCP servers."
 ---
 
 # Extensions: MCP, Plugins, Skills

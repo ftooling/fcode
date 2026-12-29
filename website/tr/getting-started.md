@@ -1,5 +1,6 @@
 ---
-description: "fcode'u kaynaktan kurun, sıfır yapılandırmayla daemon'u başlatın, sağlayıcı bağlayın ve ilk doğrulanmış kodlama görevini CLI ya da TUI'da çalıştırın."
+description: "fcode'u kurun, yerel servisi başlatın, bir model sağlayıcısı bağlayın ve ilk doğrulanmış kodlama görevinizi terminal ya da masaüstü uygulamasından çalıştırın."
+tagline: "fcode'u kurun ve ilk doğrulanmış kodlama görevinizi komut satırından çalıştırın."
 ---
 
 # Başlangıç (v1.0.10)

@@ -744,6 +744,7 @@ test("all internal links, images, demo captures, and page resources resolve with
 test("every page has a unique description, Markdown alternate, preview picture, and release-version structured data", async ({ request }) => {
   expect(LATEST_VERSION, "releases.json latest version").toMatch(/^\d+\.\d+\.\d+/);
   const descriptions = new Map();
+  const taglines = new Map();
   const previews = new Map();
   const previewHashes = new Map();
   const previewAlts = new Map();
@@ -776,6 +777,18 @@ test("every page has a unique description, Markdown alternate, preview picture, 
       expect(markdownResponse.status(), `${label}: markdown status`).toBeLessThan(400);
       const markdown = await markdownResponse.text();
       expect(markdown, `${label}: markdown body`).toContain(description);
+      if (path === "") {
+        const expectedTitle = locale === "tr"
+          ? "Rust ile yazılmış açık kaynak kodlama ajanı"
+          : "Open source coding agent, written in Rust";
+        expect(markdown, `${label}: preview title`).toContain(`previewTitle: ${JSON.stringify(expectedTitle)}`);
+      }
+      const taglineMatch = /^tagline:\s*"([^"]+)"\s*$/m.exec(markdown);
+      expect(taglineMatch, `${label}: tagline`).not.toBeNull();
+      const tagline = taglineMatch[1];
+      expect([...tagline].length, `${label}: tagline length`).toBeLessThanOrEqual(90);
+      expect(taglines.has(tagline), `${label}: tagline duplicates ${taglines.get(tagline)}`).toBe(false);
+      taglines.set(tagline, label);
       markdownAlts.push({ label, canonical: canonicalUrl(locale, path), description, relativeMarkdown });
 
       const ogImage = metaContent(html, "og:image");
@@ -829,6 +842,7 @@ test("every page has a unique description, Markdown alternate, preview picture, 
     }
   }
   expect(descriptions.size, "unique descriptions").toBe(DOC_PATHS.length * 2);
+  expect(taglines.size, "unique taglines").toBe(DOC_PATHS.length * 2);
   expect(previews.size, "unique preview paths").toBe(DOC_PATHS.length * 2);
   expect(previewHashes.size, "unique preview pictures").toBe(DOC_PATHS.length * 2);
   expect(previewAlts.size, "unique preview alt texts").toBe(DOC_PATHS.length * 2);
@@ -839,6 +853,9 @@ test("every page has a unique description, Markdown alternate, preview picture, 
   const llmsFullResponse = await request.get(`${BASE}llms-full.txt`);
   expect(llmsFullResponse.status(), "llms-full.txt status").toBeLessThan(400);
   const llmsFullText = await llmsFullResponse.text();
+  expect(llmsText, "llms.txt intro").toContain("`fcode` keeps one append-only SQLite journal as the source of truth.");
+  expect(llmsText, "llms.txt quick facts").toContain("## Quick facts");
+  expect(llmsText, "llms.txt no fixed release version").not.toMatch(/Release:? v?\d+\.\d+\.\d+/);
   for (const entry of markdownAlts) {
     expect(llmsText, `${entry.label}: llms.txt entry`).toContain(`](${entry.canonical}): ${entry.description}`);
     expect(

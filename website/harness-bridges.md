@@ -1,5 +1,6 @@
 ---
-description: "Learn how optional harness bridges delegate bounded tasks from fcode to other coding agents over MCP while preserving journal, scope, and approval rules."
+description: "Learn how optional bridges hand a small, limited task to another coding agent while fcode keeps control of files, logs and approvals."
+tagline: "Optional bridges let fcode hand a small task to another coding agent safely."
 ---
 
 # Harness Bridges

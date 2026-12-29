@@ -1,5 +1,6 @@
 ---
-description: "fcode'a katkıda bulunun: depo kuralları, Rust kod değişmezleri, yerel kurulum, biçimlendirme, just ci kapıları, belge akışı, commit hijyeni ve ADR beklentileri."
+description: "fcode deposunu nasıl kuracağınızı, Rust ve belge kurallarını, yerel kontrolleri ve temiz bir değişikliğin nasıl hazırlanacağını öğrenin."
+tagline: "Proje kurulumu, katkı kuralları ve tüm yerel kontroller nasıl çalıştırılır."
 ---
 
 # Katkıda Bulunma

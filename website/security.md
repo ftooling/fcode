@@ -1,5 +1,6 @@
 ---
-description: "Read the fcode security model: trust boundaries, model allowlist, sandboxed shell and paths, SSRF guard, permission modes, plugins, and code signing."
+description: "Read the rules that keep fcode safe: explicit model lists, restricted shell commands and files, network checks, permissions, plugins and code signing."
+tagline: "What keeps fcode safe: isolated commands, permissions, allowlists and code signing."
 ---
 
 # Security Model

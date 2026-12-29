@@ -1,5 +1,6 @@
 ---
-description: "Check the open standards fcode implements: MCP, ACP, provider wire formats, OpenTelemetry, SQLite, pinned Rust crates, and what is explicitly not claimed."
+description: "Check which open protocols and formats fcode uses, how each version is pinned in the code, and what the project does not claim to support."
+tagline: "Protocols and formats fcode follows, with pinned versions you can check."
 ---
 
 # Open Standards

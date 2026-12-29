@@ -1,5 +1,6 @@
 ---
-description: "fcode CLI komutlarını, headless çalıştırmaları, TUI tuş kısayollarını ve eğik çizgi komutlarını; Rust kodlama akışı için kayıtlı terminal demolarıyla öğrenin."
+description: "fcode komut satırı aracını ve terminal arayüzünü öğrenin: komutlar, otomatik çalıştırmalar, klavye kısayolları, eğik çizgi komutları ve kayıtlı demolar."
+tagline: "Komutlar, kısayollar, eğik çizgi komutları ve terminal demoları."
 ---
 
 # CLI ve TUI

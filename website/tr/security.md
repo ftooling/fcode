@@ -1,5 +1,6 @@
 ---
-description: "fcode güvenlik modelini okuyun: güven sınırları, model izin listesi, sandbox'lı shell ve yollar, SSRF koruması, izin modları ve eklenti yetenekleri."
+description: "fcode'u güvende tutan kuralları okuyun: açık model listeleri, kısıtlanmış komut ve dosyalar, ağ denetimi, izinler, eklentiler ve kod imzalama."
+tagline: "fcode'u güvende tutan sınırlar: izole komutlar, izinler, izin listeleri ve kod imzalama."
 ---
 
 # Güvenlik Modeli

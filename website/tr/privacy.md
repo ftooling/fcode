@@ -1,5 +1,6 @@
 ---
-description: "İsteğe bağlı telemetriyle nelerin toplandığını, nelerin asla toplanmadığını, yerel ikili dosyaların nasıl takipçisiz kaldığını ve veri kontrollerinizi öğrenin."
+description: "fcode'un yalnızca tanılamaya izin verdiğinizde neler gönderdiğini, neleri asla toplamadığını ve yerel ikili dosyaların nasıl takipçisiz kaldığını görün."
+tagline: "fcode'un yalnızca izin verdiğinizde gönderdikleri ve makinenizde kalanlar."
 ---
 
 # Gizlilik Politikası

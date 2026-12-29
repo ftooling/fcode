@@ -1,5 +1,6 @@
 ---
-description: "Configure fcode providers and models: /connect catalog, explicit model lists, no hidden fallback, KeyPool credentials, local endpoints, and wire protocols."
+description: "Connect a model provider, store its key and choose which models fcode may use. Every route is explicit, with no silent fallback."
+tagline: "Connect model providers, manage keys and set explicit model lists."
 ---
 
 # Providers & Models

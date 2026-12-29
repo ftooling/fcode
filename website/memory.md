@@ -1,5 +1,6 @@
 ---
-description: "See how fcode keeps an append-only SQLite session journal and four CoALA memory layers, with search, CLI tools, and desktop or TUI inspection."
+description: "Learn how fcode keeps every session in a local database log, builds searchable memory on top and lets you inspect it from the CLI or app."
+tagline: "How fcode stores sessions and memory, searches them and lets you inspect them."
 ---
 
 # Memory

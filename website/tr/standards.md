@@ -1,5 +1,6 @@
 ---
-description: "fcode'un açık standartlarını doğrulayın: MCP, ACP, sağlayıcı wire biçimleri, OpenTelemetry, SQLite, sabitlenmiş Rust crate'leri ve iddia edilmeyenler."
+description: "fcode'un hangi açık protokol ve biçimleri kullandığını, her sürümün kodda nasıl sabitlendiğini ve projenin neyi desteklemediğini doğrulayın."
+tagline: "fcode'un izlediği protokoller ve biçimler, denetleyebileceğiniz sabit sürümlerle."
 ---
 
 # Açık Standartlar

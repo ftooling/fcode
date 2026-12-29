@@ -1,5 +1,6 @@
 ---
-description: "Explore the fcode desktop app: AppShell layout, composer shortcuts, slash commands, settings hub, updates, and the daemon log for coding sessions."
+description: "Use the fcode desktop app: window layout, message shortcuts, slash commands, settings, updates and the local service log for coding sessions."
+tagline: "The desktop app: layout, shortcuts, settings, updates and logs in one window."
 ---
 
 # Desktop App
