@@ -16,6 +16,7 @@ const libRs = read("src-tauri/src/lib.rs");
 const mainTs = read("src/main.ts");
 const storeTs = read("src/state/store.ts");
 const trayActivityTs = read("src/lib/tray-activity.ts");
+const bindingsTs = read("src/bindings.ts");
 
 const require = createRequire(new URL("package.json", import.meta.url).href);
 const ts = require("typescript");
@@ -335,4 +336,19 @@ test("tray rust bridge uses installed app identity and off-thread commands", () 
   assert.match(libRs, /async fn tray_session_action\(/);
   assert.match(libRs, /async fn tray_notify_background\(/);
   assert.ok(libRs.includes("refresh_sessions_off_thread"));
+});
+
+test("tray session opens survive a main window that is still loading", () => {
+  assert.match(trayRs, /fn remember_pending_session\(session_id: &str\)/);
+  assert.match(trayRs, /fn take_pending_session\(\) -> Option<String>/);
+  assert.match(trayRs, /fn ack_pending_session\(expected: &str\)/);
+  assert.match(trayRs, /fn open_session_in_desktop_blocking[\s\S]*?remember_pending_session\(id\)/);
+  assert.match(libRs, /fn tray_take_pending_session\(/);
+  assert.match(libRs, /fn tray_ack_pending_session\(/);
+  assert.ok(libRs.includes("tray_take_pending_session,"));
+  assert.ok(libRs.includes("tray_ack_pending_session,"));
+  assert.ok(bindingsTs.includes("trayTakePendingSession"));
+  assert.ok(bindingsTs.includes("trayAckPendingSession"));
+  assert.ok(mainTs.includes("trayTakePendingSession()"));
+  assert.ok(mainTs.includes("trayAckPendingSession(sessionId)"));
 });

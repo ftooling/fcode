@@ -56,6 +56,7 @@ static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LOCALE_TR: AtomicBool = AtomicBool::new(false);
 static SESSIONS: Mutex<Vec<TraySession>> = Mutex::new(Vec::new());
 static MAIN_WINDOW_LOCK: Mutex<()> = Mutex::new(());
+static PENDING_SESSION: Mutex<Option<String>> = Mutex::new(None);
 static POPOVER_TOGGLE_LOCK: Mutex<()> = Mutex::new(());
 static POPOVER_WINDOW_LOCK: Mutex<()> = Mutex::new(());
 static SESSION_REFRESH_LOCK: Mutex<()> = Mutex::new(());
@@ -831,6 +832,33 @@ fn toggle_popover_blocking(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Remember a session the user asked to open, so a main window that has not
+/// registered its `tray-open-session` listener yet can pick it up at boot.
+fn remember_pending_session(session_id: &str) {
+    let mut guard = PENDING_SESSION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(session_id.to_string());
+}
+
+/// Return and clear the session requested during startup.
+pub fn take_pending_session() -> Option<String> {
+    PENDING_SESSION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+}
+
+/// Clear the remembered session once a live window has acknowledged it.
+pub fn ack_pending_session(expected: &str) {
+    let mut guard = PENDING_SESSION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.as_deref() == Some(expected) {
+        *guard = None;
+    }
+}
+
 /// Focus the desktop window on a specific session, or open a new main window
 /// routed to that session when Lightweight Mode destroyed the surface.
 pub async fn open_session_in_desktop(app: &AppHandle, session_id: &str) -> Result<(), String> {
@@ -852,6 +880,7 @@ fn open_session_in_desktop_blocking(app: &AppHandle, session_id: &str) -> Result
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(window) = target_window(app) {
         focus_existing_window(&window)?;
+        remember_pending_session(id);
         window
             .emit_to(window.label(), "tray-open-session", id.to_string())
             .map_err(|error| format!("cannot deliver session open event: {error}"))?;
@@ -1389,6 +1418,17 @@ mod tests {
         assert!(spawn_notification_command(missing).is_err());
         let ok = std::process::Command::new("true");
         assert!(spawn_notification_command(ok).is_ok());
+    }
+
+    #[test]
+    fn pending_session_round_trips_and_acks_only_matching_id() {
+        remember_pending_session("ses-1");
+        ack_pending_session("ses-2");
+        assert_eq!(take_pending_session().as_deref(), Some("ses-1"));
+        assert_eq!(take_pending_session(), None);
+        remember_pending_session("ses-3");
+        ack_pending_session("ses-3");
+        assert_eq!(take_pending_session(), None);
     }
 
     #[test]

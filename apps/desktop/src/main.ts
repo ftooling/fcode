@@ -579,8 +579,18 @@ async function boot(): Promise<void> {
   void commands.traySetLocale(getLocale()).catch(() => {});
   void listen<string>("tray-open-session", (event) => {
     const sessionId = String(event.payload ?? "").trim();
-    if (sessionId) void switchSession(sessionId);
+    if (sessionId) {
+      void commands.trayAckPendingSession(sessionId).catch(() => {});
+      void switchSession(sessionId);
+    }
   }).catch(() => {});
+  void commands
+    .trayTakePendingSession()
+    .then((pending) => {
+      const sessionId = String(pending ?? "").trim();
+      if (sessionId && sessionId !== state.session) void switchSession(sessionId);
+    })
+    .catch(() => {});
   installWebViewContextMenuLockdown();
   bindImagePreviewClicks();
   bindEvents(showShellView);

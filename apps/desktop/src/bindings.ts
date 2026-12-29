@@ -307,6 +307,17 @@ async trayNotifyBackground(kind: string, sessionId: string | null, title: string
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async trayTakePendingSession() : Promise<string | null> {
+    return await TAURI_INVOKE("tray_take_pending_session");
+},
+async trayAckPendingSession(expected: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("tray_ack_pending_session", { expected }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 

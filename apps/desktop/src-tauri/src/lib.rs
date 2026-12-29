@@ -2472,6 +2472,19 @@ async fn tray_session_action(
 
 #[tauri::command]
 #[specta::specta]
+fn tray_take_pending_session() -> Option<String> {
+    tray::take_pending_session()
+}
+
+#[tauri::command]
+#[specta::specta]
+fn tray_ack_pending_session(expected: String) -> Result<(), String> {
+    tray::ack_pending_session(&expected);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
 async fn tray_notify_background(
     app: AppHandle,
     kind: String,
@@ -2520,6 +2533,8 @@ fn specta_builder() -> Builder<tauri::Wry> {
             tray_refresh,
             tray_session_action,
             tray_notify_background,
+            tray_take_pending_session,
+            tray_ack_pending_session,
         ])
         .events(collect_events![PtyOutput])
 }
