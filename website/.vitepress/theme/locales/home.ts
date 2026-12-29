@@ -3,33 +3,52 @@
 
 import type { Locale } from './index'
 
+export type HomeBlockId = 'session' | 'edits' | 'sandbox' | 'models'
+
 export interface HomeBlockCopy {
-  id: string
+  id: HomeBlockId
   title: string
   body: string
   linkLabel: string
   linkPath: string
-  image?: string
-  darkImage?: string
-  lightImage?: string
-  alt: string
-  width: number
-  height: number
 }
 
-export interface HomeLinkCopy {
+export interface HomeEditCopy {
+  windowTitle: string
+  ariaLabel: string
+  sawLabel: string
+  sawLine: string
+  fileLabel: string
+  fileLine: string
+  resultLabel: string
+  result: string
+  undoLabel: string
+  undoLine: string
+}
+
+export interface HomeSandboxRow {
+  id: 'project' | 'ssh' | 'tools'
   label: string
+  state: string
+  tone: 'allow' | 'block'
+}
+
+export interface HomeSpeedMetric {
+  value: string
+  caption: string
+}
+
+export interface HomeAddonCopy {
+  name: string
+  description: string
   href: string
 }
 
 export interface HomeCopy {
   hero: {
-    kicker: string
-    titleLead: string
-    titleAccent: string
+    title: string
     lead: string
     getStarted: string
-    cliTui: string
     viewGithub: string
     latestRelease: string
     installLabel: string
@@ -38,18 +57,37 @@ export interface HomeCopy {
     releaseNotes: string
     mascotAlt: string
     externalNewTab: string
+    mediaLabel: string
+    mediaAlt: string
   }
-  explorer: { kicker: string; title: string; lead: string }
   blocks: HomeBlockCopy[]
+  session: {
+    terminalTitle: string
+    terminalAlt: string
+    desktopTitle: string
+    desktopDarkAlt: string
+    desktopLightAlt: string
+  }
+  edit: HomeEditCopy
+  sandbox: {
+    windowTitle: string
+    ariaLabel: string
+    rows: HomeSandboxRow[]
+  }
+  models: {
+    windowTitle: string
+    ariaLabel: string
+    names: string[]
+  }
   speed: {
     title: string
-    body: string
+    metrics: HomeSpeedMetric[]
     benchmarks: string
     source: string
   }
   addons: {
     label: string
-    items: HomeLinkCopy[]
+    items: HomeAddonCopy[]
   }
   next: {
     label: string
@@ -74,12 +112,9 @@ export const INSTALL_COMMANDS = {
 export const HOME_COPY: Record<Locale, HomeCopy> = {
   en: {
     hero: {
-      kicker: 'OPEN SOURCE CODING AGENT / RUST / LOCAL-FIRST',
-      titleLead: 'One daemon.',
-      titleAccent: 'Every surface.',
-      lead: 'An open source coding agent written in Rust, with one local daemon shared by the terminal, desktop app, CLI, and editor clients.',
-      getStarted: 'Read the docs',
-      cliTui: 'CLI & TUI',
+      title: 'The coding agent that lives on your computer.',
+      lead: 'Open source, written in Rust. Use it in your terminal or as a desktop app.',
+      getStarted: 'Get started',
       viewGithub: 'GitHub',
       latestRelease: 'Latest release',
       installLabel: 'Choose install command',
@@ -88,72 +123,99 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       releaseNotes: 'Release notes',
       mascotAlt: 'fcode companion mascot',
       externalNewTab: 'opens in a new tab',
-    },
-    explorer: {
-      kicker: 'COMMAND EXPLORER',
-      title: 'Run the commands. Read the output.',
-      lead: 'Switch tabs, copy a command, or replay the sequence.',
+      mediaLabel: 'fcode terminal capture',
+      mediaAlt: 'fcode terminal app showing the welcome screen and a session prompt.',
     },
     blocks: [
       {
         id: 'session',
-        title: 'One session, terminal and desktop.',
-        body: 'Start in the terminal and continue in the desktop app. Both show the same session.',
+        title: 'Start in the terminal. Finish on the desktop.',
+        body: 'Both show the same session, so you can switch whenever you want.',
         linkLabel: 'Desktop app',
         linkPath: 'desktop',
-        darkImage: '/diagrams/architecture-dark.svg',
-        lightImage: '/diagrams/architecture-light.svg',
-        alt: 'Diagram: CLI, TUI, and Desktop share one fcode-daemon and SQLite journal over loopback HTTP and SSE; MCP and ACP run as separate stdio processes.',
-        width: 1120,
-        height: 780,
       },
       {
         id: 'edits',
-        title: 'Edits you can refuse or undo.',
-        body: 'An edit is refused when the lines changed since fcode read them, and /undo brings the old state back.',
+        title: "It can't write over a line you just changed.",
+        body: 'This holds for line edits. fcode checks the line number and hash before writing, and /undo restores the last change.',
         linkLabel: 'CLI & TUI',
         linkPath: 'cli-tui',
-        image: '/demo/card/desktop-sessions.webp',
-        alt: 'fcode desktop app showing a session workspace, transcript, sidebar, and checks matrix.',
-        width: 720,
-        height: 450,
       },
       {
         id: 'sandbox',
         title: 'Commands run in a sandbox.',
-        body: 'Landlock on Linux, Seatbelt on macOS, AppContainer on Windows; if the sandbox cannot start, the command does not run (remote WSL and SSH sessions have no sandbox yet).',
+        body: 'This holds for local sessions: Landlock on Linux, Seatbelt on macOS, AppContainer on Windows. If the sandbox cannot start, the command does not run, and remote WSL and SSH sessions have no sandbox yet.',
         linkLabel: 'Security model',
         linkPath: 'security',
-        darkImage: '/diagrams/tool-call-path-dark.svg',
-        lightImage: '/diagrams/tool-call-path-light.svg',
-        alt: 'Diagram titled Five steps of every tool call: write-ahead claim, approval, role and plugin checks, policy and sandbox, and journal outcome. Model output is untrusted; what cannot be checked is refused.',
-        width: 1120,
-        height: 760,
       },
       {
         id: 'models',
-        title: 'Local models or your own key.',
-        body: 'Use Ollama, LM Studio, llama.cpp, or vLLM locally, or connect a provider from /connect with your own key. Providers fcode cannot talk to yet are marked there.',
+        title: 'Use the model you like.',
+        body: 'Run Ollama, LM Studio, llama.cpp, or vLLM locally, or connect Anthropic, OpenAI, or Gemini with your own key.',
         linkLabel: 'Providers',
         linkPath: 'providers',
-        image: '/demo/desktop-settings.webp',
-        alt: 'fcode desktop Settings hub with sections for providers, models, MCP, plugins, skills, connectors, automations, telemetry, updates, shortcuts, and about.',
-        width: 1440,
-        height: 900,
       },
     ],
+    session: {
+      terminalTitle: 'terminal',
+      terminalAlt: 'fcode terminal app showing the welcome screen and a session prompt.',
+      desktopTitle: 'desktop',
+      desktopDarkAlt: 'fcode desktop app in dark theme showing a session workspace, transcript, sidebar, and checks matrix.',
+      desktopLightAlt: 'fcode desktop app in light theme showing a session workspace, transcript, sidebar, and checks matrix.',
+    },
+    edit: {
+      windowTitle: 'edit check',
+      ariaLabel: 'Terminal example: a stale line anchor is refused, then /undo restores the file.',
+      sawLabel: 'agent saw',
+      sawLine: '12#173e4451| let retries = 3;',
+      fileLabel: 'file has',
+      fileLine: '12#a81c1972| let retries = 5;',
+      resultLabel: 'result',
+      result: 'stale anchor',
+      undoLabel: 'undo',
+      undoLine: '/undo',
+    },
+    sandbox: {
+      windowTitle: 'sandbox',
+      ariaLabel: 'Sandbox access for local sessions.',
+      rows: [
+        { id: 'project', label: 'your project', state: 'allowed', tone: 'allow' },
+        { id: 'ssh', label: '~/.ssh', state: 'blocked', tone: 'block' },
+        { id: 'tools', label: 'tools of the system', state: 'allowed', tone: 'allow' },
+      ],
+    },
+    models: {
+      windowTitle: 'providers',
+      ariaLabel: 'Supported model providers.',
+      names: ['Ollama', 'LM Studio', 'llama.cpp', 'vLLM', 'Anthropic', 'OpenAI', 'Gemini'],
+    },
     speed: {
       title: 'Small and fast.',
-      body: 'fcode --version answers in 1.27 ms on Ubuntu, and the idle daemon uses 15.1 MiB.',
+      metrics: [
+        { value: '1.27 ms', caption: 'fcode --version on Ubuntu' },
+        { value: '15 MiB', caption: 'idle daemon memory' },
+      ],
       benchmarks: 'Benchmarks page',
       source: 'Source: results.json',
     },
     addons: {
-      label: 'Add-ons:',
+      label: 'Add-ons',
       items: [
-        { label: 'fsecurity', href: 'https://github.com/ftooling/fsecurity' },
-        { label: 'fmath', href: 'https://github.com/ftooling/fmath' },
-        { label: 'freverse', href: 'https://github.com/ftooling/freverse' },
+        {
+          name: 'fsecurity',
+          description: 'Scope-bound security audits with SARIF reports.',
+          href: 'https://github.com/ftooling/fsecurity',
+        },
+        {
+          name: 'fmath',
+          description: 'Exact math and Lean 4 proof checks.',
+          href: 'https://github.com/ftooling/fmath',
+        },
+        {
+          name: 'freverse',
+          description: 'Static analysis for ELF, PE, and Mach-O binaries.',
+          href: 'https://github.com/ftooling/freverse',
+        },
       ],
     },
     next: {
@@ -172,12 +234,9 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
   },
   tr: {
     hero: {
-      kicker: 'AÇIK KAYNAK KODLAMA AJANI / RUST / YEREL ÖNCELİKLİ',
-      titleLead: 'Tek daemon.',
-      titleAccent: 'Her yüzey.',
-      lead: 'Rust ile yazılmış açık kaynak kodlama ajanı: tek yerel daemon terminal, masaüstü uygulaması, CLI ve editör istemcileri tarafından paylaşılır.',
-      getStarted: 'Belgeleri oku',
-      cliTui: 'CLI & TUI',
+      title: 'Bilgisayarında yaşayan kodlama ajanı.',
+      lead: 'Açık kaynak, Rust ile yazıldı. Terminalde ya da masaüstü uygulamasında kullan.',
+      getStarted: 'Başla',
       viewGithub: 'GitHub',
       latestRelease: 'Güncel sürüm',
       installLabel: 'Kurulum komutunu seç',
@@ -186,72 +245,99 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       releaseNotes: 'Sürüm notları',
       mascotAlt: 'fcode eşlik maskotu',
       externalNewTab: 'yeni sekmede açılır',
-    },
-    explorer: {
-      kicker: 'KOMUT GEZGİNİ',
-      title: 'Komutları çalıştır. Çıktıyı oku.',
-      lead: 'Sekmeler arasında geçin, komutu kopyalayın ya da diziyi tekrar oynatın.',
+      mediaLabel: 'fcode terminal kaydı',
+      mediaAlt: 'fcode terminal uygulaması karşılama ekranını ve oturum istemini gösteriyor.',
     },
     blocks: [
       {
         id: 'session',
-        title: 'Tek oturum, terminal ve masaüstü.',
-        body: 'Terminalde başlayın, masaüstü uygulamasında devam edin. İkisi de aynı oturumu gösterir.',
+        title: 'Terminalde başla, masaüstünde bitir.',
+        body: 'İkisi de aynı oturumu gösterir; istediğin an geçiş yapabilirsin.',
         linkLabel: 'Masaüstü uygulaması',
         linkPath: 'desktop',
-        darkImage: '/diagrams/architecture-dark-tr.svg',
-        lightImage: '/diagrams/architecture-light-tr.svg',
-        alt: 'Tek daemon, beş kullanım yolu başlıklı fcode mimarisi diyagramı: CLI, TUI ve Masaüstü loopback HTTP ve SSE üzerinden fcode-daemon’a bağlanır; daemon fcode.sqlite3 SQLite WAL günlüğünün tek yazarıdır. MCP ve ACP stdio üzerinden ayrı süreçler olarak çalışır: MCP fcode-tools politika motorunu ve şema kilidini paylaşır, ACP kendi SessionEngine’i ve fcode-acp.sqlite3 günlüğüyle çalışır.',
-        width: 1120,
-        height: 780,
       },
       {
         id: 'edits',
-        title: 'Reddedilebilen veya geri alınabilen düzenlemeler.',
-        body: 'fcode satırları okuduktan sonra satırlar değiştiyse düzenleme reddedilir; /undo eski durumu geri getirir.',
+        title: 'Az önce değiştirdiğin satırın üstüne yazamaz.',
+        body: 'Bu, satır düzenlemeleri için de geçerli. fcode yazmadan önce satır numarasını ve hash değerini denetler; /undo son değişikliği geri alır.',
         linkLabel: 'CLI & TUI',
         linkPath: 'cli-tui',
-        image: '/demo/card/desktop-sessions.webp',
-        alt: 'fcode masaüstü uygulaması koyu temada oturum çalışma alanı, transkript, kenar çubuğu ve denetim matrisi gösteriyor.',
-        width: 720,
-        height: 450,
       },
       {
         id: 'sandbox',
         title: 'Komutlar sandbox içinde çalışır.',
-        body: 'Linux’ta Landlock, macOS’ta Seatbelt, Windows’ta AppContainer; sandbox başlatılamazsa komut çalışmaz (uzak WSL ve SSH oturumlarında henüz sandbox yok).',
+        body: "Bu, yerel oturumlar için geçerli: Linux'ta Landlock, macOS'ta Seatbelt, Windows'ta AppContainer. Sandbox başlatılamazsa komut çalışmaz; uzak WSL ve SSH oturumlarında henüz sandbox yok.",
         linkLabel: 'Güvenlik modeli',
         linkPath: 'security',
-        darkImage: '/diagrams/tool-call-path-dark-tr.svg',
-        lightImage: '/diagrams/tool-call-path-light-tr.svg',
-        alt: 'Her araç çağrısında olan beş adım diyagramı: önce kayıt, onay, rol, mod ve eklenti kontrolleri, politika ve sandbox, sonuç günlüğe. Model çıktısına güvenilmez; kontrol edilemeyen istek reddedilir.',
-        width: 1120,
-        height: 760,
       },
       {
         id: 'models',
-        title: 'Yerel modeller veya kendi anahtarınız.',
-        body: 'Ollama, LM Studio, llama.cpp ya da vLLM ile yerel modeller kullanın veya /connect listesinden bir sağlayıcıya kendi anahtarınızla bağlanın. fcode’un henüz konuşamadığı sağlayıcılar orada işaretlenir.',
+        title: 'İstediğin modeli kullan.',
+        body: "Ollama, LM Studio, llama.cpp ya da vLLM'i yerel olarak çalıştır; Anthropic, OpenAI veya Gemini'ye kendi anahtarınla bağlan.",
         linkLabel: 'Sağlayıcılar',
         linkPath: 'providers',
-        image: '/demo/desktop-settings.webp',
-        alt: 'fcode masaüstü Ayarlar merkezi sağlayıcı, model, MCP, eklenti, yetenek, bağlayıcı, otomasyon, telemetri, güncelleme, kısayol ve hakkında bölümlerini gösteriyor.',
-        width: 1440,
-        height: 900,
       },
     ],
+    session: {
+      terminalTitle: 'terminal',
+      terminalAlt: 'fcode terminal uygulaması karşılama ekranını ve oturum istemini gösteriyor.',
+      desktopTitle: 'masaüstü',
+      desktopDarkAlt: 'fcode masaüstü uygulaması koyu temada oturum çalışma alanı, transkript, kenar çubuğu ve denetim matrisi gösteriyor.',
+      desktopLightAlt: 'fcode masaüstü uygulaması açık temada oturum çalışma alanı, transkript, kenar çubuğu ve denetim matrisi gösteriyor.',
+    },
+    edit: {
+      windowTitle: 'düzenleme denetimi',
+      ariaLabel: 'Terminal örneği: eski satır çapası reddedilir, sonra /undo dosyayı geri alır.',
+      sawLabel: 'ajan gördü',
+      sawLine: '12#173e4451| let retries = 3;',
+      fileLabel: 'dosyada',
+      fileLine: '12#a81c1972| let retries = 5;',
+      resultLabel: 'sonuç',
+      result: 'stale anchor',
+      undoLabel: 'geri al',
+      undoLine: '/undo',
+    },
+    sandbox: {
+      windowTitle: 'sandbox',
+      ariaLabel: 'Yerel oturumlarda sandbox erişimi.',
+      rows: [
+        { id: 'project', label: 'projen', state: 'izinli', tone: 'allow' },
+        { id: 'ssh', label: '~/.ssh', state: 'engelli', tone: 'block' },
+        { id: 'tools', label: 'sistem araçları', state: 'izinli', tone: 'allow' },
+      ],
+    },
+    models: {
+      windowTitle: 'sağlayıcılar',
+      ariaLabel: 'Desteklenen model sağlayıcıları.',
+      names: ['Ollama', 'LM Studio', 'llama.cpp', 'vLLM', 'Anthropic', 'OpenAI', 'Gemini'],
+    },
     speed: {
       title: 'Küçük ve hızlı.',
-      body: 'fcode --version Ubuntu’da 1.27 ms yanıt verir, boşta bekleyen daemon 15.1 MiB kullanır.',
+      metrics: [
+        { value: '1.27 ms', caption: "Ubuntu'da fcode --version" },
+        { value: '15 MiB', caption: 'boşta bekleyen daemon belleği' },
+      ],
       benchmarks: 'Kıyaslamalar sayfası',
       source: 'Kaynak: results.json',
     },
     addons: {
-      label: 'Ek paketler:',
+      label: 'Ek paketler',
       items: [
-        { label: 'fsecurity', href: 'https://github.com/ftooling/fsecurity' },
-        { label: 'fmath', href: 'https://github.com/ftooling/fmath' },
-        { label: 'freverse', href: 'https://github.com/ftooling/freverse' },
+        {
+          name: 'fsecurity',
+          description: 'Kapsamı sınırlı güvenlik denetimleri ve SARIF raporları.',
+          href: 'https://github.com/ftooling/fsecurity',
+        },
+        {
+          name: 'fmath',
+          description: 'Kesin matematik ve Lean 4 kanıt kontrolleri.',
+          href: 'https://github.com/ftooling/fmath',
+        },
+        {
+          name: 'freverse',
+          description: 'ELF, PE ve Mach-O ikilileri için statik analiz.',
+          href: 'https://github.com/ftooling/freverse',
+        },
       ],
     },
     next: {

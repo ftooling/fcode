@@ -3,14 +3,14 @@ layout: home
 homeShowcase: true
 title: fcode
 previewTitle: "Open source coding agent, written in Rust"
-titleTemplate: native coding-agent harness
+titleTemplate: open source coding agent
 description: "fcode is an open source, local-first coding agent written in Rust: terminal UI, desktop app, CLI and MCP share one daemon on your own machine."
-tagline: "One local service powers the terminal, desktop app, CLI and MCP on your machine."
+tagline: "One coding agent in your terminal and on your desktop."
 ---
 
 # fcode
 
-Open source coding agent written in Rust. One local daemon serves the terminal UI, desktop app, CLI, and MCP clients. [Read the docs](./getting-started.md).
+The coding agent that lives on your computer. Open source, written in Rust. Use it in your terminal or as a desktop app. [Read the docs](./getting-started.md).
 
 ## Install
 
@@ -26,42 +26,51 @@ Windows:
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 ```
 
-## One session, terminal and desktop
+## Start in the terminal. Finish on the desktop.
 
-Start in the terminal and continue in the desktop app. Both show the same session.
+Start in the terminal and continue in the desktop app. Both show the same session, so you can switch whenever you want.
 
-![Diagram: CLI, TUI, and Desktop share one daemon and SQLite journal](/diagrams/architecture-dark.svg)
+![fcode terminal app showing the welcome screen and a session prompt](/demo/tui-welcome.png)
+
+![fcode desktop app showing a session workspace and checks matrix](/demo/desktop-dark.png)
 
 [Desktop app](./desktop.md)
 
-## Edits you can refuse or undo
+## It can't write over a line you just changed.
 
-An edit is refused when the lines changed since fcode read them, and `/undo` brings the old state back.
+This holds for line edits. fcode checks the line number and hash before writing, and `/undo` restores the last change.
 
-![fcode desktop session with transcript and checks](/demo/card/desktop-sessions.webp)
+```text
+agent saw  12#173e4451| let retries = 3;
+file has   12#a81c1972| let retries = 5;
+result     stale anchor
+$ /undo
+```
 
 [CLI and TUI](./cli-tui.md)
 
-## Commands run in a sandbox
+## Commands run in a sandbox.
 
-Landlock on Linux, Seatbelt on macOS, AppContainer on Windows. If the sandbox cannot start, the command does not run. Remote WSL and SSH sessions have no sandbox yet.
+This holds for local sessions: Landlock on Linux, Seatbelt on macOS, AppContainer on Windows. If the sandbox cannot start, the command does not run, and remote WSL and SSH sessions have no sandbox yet.
 
-![Diagram: five steps of every tool call from policy to sandbox](/diagrams/tool-call-path-dark.svg)
+- your project: allowed
+- `~/.ssh`: blocked
+- tools of the system: allowed
 
 [Security model](./security.md)
 
-## Local models or your own key
+## Use the model you like.
 
-Use Ollama, LM Studio, llama.cpp, or vLLM locally, or connect a provider from `/connect` with your own key.
+Run Ollama, LM Studio, llama.cpp, or vLLM locally, or connect Anthropic, OpenAI, or Gemini with your own key.
 
-![fcode desktop Settings hub](/demo/desktop-settings.webp)
+Ollama, LM Studio, llama.cpp, vLLM, Anthropic, OpenAI, Gemini.
 
 [Providers](./providers.md)
 
 ## Small and fast
 
-`fcode --version` answers in 1.27 ms on Ubuntu, and the idle daemon uses 15.1 MiB. See the [benchmarks page](./benchmarks.md) and [results.json](https://github.com/ftooling/fcode/blob/main/benchmarks/results.json).
+`fcode --version` answers in 1.27 ms on Ubuntu, and the idle daemon uses 15 MiB. See the [benchmarks page](./benchmarks.md) and [results.json](https://github.com/ftooling/fcode/blob/main/benchmarks/results.json).
 
-Add-ons: [fsecurity](https://github.com/ftooling/fsecurity), [fmath](https://github.com/ftooling/fmath), [freverse](https://github.com/ftooling/freverse).
+Add-ons: [fsecurity](https://github.com/ftooling/fsecurity) (scope-bound security audits with SARIF reports), [fmath](https://github.com/ftooling/fmath) (exact math and Lean 4 proof checks), [freverse](https://github.com/ftooling/freverse) (static analysis for ELF, PE, and Mach-O binaries).
 
 Next: [Getting started](./getting-started.md), [GitHub](https://github.com/ftooling/fcode), [Releases](https://github.com/ftooling/fcode/releases).

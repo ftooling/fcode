@@ -2,9 +2,8 @@
 <!-- Copyright (C) 2026 Furkan Köykıran -->
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useData, withBase } from 'vitepress'
-import ProductShowcase from './ProductShowcase.vue'
 import SiteFooter from './SiteFooter.vue'
 import SiteHeader from './SiteHeader.vue'
 import { docsRoute, localeFromRelativePath, SHARED_UI, type Locale } from './locales'
@@ -23,7 +22,13 @@ const heroInstall = computed(() => ({
 }))
 
 const copiedId = ref('')
+const prefersReducedMotion = ref(false)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
+let motionQuery: MediaQueryList | undefined
+
+function syncReducedMotion(): void {
+  prefersReducedMotion.value = Boolean(motionQuery?.matches)
+}
 
 function docsHref(path: string): string {
   return withBase(docsRoute(locale.value, path))
@@ -42,8 +47,15 @@ async function copyCommand(id: string, command: string): Promise<void> {
   }
 }
 
+onMounted(() => {
+  motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+  syncReducedMotion()
+  motionQuery.addEventListener('change', syncReducedMotion)
+})
+
 onBeforeUnmount(() => {
   if (copyTimer) clearTimeout(copyTimer)
+  motionQuery?.removeEventListener('change', syncReducedMotion)
 })
 </script>
 
@@ -55,59 +67,90 @@ onBeforeUnmount(() => {
     <main id="main-content" tabindex="-1">
       <section class="hero" aria-labelledby="hero-title">
         <div class="ft-container hero-inner">
-          <p class="kicker">{{ copy.hero.kicker }}</p>
-          <h1 id="hero-title" class="hero-title">
-            {{ copy.hero.titleLead }}
-            <span class="hero-title-accent">{{ copy.hero.titleAccent }}</span>
-          </h1>
-          <p class="hero-lead">{{ copy.hero.lead }}</p>
-          <div class="hero-actions">
-            <a class="btn btn-primary" :href="docsHref('getting-started')">{{ copy.hero.getStarted }}</a>
-            <a class="btn btn-ghost" :href="docsHref('cli-tui')">{{ copy.hero.cliTui }}</a>
-            <a class="btn btn-ghost" href="https://github.com/ftooling/fcode" target="_blank" rel="noopener noreferrer">
-              {{ copy.hero.viewGithub }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
-            </a>
+          <div class="hero-copy">
+            <h1 id="hero-title" class="hero-title">{{ copy.hero.title }}</h1>
+            <p class="hero-lead">{{ copy.hero.lead }}</p>
+            <div class="hero-actions">
+              <a class="btn btn-primary" :href="docsHref('getting-started')">{{ copy.hero.getStarted }}</a>
+              <a class="btn btn-ghost" href="https://github.com/ftooling/fcode" target="_blank" rel="noopener noreferrer">
+                {{ copy.hero.viewGithub }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
+              </a>
+            </div>
+
+            <div class="hero-install" data-hero-install>
+              <div class="hero-install-tabs" role="tablist" :aria-label="copy.hero.installLabel">
+                <button
+                  type="button"
+                  role="tab"
+                  class="hero-install-tab"
+                  :class="{ 'is-active': heroInstallKind === 'unix' }"
+                  :aria-selected="heroInstallKind === 'unix' ? 'true' : 'false'"
+                  data-install-os="unix"
+                  @click="heroInstallKind = 'unix'"
+                >
+                  {{ copy.hero.osUnix }}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="hero-install-tab"
+                  :class="{ 'is-active': heroInstallKind === 'windows' }"
+                  :aria-selected="heroInstallKind === 'windows' ? 'true' : 'false'"
+                  data-install-os="windows"
+                  @click="heroInstallKind = 'windows'"
+                >
+                  {{ copy.hero.osWindows }}
+                </button>
+              </div>
+              <div class="hero-install-row">
+                <code class="hero-install-cmd"><span class="term-prompt" aria-hidden="true">$</span> {{ heroInstall.command }}</code>
+                <button
+                  type="button"
+                  class="hero-copy-btn"
+                  :class="{ 'is-copied': copiedId === `hero-${heroInstall.id}` }"
+                  :aria-label="`${copy.install.copyAriaPrefix} ${heroInstall.label}`"
+                  data-hero-copy
+                  @click="copyCommand(`hero-${heroInstall.id}`, heroInstall.command)"
+                >
+                  {{ copiedId === `hero-${heroInstall.id}` ? copy.install.copied : copy.install.copy }}
+                </button>
+              </div>
+            </div>
           </div>
 
-          <div class="hero-install" data-hero-install>
-            <div class="hero-install-tabs" role="tablist" :aria-label="copy.hero.installLabel">
-              <button
-                type="button"
-                role="tab"
-                class="hero-install-tab"
-                :class="{ 'is-active': heroInstallKind === 'unix' }"
-                :aria-selected="heroInstallKind === 'unix' ? 'true' : 'false'"
-                data-install-os="unix"
-                @click="heroInstallKind = 'unix'"
+          <figure class="hero-media" data-hero-media>
+            <div class="home-window hero-window">
+              <div class="home-window-bar" aria-hidden="true">
+                <span class="home-window-dots"><span></span><span></span><span></span></span>
+                <span class="home-window-title">fcode</span>
+              </div>
+              <video
+                v-if="!prefersReducedMotion"
+                class="hero-video"
+                :poster="withBase('/demo/tui-welcome.png')"
+                :aria-label="copy.hero.mediaAlt"
+                width="1200"
+                height="720"
+                autoplay
+                muted
+                loop
+                playsinline
+                preload="metadata"
               >
-                {{ copy.hero.osUnix }}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                class="hero-install-tab"
-                :class="{ 'is-active': heroInstallKind === 'windows' }"
-                :aria-selected="heroInstallKind === 'windows' ? 'true' : 'false'"
-                data-install-os="windows"
-                @click="heroInstallKind = 'windows'"
-              >
-                {{ copy.hero.osWindows }}
-              </button>
+                <source :src="withBase('/demo/tui-welcome.webm')" type="video/webm" />
+                <source :src="withBase('/demo/tui-welcome.mp4')" type="video/mp4" />
+              </video>
+              <img
+                v-else
+                class="hero-video-still"
+                :src="withBase('/demo/tui-welcome.png')"
+                :alt="copy.hero.mediaAlt"
+                width="1200"
+                height="720"
+                decoding="async"
+              />
             </div>
-            <div class="hero-install-row">
-              <code class="hero-install-cmd"><span class="term-prompt" aria-hidden="true">$</span> {{ heroInstall.command }}</code>
-              <button
-                type="button"
-                class="hero-copy-btn"
-                :class="{ 'is-copied': copiedId === `hero-${heroInstall.id}` }"
-                :aria-label="`${copy.install.copyAriaPrefix} ${heroInstall.label}`"
-                data-hero-copy
-                @click="copyCommand(`hero-${heroInstall.id}`, heroInstall.command)"
-              >
-                {{ copiedId === `hero-${heroInstall.id}` ? copy.install.copied : copy.install.copy }}
-              </button>
-            </div>
-          </div>
+          </figure>
 
           <div class="hero-release-row">
             <div class="hero-release-meta">
@@ -129,17 +172,6 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="explorer" class="section explorer-section">
-        <div class="ft-container">
-          <div class="section-head">
-            <p class="kicker">{{ copy.explorer.kicker }}</p>
-            <h2 class="section-title">{{ copy.explorer.title }}</h2>
-            <p class="section-lead">{{ copy.explorer.lead }}</p>
-          </div>
-          <ProductShowcase :locale="locale" />
-        </div>
-      </section>
-
       <section id="highlights" class="section home-blocks-section">
         <div class="ft-container home-blocks">
           <article v-for="block in copy.blocks" :key="block.id" class="home-block" :data-home-block="block.id">
@@ -148,13 +180,103 @@ onBeforeUnmount(() => {
               <p class="home-block-body">{{ block.body }}</p>
               <a class="text-link" :href="docsHref(block.linkPath)">{{ block.linkLabel }}</a>
             </div>
-            <figure class="shot home-block-shot">
-              <template v-if="block.darkImage && block.lightImage">
-                <img class="dark-only" :src="withBase(block.darkImage)" :alt="block.alt" :width="block.width" :height="block.height" loading="lazy" decoding="async" />
-                <img class="light-only" :src="withBase(block.lightImage)" :alt="block.alt" :width="block.width" :height="block.height" loading="lazy" decoding="async" />
-              </template>
-              <img v-else-if="block.image" :src="withBase(block.image)" :alt="block.alt" :width="block.width" :height="block.height" loading="lazy" decoding="async" />
-            </figure>
+
+            <div class="home-block-media" :data-block-visual="block.id">
+              <div v-if="block.id === 'session'" class="home-session-media">
+                <figure class="shot home-session-pane">
+                  <img
+                    :src="withBase('/demo/tui-welcome.png')"
+                    :alt="copy.session.terminalAlt"
+                    width="1200"
+                    height="720"
+                    loading="lazy"
+                    decoding="async"
+                  />
+                </figure>
+                <figure class="shot home-session-pane">
+                  <img
+                    class="dark-only"
+                    :src="withBase('/demo/desktop-dark.png')"
+                    :alt="copy.session.desktopDarkAlt"
+                    width="1440"
+                    height="900"
+                    loading="lazy"
+                    decoding="async"
+                  />
+                  <img
+                    class="light-only"
+                    :src="withBase('/demo/desktop-light.png')"
+                    :alt="copy.session.desktopLightAlt"
+                    width="1440"
+                    height="900"
+                    loading="lazy"
+                    decoding="async"
+                  />
+                </figure>
+              </div>
+
+              <div v-else-if="block.id === 'edits'" class="home-window home-edit" role="group" :aria-label="copy.edit.ariaLabel">
+                <div class="home-window-bar" aria-hidden="true">
+                  <span class="home-window-dots"><span></span><span></span><span></span></span>
+                  <span class="home-window-title">{{ copy.edit.windowTitle }}</span>
+                </div>
+                <div class="home-edit-body">
+                  <p class="home-edit-row">
+                    <span class="home-edit-label">{{ copy.edit.sawLabel }}</span>
+                    <code>{{ copy.edit.sawLine }}</code>
+                  </p>
+                  <p class="home-edit-row">
+                    <span class="home-edit-label">{{ copy.edit.fileLabel }}</span>
+                    <code>{{ copy.edit.fileLine }}</code>
+                  </p>
+                  <p class="home-edit-row is-result">
+                    <span class="home-edit-label">{{ copy.edit.resultLabel }}</span>
+                    <code>{{ copy.edit.result }}</code>
+                  </p>
+                  <p class="home-edit-row is-undo">
+                    <span class="home-edit-label">{{ copy.edit.undoLabel }}</span>
+                    <code><span class="term-prompt" aria-hidden="true">$</span> {{ copy.edit.undoLine }}</code>
+                  </p>
+                </div>
+              </div>
+
+              <div v-else-if="block.id === 'sandbox'" class="home-window home-sandbox" role="group" :aria-label="copy.sandbox.ariaLabel">
+                <div class="home-window-bar" aria-hidden="true">
+                  <span class="home-window-dots"><span></span><span></span><span></span></span>
+                  <span class="home-window-title">{{ copy.sandbox.windowTitle }}</span>
+                </div>
+                <ul class="home-sandbox-rows">
+                  <li
+                    v-for="row in copy.sandbox.rows"
+                    :key="row.id"
+                    class="home-sandbox-row"
+                    :class="`is-${row.tone}`"
+                    :data-sandbox-row="row.id"
+                  >
+                    <span class="home-sandbox-icon" aria-hidden="true">
+                      <svg v-if="row.tone === 'allow'" viewBox="0 0 16 16" width="16" height="16" fill="none">
+                        <path d="M3.2 8.4 6.4 11.6 12.8 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                      <svg v-else viewBox="0 0 16 16" width="16" height="16" fill="none">
+                        <path d="M4.2 4.2 11.8 11.8M11.8 4.2 4.2 11.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                      </svg>
+                    </span>
+                    <span class="home-sandbox-label">{{ row.label }}</span>
+                    <span class="home-sandbox-state">{{ row.state }}</span>
+                  </li>
+                </ul>
+              </div>
+
+              <div v-else-if="block.id === 'models'" class="home-window home-models" role="group" :aria-label="copy.models.ariaLabel">
+                <div class="home-window-bar" aria-hidden="true">
+                  <span class="home-window-dots"><span></span><span></span><span></span></span>
+                  <span class="home-window-title">{{ copy.models.windowTitle }}</span>
+                </div>
+                <ul class="home-model-names">
+                  <li v-for="name in copy.models.names" :key="name" class="home-model-name">{{ name }}</li>
+                </ul>
+              </div>
+            </div>
           </article>
         </div>
       </section>
@@ -163,7 +285,12 @@ onBeforeUnmount(() => {
         <div class="ft-container">
           <div class="home-speed">
             <h2 class="home-brief-title">{{ copy.speed.title }}</h2>
-            <p class="home-brief-body">{{ copy.speed.body }}</p>
+            <div class="home-speed-metrics">
+              <div v-for="metric in copy.speed.metrics" :key="metric.value" class="home-speed-metric">
+                <span class="home-speed-value">{{ metric.value }}</span>
+                <span class="home-speed-caption">{{ metric.caption }}</span>
+              </div>
+            </div>
             <div class="home-brief-links">
               <a class="text-link" :href="docsHref('benchmarks')">{{ copy.speed.benchmarks }}</a>
               <a class="text-link" href="https://github.com/ftooling/fcode/blob/main/benchmarks/results.json" target="_blank" rel="noopener noreferrer">
@@ -171,15 +298,21 @@ onBeforeUnmount(() => {
               </a>
             </div>
           </div>
-          <p class="home-addons">
-            <span class="mono-label">{{ copy.addons.label }}</span>
-            <template v-for="(item, index) in copy.addons.items" :key="item.href">
-              <a class="text-link" :href="item.href" target="_blank" rel="noopener noreferrer">
-                {{ item.label }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
-              </a>
-              <span v-if="index < copy.addons.items.length - 1" class="note-sep" aria-hidden="true">·</span>
-            </template>
-          </p>
+
+          <div class="home-addons">
+            <p class="mono-label">{{ copy.addons.label }}</p>
+            <div class="home-addon-grid">
+              <article v-for="item in copy.addons.items" :key="item.href" class="home-addon-card">
+                <h3>
+                  <a :href="item.href" target="_blank" rel="noopener noreferrer">
+                    {{ item.name }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
+                  </a>
+                </h3>
+                <p>{{ item.description }}</p>
+              </article>
+            </div>
+          </div>
+
           <nav class="home-next" :aria-label="copy.next.ariaLabel">
             <span class="mono-label">{{ copy.next.label }}</span>
             <a class="text-link" :href="docsHref('getting-started')">{{ copy.next.gettingStarted }}</a>
