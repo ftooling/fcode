@@ -59,6 +59,75 @@ else
   fail=1
 fi
 
+# Prevent developer-only binaries from being auto-discovered and bundled into
+# desktop installers (for example, export-bindings.exe).
+desktop_cargo="apps/desktop/src-tauri/Cargo.toml"
+python_cmd=()
+if command -v python3 >/dev/null 2>&1; then
+  python_cmd=(python3)
+elif command -v python >/dev/null 2>&1; then
+  python_cmd=(python)
+elif command -v py >/dev/null 2>&1; then
+  python_cmd=(py -3)
+fi
+
+check_desktop_manifest() {
+  if [ "${#python_cmd[@]}" -eq 0 ]; then
+    echo "RELEASE_FIDELITY_FAIL: Python 3.11+ (tomllib) or tomli is required to validate $desktop_cargo" >&2
+    return 1
+  fi
+  "${python_cmd[@]}" - "$desktop_cargo" <<'PYEOF'
+import sys
+
+cargo_toml = sys.argv[1]
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        print(
+            f"RELEASE_FIDELITY_FAIL: Python 3.11+ (tomllib) or tomli is required to validate {cargo_toml}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+try:
+    with open(cargo_toml, "rb") as fh:
+        data = tomllib.load(fh)
+except (OSError, tomllib.TOMLDecodeError) as exc:
+    print(f"RELEASE_FIDELITY_FAIL: could not parse {cargo_toml}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+package = data.get("package") or {}
+if package.get("autobins") is not False:
+    print(f"RELEASE_FIDELITY_FAIL: {cargo_toml} must set package.autobins = false", file=sys.stderr)
+    sys.exit(1)
+
+bins = [entry.get("name") for entry in (data.get("bin") or []) if isinstance(entry, dict)]
+if bins != ["fcode-desktop"]:
+    found = ", ".join(str(name) for name in bins) if bins else "none"
+    print(
+        f"RELEASE_FIDELITY_FAIL: {cargo_toml} must declare only fcode-desktop as [[bin]] (found: {found})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PYEOF
+}
+
+if ! check_desktop_manifest; then
+  fail=1
+fi
+if [ -d "apps/desktop/src-tauri/src/bin" ]; then
+  if ! extra_bins="$(find apps/desktop/src-tauri/src/bin -type f -name '*.rs')"; then
+    echo "RELEASE_FIDELITY_FAIL: failed to scan apps/desktop/src-tauri/src/bin" >&2
+    fail=1
+  elif [ -n "$extra_bins" ]; then
+    echo "RELEASE_FIDELITY_FAIL: unexpected Rust binary target(s) under apps/desktop/src-tauri/src/bin: $extra_bins" >&2
+    fail=1
+  fi
+fi
+
 # Verify every provided binary reports a real short commit SHA.
 check_commit() {
   local binary="$1"
