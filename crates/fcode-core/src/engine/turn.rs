@@ -20,9 +20,49 @@ async fn abort_and_join<T>(task: &mut tokio::task::JoinHandle<T>) {
     let _ = task.await;
 }
 
+/// Journals the text the client actually streamed when a turn ends without a
+/// complete assistant reply, so the partial answer the client already shows
+/// is the durable truth for every client after a reload.
+fn partial_events_locked(
+    projected: &mut fcode_protocol::SessionSummary,
+    turn_id: TurnId,
+    model: &str,
+    state: &TurnState,
+    events: &mut Vec<fcode_protocol::SessionEvent>,
+) -> Result<(), CoreError> {
+    let text = state
+        .streamed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if text.is_empty() {
+        return Ok(());
+    }
+    let kind = SessionEventKind::AssistantMessage {
+        turn_id,
+        text: truncate(&text, 16_000),
+        reasoning: None,
+        model: model.to_string(),
+        usage: None,
+    };
+    match next_event(projected, kind) {
+        Ok(event) => events.push(event),
+        // A partial draft must never block the turn's own terminal event.
+        Err(CoreError::EventTooLarge(_)) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
 impl SessionEngine {
-    fn delta_sink(&self, session_id: SessionId, turn_id: TurnId) -> DeltaSink {
+    fn delta_sink(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        state: &Arc<TurnState>,
+    ) -> DeltaSink {
         let engine = self.clone();
+        let streamed = Arc::clone(state);
         Arc::new(move |delta: ModelDelta| {
             let has_reasoning = delta
                 .reasoning
@@ -30,6 +70,13 @@ impl SessionEngine {
                 .is_some_and(|reasoning| !reasoning.is_empty());
             if delta.text.is_empty() && !has_reasoning {
                 return;
+            }
+            if !delta.text.is_empty() {
+                streamed
+                    .streamed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push_str(&delta.text);
             }
             engine.publish_delta(session_id, turn_id, delta.text, delta.reasoning);
         })
@@ -244,7 +291,7 @@ impl SessionEngine {
 
         for round in 0..step_limit {
             if gate.is_cancelled() {
-                self.finalize_cancelled(session_id, turn_id)?;
+                self.finalize_cancelled(session_id, turn_id, &turn_model, &state)?;
                 return Ok(cancelled_outcome(turn_id, step_count, usage_total));
             }
             let request = ModelRequest {
@@ -255,7 +302,7 @@ impl SessionEngine {
             let backend = Arc::clone(&backend);
             let span_for_task = span.clone();
             let step_started = Instant::now();
-            let delta_sink = Some(self.delta_sink(session_id, turn_id));
+            let delta_sink = Some(self.delta_sink(session_id, turn_id, &state));
             // Own the backend step in a task so cancellation can abort it
             // instead of leaving a stuck provider call wedged in the turn.
             let mut backend_task = tokio::spawn(
@@ -303,7 +350,7 @@ impl SessionEngine {
                 }
                 None => {
                     abort_and_join(&mut backend_task).await;
-                    self.finalize_cancelled(session_id, turn_id)?;
+                    self.finalize_cancelled(session_id, turn_id, &turn_model, &state)?;
                     return Ok(cancelled_outcome(turn_id, step_count, usage_total));
                 }
             };
@@ -382,7 +429,7 @@ impl SessionEngine {
             ));
             for call in &step.calls {
                 if gate.is_cancelled() {
-                    self.finalize_cancelled(session_id, turn_id)?;
+                    self.finalize_cancelled(session_id, turn_id, &turn_model, &state)?;
                     return Ok(cancelled_outcome(turn_id, step_count, usage_total));
                 }
                 let result = self
@@ -412,7 +459,7 @@ impl SessionEngine {
 
         if let Some(limit) = paused_limit {
             if gate.is_cancelled() {
-                self.finalize_cancelled(session_id, turn_id)?;
+                self.finalize_cancelled(session_id, turn_id, &turn_model, &state)?;
                 return Ok(cancelled_outcome(turn_id, step_count, usage_total));
             }
             let mut wrap_context = tool_context;
@@ -426,7 +473,7 @@ impl SessionEngine {
             };
             let backend = Arc::clone(&backend);
             let span_for_task = span.clone();
-            let wrap_delta = Some(self.delta_sink(session_id, turn_id));
+            let wrap_delta = Some(self.delta_sink(session_id, turn_id, &state));
             let mut wrap_task = tokio::spawn(
                 async move {
                     AssertUnwindSafe(backend.complete_streaming(wrap_request, wrap_delta))
@@ -449,7 +496,7 @@ impl SessionEngine {
             return match wrap_result {
                 None => {
                     abort_and_join(&mut wrap_task).await;
-                    self.finalize_cancelled(session_id, turn_id)?;
+                    self.finalize_cancelled(session_id, turn_id, &turn_model, &state)?;
                     Ok(cancelled_outcome(turn_id, step_count, usage_total))
                 }
                 Some(Ok(Ok(reply))) => {
@@ -599,18 +646,17 @@ impl SessionEngine {
         }
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
-            let event = next_event(
+            let mut events = Vec::new();
+            partial_events_locked(&mut projected, turn_id, model, state, &mut events)?;
+            events.push(next_event(
                 &mut projected,
                 SessionEventKind::TurnCancelled {
                     turn_id,
                     reason: "client cancelled".to_string(),
                 },
-            )?;
-            store.append_event_and_summary(&event, &projected)?;
-            self.publish_event(JournalUpdate {
-                event,
-                summary: projected,
-            })?;
+            )?);
+            store.append_events_and_summary(&events, &projected)?;
+            self.publish_batch(events, projected)?;
             return Ok(cancelled_outcome(turn_id, step_count, usage_total));
         }
         projected.status = SessionStatus::Idle;
@@ -707,18 +753,17 @@ impl SessionEngine {
         }
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
-            let event = next_event(
+            let mut events = Vec::new();
+            partial_events_locked(&mut projected, turn_id, model, state, &mut events)?;
+            events.push(next_event(
                 &mut projected,
                 SessionEventKind::TurnCancelled {
                     turn_id,
                     reason: "client cancelled".to_string(),
                 },
-            )?;
-            store.append_event_and_summary(&event, &projected)?;
-            self.publish_event(JournalUpdate {
-                event,
-                summary: projected,
-            })?;
+            )?);
+            store.append_events_and_summary(&events, &projected)?;
+            self.publish_batch(events, projected)?;
             return Ok(cancelled_outcome(turn_id, step_count, usage_total));
         }
         projected.status = SessionStatus::Idle;
@@ -773,43 +818,33 @@ impl SessionEngine {
                 })
             }
             Err(error) => {
+                let mut events = Vec::new();
+                partial_events_locked(&mut projected, turn_id, model, state, &mut events)?;
                 let protocol = error.protocol_error();
-                let event =
-                    next_event(&mut projected, SessionEventKind::Error { error: protocol })?;
-                store.append_event_and_summary(&event, &projected)?;
-                self.publish_event(JournalUpdate {
-                    event,
-                    summary: projected,
-                })?;
+                events.push(next_event(
+                    &mut projected,
+                    SessionEventKind::Error { error: protocol },
+                )?);
+                store.append_events_and_summary(&events, &projected)?;
+                self.publish_batch(events, projected)?;
                 Err(error)
             }
         }
     }
 
-    fn finalize_cancelled(&self, session_id: SessionId, turn_id: TurnId) -> Result<(), CoreError> {
-        let _ = self.finalize_turn(
-            session_id,
-            SessionStatus::Idle,
-            SessionEventKind::TurnCancelled {
-                turn_id,
-                reason: "client cancelled".to_string(),
-            },
-        )?;
-        Ok(())
-    }
-
-    fn finalize_turn(
+    fn finalize_cancelled(
         &self,
         session_id: SessionId,
-        status: SessionStatus,
-        kind: SessionEventKind,
-    ) -> Result<Option<SessionSummary>, CoreError> {
+        turn_id: TurnId,
+        model: &str,
+        state: &TurnState,
+    ) -> Result<(), CoreError> {
         let _transition = self
             .inner
             .transition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let update = {
+        let batch = {
             let store = self
                 .inner
                 .store
@@ -817,17 +852,23 @@ impl SessionEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut projected = store.session(session_id)?;
             if projected.status.is_terminal() {
-                return Ok(None);
+                return Ok(());
             }
-            projected.status = status;
-            let event = append_locked(&store, &mut projected, kind)?;
-            JournalUpdate {
-                event,
-                summary: projected,
-            }
+            let mut events = Vec::new();
+            partial_events_locked(&mut projected, turn_id, model, state, &mut events)?;
+            events.push(next_event(
+                &mut projected,
+                SessionEventKind::TurnCancelled {
+                    turn_id,
+                    reason: "client cancelled".to_string(),
+                },
+            )?);
+            projected.status = SessionStatus::Idle;
+            store.append_events_and_summary(&events, &projected)?;
+            (events, projected)
         };
-        self.publish_event(update.clone())?;
-        Ok(Some(update.summary))
+        self.publish_batch(batch.0, batch.1)?;
+        Ok(())
     }
 
     pub(super) fn publish_event(&self, update: JournalUpdate) -> Result<(), CoreError> {

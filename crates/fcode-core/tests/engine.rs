@@ -526,10 +526,23 @@ async fn end_session_is_terminal_and_oversized_prompts_are_rejected() {
 async fn publish_delta_broadcasts_delta_notification() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine(dir.path(), ScriptedBackend::new(Vec::new()));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    // Subscribe after the session exists so the bus carries only deltas.
     let mut rx = engine.subscribe();
-    let session = SessionId::new();
+    let unknown = SessionId::new();
     let turn = TurnId::new();
-    engine.publish_delta(session, turn, "hello ", Some("thinking".to_string()));
+    engine.publish_delta(
+        started.summary.id,
+        turn,
+        "hello ",
+        Some("thinking".to_string()),
+    );
+    // A session that does not exist has no client waiting for its text and
+    // must not occupy the bus.
+    engine.publish_delta(unknown, turn, "ghost ", None);
     let note = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .expect("timeout")
@@ -541,12 +554,21 @@ async fn publish_delta_broadcasts_delta_notification() {
             text,
             reasoning,
         } => {
-            assert_eq!(session_id, session);
+            assert_eq!(session_id, started.summary.id);
             assert_eq!(turn_id, turn);
             assert_eq!(text, "hello ");
             assert_eq!(reasoning.as_deref(), Some("thinking"));
         }
         other => panic!("expected Delta notification, got {other:?}"),
+    }
+    let stray = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+    match stray {
+        Err(_) => {}
+        Ok(Ok(EngineNotification::Delta { session_id, .. })) => {
+            panic!("a delta for unknown session {session_id} was published");
+        }
+        Ok(Ok(other)) => panic!("unexpected notification: {other:?}"),
+        Ok(Err(_)) => {}
     }
 }
 
@@ -2551,6 +2573,9 @@ async fn cancellation_joins_the_backend_before_publishing_cancellation() {
         .await
         .expect("start");
     let mut receiver = engine.subscribe();
+    // Create the waiter before the spawn: the backend notifies waiters when
+    // it is entered, and a waiter created after the spawn can miss it.
+    let backend_started = entered.notified();
     let running = tokio::spawn({
         let engine = engine.clone();
         async move {
@@ -2559,7 +2584,7 @@ async fn cancellation_joins_the_backend_before_publishing_cancellation() {
                 .await
         }
     });
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+    tokio::time::timeout(Duration::from_secs(5), backend_started)
         .await
         .expect("backend step starts");
     let turn_id = engine
@@ -2592,6 +2617,13 @@ async fn cancellation_joins_the_backend_before_publishing_cancellation() {
             {
                 cancelled_at = Some(index);
             }
+            EngineNotification::EventBatch { events, .. } => {
+                cancelled_at = events
+                    .iter()
+                    .any(|event| matches!(&event.kind, SessionEventKind::TurnCancelled { .. }))
+                    .then_some(index)
+                    .or(cancelled_at);
+            }
             _ => {}
         }
         index += 1;
@@ -2604,4 +2636,209 @@ async fn cancellation_joins_the_backend_before_publishing_cancellation() {
     );
     let outcome = running.await.expect("join").expect("prompt");
     assert_eq!(outcome.stop, TurnStop::Cancelled);
+}
+
+/// Streams one delta when entered, then either hangs until cancelled or
+/// fails, modelling a turn that ends while streamed text exists only live.
+struct PartialStreamBackend {
+    entered: Arc<Notify>,
+    text: &'static str,
+    fail: bool,
+}
+
+#[async_trait]
+impl ModelBackend for PartialStreamBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Ok(ModelReply {
+            text: "never".to_string(),
+            reasoning: None,
+            usage: None,
+        })
+    }
+
+    async fn step_streaming(
+        &self,
+        _request: ModelRequest,
+        delta: Option<DeltaSink>,
+    ) -> Result<ModelStep, CoreError> {
+        let sink = delta.expect("engine supplies a delta sink");
+        if !self.text.is_empty() {
+            (sink)(ModelDelta {
+                text: self.text.to_string(),
+                reasoning: None,
+            });
+        }
+        self.entered.notify_waiters();
+        if self.fail {
+            return Err(CoreError::Backend("backend exploded".into()));
+        }
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+fn journal_kinds(engine: &SessionEngine, session_id: SessionId) -> Vec<SessionEventKind> {
+    engine
+        .events(session_id, 0, 1_000)
+        .expect("journal")
+        .into_iter()
+        .map(|event| event.kind)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_journals_the_partial_stream_reply() {
+    // The streamed text was visible on every client; when the turn is
+    // cancelled it must land in the journal, so a reload keeps showing the
+    // same partial answer instead of silently dropping it.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let entered = Arc::new(Notify::new());
+    let backend_started = entered.notified();
+    let backend = Arc::new(PartialStreamBackend {
+        entered: Arc::clone(&entered),
+        text: "Hel",
+        fail: false,
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(started.summary.id, "stream then cancel".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), backend_started)
+        .await
+        .expect("backend step starts");
+    let turn_id = engine
+        .cancel_active_turn(started.summary.id)
+        .expect("active turn");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("prompt joins")
+        .expect("join")
+        .expect("cancelled outcome");
+    assert_eq!(outcome.stop, TurnStop::Cancelled);
+    let kinds = journal_kinds(&engine, started.summary.id);
+    let assistant = kinds
+        .iter()
+        .position(|kind| {
+            matches!(kind, SessionEventKind::AssistantMessage { turn_id: t, text, .. }
+                if *t == turn_id && text == "Hel")
+        })
+        .expect("the streamed partial text is journaled as the turn's assistant message");
+    let cancelled = kinds
+        .iter()
+        .position(|kind| {
+            matches!(kind, SessionEventKind::TurnCancelled { turn_id: t, .. } if *t == turn_id)
+        })
+        .expect("cancellation is journaled");
+    assert!(
+        assistant < cancelled,
+        "the partial reply must precede the cancellation event"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_turn_journals_the_partial_stream_reply() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let entered = Arc::new(Notify::new());
+    let backend = Arc::new(PartialStreamBackend {
+        entered: Arc::clone(&entered),
+        text: "Par",
+        fail: true,
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let error = engine
+        .submit_prompt(started.summary.id, "stream then fail".into())
+        .await
+        .expect_err("the backend failure surfaces");
+    assert!(matches!(error, CoreError::Backend(_)));
+    let kinds = journal_kinds(&engine, started.summary.id);
+    let assistant = kinds
+        .iter()
+        .position(
+            |kind| matches!(kind, SessionEventKind::AssistantMessage { text, .. } if text == "Par"),
+        )
+        .expect("the streamed partial text is journaled before the error");
+    let failure = kinds
+        .iter()
+        .position(|kind| matches!(kind, SessionEventKind::Error { .. }))
+        .expect("the failure is journaled");
+    assert!(
+        assistant < failure,
+        "the partial reply must precede the error"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deltas_are_dropped_after_the_session_is_ended() {
+    // end_session journals TurnCancelled and SessionEnded while a backend
+    // callback may still be in flight; a delta must never order after those.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let entered = Arc::new(Notify::new());
+    let backend_started = entered.notified();
+    let backend = Arc::new(AbortedStreamBackend {
+        entered: Arc::clone(&entered),
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let mut receiver = engine.subscribe();
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(started.summary.id, "stream then end".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), backend_started)
+        .await
+        .expect("backend step starts");
+    engine
+        .end_session(started.summary.id, EndReason::Completed)
+        .expect("end session");
+    // A late in-flight callback (the aborted task drops after ~150 ms) and a
+    // direct publish must both be dropped once the session is terminal.
+    engine.publish_delta(started.summary.id, TurnId::new(), "after", None);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+    loop {
+        let Ok(Ok(notification)) =
+            tokio::time::timeout(Duration::from_millis(100), receiver.recv()).await
+        else {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            continue;
+        };
+        assert!(
+            !matches!(notification, EngineNotification::Delta { .. }),
+            "a delta was published after the session was ended"
+        );
+    }
+    let kinds = journal_kinds(&engine, started.summary.id);
+    assert!(
+        kinds
+            .iter()
+            .any(|kind| matches!(kind, SessionEventKind::SessionEnded { .. })),
+        "the session end is journaled"
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("prompt joins")
+        .expect("join");
+    assert!(outcome.is_ok(), "the turn finishes cleanly: {outcome:?}");
 }

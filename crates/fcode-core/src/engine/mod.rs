@@ -352,6 +352,11 @@ const PHASE_FINALIZING: u8 = 2;
 #[derive(Debug, Default)]
 struct TurnState {
     phase: AtomicU8,
+    /// Text streamed to clients during this turn. When the turn ends without a
+    /// complete assistant reply (cancellation or error) this is journaled as
+    /// the turn's assistant message, so every client keeps showing exactly
+    /// what the journal records.
+    streamed: std::sync::Mutex<String>,
 }
 
 impl TurnState {
@@ -1125,10 +1130,27 @@ impl SessionEngine {
         text: impl Into<String>,
         reasoning: Option<String>,
     ) {
+        let text = text.into();
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Deltas are live-only, and end_session journals its terminal events
+        // under this same store lock. Publishing while holding it means the
+        // delta either precedes the terminal batch completely or is dropped
+        // because the session is already terminal; otherwise an in-flight
+        // backend callback could order a Delta after TurnCancelled.
+        let live = store
+            .session(session_id)
+            .is_ok_and(|summary| !summary.status.is_terminal());
+        if !live {
+            return;
+        }
         let _ = self.inner.bus.send(EngineNotification::Delta {
             session_id,
             turn_id,
-            text: text.into(),
+            text,
             reasoning,
         });
     }
