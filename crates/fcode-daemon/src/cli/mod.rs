@@ -702,7 +702,10 @@ pub(super) async fn ensure_daemon() -> Result<Api, String> {
             return Ok(api);
         }
     }
-    Err("daemon did not become healthy; see ~/.local/share/fcode/daemon.log".to_string())
+    Err(format!(
+        "daemon did not become healthy; see {}",
+        data.join("daemon.log").display()
+    ))
 }
 
 pub(super) fn urlencode(value: &str) -> String {

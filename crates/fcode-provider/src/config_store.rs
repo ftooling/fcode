@@ -4,8 +4,9 @@
 //! Unified global and workspace-scoped configuration storage.
 //!
 //! Every persisted file lives strictly inside [`config_dir`]:
-//! `FCODE_CONFIG_DIR`, `%APPDATA%\fcode` on Windows, or `~/.config/fcode`:
-//! and **never** inside `workspace/.fcode/`. Workspace overrides are stored in
+//! `FCODE_CONFIG_DIR`, `%APPDATA%\fcode` on Windows, `$XDG_CONFIG_HOME/fcode`,
+//! or `~/.config/fcode`: and **never** inside `workspace/.fcode/`. Workspace
+//! overrides are stored in
 //! `workspaces.toml` under the SHA-256 hex digest of the canonicalized
 //! workspace path ([`canonical_workspace_key`]), so opening a repository never
 //! writes a byte into it.
@@ -29,46 +30,16 @@ use crate::presets::WireKind;
 
 /// Directory that owns every persisted configuration file.
 ///
-/// Resolution order:
+/// This is the rule of record for the whole workspace (issue #114); it now
+/// delegates to [`fcode_protocol::paths::config_dir`]:
 /// 1. `FCODE_CONFIG_DIR`, when set to a non-empty value.
 /// 2. On Windows, `%APPDATA%\fcode`, when `APPDATA` is set and non-empty.
-/// 3. `$HOME/.config/fcode`, then `%USERPROFILE%/.config/fcode`.
-/// 4. The relative fallback `.config/fcode`.
+/// 3. Elsewhere, `$XDG_CONFIG_HOME/fcode`.
+/// 4. `$HOME/.config/fcode`, then `%USERPROFILE%/.config/fcode`.
+/// 5. The relative fallback `.config/fcode`.
 #[must_use]
 pub fn config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("FCODE_CONFIG_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir);
-    }
-    let app_dir = fcode_protocol::profile::profile_dir_name(
-        "fcode",
-        fcode_protocol::profile::active_profile(),
-    );
-    #[cfg(windows)]
-    {
-        if let Ok(appdata) = std::env::var("APPDATA")
-            && !appdata.is_empty()
-        {
-            return PathBuf::from(appdata).join(&app_dir);
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-            && !xdg.is_empty()
-        {
-            return PathBuf::from(xdg).join(&app_dir);
-        }
-    }
-    for home_var in ["HOME", "USERPROFILE"] {
-        if let Ok(home) = std::env::var(home_var)
-            && !home.is_empty()
-        {
-            return PathBuf::from(home).join(".config").join(&app_dir);
-        }
-    }
-    PathBuf::from(".config").join(app_dir)
+    fcode_protocol::paths::config_dir()
 }
 
 /// Normalize a non-existent path lexically by resolving against the current
@@ -640,6 +611,13 @@ mod tests {
         } else {
             assert!(dir.ends_with(Path::new(".config").join("fcode")));
         }
+    }
+
+    #[test]
+    fn config_dir_is_the_workspace_wide_resolver() {
+        // Issue #114: `fcode-provider`'s rule became the single config folder
+        // rule for every surface; the provider must keep returning it exactly.
+        assert_eq!(config_dir(), fcode_protocol::paths::config_dir());
     }
 
     #[test]
