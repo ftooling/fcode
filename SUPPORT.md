@@ -10,7 +10,7 @@ Thanks for using fcode.
 
 ## Getting help
 
-For usage questions, please use [GitHub Discussions](https://github.com/ftooling/fcode/discussions). Keep issues for reproducible bugs, and include your fcode version or commit, operating system, install method, the command or screen where the problem happened, and the full error message. A small reproduction helps more than a long log.
+For usage questions, please use the [ftooling Discussions](https://github.com/orgs/ftooling/discussions); questions for every ftooling project land there. Keep issues for reproducible bugs, and include your fcode version or commit, operating system, install method, the command or screen where the problem happened, and the full error message. A small reproduction helps more than a long log.
 
 ## Security reports
 
