@@ -28,6 +28,12 @@ Tek çalışma alanı üzerinde üç sütun:
 - **Denetçi**: Mission (dosya kilitleri ve çakışmalarla canlı swarm ajan ağacı), Diff (birleşik veya yan yana, filtre, kopyala, reddet), Bellek, Snapshot.
 - **Terminal çekmecesi**: gerçek bir `portable-pty` kabuğu ve daemon log takibi.
 
+<figure class="shot">
+  <img class="dark-only" src="/demo/card/desktop-sessions.webp" alt="fcode masaüstü uygulaması koyu temada oturum çalışma alanı, transkript, kenar çubuğu ve denetim matrisi gösteriyor." width="720" height="450" />
+  <img class="light-only" src="/demo/desktop-light.webp" alt="fcode masaüstü uygulaması açık temada oturum çalışma alanı, transkript, kenar çubuğu ve denetim matrisi gösteriyor." width="1440" height="900" />
+  <figcaption>Masaüstü oturum çalışma alanı ve denetim matrisi.</figcaption>
+</figure>
+
 ## Bağlam menüleri ve üzerine gelme eylemleri
 
 - Proje satırları üzerine gelme veya klavye odağında `+` (o projede yeni oturum) ve `⋯` simgelerini gösterir. Sağ tıklamak yerelleştirilmiş proje menüsünü açar: Yeni oturum, Klasörü dosya yöneticisinde aç, Terminali burada aç, Proje yolunu kopyala, Ortamı değiştir, Git depolarını incele, Projeyi yenile ve Çalışma alanı listesinden kaldır (yıkıcı değil, diskteki dosyaları asla silmez).
@@ -121,6 +127,16 @@ Efor etiketi oturum rotasında `#variant` son eki olarak saklanır (`openai/gpt-
 - **Telemetri**: `sqlite-vec` (v0.1.9) + FTS5 RRF (`k=60`) içeren yerel SQLite deposu. `FCODE_OTEL_PROMPT_CAPTURE` ile isteğe bağlı OTLP dışa aktarımı. `/usage` oturum başına token tüketimini gösterir.
 - **Tema**: Açık/Koyu sistem anahtarları, oturum başına kalıcıdır.
 
+<figure class="shot">
+  <img src="/demo/desktop-settings.webp" alt="fcode masaüstü Ayarlar merkezi sağlayıcı, model, MCP, eklenti, yetenek, bağlayıcı, otomasyon, telemetri, güncelleme, kısayol ve hakkında bölümlerini gösteriyor." width="1440" height="900" />
+  <figcaption>Sağlayıcı, model, MCP, uzantı, otomasyon, telemetri, güncelleme, kısayol ve hakkında bölümleriyle Ayarlar merkezi.</figcaption>
+</figure>
+
+<figure class="shot">
+  <img src="/demo/card/desktop-automations.webp" alt="fcode masaüstü Otomasyonlar sayfası etkin rutinleri ve başlangıç planlarını gösteriyor." width="720" height="450" />
+  <figcaption>Etkin rutinleri ve başlangıç planlarını gösteren Otomasyonlar sayfası.</figcaption>
+</figure>
+
 ## Güncellemeler, profiller ve raporlama
 
 - **Profiller:** `FCODE_PROFILE=dev|rc|stable` (veya `fcode --profile dev`) yapılandırmayı, veriyi, IPC soketlerini ve loopback portlarını yalıtır. `dev` `fcode-dev` ve `8900` portunu kullanır; `rc` `fcode-rc` ve `8898` portunu kullanır; `stable` `fcode` ve `8899` değerlerini korur.
@@ -162,3 +178,8 @@ Artık risklerin tam listesi, ön yüzün neden güvenilir kod olarak kalması g
 ## v1.0.6 dikey paneller, notlar ve ayrık daemon
 
 Masaüstü, etkin dikey paketleri üst çubuk rozeti, denetçi sekmesi, kenar çubuğu paneli ve sohbet workbench şeridi olarak kaçışlı bildirimsel şablonlarla ve cerrahi bir `--vertical-accent` CSS değişkeniyle işler. Denetçi Notları sekmesi oturum başına notları transkriptlerle birlikte ekler, siler ve dışa aktarır. Tauri kabuğu `fcode-daemon` sürecini ayrık başlatır ve yeniden açılışta sağlıklı bir daemon'u yeniden kullanır; turlar daemon'a ait görevlerde yürütülür, böylece pencereyi kapatmak etkin bir turu kesmez ve yeniden açmak kalıcı journal'ı yeniden oynatır.
+
+<figure class="shot">
+  <img src="/demo/card/desktop-notes.webp" alt="fcode masaüstü denetçisi kaydedilmiş oturum notlarıyla Notes panelini gösteriyor." width="720" height="450" />
+  <figcaption>Kaydedilmiş oturum notlarıyla Masaüstü Denetçi Notları paneli.</figcaption>
+</figure>

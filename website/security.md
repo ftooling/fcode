@@ -27,6 +27,12 @@ sandbox, SSRF checks, plugin capability checks, and automation planning all fail
 closed: a denied resolution or missing capability stops the operation rather than
 falling back to a weaker path.
 
+<figure class="shot">
+  <img class="dark-only" src="/diagrams/tool-call-path-dark.svg" alt="Diagram of the fcode tool-call path: five gates on the left: permission gate, policy resolution, ask-mode approval, write-ahead claim and sandbox, and journal outcome; with notes on the right for plan and deny, fail-closed sandbox setup, and recovery." width="1120" height="760" />
+  <img class="light-only" src="/diagrams/tool-call-path-light.svg" alt="Light-theme diagram of the fcode tool-call path: five gates on the left: permission gate, policy resolution, ask-mode approval, write-ahead claim and sandbox, and journal outcome; with notes on the right for plan and deny, fail-closed sandbox setup, and recovery." width="1120" height="760" />
+  <figcaption>Every tool call passes five gates; denials, missing sandbox helpers, and interrupted claims fail closed.</figcaption>
+</figure>
+
 ## Credentials
 
 - Keys come from environment variables (a preset's variable such as

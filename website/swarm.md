@@ -134,6 +134,16 @@ happened. Shared-workspace runs are therefore forced serial, and independent
 concurrent runs do not share one global lock registry. Treat the bus as per-run
 prevention plus reporting, not as a distributed transaction.
 
+<figure class="shot">
+  <img src="/demo/card/swarm-mission.webp" alt="fcode desktop showing a native /swarm run with planner, critic, and worker status in Mission Control." width="720" height="450" />
+  <figcaption>Mission Control showing a native /swarm run with planner, critic, and workers.</figcaption>
+</figure>
+
+<figure class="shot">
+  <img src="/demo/card/swarm-agents.webp" alt="Close-up of the fcode Mission Control panel showing agents, active workers, and file locks." width="540" height="338" />
+  <figcaption>Close-up of Mission Control agents, active workers, and file locks.</figcaption>
+</figure>
+
 ## Concurrency
 
 - `max_parallel` is clamped to `1..=4` by the HTTP API (default 2).

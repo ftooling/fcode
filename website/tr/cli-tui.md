@@ -125,6 +125,11 @@ fcode upgrade       # version, channel, install locations
 
 `fcode`, `fcode tui` veya `fcode <directory>` ile başlatın. Başlatıcı `fcode-daemon` sürecini talep üzerine başlatır, TUI'ı `FCODE_DAEMON_URL` ile ona yönlendirir ve `--cwd` bayrağını iletir.
 
+<figure class="shot">
+  <img src="/demo/card/tui-welcome.webp" alt="fcode Ratatui terminal arayüzü karşılama ekranı çalışma alanını ve oturum istemini gösteriyor." width="900" height="540" />
+  <figcaption>Oturum istemiyle Ratatui terminal karşılama ekranı.</figcaption>
+</figure>
+
 ### Tuşlar
 
 | Tuş | Eylem |

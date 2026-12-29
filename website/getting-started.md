@@ -5,6 +5,12 @@ agent loop; the terminal, the desktop app, and editor integrations are clients o
 that daemon. This page covers v1.0.10 and gets you from a clone to a verified
 change.
 
+<figure class="shot">
+  <img class="dark-only" src="/diagrams/architecture-dark.svg" alt="Diagram titled One daemon, five ways to use it: CLI, TUI, and Desktop connect to fcode-daemon over loopback HTTP and SSE; the daemon is the sole writer of the fcode.sqlite3 SQLite WAL journal. MCP and ACP run as separate stdio processes: MCP shares the fcode-tools policy engine and schema lock, and ACP has its own SessionEngine and fcode-acp.sqlite3 journal." width="1120" height="780" />
+  <img class="light-only" src="/diagrams/architecture-light.svg" alt="Light-theme diagram titled One daemon, five ways to use it: CLI, TUI, and Desktop connect to fcode-daemon over loopback HTTP and SSE; the daemon is the sole writer of the fcode.sqlite3 SQLite WAL journal. MCP and ACP run as separate stdio processes: MCP shares the fcode-tools policy engine and schema lock, and ACP has its own SessionEngine and fcode-acp.sqlite3 journal." width="1120" height="780" />
+  <figcaption>One daemon and journal for CLI, TUI, and Desktop; MCP and ACP run as separate processes.</figcaption>
+</figure>
+
 ## Requirements
 
 | Component | Version |
@@ -143,6 +149,11 @@ fcode mcp serve
 
 `fcode` with no arguments opens the TUI in the current directory. The daemon is
 spawned on demand and writes its log next to the journal.
+
+<figure class="shot">
+  <img src="/demo/card/tui-welcome.webp" alt="fcode Ratatui terminal UI welcome screen showing the workspace and a session prompt." width="900" height="540" />
+  <figcaption>Ratatui terminal welcome screen with the session prompt.</figcaption>
+</figure>
 
 ## Where things live
 

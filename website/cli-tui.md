@@ -141,6 +141,11 @@ Start it with `fcode`, `fcode tui`, or `fcode <directory>`. The launcher starts
 `fcode-daemon` on demand, points the TUI at it with `FCODE_DAEMON_URL`, and
 forwards `--cwd`.
 
+<figure class="shot">
+  <img src="/demo/card/tui-welcome.webp" alt="fcode Ratatui terminal UI welcome screen showing the workspace and a session prompt." width="900" height="540" />
+  <figcaption>Ratatui terminal welcome screen with the session prompt.</figcaption>
+</figure>
+
 ### Keys
 
 | Key | Action |
