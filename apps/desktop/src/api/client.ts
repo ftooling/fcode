@@ -428,6 +428,11 @@ export function openSseStream(
       };
       const reschedule = (): void => {
         if (closed || retryTimer !== null) return;
+        // This stream id has finished; forget it so a later disposer does not
+        // stop an id the registry already removed. Such stops would pile up
+        // in the registry's pre-registration memory and eventually displace
+        // stops that really do precede a new registration.
+        if (activeStreamId === streamId) activeStreamId = "";
         const delay = Math.min(250 * 2 ** Math.min(attempt, 4), 5000);
         attempt += 1;
         retryTimer = setTimeout(() => {

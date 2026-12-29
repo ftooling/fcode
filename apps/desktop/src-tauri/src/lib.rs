@@ -638,20 +638,34 @@ fn daemon_stream_stop(
     Ok(())
 }
 
+/// Completes once the stream's stop flag is raised. Polls while an await that
+/// the daemon controls (response headers, error body) is pending, so closing
+/// the client interrupts those waits too instead of holding the request open
+/// until headers arrive or the client timeout expires.
+async fn await_cancellation(cancelled: &AtomicBool) {
+    while !cancelled.load(Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 async fn forward_daemon_stream(
     path: &str,
     cancelled: &AtomicBool,
     on_event: &Channel<DaemonStreamEvent>,
 ) -> Result<(), String> {
-    let mut response = client()?
+    let request = client()?
         .get(format!("{}{path}", daemon_url()))
-        .header("accept", "text/event-stream")
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
+        .header("accept", "text/event-stream");
+    let mut response = tokio::select! {
+        result = request.send() => result.map_err(|error| error.to_string())?,
+        () = await_cancellation(cancelled) => return Ok(()),
+    };
     let status = response.status();
     if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
+        let text = tokio::select! {
+            body = response.text() => body.unwrap_or_default(),
+            () = await_cancellation(cancelled) => return Ok(()),
+        };
         return Err(format!(
             "daemon HTTP {}: {}",
             status.as_u16(),
@@ -2634,6 +2648,60 @@ mod tests {
         // the stop was consumed by the live stream, not remembered.
         registry.finish("s-1");
         assert!(registry.register("s-1").is_some());
+    }
+
+    #[test]
+    fn closing_a_stream_interrupts_the_header_wait() {
+        // A daemon that accepts the connection but never sends headers must
+        // not keep the request alive until its timeout: the stop flag has to
+        // interrupt the header wait itself.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().filter_map(Result::ok).take(1).collect();
+            // Park forever, keeping the accepted connection open so the
+            // request can neither complete nor fail; only the stop flag may
+            // end this test's forward call.
+            std::thread::park();
+            drop(held);
+        });
+        std::env::set_var("FCODE_DAEMON_URL", format!("http://{addr}"));
+        let channel = Channel::new(|_| Ok(()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let started = std::time::Instant::now();
+        let outcome = runtime.block_on(async move {
+            let forward = std::pin::pin!(forward_daemon_stream(
+                "/api/v1/sessions/s1/stream",
+                &flag,
+                &channel
+            ));
+            tokio::pin!(forward);
+            tokio::select! {
+                result = &mut forward => Some(result),
+                () = tokio::time::sleep(std::time::Duration::from_millis(300)) => {
+                    flag.store(true, Ordering::Relaxed);
+                    Some(
+                        tokio::time::timeout(std::time::Duration::from_secs(5), forward)
+                            .await
+                            .expect("the stop flag must interrupt the header wait"),
+                    )
+                }
+            }
+        });
+        std::env::remove_var("FCODE_DAEMON_URL");
+        assert!(
+            outcome.is_some_and(|result| result.is_ok()),
+            "cancelling while waiting for response headers ended the stream cleanly"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the header wait was interrupted, not awaited to completion"
+        );
     }
 
     #[test]

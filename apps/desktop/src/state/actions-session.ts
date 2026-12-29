@@ -31,6 +31,7 @@ import {
   removeQueuedPrompt,
   setBaseModel,
   state,
+  streamingBufferTurn,
 } from "./store";
 import { el, hooks, pushSystemNote, syncWindowTitle } from "./actions-context";
 import { handleSettingsSlash, patchSettings, refreshCatalog } from "./actions-settings";
@@ -82,6 +83,11 @@ let pendingUserPromptText = "";
 function closeProvisionalTurn(data?: Json): void {
   const namedTurn = String(data?.turn_id ?? "");
   if (namedTurn) finalizeStreamTurn(namedTurn);
+  // Deltas buffered but never flushed still name their turn: finalize it too,
+  // or a straggler delta reopens the bubble after this cleanup discarded the
+  // only reference to that turn.
+  const bufferedTurn = streamingBufferTurn();
+  if (bufferedTurn) finalizeStreamTurn(bufferedTurn);
   const streamedTurn = provisionalStreamingTurn();
   if (streamedTurn) finalizeStreamTurn(streamedTurn);
 }
@@ -285,9 +291,15 @@ export function applyEvents(incoming: Json[]): void {
       case "session_branched":
         pushSystemNote(`branched from ${formatId(data.parent)}`);
         break;
-      case "turn_cancelled":
+      case "turn_cancelled": {
+        // Only the bubble of the turn this event names may be cleared: a steer
+        // can already be streaming a newer turn whose bubble must survive.
+        const closedTurn = String(data.turn_id ?? "");
+        const streamedTurn = provisionalStreamingTurn();
         closeProvisionalTurn(data);
-        clearProvisionalStreaming(true);
+        if (!closedTurn || !streamedTurn || streamedTurn === closedTurn) {
+          clearProvisionalStreaming(true);
+        }
         markPendingToolsSettled("cancelled");
         state.sessionStatus = "idle";
         state.messages.push({
@@ -296,9 +308,14 @@ export function applyEvents(incoming: Json[]): void {
           tools: [],
         });
         break;
-      case "turn_paused":
+      }
+      case "turn_paused": {
+        const pausedTurn = String(data.turn_id ?? "");
+        const streamedTurn = provisionalStreamingTurn();
         closeProvisionalTurn(data);
-        clearProvisionalStreaming(false);
+        if (!pausedTurn || !streamedTurn || streamedTurn === pausedTurn) {
+          clearProvisionalStreaming(false);
+        }
         markPendingToolsSettled("paused at step limit");
         state.sessionStatus = "idle";
         state.messages.push({
@@ -309,6 +326,7 @@ export function applyEvents(incoming: Json[]): void {
           stepLimit: Number(data.step_limit ?? 0),
         });
         break;
+      }
       case "error": {
         // An error carries no turn id, so the turn being streamed is the one
         // this error ended. Closing it stops a straggler delta reopening text.
@@ -1495,10 +1513,16 @@ async function requestTurnCancel(): Promise<void> {
   // selected session's provisional stream instead of the one being stopped.
   const session = state.session;
   const epoch = state.selectionEpoch;
+  // The turn this cancel is about. A steer can start a newer turn before the
+  // cancel response arrives, so cleanup may only touch this turn's state.
+  const requestedTurn = provisionalStreamingTurn() ?? streamingBufferTurn();
   try {
-    await apiPost(`/api/v1/sessions/${session}/cancel`, {});
+    const res = await apiPost<Json>(`/api/v1/sessions/${session}/cancel`, {});
     if (state.session === session && state.selectionEpoch === epoch) {
-      clearProvisionalStreaming(true);
+      const affectedTurn = String(res?.turnId ?? requestedTurn ?? "");
+      if (affectedTurn) finalizeStreamTurn(affectedTurn);
+      const liveTurn = provisionalStreamingTurn() ?? streamingBufferTurn();
+      if (!liveTurn || liveTurn === affectedTurn) clearProvisionalStreaming(true);
       hooks.renderChat();
     }
     hooks.toast("stop requested");

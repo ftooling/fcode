@@ -167,6 +167,7 @@ function createActionsModule() {
       clearStreamingDeltas: () => {},
       finalizeStreamTurn: () => {},
       provisionalStreamingTurn: () => null,
+      streamingBufferTurn: () => null,
       flushStreamingDeltas: () => {},
       queueAssistantDelta: () => {},
       dequeuePrompt: () => {

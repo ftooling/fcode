@@ -401,6 +401,11 @@ export function cancelStreamingRender(): void {
   streamingRenderFrame = null;
 }
 
+/** Turn the buffered, not-yet-flushed deltas belong to, when known. */
+export function streamingBufferTurn(): string | null {
+  return streamingDeltaBuffer?.turnId || null;
+}
+
 /** Drop buffered deltas and cancel the pending flush (session switch/reset). */
 export function clearStreamingDeltas(): void {
   cancelStreamingRender();
@@ -423,6 +428,12 @@ export function flushStreamingDeltas(): void {
   if (last?.role === "assistant" && last.streaming && provisionalTurnId === turnId) {
     target = last;
   } else {
+    if (last?.role === "assistant" && last.streaming && provisionalTurnId !== turnId) {
+      // A newer turn is streaming: the previous provisional bubble will never
+      // be extended, so it leaves the live state instead of two bubbles
+      // looking live at once.
+      delete last.streaming;
+    }
     target = { role: "assistant", text: "", tools: [], streaming: true };
     state.messages.push(target);
     provisionalTurnId = turnId;

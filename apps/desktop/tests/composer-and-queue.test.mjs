@@ -326,6 +326,7 @@ const sessionActions = loadTsModule("src/state/actions-session.ts", {
     clearStreamingDeltas: () => {},
     finalizeStreamTurn: () => {},
     provisionalStreamingTurn: () => null,
+    streamingBufferTurn: () => null,
     flushStreamingDeltas: () => {},
     queueAssistantDelta: () => {},
     dequeuePrompt: store.dequeuePrompt,

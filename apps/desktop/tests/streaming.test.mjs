@@ -615,3 +615,100 @@ test("a cancel resolving after a session switch cannot clear the new session str
     harness.cleanup();
   }
 });
+
+test("a finished stream is not stopped again after the disposer runs", async () => {
+  const calls = [];
+  class FakeChannel {
+    constructor() {
+      this.onmessage = () => {};
+    }
+  }
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    __TAURI_INTERNALS__: {},
+    location: { search: "" },
+  };
+  try {
+    const client = loadTsModule("src/api/client.ts", {
+      "../bindings": {
+        commands: {
+          daemonStream: (path, streamId) => {
+            calls.push({ kind: "start", streamId });
+            return Promise.resolve({ status: "ok", data: null });
+          },
+          daemonStreamStop: (streamId) => {
+            calls.push({ kind: "stop", streamId });
+            return Promise.resolve({ status: "ok", data: null });
+          },
+        },
+      },
+      "@tauri-apps/api/core": { Channel: FakeChannel },
+    });
+    const close = client.openSseStream("/api/v1/sessions/s1/stream", () => {});
+    await delay(30);
+    close();
+    await delay(10);
+    assert.deepEqual(
+      calls.filter((call) => call.kind === "stop"),
+      [],
+      "stopping an already-finished id would occupy a pending-stop slot the registry reserves for real pre-registration stops",
+    );
+  } finally {
+    globalThis.window = previousWindow;
+  }
+});
+
+test("deltas buffered before an error cannot reopen the bubble", async () => {
+  const harness = createActionsHarness();
+  try {
+    harness.actions.attachSessionStream("s1");
+    harness.emit({ session_id: "s1", turn_id: "t9", text: "buffered", reasoning: null });
+    // Same tick: the delta still sits in the coalescing buffer, so the
+    // rendered bubble has not claimed the turn yet when the error lands.
+    harness.emit({
+      seq: 1,
+      session_id: "s1",
+      kind: { type: "error", data: { error: { message: "boom", code: "backend" } } },
+    });
+    harness.emit({ session_id: "s1", turn_id: "t9", text: "ghost", reasoning: null });
+    await delay(120);
+    assert.ok(
+      !harness.state.messages.some((message) => message.streaming),
+      "no provisional bubble survives the error",
+    );
+    assert.ok(
+      !harness.state.messages.some((message) => message.text.includes("ghost")),
+      "the finalized buffered turn must reject its late delta",
+    );
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a cancel resolving after a steer cannot clear the newer turn's bubble", async () => {
+  let releaseCancel = null;
+  const harness = createActionsHarness(
+    () =>
+      new Promise((resolve) => {
+        releaseCancel = resolve;
+      }),
+  );
+  try {
+    harness.actions.attachSessionStream("s1");
+    harness.emit({ session_id: "s1", turn_id: "t1", text: "old answer", reasoning: null });
+    await delay(70);
+    const stopPromise = harness.actions.stopTurn();
+    // A steer starts a newer turn in the same session while the cancel
+    // request is still awaiting its response.
+    harness.emit({ session_id: "s1", turn_id: "t2", text: "new answer", reasoning: null });
+    await delay(70);
+    releaseCancel?.({ turnId: "t1" });
+    await stopPromise;
+    await delay(50);
+    const live = harness.state.messages.find((message) => message.text === "new answer");
+    assert.ok(live, "the newer turn's provisional bubble must survive the old cancel");
+    assert.equal(live.streaming, true, "the newer turn is still live");
+  } finally {
+    harness.cleanup();
+  }
+});
