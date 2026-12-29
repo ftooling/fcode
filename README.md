@@ -61,12 +61,12 @@ fcode run "..."      # single-shot headless run
 
 ## What it can do
 
-- **Small and fast.** One Rust program, no Node.js, Python or Electron. It starts in 1.27 ms, and the background daemon needs 15 MiB while idle.
+- **Small and fast.** Written in Rust, no Node.js, Python or Electron. It starts in 1.27 ms, and the background daemon needs 15 MiB while idle.
 - **One session everywhere.** Start in the terminal, go on in the desktop app. Both show the same session.
-- **Your files are safe.** If a file changed since fcode read it, the edit is refused. Every edit has a checkpoint you can go back to.
-- **Commands run in a sandbox.** Landlock on Linux, Seatbelt on macOS, AppContainer on Windows. No sandbox, no command.
+- **Edits you can undo.** An edit is refused when the lines changed since fcode read them, and `/undo` brings the old state back.
+- **Commands run in a sandbox.** Landlock on Linux, Seatbelt on macOS, AppContainer on Windows. If the sandbox cannot start on your machine, the command does not run. (Remote WSL and SSH sessions have no sandbox yet.)
 - **Any model you like.** Local ones through Ollama, LM Studio, llama.cpp or vLLM, or one of 330 providers with your own key.
-- **More than one agent.** `/swarm` plans the work, splits it and lets a second model check the result.
+- **More than one agent.** `/swarm` makes a plan, lets a critic question it, then splits the work between several agents.
 - **Try without risk.** `fcode run --worktree=try "..."` works in its own copy of your repository. You read the diff before anything is applied.
 - **Extend it.** Skills, plugins and MCP servers. Editors connect through ACP.
 
