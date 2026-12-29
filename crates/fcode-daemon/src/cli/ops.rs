@@ -93,22 +93,118 @@ pub(super) fn cmd_tree(_args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// The doctor's cleaning of a path for display: normalization first, then,
+/// under `--redact`, the home placeholder and the report scrubber. Every
+/// doctor line that carries a path goes through this one function.
+fn doctor_path_text(path: &std::path::Path, redact: bool) -> String {
+    let normalized = fcode_protocol::normalize_display_path(&path.display().to_string());
+    if redact {
+        redact_text_with_home(
+            &normalized,
+            fcode_protocol::paths::home_dir_env().as_deref(),
+        )
+    } else {
+        normalized
+    }
+}
+
+/// The doctor's redaction chain for any display text: first the home folder
+/// becomes `<HOME>`, then the report scrubber runs. Path lines and the daemon
+/// error text both use this chain so no line can leak the account name.
+fn redact_text_with_home(text: &str, home: Option<&std::path::Path>) -> String {
+    crate::posthog::scrub_text(&hide_home_prefix(text, home))
+}
+
+/// Replace every whole-path-segment occurrence of `home` (the resolver's
+/// home folder, exactly as [`fcode_protocol::paths`] holds it (issue #114:
+/// `HOME`, then `USERPROFILE`)) with the `<HOME>` placeholder. The scrubber
+/// only recognises `/home/…`, `/Users/…` and `<drive>:\Users\…`, so a home
+/// such as `/srv/people/alice` or `C:\Profiles\alice` would otherwise keep
+/// the account name visible in a redacted report (review thread on #114).
+/// A no-op when no home is known. Display-only: the result is never a path.
+fn hide_home_prefix(text: &str, home: Option<&std::path::Path>) -> String {
+    // A trailing separator in the variable would break the segment check
+    // below (`Path::join` ignores it too), so compare without one. An empty
+    // or bare-root home would match everywhere, so require a real folder.
+    let Some(home) = home
+        .map(|home| home.display().to_string())
+        .map(|home| home.trim_end_matches(['/', '\\']).to_string())
+        .filter(|home| home.len() >= 2)
+    else {
+        return text.to_string();
+    };
+    let bytes = text.as_bytes();
+    let is_path_char = |byte: Option<&u8>| match byte {
+        Some(byte) => {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'_' | b'-' | b'.' | b'~')
+                || !byte.is_ascii()
+        }
+        None => false,
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(home.as_str()) {
+        let start = from + offset;
+        let end = start + home.len();
+        // Only whole path segments count: the home must not be flanked by a
+        // character that continues a path segment, so `/srv/people/alice2`
+        // and `/not/srv/people/alice` keep their segments while a path inside
+        // a sentence such as `see /srv/people/alice/.local` is replaced.
+        let whole_segment =
+            !is_path_char(bytes.get(start.wrapping_sub(1))) && !is_path_char(bytes.get(end));
+        if whole_segment {
+            out.push_str(&text[from..start]);
+            out.push_str("<HOME>");
+            from = end;
+        } else {
+            // Advance one character at a time, on char boundaries (home can
+            // start with a multi-byte character).
+            let step = text[start..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&text[from..start + step]);
+            from = start + step;
+        }
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+/// The doctor lines for a split journal pair (issue #114). No shell command
+/// is printed: it breaks with paths containing spaces or `$`, and a running
+/// daemon keeps the other folder open anyway, so the lines name both folders
+/// and state the manual steps instead. Both folders go through the same
+/// cleaning as every other doctor line.
+fn doctor_split_journal_lines(
+    used: &std::path::Path,
+    other: &std::path::Path,
+    redact: bool,
+) -> Vec<String> {
+    let used = doctor_path_text(used, redact);
+    let other = doctor_path_text(other, redact);
+    vec![
+        format!(
+            "  ! two journals: {used} is in use and {other} also holds one; fcode never merges or deletes journals"
+        ),
+        format!(
+            "    to see the sessions of the other folder, end fcode and its daemon, set the environment variable FCODE_DATA_DIR to {other} and start fcode again"
+        ),
+    ]
+}
+
 pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
     let redact = args.iter().any(|arg| arg == "--redact");
     if let Some(unknown) = args.iter().find(|arg| !matches!(arg.as_str(), "--redact")) {
         return Err(format!("unknown doctor flag `{unknown}`"));
     }
+    let home = fcode_protocol::paths::home_dir_env();
     let clean = |text: &str| {
         if redact {
-            crate::posthog::scrub_text(text)
+            redact_text_with_home(text, home.as_deref())
         } else {
             text.to_string()
         }
     };
-    let clean_path = |path: &std::path::Path| {
-        let normalized = fcode_protocol::normalize_display_path(&path.display().to_string());
-        clean(&normalized)
-    };
+    let clean_path = |path: &std::path::Path| doctor_path_text(path, redact);
     let mut failures = 0;
     println!("fcode doctor{}", if redact { " (redacted)" } else { "" });
     let data = data_dir();
@@ -126,6 +222,27 @@ pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
                 clean(&error.to_string())
             );
         }
+    }
+    // Issue #114: when both the platform folder and the old default folder
+    // hold a journal, fcode uses the platform folder and never merges them.
+    // Name both folders and state the manual steps; a printed command would
+    // break with spaces and `$`, and a running daemon keeps the other folder
+    // open, so none is printed.
+    if let Some((used, other)) = fcode_protocol::paths::split_data_journals() {
+        for line in doctor_split_journal_lines(&used, &other, redact) {
+            println!("{line}");
+        }
+    }
+    // Issue #114: plugins, skills, or a plugins.json file left in an old
+    // profile-less config folder (the `~/.config/fcode` fallback, or
+    // `%APPDATA%\fcode` on Windows dev and rc runs) are not read and are
+    // never copied automatically; name each folder.
+    for legacy in fcode_protocol::paths::unshared_plugins_dirs() {
+        println!(
+            "  ! plugins or skills in {} are not read; the config folder is {}",
+            clean_path(&legacy),
+            clean_path(&fcode_protocol::paths::config_dir())
+        );
     }
     match ensure_daemon().await {
         Ok(api) => println!("  ✓ daemon {}", clean(&api.base)),
@@ -262,4 +379,110 @@ fn local_first_ready_route(backend: &ProviderBackend) -> Option<String> {
             .split_once('/')
             .is_some_and(|(name, _)| ready.iter().any(|id| id == name))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split_lines(redact: bool) -> String {
+        doctor_split_journal_lines(
+            std::path::Path::new("/home/user/.local/share/fcode"),
+            std::path::Path::new("/home/user/My Documents/fcode"),
+            redact,
+        )
+        .join("\n")
+    }
+
+    #[test]
+    fn doctor_split_journal_lines_name_both_folders_and_print_no_command() {
+        let text = split_lines(false);
+        assert!(text.contains("/home/user/.local/share/fcode"), "{text}");
+        assert!(text.contains("/home/user/My Documents/fcode"), "{text}");
+        assert!(text.contains("end fcode and its daemon"), "{text}");
+        assert!(
+            !text.contains("FCODE_DATA_DIR="),
+            "no shell command: {text}"
+        );
+        assert!(!text.contains('$'), "no shell syntax: {text}");
+    }
+
+    #[test]
+    fn redacted_doctor_paths_hide_a_non_standard_home() {
+        // The scrubber only knows `/home/…`, `/Users/…` and
+        // `<drive>:\Users\…`; a home outside those rules must still leave
+        // no account name behind (review thread on #114).
+        let home = std::path::Path::new("/srv/people/alice");
+        assert_eq!(
+            redact_text_with_home("/srv/people/alice/.local/share/fcode", Some(home)),
+            "<HOME>/.local/share/fcode"
+        );
+        assert_eq!(
+            redact_text_with_home(
+                r"C:\Profiles\alice\AppData\Local\fcode",
+                Some(std::path::Path::new(r"C:\Profiles\alice"))
+            ),
+            r"<HOME>\AppData\Local\fcode"
+        );
+        // A similar folder whose name only starts like the home keeps its
+        // segments, and a path without a known home reaches the scrubber
+        // unchanged.
+        assert_eq!(
+            redact_text_with_home("/srv/people/alice2/fcode", Some(home)),
+            "/srv/people/alice2/fcode"
+        );
+        assert_eq!(
+            redact_text_with_home("/srv/people/alice/fcode", None),
+            "/srv/people/alice/fcode"
+        );
+        // Sentence text from the daemon timeout error names daemon.log under
+        // the data folder, so the home is not at a text edge.
+        assert_eq!(
+            redact_text_with_home(
+                "daemon did not become healthy; see /srv/people/alice/.local/share/fcode/daemon.log",
+                Some(home)
+            ),
+            "daemon did not become healthy; see <HOME>/.local/share/fcode/daemon.log"
+        );
+        assert_eq!(
+            redact_text_with_home(
+                r"daemon did not become healthy; see C:\Profiles\alice\AppData\Local\fcode\daemon.log",
+                Some(std::path::Path::new(r"C:\Profiles\alice"))
+            ),
+            r"daemon did not become healthy; see <HOME>\AppData\Local\fcode\daemon.log"
+        );
+    }
+
+    #[test]
+    fn doctor_path_text_hides_the_resolver_home_of_this_process() {
+        // The production wiring: `doctor_path_text` reads the resolver's own
+        // home, so every doctor path under it loses the account name.
+        let Some(home) = fcode_protocol::paths::home_dir_env() else {
+            return; // No home known on this host: nothing to hide.
+        };
+        let home_text = home.display().to_string();
+        if home_text.len() < 2 {
+            return; // A bare root holds no account name to hide.
+        }
+        let text = doctor_path_text(&home.join(".local").join("share").join("fcode"), true);
+        assert!(!text.contains(&home_text), "home leaked: {text}");
+        assert!(
+            text.contains("<HOME>") || text.contains("<USER>"),
+            "no placeholder: {text}"
+        );
+    }
+
+    #[test]
+    fn doctor_split_journal_lines_with_redact_leave_no_home_path() {
+        let text = split_lines(true);
+        assert!(!text.contains("/home/user"), "home path leaked: {text}");
+        assert!(
+            text.contains("<HOME>") || text.contains("<USER>"),
+            "redaction placeholder missing: {text}"
+        );
+        assert!(
+            text.contains("FCODE_DATA_DIR"),
+            "the environment variable must still be named: {text}"
+        );
+    }
 }

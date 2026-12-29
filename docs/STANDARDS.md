@@ -15,7 +15,7 @@ distinguishes shipped behavior from boundaries that intentionally fail closed.
 | OpenAPI | 3.1 document | Served at `/openapi.json` with `utoipa` | `crates/fcode-daemon/src/http.rs` |
 | JSON Schema | 2020-12 | Tool input schemas and protocol payloads | `crates/fcode-protocol`, `schemars` |
 | CoALA memory | Working, episodic, semantic, procedural layers | Shipped with an append-only oplog and frozen snapshots | `crates/fcode-memory` |
-| XDG Base Directory | `XDG_DATA_HOME` / XDG config defaults | Shipped; `FCODE_DATA_DIR` and `FCODE_CONFIG_DIR` override | daemon and extensions |
+| XDG Base Directory | `XDG_DATA_HOME` / XDG config defaults | Shipped; one resolver in `fcode-protocol` serves every surface; `FCODE_DATA_DIR` and `FCODE_CONFIG_DIR` override | daemon, CLI, TUI, Desktop, MCP server |
 | Windows Known Folders | `%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%` | Shipped for data, config, and installer paths | installer and scripts |
 | Landlock | Linux ABI via the sandbox helper | Shipped when the helper and kernel support it; shell fails closed otherwise | `crates/fcode-tools/src/sandbox.rs` |
 | macOS Seatbelt | SBPL profile via `/usr/bin/sandbox-exec` | Shipped for daemon shell commands with workspace write confinement, scoped temp, device allowlists, sensitive-read denies, and optional network denial; real escape test on macOS CI | `crates/fcode-tools/src/sandbox.rs` |

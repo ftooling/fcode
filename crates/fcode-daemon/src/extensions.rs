@@ -23,24 +23,13 @@ use crate::schedule;
 /// Maximum accepted manifest size (256 KiB).
 pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 
-/// `~/.config/fcode`, or `%APPDATA%\fcode` on Windows.
+/// The fcode user config directory: `FCODE_CONFIG_DIR`, `%APPDATA%\fcode` on
+/// Windows, or `~/.config/fcode`. This is the same resolution the daemon uses
+/// for its plugin tree, so the CLI and the daemon always read the same
+/// manifest roots and the same enabled-state file.
 #[must_use]
 pub fn config_dir() -> PathBuf {
-    if let Ok(path) = std::env::var("FCODE_CONFIG_DIR") {
-        return PathBuf::from(path);
-    }
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("fcode");
-        }
-    }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config")
-        .join("fcode")
+    fcode_provider::config_store::config_dir()
 }
 
 /// One discovered skill.
