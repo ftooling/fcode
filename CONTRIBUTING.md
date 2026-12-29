@@ -82,6 +82,7 @@ This runs:
 - `cargo nextest run --workspace`
 - `cargo deny check`
 - `cargo xwin check --workspace --target x86_64-pc-windows-msvc`
+- Desktop Rust crate checks (`just desktop-rust`): `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked --all-targets`
 - Desktop `tsc --noEmit`, unit tests, Vite build, and Playwright E2E checks
 - VitePress documentation site build and Playwright website E2E
 - Repository hygiene, brand/alpha, `zizmor`, and `actionlint` checks
