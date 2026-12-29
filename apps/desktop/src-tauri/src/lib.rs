@@ -2245,24 +2245,27 @@ async fn apply_update_and_restart(
 
 #[tauri::command]
 #[specta::specta]
-fn tray_set_locale(app: AppHandle, locale: String) -> Result<(), String> {
+async fn tray_set_locale(app: AppHandle, locale: String) -> Result<(), String> {
     tray::set_locale(&locale);
-    tray::refresh_sessions(&app);
-    Ok(())
+    tray::notify_locale_changed(&app, &locale);
+    tray::refresh_sessions_off_thread(&app).await
 }
 
 #[tauri::command]
 #[specta::specta]
-fn tray_refresh(app: AppHandle) -> Result<(), String> {
-    tray::refresh_sessions(&app);
-    Ok(())
+async fn tray_refresh(app: AppHandle) -> Result<(), String> {
+    tray::refresh_sessions_off_thread(&app).await
 }
 
 #[tauri::command]
 #[specta::specta]
-fn tray_session_action(app: AppHandle, action: String, session_id: String) -> Result<(), String> {
+async fn tray_session_action(
+    app: AppHandle,
+    action: String,
+    session_id: String,
+) -> Result<(), String> {
     match action.trim() {
-        "open" => tray::open_session_in_desktop(&app, &session_id),
+        "open" => tray::open_session_in_desktop(&app, &session_id).await,
         "continue_tui" => tray::continue_session_in_tui(&session_id),
         _ => Err("unsupported tray session action".to_string()),
     }
@@ -2270,15 +2273,15 @@ fn tray_session_action(app: AppHandle, action: String, session_id: String) -> Re
 
 #[tauri::command]
 #[specta::specta]
-fn tray_notify_background(
+async fn tray_notify_background(
     app: AppHandle,
     kind: String,
     session_id: Option<String>,
     title: Option<String>,
 ) -> Result<bool, String> {
     let notified = tray::notify_background(&app, &kind, session_id.as_deref(), title.as_deref());
-    tray::refresh_sessions(&app);
-    Ok(notified)
+    tray::refresh_sessions_off_thread(&app).await?;
+    notified
 }
 
 fn specta_builder() -> Builder<tauri::Wry> {

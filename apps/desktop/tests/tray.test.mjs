@@ -74,8 +74,10 @@ test("tray menu exposes up to five dynamic sessions with per-session actions", (
   assert.ok(trayRs.includes("strings.action_continue_tui"));
   assert.ok(trayRs.includes("sessions.truncate(MAX_TRAY_SESSIONS)"));
   assert.ok(trayRs.includes("tray.set_menu(Some(menu))"));
-  assert.ok(trayRs.includes("open_session_in_desktop"));
-  assert.ok(trayRs.includes("continue_session_in_tui"));
+  assert.ok(trayRs.includes("fn session_menu_action(menu_id: &str)"));
+  assert.ok(trayRs.includes("session_menu_action(other)"));
+  assert.match(trayRs, /Some\(SessionMenuAction::OpenDesktop\(id\)\) => \{[\s\S]*?open_session_in_desktop_blocking/);
+  assert.match(trayRs, /Some\(SessionMenuAction::ContinueTui\(id\)\) => \{[\s\S]*?continue_session_in_tui/);
 });
 
 test("tray refresh is event-driven with no idle timer polling", () => {
@@ -134,4 +136,15 @@ test("Rust bridge registers tray commands and exports them through specta", () =
   }
   assert.ok(libRs.includes("tray::set_locale"));
   assert.ok(libRs.includes("tray::setup"));
+});
+
+test("tray rust bridge uses installed app identity and off-thread commands", () => {
+  assert.ok(trayRs.includes("app.config().identifier"));
+  assert.ok(trayRs.includes("FCODE_NOTIFY_APP_ID"));
+  assert.ok(trayRs.includes("spawn_blocking"));
+  assert.match(libRs, /async fn tray_set_locale\(/);
+  assert.match(libRs, /async fn tray_refresh\(/);
+  assert.match(libRs, /async fn tray_session_action\(/);
+  assert.match(libRs, /async fn tray_notify_background\(/);
+  assert.ok(libRs.includes("refresh_sessions_off_thread"));
 });

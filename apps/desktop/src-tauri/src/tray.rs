@@ -38,11 +38,27 @@ const POPOVER_WIDTH: f64 = 380.0;
 const POPOVER_HEIGHT: f64 = 460.0;
 const MAX_TRAY_SESSIONS: usize = 5;
 
+#[cfg(any(windows, test))]
+const WINDOWS_TOAST_SCRIPT: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] | Out-Null
+$title = [System.Security.SecurityElement]::Escape($env:FCODE_NOTIFY_TITLE)
+$body = [System.Security.SecurityElement]::Escape($env:FCODE_NOTIFY_BODY)
+$xml = "<toast><visual><binding template='ToastText02'><text id='1'>$title</text><text id='2'>$body</text></binding></visual></toast>"
+$doc = New-Object Windows.Data.Xml.Dom.XmlDocument
+$doc.LoadXml($xml)
+$toast = New-Object Windows.UI.Notifications.ToastNotification $doc
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:FCODE_NOTIFY_APP_ID).Show($toast)"#;
+
 static TRAY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIGHTWEIGHT_MODE: AtomicBool = AtomicBool::new(true);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LOCALE_TR: AtomicBool = AtomicBool::new(false);
 static SESSIONS: Mutex<Vec<TraySession>> = Mutex::new(Vec::new());
+static MAIN_WINDOW_LOCK: Mutex<()> = Mutex::new(());
+static POPOVER_TOGGLE_LOCK: Mutex<()> = Mutex::new(());
+static POPOVER_WINDOW_LOCK: Mutex<()> = Mutex::new(());
+static SESSION_REFRESH_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrayLocale {
@@ -184,6 +200,23 @@ struct TraySession {
     status: TraySessionStatus,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionMenuAction {
+    OpenDesktop(String),
+    ContinueTui(String),
+}
+
+fn session_menu_action(menu_id: &str) -> Option<SessionMenuAction> {
+    menu_id
+        .strip_prefix(SESSION_OPEN_PREFIX)
+        .map(|id| SessionMenuAction::OpenDesktop(id.to_string()))
+        .or_else(|| {
+            menu_id
+                .strip_prefix(SESSION_TUI_PREFIX)
+                .map(|id| SessionMenuAction::ContinueTui(id.to_string()))
+        })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackgroundNotice {
     TurnFinished,
@@ -261,18 +294,48 @@ fn target_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     })
 }
 
-fn restore_main_window(app: &AppHandle) -> Result<(), String> {
+fn focus_existing_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    window
+        .unminimize()
+        .map_err(|error| format!("cannot restore desktop window: {error}"))?;
+    window
+        .show()
+        .map_err(|error| format!("cannot show desktop window: {error}"))?;
+    window
+        .set_focus()
+        .map_err(|error| format!("cannot focus desktop window: {error}"))?;
+    Ok(())
+}
+
+/// Run a window or network task on Tauri's blocking thread pool so the main
+/// thread and tray event loop stay free.
+async fn run_off_main_thread<F, T>(task: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|error| format!("fcode-desktop background task failed: {error}"))?
+}
+
+fn spawn_tray_task<F>(task: F)
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = task() {
+            eprintln!("fcode-desktop: tray task failed: {error}");
+        }
+    });
+}
+
+fn restore_main_window_blocking(app: &AppHandle) -> Result<(), String> {
+    let _guard = MAIN_WINDOW_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(window) = target_window(app) {
-        window
-            .unminimize()
-            .map_err(|error| format!("cannot restore desktop window: {error}"))?;
-        window
-            .show()
-            .map_err(|error| format!("cannot show desktop window: {error}"))?;
-        window
-            .set_focus()
-            .map_err(|error| format!("cannot focus desktop window: {error}"))?;
-        return Ok(());
+        return focus_existing_window(&window);
     }
     WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("fcode")
@@ -640,12 +703,16 @@ fn rebuild_menu_from_cache(app: &AppHandle) {
     }
 }
 
-/// Fetch the current session list and rebuild the tray menu. Call this only
-/// from explicit events (menu open, popover open, daemon state changes).
+/// Fetch the current session list and rebuild the tray menu. Blocks on the
+/// daemon socket, so callers on the UI or tray event thread must use the
+/// off-thread helpers below.
 pub fn refresh_sessions(app: &AppHandle) {
     if !TRAY_ACTIVE.load(Ordering::SeqCst) {
         return;
     }
+    let _guard = SESSION_REFRESH_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let sessions = cache_sessions(fetch_tray_sessions());
     let Ok(menu) = build_tray_menu(app, &sessions) else {
         return;
@@ -653,6 +720,25 @@ pub fn refresh_sessions(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id("fcode-tray") {
         let _ = tray.set_menu(Some(menu));
     }
+}
+
+/// Queue an event-driven tray refresh without blocking the caller.
+pub fn refresh_sessions_in_background(app: &AppHandle) {
+    let app = app.clone();
+    spawn_tray_task(move || {
+        refresh_sessions(&app);
+        Ok(())
+    });
+}
+
+/// Refresh the tray menu off the main thread and report completion to async commands.
+pub async fn refresh_sessions_off_thread(app: &AppHandle) -> Result<(), String> {
+    let app = app.clone();
+    run_off_main_thread(move || {
+        refresh_sessions(&app);
+        Ok(())
+    })
+    .await
 }
 
 fn popover_position(
@@ -686,6 +772,9 @@ fn position_popover_window(window: &tauri::WebviewWindow) {
 }
 
 fn ensure_popover_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    let _guard = POPOVER_WINDOW_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(window) = app.get_webview_window(POPOVER_LABEL) {
         return Some(window);
     }
@@ -719,41 +808,50 @@ fn ensure_popover_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
 }
 
 fn toggle_popover(app: &AppHandle) {
+    let app = app.clone();
+    spawn_tray_task(move || toggle_popover_blocking(&app));
+}
+
+fn toggle_popover_blocking(app: &AppHandle) -> Result<(), String> {
+    let _guard = POPOVER_TOGGLE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(window) = ensure_popover_window(app) else {
-        let _ = restore_main_window(app);
-        return;
+        return restore_main_window_blocking(app);
     };
     if window.is_visible().unwrap_or(false) {
         let _ = window.hide();
-        return;
+        return Ok(());
     }
     position_popover_window(&window);
     let _ = window.show();
     let _ = window.set_focus();
     let _ = app.emit("tray-popover-refresh", ());
     refresh_sessions(app);
+    Ok(())
 }
 
 /// Focus the desktop window on a specific session, or open a new main window
 /// routed to that session when Lightweight Mode destroyed the surface.
-pub fn open_session_in_desktop(app: &AppHandle, session_id: &str) -> Result<(), String> {
+pub async fn open_session_in_desktop(app: &AppHandle, session_id: &str) -> Result<(), String> {
+    let app = app.clone();
+    let session_id = session_id.to_string();
+    run_off_main_thread(move || open_session_in_desktop_blocking(&app, &session_id)).await
+}
+
+fn open_session_in_desktop_blocking(app: &AppHandle, session_id: &str) -> Result<(), String> {
     let id = session_id.trim();
     if let Some(popover) = app.get_webview_window(POPOVER_LABEL) {
         let _ = popover.hide();
     }
     if id.is_empty() {
-        return restore_main_window(app);
+        return restore_main_window_blocking(app);
     }
+    let _guard = MAIN_WINDOW_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(window) = target_window(app) {
-        window
-            .unminimize()
-            .map_err(|error| format!("cannot restore desktop window: {error}"))?;
-        window
-            .show()
-            .map_err(|error| format!("cannot show desktop window: {error}"))?;
-        window
-            .set_focus()
-            .map_err(|error| format!("cannot focus desktop window: {error}"))?;
+        focus_existing_window(&window)?;
         window
             .emit_to(window.label(), "tray-open-session", id.to_string())
             .map_err(|error| format!("cannot deliver session open event: {error}"))?;
@@ -784,72 +882,75 @@ fn is_main_hidden(app: &AppHandle) -> bool {
 }
 
 #[cfg(unix)]
-fn spawn_notification_command(mut command: std::process::Command) {
+fn spawn_notification_command(mut command: std::process::Command) -> Result<(), String> {
     use std::process::Stdio;
     command.stdout(Stdio::null()).stderr(Stdio::null());
-    if let Ok(child) = command.spawn() {
-        reap_child(child);
+    let child = command
+        .spawn()
+        .map_err(|error| format!("cannot start notification command: {error}"))?;
+    reap_child(child);
+    Ok(())
+}
+
+fn notification_app_id(identifier: &str) -> String {
+    let trimmed = identifier.trim();
+    if trimmed.is_empty() {
+        "fcode".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
-fn send_native_notification(title: &str, body: &str) {
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let mut command = std::process::Command::new("notify-send");
-        command.args(["--app-name=fcode", "--", title, body]);
-        spawn_notification_command(command);
-    }
+#[cfg(all(unix, not(target_os = "macos")))]
+fn send_native_notification(_app_id: &str, title: &str, body: &str) -> Result<(), String> {
+    let mut command = std::process::Command::new("notify-send");
+    command.args(["--app-name=fcode", "--", title, body]);
+    spawn_notification_command(command)
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        let escaped = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            escaped(body),
-            escaped(title)
-        );
-        let mut command = std::process::Command::new("osascript");
-        command.args(["-e", &script]);
-        spawn_notification_command(command);
-    }
+#[cfg(target_os = "macos")]
+fn send_native_notification(_app_id: &str, title: &str, body: &str) -> Result<(), String> {
+    let escaped = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "display notification \"{}\" with title \"{}\"",
+        escaped(body),
+        escaped(title)
+    );
+    let mut command = std::process::Command::new("osascript");
+    command.args(["-e", &script]);
+    spawn_notification_command(command)
+}
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use std::process::Stdio;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let script = r#"$ErrorActionPreference = 'SilentlyContinue'
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null
-[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] | Out-Null
-$title = [System.Security.SecurityElement]::Escape($env:FCODE_NOTIFY_TITLE)
-$body = [System.Security.SecurityElement]::Escape($env:FCODE_NOTIFY_BODY)
-$xml = "<toast><visual><binding template='ToastText02'><text id='1'>$title</text><text id='2'>$body</text></binding></visual></toast>"
-$doc = New-Object Windows.Data.Xml.Dom.XmlDocument
-$doc.LoadXml($xml)
-$toast = New-Object Windows.UI.Notifications.ToastNotification $doc
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('fcode').Show($toast)"#;
-        let mut command = std::process::Command::new("powershell.exe");
-        command
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                script,
-            ])
-            .env("FCODE_NOTIFY_TITLE", title)
-            .env("FCODE_NOTIFY_BODY", body)
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let _ = command.spawn();
-    }
+#[cfg(windows)]
+fn send_native_notification(app_id: &str, title: &str, body: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = std::process::Command::new("powershell.exe");
+    command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            WINDOWS_TOAST_SCRIPT,
+        ])
+        .env("FCODE_NOTIFY_APP_ID", app_id)
+        .env("FCODE_NOTIFY_TITLE", title)
+        .env("FCODE_NOTIFY_BODY", body)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("cannot start notification command: {error}"))
+}
 
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (title, body);
-    }
+#[cfg(not(any(unix, windows)))]
+fn send_native_notification(_app_id: &str, _title: &str, _body: &str) -> Result<(), String> {
+    Ok(())
 }
 
 /// Send a native OS notification when a background turn finishes or pauses on
@@ -860,12 +961,12 @@ pub fn notify_background(
     kind: &str,
     session_id: Option<&str>,
     session_title: Option<&str>,
-) -> bool {
+) -> Result<bool, String> {
     if !is_main_hidden(app) {
-        return false;
+        return Ok(false);
     }
     let Some(notice) = BackgroundNotice::parse(kind) else {
-        return false;
+        return Ok(false);
     };
     let cached_title = session_id
         .map(str::trim)
@@ -884,14 +985,23 @@ pub fn notify_background(
         .map(ToString::to_string)
         .or(cached_title);
     let text = notification_text(notice, title.as_deref(), TrayLocale::current());
-    send_native_notification(&text.title, &text.body);
-    true
+    let app_id = notification_app_id(&app.config().identifier);
+    send_native_notification(&app_id, &text.title, &text.body)?;
+    Ok(true)
+}
+
+/// Tell an already-created quick-panel window about a locale change.
+pub fn notify_locale_changed(app: &AppHandle, locale: &str) {
+    let _ = app.emit_to(POPOVER_LABEL, "tray-locale-changed", locale.to_string());
 }
 
 /// Install the system tray icon and context menu. Returns `Ok(())` even when
 /// the host environment does not provide a tray watcher so startup never fails.
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let sessions = cache_sessions(fetch_tray_sessions());
+    let sessions = SESSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     let menu = build_tray_menu(app, &sessions)?;
 
     let mut builder = TrayIconBuilder::with_id("fcode-tray")
@@ -900,7 +1010,8 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id().as_ref() {
             MENU_OPEN => {
-                let _ = restore_main_window(app);
+                let app = app.clone();
+                spawn_tray_task(move || restore_main_window_blocking(&app));
             }
             MENU_POPOVER => toggle_popover(app),
             MENU_HIDE => hide_main_window(app),
@@ -910,19 +1021,22 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 rebuild_menu_from_cache(app);
             }
             MENU_TUI => {
-                let _ = launch_tui_for(None);
+                spawn_tray_task(move || launch_tui_for(None));
             }
             MENU_QUIT => {
                 QUIT_REQUESTED.store(true, Ordering::SeqCst);
                 app.exit(0);
             }
-            other => {
-                if let Some(id) = other.strip_prefix(SESSION_OPEN_PREFIX) {
-                    let _ = open_session_in_desktop(app, id);
-                } else if let Some(id) = other.strip_prefix(SESSION_TUI_PREFIX) {
-                    let _ = continue_session_in_tui(id);
+            other => match session_menu_action(other) {
+                Some(SessionMenuAction::OpenDesktop(id)) => {
+                    let app = app.clone();
+                    spawn_tray_task(move || open_session_in_desktop_blocking(&app, &id));
                 }
-            }
+                Some(SessionMenuAction::ContinueTui(id)) => {
+                    spawn_tray_task(move || continue_session_in_tui(&id));
+                }
+                None => {}
+            },
         })
         .on_tray_icon_event(|tray, event| match event {
             TrayIconEvent::Click {
@@ -934,7 +1048,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 button: MouseButton::Right,
                 button_state: MouseButtonState::Down,
                 ..
-            } => refresh_sessions(tray.app_handle()),
+            } => refresh_sessions_in_background(tray.app_handle()),
             _ => {}
         });
 
@@ -951,6 +1065,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     match builder.build(app) {
         Ok(_) => {
             TRAY_ACTIVE.store(true, Ordering::SeqCst);
+            refresh_sessions_in_background(app);
         }
         Err(error) => {
             TRAY_ACTIVE.store(false, Ordering::SeqCst);
@@ -1235,5 +1350,60 @@ mod tests {
         assert!(label.starts_with("● Çalışıyor · "));
         assert!(label.ends_with('…'));
         assert!(label.chars().count() < 70);
+    }
+
+    #[test]
+    fn session_menu_action_maps_open_id_to_desktop_and_tui_id_to_terminal() {
+        assert_eq!(
+            session_menu_action(&format!("{SESSION_OPEN_PREFIX}ses-1")),
+            Some(SessionMenuAction::OpenDesktop("ses-1".to_string()))
+        );
+        assert_eq!(
+            session_menu_action(&format!("{SESSION_TUI_PREFIX}ses-2")),
+            Some(SessionMenuAction::ContinueTui("ses-2".to_string()))
+        );
+        assert_eq!(session_menu_action("tray_open"), None);
+    }
+
+    #[test]
+    fn notification_app_id_matches_installed_application_identifier() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri config json");
+        let identifier = config["identifier"].as_str().expect("config identifier");
+        assert_eq!(identifier, "dev.fcode.desktop");
+        assert_eq!(notification_app_id(identifier), identifier);
+        assert_eq!(notification_app_id("  dev.fcode.desktop  "), identifier);
+        assert_eq!(notification_app_id("   "), "fcode");
+    }
+
+    #[test]
+    fn windows_toast_script_uses_configured_app_user_model_id() {
+        assert!(WINDOWS_TOAST_SCRIPT.contains("CreateToastNotifier($env:FCODE_NOTIFY_APP_ID)"));
+        assert!(!WINDOWS_TOAST_SCRIPT.contains("CreateToastNotifier('fcode')"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn spawn_notification_command_reports_missing_program() {
+        let missing = std::process::Command::new("fcode-missing-notifier-program");
+        assert!(spawn_notification_command(missing).is_err());
+        let ok = std::process::Command::new("true");
+        assert!(spawn_notification_command(ok).is_ok());
+    }
+
+    #[test]
+    fn run_off_main_thread_executes_off_caller_thread_and_propagates_result() {
+        let caller = std::thread::current().id();
+        let child = tauri::async_runtime::block_on(run_off_main_thread(move || {
+            Ok(std::thread::current().id())
+        }))
+        .expect("task result");
+        assert_ne!(caller, child);
+        let error =
+            tauri::async_runtime::block_on(run_off_main_thread(move || -> Result<(), String> {
+                Err("window creation failed".to_string())
+            }))
+            .expect_err("task error");
+        assert_eq!(error, "window creation failed");
     }
 }
