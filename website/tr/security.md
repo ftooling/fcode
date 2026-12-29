@@ -6,7 +6,7 @@ Bu sayfa v1.0.10 kodunda var olan sınırları anlatır: arzu edilen kontrolleri
 
 - **Roller:** bakımcılar kaynağın, sürüm iş akışının ve imzalama onaylarının sahibidir; GitHub Actions etiketli sürüm çıktılarını oluşturur; SignPath Foundation kod imzalamayı inceler ve onaylar.
 - **İş akışı:** `.github/workflows/release.yml`, sabitlenmiş action'larla, en az ayrıcalıklı izinlerle ve yayımlanmış `SHA256SUMS.txt` sağlama toplamlarıyla etiketli commit'lerde sürüm çıktıları oluşturur.
-- **Durum:** SignPath Foundation fcode'u [SignPath.io](https://signpath.io/) üzerinden ücretsiz kod imzalama için onayladı, sertifika [SignPath Foundation](https://signpath.org/) tarafından sağlanır. Test imzalama CI'ı (`.github/workflows/signpath-test.yml`, yalnızca `workflow_dispatch`) kendinden imzalı test sertifikasıyla etkindir. Üretim Authenticode imzalaması, SignPath HSM sürüm sertifikası verildiğinde ve `SIGNPATH_RELEASE_ENABLED` sürüm değişkeni etkinleştirildiğinde devreye girer. v1.0.6 sürüm çıktıları imzasızdır ve SHA-256 sağlama toplamlarıyla (`SHA256SUMS.txt`) doğrulanır.
+- **Durum:** SignPath Foundation fcode'u [SignPath.io](https://signpath.io/) üzerinden ücretsiz kod imzalama için onayladı, sertifika [SignPath Foundation](https://signpath.org/) tarafından sağlanır. Test imzalama CI'ı (`.github/workflows/signpath-test.yml`, yalnızca `workflow_dispatch`) kendinden imzalı test sertifikasıyla etkindir. Üretim Authenticode imzalaması, SignPath HSM sürüm sertifikası verildiğinde ve `SIGNPATH_RELEASE_ENABLED` sürüm değişkeni etkinleştirildiğinde devreye girer. v1.0.10 sürüm çıktıları imzasızdır ve SHA-256 sağlama toplamlarıyla (`SHA256SUMS.txt`) doğrulanır.
 - **Gizlilik:** [https://ftooling.dev/fcode/tr/privacy](https://ftooling.dev/fcode/tr/privacy).
 
 ## Güven sınırları
@@ -146,11 +146,11 @@ Salt okunur swarm rolleri `read_file`, `search`, `web_fetch` ve `docs_lookup` ç
 - Sağlayıcı yönlendirmeleri devre dışıdır; TLS rustls kullanır. Yerleşik sağlayıcılar HTTPS gerektirir; özel sağlayıcılar HTTPS veya loopback HTTP'ye izin verir.
 - Masaüstü `add_custom_provider` komutu özel, link-local ve metadata IP literal'lerini (loopback dışında) ve metadata benzeri host adlarını reddeder.
 - MCP OAuth kaynak meta verileri HTTPS, aynı kaynak olmalıdır ve özel/IMDS adresleri engellenir. Uzak MCP sunucuları ilk bağlantıdan önce aynı kaynak ve özel adres doğrulamasından geçer.
-- Daemon HTTP API'si yalnızca loopback `Host` değerlerini kabul eder ve açık loopback dışı `Origin` değerlerini reddeder. Daemon izin verici bir CORS başlığı göndermez, böylece bir tarayıcı yanıtları okuyamaz.
+- Daemon HTTP API'si yalnızca loopback `Host` değerlerini kabul eder, açık loopback dışı `Origin` değerlerini ve siteler arası tarayıcı isteklerini reddeder ve `FCODE_API_TOKEN` boşluktan ibaret olmayan bir değer taşıyorsa her bağlamada `Authorization: Bearer <token>` gerektirir. Loopback dışı bağlamalar ayrıca `FCODE_ALLOW_REMOTE_API=1` ve bir token gerektirir. Daemon izin verici bir CORS başlığı göndermez, böylece bir tarayıcı yanıtları okuyamaz.
 - SSRF, dosya sistemi sınırı ve shell politikası hataları hepsi kapalı biçimde başarısız olur; DNS doğrulaması istek adresine sabitlenir ve reddedilen bir kanonikleştirme asla çözülmemiş sözcüksel bir yola düşmez.
 
 ::: warning Artık risk
-HTTP API token ile kimlik doğrulamalı değildir. Tek kullanıcılı bir makinede kullanıcı başına bir daemon çalıştırın ve `8899` portunu bir ağa açmayın.
+Loopback üzerinde HTTP API, `FCODE_API_TOKEN` en az bir görünür karakter içermedikçe token gerektirmez. Loopback `Host` koruması, loopback dışı bağlamalarda normal uzak ana bilgisayar adlarını yine de reddeder; bugün uzak erişim için SSH tüneli kullanın. Tek kullanıcılı bir makinede kullanıcı başına bir daemon çalıştırın ve `8899` portunu bir ağa açmayın.
 :::
 
 ## Masaüstü sınırı
@@ -178,7 +178,7 @@ Telemetri yerel önceliklidir ve isteğe bağlıdır, sonradan geri alınacak bi
 - Journal başına bir yazıcı kilidi, sembolik bağlantı takma adları dahil.
 - IPC çerçeveleri 4 MiB ile sınırlıdır.
 - Unix soketi `0600` moduyla oluşturulur; kaldırmadan önce soket türü ve dev/ino denetlenir.
-- Windows adlandırılmış kanalları v1.x'te varsayılan kullanıcı güvenlik tanımlayıcısına güvenir; özel bir ACL yol haritası maddesidir.
+- Windows adlandırılmış kanalları v1.x'te varsayılan kullanıcı güvenlik tanımlayıcısına güvenir; özel bir ACL [yol haritasında](https://github.com/ftooling/fcode/blob/main/docs/ROADMAP.md) listelenir.
 - Bir çökme yetim kalmış bir araç yan etkisini asla yeniden yürütmez; claim başarısız olarak kapatılır.
 
 ## Güvenlik açığı bildirme

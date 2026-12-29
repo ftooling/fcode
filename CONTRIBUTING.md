@@ -2,6 +2,11 @@
 
 Welcome! `fcode` is an open-source native Rust coding-agent harness (AGPL-3.0-or-later) maintained under [`ftooling/fcode`](https://github.com/ftooling/fcode). Contributions follow the same verification gates as the product.
 
+The shared way of working (issues, `/assign` and `/unassign`, pull requests,
+review and merge) is defined once in the organization
+[CONTRIBUTING.md](https://github.com/ftooling/.github/blob/main/CONTRIBUTING.md).
+This file holds only the technical rules for `fcode`.
+
 ---
 
 ## 1. Ground rules
@@ -96,9 +101,12 @@ scripts/bench-compare.sh benchmarks/results.json
 
 ## 5. Community workflow and claiming issues
 
+- Everybody claims issues with `/assign` and gives them back with `/unassign`
+  under the shared organization rules: one person per issue, at most two open
+  claims per person in this repository, and `/unassign` frees only your own
+  assignment.
 - Use the structured issue forms for bugs and feature requests. They ask for `fcode --version`, surface, OS/architecture, environment, and redacted diagnostics.
 - For bug reports, copy diagnostics with Desktop `Settings -> About -> Copy System Info` or run `fcode doctor --redact`.
-- Issues labeled `good first issue` or `help wanted` are open for contributors. Comment `/assign` on one of them to claim it (bot-free, Free-Tier compatible). Please keep at most two open assignments at a time.
 - First-time contributors are welcome. A maintainer will review PRs and help with any small hygiene fixes needed before merge.
 
 ## 6. Commit and PR discipline
@@ -106,5 +114,5 @@ scripts/bench-compare.sh benchmarks/results.json
 - Follow [Conventional Commits](https://www.conventionalcommits.org/) or clear concise commit titles matching `ftooling/fcode` history.
 - Keep commits free of bot trailers or local temporary artifacts.
 - PRs are auto-labeled by changed paths and conventional title prefixes so `.github/release.yml` produces clean categorized release notes.
-- Fill in the pull request template, link the related issue, and include the root cause and verification evidence.
+- Fill in the pull request template and include the root cause and verification evidence.
 - Changes touching the journal schema, provider routing/allowlists, shell/tool boundaries, swarm protocol, or new crates need an ADR under `docs/adr/`.
