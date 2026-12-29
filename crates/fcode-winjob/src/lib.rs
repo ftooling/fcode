@@ -17,6 +17,7 @@
 
 pub mod appcontainer;
 mod process;
+pub mod sandbox_spec;
 
 pub use process::{process_exists, terminate_process};
 
@@ -49,8 +50,9 @@ pub use process_group::kill_process_group;
 ///
 /// # Errors
 ///
-/// Returns the last OS error when `SetHandleInformation` fails for a valid
-/// standard handle.
+/// Returns the last OS error when `SetHandleInformation` fails for a live
+/// standard handle. `ERROR_INVALID_HANDLE` on a stale, already closed handle
+/// means there is nothing to clear and is not an error.
 pub fn clear_standard_handle_inheritance() -> std::io::Result<()> {
     platform_inheritance::clear_standard_handle_inheritance()
 }
@@ -60,7 +62,7 @@ mod platform_inheritance {
     use std::io;
 
     use windows_sys::Win32::Foundation::{
-        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        ERROR_INVALID_HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
     };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -79,7 +81,12 @@ mod platform_inheritance {
             // with the process.
             let cleared = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
             if cleared == 0 {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_INVALID_HANDLE as i32) {
+                    // A stale handle is already closed and cannot be inherited.
+                    continue;
+                }
+                return Err(error);
             }
         }
         Ok(())

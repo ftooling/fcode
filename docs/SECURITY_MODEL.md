@@ -61,7 +61,10 @@ Every tool invocation carries the canonical session workspace. The dispatcher:
 
 1. builds a `Policy` for that root;
 2. resolves the target with `canonicalize` for existing paths; a denial fails
-   closed rather than falling back to an unresolved lexical path;
+   closed rather than falling back to an unresolved lexical path (a transient
+   open denial (anti-malware or parent-ACL races around freshly created
+   sandbox directories on Windows) is retried a few times first; only a path
+   that actually resolves is ever authorised);
 3. lexically normalizes `..` against the root and rejects any traversal that
    would leave it;
 4. rejects broken symlinks and symlink targets outside the root;
@@ -199,7 +202,9 @@ sandboxing, permissions, or a VM for adversarial repositories.
 - destructive patterns are rejected;
 - a hard 180-second timeout and `kill_on_drop`;
 - the child environment is sanitized;
-- local shell commands run through the `fcode-daemon sandbox-exec` helper:
+- local shell commands run through the sandbox helper: the `fcode-sandbox`
+  binary, or `fcode-daemon sandbox-exec` on installs that predate ADR 0021
+  (the same launcher and policy behind a smaller image):
   - on Linux, Landlock (`HardRequirement`) restricts writes to the workspace
     and read-only system roots;
   - on macOS, a Seatbelt SBPL profile executed with `/usr/bin/sandbox-exec`
@@ -255,8 +260,8 @@ value (`1`, `true`, `yes`, `on`, or `enabled`); it is off by default.
   `FCODE_SHELL_ALLOWLIST`). Otherwise no server is started, no approval question
   or tool error is produced, no diagnostics text is appended, and any warm
   server for that workspace and language is terminated instead of reused.
-- When allowed, the server runs through the `fcode-daemon sandbox-exec` helper
-  with the same workspace and read-only toolchain/system access as
+- When allowed, the server runs through the sandbox helper (`fcode-sandbox`,
+  or `fcode-daemon sandbox-exec` before ADR 0021) with the same workspace and read-only toolchain/system access as
   `run_command`, and with `allow_network = false`. On Linux, Landlock denies
   writes outside the workspace and refuses TCP bind/connect; UDP and other
   socket families are not covered by Landlock and remain reachable there
@@ -338,6 +343,68 @@ requests, so a restart cannot silently execute a privileged call.
 - Worktrees are retained; fcode never auto-merges or force-removes dirty
   worktrees.
 - Critic veto stops all workers.
+
+### Worktree isolation and patch application
+
+- Session worktree isolation (`--worktree` and `POST /api/v1/sessions` with a
+  `worktree` selection) is local-only; remote environments are rejected, and a
+  worktree session is bound to the local environment so switching the active
+  environment later cannot move it onto a remote host.
+  Worktrees live under the shared sibling directory
+  `<repo-parent>/.fcode-worktrees/<name>` on branch `fcode/<name>`.
+- Managed worktree git commands run through the sandbox helper
+  (`fcode-sandbox`, or `fcode-daemon sandbox-exec` before ADR 0021) with
+  networking restricted (fully denied by Seatbelt on macOS and by the absent
+  `internetClient` capability under the Windows AppContainer; on Linux Landlock
+  network rules deny every TCP connect and bind, but Landlock's network class
+  covers TCP only, so UDP, ICMP and raw sockets remain reachable inside a
+  `--no-network` managed git call on Linux); the repository root and shared
+  `.fcode-worktrees` directory are the only writable roots. The `.fcode-worktrees` directory sits
+  outside the repository workspace, so on Windows its explicit write ACE exists
+  only while a managed command is running: the last sandbox launch that
+  requested the root revokes it. A helper killed before it could revoke leaves
+  its entry behind; the next managed command requesting the same root strips
+  that leftover entry before re-granting (its usage-lock probe proves no other
+  command is using the root), and a root no command ever requests again keeps
+  the entry until the workspace profile is removed. When the sandbox helper is
+  unavailable the same git-native hardening still applies. Every managed invocation starts
+  from a cleared environment and re-adds only safe platform variables, drops
+  inherited `GIT_*` variables (so an inherited `GIT_DIR`/`GIT_INDEX_FILE` cannot
+  redirect a managed call), ignores global and system git configuration
+  (`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`/`GIT_CONFIG_NOSYSTEM`,
+  `GIT_ATTR_NOSYSTEM`) except for the operator's own `safe.directory` values and
+  the repository root, each read or verified outside the repository and passed
+  verbatim so a folder the user already owns or trusts stays usable while git's
+  ownership check stays in force (`safe.directory=*` is never passed), disables
+  hooks (`core.hooksPath` points at the null
+  device), fsmonitor, pager, editor, ssh and gpg programs, credential helpers,
+  aliases, submodule recursion and lazy fetch, external diff and textconv
+  (`--no-ext-diff --no-textconv --no-color --no-renames`), and neutralizes
+  repository, included, and `config.worktree` filter/merge/diff/credential/
+  submodule command definitions on the command line. `info/attributes` and
+  `.gitattributes` cannot make a repository-defined command run, and a changed
+  or untracked file that requires a filter (for example Git LFS) fails with a
+  clear error instead of producing a wrong patch.
+- Review output exposes lossy `patch` text for display plus `patch_base64` with
+  the exact bytes. `patch_digest` is the SHA-256 of the exact bytes; apply and
+  `worktree patch` (stdout or `--output`) use those exact bytes, so non-UTF-8
+  content and paths survive unchanged. Apply runs with `--whitespace=nowarn` so
+  `apply.whitespace` configuration cannot rewrite reviewed content.
+- Applying requires explicit human approval bound to the reviewed digest; a
+  digest mismatch, a conflicting root workspace, or a missing merge base fails
+  without partial application. Patch generation disables rename detection, so
+  every new path carries its own mode header and no symlink or submodule can
+  slip in as a metadata-only rename. Patches that create a symlink (`120000`)
+  or submodule (`160000`) entry are refused, a changed submodule (gitlink)
+  pointer is refused before generation rather than silently dropped by
+  `--ignore-submodules=all`, and untracked non-file entries
+  (embedded repositories, directory symlinks) are skipped and reported in
+  `skipped_untracked`. Apply never commits or merges.
+- Listing reports each entry with a state (`ready`, `detached`, `stale`, or
+  `unreadable`) and never fails because one managed worktree is detached,
+  missing, pruned, or unreadable; removal uses safe branch deletion unless
+  `force` is passed, and unreadable, dirty, or detached worktrees whose `HEAD`
+  is contained in no branch or tag need `force`.
 
 ---
 

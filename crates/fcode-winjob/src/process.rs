@@ -103,7 +103,12 @@ mod platform {
         unsafe {
             CloseHandle(handle);
         }
-        ok != 0 && code == STILL_ACTIVE as u32
+        if ok == 0 {
+            // A failed exit-code query cannot prove the process exited, so
+            // treat it as still present.
+            return true;
+        }
+        code == STILL_ACTIVE as u32
     }
 }
 

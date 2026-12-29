@@ -24,6 +24,15 @@ pub(super) fn canonical_db_path(path: &Path) -> Result<PathBuf, CoreError> {
     Ok(parent.join(name))
 }
 
+/// How long [`acquire_writer_lock`] waits for a lagging lock release before
+/// declaring the journal owned by another engine. The OS frees a record lock
+/// when the previous owner's last handle closes, which can land scheduler
+/// ticks after that owner stopped using the journal; a macOS CI runner lost
+/// that race on a same-process reopen. The workspace lock registry bounds
+/// its waits the same way.
+const WRITER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
+const WRITER_LOCK_RETRIES: u32 = 80;
+
 pub(super) fn acquire_writer_lock(path: &Path) -> Result<File, CoreError> {
     let mut lock_name = path.as_os_str().to_os_string();
     lock_name.push(".lock");
@@ -35,13 +44,43 @@ pub(super) fn acquire_writer_lock(path: &Path) -> Result<File, CoreError> {
         .write(true)
         .open(&lock_path)
         .map_err(|error| CoreError::Workspace(format!("journal lock: {error}")))?;
-    file.try_lock_exclusive().map_err(|_| {
-        CoreError::Workspace(format!(
+    // A held lock is a real contention signal, so retry only on lock-busy
+    // errors and keep the wait bounded: a live second engine is still
+    // refused, just after up to `WRITER_LOCK_WAIT * WRITER_LOCK_RETRIES`.
+    for _ in 0..WRITER_LOCK_RETRIES {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(file),
+            Err(error) if !is_lock_busy(&error) => {
+                return Err(CoreError::Workspace(format!("journal lock: {error}")));
+            }
+            Err(_) => std::thread::sleep(WRITER_LOCK_WAIT),
+        }
+    }
+    // The wait window closed: contention now means a live second engine.
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(file),
+        Err(error) if is_lock_busy(&error) => Err(CoreError::Workspace(format!(
             "journal {} is already owned by another engine",
             path.display()
-        ))
-    })?;
-    Ok(file)
+        ))),
+        Err(error) => Err(CoreError::Workspace(format!("journal lock: {error}"))),
+    }
+}
+
+/// Whether a failed `try_lock_exclusive` means "someone else holds it"
+/// (retryable) rather than "the lock could not be attempted at all".
+/// POSIX record locks report contention as `EAGAIN`/`EACCES`; the Windows
+/// lock call surfaces contention as an OS error without a stable
+/// `ErrorKind`, so any rejection counts as contention there.
+fn is_lock_busy(error: &std::io::Error) -> bool {
+    if cfg!(windows) {
+        true
+    } else {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::PermissionDenied
+        )
+    }
 }
 
 pub(super) fn next_event(
