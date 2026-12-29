@@ -613,6 +613,29 @@ pub(super) async fn cmd_sessions(_args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse the arguments of `memory prune`: an optional `--layer <NAME>`
+/// (default `working`) and the mandatory `--yes` confirmation. A `--layer`
+/// without a value (at the end of the arguments, or with another option
+/// behind it) is rejected, because silently deleting the wrong layer is
+/// destructive.
+fn parse_memory_prune(args: &[String]) -> Result<(String, bool), String> {
+    let mut layer = "working".to_string();
+    let mut confirmed = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--layer" {
+            let value = iter.next().ok_or("--layer requires a value")?;
+            if value.starts_with("--") {
+                return Err("--layer requires a value".to_string());
+            }
+            layer = value.clone();
+        } else if arg == "--yes" {
+            confirmed = true;
+        }
+    }
+    Ok((layer, confirmed))
+}
+
 pub(super) async fn cmd_memory(mut args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().cloned() else {
         return Err("memory requires remember|search|list|inspect|prune".to_string());
@@ -698,24 +721,29 @@ pub(super) async fn cmd_memory(mut args: Vec<String>) -> Result<(), String> {
             return Err(format!("memory item `{id}` not found"));
         }
         "prune" => {
-            let layer = args
-                .iter()
-                .position(|arg| arg == "--layer")
-                .and_then(|index| args.get(index + 1).cloned())
-                .unwrap_or_else(|| "working".to_string());
-            let confirmed = args.iter().any(|arg| arg == "--yes");
+            let (layer, confirmed) = parse_memory_prune(&args)?;
             if !confirmed {
                 return Err(format!("refusing to delete `{layer}` memory without --yes"));
             }
-            let items = api
-                .get(&format!("/api/v1/memory?layer={layer}&limit=500"))
-                .await?;
+            // The daemon lists at most 500 items per request, so one pass
+            // can miss the rest of the layer; keep deleting rounds until a
+            // round removes nothing and the layer is truly empty.
             let mut removed = 0;
-            for item in items["items"].as_array().into_iter().flatten() {
-                if let Some(id) = item["id"].as_str() {
-                    api.delete(&format!("/api/v1/memory/{id}")).await?;
-                    removed += 1;
+            loop {
+                let items = api
+                    .get(&format!("/api/v1/memory?layer={layer}&limit=500"))
+                    .await?;
+                let mut in_round = 0;
+                for item in items["items"].as_array().into_iter().flatten() {
+                    if let Some(id) = item["id"].as_str() {
+                        api.delete(&format!("/api/v1/memory/{id}")).await?;
+                        in_round += 1;
+                    }
                 }
+                if in_round == 0 {
+                    break;
+                }
+                removed += in_round;
             }
             println!("pruned {removed} item(s) from {layer}");
         }
@@ -785,6 +813,42 @@ mod tests {
         assert_eq!(exit_code_for_stop("cancelled"), 130);
         assert_eq!(exit_code_for_stop("paused"), 3);
         assert_eq!(exit_code_for_stop("failed"), 4);
+    }
+
+    #[test]
+    fn memory_prune_parses_layer_and_confirmation() {
+        assert_eq!(
+            parse_memory_prune(&["--yes".to_string()])
+                .expect("bare --yes prunes the default layer"),
+            ("working".to_string(), true)
+        );
+        assert_eq!(
+            parse_memory_prune(&[
+                "--layer".to_string(),
+                "semantic".to_string(),
+                "--yes".to_string()
+            ])
+            .expect("explicit layer"),
+            ("semantic".to_string(), true)
+        );
+        assert_eq!(
+            parse_memory_prune(&["--layer".to_string(), "episodic".to_string()])
+                .expect("the missing --yes refusal is the caller's check"),
+            ("episodic".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn memory_prune_refuses_a_layer_without_a_value() {
+        let missing = parse_memory_prune(&["--layer".to_string()])
+            .expect_err("--layer at the end of the arguments has no value");
+        assert!(missing.contains("--layer requires a value"), "{missing}");
+        let option_value = parse_memory_prune(&["--layer".to_string(), "--yes".to_string()])
+            .expect_err("another option behind --layer is not a layer value");
+        assert!(
+            option_value.contains("--layer requires a value"),
+            "{option_value}"
+        );
     }
 
     #[test]

@@ -199,7 +199,8 @@ COMMANDS:
     list                             Configured servers and their state
     add <NAME> --command <CMD> [--scope global|project] [--project <PATH>]
                                      Register a stdio MCP server
-                                     (default scope: global)
+                                     (default scope: global; project scope
+                                     requires --project <PATH>)
     remove <NAME>                    Forget a configured server
     toggle <NAME>                    Enable or disable a server in place
     inspect <NAME>                   Show one server's configuration
@@ -591,27 +592,117 @@ const KNOWN_COMMANDS: &[&str] = &[
 
 /// Free-text command groups: their first positional argument is prose, so
 /// `fcode run help me` or `fcode swarm help with X` must stay a prompt or a
-/// goal. Only `--help` and `-h` answer with help for these rows.
+/// goal. Only a leading `--help` or `-h` answers with help for these rows.
 const FREE_TEXT_GROUPS: &[&str] = &["run", "swarm"];
 
-/// Answer a command's help request centrally: when the first argument is one
-/// of `--help`, `-h` or `help` and the command has a [`GROUP_HELP`] row, print
-/// that row and exit successfully. Free-text groups keep `help` as input
-/// ([`FREE_TEXT_GROUPS`]). Returns `None` for anything else, so subcommands
-/// keep receiving their own arguments and undispatched names keep the
-/// unknown-command path. `daemon` and `serve` answer from their own binary
-/// instead (see the dispatch arm).
-fn group_help_preflight(command: &str, args: &[String]) -> Option<std::process::ExitCode> {
+/// Options that consume the following argument as their value in at least
+/// one group parser (`--command`, `--layer`, `--cwd`, ...). The help
+/// preflight skips their values, so a `--help` sitting in a value position
+/// stays data: `fcode mcp add srv --command --help` registers the command
+/// `--help` instead of printing help.
+const VALUE_TAKING_OPTIONS: &[&str] = &[
+    "--api-key",
+    "--api-key-env",
+    "--base-url",
+    "--body",
+    "--command",
+    "--critic-model",
+    "--cwd",
+    "--daemon",
+    "--id",
+    "--key",
+    "--key-env",
+    "--label",
+    "--layer",
+    "--manifest",
+    "--max-steps",
+    "--model",
+    "--models",
+    "--notes",
+    "--output",
+    "--output-format",
+    "--parallel",
+    "--pin",
+    "--plan-model",
+    "--preset",
+    "--project",
+    "--protocol",
+    "--resume",
+    "--runtime-mode",
+    "--scope",
+    "--session",
+    "--sha256",
+    "--state",
+    "--template",
+    "--tick",
+    "--title",
+    "--version",
+    "--wire",
+    "--worker-model",
+    "-o",
+];
+
+/// Index from which a group forwards its arguments verbatim to another
+/// program, so their `--help` belongs to that program and not to fcode.
+/// `mcp serve`/`--preset`/`--list-presets` hand everything to fcode-mcp from
+/// the first token; `plugins run` and `commands run` forward the plugin
+/// command and its arguments after the routing name (the plugin,
+/// respectively the slash-command, token).
+fn forwarded_args_start(command: &str, args: &[String]) -> Option<usize> {
     let first = args.first().map(String::as_str)?;
-    let help_token = match first {
-        "--help" | "-h" => true,
-        "help" => !FREE_TEXT_GROUPS.contains(&command),
-        _ => false,
+    match command {
+        "mcp" if matches!(first, "serve" | "--preset" | "--list-presets") => Some(1),
+        "plugins" | "commands" if first == "run" => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether the arguments ask for help: `--help` or `-h` at any position of
+/// the group's own arguments, or the bare word `help` as the first argument
+/// (never for free-text groups). Scanning stops at a `--` separator and at
+/// arguments forwarded to another program ([`forwarded_args_start`]), and it
+/// skips the value of a value-taking option ([`VALUE_TAKING_OPTIONS`]).
+/// Free-text groups only look at the first argument.
+fn args_ask_for_help(command: &str, args: &[String]) -> bool {
+    let Some(first) = args.first().map(String::as_str) else {
+        return false;
     };
-    if !help_token {
+    if FREE_TEXT_GROUPS.contains(&command) {
+        return matches!(first, "--help" | "-h");
+    }
+    if first == "help" {
+        return true;
+    }
+    let limit = forwarded_args_start(command, args).unwrap_or(args.len());
+    let mut index = 0;
+    while index < limit {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "--help" | "-h") {
+            return true;
+        }
+        if VALUE_TAKING_OPTIONS.contains(&arg) {
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    false
+}
+
+/// Answer a command's help request centrally: when the arguments ask for
+/// help (see [`args_ask_for_help`]) and the command has a [`GROUP_HELP`]
+/// row, print that row and exit successfully, doing nothing else. Returns
+/// `None` for anything else, so subcommands keep receiving their own
+/// arguments and undispatched names keep the unknown-command path. `daemon`
+/// and `serve` answer from their own binary instead (see the dispatch arm).
+fn group_help_preflight(command: &str, args: &[String]) -> Option<std::process::ExitCode> {
+    let (_, text) = GROUP_HELP.iter().find(|(name, _)| *name == command)?;
+    if !args_ask_for_help(command, args) {
         return None;
     }
-    let (_, text) = GROUP_HELP.iter().find(|(name, _)| *name == command)?;
     print!("{text}");
     Some(std::process::ExitCode::SUCCESS)
 }
@@ -1308,7 +1399,7 @@ mod tests {
     #[test]
     fn help_preflight_leaves_real_arguments_to_the_groups() {
         // Subcommand arguments and free-text prompts must still reach the
-        // existing dispatch untouched; only a leading help token intercepts.
+        // existing dispatch untouched; only help tokens intercept.
         assert!(
             group_help_preflight("plugins", &["list".to_string(), "--json".to_string()]).is_none()
         );
@@ -1322,6 +1413,53 @@ mod tests {
         assert!(group_help_preflight("notes", &["--session".to_string()]).is_none());
         // Non-commands are untouched by the preflight.
         assert!(group_help_preflight("zzz-nothing", &["--help".to_string()]).is_none());
+    }
+
+    #[test]
+    fn help_flags_answer_from_any_own_argument_position() {
+        // (command, arguments, must answer with group help)
+        let cases: &[(&str, &[&str], bool)] = &[
+            // The bug this pins: --help was passed on as a positional value.
+            ("providers", &["delete", "--help"], true),
+            ("memory", &["prune", "--yes", "-h"], true),
+            ("mcp", &["add", "srv", "--help"], true),
+            ("notes", &["delete", "sess", "note-1", "--help"], true),
+            // A `--` separator ends the group's own arguments; the help
+            // word behind it is data.
+            ("notes", &["list", "--", "--help"], false),
+            // Free text: only the first argument can ask for help.
+            ("run", &["--help"], true),
+            ("run", &["fix", "--help"], false),
+            ("swarm", &["-h"], true),
+            ("swarm", &["ship", "-h"], false),
+            // Forwarded to another program: help belongs to fcode-mcp or
+            // to the plugin, never to the fcode group table.
+            ("mcp", &["serve", "--help"], false),
+            ("mcp", &["--list-presets", "--help"], false),
+            ("plugins", &["run", "demo", "greet", "--help"], false),
+            // An option value is data, not a flag.
+            ("mcp", &["add", "srv", "--command", "--help"], false),
+            ("notes", &["export", "sess", "--output", "--help"], false),
+            // A bare help word answers only as the first argument.
+            ("providers", &["help"], true),
+            ("providers", &["delete", "help"], false),
+        ];
+        for (command, args, answers_help) in cases {
+            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            let code = group_help_preflight(command, &args);
+            if *answers_help {
+                assert_eq!(
+                    code,
+                    Some(std::process::ExitCode::SUCCESS),
+                    "fcode {command} {args:?} must answer with group help"
+                );
+            } else {
+                assert_eq!(
+                    code, None,
+                    "fcode {command} {args:?} must reach the group parser untouched"
+                );
+            }
+        }
     }
 
     #[test]
