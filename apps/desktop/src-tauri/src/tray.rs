@@ -1557,7 +1557,7 @@ mod tests {
         }));
         assert!(monitor.observe(&[idle.clone(), done, awaiting.clone()]).is_empty());
 
-        monitor.adopt_statuses(&[awaiting.clone()]);
+        monitor.adopt_statuses(std::slice::from_ref(&awaiting));
         assert!(monitor.observe(&[awaiting.clone(), idle.clone()]).is_empty());
 
         let mut fresh = BackgroundMonitor::default();
