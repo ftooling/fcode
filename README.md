@@ -61,7 +61,7 @@ fcode run "..."      # single-shot headless run
 
 ## What it can do
 
-- **Small and fast.** Written in Rust, no Node.js, Python or Electron. It starts in 1.27 ms, and the background daemon needs 15 MiB while idle.
+- **Small and fast.** Written in Rust, no Node.js, Python or Electron. `fcode --version` answers in 1.27 ms, and the background daemon needs 15 MiB while idle.
 - **One session everywhere.** Start in the terminal, go on in the desktop app. Both show the same session.
 - **Edits you can undo.** An edit is refused when the lines changed since fcode read them, and `/undo` brings the old state back.
 - **Commands run in a sandbox.** Landlock on Linux, Seatbelt on macOS, AppContainer on Windows. If the sandbox cannot start on your machine, the command does not run. (Remote WSL and SSH sessions have no sandbox yet.)
@@ -79,7 +79,7 @@ fcode run "..."      # single-shot headless run
 
 ## Benchmarks
 
-v1.0.6 evidence ([run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json)): 1.27 ms warm startup on Ubuntu (30.92 ms on Windows), 4.1 MiB peak RSS, 46,269 `LINE#HASH` edits/s, and 7/7 (100.0%) on Hermes Harness-Bench. Full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+v1.0.6 evidence ([run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json)): 1.27 ms warm `fcode --version` startup on Ubuntu (30.92 ms on Windows), 4.1 MiB peak RSS for the same command, 46,269 `LINE#HASH` edits/s, and 7/7 (100.0%) on Hermes Harness-Bench. Full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 <details>
 <summary>How fcode compares (upstream docs checked 2026-12-23; measured CLI versions from run 51396888809 and results.json)</summary>
