@@ -408,6 +408,23 @@ test("hero shows the terminal video inline and uses a still for reduced motion",
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
+test("hero copy announces the recorded command after switching install tabs", async ({ page }) => {
+  const tracker = trackPage(page);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto(BASE, { waitUntil: "networkidle" });
+  const status = page.locator(".hero-release-row [role='status']");
+  await expect(status).toHaveText("");
+  await page.locator("[data-hero-copy]").click();
+  await expect(page.locator("[data-hero-copy]")).toHaveClass(/is-copied/);
+  await expect(status).toHaveText("Copied macOS / Linux");
+  await page.locator("[data-install-os='windows']").click();
+  await expect(page.locator("[data-hero-copy]")).not.toHaveClass(/is-copied/);
+  expect(await status.textContent(), "announcement keeps the copied tab").toBe("Copied macOS / Linux");
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
+});
+
 test("hero media sits right of copy on desktop, below install on phones, and honors reduced motion", async ({ page }) => {
   const tracker = trackPage(page);
   await page.setViewportSize({ width: 1280, height: 800 });

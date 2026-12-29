@@ -22,6 +22,15 @@ const heroInstall = computed(() => ({
 }))
 
 const copiedId = ref('')
+const copiedAnnouncement = computed(() => {
+  if (copiedId.value === 'hero-unix') {
+    return `${copy.value.install.copied} ${copy.value.install.rowsLabel.unix}`
+  }
+  if (copiedId.value === 'hero-windows') {
+    return `${copy.value.install.copied} ${copy.value.install.rowsLabel.windows}`
+  }
+  return ''
+})
 const prefersReducedMotion = ref(false)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 let motionQuery: MediaQueryList | undefined
@@ -166,7 +175,7 @@ onBeforeUnmount(() => {
               {{ copy.hero.releaseNotes }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
             </a>
             <span class="sr-only" role="status" aria-live="polite">
-              {{ copiedId ? `${copy.install.copied} ${heroInstall.label}` : '' }}
+              {{ copiedAnnouncement }}
             </span>
           </div>
         </div>

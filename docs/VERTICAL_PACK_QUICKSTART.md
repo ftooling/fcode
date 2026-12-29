@@ -61,7 +61,8 @@ Inspect real-world packs built on the exact same contract:
 - [`ftooling/freverse`](https://github.com/ftooling/freverse): static-only ELF/PE/Mach-O binary analysis
 
 Each reference pack also has preview release artifacts: `fsecurity` and `fmath`
-publish source and Linux previews with `SHA256SUMS.txt`; `freverse` publishes a
-Linux x86_64 preview tarball with `SHA256SUMS.txt` and builds from source on
-other platforms; `vertical-template` is the source template for manifest v2
+publish Linux previews with `SHA256SUMS.txt`, which covers the packaged release
+files and not GitHub's source archives; `freverse` publishes a Linux x86_64
+preview tarball with the same `SHA256SUMS.txt` coverage and builds from source
+on other platforms; `vertical-template` is the source template for manifest v2
 packs.
