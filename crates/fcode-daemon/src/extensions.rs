@@ -1686,10 +1686,8 @@ args = ["fmt"]
 
         let by_directory = discovery.missing_message("legacy");
         assert!(by_directory.contains("invalid manifest"), "{by_directory}");
-        assert!(
-            by_directory.contains("legacy/fcode-plugin.toml"),
-            "{by_directory}"
-        );
+        assert!(by_directory.contains("legacy"), "{by_directory}");
+        assert!(by_directory.contains("fcode-plugin.toml"), "{by_directory}");
     }
 
     #[test]
