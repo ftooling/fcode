@@ -1,3 +1,8 @@
+---
+description: "fcode her oturumu yalnızca eklemeli yerel bir günlükte tutar, üzerine aranabilir bir bellek kurar; ikisini de CLI ya da uygulamadan inceleyebilirsiniz."
+tagline: "fcode oturumları ve belleği nasıl saklar, arar ve incelemenize nasıl izin verir?"
+---
+
 # Bellek
 
 Durum: v1.0.10. fcode, yalnızca eklemeli **oturum journal'ını** (her tur için doğruluk kaynağı) ve onun üzerine **CoALA bellek** katmanlarını tek bir SQLite veritabanında, daemon'ın veri dizini altında WAL modunda tutar. Yerel bir SQLite **`TelemetryStore`** yapısı da yanlarında durur.

@@ -1,3 +1,8 @@
+---
+description: "Read the rules that keep fcode safe: model allowlists, restricted commands and files, network checks, permissions and a code signing policy; v1.0.10 unsigned."
+tagline: "Isolated commands, permissions, allowlists and a code signing policy; v1.0.10 is unsigned."
+---
+
 # Security Model
 
 This page describes boundaries that exist in the code of v1.0.10: not

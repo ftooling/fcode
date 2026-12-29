@@ -119,6 +119,12 @@ try {
     if (-not $found) { Fail "archive does not contain $binary" }
     Copy-Item -Path $found.FullName -Destination (Join-Path $InstallDir $binary) -Force
   }
+  # The small sandbox helper ships with releases that contain it; older
+  # archives fall back to `fcode-daemon.exe sandbox-exec` at runtime.
+  $helper = Get-ChildItem -Path $out -Filter "fcode-sandbox.exe" -Recurse -File | Select-Object -First 1
+  if ($helper) {
+    Copy-Item -Path $helper.FullName -Destination (Join-Path $InstallDir "fcode-sandbox.exe") -Force
+  }
 
   if (-not $NoPath) {
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")

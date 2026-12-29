@@ -1,3 +1,8 @@
+---
+description: "See how fcode splits larger tasks across a planner, a reviewer and parallel workers; locks cover declared paths and report other conflicts."
+tagline: "How /swarm splits larger tasks across parallel workers with a reviewer."
+---
+
 # Swarm Orchestration
 
 Status: v1.0.10. A single agent loop handles one thread of work well. Larger tasks

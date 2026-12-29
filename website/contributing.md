@@ -1,3 +1,8 @@
+---
+description: "Learn how to set up the fcode repository, follow its Rust and documentation rules, run local checks and prepare a small, clean change."
+tagline: "How to set up the project, follow the rules and run all local checks."
+---
+
 # Contributing
 
 Status: v1.0.10. fcode is developed under AGPL-3.0-or-later. The contributor

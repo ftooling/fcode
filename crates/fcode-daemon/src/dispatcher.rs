@@ -1521,61 +1521,11 @@ pub(crate) fn sandboxed_command(
     workspace: &Path,
     allow_network: bool,
 ) -> Result<std::process::Command, CoreError> {
-    let helper_name = if cfg!(windows) {
-        "fcode-daemon.exe"
-    } else {
-        "fcode-daemon"
-    };
-    let helper = std::env::var("FCODE_SANDBOX_HELPER")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe().ok().and_then(|exe| {
-                if exe.file_name().is_some_and(|name| name == helper_name) {
-                    return Some(exe);
-                }
-                // Production binaries sit next to the helper; Cargo test
-                // binaries live one directory deeper under target/<profile>/deps.
-                let parent = exe.parent()?;
-                let sibling = parent.join(helper_name);
-                if sibling.is_file() {
-                    return Some(sibling);
-                }
-                if parent.file_name().is_some_and(|name| name == "deps")
-                    && let Some(grandparent) = parent.parent()
-                {
-                    let candidate = grandparent.join(helper_name);
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                }
-                #[cfg(test)]
-                if parent.file_name().is_some_and(|name| name == "out")
-                    && let Some(hash_dir) = parent.parent()
-                    && let Some(package_dir) = hash_dir.parent()
-                    && let Some(build_dir) = package_dir.parent()
-                    && build_dir.file_name().is_some_and(|name| name == "build")
-                    && let Some(profile_dir) = build_dir.parent()
-                {
-                    // Cargo 1.100+ places unit-test executables under
-                    // target/<profile>/build/<crate>/<hash>/out. Derive only
-                    // that exact profile sibling, never a general ancestor scan.
-                    let candidate = profile_dir.join(helper_name);
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                }
-                None
-            })
-        })
-        .ok_or_else(|| {
-            CoreError::Backend("sandbox helper is not available; shell fails closed".to_string())
-        })?;
-    if !helper.exists() {
-        return Err(CoreError::Backend(
-            "sandbox helper is not available; shell fails closed".to_string(),
-        ));
-    }
+    // Shared resolution with the worktree git sandbox: the small
+    // `fcode-sandbox` helper is preferred, the daemon binary is the fallback.
+    let helper = fcode_winjob::sandbox_spec::resolve_sandbox_helper().ok_or_else(|| {
+        CoreError::Backend("sandbox helper is not available; shell fails closed".to_string())
+    })?;
     let mut command = std::process::Command::new(helper);
     command.arg("sandbox-exec");
     if !allow_network {
@@ -1594,7 +1544,7 @@ fn windows_plain_path(raw: &str) -> String {
 }
 
 fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path) {
-    let tmp = workspace.join(".fcode-tmp");
+    let tmp = workspace.join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
     let _ = std::fs::create_dir_all(&tmp);
     for (key, value) in std::env::vars() {
         let upper = key.to_ascii_uppercase();

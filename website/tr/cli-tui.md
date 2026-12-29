@@ -1,3 +1,8 @@
+---
+description: "fcode komut satırı aracını ve terminal arayüzünü öğrenin: komutlar, otomatik çalıştırmalar, klavye kısayolları, slash komutları ve kayıtlı demolar."
+tagline: "Komutlar, kısayollar, slash komutları ve terminal demoları."
+---
+
 # CLI ve TUI
 
 ## Kayıtlı demolar
