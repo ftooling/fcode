@@ -472,9 +472,13 @@ impl AppState {
                     self.follow = true;
                 }
                 Some("error") => {
-                    // An error has no turn id, so the turn that was streaming is
-                    // the one this error terminated: closing it stops a straggler
-                    // delta from reopening a bubble for a finished turn.
+                    // An error has no turn id, so the turn that was streaming
+                    // is the one this error terminated: closing it stops a
+                    // straggler delta from reopening a bubble for a finished
+                    // turn. Whether a live bubble was open is captured first:
+                    // it distinguishes this client's own settled stream from
+                    // another client's newer turn.
+                    let had_live_bubble = self.streaming_provisional;
                     self.close_streaming_turn();
                     for message in &mut self.messages {
                         for tool in &mut message.tools {
@@ -501,10 +505,16 @@ impl AppState {
                         // The note was rendered before the provisional bubble
                         // (the only position that kept late deltas binding to
                         // it). Journal order puts the error after the settled
-                        // answer, so move that note to the transcript end.
-                        if let Some(index) = self.messages.iter().rposition(|message| {
-                            message.role == Role::Error && message.text == text
-                        }) && index + 1 < self.messages.len()
+                        // answer, so move that note to the transcript end -
+                        // but never past a bubble that is still streaming:
+                        // another client may have started a newer turn in this
+                        // session, and an old error must stay above its live
+                        // reply.
+                        if !had_live_bubble
+                            && let Some(index) = self.messages.iter().rposition(|message| {
+                                message.role == Role::Error && message.text == text
+                            })
+                            && index + 1 < self.messages.len()
                         {
                             let note = self.messages.remove(index);
                             self.messages.push(note);
@@ -1344,6 +1354,49 @@ mod tests {
                 .count(),
             1,
             "the new session's identical error must not be suppressed by the old transcript"
+        );
+    }
+
+    #[test]
+    fn an_old_error_note_stays_above_another_turns_live_reply() {
+        // This client's t1 failed (note shown by the prompt response, and the
+        // stream waits for the durable error). Meanwhile another client
+        // started t2 in the same session and its live bubble must not end up
+        // below the older failure note when that error settles.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t1"), "t1 partial", None);
+        state.push_error("backend exploded");
+        state.last_prompt_error = Some("backend exploded".to_string());
+        state.apply_assistant_delta(Some("t2"), "t2 live", None);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "error", "data": { "error": { "message": "backend exploded", "code": "backend" } } }
+        })]);
+        let error_at = state
+            .messages
+            .iter()
+            .position(|message| message.role == Role::Error)
+            .expect("the failure note");
+        let live_at = state
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::Assistant && message.text == "t2 live")
+            .expect("the newer turn's reply");
+        assert!(
+            error_at < live_at,
+            "an older failure note must not move past another client's newer reply"
+        );
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::Error)
+                .count(),
+            1,
+            "the durable error is still deduped against the shown note"
         );
     }
 }
