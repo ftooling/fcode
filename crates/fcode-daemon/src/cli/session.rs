@@ -110,32 +110,87 @@ struct RunOptions {
     output: RunOutput,
     max_steps: Option<u32>,
     runtime_mode: String,
+    worktree: Option<Option<String>>,
 }
 
-fn parse_run(mut args: Vec<String>) -> Result<RunOptions, String> {
+fn is_worktree_name_candidate(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn shell_quote(value: &str) -> String {
+    if cfg!(windows) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn review_hint(name: &str, cwd: &Path) -> String {
+    format!(
+        "\nreview worktree {} with `fcode worktree diff {} --cwd {}`; changes are not auto-merged",
+        name,
+        name,
+        shell_quote(&cwd.display().to_string())
+    )
+}
+
+fn has_following_prompt(args: &[String], start: usize) -> bool {
+    let mut index = start;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if matches!(
+            arg,
+            "--cwd" | "--model" | "--max-steps" | "--runtime-mode" | "--output-format"
+        ) {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            index += 1;
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn parse_run(args: Vec<String>) -> Result<RunOptions, String> {
     let mut cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let mut model = std::env::var("FCODE_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
     let mut output = RunOutput::Text;
     let mut max_steps = None;
     let mut runtime_mode = "auto-accept-edits".to_string();
+    let mut worktree = None;
     let mut prompt = Vec::new();
-    let mut iter = args.drain(..);
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
             "--cwd" => {
-                cwd = PathBuf::from(iter.next().ok_or("--cwd requires a path")?);
+                index += 1;
+                cwd = PathBuf::from(args.get(index).ok_or("--cwd requires a path")?.as_str());
             }
-            "--model" => model = iter.next().ok_or("--model requires a route")?,
+            "--model" => {
+                index += 1;
+                model = args.get(index).ok_or("--model requires a route")?.clone();
+            }
             "--max-steps" => {
+                index += 1;
                 max_steps = Some(
-                    iter.next()
+                    args.get(index)
                         .ok_or("--max-steps requires a number")?
                         .parse::<u32>()
                         .map_err(|_| "--max-steps must be a number")?,
                 );
             }
             "--runtime-mode" => {
-                let value = iter.next().ok_or("--runtime-mode requires a mode")?;
+                index += 1;
+                let value = args.get(index).ok_or("--runtime-mode requires a mode")?;
                 let mode = value
                     .parse::<crate::session_policy::RuntimeMode>()
                     .map_err(|error| error.to_string())?;
@@ -147,9 +202,23 @@ fn parse_run(mut args: Vec<String>) -> Result<RunOptions, String> {
                 }
                 runtime_mode = mode.as_str().to_string();
             }
+            "--worktree" => {
+                let next = args.get(index + 1);
+                let name = next
+                    .filter(|value| {
+                        is_worktree_name_candidate(value)
+                            && (!prompt.is_empty() || has_following_prompt(&args, index + 2))
+                    })
+                    .cloned();
+                if name.is_some() {
+                    index += 1;
+                }
+                worktree = Some(name);
+            }
             "--json" => output = RunOutput::Json,
             "--output-format" => {
-                let value = iter.next().ok_or("--output-format requires a value")?;
+                index += 1;
+                let value = args.get(index).ok_or("--output-format requires a value")?;
                 output = match value.as_str() {
                     "text" => RunOutput::Text,
                     "json" => RunOutput::Json,
@@ -161,11 +230,25 @@ fn parse_run(mut args: Vec<String>) -> Result<RunOptions, String> {
                     }
                 };
             }
+            other if other.starts_with("--worktree=") => {
+                let value = &other["--worktree=".len()..];
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    worktree = Some(None);
+                } else if is_worktree_name_candidate(trimmed) {
+                    worktree = Some(Some(trimmed.to_string()));
+                } else {
+                    return Err(
+                        "worktree names use 1..=64 ASCII alphanumerics, `-`, or `_`".to_string()
+                    );
+                }
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown run option `{other}`"));
             }
             other => prompt.push(other.to_string()),
         }
+        index += 1;
     }
     if prompt.is_empty() {
         return Err("run requires a prompt".to_string());
@@ -178,6 +261,7 @@ fn parse_run(mut args: Vec<String>) -> Result<RunOptions, String> {
         output,
         max_steps,
         runtime_mode,
+        worktree,
     })
 }
 
@@ -187,28 +271,45 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
     let model = resolve_model(&api, &options.model)
         .await
         .map_err(run_error)?;
+    let mut create_body = json!({
+        "cwd": options.cwd.display().to_string(),
+        "model": model,
+        "title": truncate(&options.prompt, 60),
+        "prompt": null,
+        "runtime_mode": options.runtime_mode,
+        "surface": "cli",
+    });
+    if let Some(name) = &options.worktree {
+        create_body["worktree"] = match name {
+            Some(name) => json!(name),
+            None => json!(true),
+        };
+    }
     let created = api
-        .post(
-            "/api/v1/sessions",
-            json!({
-                "cwd": options.cwd.display().to_string(),
-                "model": model,
-                "title": truncate(&options.prompt, 60),
-                "prompt": null,
-                "runtime_mode": options.runtime_mode,
-                "surface": "cli",
-            }),
-        )
+        .post("/api/v1/sessions", create_body)
         .await
         .map_err(run_error)?;
     let session = created["session"]["id"]
         .as_str()
         .ok_or_else(|| RunFailure::new("daemon did not return a session id", 2))?
         .to_string();
+    let worktree = created["worktree"].clone();
+    let display_cwd = worktree["path"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| options.cwd.display().to_string());
     match options.output {
         RunOutput::Text => {
-            println!("fcode · {} · {}", options.cwd.display(), model);
+            println!("fcode · {display_cwd} · {model}");
             println!("session {session}");
+            if !worktree.is_null() {
+                println!(
+                    "worktree {} · {} · {}",
+                    worktree["name"].as_str().unwrap_or(""),
+                    worktree["branch"].as_str().unwrap_or(""),
+                    worktree["path"].as_str().unwrap_or("")
+                );
+            }
         }
         RunOutput::Json => {}
         RunOutput::StreamJson => {
@@ -218,7 +319,8 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
                     "type": "session",
                     "sessionId": session,
                     "model": model,
-                    "cwd": options.cwd.display().to_string(),
+                    "cwd": display_cwd,
+                    "worktree": worktree,
                 })
             );
         }
@@ -266,6 +368,7 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
                     "reasoning": reasoning,
                     "usage": usage,
                     "spend": spend,
+                    "worktree": worktree,
                 }))
                 .unwrap_or_default()
             );
@@ -280,6 +383,7 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
                     "reasoning": reasoning,
                     "usage": usage,
                     "spend": spend,
+                    "worktree": worktree,
                 })
             );
         }
@@ -291,6 +395,12 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
             }
             if let Some(text) = outcome["assistantText"].as_str() {
                 println!("\n{text}");
+            }
+            if !worktree.is_null() {
+                println!(
+                    "{}",
+                    review_hint(worktree["name"].as_str().unwrap_or(""), &options.cwd)
+                );
             }
             if let Some(spend) = &spend {
                 let tokens = spend["input_tokens"].as_u64().unwrap_or(0)
@@ -745,6 +855,44 @@ mod tests {
     }
 
     #[test]
+    fn parse_run_accepts_optional_worktree_name_and_auto_name() {
+        let auto = parse_run(vec![
+            "--worktree".to_string(),
+            "fix the failing test".to_string(),
+            "--json".to_string(),
+        ])
+        .expect("auto worktree");
+        assert_eq!(auto.worktree, Some(None));
+        assert_eq!(auto.prompt, "fix the failing test");
+        assert_eq!(auto.output, RunOutput::Json);
+
+        let named = parse_run(vec![
+            "--worktree".to_string(),
+            "review-lane".to_string(),
+            "fix the failing test".to_string(),
+        ])
+        .expect("named worktree");
+        assert_eq!(named.worktree, Some(Some("review-lane".to_string())));
+        assert_eq!(named.prompt, "fix the failing test");
+
+        let inline = parse_run(vec![
+            "--worktree=review-lane".to_string(),
+            "ship it".to_string(),
+        ])
+        .expect("inline worktree");
+        assert_eq!(inline.worktree, Some(Some("review-lane".to_string())));
+
+        let empty = parse_run(vec!["--worktree=".to_string(), "ship it".to_string()])
+            .expect("empty inline worktree");
+        assert_eq!(empty.worktree, Some(None));
+
+        let invalid = parse_run(vec!["--worktree=../bad".to_string(), "ship it".to_string()])
+            .err()
+            .expect("invalid worktree name");
+        assert!(invalid.contains("worktree names"), "{invalid}");
+    }
+
+    #[test]
     fn parse_run_rejects_headless_approval_required() {
         let error = parse_run(vec![
             "--runtime-mode".to_string(),
@@ -881,5 +1029,60 @@ mod tests {
         assert_eq!(seqs, (1..=203).collect::<Vec<_>>());
         assert_eq!(after, 203);
         server.abort();
+    }
+
+    #[test]
+    fn parse_run_counts_existing_prompt_before_worktree_name() {
+        let options = parse_run(vec![
+            "fix the tests".to_string(),
+            "--worktree".to_string(),
+            "review-lane".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(options.worktree, Some(Some("review-lane".to_string())));
+        assert_eq!(options.prompt, "fix the tests");
+    }
+
+    #[test]
+    fn parse_run_never_consumes_another_option_as_worktree_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = parse_run(vec![
+            "--worktree".to_string(),
+            "--cwd".to_string(),
+            dir.path().display().to_string(),
+            "fix tests".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(options.worktree, Some(None));
+        assert_eq!(
+            options.cwd,
+            dunce::canonicalize(dir.path()).expect("canonical")
+        );
+        assert_eq!(options.prompt, "fix tests");
+
+        let error = parse_run(vec![
+            "--worktree".to_string(),
+            "--runtime-mode".to_string(),
+            "approval-required".to_string(),
+            "fix tests".to_string(),
+        ])
+        .err()
+        .expect("headless rejection must still fire");
+        assert!(error.contains("interactive approval surface"), "{error}");
+    }
+
+    #[test]
+    fn review_hint_includes_quoted_selected_workspace() {
+        let cwd = if cfg!(windows) {
+            Path::new(r"C:\work\my repo")
+        } else {
+            Path::new("/work/my repo")
+        };
+        let hint = review_hint("lane", cwd);
+        assert!(hint.contains("fcode worktree diff lane --cwd "), "{hint}");
+        assert!(
+            hint.contains(&shell_quote(&cwd.display().to_string())),
+            "{hint}"
+        );
     }
 }

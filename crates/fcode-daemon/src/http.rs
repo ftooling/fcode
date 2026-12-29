@@ -43,6 +43,10 @@ pub struct CreateSessionBody {
     /// Optional first prompt.
     #[schema(nullable)]
     pub prompt: Option<String>,
+    /// Optional single-session worktree isolation (`true`, name, or config).
+    #[serde(default)]
+    #[schema(value_type = Option<serde_json::Value>)]
+    pub worktree: Option<crate::worktree_api::WorktreeSelection>,
     /// Initial permission mode; defaults to `auto-edit` for API clients.
     #[schema(nullable)]
     pub permission: Option<String>,
@@ -717,19 +721,96 @@ async fn create_session(
     let cwd_text = body.cwd.trim().to_string();
     let remote_cwd = environment_id.as_deref().is_some_and(|id| id != "local")
         && (cwd_text.starts_with('/') || cwd_text.contains("://"));
+    // A CLI-created worktree is forwarded as `--cwd <local path>` without a
+    // `worktree` selection, so guard both explicit isolation requests and
+    // worktree paths against the effective (session or active) environment.
+    let active_environment = state.environments.active();
+    // An explicit `environment_id` overrides the active environment, `local`
+    // included: session binding below honors the explicit id the same way.
+    let effective_environment = environment_id
+        .as_deref()
+        .unwrap_or(active_environment.as_str());
+    let worktree_selected = body
+        .worktree
+        .as_ref()
+        .is_some_and(|selection| selection.enabled);
+    let forwarded_worktree_cwd = crate::environments::session_cwd_is_managed_worktree(&cwd_text);
+    if (worktree_selected || forwarded_worktree_cwd)
+        && effective_environment != crate::environments::DEFAULT_ENVIRONMENT_ID
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                code: "worktree_requires_local".into(),
+                message: "worktree isolation requires the local environment".into(),
+                retryable: false,
+                details: None,
+            }),
+        ));
+    }
+    let mut effective_cwd = body.cwd.clone();
+    let mut created_worktree = None;
+    let mut created_branch_tip = None;
+    let mut worktree_manager = None;
+    let mut worktree_lock = None;
+    if let Some(selection) = body.worktree.as_ref().filter(|selection| selection.enabled) {
+        let cwd_path = dunce::canonicalize(body.cwd.trim()).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError {
+                    code: "invalid_cwd".into(),
+                    message: format!("cannot resolve workspace `{}`: {error}", body.cwd),
+                    retryable: false,
+                    details: None,
+                }),
+            )
+        })?;
+        let manager = fcode_tools::WorktreeManager::open(&cwd_path)
+            .map_err(|error| crate::worktree_api::tools_error(&error))?;
+        let lock = state
+            .workspace_locks
+            .acquire(SessionId::new(), manager.root())
+            .await
+            .map_err(|error| crate::worktree_api::lock_error(&error))?;
+        let name = selection
+            .name
+            .clone()
+            .unwrap_or_else(crate::worktree_api::auto_worktree_name);
+        let base = selection.base.as_deref().unwrap_or("HEAD");
+        let worktree = manager
+            .create(&name, base)
+            .map_err(|error| crate::worktree_api::tools_error(&error))?;
+        effective_cwd = worktree.path.display().to_string();
+        created_branch_tip = manager.branch_tip(&worktree.branch).ok();
+        created_worktree = Some(worktree);
+        worktree_manager = Some(manager);
+        worktree_lock = Some(lock);
+    }
     let request = StartSessionRequest {
-        cwd: body.cwd,
+        cwd: effective_cwd,
         model: body.model,
         title: body.title,
         prompt: None,
         options: session_options.clone(),
     };
-    let started = if remote_cwd {
+    let started = match if remote_cwd {
         state.engine.start_session_remote(request).await
     } else {
         state.engine.start_session(request).await
-    }
-    .map_err(|e| api_error(&e))?;
+    } {
+        Ok(started) => started,
+        Err(error) => {
+            if let Err(cleanup_error) = crate::worktree_api::cleanup_created(
+                worktree_manager.as_ref(),
+                created_worktree.as_ref(),
+                created_branch_tip.as_deref(),
+            ) {
+                tracing::warn!(%cleanup_error, "worktree rollback failed");
+            }
+            return Err(api_error(&error));
+        }
+    };
+    drop(worktree_lock);
     let session_id = started.summary.id;
     state.permissions.set(session_id, mode);
     let surface = crate::session_policy::normalize_surface(body.surface.as_deref());
@@ -744,7 +825,16 @@ async fn create_session(
     state
         .verticals
         .set_base(session_id, system_prompt_append.clone());
-    if let Some(env_id) = environment_id.as_deref() {
+    let session_local_only = worktree_selected
+        || forwarded_worktree_cwd
+        || crate::environments::session_cwd_is_managed_worktree(&started.summary.cwd);
+    if session_local_only {
+        // Worktree isolation is local-only and the worktree exists solely on
+        // this filesystem: constrain the session to local so switching the
+        // active environment, rebinding, or restarting cannot move it onto a
+        // remote host.
+        state.environments.restrict_local(session_id);
+    } else if let Some(env_id) = environment_id.as_deref() {
         state.environments.bind_session(session_id, env_id);
     }
     let env_key = environment_id.as_deref().unwrap_or("local");
@@ -772,6 +862,13 @@ async fn create_session(
         state.permissions.clear(session_id);
         state.policies.clear(session_id);
         state.mcp.disconnect_session(session_id).await;
+        if let Err(cleanup_error) = crate::worktree_api::cleanup_created(
+            worktree_manager.as_ref(),
+            created_worktree.as_ref(),
+            created_branch_tip.as_deref(),
+        ) {
+            tracing::warn!(%cleanup_error, "worktree rollback failed");
+        }
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ApiError {
@@ -794,6 +891,13 @@ async fn create_session(
                 state.policies.clear(session_id);
                 state.verticals.remove(session_id);
                 state.mcp.disconnect_session(session_id).await;
+                if let Err(cleanup_error) = crate::worktree_api::cleanup_created(
+                    worktree_manager.as_ref(),
+                    created_worktree.as_ref(),
+                    created_branch_tip.as_deref(),
+                ) {
+                    tracing::warn!(%cleanup_error, "worktree rollback failed");
+                }
                 return Err((
                     error.status,
                     Json(ApiError {
@@ -807,7 +911,7 @@ async fn create_session(
         }
     }
     let turn_id = if let Some(prompt) = body.prompt {
-        let result = crate::turns::run_or_accept(
+        let result = match crate::turns::run_or_accept(
             &state,
             session_id,
             prompt,
@@ -823,7 +927,32 @@ async fn create_session(
             false,
         )
         .await
-        .map_err(|e| api_error(&e))?;
+        {
+            Ok(result) => result,
+            Err(error) => {
+                let (status, Json(mut body)) = api_error(&error);
+                let mut details = serde_json::Map::new();
+                details.insert("sessionId".to_string(), json!(session_id.to_string()));
+                if let Some(worktree) = &created_worktree {
+                    details.insert(
+                        "worktree".to_string(),
+                        json!({
+                            "name": worktree.name,
+                            "branch": worktree.branch,
+                            "path": worktree.path,
+                        }),
+                    );
+                    body.message = format!(
+                        "{} (session {session_id}, worktree {})",
+                        body.message, worktree.name
+                    );
+                } else {
+                    body.message = format!("{} (session {session_id})", body.message);
+                }
+                body.details = Some(Box::new(Value::Object(details)));
+                return Err((status, Json(body)));
+            }
+        };
         result["turnId"]
             .as_str()
             .and_then(|value| TurnId::from_str(value).ok())
@@ -849,6 +978,9 @@ async fn create_session(
         "turnId": turn_id,
         "mcp": state.mcp.session_view(session_id),
         "vertical": vertical_activation,
+        "worktree": created_worktree
+            .as_ref()
+            .map(crate::worktree_api::worktree_json),
     })))
 }
 
@@ -1100,10 +1232,17 @@ async fn branch_session(
     Json(body): Json<BranchBody>,
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
+    let parent_local_only = state.session_is_local_only(id);
     let summary = state
         .engine
         .branch_session(id, body.title)
         .map_err(|e| api_error(&e))?;
+    if parent_local_only {
+        state.environments.restrict_local(summary.id);
+    } else {
+        let env_id = state.environments.for_session(id);
+        state.environments.bind_session(summary.id, &env_id);
+    }
     Ok(Json(json!({ "session": summary })))
 }
 
@@ -1224,8 +1363,12 @@ async fn handoff_session(
     state.permissions.set(child_id, mode);
     let policy = state.policies.get(parent_id);
     state.policies.set(child_id, policy);
-    let env_id = state.environments.for_session(parent_id);
-    state.environments.bind_session(child_id, &env_id);
+    if state.session_is_local_only(parent_id) {
+        state.environments.restrict_local(child_id);
+    } else {
+        let env_id = state.environments.for_session(parent_id);
+        state.environments.bind_session(child_id, &env_id);
+    }
     Ok(Json(json!({
         "parent_session_id": parent_id,
         "session": started.summary,
@@ -1587,6 +1730,19 @@ mod tests {
         }
     }
 
+    struct FailingBackend;
+
+    #[async_trait]
+    impl ModelBackend for FailingBackend {
+        async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+            Err(CoreError::Backend("prompt boom".to_string()))
+        }
+
+        async fn step(&self, _request: ModelRequest) -> Result<ModelStep, CoreError> {
+            Err(CoreError::Backend("prompt boom".to_string()))
+        }
+    }
+
     async fn call_json(app: Router, method: &str, uri: &str, body: Option<Value>) -> Value {
         let mut builder = Request::builder().method(method).uri(uri);
         if body.is_some() {
@@ -1758,5 +1914,492 @@ mod tests {
         assert!(!tokens_match("abc123", "abc124"));
         assert!(!tokens_match("abc123", ""));
         assert!(!tokens_match("", ""));
+    }
+
+    fn git_in(root: &std::path::Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "fcode")
+            .env("GIT_AUTHOR_EMAIL", "fcode@example.test")
+            .env("GIT_COMMITTER_NAME", "fcode")
+            .env("GIT_COMMITTER_EMAIL", "fcode@example.test")
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn init_git_repo(root: &std::path::Path) {
+        std::fs::create_dir_all(root).expect("repo dir");
+        git_in(root, &["init", "-q"]);
+        std::fs::write(root.join("README.md"), "seed\n").expect("seed");
+        git_in(root, &["add", "README.md"]);
+        git_in(root, &["commit", "-q", "-m", "initial"]);
+    }
+
+    #[tokio::test]
+    async fn create_session_rejects_forwarded_worktree_path_on_remote_environment() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("main-repo");
+        init_git_repo(&repo);
+        let manager = fcode_tools::WorktreeManager::open(&repo).expect("manager");
+        let worktree = manager.create("lane", "HEAD").expect("worktree");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        state.environments.set_active("ssh:dev");
+        let app = router(state);
+
+        let rejected = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": worktree.path,
+                "model": "mock-provider/model",
+            })),
+        )
+        .await;
+        assert_eq!(
+            rejected["code"],
+            json!("worktree_requires_local"),
+            "{rejected}"
+        );
+
+        let created = call_json(
+            app,
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "mock-provider/model",
+            })),
+        )
+        .await;
+        assert!(created["session"]["id"].is_string(), "{created}");
+    }
+
+    #[tokio::test]
+    async fn worktree_sessions_honor_explicit_local_and_stay_pinned_across_switches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("main-repo");
+        init_git_repo(&repo);
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+
+        // With an active remote environment, an explicitly requested `local`
+        // environment is an override and must not be refused by the guard.
+        state.environments.set_active("ssh:dev");
+        let app = router(state.clone());
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "mock-provider/model",
+                "environment_id": "local",
+                "worktree": {"name": "override-lane"},
+            })),
+        )
+        .await;
+        assert!(created["session"]["id"].is_string(), "{created}");
+        assert_eq!(created["worktree"]["name"], json!("override-lane"));
+
+        // With the environment omitted, a worktree session is pinned to local
+        // so a later active-environment switch cannot move it to a remote.
+        state.environments.set_active("local");
+        let pinned = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "mock-provider/model",
+                "worktree": {"name": "pinned-lane"},
+            })),
+        )
+        .await;
+        assert!(pinned["session"]["id"].is_string(), "{pinned}");
+        let plain = call_json(
+            app,
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "mock-provider/model",
+            })),
+        )
+        .await;
+        assert!(plain["session"]["id"].is_string(), "{plain}");
+
+        state.environments.set_active("ssh:dev");
+        let pinned_id: fcode_protocol::SessionId = pinned["session"]["id"]
+            .as_str()
+            .expect("pinned id")
+            .parse()
+            .expect("pinned uuid");
+        let plain_id: fcode_protocol::SessionId = plain["session"]["id"]
+            .as_str()
+            .expect("plain id")
+            .parse()
+            .expect("plain uuid");
+        assert_eq!(
+            state.environments.for_session(pinned_id),
+            "local",
+            "worktree sessions must stay on the local environment"
+        );
+        assert_eq!(
+            state.environments.for_session(plain_id),
+            "ssh:dev",
+            "ordinary sessions keep following the active environment"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_session_refuses_remote_environment_rebinding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("main-repo");
+        init_git_repo(&repo);
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        let app = router(state.clone());
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "mock-provider/model",
+                "worktree": {"name": "switch-lane"},
+            })),
+        )
+        .await;
+        let id: fcode_protocol::SessionId = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .parse()
+            .expect("uuid");
+        let rejected = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{id}/environment"),
+            Some(json!({ "environment_id": "ssh:dev" })),
+        )
+        .await;
+        assert_eq!(
+            rejected["code"],
+            json!("worktree_requires_local"),
+            "{rejected}"
+        );
+        assert!(
+            rejected["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("local")),
+            "{rejected}"
+        );
+        assert_eq!(state.environments.for_session(id), "local");
+        state.environments.set_active("ssh:dev");
+        assert_eq!(
+            state.environments.for_session(id),
+            "local",
+            "rebinding and active-environment switches must not move a worktree session"
+        );
+        let local = call_json(
+            app,
+            "POST",
+            &format!("/api/v1/sessions/{id}/environment"),
+            Some(json!({ "environment_id": "local" })),
+        )
+        .await;
+        assert_eq!(local["environment_id"], json!("local"));
+    }
+
+    #[tokio::test]
+    async fn worktree_session_constraint_survives_daemon_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("main-repo");
+        init_git_repo(&repo);
+        let db = dir.path().join("engine.sqlite3");
+        let id = {
+            let engine =
+                SessionEngine::open(&db, Arc::new(DummyBackend)).expect("open first engine");
+            let state = Arc::new(DaemonState::new(engine));
+            let app = router(state.clone());
+            let created = call_json(
+                app,
+                "POST",
+                "/api/v1/sessions",
+                Some(json!({
+                    "cwd": repo,
+                    "model": "mock-provider/model",
+                    "worktree": {"name": "restart-lane"},
+                })),
+            )
+            .await;
+            let id: fcode_protocol::SessionId = created["session"]["id"]
+                .as_str()
+                .expect("session id")
+                .parse()
+                .expect("uuid");
+            assert_eq!(state.environments.for_session(id), "local");
+            id
+        };
+
+        let engine =
+            SessionEngine::open(&db, Arc::new(DummyBackend)).expect("reopen persisted engine");
+        let state = Arc::new(DaemonState::new(engine));
+        state.environments.set_active("ssh:dev");
+        assert_eq!(
+            state.environments.for_session(id),
+            "local",
+            "restored worktree sessions must stay local even when the active environment is remote"
+        );
+        let app = router(state.clone());
+        let rejected = call_json(
+            app,
+            "POST",
+            &format!("/api/v1/sessions/{id}/environment"),
+            Some(json!({ "environment_id": "ssh:dev" })),
+        )
+        .await;
+        assert_eq!(
+            rejected["code"],
+            json!("worktree_requires_local"),
+            "{rejected}"
+        );
+        assert_eq!(state.environments.for_session(id), "local");
+    }
+
+    #[tokio::test]
+    async fn worktree_session_branch_inherits_local_only_constraint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("main-repo");
+        init_git_repo(&repo);
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        let app = router(state.clone());
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "mock-provider/model",
+                "worktree": {"name": "branch-lane"},
+            })),
+        )
+        .await;
+        let parent_id: fcode_protocol::SessionId = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .parse()
+            .expect("uuid");
+        let branched = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{parent_id}/branch"),
+            Some(json!({})),
+        )
+        .await;
+        let child_id: fcode_protocol::SessionId = branched["session"]["id"]
+            .as_str()
+            .expect("child id")
+            .parse()
+            .expect("uuid");
+        state.environments.set_active("ssh:dev");
+        assert_eq!(
+            state.environments.for_session(child_id),
+            "local",
+            "branched worktree sessions must inherit the local-only constraint"
+        );
+        let rejected = call_json(
+            app,
+            "POST",
+            &format!("/api/v1/sessions/{child_id}/environment"),
+            Some(json!({ "environment_id": "ssh:dev" })),
+        )
+        .await;
+        assert_eq!(
+            rejected["code"],
+            json!("worktree_requires_local"),
+            "{rejected}"
+        );
+        assert_eq!(state.environments.for_session(child_id), "local");
+    }
+
+    #[tokio::test]
+    async fn failed_startup_cleans_up_unmerged_worktree_branch_for_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("main-repo");
+        init_git_repo(&repo);
+        let default_branch = git_in(&repo, &["symbolic-ref", "--short", "HEAD"])
+            .trim()
+            .to_string();
+        git_in(&repo, &["checkout", "-q", "-b", "topic"]);
+        std::fs::write(repo.join("topic.txt"), "topic work\n").expect("write");
+        git_in(&repo, &["add", "topic.txt"]);
+        git_in(&repo, &["commit", "-q", "-m", "topic"]);
+        git_in(&repo, &["checkout", "-q", &default_branch]);
+
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let app = router(Arc::new(DaemonState::new(engine)));
+        let rejected = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "",
+                "worktree": {"name": "retry-lane", "base": "topic"},
+            })),
+        )
+        .await;
+        assert!(
+            rejected["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("model must not be empty"),
+            "{rejected}"
+        );
+        let worktree_path = repo
+            .parent()
+            .expect("parent")
+            .join(".fcode-worktrees")
+            .join("retry-lane");
+        assert!(
+            !worktree_path.exists(),
+            "failed startup must remove clean worktree"
+        );
+        assert!(
+            git_in(&repo, &["branch", "--list", "fcode/retry-lane"])
+                .trim()
+                .is_empty(),
+            "failed startup must not leave the retained unmerged branch"
+        );
+
+        let created = call_json(
+            app,
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "mock-provider/model",
+                "worktree": {"name": "retry-lane", "base": "topic"},
+            })),
+        )
+        .await;
+        assert_eq!(
+            created["worktree"]["name"],
+            json!("retry-lane"),
+            "{created}"
+        );
+    }
+
+    #[test]
+    fn cleanup_created_never_discards_uncommitted_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("main-repo");
+        init_git_repo(&repo);
+        let manager = fcode_tools::WorktreeManager::open(&repo).expect("manager");
+        let worktree = manager.create("dirty", "HEAD").expect("worktree");
+        std::fs::write(worktree.path.join("README.md"), "unsaved work\n").expect("write");
+
+        let error = crate::worktree_api::cleanup_created(Some(&manager), Some(&worktree), None)
+            .expect_err("dirty worktree must be preserved");
+        assert!(error.contains("uncommitted changes"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(worktree.path.join("README.md")).expect("read"),
+            "unsaved work\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_failure_includes_session_and_worktree_ids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("main-repo");
+        init_git_repo(&repo);
+        let engine =
+            SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(FailingBackend))
+                .expect("open engine");
+        let app = router(Arc::new(DaemonState::new(engine)));
+
+        let failed = call_json(
+            app,
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "mock-provider/model",
+                "runtime_mode": "auto",
+                "prompt": "hello",
+                "worktree": {"name": "prompt-lane"},
+            })),
+        )
+        .await;
+        let session_id = failed["details"]["sessionId"]
+            .as_str()
+            .expect("sessionId detail");
+        assert!(!session_id.is_empty(), "{failed}");
+        assert_eq!(
+            failed["details"]["worktree"]["name"],
+            json!("prompt-lane"),
+            "{failed}"
+        );
+        let message = failed["message"].as_str().unwrap_or("");
+        assert!(message.contains(session_id), "{failed}");
+        assert!(message.contains("prompt-lane"), "{failed}");
+    }
+
+    #[tokio::test]
+    async fn worktree_list_reports_unreadable_entry_without_failing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("main-repo");
+        init_git_repo(&repo);
+        let manager = fcode_tools::WorktreeManager::open(&repo).expect("manager");
+        let lane = manager.create("broken", "HEAD").expect("worktree");
+        std::fs::write(lane.path.join(".git"), "not a gitdir\n").expect("corrupt gitfile");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let app = router(Arc::new(DaemonState::new(engine)));
+        let cwd = repo.display().to_string();
+        let encoded: String = url::form_urlencoded::byte_serialize(cwd.as_bytes()).collect();
+
+        let listed = call_json(
+            app.clone(),
+            "GET",
+            &format!("/api/v1/worktrees?cwd={encoded}"),
+            None,
+        )
+        .await;
+        assert!(
+            listed["worktrees"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|entry| entry["name"] == json!("broken")
+                    && entry["state"] == json!("unreadable")),
+            "{listed}"
+        );
+
+        let removed = call_json(
+            app,
+            "DELETE",
+            &format!("/api/v1/worktrees/broken?cwd={encoded}&force=true"),
+            None,
+        )
+        .await;
+        assert_eq!(removed["removed"], json!("broken"), "{removed}");
+        assert!(!lane.path.exists());
     }
 }

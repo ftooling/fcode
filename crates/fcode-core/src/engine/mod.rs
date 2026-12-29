@@ -1352,6 +1352,20 @@ impl SessionEngine {
         Ok(store.list_sessions(limit.clamp(1, fcode_protocol::MAX_SESSION_PAGE))?)
     }
 
+    /// List every persisted session, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn list_all_sessions(&self) -> Result<Vec<SessionSummary>, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.list_sessions(u32::MAX)?)
+    }
+
     /// Load a journal window.
     ///
     /// # Errors
