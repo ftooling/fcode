@@ -668,6 +668,10 @@ mod imp {
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     /// `ACCESS_DENIED_ACE_TYPE`, likewise not re-exported at this version.
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    /// `INHERIT_ONLY_ACE` (`AceFlags` bit), likewise not re-exported at
+    /// this version; an entry with this bit never applies to the object
+    /// the DACL is attached to.
+    const INHERIT_ONLY_ACE: u8 = 0x08;
 
     /// Whether `ace` is an allow ACE granting to `sid`: the only entries
     /// revocation strips and a re-grant replaces.
@@ -705,14 +709,24 @@ mod imp {
     /// to the stored ACL. Re-writing such a DACL anyway is not a no-op:
     /// Windows re-propagates the inherited ACEs through the entire subtree,
     /// which cost 2.5 seconds per sandbox launch on CI runners, whose
-    /// read-only toolchain roots cover huge trees. ACEs are evaluated the
-    /// way access checks are: a matching deny ACE anywhere withholds the
-    /// predicate (performing an unnecessary write is safe, skipping a
-    /// needed one is not), and the requested bits must be covered by the
-    /// matching allow ACEs together. Anything unparseable answers "not
-    /// granted", so the caller writes and the stored DACL, not this
-    /// predicate, remains the authority.
-    unsafe fn dacl_already_grants(dacl: *mut ACL, sid: PSID, permissions: u32) -> bool {
+    /// read-only toolchain roots cover huge trees. Coverage is per scope:
+    /// each requested bit must be granted to the object itself (entries
+    /// marked inherit-only grant only children and do not count) and, when
+    /// the caller's grant will inherit to children, also through entries
+    /// carrying every requested inheritance flag (a less-inheriting entry
+    /// would lose coverage for some children). Within a scope the bits may
+    /// come from several entries together. ACEs are otherwise evaluated
+    /// the way access checks are: a matching deny ACE anywhere withholds
+    /// the predicate (performing an unnecessary write is safe, skipping a
+    /// needed one is not). Anything unparseable answers "not granted", so
+    /// the caller writes and the stored DACL, not this predicate, remains
+    /// the authority.
+    unsafe fn dacl_already_grants(
+        dacl: *mut ACL,
+        sid: PSID,
+        permissions: u32,
+        inheritance: u32,
+    ) -> bool {
         let mut info: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: `dacl` is a live ACL; the info struct is a valid out
         // parameter for the size-information class.
@@ -745,9 +759,9 @@ mod imp {
                 groups.push(psid);
             }
         }
-        let mut allowed_satisfied = false;
         let result = (|| {
-            let mut allowed = 0u32;
+            let mut allowed_self = 0u32;
+            let mut allowed_children = 0u32;
             for index in 0..info.AceCount {
                 let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
                 // SAFETY: `dacl` is valid; GetAce writes an in-bounds
@@ -787,9 +801,17 @@ mod imp {
                     continue;
                 }
                 if header.AceType == ACCESS_ALLOWED_ACE_TYPE {
-                    allowed |= mask;
-                    if (allowed & permissions) == permissions {
-                        allowed_satisfied = true;
+                    let flags = header.AceFlags;
+                    // An inherit-only entry grants nothing to the object
+                    // itself, and an entry missing any requested
+                    // inheritance flag cannot substitute, for the children
+                    // it would not cover, for the ACE about to be written.
+                    if flags & INHERIT_ONLY_ACE != 0 {
+                        continue;
+                    }
+                    allowed_self |= mask;
+                    if u32::from(flags) & inheritance == inheritance {
+                        allowed_children |= mask;
                     }
                     continue;
                 }
@@ -797,7 +819,11 @@ mod imp {
                 // as a plain allow, so leave the write to the caller.
                 return false;
             }
-            allowed_satisfied
+            let object_granted = (allowed_self & permissions) == permissions;
+            // With no requested inheritance there is no children scope.
+            let children_granted =
+                inheritance == 0 || (allowed_children & permissions) == permissions;
+            object_granted && children_granted
         })();
         for psid in groups {
             // SAFETY: allocated by ConvertStringSidToSidW (LocalAlloc).
@@ -946,7 +972,7 @@ mod imp {
             // from an allocated empty ACL). Never merge against null: doing so
             // would replace full access with a restrictive single-SID ACL.
             Ok(())
-        } else if unsafe { dacl_already_grants(old_dacl, sid, permissions) } {
+        } else if unsafe { dacl_already_grants(old_dacl, sid, permissions, inheritance) } {
             // The stored DACL already lets this container the requested
             // access; writing the same effective grant again would only
             // re-propagate inherited ACEs through the subtree. See
@@ -2524,18 +2550,31 @@ mod imp {
         }
 
         fn predicate(acl_bytes: &[u8], trustee: PSID, permissions: u32) -> bool {
+            predicate_inherit(acl_bytes, trustee, permissions, 0)
+        }
+
+        fn predicate_inherit(
+            acl_bytes: &[u8],
+            trustee: PSID,
+            permissions: u32,
+            inheritance: u32,
+        ) -> bool {
             let backing = aligned_acl(acl_bytes);
             let dacl = backing.as_ptr().cast_mut().cast::<ACL>();
             // SAFETY: `backing` keeps a complete, aligned ACL alive for the
             // call, and `trustee` is a valid SID.
-            unsafe { dacl_already_grants(dacl, trustee, permissions) }
+            unsafe { dacl_already_grants(dacl, trustee, permissions, inheritance) }
         }
 
         fn make_ace(kind: u8, mask: u32, sid: PSID) -> Vec<u8> {
+            make_ace_flags(kind, mask, sid, 0)
+        }
+
+        fn make_ace_flags(kind: u8, mask: u32, sid: PSID, flags: u8) -> Vec<u8> {
             // SAFETY: `sid` is a valid SID.
             let sid_len = usize::try_from(unsafe { GetLengthSid(sid) }).expect("sid length");
             let size = 8u16 + sid_len as u16;
-            let mut ace = vec![kind, 0];
+            let mut ace = vec![kind, flags];
             ace.extend_from_slice(&size.to_le_bytes());
             ace.extend_from_slice(&mask.to_le_bytes());
             // SAFETY: the SID is valid for the length GetLengthSid reported.
@@ -2712,6 +2751,80 @@ mod imp {
         }
 
         #[test]
+        fn dacl_already_grants_only_counts_what_applies_to_the_right_scope() {
+            // The skip decision is about the access the write would add:
+            // to the object itself now, and to future children through the
+            // requested inheritance. An entry must cover each requested
+            // bit in each of those scopes before the write is a no-op.
+            let sid = create_or_derive_profile("fcode-dacl-scope-test").expect("sid");
+            let read_execute = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+            const OBJECT_INHERIT_ACE: u8 = 0x01;
+            const CONTAINER_INHERIT_ACE: u8 = 0x02;
+            const INHERIT_ONLY_ACE: u8 = 0x08;
+            let inherit_children = u32::from(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE);
+
+            // An INHERIT_ONLY allow applies to children only; the object
+            // itself stays ungranted, so a caller asking for the object
+            // itself must not skip the write.
+            let inherit_only = build_acl(&[make_ace_flags(
+                ACCESS_ALLOWED_ACE_TYPE,
+                read_execute,
+                sid.0,
+                INHERIT_ONLY_ACE | OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+            )]);
+            assert!(
+                !predicate(&inherit_only, sid.0, read_execute),
+                "an inherit-only entry does not grant the object itself"
+            );
+
+            // The caller's grant will inherit to children; a stored entry
+            // that does not inherit cannot substitute for it.
+            let no_inherit = build_acl(&[make_ace(ACCESS_ALLOWED_ACE_TYPE, read_execute, sid.0)]);
+            assert!(
+                !predicate_inherit(&no_inherit, sid.0, read_execute, inherit_children),
+                "an entry without the requested inheritance must not skip the write"
+            );
+            // Partial inheritance covers only part of the children scope.
+            let partial = build_acl(&[make_ace_flags(
+                ACCESS_ALLOWED_ACE_TYPE,
+                read_execute,
+                sid.0,
+                OBJECT_INHERIT_ACE,
+            )]);
+            assert!(
+                !predicate_inherit(&partial, sid.0, read_execute, inherit_children),
+                "an entry inheriting only some of the requested scopes must not skip"
+            );
+            // Full inheritance coverage does.
+            let full = build_acl(&[make_ace_flags(
+                ACCESS_ALLOWED_ACE_TYPE,
+                read_execute,
+                sid.0,
+                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+            )]);
+            assert!(
+                predicate_inherit(&full, sid.0, read_execute, inherit_children),
+                "an entry with the requested inheritance covers both scopes"
+            );
+            // The scopes are evaluated per requested bit: READ granted only
+            // to the object plus EXEC granted to children still leaves
+            // children without READ.
+            let split_scopes = build_acl(&[
+                make_ace(ACCESS_ALLOWED_ACE_TYPE, FILE_GENERIC_READ, sid.0),
+                make_ace_flags(
+                    ACCESS_ALLOWED_ACE_TYPE,
+                    FILE_GENERIC_EXECUTE,
+                    sid.0,
+                    OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                ),
+            ]);
+            assert!(
+                !predicate_inherit(&split_scopes, sid.0, read_execute, inherit_children),
+                "a bit that is granted in only one scope must not satisfy both"
+            );
+        }
+
+        #[test]
         fn grant_access_does_not_rewrite_a_dacl_that_already_grants_the_access() {
             let dir = tempfile::tempdir().expect("tempdir");
             let sid = create_or_derive_profile("fcode-grant-skip-test").expect("sid");
@@ -2850,8 +2963,8 @@ mod imp {
             // accepting would only diverge from the operator's own git.
             // A missing path fails GetNamedSecurityInfoW for the same
             // reason any unreadable descriptor does.
-            let missing = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("definitely-not-here-fcode-owner-probe");
+            let missing =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("definitely-not-here-fcode-owner-probe");
             assert!(
                 !path_owner_is_current_user(&missing).expect("the probe must answer, not fail"),
                 "ownership that cannot be read must not be accepted"
