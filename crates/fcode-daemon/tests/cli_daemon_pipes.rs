@@ -214,7 +214,10 @@ fn command_starting_the_daemon_leaves_no_writer_on_its_piped_output() {
     // so this test can stop exactly that process.
     let deadline = Instant::now() + START_DEADLINE;
     let daemon_pid: u32 = loop {
-        if let Ok(text) = std::fs::read_to_string(&pid_path) {
+        // An empty file is one the daemon is just writing.
+        if let Ok(text) = std::fs::read_to_string(&pid_path)
+            && !text.trim().is_empty()
+        {
             let pid = text.trim().parse().unwrap_or_else(|error| {
                 panic!("{}: `{text}` is not a pid: {error}", pid_path.display())
             });
