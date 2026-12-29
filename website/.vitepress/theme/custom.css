@@ -539,6 +539,38 @@ html[lang^="tr"] .vp-doc .custom-block .custom-block-title {
   font-weight: 600;
 }
 
+.shot {
+  margin: 1.1rem 0 1.5rem;
+}
+
+.shot img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.shot figcaption {
+  margin-top: 0.5rem;
+  font-family: var(--ft-font-mono);
+  font-size: 0.72rem;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  color: var(--ft-text-3);
+}
+
+.shot .dark-only,
+.shot .light-only {
+  display: none;
+}
+
+html.dark .shot .dark-only {
+  display: block;
+}
+
+html:not(.dark) .shot .light-only {
+  display: block;
+}
+
 .VPButton:focus-visible,
 .VPLink:focus-visible {
   outline: 2px solid var(--ft-focus);

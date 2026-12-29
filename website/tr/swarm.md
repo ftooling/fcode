@@ -107,6 +107,16 @@ Swarm yönlendiricisi çalışan yeteneklerini bildirir ve her görevi yapabilec
 
 Garanti, yalıtılmış worktree'lerdeki **bildirilen yazma yolları** için en güçlüdür: çalışanlar çalıştırmadan önce bildirilen yolları sahiplenir. Yalnızca bir çalışan çalıştıktan sonra keşfedilen yollar sonradan raporlanır: zaten gerçekleşmiş bir yazmayı geri alamazlar. Bu nedenle paylaşılan çalışma alanı çalıştırmaları sıralı olmaya zorlanır ve bağımsız eşzamanlı çalıştırmalar tek bir genel kilit kayıt defterini paylaşmaz. Veriyolunu dağıtık bir işlem değil, çalıştırma başına önleme ve raporlama olarak değerlendirin.
 
+<figure class="shot">
+  <img src="/demo/card/swarm-mission.webp" alt="fcode masaüstü Görev Kontrolü içinde planlayıcı, eleştirmen ve çalışan durumlarıyla yerel /swarm koşusunu gösteriyor." width="720" height="450" />
+  <figcaption>Görev Kontrolü planlayıcı, eleştirmen ve çalışanlarla yerel bir /swarm koşusunu gösteriyor.</figcaption>
+</figure>
+
+<figure class="shot">
+  <img src="/demo/card/swarm-agents.webp" alt="fcode Görev Kontrolü panelinin ajanları, etkin çalışanları ve dosya kilitlerini gösteren yakın plan." width="540" height="338" />
+  <figcaption>Görev Kontrolü ajanları, etkin çalışanlar ve dosya kilitlerinin yakın planı.</figcaption>
+</figure>
+
 ## Eşzamanlılık
 
 - `max_parallel`, HTTP API tarafından `1..=4` aralığına sıkıştırılır (varsayılan 2).

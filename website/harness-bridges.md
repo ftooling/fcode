@@ -52,6 +52,11 @@ Install one into the daemon MCP registry:
 fcode mcp install fcode-filesystem
 ```
 
+<figure class="shot">
+  <img src="/demo/card/desktop-mcp.webp" alt="fcode desktop MCP page listing connected tools, native presets, and stdio servers." width="720" height="450" />
+  <figcaption>Desktop MCP page with native presets and stdio servers; bridge install and status are CLI-only.</figcaption>
+</figure>
+
 ## Bridge manifest
 
 ```json
