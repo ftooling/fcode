@@ -8,6 +8,7 @@
 - [ ] I identified and fixed the root cause, not only a symptom.
 - [ ] I audited sibling occurrences of the same bug class where relevant.
 - [ ] Changes stay scoped to one atomic concern.
+- [ ] Linked issue: the pull request references the issue it closes whenever behaviour changes.
 
 ## Verification
 
