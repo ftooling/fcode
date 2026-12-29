@@ -24,7 +24,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use specta::Type;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent,
+};
 use tauri_specta::{collect_commands, collect_events, Builder};
 
 mod tray;
@@ -56,7 +58,7 @@ fn windows_powershell_exe() -> PathBuf {
 
 /// Only the loopback daemon is ever contacted; the URL follows the active
 /// profile, and `FCODE_DAEMON_URL` is accepted only when it targets loopback.
-fn daemon_url() -> String {
+pub(crate) fn daemon_url() -> String {
     let fallback = format!("http://127.0.0.1:{}", fcode_protocol::profile::http_port());
     let Ok(raw) = std::env::var("FCODE_DAEMON_URL") else {
         return fallback;
@@ -1734,21 +1736,6 @@ fn ensure_config_file(
 /// Paths are derived only from fixed config/data roots (or the active
 /// canonical workspace), never from daemon-supplied path strings or arbitrary
 /// renderer-provided directories.
-fn daemon_data_dir() -> PathBuf {
-    if let Ok(explicit) = std::env::var("FCODE_DATA_DIR") {
-        if !explicit.is_empty() {
-            return PathBuf::from(explicit);
-        }
-    }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".local")
-        .join("share")
-        .join("fcode")
-}
-
 fn resolve_config_target(
     workspace: &Path,
     kind: &str,
@@ -1756,10 +1743,8 @@ fn resolve_config_target(
 ) -> Result<PathBuf, String> {
     let config = fcode_provider::config_store::config_dir();
     match kind {
-        "mcp_file" => {
-            ensure_config_file(&daemon_data_dir(), "mcp.json", "{\n  \"servers\": []\n}\n")
-        }
-        "mcp_folder" => ensure_config_dir(&daemon_data_dir(), &[]),
+        "mcp_file" => ensure_config_file(&data_dir(), "mcp.json", "{\n  \"servers\": []\n}\n"),
+        "mcp_folder" => ensure_config_dir(&data_dir(), &[]),
         "plugins_file" => ensure_config_file(&config, "plugins.json", "{\n  \"plugins\": {}\n}\n"),
         "providers_file" => ensure_config_file(&config, "providers.toml", "[providers]\n"),
         "skills_global" => ensure_config_dir(&config, &["skills"]),
@@ -1951,7 +1936,7 @@ fn spawn_project_terminal(path: &Path) -> Result<(), String> {
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
             .map_err(|error| format!("cannot open terminal: {error}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
@@ -2241,6 +2226,7 @@ fn merge_restore_state(
         .and_then(Value::as_str)
         .filter(|value| matches!(*value, "en" | "tr"))
     {
+        tray::set_locale(locale);
         object.insert("locale".to_string(), Value::String(locale.to_string()));
     }
     if let Some(theme) = payload
@@ -2444,6 +2430,47 @@ async fn apply_update_and_restart(
     }
 }
 
+#[tauri::command]
+#[specta::specta]
+async fn tray_set_locale(app: AppHandle, locale: String) -> Result<(), String> {
+    tray::set_locale(&locale);
+    tray::notify_locale_changed(&app, &locale);
+    tray::refresh_sessions_off_thread(&app).await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn tray_refresh(app: AppHandle) -> Result<(), String> {
+    tray::refresh_sessions_off_thread(&app).await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn tray_session_action(
+    app: AppHandle,
+    action: String,
+    session_id: String,
+) -> Result<(), String> {
+    match action.trim() {
+        "open" => tray::open_session_in_desktop(&app, &session_id).await,
+        "continue_tui" => tray::continue_session_in_tui(&session_id),
+        _ => Err("unsupported tray session action".to_string()),
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+fn tray_take_pending_session(window: Window) -> Option<String> {
+    tray::take_pending_session(window.label())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn tray_ack_pending_session(window: Window, expected: String) -> Result<(), String> {
+    tray::ack_pending_session(window.label(), &expected);
+    Ok(())
+}
+
 fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
@@ -2476,7 +2503,12 @@ fn specta_builder() -> Builder<tauri::Wry> {
             acknowledge_update_launch,
             window_context,
             open_new_window,
-            apply_update_and_restart
+            apply_update_and_restart,
+            tray_set_locale,
+            tray_refresh,
+            tray_session_action,
+            tray_take_pending_session,
+            tray_ack_pending_session,
         ])
         .events(collect_events![PtyOutput])
 }
@@ -2550,17 +2582,27 @@ pub fn run() {
                 restore_window_bounds(&window);
                 watch_window_bounds(&window);
             }
+            let locale = read_restore_state()
+                .get("locale")
+                .and_then(Value::as_str)
+                .unwrap_or("en")
+                .to_string();
+            tray::set_locale(&locale);
             let _ = tray::setup(app.handle());
             Ok(())
         })
         .build(context)
         .expect("build fcode desktop")
-        .run(|_app, event| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
-                if tray::should_prevent_exit() {
-                    api.prevent_exit();
-                }
+        .run(|app, event| match event {
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::Destroyed,
+                ..
+            } => tray::on_window_destroyed(app, &label),
+            tauri::RunEvent::ExitRequested { api, .. } if tray::should_prevent_exit() => {
+                api.prevent_exit();
             }
+            _ => {}
         });
 }
 
@@ -2586,39 +2628,11 @@ fn detect_branch(cwd: &Path) -> String {
         .unwrap_or_else(|| "detached".to_string())
 }
 
+/// The data folder: the single resolver from `fcode-protocol` shared by the
+/// daemon, CLI, TUI, and this shell (issue #114), so all surfaces read and
+/// write the same journal and the same `mcp.json`.
 fn data_dir() -> PathBuf {
-    if let Ok(explicit) = std::env::var("FCODE_DATA_DIR") {
-        if !explicit.is_empty() {
-            return PathBuf::from(explicit);
-        }
-    }
-    let app_dir = fcode_protocol::profile::profile_dir_name(
-        "fcode",
-        fcode_protocol::profile::active_profile(),
-    );
-    #[cfg(windows)]
-    {
-        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
-            if !local_appdata.is_empty() {
-                return PathBuf::from(local_appdata).join(&app_dir);
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg).join(&app_dir);
-            }
-        }
-    }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".local")
-        .join("share")
-        .join(app_dir)
+    fcode_protocol::paths::data_dir()
 }
 
 fn provider_config_path() -> PathBuf {
@@ -2628,6 +2642,13 @@ fn provider_config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_shares_the_unified_data_folder() {
+        // Issue #114: the desktop shell must answer with the one resolver the
+        // daemon, CLI, and TUI call; a private copy would fork the journal.
+        assert_eq!(data_dir(), fcode_protocol::paths::data_dir());
+    }
 
     #[cfg(windows)]
     #[test]

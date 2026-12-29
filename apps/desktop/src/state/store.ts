@@ -86,6 +86,11 @@ export function persistLocale(locale: Locale): void {
   localStorage.setItem(LOCALE_STORAGE, locale);
   setLocale(locale);
   document.documentElement.lang = locale;
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    void import("../bindings")
+      .then(({ commands }) => commands.traySetLocale(locale))
+      .catch(() => {});
+  }
 }
 
 export const collapsedProjects = new Set<string>();
