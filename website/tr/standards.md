@@ -1,3 +1,8 @@
+---
+description: "fcode'un hangi açık protokol ve biçimleri kullandığını, her sürümün kodda nasıl sabitlendiğini ve projenin neyi desteklemediğini doğrulayın."
+tagline: "fcode'un izlediği protokoller ve biçimler, denetleyebileceğiniz sabit sürümlerle."
+---
+
 # Açık Standartlar
 
 Durum: v1.0.10. fcode, sahibi olmadığı protokolleri konuşur. Bu sayfa, ağaçta gerçekte neyin sabitlendiğini kaydeder: crate sürümleri `Cargo.lock` dosyasından, protokol sürümleri müzakere kodundan gelir; böylece iddiayı kaynağa karşı denetleyebilirsiniz.

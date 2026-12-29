@@ -1,3 +1,8 @@
+---
+description: "fcode her oturumu yalnızca eklemeli yerel bir günlükte tutar, üzerine aranabilir bir bellek kurar; ikisini de CLI ya da uygulamadan inceleyebilirsiniz."
+tagline: "fcode oturumları ve belleği nasıl saklar, arar ve incelemenize nasıl izin verir?"
+---
+
 # Bellek
 
 Durum: v1.0.10. fcode, yalnızca eklemeli **oturum journal'ını** (her tur için doğruluk kaynağı) ve onun üzerine **CoALA bellek** katmanlarını tek bir SQLite veritabanında, daemon'ın veri dizini altında WAL modunda tutar. Yerel bir SQLite **`TelemetryStore`** yapısı da yanlarında durur.
@@ -67,7 +72,7 @@ Masaüstünün **Memory** denetçi sekmesi etkin çalışma alanı için katman 
 | `GET /api/v1/memory/oplog?limit=` | yalnızca eklemeli işlem geçmişi (≤ 1000) |
 | `DELETE /api/v1/memory/{id}` | bir öğeyi siler |
 
-Hepsi `http://127.0.0.1:8899` adresindeki loopback daemon üzerinde çalışır. API token ile kimlik doğrulamalı değildir: ifşa etmeden önce [Güvenlik Modeli](./security.md) sayfasına bakın.
+Hepsi `http://127.0.0.1:8899` adresindeki loopback daemon üzerinde çalışır. `FCODE_API_TOKEN` ayarlıysa `Authorization: Bearer <token>` ekleyin; daemon ayrıca loopback `Host`, `Origin` ve siteler arası kontrolleri uygular. [Güvenlik Modeli](./security.md) sayfasına bakın.
 
 ## Telemetri ve kullanım
 

@@ -1,3 +1,8 @@
+---
+description: "Her sayının arkasındaki ortam, yöntem ve uyarılarla birlikte ölçülen açılış süresini, bellek kullanımını, ikili boyutu ve kıyaslama sonuçlarını inceleyin."
+tagline: "Ölçülen açılış süresi, bellek kullanımı, ikili boyut ve kodlama ajanı kıyaslama sonuçları."
+---
+
 # Kıyaslamalar
 
 Bu sayfadaki her sayı, bu depodaki kodun sürüm derlemesinden, GitHub tarafından barındırılan çalıştırıcılarda, yalıtılmış geçici bir `HOME` / `USERPROFILE` dizini içinde tek bir CI işinde ölçüldü. `fcode` ve kurulabilir her CLI rakibi birlikte ölçüldü; kullanılamayan araçlar `N/A (not installed)` veya `N/A (install failed)` olarak işaretlendi ve asla tahmin edilmedi.

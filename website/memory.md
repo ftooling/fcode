@@ -1,3 +1,8 @@
+---
+description: "Learn how fcode keeps every session in a local database log, builds searchable memory on top and lets you inspect it from the CLI or app."
+tagline: "How fcode stores sessions and memory, searches them and lets you inspect them."
+---
+
 # Memory
 
 Status: v1.0.10. fcode keeps the append-only **session journal** (the source of
@@ -78,8 +83,10 @@ the active workspace; `/memory` switches to it.
 | `GET /api/v1/memory/oplog?limit=` | append-only op history (≤ 1000) |
 | `DELETE /api/v1/memory/{id}` | delete one item |
 
-All of them run on the loopback daemon at `http://127.0.0.1:8899`. The API is not
-token-authenticated: see [Security Model](./security.md) before exposing it.
+All of them run on the loopback daemon at `http://127.0.0.1:8899`. If
+`FCODE_API_TOKEN` is set, include `Authorization: Bearer <token>`; the daemon
+also enforces loopback `Host`, `Origin`, and cross-site checks. See
+[Security Model](./security.md).
 
 ## Telemetry and usage
 

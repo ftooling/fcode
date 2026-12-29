@@ -1,3 +1,8 @@
+---
+description: "Learn the fcode command-line tool and terminal interface: commands, automated runs, keyboard shortcuts, slash commands and recorded demos."
+tagline: "Commands, shortcuts, slash commands and terminal demos for daily work."
+---
+
 # CLI & TUI
 
 ## Recorded demos
