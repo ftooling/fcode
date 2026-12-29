@@ -435,6 +435,15 @@ struct LspServer {
     /// became unreadable. Diagnostics must then fail instead of claiming the
     /// file has no problems.
     dropped: Arc<AtomicBool>,
+    /// The previous exchange on this server was cancelled before completing:
+    /// its queue may still hold a publication that belongs to no live edit.
+    /// `get_or_start` refuses to reuse such a server.
+    untrusted: bool,
+    /// The result of this exchange was accepted from a publication without
+    /// `version`. The server may hold further publications for the same
+    /// edit, and those would pass the URI and version checks of a later
+    /// edit, so the manager retires the server after delivering the result.
+    unversioned_result: bool,
     reader_task: Option<JoinHandle<()>>,
     next_id: i64,
     documents: DocumentVersions,
@@ -597,6 +606,8 @@ impl LspServer {
             rx,
             queue_bytes,
             dropped,
+            untrusted: false,
+            unversioned_result: false,
             reader_task: Some(reader_task),
             next_id: 1,
             documents: DocumentVersions::default(),
@@ -885,6 +896,18 @@ impl LspServer {
             {
                 continue;
             }
+            if params
+                .and_then(|params| params.get("version"))
+                .and_then(Value::as_i64)
+                .is_none()
+            {
+                // An unversioned result cannot be tied to this exchange
+                // once it returns: any further publication the server
+                // queued for the same edit would pass the URI and version
+                // checks of the next one. Mark the server so the manager
+                // retires it after delivering this result.
+                self.unversioned_result = true;
+            }
             let Some(diagnostics) = params
                 .and_then(|params| params.get("diagnostics"))
                 .and_then(Value::as_array)
@@ -906,6 +929,39 @@ impl LspServer {
 impl Drop for LspServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Cancellation-safe cleanup for one in-flight exchange. The engine drops
+/// the dispatch future when session cancellation wins its race
+/// (`fcode-core` engine tools), which can abandon `LspServer::diagnostics`
+/// between a written `didChange` and its publication — leaving the warm
+/// server with an unattributable publication queued, or with a partial
+/// protocol frame in its stdin. Unless the exchange completed and disarmed
+/// the guard, dropping it poisons the server so the manager never reuses
+/// it, and terminates the process.
+struct ExchangeGuard {
+    server: Option<Arc<AsyncMutex<LspServer>>>,
+}
+
+impl ExchangeGuard {
+    fn disarm(&mut self) {
+        self.server = None;
+    }
+}
+
+impl Drop for ExchangeGuard {
+    fn drop(&mut self) {
+        let Some(server) = self.server.take() else {
+            return;
+        };
+        // `diagnostics_after_edit` creates this guard before taking the
+        // async lock, so when a cancellation drops the exchange future the
+        // lock guard is released first and this `try_lock` succeeds.
+        if let Ok(mut server) = server.try_lock() {
+            server.untrusted = true;
+            server.shutdown();
+        }
     }
 }
 
@@ -1305,15 +1361,29 @@ impl LspManager {
             servers.get(&key)
         };
         if let Some(entry) = existing {
-            if authorize(&entry.command.program, &entry.command.args) {
+            if !authorize(&entry.command.program, &entry.command.args) {
+                // The session lost shell permission: retire the warm server
+                // so it cannot be used for this or any later edit.
+                if let Some(removed) = self.remove_if_current(&key, &entry.server) {
+                    retire_server(removed).await;
+                }
+                return None;
+            }
+            // A cancelled exchange poisons its server: its queue may hold
+            // a publication that belongs to no live edit. Retire such an
+            // entry and fall through to start a fresh server instead of
+            // letting the next edit accept the leftover.
+            let poisoned = entry
+                .server
+                .try_lock()
+                .map(|server| server.untrusted)
+                .unwrap_or(false);
+            if !poisoned {
                 return Some(entry.server);
             }
-            // The session lost shell permission: retire the warm server so it
-            // cannot be used for this or any later edit.
             if let Some(removed) = self.remove_if_current(&key, &entry.server) {
                 retire_server(removed).await;
             }
-            return None;
         }
         let command = self.resolve_command(language, &root)?;
         if !authorize(&command.program, &command.args) {
@@ -1435,9 +1505,30 @@ impl LspManager {
         let server = self
             .get_or_start(language, root.clone(), &authorize)
             .await?;
+        // Declared before the async lock guard so a cancellation releases
+        // the lock first and runs the cleanup second. The guard is armed
+        // only once this task holds the server.
+        let mut exchange = ExchangeGuard { server: None };
         let mut guard = server.lock().await;
-        match guard.diagnostics(&root, &path).await {
-            Ok(result) => result,
+        exchange.server = Some(Arc::clone(&server));
+        let outcome = guard.diagnostics(&root, &path).await;
+        exchange.disarm();
+        match outcome {
+            Ok(result) => {
+                if guard.unversioned_result {
+                    // The result came from an unversioned publication; any
+                    // leftovers for the same edit would pass the checks of
+                    // the next one, so retire the server but keep the result.
+                    guard.shutdown();
+                    drop(guard);
+                    let key = ServerKey { language, root };
+                    if let Some(removed) = self.remove_if_current(&key, &server) {
+                        retire_server(removed).await;
+                    }
+                    drop(server);
+                }
+                result
+            }
             Err(DiagnosticsError::TimedOut) => {
                 guard.shutdown();
                 drop(guard);
@@ -1663,7 +1754,8 @@ send_frame() {
 }
 send_diag() {
   uri="$1"
-  body="{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"source\":\"mock-lsp\",\"message\":\"mock diagnostic: unused value\"}]}}"
+  ver="$2"
+  body="{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"version\":$ver,\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"source\":\"mock-lsp\",\"message\":\"mock diagnostic: unused value\"}]}}"
   send_frame "$body"
 }
 while IFS= read -r line || [ -n "$line" ]; do
@@ -1691,12 +1783,14 @@ while IFS= read -r line || [ -n "$line" ]; do
     *'"method":"textDocument/didOpen"'*)
       printf 'didOpen\n' >> "$logfile"
       uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
-      send_diag "$uri"
+      ver=$(printf '%s' "$body" | sed -n 's/.*"version":\([0-9][0-9]*\).*/\1/p')
+      send_diag "$uri" "$ver"
       ;;
     *'"method":"textDocument/didChange"'*)
       printf 'didChange\n' >> "$logfile"
       uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
-      send_diag "$uri"
+      ver=$(printf '%s' "$body" | sed -n 's/.*"version":\([0-9][0-9]*\).*/\1/p')
+      send_diag "$uri" "$ver"
       ;;
     *'"method":"textDocument/didClose"'*)
       printf 'didClose\n' >> "$logfile"
@@ -2559,6 +2653,215 @@ done
                 );
             }
         }
+    }
+
+    /// A spec-incomplete server: it publishes diagnostics without the
+    /// optional `version` field and queues a second publication per edit.
+    #[cfg(unix)]
+    const MOCK_LSP_DOUBLE_SCRIPT: &str = r#"#!/bin/sh
+counter="$1"
+cr=$(printf '\r')
+send_frame() {
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}
+send_diag() {
+  uri="$1"
+  message="$2"
+  body="{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"message\":\"$message\"}]}}"
+  send_frame "$body"
+}
+bump() {
+  n=$(cat "$counter" 2>/dev/null || printf 0)
+  n=$((n + 1))
+  printf '%s' "$n" > "$counter"
+  printf '%s' "$n"
+}
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%"$cr"}
+  case "$line" in
+    [Cc]ontent-[Ll]ength:*)
+      len=${line#*:}
+      len=$(printf '%s' "$len" | tr -d ' \r')
+      ;;
+    '') continue ;;
+    *) continue ;;
+  esac
+  IFS= read -r blank || exit 0
+  blank=${blank%"$cr"}
+  while [ -n "$blank" ]; do
+    IFS= read -r blank || exit 0
+    blank=${blank%"$cr"}
+  done
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  case "$body" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      send_frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}"
+      ;;
+    *'"method":"textDocument/didOpen"'*)
+      uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+      n=$(bump)
+      send_diag "$uri" "srv${n}-first"
+      send_diag "$uri" "srv${n}-second"
+      ;;
+    *'"method":"textDocument/didChange"'*)
+      uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+      n=$(bump)
+      send_diag "$uri" "chg${n}-first"
+      send_diag "$uri" "chg${n}-second"
+      ;;
+    *) ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unversioned_result_retires_the_server_before_reuse() {
+        let root = tempfile::tempdir().expect("root");
+        let script = write_mock_script(root.path(), "double_lsp.sh", MOCK_LSP_DOUBLE_SCRIPT);
+        let counter = root.path().join("counter");
+        let args = vec![counter.to_string_lossy().into_owned()];
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(&script, &args, root.path()).await;
+            return;
+        }
+        let manager = LspManager::new().with_command(
+            LspLanguage::Rust,
+            script.to_string_lossy().into_owned(),
+            args,
+        );
+        let file = root.path().join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("write");
+        let first = manager
+            .diagnostics_after_edit(root.path(), &file, allow_all)
+            .await
+            .expect("first edit reports");
+        assert!(first.contains("srv1-first"), "{first}");
+        // The first exchange left `srv1-second` in the queue. A reused
+        // server would see the second edit as a didChange, but the leftover
+        // unversioned publication for the first edit sits ahead of any new
+        // answer and matches by URI, so the server must not be reused.
+        let second = manager
+            .diagnostics_after_edit(root.path(), &file, allow_all)
+            .await
+            .expect("second edit reports");
+        assert!(
+            !second.contains("-second"),
+            "a leftover unversioned publication was attributed to the next edit: {second}"
+        );
+        assert!(
+            second.contains("srv2-first"),
+            "a fresh server must serve the second edit: {second}"
+        );
+        manager.shutdown().await;
+    }
+
+    /// A server whose publication for the first open arrives only 1.2
+    /// seconds later, so the client can cancel in between.
+    #[cfg(unix)]
+    const MOCK_LSP_CANCEL_SCRIPT: &str = r#"#!/bin/sh
+opens="$1"
+cr=$(printf '\r')
+send_frame() {
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}
+send_diag() {
+  uri="$1"
+  message="$2"
+  body="{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"message\":\"$message\"}]}}"
+  send_frame "$body"
+}
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%"$cr"}
+  case "$line" in
+    [Cc]ontent-[Ll]ength:*)
+      len=${line#*:}
+      len=$(printf '%s' "$len" | tr -d ' \r')
+      ;;
+    '') continue ;;
+    *) continue ;;
+  esac
+  IFS= read -r blank || exit 0
+  blank=${blank%"$cr"}
+  while [ -n "$blank" ]; do
+    IFS= read -r blank || exit 0
+    blank=${blank%"$cr"}
+  done
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  case "$body" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      send_frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}"
+      ;;
+    *'"method":"textDocument/didOpen"'*)
+      uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+      if [ -e "$opens" ]; then
+        send_diag "$uri" "fresh-srv2"
+      else
+        printf 1 > "$opens"
+        ( sleep 1.2
+          send_diag "$uri" "cancelled-stale" ) &
+      fi
+      ;;
+    *'"method":"textDocument/didChange"'*)
+      uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+      send_diag "$uri" "chg-late"
+      ;;
+    *) ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_diagnostics_exchange_retires_the_server() {
+        let root = tempfile::tempdir().expect("root");
+        let script = write_mock_script(root.path(), "cancel_lsp.sh", MOCK_LSP_CANCEL_SCRIPT);
+        let opens = root.path().join("opens");
+        let args = vec![opens.to_string_lossy().into_owned()];
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(&script, &args, root.path()).await;
+            return;
+        }
+        let manager = LspManager::new().with_command(
+            LspLanguage::Rust,
+            script.to_string_lossy().into_owned(),
+            args,
+        );
+        let file = root.path().join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("write");
+        // Cancel the first exchange while it waits for the publication
+        // (the mock sends it only 1.2 s after the open), mirroring the
+        // engine dropping the dispatch future when cancellation wins.
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(300),
+            manager.diagnostics_after_edit(root.path(), &file, allow_all),
+        )
+        .await;
+        assert!(
+            waiting.is_err(),
+            "the first exchange must still be waiting when cancelled: {waiting:?}"
+        );
+        // Let the delayed publication for the cancelled exchange arrive.
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let second = manager
+            .diagnostics_after_edit(root.path(), &file, allow_all)
+            .await
+            .expect("the next edit must still get diagnostics");
+        assert!(
+            !second.contains("cancelled-stale"),
+            "the cancelled exchange's publication was reused: {second}"
+        );
+        assert!(
+            second.contains("fresh-srv2"),
+            "a fresh server must serve the next edit: {second}"
+        );
+        manager.shutdown().await;
     }
 
     #[cfg(unix)]
