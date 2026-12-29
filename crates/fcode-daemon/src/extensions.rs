@@ -825,20 +825,13 @@ pub fn discover_plugins_in(
                 continue;
             }
             let manifest_path = dir.join("fcode-plugin.toml");
-            match std::fs::symlink_metadata(&manifest_path) {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    discovery.broken.push(BrokenPlugin {
-                        path: display_path(&manifest_path),
-                        name: None,
-                        reason: error.to_string(),
-                    });
+            let text = match fcode_plugin::read_plugin_manifest(&manifest_path) {
+                Ok(text) => text,
+                Err(fcode_plugin::PluginError::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
                     continue;
                 }
-            }
-            let text = match std::fs::read_to_string(&manifest_path) {
-                Ok(text) => text,
                 Err(error) => {
                     discovery.broken.push(BrokenPlugin {
                         path: display_path(&manifest_path),
@@ -1042,12 +1035,19 @@ pub fn set_plugin_enabled_in(
                 .plugins
                 .iter()
                 .find(|plugin| plugin.manifest.name == name)
-        })
-        .ok_or_else(|| discovery.missing_message(name))?;
-    if plugin.scope == "workspace" {
-        return Err(WORKSPACE_PLUGIN_NOT_STARTED_REASON.to_string());
+        });
+    if let Some(plugin) = plugin {
+        if plugin.scope == "workspace" {
+            return Err(WORKSPACE_PLUGIN_NOT_STARTED_REASON.to_string());
+        }
+        return persist_plugin_enabled(state_path, name, enabled);
     }
-    persist_plugin_enabled(state_path, name, enabled)
+    if !enabled && discovery.broken_for(name).is_some() {
+        // Disable only clears the enabled name; a broken manifest cannot start
+        // anyway, so it must not prevent turning the plugin off.
+        return persist_plugin_enabled(state_path, name, false);
+    }
+    Err(discovery.missing_message(name))
 }
 
 /// Install a plugin from a pinned Git repository.
@@ -1587,7 +1587,8 @@ args = ["fmt"]
         let by_directory = discovery.missing_message("legacy");
         assert!(by_directory.contains("invalid manifest"), "{by_directory}");
         assert!(by_directory.contains("legacy"), "{by_directory}");
-        assert!(by_directory.contains("fcode-plugin.toml"), "{by_directory}");
+        let expected_path = super::display_path(&unreadable.join("fcode-plugin.toml"));
+        assert!(by_directory.contains(&expected_path), "{by_directory}");
     }
 
     #[test]
@@ -1623,6 +1624,69 @@ args = ["fmt"]
                 "dangling symlink must report its read error"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_symlink_to_device_is_broken_without_reading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("empty-workspace");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        let plugin_dir = user_root.join("zero-link");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+        std::os::unix::fs::symlink("/dev/zero", plugin_dir.join("fcode-plugin.toml"))
+            .expect("symlink manifest");
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert!(discovery.plugins.is_empty(), "{:?}", discovery.plugins);
+        assert_eq!(discovery.broken.len(), 1, "{:?}", discovery.broken);
+        assert!(
+            discovery.broken[0].reason.contains("not a regular file"),
+            "{}",
+            discovery.broken[0].reason
+        );
+    }
+
+    #[test]
+    fn oversized_manifest_is_broken_before_name_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("empty-workspace");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        let plugin_dir = user_root.join("bloated");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+        let mut text = "name = \"declared\"\nversion = \"1.0.0\"\ndescription = \"\"\n".to_string();
+        text.push_str(&"d".repeat(fcode_plugin::MAX_MANIFEST_BYTES as usize));
+        std::fs::write(plugin_dir.join("fcode-plugin.toml"), text).expect("write oversized");
+        let discovery = super::discover_plugins_in(&workspace, &user_root, &state);
+        assert!(discovery.plugins.is_empty(), "{:?}", discovery.plugins);
+        assert_eq!(discovery.broken.len(), 1, "{:?}", discovery.broken);
+        let broken = &discovery.broken[0];
+        assert!(
+            broken.reason.contains("MAX_MANIFEST_BYTES"),
+            "{}",
+            broken.reason
+        );
+        assert_eq!(
+            broken.name, None,
+            "oversized text must not be parsed for its name"
+        );
+    }
+
+    #[test]
+    fn disable_clears_state_for_a_broken_manifest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("empty-workspace");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        let plugin_dir = user_root.join("legacy");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+        std::fs::write(plugin_dir.join("fcode-plugin.toml"), "not = [valid")
+            .expect("write invalid");
+        std::fs::write(&state, r#"{"enabled":["legacy"]}"#).expect("write state");
+        super::set_plugin_enabled_in(&workspace, &user_root, &state, "legacy", false)
+            .expect("disable must not require a valid manifest");
+        assert!(super::load_plugin_state_from(&state).is_empty());
     }
 
     #[test]

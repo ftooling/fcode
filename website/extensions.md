@@ -93,8 +93,10 @@ args = ["--from-journal"]
 ### Plugin manifest strict validation
 
 One shared reader (`fcode-plugin`) validates every manifest, in the CLI and in
-the daemon alike, so `fcode plugins list` and `GET /api/v1/plugins` always
-agree about what is installed and what is broken.
+the daemon alike, so `fcode plugins list` and `GET /api/v1/extensions` always
+agree about what is installed and what is broken (`broken_plugins`).
+`GET /api/v1/plugins` is the runtime overview of loaded plugins and enablement
+hints, not a broken-manifest listing.
 
 - `name`, `version` and `description` are required; `name` must match
   `[a-z0-9_-]` and fit in 1..=48 bytes
@@ -113,8 +115,9 @@ agree about what is installed and what is broken.
   UTF-8, checked by the same shared function in the CLI and the daemon
 
 A manifest that fails validation is never skipped silently: `fcode plugins
-list` prints it with its path and reason, `fcode plugins enable` refuses it,
-and the daemon logs the same path and reason.
+list` and `GET /api/v1/extensions` report it with its path and reason,
+`fcode plugins enable` refuses it, and the daemon logs the same path and
+reason.
 
 ### Scope
 
