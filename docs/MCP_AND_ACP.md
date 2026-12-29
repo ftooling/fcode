@@ -195,12 +195,18 @@ protocol test suite only.
 - Cancellation returns the user message id and a cancelled/idle terminal state.
 - Close releases the session; a later prompt is rejected.
 - Streamed agent text is emitted as chunks; tool execution stays inside the
-  engine. The journal reply is authoritative and is reconciled against what was
-  streamed when the turn completes: suppression happens only when the stream
-  delivered exactly that text; a stream cut short receives the missing tail
-  under the same per-turn message id; a stream that diverged (or never started)
-  receives the whole reply. A client is never left with less than the journaled
-  answer.
+  engine. Each engine message of a turn gets its own concatenation id: the
+  first streamed message uses `fcode-turn-{turn_id}` and every later step
+  message rotates to `fcode-turn-{turn_id}-{n}`, so a client merging chunks by
+  id never joins two engine messages. The journal reply is authoritative and
+  is reconciled against the last streamed message when the turn completes:
+  suppression happens only when that message delivered exactly that text; a
+  stream cut short receives the missing tail under the same message id; a
+  stream that diverged (or never started) receives the whole reply. A client
+  is never left with less than the journaled answer. When a turn is cancelled
+  or fails, the text that was streamed is journaled as the turn's assistant
+  message before the terminal event, so every client keeps showing exactly
+  what the journal records after a reload.
 
 ### Editor configuration
 
