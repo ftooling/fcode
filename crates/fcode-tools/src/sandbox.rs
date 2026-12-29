@@ -371,9 +371,12 @@ pub fn landlock_supported() -> bool {
 }
 
 /// Whether a Landlock ruleset that also restricts TCP can be created (without
-/// applying it) on this kernel. This is what `--no-network` relies on for the
-/// managed git sandbox; it builds the filesystem-plus-network ruleset and drops
-/// it, so the current process is never restricted.
+/// applying it) on this kernel. Enforcement itself needs no probe: the
+/// `--no-network` ruleset in [`apply`] hard-requires network handling, so a
+/// kernel that cannot restrict TCP fails the ruleset creation and the caller
+/// refuses to run the command unsandboxed. This function answers the same
+/// question ahead of any command, which is what the fail-closed gate test
+/// asserts.
 #[must_use]
 pub fn landlock_network_supported() -> bool {
     #[cfg(target_os = "linux")]
