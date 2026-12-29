@@ -2196,6 +2196,52 @@ mod imp {
         use windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE;
 
         #[test]
+        fn a_busy_usage_lock_defers_reconciliation_and_a_free_one_completes_it() {
+            // The leftover-grant strip is the documented recovery for a
+            // helper killed before it could revoke. It runs only when the
+            // exclusive probe proves the root unused; a handle holding the
+            // usage lock (a sibling launch, or anything else the same user
+            // can open) must defer the strip rather than yank a grant a
+            // live command may be using.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sid = create_or_derive_profile("fcode-defer-test").expect("sid");
+            let read_execute = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+            grant_access(
+                dir.path(),
+                sid.0,
+                read_execute,
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                true,
+            )
+            .expect("grant");
+            let granted = read_dacl_bytes(dir.path());
+            let lock_path = extra_root_lock_path("fcode-defer-test", dir.path());
+            // Hold the lock the way an active launch does: a shared user
+            // handle. The exclusive probe's DELETE request then fails with
+            // a sharing violation, exactly as between two live commands.
+            let holder = open_root_lock(&lock_path, false).expect("shared handle");
+            assert!(
+                !reconcile_stale_extra_grant(&lock_path, dir.path(), sid.0).expect("reconcile"),
+                "a busy usage lock must defer the strip"
+            );
+            assert_eq!(
+                read_dacl_bytes(dir.path()),
+                granted,
+                "a deferred strip must leave the DACL untouched"
+            );
+            drop(holder);
+            assert!(
+                reconcile_stale_extra_grant(&lock_path, dir.path(), sid.0).expect("reconcile"),
+                "with the lock free the strip must run"
+            );
+            assert_ne!(
+                read_dacl_bytes(dir.path()),
+                granted,
+                "the completed strip must remove the explicit grant"
+            );
+        }
+
+        #[test]
         fn usage_lock_deferrals_name_the_action_the_root_and_the_code() {
             // The deferral lines are the only surviving evidence when a
             // grant outlives the commands that asked for it, so each must
