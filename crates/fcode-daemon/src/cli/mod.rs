@@ -595,53 +595,6 @@ const KNOWN_COMMANDS: &[&str] = &[
 /// goal. Only a leading `--help` or `-h` answers with help for these rows.
 const FREE_TEXT_GROUPS: &[&str] = &["run", "swarm"];
 
-/// Options that consume the following argument as their value in at least
-/// one group parser (`--command`, `--layer`, `--cwd`, ...). The help
-/// preflight skips their values, so a `--help` sitting in a value position
-/// stays data: `fcode mcp add srv --command --help` registers the command
-/// `--help` instead of printing help.
-const VALUE_TAKING_OPTIONS: &[&str] = &[
-    "--api-key",
-    "--api-key-env",
-    "--base-url",
-    "--body",
-    "--command",
-    "--critic-model",
-    "--cwd",
-    "--daemon",
-    "--id",
-    "--key",
-    "--key-env",
-    "--label",
-    "--layer",
-    "--manifest",
-    "--max-steps",
-    "--model",
-    "--models",
-    "--notes",
-    "--output",
-    "--output-format",
-    "--parallel",
-    "--pin",
-    "--plan-model",
-    "--preset",
-    "--project",
-    "--protocol",
-    "--resume",
-    "--runtime-mode",
-    "--scope",
-    "--session",
-    "--sha256",
-    "--state",
-    "--template",
-    "--tick",
-    "--title",
-    "--version",
-    "--wire",
-    "--worker-model",
-    "-o",
-];
-
 /// Index from which a group forwards its arguments verbatim to another
 /// program, so their `--help` belongs to that program and not to fcode.
 /// `mcp serve`/`--preset`/`--list-presets` hand everything to fcode-mcp from
@@ -660,8 +613,13 @@ fn forwarded_args_start(command: &str, args: &[String]) -> Option<usize> {
 /// Whether the arguments ask for help: `--help` or `-h` at any position of
 /// the group's own arguments, or the bare word `help` as the first argument
 /// (never for free-text groups). Scanning stops at a `--` separator and at
-/// arguments forwarded to another program ([`forwarded_args_start`]), and it
-/// skips the value of a value-taking option ([`VALUE_TAKING_OPTIONS`]).
+/// arguments forwarded to another program ([`forwarded_args_start`]), so a
+/// `--help` behind `--`, or one the target program owns, stays data.
+/// Anywhere else a help flag is a help request, even in an option-value
+/// position: this preflight cannot consult the group's own parser, and a
+/// table of value-taking options drifts from it (`workspaces add . --pin`
+/// treats `--pin` as a boolean, so it was already wrong). Whoever needs the
+/// literal text writes it after `--` or it belongs to a forwarded command.
 /// Free-text groups only look at the first argument.
 fn args_ask_for_help(command: &str, args: &[String]) -> bool {
     let Some(first) = args.first().map(String::as_str) else {
@@ -674,22 +632,11 @@ fn args_ask_for_help(command: &str, args: &[String]) -> bool {
         return true;
     }
     let limit = forwarded_args_start(command, args).unwrap_or(args.len());
-    let mut index = 0;
-    while index < limit {
-        let arg = args[index].as_str();
-        if arg == "--" {
-            break;
-        }
-        if matches!(arg, "--help" | "-h") {
-            return true;
-        }
-        if VALUE_TAKING_OPTIONS.contains(&arg) {
-            index += 2;
-        } else {
-            index += 1;
-        }
-    }
-    false
+    args[..limit]
+        .iter()
+        .map(String::as_str)
+        .take_while(|arg| *arg != "--")
+        .any(|arg| matches!(arg, "--help" | "-h"))
 }
 
 /// Answer a command's help request centrally: when the arguments ask for
@@ -1437,9 +1384,15 @@ mod tests {
             ("mcp", &["serve", "--help"], false),
             ("mcp", &["--list-presets", "--help"], false),
             ("plugins", &["run", "demo", "greet", "--help"], false),
-            // An option value is data, not a flag.
-            ("mcp", &["add", "srv", "--command", "--help"], false),
-            ("notes", &["export", "sess", "--output", "--help"], false),
+            // A help flag answers even behind an option. This preflight
+            // cannot consult the group's own parser, and a table of
+            // value-taking options drifts from it: `workspaces add . --pin`
+            // treats `--pin` as a boolean, so the old table was already
+            // wrong. Whoever needs the literal text writes it after `--`
+            // or it belongs to a forwarded command.
+            ("mcp", &["add", "srv", "--command", "--help"], true),
+            ("notes", &["export", "sess", "--output", "--help"], true),
+            ("workspaces", &["add", ".", "--pin", "--help"], true),
             // A bare help word answers only as the first argument.
             ("providers", &["help"], true),
             ("providers", &["delete", "help"], false),
