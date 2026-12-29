@@ -229,6 +229,9 @@ pub struct UndoBody {
 pub struct EventsQuery {
     /// Return events with seq greater than this.
     pub after_seq: Option<u64>,
+    /// Return the newest events instead of the oldest page after `after_seq`.
+    #[serde(default)]
+    pub tail: Option<bool>,
     /// Page size.
     pub limit: Option<u32>,
 }
@@ -884,10 +887,13 @@ async fn session_events(
     Query(query): Query<EventsQuery>,
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
-    let events = state
-        .engine
-        .events(id, query.after_seq.unwrap_or(0), query.limit.unwrap_or(100))
-        .map_err(|e| api_error(&e))?;
+    let limit = query.limit.unwrap_or(100);
+    let events = if query.tail.unwrap_or(false) {
+        state.engine.recent_events(id, limit)
+    } else {
+        state.engine.events(id, query.after_seq.unwrap_or(0), limit)
+    }
+    .map_err(|e| api_error(&e))?;
     Ok(Json(json!({ "events": events })))
 }
 

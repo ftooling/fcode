@@ -258,7 +258,26 @@ async fn http_health_openapi_and_session_lifecycle() {
         .await
         .expect("events");
     let events = body_json(events).await;
-    assert_eq!(events["events"].as_array().expect("events").len(), 4);
+    let all_events = events["events"].as_array().expect("events");
+    assert_eq!(all_events.len(), 4);
+
+    let tail = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/sessions/{session_id}/events?tail=true&limit=2"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .expect("tail events");
+    assert_eq!(tail.status(), StatusCode::OK);
+    let tail = body_json(tail).await;
+    let tail_events = tail["events"].as_array().expect("tail events");
+    assert_eq!(tail_events.len(), 2);
+    assert_eq!(tail_events[0]["seq"], all_events[2]["seq"]);
+    assert_eq!(tail_events[1]["seq"], all_events[3]["seq"]);
 
     let snapshot = app
         .clone()

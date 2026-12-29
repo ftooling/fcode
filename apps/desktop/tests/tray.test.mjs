@@ -53,6 +53,7 @@ const TRAY_KEYS = [
   "tray.menu.quit",
   "tray.sessions.title",
   "tray.sessions.empty",
+  "tray.sessions.unavailable",
   "tray.status.running",
   "tray.status.awaitingApproval",
   "tray.status.idle",
@@ -110,12 +111,37 @@ test("tray menu exposes up to five dynamic sessions with per-session actions", (
   assert.match(trayRs, /Some\(SessionMenuAction::ContinueTui\(id\)\) => \{[\s\S]*?continue_session_in_tui/);
 });
 
-test("tray refresh is event-driven with no idle timer polling", () => {
-  assert.ok(!trayRs.includes("setInterval"), "tray.rs must not install a polling timer");
+test("Rust tray monitor runs only while the main WebView is absent", () => {
+  assert.ok(!trayRs.includes("setInterval"), "tray.rs must not install a JS polling timer");
   assert.ok(trayRs.includes("pub fn refresh_sessions"));
   assert.ok(trayRs.includes("button: MouseButton::Right"));
   assert.ok(trayRs.includes("button_state: MouseButtonState::Down"));
   assert.ok(trayRs.includes("tray-popover-refresh"));
+  assert.ok(trayRs.includes("start_background_monitor"));
+  assert.ok(trayRs.includes("BackgroundMonitor"));
+  assert.match(trayRs, /get_webview_window\("main"\)\.is_some\(\)/);
+  assert.ok(!trayRs.includes("There is deliberately no background timer"));
+});
+
+test("tray session fetch failures keep the cache and render an unavailable item", () => {
+  assert.ok(trayRs.includes("fn fetch_http_body(base: &str, path: &str)"));
+  assert.ok(trayRs.includes("fn http_body_from_response"));
+  assert.ok(trayRs.includes("fn fetch_tray_sessions() -> Result<Vec<TraySession>, ()>"));
+  assert.ok(trayRs.includes("fn update_session_cache"));
+  assert.ok(trayRs.includes("MENU_SESSIONS_UNAVAILABLE"));
+  assert.ok(trayRs.includes("sessions_unavailable"));
+  assert.ok(trayRs.includes("build_tray_menu(app, &sessions, sessions_unavailable)"));
+});
+
+test("tray popover opens on the clicked icon monitor inside its work area", () => {
+  assert.match(
+    trayRs,
+    /TrayIconEvent::Click \{\s*button: MouseButton::Left,\s*button_state: MouseButtonState::Up,\s*position,/,
+  );
+  assert.ok(trayRs.includes("monitor_from_point"));
+  assert.ok(trayRs.includes("work_area()"));
+  assert.ok(trayRs.includes("monitor_for_click"));
+  assert.ok(trayRs.includes("position_popover_window(app, &window, click_point)"));
 });
 
 test("tray includes EN/TR localization and native background notifications", () => {
@@ -130,7 +156,8 @@ test("tray includes EN/TR localization and native background notifications", () 
 });
 
 test("compact tray quick-popover supports one-click approvals and session actions", () => {
-  assert.ok(trayRs.includes("window-popover"));
+  assert.ok(trayRs.includes('const POPOVER_LABEL: &str = "tray-popover";'));
+  assert.ok(!trayRs.includes("window-popover"));
   assert.ok(trayRs.includes("index.html?popover=1"));
   assert.ok(trayRs.includes("always_on_top(true)"));
   assert.ok(trayRs.includes("skip_taskbar(true)"));
@@ -188,95 +215,116 @@ test("popover styles allow scrolling and prioritize active sessions before trunc
   assert.ok(mainTs.includes("buildPopoverSessions(data.sessions"));
 });
 
-test("popover approval replay pages beyond the snapshot's first event page", async () => {
+test("popover approval replay reads one bounded recent window from the tail endpoint", async () => {
   const popover = loadTsModule("src/lib/tray-popover.ts");
-  const firstPage = Array.from({ length: 100 }, (_, index) => ({
-    seq: index + 1,
-    kind: { type: "user_message", data: { text: "older" } },
-  }));
+  const popoverSource = read("src/lib/tray-popover.ts");
+  assert.equal(popover.POPOVER_RECENT_EVENT_LIMIT, 200);
+  assert.ok(!popoverSource.includes("while (cursor < targetSeq)"));
+  assert.ok(!popoverSource.includes("fetchPage"));
+
   const calls = [];
   const pending = await popover.loadPendingApproval({
-    initialEvents: firstPage,
-    lastSeq: 102,
     fallbackSummary: "tool call",
-    fetchPage: async (afterSeq, limit) => {
-      calls.push([afterSeq, limit]);
+    fetchRecent: async (limit) => {
+      calls.push(limit);
       return [
         {
-          seq: 101,
+          seq: 59999,
           kind: {
             type: "approval_requested",
             data: { approval_id: "approval-101", summary: "run command" },
           },
         },
-        { seq: 102, kind: { type: "assistant_message", data: {} } },
+        { seq: 60000, kind: { type: "assistant_message", data: {} } },
       ];
     },
   });
-  assert.deepEqual(calls, [[100, 200]]);
+  assert.deepEqual(calls, [200]);
   assert.deepEqual(pending, { approvalId: "approval-101", summary: "run command" });
 
   const resolved = await popover.loadPendingApproval({
-    initialEvents: [
+    fallbackSummary: "tool call",
+    fetchRecent: async () => [
       {
-        seq: 1,
+        seq: 59999,
         kind: { type: "approval_requested", data: { approval_id: "approval-1", summary: "old" } },
       },
+      { seq: 60000, kind: { type: "approval_resolved", data: { approval_id: "approval-1" } } },
     ],
-    lastSeq: 250,
-    fallbackSummary: "tool call",
-    fetchPage: async (afterSeq) => {
-      if (afterSeq === 1) {
-        return [{ seq: 150, kind: { type: "approval_resolved", data: { approval_id: "approval-1" } } }];
-      }
-      return [{ seq: 250, kind: { type: "assistant_message", data: {} } }];
-    },
   });
   assert.equal(resolved, null);
+
+  const outsideWindow = await popover.loadPendingApproval({
+    fallbackSummary: "tool call",
+    fetchRecent: async () => [
+      { seq: 60000, kind: { type: "assistant_message", data: {} } },
+    ],
+  });
+  assert.equal(outsideWindow, null);
+
   assert.ok(mainTs.includes("loadPendingApproval("));
-  assert.ok(mainTs.includes("/events?after_seq="));
+  assert.ok(mainTs.includes("/events?tail=true&limit="));
+  assert.ok(!mainTs.includes("/events?after_seq="));
+  assert.ok(!mainTs.includes("apiGet<TraySnapshot>"));
 });
 
-test("popover approval replay reads the summary from every snapshot envelope", async () => {
+test("popover approval replay preserves pending and resolved tail semantics", async () => {
   const popover = loadTsModule("src/lib/tray-popover.ts");
-  const approvalEvent = {
-    seq: 101,
-    kind: {
-      type: "approval_requested",
-      data: { approval_id: "approval-101", summary: "run command" },
-    },
-  };
-  const fetchPage = async () => [approvalEvent];
-
-  const daemon = await popover.loadPendingApproval({
-    snapshot: {
-      summary: { last_seq: 101 },
-      events: [{ seq: 1, kind: { type: "user_message", data: {} } }],
-    },
-    fetchPage,
+  const firstApproval = await popover.loadPendingApproval({
     fallbackSummary: "tool call",
+    events: [
+      {
+        seq: 101,
+        kind: {
+          type: "approval_requested",
+          data: { approval_id: "approval-101", summary: "run command" },
+        },
+      },
+    ],
   });
-  assert.deepEqual(daemon, { approvalId: "approval-101", summary: "run command" });
+  assert.deepEqual(firstApproval, { approvalId: "approval-101", summary: "run command" });
 
-  const wrapped = await popover.loadPendingApproval({
+  const secondApproval = await popover.loadPendingApproval({
+    fallbackSummary: "tool call",
+    events: [
+      {
+        seq: 101,
+        kind: { type: "approval_requested", data: { approval_id: "approval-101", summary: "one" } },
+      },
+      { seq: 102, kind: { type: "approval_resolved", data: { approval_id: "approval-101" } } },
+      {
+        seq: 103,
+        kind: { type: "approval_requested", data: { approval_id: "approval-103", summary: "two" } },
+      },
+    ],
+  });
+  assert.deepEqual(secondApproval, { approvalId: "approval-103", summary: "two" });
+
+  const unrelatedResolution = await popover.loadPendingApproval({
+    fallbackSummary: "tool call",
+    events: [
+      {
+        seq: 101,
+        kind: { type: "approval_requested", data: { approval_id: "approval-101", summary: "one" } },
+      },
+      { seq: 102, kind: { type: "approval_resolved", data: { approval_id: "approval-other" } } },
+    ],
+  });
+  assert.deepEqual(unrelatedResolution, { approvalId: "approval-101", summary: "one" });
+
+  const wrappedSnapshot = await popover.loadPendingApproval({
+    fallbackSummary: "tool call",
     snapshot: {
       session: { summary: { last_seq: 101 } },
-      events: [{ seq: 1, kind: { type: "user_message", data: {} } }],
+      events: [
+        {
+          seq: 101,
+          kind: { type: "approval_requested", data: { approval_id: "approval-101", summary: "wrapped" } },
+        },
+      ],
     },
-    fetchPage,
-    fallbackSummary: "tool call",
   });
-  assert.deepEqual(wrapped, { approvalId: "approval-101", summary: "run command" });
-
-  const summaryOnly = await popover.loadPendingApproval({
-    snapshot: {
-      session: { last_seq: 101 },
-      events: [{ seq: 1, kind: { type: "user_message", data: {} } }],
-    },
-    fetchPage,
-    fallbackSummary: "tool call",
-  });
-  assert.deepEqual(summaryOnly, { approvalId: "approval-101", summary: "run command" });
+  assert.deepEqual(wrappedSnapshot, { approvalId: "approval-101", summary: "wrapped" });
 });
 
 test("hidden idle ticks observe completion before skipping API polling", () => {
@@ -440,7 +488,7 @@ test("startup applies the pending tray session once, ahead of the restored sessi
   );
 });
 
-test("deciding an approval disables every sibling control before the refresh", () => {
+test("deciding an approval disables every sibling control before the POST and restores on failure", () => {
   const popover = loadTsModule("src/lib/tray-popover.ts");
   const buttons = [{ disabled: false }, { disabled: false }, { disabled: false }];
   const container = {
@@ -451,5 +499,36 @@ test("deciding an approval disables every sibling control before the refresh", (
   };
   popover.markApprovalDecided(container);
   assert.ok(buttons.every((button) => button.disabled));
-  assert.ok(mainTs.includes("markApprovalDecided(container)"));
+
+  const handlerStart = mainTs.indexOf('button.addEventListener("click", async () => {');
+  const handlerEnd = mainTs.indexOf("container.append(label, row);", handlerStart);
+  assert.ok(handlerStart >= 0 && handlerEnd > handlerStart);
+  const handler = mainTs.slice(handlerStart, handlerEnd);
+  const markIndex = handler.indexOf("markApprovalDecided(container)");
+  const postIndex = handler.indexOf("await apiPost");
+  assert.ok(markIndex >= 0, "click handler must call markApprovalDecided(container)");
+  assert.ok(postIndex > markIndex, "all approval buttons must be disabled before apiPost");
+  assert.match(
+    handler.slice(handler.indexOf("catch (error)")),
+    /querySelectorAll\("button"\)[\s\S]*?\.disabled = false/,
+  );
+});
+
+test("popover window has its own isolated capability and context-menu lockdown", () => {
+  const defaultCapability = JSON.parse(read("src-tauri/capabilities/default.json"));
+  const popoverCapability = JSON.parse(read("src-tauri/capabilities/popover.json"));
+  assert.deepEqual(popoverCapability.windows, ["tray-popover"]);
+  assert.equal(popoverCapability.local, true);
+  assert.deepEqual(popoverCapability.permissions, ["core:event:allow-listen"]);
+  assert.ok(!defaultCapability.windows.includes("tray-popover"));
+  assert.ok(
+    !defaultCapability.windows.some((pattern) => {
+      if (pattern === "tray-popover") return true;
+      if (!pattern.endsWith("*")) return false;
+      return "tray-popover".startsWith(pattern.slice(0, -1));
+    }),
+  );
+
+  const popoverBoot = mainTs.slice(mainTs.indexOf("async function bootPopover"));
+  assert.ok(popoverBoot.indexOf("installWebViewContextMenuLockdown();") >= 0);
 });

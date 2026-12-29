@@ -1223,6 +1223,7 @@
   "tray.menu.quit": "fcode'dan Çık",
   "tray.sessions.title": "Etkin oturumlar",
   "tray.sessions.empty": "Etkin veya son oturum yok",
+  "tray.sessions.unavailable": "Oturumlar kullanılamıyor (servis çevrimdışı)",
   "tray.status.running": "● Çalışıyor",
   "tray.status.awaitingApproval": "◆ Onay Bekliyor",
   "tray.status.idle": "○ Boşta",

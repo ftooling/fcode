@@ -325,7 +325,7 @@ Shell: run_command requires a bare allowlisted program name; absolute paths and
 workspace binaries are rejected; interpreters and network fetchers are denied by
 default; FCODE_SHELL_ALLOWLIST extends explicitly; destructive patterns and a
 180-second timeout apply; on Linux a Landlock sandbox restricts writes to the
-workspace and read-only system roots (without socket filtering); on macOS
+workspace and read-only system roots and refuses TCP bind/connect when network access is denied (UDP and other socket families are not covered); on macOS
 Seatbelt SBPL via /usr/bin/sandbox-exec confines writes and denies credential
 paths; on Windows a per-workspace AppContainer profile plus a kill-on-close Job
 Object confines the child; missing helpers fail closed and FCODE_DENY_SHELL disables shell.

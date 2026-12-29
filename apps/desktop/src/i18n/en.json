@@ -1223,6 +1223,7 @@
   "tray.menu.quit": "Quit fcode",
   "tray.sessions.title": "Active sessions",
   "tray.sessions.empty": "No active or recent sessions",
+  "tray.sessions.unavailable": "Sessions unavailable (daemon offline)",
   "tray.status.running": "● Running",
   "tray.status.awaitingApproval": "◆ Awaiting Approval",
   "tray.status.idle": "○ Idle",

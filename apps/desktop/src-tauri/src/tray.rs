@@ -7,10 +7,12 @@
 //! bar, Linux StatusNotifierItem/AppIndicator) and degrades gracefully on
 //! headless or Wayland sessions without a tray watcher.
 //!
-//! The session list is refreshed only on explicit/event-driven triggers
-//! (startup, tray menu open, popover open, and daemon state transitions from
-//! the frontend). There is deliberately no background timer or idle polling.
+//! While the main WebView window exists, the renderer drives session refreshes
+//! and background notifications. When Lightweight tray mode has destroyed that
+//! window, a Rust background monitor refreshes tray statuses and emits turn or
+//! approval notifications without the UI.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,13 +32,16 @@ const MENU_LIGHTWEIGHT: &str = "tray_lightweight";
 const MENU_TUI: &str = "tray_tui";
 const MENU_QUIT: &str = "tray_quit";
 const MENU_SESSIONS_EMPTY: &str = "tray_sessions_empty";
+const MENU_SESSIONS_UNAVAILABLE: &str = "tray_sessions_unavailable";
 const SESSION_OPEN_PREFIX: &str = "tray_session_open:";
 const SESSION_TUI_PREFIX: &str = "tray_session_tui:";
 
-const POPOVER_LABEL: &str = "window-popover";
+const POPOVER_LABEL: &str = "tray-popover";
 const POPOVER_WIDTH: f64 = 380.0;
 const POPOVER_HEIGHT: f64 = 460.0;
 const MAX_TRAY_SESSIONS: usize = 5;
+const TRAY_MONITOR_INTERVAL: Duration = Duration::from_secs(3);
+const TRAY_MONITOR_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[cfg(any(windows, test))]
 const WINDOWS_TOAST_SCRIPT: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
@@ -55,11 +60,14 @@ static LIGHTWEIGHT_MODE: AtomicBool = AtomicBool::new(true);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LOCALE_TR: AtomicBool = AtomicBool::new(false);
 static SESSIONS: Mutex<Vec<TraySession>> = Mutex::new(Vec::new());
+static SESSIONS_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 static MAIN_WINDOW_LOCK: Mutex<()> = Mutex::new(());
 static PENDING_SESSION: Mutex<Option<(String, String)>> = Mutex::new(None);
 static POPOVER_TOGGLE_LOCK: Mutex<()> = Mutex::new(());
 static POPOVER_WINDOW_LOCK: Mutex<()> = Mutex::new(());
 static SESSION_REFRESH_LOCK: Mutex<()> = Mutex::new(());
+static RENDERED_MENU: Mutex<Option<TrayMenuState>> = Mutex::new(None);
+static MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrayLocale {
@@ -97,6 +105,7 @@ struct TrayStrings {
     menu_quit: &'static str,
     sessions_title: &'static str,
     sessions_empty: &'static str,
+    sessions_unavailable: &'static str,
     status_running: &'static str,
     status_awaiting_approval: &'static str,
     status_idle: &'static str,
@@ -119,6 +128,7 @@ const STRINGS_EN: TrayStrings = TrayStrings {
     menu_quit: "Quit fcode",
     sessions_title: "Active sessions",
     sessions_empty: "No active or recent sessions",
+    sessions_unavailable: "Sessions unavailable (daemon offline)",
     status_running: "● Running",
     status_awaiting_approval: "◆ Awaiting Approval",
     status_idle: "○ Idle",
@@ -141,6 +151,7 @@ const STRINGS_TR: TrayStrings = TrayStrings {
     menu_quit: "fcode'dan Çık",
     sessions_title: "Etkin oturumlar",
     sessions_empty: "Etkin veya son oturum yok",
+    sessions_unavailable: "Oturumlar kullanılamıyor (servis çevrimdışı)",
     status_running: "● Çalışıyor",
     status_awaiting_approval: "◆ Onay Bekliyor",
     status_idle: "○ Boşta",
@@ -371,13 +382,12 @@ fn hide_main_window(app: &AppHandle) {
     }
 }
 
-fn parse_sessions(body: &str) -> Vec<TraySession> {
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
-        return Vec::new();
-    };
-    let Some(entries) = parsed.get("sessions").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
+fn parse_sessions(body: &str) -> Result<Vec<TraySession>, ()> {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).map_err(|_| ())?;
+    let entries = parsed
+        .get("sessions")
+        .and_then(|v| v.as_array())
+        .ok_or(())?;
     let mut sessions: Vec<TraySession> = entries
         .iter()
         .filter_map(|entry| {
@@ -405,11 +415,14 @@ fn parse_sessions(body: &str) -> Vec<TraySession> {
     // Stable sort keeps daemon recency order inside each status bucket.
     sessions.sort_by_key(|session| session.status.priority());
     sessions.truncate(MAX_TRAY_SESSIONS);
-    sessions
+    Ok(sessions)
 }
 
 fn parse_latest_session_id(body: &str) -> Option<String> {
-    parse_sessions(body).into_iter().next().map(|session| session.id)
+    parse_sessions(body)
+        .ok()
+        .and_then(|sessions| sessions.into_iter().next())
+        .map(|session| session.id)
 }
 
 fn build_tui_args_with_resume(mut base_args: Vec<String>, session_id: Option<&str>) -> Vec<String> {
@@ -420,9 +433,23 @@ fn build_tui_args_with_resume(mut base_args: Vec<String>, session_id: Option<&st
     base_args
 }
 
-fn fetch_daemon_body(path: &str) -> Option<String> {
-    let base = crate::daemon_url();
-    let url = reqwest::Url::parse(&base).ok()?;
+fn http_body_from_response(response: &str) -> Option<String> {
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    let status_line = head.lines().next()?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    let status = parts.next()?.parse::<u16>().ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    Some(body.to_string())
+}
+
+fn fetch_http_body(base: &str, path: &str) -> Option<String> {
+    let url = reqwest::Url::parse(base).ok()?;
     let host = url.host_str()?.trim_matches(['[', ']']).to_string();
     let port = url.port_or_known_default()?;
     let timeout = Duration::from_millis(800);
@@ -444,8 +471,11 @@ fn fetch_daemon_body(path: &str) -> Option<String> {
     let mut buf = Vec::new();
     stream.take(256 * 1024).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
-    let (_, body) = text.split_once("\r\n\r\n")?;
-    Some(body.to_string())
+    http_body_from_response(&text)
+}
+
+fn fetch_daemon_body(path: &str) -> Option<String> {
+    fetch_http_body(&crate::daemon_url(), path)
 }
 
 fn fetch_latest_session_id() -> Option<String> {
@@ -453,10 +483,19 @@ fn fetch_latest_session_id() -> Option<String> {
         .and_then(|body| parse_latest_session_id(&body))
 }
 
-fn fetch_tray_sessions() -> Vec<TraySession> {
-    fetch_daemon_body("/api/v1/sessions")
-        .map(|body| parse_sessions(&body))
-        .unwrap_or_default()
+fn fetch_tray_sessions() -> Result<Vec<TraySession>, ()> {
+    let body = fetch_daemon_body("/api/v1/sessions").ok_or(())?;
+    parse_sessions(&body)
+}
+
+fn update_session_cache(
+    cached: Vec<TraySession>,
+    result: Result<Vec<TraySession>, ()>,
+) -> (Vec<TraySession>, bool) {
+    match result {
+        Ok(sessions) => (sessions, false),
+        Err(()) => (cached, true),
+    }
 }
 
 fn resolve_tui_command() -> (std::path::PathBuf, Vec<String>) {
@@ -619,6 +658,7 @@ fn session_menu_label(session: &TraySession, strings: TrayStrings) -> String {
 fn build_tray_menu(
     app: &AppHandle,
     sessions: &[TraySession],
+    sessions_unavailable: bool,
 ) -> Result<Menu<tauri::Wry>, Box<dyn std::error::Error>> {
     let strings = tray_strings(TrayLocale::current());
     let menu = Menu::new(app)?;
@@ -636,15 +676,27 @@ fn build_tray_menu(
     let tui = MenuItem::with_id(app, MENU_TUI, strings.menu_tui_latest, true, None::<&str>)?;
     let sep_sessions = PredefinedMenuItem::separator(app)?;
     let sessions_menu = Submenu::new(app, strings.sessions_title, true)?;
-    if sessions.is_empty() {
-        let empty = MenuItem::with_id(
+    if sessions_unavailable {
+        let unavailable = MenuItem::with_id(
             app,
-            MENU_SESSIONS_EMPTY,
-            strings.sessions_empty,
+            MENU_SESSIONS_UNAVAILABLE,
+            strings.sessions_unavailable,
             false,
             None::<&str>,
         )?;
-        sessions_menu.append(&empty)?;
+        sessions_menu.append(&unavailable)?;
+    }
+    if sessions.is_empty() {
+        if !sessions_unavailable {
+            let empty = MenuItem::with_id(
+                app,
+                MENU_SESSIONS_EMPTY,
+                strings.sessions_empty,
+                false,
+                None::<&str>,
+            )?;
+            sessions_menu.append(&empty)?;
+        }
     } else {
         for session in sessions {
             let session_sub =
@@ -683,12 +735,80 @@ fn build_tray_menu(
     Ok(menu)
 }
 
-fn cache_sessions(sessions: Vec<TraySession>) -> Vec<TraySession> {
+fn cache_sessions(
+    result: Result<Vec<TraySession>, ()>,
+) -> (Vec<TraySession>, bool) {
     let mut guard = SESSIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cached = guard.clone();
+    let (sessions, unavailable) = update_session_cache(cached, result);
     *guard = sessions.clone();
-    sessions
+    SESSIONS_UNAVAILABLE.store(unavailable, Ordering::SeqCst);
+    drop(guard);
+    (sessions, unavailable)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrayMenuState {
+    sessions: Vec<TraySession>,
+    unavailable: bool,
+    locale: TrayLocale,
+}
+
+fn changed_menu_state(
+    rendered: Option<&TrayMenuState>,
+    sessions: &[TraySession],
+    unavailable: bool,
+    locale: TrayLocale,
+) -> Option<TrayMenuState> {
+    let next = TrayMenuState {
+        sessions: sessions.to_vec(),
+        unavailable,
+        locale,
+    };
+    if rendered == Some(&next) {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+fn apply_menu_if_changed(
+    app: &AppHandle,
+    sessions: &[TraySession],
+    unavailable: bool,
+    force: bool,
+) {
+    let mut rendered = RENDERED_MENU
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let next = if force {
+        Some(TrayMenuState {
+            sessions: sessions.to_vec(),
+            unavailable,
+            locale: TrayLocale::current(),
+        })
+    } else {
+        changed_menu_state(
+            rendered.as_ref(),
+            sessions,
+            unavailable,
+            TrayLocale::current(),
+        )
+    };
+    let Some(next) = next else {
+        return;
+    };
+    let Ok(menu) = build_tray_menu(app, sessions, unavailable) else {
+        return;
+    };
+    let Some(tray) = app.tray_by_id("fcode-tray") else {
+        return;
+    };
+    if tray.set_menu(Some(menu)).is_ok() {
+        *rendered = Some(next);
+    }
 }
 
 fn rebuild_menu_from_cache(app: &AppHandle) {
@@ -696,11 +816,22 @@ fn rebuild_menu_from_cache(app: &AppHandle) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    let Ok(menu) = build_tray_menu(app, &sessions) else {
-        return;
-    };
-    if let Some(tray) = app.tray_by_id("fcode-tray") {
-        let _ = tray.set_menu(Some(menu));
+    let unavailable = SESSIONS_UNAVAILABLE.load(Ordering::SeqCst);
+    apply_menu_if_changed(app, &sessions, unavailable, true);
+}
+
+fn refresh_sessions_capture(app: &AppHandle) -> Option<Vec<TraySession>> {
+    let _guard = SESSION_REFRESH_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let result = fetch_tray_sessions();
+    let succeeded = result.is_ok();
+    let (sessions, sessions_unavailable) = cache_sessions(result);
+    apply_menu_if_changed(app, &sessions, sessions_unavailable, false);
+    if succeeded {
+        Some(sessions)
+    } else {
+        None
     }
 }
 
@@ -711,16 +842,7 @@ pub fn refresh_sessions(app: &AppHandle) {
     if !TRAY_ACTIVE.load(Ordering::SeqCst) {
         return;
     }
-    let _guard = SESSION_REFRESH_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let sessions = cache_sessions(fetch_tray_sessions());
-    let Ok(menu) = build_tray_menu(app, &sessions) else {
-        return;
-    };
-    if let Some(tray) = app.tray_by_id("fcode-tray") {
-        let _ = tray.set_menu(Some(menu));
-    }
+    let _ = refresh_sessions_capture(app);
 }
 
 /// Queue an event-driven tray refresh without blocking the caller.
@@ -742,6 +864,103 @@ pub async fn refresh_sessions_off_thread(app: &AppHandle) -> Result<(), String> 
     .await
 }
 
+#[derive(Default)]
+struct BackgroundMonitor {
+    initialized: bool,
+    statuses: HashMap<String, TraySessionStatus>,
+}
+
+impl BackgroundMonitor {
+    fn adopt_statuses(&mut self, sessions: &[TraySession]) {
+        self.initialized = true;
+        self.statuses = sessions
+            .iter()
+            .map(|session| (session.id.clone(), session.status))
+            .collect();
+    }
+
+    fn observe(&mut self, sessions: &[TraySession]) -> Vec<(BackgroundNotice, TraySession)> {
+        let mut notices = Vec::new();
+        if !self.initialized {
+            for session in sessions {
+                if session.status == TraySessionStatus::AwaitingApproval {
+                    notices.push((BackgroundNotice::ApprovalRequired, session.clone()));
+                }
+            }
+            self.initialized = true;
+        } else {
+            for session in sessions {
+                let previous = self.statuses.get(&session.id).copied();
+                match session.status {
+                    TraySessionStatus::Idle if previous == Some(TraySessionStatus::Running) => {
+                        notices.push((BackgroundNotice::TurnFinished, session.clone()));
+                    }
+                    TraySessionStatus::AwaitingApproval
+                        if previous != Some(TraySessionStatus::AwaitingApproval) =>
+                    {
+                        notices.push((BackgroundNotice::ApprovalRequired, session.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.statuses = sessions
+            .iter()
+            .map(|session| (session.id.clone(), session.status))
+            .collect();
+        notices
+    }
+}
+
+fn start_background_monitor(app: &AppHandle) {
+    if MONITOR_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    if std::thread::Builder::new()
+        .name("fcode-tray-monitor".to_string())
+        .spawn(move || {
+            let mut monitor = BackgroundMonitor::default();
+            let mut interval = TRAY_MONITOR_INTERVAL;
+            loop {
+                std::thread::sleep(interval);
+                if QUIT_REQUESTED.load(Ordering::SeqCst) {
+                    break;
+                }
+                if app.get_webview_window("main").is_some() {
+                    let cached = SESSIONS
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    monitor.adopt_statuses(&cached);
+                    interval = TRAY_MONITOR_INTERVAL;
+                    continue;
+                }
+                let Some(sessions) = refresh_sessions_capture(&app) else {
+                    interval = (interval * 2).min(TRAY_MONITOR_MAX_BACKOFF);
+                    continue;
+                };
+                interval = TRAY_MONITOR_INTERVAL;
+                for (notice, session) in monitor.observe(&sessions) {
+                    let kind = match notice {
+                        BackgroundNotice::TurnFinished => "turn_finished",
+                        BackgroundNotice::ApprovalRequired => "approval_required",
+                    };
+                    let _ = notify_background(
+                        &app,
+                        kind,
+                        Some(&session.id),
+                        Some(&session.title),
+                    );
+                }
+            }
+        })
+        .is_err()
+    {
+        MONITOR_STARTED.store(false, Ordering::SeqCst);
+    }
+}
+
 fn popover_position(
     monitor_origin: (i32, i32),
     monitor_size: (u32, u32),
@@ -759,10 +978,38 @@ fn popover_position(
     )
 }
 
-fn position_popover_window(window: &tauri::WebviewWindow) {
-    if let Ok(Some(monitor)) = window.primary_monitor() {
-        let origin = monitor.position();
-        let size = monitor.size();
+fn monitor_for_click<P, F, G>(
+    click_point: Option<(f64, f64)>,
+    find_at: F,
+    primary: G,
+) -> Option<P>
+where
+    F: FnOnce(f64, f64) -> Option<P>,
+    G: FnOnce() -> Option<P>,
+{
+    if let Some((x, y)) = click_point {
+        if let Some(monitor) = find_at(x, y) {
+            return Some(monitor);
+        }
+    }
+    primary()
+}
+
+fn position_popover_window(
+    app: &AppHandle,
+    window: &tauri::WebviewWindow,
+    click_point: Option<(f64, f64)>,
+) {
+    let monitor = monitor_for_click(
+        click_point,
+        |x, y| app.monitor_from_point(x, y).ok().flatten(),
+        || app.primary_monitor().ok().flatten(),
+    )
+    .or_else(|| window.primary_monitor().ok().flatten());
+    if let Some(monitor) = monitor {
+        let area = monitor.work_area();
+        let origin = area.position;
+        let size = area.size;
         let (x, y) = popover_position(
             (origin.x, origin.y),
             (size.width, size.height),
@@ -808,12 +1055,15 @@ fn ensure_popover_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     Some(window)
 }
 
-fn toggle_popover(app: &AppHandle) {
+fn toggle_popover(app: &AppHandle, click_point: Option<(f64, f64)>) {
     let app = app.clone();
-    spawn_tray_task(move || toggle_popover_blocking(&app));
+    spawn_tray_task(move || toggle_popover_blocking(&app, click_point));
 }
 
-fn toggle_popover_blocking(app: &AppHandle) -> Result<(), String> {
+fn toggle_popover_blocking(
+    app: &AppHandle,
+    click_point: Option<(f64, f64)>,
+) -> Result<(), String> {
     let _guard = POPOVER_TOGGLE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -824,7 +1074,7 @@ fn toggle_popover_blocking(app: &AppHandle) -> Result<(), String> {
         let _ = window.hide();
         return Ok(());
     }
-    position_popover_window(&window);
+    position_popover_window(app, &window, click_point);
     let _ = window.show();
     let _ = window.set_focus();
     let _ = app.emit("tray-popover-refresh", ());
@@ -1035,7 +1285,8 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    let menu = build_tray_menu(app, &sessions)?;
+    let sessions_unavailable = SESSIONS_UNAVAILABLE.load(Ordering::SeqCst);
+    let menu = build_tray_menu(app, &sessions, sessions_unavailable)?;
 
     let mut builder = TrayIconBuilder::with_id("fcode-tray")
         .menu(&menu)
@@ -1046,7 +1297,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 let app = app.clone();
                 spawn_tray_task(move || restore_main_window_blocking(&app));
             }
-            MENU_POPOVER => toggle_popover(app),
+            MENU_POPOVER => toggle_popover(app, None),
             MENU_HIDE => hide_main_window(app),
             MENU_LIGHTWEIGHT => {
                 let next = !LIGHTWEIGHT_MODE.load(Ordering::SeqCst);
@@ -1075,8 +1326,9 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                position,
                 ..
-            } => toggle_popover(tray.app_handle()),
+            } => toggle_popover(tray.app_handle(), Some((position.x, position.y))),
             TrayIconEvent::Click {
                 button: MouseButton::Right,
                 button_state: MouseButtonState::Down,
@@ -1098,7 +1350,16 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     match builder.build(app) {
         Ok(_) => {
             TRAY_ACTIVE.store(true, Ordering::SeqCst);
+            *RENDERED_MENU
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(TrayMenuState {
+                    sessions,
+                    unavailable: sessions_unavailable,
+                    locale: TrayLocale::current(),
+                });
             refresh_sessions_in_background(app);
+            start_background_monitor(app);
         }
         Err(error) => {
             TRAY_ACTIVE.store(false, Ordering::SeqCst);
@@ -1171,7 +1432,7 @@ mod tests {
             {"id":"ask-7","title":"Approval","status":"awaiting_approval"},
             {"id":"bad","title":"No Status"}
         ]}"#;
-        let sessions = parse_sessions(body);
+        let sessions = parse_sessions(body).expect("sessions");
         assert_eq!(sessions.len(), 5);
         assert_eq!(sessions[0].id, "ask-7");
         assert_eq!(sessions[0].status, TraySessionStatus::AwaitingApproval);
@@ -1180,6 +1441,177 @@ mod tests {
         assert!(sessions[2..]
             .iter()
             .all(|session| session.status == TraySessionStatus::Idle));
+    }
+
+    #[test]
+    fn parse_sessions_separates_fetch_errors_from_an_empty_list() {
+        assert_eq!(
+            parse_sessions(r#"{"sessions":[]}"#),
+            Ok(Vec::<TraySession>::new())
+        );
+        assert!(parse_sessions("not json").is_err());
+        assert!(parse_sessions("{}").is_err());
+        assert!(parse_sessions(r#"{"sessions":"nope"}"#).is_err());
+    }
+
+    #[test]
+    fn http_body_from_response_rejects_non_success_status_lines() {
+        assert_eq!(
+            http_body_from_response("HTTP/1.0 200 OK\r\n\r\n{\"sessions\":[]}"),
+            Some("{\"sessions\":[]}".to_string())
+        );
+        assert_eq!(
+            http_body_from_response("HTTP/1.0 204 No Content\r\n\r\n"),
+            Some(String::new())
+        );
+        assert_eq!(
+            http_body_from_response("HTTP/1.0 404 Not Found\r\n\r\n{\"error\":\"no\"}"),
+            None
+        );
+        assert_eq!(
+            http_body_from_response("HTTP/1.0 500 Internal Server Error\r\n\r\n"),
+            None
+        );
+        assert_eq!(http_body_from_response("garbage\r\n\r\nbody"), None);
+        assert_eq!(http_body_from_response("HTTP/1.0 200 OK"), None);
+    }
+
+    #[test]
+    fn fetch_http_body_checks_the_status_line_on_a_real_socket() {
+        fn serve_once(response: &'static str) -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let ok_base = serve_once(
+            "HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\n{\"sessions\":[]}",
+        );
+        assert_eq!(
+            fetch_http_body(&ok_base, "/api/v1/sessions").as_deref(),
+            Some("{\"sessions\":[]}")
+        );
+        let error_base = serve_once(
+            "HTTP/1.0 503 Service Unavailable\r\nContent-Length: 15\r\n\r\n{\"sessions\":[]}",
+        );
+        assert_eq!(fetch_http_body(&error_base, "/api/v1/sessions"), None);
+    }
+
+    #[test]
+    fn session_cache_keeps_the_last_good_list_when_refresh_fails() {
+        let cached = vec![TraySession {
+            id: "ses-1".to_string(),
+            title: "Fix tray".to_string(),
+            status: TraySessionStatus::Running,
+        }];
+        assert_eq!(
+            update_session_cache(cached.clone(), Err(())),
+            (cached.clone(), true)
+        );
+        assert_eq!(
+            update_session_cache(cached.clone(), Ok(Vec::new())),
+            (Vec::new(), false)
+        );
+        let fresh = vec![TraySession {
+            id: "ses-2".to_string(),
+            title: "New".to_string(),
+            status: TraySessionStatus::Idle,
+        }];
+        assert_eq!(
+            update_session_cache(cached, Ok(fresh.clone())),
+            (fresh, false)
+        );
+    }
+
+    #[test]
+    fn background_monitor_notifies_on_first_awaiting_and_observed_transitions() {
+        fn session(id: &str, title: &str, status: TraySessionStatus) -> TraySession {
+            TraySession {
+                id: id.to_string(),
+                title: title.to_string(),
+                status,
+            }
+        }
+
+        let idle = session("idle", "Idle", TraySessionStatus::Idle);
+        let running = session("run", "Run", TraySessionStatus::Running);
+        let awaiting = session("ask", "Ask", TraySessionStatus::AwaitingApproval);
+        let done = session("run", "Run", TraySessionStatus::Idle);
+
+        let mut monitor = BackgroundMonitor::default();
+        assert!(monitor.observe(&[idle.clone(), running.clone()]).is_empty());
+        let notices = monitor.observe(&[idle.clone(), done.clone(), awaiting.clone()]);
+        assert_eq!(notices.len(), 2);
+        assert!(notices.iter().any(|(notice, session)| {
+            *notice == BackgroundNotice::TurnFinished && session.id == "run"
+        }));
+        assert!(notices.iter().any(|(notice, session)| {
+            *notice == BackgroundNotice::ApprovalRequired && session.id == "ask"
+        }));
+        assert!(monitor.observe(&[idle.clone(), done, awaiting.clone()]).is_empty());
+
+        monitor.adopt_statuses(&[awaiting.clone()]);
+        assert!(monitor.observe(&[awaiting.clone(), idle.clone()]).is_empty());
+
+        let mut fresh = BackgroundMonitor::default();
+        assert_eq!(
+            fresh.observe(&[awaiting.clone(), idle]),
+            vec![(BackgroundNotice::ApprovalRequired, awaiting)]
+        );
+    }
+
+    #[test]
+    fn menu_rebuild_is_skipped_when_sessions_unavailable_and_locale_match() {
+        let session = TraySession {
+            id: "ses-1".to_string(),
+            title: "Fix tray".to_string(),
+            status: TraySessionStatus::Running,
+        };
+        let rendered = TrayMenuState {
+            sessions: vec![session.clone()],
+            unavailable: false,
+            locale: TrayLocale::En,
+        };
+        assert_eq!(
+            changed_menu_state(
+                Some(&rendered),
+                std::slice::from_ref(&session),
+                false,
+                TrayLocale::En,
+            ),
+            None
+        );
+        assert!(changed_menu_state(
+            Some(&rendered),
+            std::slice::from_ref(&session),
+            false,
+            TrayLocale::Tr,
+        )
+        .is_some());
+        assert!(changed_menu_state(
+            Some(&rendered),
+            std::slice::from_ref(&session),
+            true,
+            TrayLocale::En,
+        )
+        .is_some());
+        let mut changed = session.clone();
+        changed.status = TraySessionStatus::Idle;
+        assert!(changed_menu_state(
+            Some(&rendered),
+            std::slice::from_ref(&changed),
+            false,
+            TrayLocale::En,
+        )
+        .is_some());
+        assert!(changed_menu_state(None, &[], false, TrayLocale::En).is_some());
     }
 
     #[test]
@@ -1235,6 +1667,11 @@ mod tests {
                 "tray.sessions.empty",
                 STRINGS_EN.sessions_empty,
                 STRINGS_TR.sessions_empty,
+            ),
+            (
+                "tray.sessions.unavailable",
+                STRINGS_EN.sessions_unavailable,
+                STRINGS_TR.sessions_unavailable,
             ),
             (
                 "tray.status.running",
@@ -1353,10 +1790,14 @@ mod tests {
     }
 
     #[test]
-    fn popover_position_clamps_inside_small_and_offset_monitors() {
-        assert_eq!(popover_position((0, 0), (1920, 1080), 1.0), (1524, 604));
+    fn popover_position_clamps_inside_small_and_offset_work_areas() {
+        assert_eq!(popover_position((0, 0), (1920, 1040), 1.0), (1524, 564));
         assert_eq!(popover_position((1920, 0), (1280, 800), 1.0), (2804, 324));
         assert_eq!(popover_position((0, 0), (320, 240), 1.0), (0, 0));
+        assert_eq!(
+            popover_position((0, 0), (1920, 1040), 1.0),
+            (1524, 1040 - (460 + 16))
+        );
     }
 
     #[test]
@@ -1364,6 +1805,33 @@ mod tests {
         assert_eq!(popover_position((0, 0), (1920, 1080), 1.25), (1425, 485));
         assert_eq!(popover_position((0, 0), (1920, 1080), 1.5), (1326, 366));
         assert_eq!(popover_position((1920, 0), (1280, 800), 2.0), (2408, 0));
+    }
+
+    #[test]
+    fn monitor_for_click_prefers_the_clicked_monitor_and_falls_back_to_primary() {
+        assert_eq!(
+            monitor_for_click(
+                Some((250.0, 400.0)),
+                |x, y| {
+                    assert_eq!((x, y), (250.0, 400.0));
+                    Some("secondary")
+                },
+                || Some("primary"),
+            ),
+            Some("secondary")
+        );
+        assert_eq!(
+            monitor_for_click(Some((9000.0, 9000.0)), |_, _| None, || Some("primary")),
+            Some("primary")
+        );
+        assert_eq!(
+            monitor_for_click(None, |_, _| panic!("no click point"), || Some("primary")),
+            Some("primary")
+        );
+        assert_eq!(
+            monitor_for_click(None, |_, _| panic!("no click point"), || None::<&str>),
+            None
+        );
     }
 
     #[test]

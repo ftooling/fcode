@@ -791,8 +791,12 @@ export function mockDaemon() {
       const eventsMatch = /^\/api\/v1\/sessions\/([^/]+)\/events$/.exec(bare);
       if (eventsMatch) {
         const sid = decodeURIComponent(eventsMatch[1] ?? "");
-        const after = Number(new URLSearchParams(path.split("?")[1] ?? "").get("after_seq") ?? 0);
-        return JSON.stringify({ events: eventsFor(sid).filter((event) => Number(event.seq ?? 0) > after) });
+        const params = new URLSearchParams(path.split("?")[1] ?? "");
+        const after = Number(params.get("after_seq") ?? 0);
+        const limit = Math.max(1, Math.min(500, Number(params.get("limit") ?? 100)));
+        const filtered = eventsFor(sid).filter((event) => Number(event.seq ?? 0) > after);
+        const events = params.get("tail") === "true" ? filtered.slice(-limit) : filtered;
+        return JSON.stringify({ events });
       }
       if (bare === "/api/v1/update/status") {
         let progress = window.__FCODE_MOCK_PROGRESS ?? null;

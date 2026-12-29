@@ -26,7 +26,7 @@ export interface TrayEvent {
 
 export const POPOVER_BODY_STYLE =
   "margin:0;background:#111113;color:#f4f4f5;overflow-y:auto;overflow-x:hidden;";
-export const POPOVER_EVENT_PAGE_SIZE = 200;
+export const POPOVER_RECENT_EVENT_LIMIT = 200;
 const POPOVER_SESSION_LIMIT = 5;
 
 const STATUS_PRIORITY: Record<PopoverSessionStatus, number> = {
@@ -124,48 +124,31 @@ export interface TraySnapshot {
   events?: TrayEvent[];
 }
 
-/// Mirror of `loadSessionSummary`'s envelope resolution in the desktop store.
-function snapshotSummary(snapshot: TraySnapshot | null | undefined): TraySessionSummary | null {
-  if (!snapshot) return null;
-  return snapshot.summary ?? snapshot.session?.summary ?? snapshot.session ?? null;
-}
-
 /**
- * Replay approval events across the snapshot page and later event pages so a
- * pending request near or past the first page is still found or cleared.
+ * Replay approval events from the latest bounded event window so a pending
+ * request near the tail is found or cleared without walking the whole journal.
  */
 export async function loadPendingApproval(options: {
   snapshot?: TraySnapshot | null;
   initialEvents?: TrayEvent[];
-  lastSeq?: number;
-  fetchPage?: (afterSeq: number, limit: number) => Promise<TrayEvent[]>;
+  events?: TrayEvent[];
+  fetchRecent?: (limit: number) => Promise<TrayEvent[]>;
   fallbackSummary: string;
 }): Promise<PendingApproval | null> {
-  const { snapshot = null, fetchPage, fallbackSummary } = options;
-  const initialEvents =
-    options.initialEvents ?? (Array.isArray(snapshot?.events) ? snapshot.events : []);
-  const summary = snapshotSummary(snapshot);
-  const summarySeq = Number(summary?.last_seq ?? Number.NaN);
-  const lastSeq = options.lastSeq ?? (Number.isFinite(summarySeq) ? summarySeq : 0);
+  const { snapshot = null, fetchRecent, fallbackSummary } = options;
   let pending: PendingApproval | null = null;
-  let cursor = 0;
   const apply = (events: TrayEvent[]) => {
     for (const event of events) {
       pending = applyApprovalEvent(pending, event, fallbackSummary);
-      const seq = Number(event.seq ?? 0);
-      if (Number.isFinite(seq) && seq > cursor) cursor = seq;
     }
   };
+  const initialEvents =
+    options.events
+    ?? options.initialEvents
+    ?? (Array.isArray(snapshot?.events) ? snapshot.events : []);
   apply(initialEvents);
-  const targetSeq = Number.isFinite(lastSeq) ? lastSeq : 0;
-  if (fetchPage) {
-    while (cursor < targetSeq) {
-      const page = await fetchPage(cursor, POPOVER_EVENT_PAGE_SIZE);
-      if (!page.length) break;
-      const before = cursor;
-      apply(page);
-      if (cursor <= before) break;
-    }
+  if (fetchRecent) {
+    apply(await fetchRecent(POPOVER_RECENT_EVENT_LIMIT));
   }
   return pending;
 }

@@ -65,10 +65,11 @@ import {
   filterResolvedApproval,
   loadPendingApproval,
   markApprovalDecided,
+  POPOVER_RECENT_EVENT_LIMIT,
   type PendingApproval,
   type PopoverSession,
   type PopoverSessionStatus,
-  type TraySnapshot,
+  type TrayEvent,
 } from "./lib/tray-popover";
 import {
   applyUpdate,
@@ -181,15 +182,11 @@ function popoverButton(label: string, primary: boolean): HTMLButtonElement {
 
 async function fetchPendingApproval(sessionId: string): Promise<PendingApproval | null> {
   try {
-    const snapshot = await apiGet<TraySnapshot>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
     return await loadPendingApproval({
-      snapshot,
       fallbackSummary: t("approval.toolCallFallback"),
-      fetchPage: async (afterSeq, limit) => {
-        const page = await apiGet<{
-          events?: Array<{ seq?: number; kind?: { type?: string; data?: Record<string, unknown> } }>;
-        }>(
-          `/api/v1/sessions/${encodeURIComponent(sessionId)}/events?after_seq=${afterSeq}&limit=${limit}`,
+      fetchRecent: async () => {
+        const page = await apiGet<{ events?: TrayEvent[] }>(
+          `/api/v1/sessions/${encodeURIComponent(sessionId)}/events?tail=true&limit=${POPOVER_RECENT_EVENT_LIMIT}`,
         );
         return page.events ?? [];
       },
@@ -201,6 +198,7 @@ async function fetchPendingApproval(sessionId: string): Promise<PendingApproval 
 
 async function bootPopover(): Promise<void> {
   document.documentElement.classList.add("tray-popover");
+  installWebViewContextMenuLockdown();
   document.body.innerHTML = "";
   document.body.style.cssText = POPOVER_BODY_STYLE;
   const root = document.createElement("main");
@@ -271,19 +269,20 @@ async function bootPopover(): Promise<void> {
     for (const [text, decision, primary] of decisions) {
       const button = popoverButton(text, primary);
       button.addEventListener("click", async () => {
-        button.disabled = true;
+        markApprovalDecided(container);
         try {
           await apiPost(`/api/v1/sessions/${encodeURIComponent(sessionId)}/approvals`, {
             approval_id: pending.approvalId,
             decision,
           });
           resolvedApprovals.add(pending.approvalId);
-          markApprovalDecided(container);
           setFeedback(t("tray.popover.approved"));
           await refresh();
         } catch (error) {
           setFeedback(t("tray.popover.failed", { error: String(error) }));
-          button.disabled = false;
+          for (const control of container.querySelectorAll("button")) {
+            control.disabled = false;
+          }
         }
       });
       row.appendChild(button);
