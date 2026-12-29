@@ -310,16 +310,8 @@ where
 }
 
 /// Resolve the IPC socket path for the current platform.
-///
-/// `FCODE_IPC_SOCKET` overrides the profile default with an explicit socket
-/// or Windows named-pipe path; tests use it to keep their daemon isolated.
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
-    if let Some(socket) = std::env::var_os("FCODE_IPC_SOCKET")
-        && !socket.is_empty()
-    {
-        return PathBuf::from(socket);
-    }
     let profile = fcode_protocol::profile::active_profile();
     #[cfg(unix)]
     {
