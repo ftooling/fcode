@@ -12,7 +12,7 @@
   <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7dd3a8.svg" /></a>
 </p>
 
-fcode is an open source, local-first coding agent written in Rust. Use it in the terminal, as a desktop app, or from your editor; every session stays in a local database on your own machine.
+fcode is an open source, local-first coding agent written in Rust. Use it in the terminal, as a desktop app, or from your editor; your sessions are stored on your own machine by default.
 
 <p align="center">
   <picture>
@@ -65,7 +65,7 @@ fcode run "..."      # single-shot headless run
 - **One session everywhere.** Start in the terminal, go on in the desktop app. Both show the same session.
 - **Edits you can undo.** An edit is refused when the lines changed since fcode read them, and `/undo` brings the old state back.
 - **Commands run in a sandbox.** Landlock on Linux, Seatbelt on macOS, AppContainer on Windows. If the sandbox cannot start on your machine, the command does not run. (Remote WSL and SSH sessions have no sandbox yet.)
-- **Any model you like.** Local ones through Ollama, LM Studio, llama.cpp or vLLM, or one of 330 providers with your own key.
+- **Any model you like.** Local ones through Ollama, LM Studio, llama.cpp or vLLM, or your own key for a provider from the `/connect` list. What fcode cannot talk to yet is marked there.
 - **More than one agent.** `/swarm` makes a plan, lets a critic question it, then splits the work between several agents.
 - **Try without risk.** `fcode run --worktree=try "..."` works in its own copy of your repository. You read the diff before anything is applied.
 - **Extend it.** Skills, plugins and MCP servers. Editors connect through ACP.
