@@ -857,3 +857,87 @@ async fn v1_truncated_wrap_up_tail_lands_under_the_rotated_message() {
         "the tail must complete the wrap-up message, not the earlier step"
     );
 }
+
+/// Streams a fixed delta and then fails, modelling a backend that breaks
+/// mid-stream after text already reached the event queue.
+struct FailAfterStreamExecutor {
+    text: &'static str,
+}
+
+impl PromptExecutor for FailAfterStreamExecutor {
+    fn execute(&self, context: &PromptContext) -> Result<PromptReply, ExecutorError> {
+        if let Some(sink) = &context.events {
+            sink(ExecutorEvent::AssistantDelta {
+                turn_id: "t1".to_string(),
+                text: self.text.to_string(),
+                reasoning: None,
+            });
+        }
+        Err(ExecutorError::Failed("backend exploded".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn v1_delivers_queued_chunks_before_the_failure_response() {
+    // A fast executor can enqueue the delta and fail before the biased select
+    // drains the queue. Returning the error first would leave the client with
+    // nothing while the engine journals the partial: it must receive the
+    // streamed text, then the failure.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let executor = Arc::new(FailAfterStreamExecutor { text: "Par" });
+    let (client_transport, server_transport) = Channel::duplex();
+    let server = tokio::spawn(async move {
+        fcode_acp::v1::serve_with_transport(server_transport, executor).await
+    });
+    let updates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let updates_handler = Arc::clone(&updates);
+    Client
+        .v1()
+        .name("fail-drain-test")
+        .on_receive_notification(
+            async move |notification: agent_client_protocol::v1::schema::SessionNotification,
+                        _cx| {
+                updates_handler
+                    .lock()
+                    .expect("updates")
+                    .push(serde_json::to_value(&notification).expect("json"));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(client_transport, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let new_request: NewSessionRequest = serde_json::from_value(json!({
+                "cwd": dir.path(),
+                "mcpServers": []
+            }))
+            .expect("new session request");
+            let new = cx.send_request(new_request).block_task().await?;
+            let prompt_request: PromptRequest = serde_json::from_value(json!({
+                "sessionId": new.session_id,
+                "prompt": [{"type": "text", "text": "hello"}]
+            }))
+            .expect("prompt request");
+            let prompt = cx.send_request(prompt_request).block_task().await;
+            assert!(prompt.is_err(), "the executor failure surfaces as an error");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            cx.send_request(CloseSessionRequest::new(new.session_id))
+                .block_task()
+                .await?;
+            Ok(())
+        })
+        .await
+        .expect("client session");
+    let result = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("server exits")
+        .expect("server task");
+    assert!(result.is_ok());
+    let chunks = chunk_texts(&updates.lock().expect("updates"));
+    assert!(
+        chunks.iter().any(|(_, text)| text == "Par"),
+        "the queued partial must reach the client before the failure response: {chunks:?}"
+    );
+}

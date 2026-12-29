@@ -252,31 +252,61 @@ async fn execute_turn(
             }
         }
     };
-    let reply = match exit {
-        Exit::Cancelled => {
-            // Answer the client promptly, but keep the foreground slot until
-            // the cooperative executor has actually exited.
-            let result = responder.respond(PromptResponse::new(StopReason::Cancelled));
-            let _ = task.await;
-            sessions.finish_prompt(&session_id, &cancel);
-            return result;
-        }
-        Exit::SendError(error) => {
-            // A failed client notification must not leave a detached executor
-            // running after the paper slot is released.
-            let _ = task.await;
-            let result = responder.respond_with_error(error);
-            sessions.finish_prompt(&session_id, &cancel);
-            return result;
-        }
-        Exit::Reply(Ok(reply)) => reply,
-        Exit::Reply(Err(error)) => {
-            let result =
-                responder.respond_with_error(Error::internal_error().data(error.to_string()));
-            sessions.finish_prompt(&session_id, &cancel);
-            return result;
-        }
-    };
+    let reply =
+        match exit {
+            Exit::Cancelled => {
+                // Answer the client promptly, but keep the foreground slot
+                // until the cooperative executor has actually exited. Then
+                // flush what it streamed before releasing the slot: the
+                // engine journals this partial text, so delivering it keeps
+                // the client from reloading to text it was never shown.
+                let result = responder.respond(PromptResponse::new(StopReason::Cancelled));
+                let _ = task.await;
+                while let Ok(event) = event_rx.try_recv() {
+                    match &event {
+                        ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                            streamed.record(turn_id, text);
+                        }
+                        ExecutorEvent::ToolCallStarted { .. }
+                        | ExecutorEvent::StepCompleted { .. } => streamed.break_message(),
+                        _ => {}
+                    }
+                    let _ = send_v1_event(&connection, &request.session_id, &streamed, event);
+                }
+                sessions.finish_prompt(&session_id, &cancel);
+                return result;
+            }
+            Exit::SendError(error) => {
+                // A failed client notification must not leave a detached executor
+                // running after the paper slot is released.
+                let _ = task.await;
+                let result = responder.respond_with_error(error);
+                sessions.finish_prompt(&session_id, &cancel);
+                return result;
+            }
+            Exit::Reply(Ok(reply)) => reply,
+            Exit::Reply(Err(error)) => {
+                // A fast executor can enqueue deltas and fail before the biased
+                // select reaches them. Deliver the retained partial text first:
+                // the engine journals it, and a client that only sees the error
+                // would reload to text it was never shown.
+                while let Ok(event) = event_rx.try_recv() {
+                    match &event {
+                        ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                            streamed.record(turn_id, text);
+                        }
+                        ExecutorEvent::ToolCallStarted { .. }
+                        | ExecutorEvent::StepCompleted { .. } => streamed.break_message(),
+                        _ => {}
+                    }
+                    let _ = send_v1_event(&connection, &request.session_id, &streamed, event);
+                }
+                let result =
+                    responder.respond_with_error(Error::internal_error().data(error.to_string()));
+                sessions.finish_prompt(&session_id, &cancel);
+                return result;
+            }
+        };
     while let Ok(event) = event_rx.try_recv() {
         match &event {
             ExecutorEvent::AssistantDelta { turn_id, text, .. } => {

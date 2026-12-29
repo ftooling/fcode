@@ -290,34 +290,64 @@ async fn execute_turn(
             }
         }
     };
-    let reply = match exit {
-        Exit::Cancelled => {
-            // The prompt response and terminal idle state are sent before the
-            // slot is released, but the slot stays owned until the executor
-            // has actually observed cancellation and returned.
-            let result = finish_cancelled(&connection, &request, user_message_id, responder);
-            let _ = task.await;
-            sessions.finish_prompt(&session_id, &cancel);
-            return result;
-        }
-        Exit::SendError(error) => {
-            // A failed client notification must not leave a detached executor
-            // running after the prompt slot is released.
-            let _ = task.await;
-            let _ = send_idle(&connection, &request, None);
-            let response = responder.respond_with_error(error);
-            sessions.finish_prompt(&session_id, &cancel);
-            return response;
-        }
-        Exit::Reply(Ok(reply)) => reply,
-        Exit::Reply(Err(error)) => {
-            let _ = send_idle(&connection, &request, None);
-            let response =
-                responder.respond_with_error(Error::internal_error().data(error.to_string()));
-            sessions.finish_prompt(&session_id, &cancel);
-            return response;
-        }
-    };
+    let reply =
+        match exit {
+            Exit::Cancelled => {
+                // The prompt response and terminal idle state are sent before the
+                // slot is released, and the slot stays owned until the executor
+                // has actually observed cancellation and returned. Then flush
+                // what it streamed before releasing the slot: the engine journals
+                // this partial text, so delivering it keeps the client from
+                // reloading to text it was never shown.
+                let result = finish_cancelled(&connection, &request, user_message_id, responder);
+                let _ = task.await;
+                while let Ok(event) = event_rx.try_recv() {
+                    match &event {
+                        ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                            streamed.record(turn_id, text);
+                        }
+                        ExecutorEvent::ToolCallStarted { .. }
+                        | ExecutorEvent::StepCompleted { .. } => streamed.break_message(),
+                        _ => {}
+                    }
+                    let _ = send_v2_event(&connection, &request.session_id, &streamed, event);
+                }
+                sessions.finish_prompt(&session_id, &cancel);
+                return result;
+            }
+            Exit::SendError(error) => {
+                // A failed client notification must not leave a detached executor
+                // running after the prompt slot is released.
+                let _ = task.await;
+                let _ = send_idle(&connection, &request, None);
+                let response = responder.respond_with_error(error);
+                sessions.finish_prompt(&session_id, &cancel);
+                return response;
+            }
+            Exit::Reply(Ok(reply)) => reply,
+            Exit::Reply(Err(error)) => {
+                // A fast executor can enqueue deltas and fail before the biased
+                // select reaches them. Deliver the retained partial text first:
+                // the engine journals it, and a client that only sees the error
+                // would reload to text it was never shown.
+                while let Ok(event) = event_rx.try_recv() {
+                    match &event {
+                        ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
+                            streamed.record(turn_id, text);
+                        }
+                        ExecutorEvent::ToolCallStarted { .. }
+                        | ExecutorEvent::StepCompleted { .. } => streamed.break_message(),
+                        _ => {}
+                    }
+                    let _ = send_v2_event(&connection, &request.session_id, &streamed, event);
+                }
+                let _ = send_idle(&connection, &request, None);
+                let response =
+                    responder.respond_with_error(Error::internal_error().data(error.to_string()));
+                sessions.finish_prompt(&session_id, &cancel);
+                return response;
+            }
+        };
     while let Ok(event) = event_rx.try_recv() {
         match &event {
             ExecutorEvent::AssistantDelta { turn_id, text, .. } => {
