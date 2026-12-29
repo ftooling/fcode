@@ -2939,3 +2939,47 @@ async fn a_large_partial_is_journaled_whole_when_the_frame_fits_it() {
         "a partial that fits the journal frame must not be truncated"
     );
 }
+
+#[test]
+fn open_waits_for_a_dying_previous_owner_to_release_the_journal() {
+    // The journal writer lock releases when the previous owner's last
+    // handle closes, which the OS may delay by scheduler ticks after that
+    // owner stopped using the journal: a macOS CI runner reopened the
+    // journal in the same instant the previous engine's last Arc dropped
+    // and the reopen lost the race. Reopening must wait briefly for the
+    // lagging release. The wait stays bounded, so a second engine that is
+    // actually alive and running is still refused (see the paired test).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("engine.sqlite3");
+    let previous =
+        SessionEngine::open(&db, Arc::new(FailingBackend)).expect("open previous engine");
+    let dying = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        drop(previous);
+    });
+    let reopened = SessionEngine::open(&db, Arc::new(FailingBackend))
+        .expect("reopen must wait out a lagging lock release");
+    drop(reopened);
+    dying.join().expect("dying owner thread");
+}
+
+#[test]
+fn open_still_refuses_a_journal_a_live_engine_holds() {
+    // The bounded wait must not soften the exclusivity contract: an engine
+    // that is alive and holding the journal loses the reopen with the same
+    // clear error once the wait window closes.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("engine.sqlite3");
+    let holder = SessionEngine::open(&db, Arc::new(FailingBackend)).expect("open holder");
+    let error = match SessionEngine::open(&db, Arc::new(FailingBackend)) {
+        Ok(_) => panic!("a live engine must keep the journal"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("already owned by another engine"),
+        "unexpected error: {error}"
+    );
+    drop(holder);
+}

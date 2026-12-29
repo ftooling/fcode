@@ -61,12 +61,14 @@ fcode run "..."      # single-shot headless run
 
 ## What it can do
 
-- **Native Rust, one local database:** one daemon owns the agent loop and append-only SQLite journal for terminal and desktop. Warm startup is 1.27 ms; the idle daemon uses 15.1 MiB.
-- **Safe edits, sandboxed shell:** writes use `LINE#HASH` anchors and fail closed on drift. Allowlisted commands run in Landlock, Seatbelt, or AppContainer with no fallback when a helper is missing.
-- **Providers, zero-config start:** use existing environment keys or local Ollama, LM Studio, llama.cpp, and vLLM servers, or pick from the searchable 330-provider `/connect` catalog with Vertex AI ADC and custom gateways. Unsupported dialects are marked unavailable.
-- **Built-in `/swarm`:** orchestrator, planner, cross-family critic, and git worktree workers run as real sessions with logical file locks and critic veto.
-- **Desktop and TUI:** both use runtime modes, per-session notes, memory, automations, vertical packs, WSL and SSH shells, EN/TR locales, and 9 themes. Desktop adds multi-window sessions, image paste, and SHA-256 verified updates; detached turns survive window closes, and Windows ends child process trees.
-- **Extensions:** skills, plugins, connectors, and vertical packs add tools and panels without plugin HTML or script.
+- **Small and fast.** One Rust program, no Node.js, Python or Electron. It starts in 1.27 ms, and the background daemon needs 15 MiB while idle.
+- **One session everywhere.** Start in the terminal, go on in the desktop app. Both show the same session.
+- **Your files are safe.** If a file changed since fcode read it, the edit is refused. Every edit has a checkpoint you can go back to.
+- **Commands run in a sandbox.** Landlock on Linux, Seatbelt on macOS, AppContainer on Windows. No sandbox, no command.
+- **Any model you like.** Local ones through Ollama, LM Studio, llama.cpp or vLLM, or one of 330 providers with your own key.
+- **More than one agent.** `/swarm` plans the work, splits it and lets a second model check the result.
+- **Try without risk.** `fcode run --worktree=try "..."` works in its own copy of your repository. You read the diff before anything is applied.
+- **Extend it.** Skills, plugins and MCP servers. Editors connect through ACP.
 
 <p align="center">
   <picture>

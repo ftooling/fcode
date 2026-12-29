@@ -475,7 +475,7 @@ impl LspServer {
             .and_then(|name| name.to_str())
             .unwrap_or("workspace")
             .to_string();
-        let temp_dir = root.join(".fcode-tmp");
+        let temp_dir = root.join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
         let _ = std::fs::create_dir_all(&temp_dir);
 
         // Servers always run through the same sandbox helper as `run_command`,
@@ -1289,12 +1289,6 @@ impl LspManager {
         enabled.then(Self::new)
     }
 
-    #[cfg(all(test, unix))]
-    fn with_diagnostics_timeout(mut self, timeout: Duration) -> Self {
-        self.diagnostics_timeout = timeout;
-        self
-    }
-
     /// Override the language server command for one language.
     #[must_use]
     pub fn with_command<I, S>(
@@ -1958,7 +1952,7 @@ while IFS= read -r line || [ -n "$line" ]; do
       printf '%s' "$count" > "$counter"
       uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
       if [ "$count" -eq 1 ]; then
-        sleep 0.4
+        sleep 3
         send_diag "$uri" "stale diagnostic"
       else
         send_diag "$uri" "fresh diagnostic"
@@ -2500,13 +2494,16 @@ done
         }
         let file = root.path().join("main.rs");
         std::fs::write(&file, "fn main() {}\n").expect("write");
-        let manager = LspManager::new()
-            .with_diagnostics_timeout(Duration::from_millis(150))
-            .with_command(
-                LspLanguage::Rust,
-                script.to_string_lossy().into_owned(),
-                vec![counter.to_string_lossy().into_owned()],
-            );
+        // The production timeout, not a shrunken one: this window is the
+        // fresh server's entire budget to spawn, initialize and publish,
+        // which a loaded CI runner can spend past a hand-shrunk 150ms.
+        // The mock's late publication is held back correspondingly, so the
+        // first edit still times out in front of it.
+        let manager = LspManager::new().with_command(
+            LspLanguage::Rust,
+            script.to_string_lossy().into_owned(),
+            vec![counter.to_string_lossy().into_owned()],
+        );
         let first = manager
             .diagnostics_after_edit(root.path(), &file, allow_all)
             .await;

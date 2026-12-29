@@ -82,7 +82,7 @@ impl DaemonState {
     pub fn new(engine: SessionEngine) -> Self {
         let telemetry = TelemetryStore::open_in_memory()
             .expect("in-memory telemetry store initialization cannot fail");
-        Self {
+        let state = Self {
             engine: Arc::new(engine),
             swarm: SwarmHub::new(),
             provider: None,
@@ -110,7 +110,42 @@ impl DaemonState {
             authorized_workspaces: Arc::new(Mutex::new(BTreeSet::new())),
             shutdown: tokio_util::sync::CancellationToken::new(),
             updater_token: None,
+        };
+        let environments = Arc::clone(&state.environments);
+        state.restore_worktree_constraints(&environments);
+        state
+    }
+
+    fn restore_worktree_constraints(&self, environments: &EnvironmentRegistry) {
+        match self.engine.list_all_sessions() {
+            Ok(sessions) => {
+                for session in sessions {
+                    if crate::environments::session_cwd_is_managed_worktree(&session.cwd) {
+                        environments.restrict_local(session.id);
+                    }
+                }
+            }
+            Err(error) => {
+                // Fail closed: if the persisted sessions cannot be enumerated,
+                // no worktree session can be recognised, so pin every session to
+                // the local environment rather than risk routing a worktree
+                // session onto a remote host after an environment switch.
+                environments.restrict_local_all();
+                tracing::error!(%error, "failed to restore worktree session constraints; pinning all sessions to the local environment");
+            }
         }
+    }
+
+    /// Whether a session is permanently constrained to the local environment
+    /// because it lives in an fcode-managed worktree.
+    #[must_use]
+    pub fn session_is_local_only(&self, session: fcode_protocol::SessionId) -> bool {
+        if self.environments.is_local_only(session) {
+            return true;
+        }
+        self.engine.snapshot(session).is_ok_and(|snapshot| {
+            crate::environments::session_cwd_is_managed_worktree(&snapshot.summary.cwd)
+        })
     }
 
     /// Attach the process shutdown token so HTTP handlers can request a clean exit.
@@ -244,6 +279,8 @@ impl DaemonState {
     #[must_use]
     pub fn with_environments(mut self, environments: Arc<EnvironmentRegistry>) -> Self {
         self.environments = environments;
+        let environments = Arc::clone(&self.environments);
+        self.restore_worktree_constraints(&environments);
         self
     }
 
