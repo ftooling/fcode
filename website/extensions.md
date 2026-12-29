@@ -182,7 +182,7 @@ fcode mcp inspect local-tools
 fcode mcp remove local-tools
 ```
 
-Configuration: `~/.local/share/fcode/mcp.json`.
+Configuration: `mcp.json` in the data folder (`$XDG_DATA_HOME/fcode`, else `~/.local/share/fcode`; Windows `%LOCALAPPDATA%\fcode`).
 
 ```json
 {

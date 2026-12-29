@@ -3,8 +3,10 @@
 
 //! Per-session external MCP server registry for the agent loop.
 //!
-//! Sessions connect static `~/.local/share/fcode/mcp.json` servers plus any
-//! ephemeral host-injected `mcp_servers` config. Discovered tools are exposed
+//! Sessions connect the static `mcp.json` in the unified data folder (issue
+//! #114: `$XDG_DATA_HOME/fcode`, else `~/.local/share/fcode`;
+//! `%LOCALAPPDATA%\fcode` on Windows) plus any ephemeral host-injected
+//! `mcp_servers` config. Discovered tools are exposed
 //! under collision-free `mcp__<server>__<tool>` names and invoked through the
 //! shared dispatcher. Every session tears down its clients when it ends.
 

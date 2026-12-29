@@ -71,7 +71,7 @@ fcode mcp inspect local-tools
 fcode mcp remove local-tools
 ```
 
-Configuration: `~/.local/share/fcode/mcp.json`.
+Configuration: `mcp.json` in the data folder (`$XDG_DATA_HOME/fcode`, else `~/.local/share/fcode`; Windows `%LOCALAPPDATA%\fcode`).
 
 ```json
 {
@@ -97,7 +97,8 @@ v1.0.5 adds a real external MCP client in `crates/fcode-mcp/src/client.rs` and
 the daemon session registry (`crates/fcode-daemon/src/mcp_session.rs`):
 
 - Transports: stdio (newline-delimited JSON-RPC), Streamable HTTP, and HTTP+SSE.
-- Config sources: static `~/.local/share/fcode/mcp.json` plus ephemeral
+- Config sources: the static `mcp.json` in the data folder (issue #114
+  resolver) plus ephemeral
   per-session `mcp_servers` passed to `fcode acp` (`session/new`) or daemon
   `POST /api/v1/sessions`.
 - Security: explicit loopback HTTP/SSE servers are allowed; remote URLs must be
