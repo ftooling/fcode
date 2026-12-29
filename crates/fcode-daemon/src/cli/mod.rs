@@ -80,6 +80,324 @@ SWARM OPTIONS:
     --json
 ";
 
+/// Help text for every command group, in the style of the top-level [`HELP`].
+/// One shared table answers `--help`, `-h` and `help` for all groups (see
+/// [`group_help_preflight`]), so a new group is one row here instead of a
+/// per-command parser branch that can drift.
+const GROUP_HELP: &[(&str, &str)] = &[
+    (
+        "skills",
+        "\
+fcode skills: discover and install pinned skills
+
+USAGE:
+    fcode skills <COMMAND>           Without a command: list
+
+COMMANDS:
+    list [--json]                    Discovered skills with scope and path
+    paths                            Skill roots, most specific first
+    install <URL> --pin <SHA> [--version <SEMVER>] [--sha256 <HEX>] [--workspace]
+                                     Install from a pinned HTTPS Git source
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "plugins",
+        "\
+fcode plugins: list, create, install, enable and run plugins
+
+USAGE:
+    fcode plugins <COMMAND>          Without a command: list
+
+COMMANDS:
+    list [--json]                    Name, scope, on/off, version, description;
+                                     broken manifests print path and reason
+    create <NAME> [--template tool|middleware|statusline]
+                                     Scaffold a plugin in the user plugins dir
+    inspect <NAME>                   Parsed manifest and scope as JSON
+    install <URL> --pin <SHA> [--version <SEMVER>] [--sha256 <HEX>] [--workspace]
+                                     Install from a pinned HTTPS Git source
+    enable <NAME>                    Enable a plugin
+    disable <NAME>                   Disable a plugin
+    reload <NAME>                    Reload a running plugin via the daemon
+    run <PLUGIN> <COMMAND> [ARGS]    Execute a plugin command via the daemon
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "commands",
+        "\
+fcode commands: list and run plugin slash commands
+
+USAGE:
+    fcode commands <COMMAND>         Without a command: list
+
+COMMANDS:
+    list [--json]                    Commands registered by enabled plugins
+    run <COMMAND> [ARGS]             Run a slash command through the daemon
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "connectors",
+        "\
+fcode connectors: one-click connector templates
+
+USAGE:
+    fcode connectors <COMMAND>       Without a command: list
+
+COMMANDS:
+    list [--json]                    Templates with their credential variables
+    add <NAME> [--scope global|project] [--project <PATH>]
+                                     Register a connector template
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "workspaces",
+        "\
+fcode workspaces: recent, pinned, and remembered workspaces
+
+USAGE:
+    fcode workspaces <COMMAND>       Without a command: list
+
+COMMANDS:
+    list [--json]                    Remembered workspaces with index and pin
+    add <PATH> [--pin]               Remember a workspace
+    open <INDEX|PATH>                Open a workspace in the TUI
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "mcp",
+        "\
+fcode mcp: manage MCP servers, native presets and bridges
+
+USAGE:
+    fcode mcp <COMMAND>
+
+COMMANDS:
+    list                             Configured servers and their state
+    add <NAME> --command <CMD> [--scope global|project] [--project <PATH>]
+                                     Register a stdio MCP server
+    remove <NAME>                    Forget a configured server
+    toggle <NAME>                    Enable or disable a server in place
+    inspect <NAME>                   Show one server's configuration
+    add-connector <NAME> [--scope global|project] [--project <PATH>]
+                                     Register a connector template as a server
+    presets                          Native presets shipped with fcode
+    bridges                          Planned companion repositories (not shipped)
+    install --manifest <PATH> [--version <SEMVER>] [--sha256 <HEX>]
+                                     Install a validated third-party manifest
+    serve [OPTIONS]                  Run the MCP server (forwards fcode-mcp)
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "providers",
+        "\
+fcode providers: manage provider routes, keys and the model catalog
+
+USAGE:
+    fcode providers [COMMAND]        Without a command: list
+
+COMMANDS:
+    list                             Routes, readiness and key counts
+    search [QUERY] [--json]          Search the built-in provider catalog
+    connect <ID> [--key <KEY> | --key-env <ENV>] [--base-url <URL>]
+             [--wire <WIRE>] [--models <A,B>]
+                                     Connect a provider (interactive without flags)
+    local [--json]                   Probe loopback for OpenAI-compatible servers
+    probe                            Alias for local
+    keys <PROVIDER_ID>               Which credential sources are set
+    test <PROVIDER_ID> [KEY_ID]      Live-check credentials and models
+    add --id <ID> --base-url <URL> --api-key <KEY> | --api-key-env <ENV>
+        --wire <WIRE> --models <A,B>
+                                     Add a custom OpenAI-compatible route
+    delete <PROVIDER_ID>             Remove a provider (aliases: remove, disconnect)
+    reload                           Ask the daemon to reload provider state
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "memory",
+        "\
+fcode memory: long-term agent memory
+
+USAGE:
+    fcode memory <COMMAND>
+
+COMMANDS:
+    remember <CONTENT> [--layer <NAME>]
+                                     Store a memory
+    search <QUERY>                   Search memories
+    list                             List stored memories
+    inspect <ID>                     Show one memory with its metadata
+    prune                            Delete expired memories
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "notes",
+        "\
+fcode notes: per-session session notes
+
+USAGE:
+    fcode notes <COMMAND>            Without a command: list
+
+COMMANDS:
+    list [--session <ID>] [--json]   List notes, all sessions or one
+    add <SESSION> <TITLE> [--body <TEXT>] [--json]
+                                     Add a note to a session
+    delete <SESSION> <NOTE_ID>       Delete one note
+    export <SESSION> [--output <PATH>] [--json]
+                                     Export a session's notes
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "automations",
+        "\
+fcode automations: cron-scheduled agent prompts
+
+USAGE:
+    fcode automations <COMMAND>      Without a command: list
+
+COMMANDS:
+    list                             Configured automations and their state
+    plan                             Show the next scheduled runs
+    add <CRON> <PROMPT...> [--cwd <PATH>] [--model <ROUTE>]
+                                     Add an automation (five-field cron)
+    run <ID>                         Trigger one automation now
+    toggle <ID>                      Flip the enabled state
+    enable <ID>                      Enable an automation
+    disable <ID>                     Disable an automation
+    remove <ID>                      Delete an automation (alias: delete)
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "schedule",
+        "\
+fcode schedule: alias for fcode automations
+
+USAGE:
+    fcode schedule <COMMAND>         Without a command: list
+
+COMMANDS:
+    list, plan, add <CRON> <PROMPT...>, run <ID>, toggle <ID>,
+    enable <ID>, disable <ID>, remove <ID>
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+];
+
+/// Every top-level command the dispatcher accepts. Drives the typo hint in
+/// the unknown-command path; kept as data so the hint cannot drift from the
+/// dispatch table any more than the dispatch table can drift from help.
+const KNOWN_COMMANDS: &[&str] = &[
+    "acp",
+    "attach",
+    "automations",
+    "bench",
+    "bug-report",
+    "commands",
+    "connectors",
+    "daemon",
+    "doctor",
+    "mcp",
+    "memory",
+    "models",
+    "notes",
+    "plugins",
+    "providers",
+    "run",
+    "schedule",
+    "serve",
+    "sessions",
+    "skills",
+    "statusline",
+    "swarm",
+    "tree",
+    "tui",
+    "update",
+    "upgrade",
+    "usage",
+    "workspaces",
+];
+
+/// Answer a command group's help request centrally: when the first argument
+/// is one of `--help`, `-h` or `help` and the command is a group listed in
+/// [`GROUP_HELP`], print that group's help and exit successfully. Returns
+/// `None` for anything else, so subcommands keep receiving their own
+/// arguments and non-group commands keep their current dispatch.
+fn group_help_preflight(command: &str, args: &[String]) -> Option<std::process::ExitCode> {
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("--help") | Some("-h") | Some("help")
+    ) {
+        return None;
+    }
+    let (_, text) = GROUP_HELP.iter().find(|(name, _)| *name == command)?;
+    print!("{text}");
+    Some(std::process::ExitCode::SUCCESS)
+}
+
+/// Levenshtein edit distance, computed with two rows. Only runs on the
+/// unknown-command path against the tiny [`KNOWN_COMMANDS`] list.
+fn edit_distance(input: &str, candidate: &str) -> usize {
+    let input: Vec<char> = input.chars().collect();
+    let candidate: Vec<char> = candidate.chars().collect();
+    let mut previous: Vec<usize> = (0..=candidate.len()).collect();
+    let mut current = vec![0usize; candidate.len() + 1];
+    for (row, head) in input.iter().enumerate() {
+        current[0] = row + 1;
+        for (column, tail) in candidate.iter().enumerate() {
+            let substitution = previous[column] + usize::from(head != tail);
+            current[column + 1] = substitution
+                .min(current[column] + 1)
+                .min(previous[column + 1] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[candidate.len()]
+}
+
+/// The known command closest to a typo, when it is close enough to be the
+/// likely intent. Short words tolerate a single edit; longer ones two, which
+/// catches `plugin` -> `plugins` without guessing for unrelated words.
+fn closest_command(input: &str) -> Option<&'static str> {
+    let budget = if input.chars().count() >= 5 { 2 } else { 1 };
+    KNOWN_COMMANDS
+        .iter()
+        .map(|candidate| (edit_distance(input, candidate), *candidate))
+        .filter(|(distance, _)| *distance <= budget)
+        .min()
+        .map(|(_, candidate)| candidate)
+}
+
 /// Entry point invoked by the `fcode` binary.
 pub fn main_entry() -> std::process::ExitCode {
     let mut raw = std::env::args().skip(1).collect::<Vec<_>>();
@@ -96,6 +414,9 @@ pub fn main_entry() -> std::process::ExitCode {
         return exit(run_tui(Vec::new()));
     };
     let args = args.collect::<Vec<_>>();
+    if let Some(code) = group_help_preflight(&command, &args) {
+        return code;
+    }
     match command.as_str() {
         "run" => run_async_run(session::cmd_run(args)),
         "swarm" => exit(run_async(session::cmd_swarm(args))),
@@ -140,7 +461,12 @@ pub fn main_entry() -> std::process::ExitCode {
             exit(run_tui(tui_args))
         }
         other => {
-            eprintln!("fcode: unknown command `{other}`; try --help");
+            match closest_command(other) {
+                Some(suggestion) => eprintln!(
+                    "fcode: unknown command `{other}`; did you mean `{suggestion}`? try --help"
+                ),
+                None => eprintln!("fcode: unknown command `{other}`; try --help"),
+            }
             std::process::ExitCode::FAILURE
         }
     }
@@ -666,5 +992,52 @@ mod tests {
         );
         assert!(parse_attach_args(vec![]).is_err());
         assert!(parse_attach_args(vec!["a".to_string(), "b".to_string()]).is_err());
+    }
+
+    #[test]
+    fn every_group_answers_help_in_every_spelling() {
+        for (group, text) in GROUP_HELP {
+            assert!(
+                text.starts_with(&format!("fcode {group}: ")),
+                "help for {group} must open with its own invocation"
+            );
+            assert!(
+                text.contains(&format!("USAGE:\n    fcode {group} ")),
+                "help for {group} must show usage in the top-level style"
+            );
+            assert!(
+                text.contains("-h, --help"),
+                "help for {group} must list the help option"
+            );
+            for spelling in ["--help", "-h", "help"] {
+                let code = group_help_preflight(group, &[spelling.to_string()])
+                    .unwrap_or_else(|| panic!("fcode {group} {spelling} must answer with help"));
+                assert_eq!(
+                    code,
+                    std::process::ExitCode::SUCCESS,
+                    "fcode {group} {spelling} must exit successfully"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn help_preflight_leaves_real_arguments_to_the_groups() {
+        // Subcommand arguments and non-group commands must still reach the
+        // existing dispatch untouched; only a leading help token intercepts.
+        assert!(
+            group_help_preflight("plugins", &["list".to_string(), "--json".to_string()]).is_none()
+        );
+        assert!(group_help_preflight("models", &["--help".to_string()]).is_none());
+        assert!(group_help_preflight("run", &["fix the flaky test".to_string()]).is_none());
+    }
+
+    #[test]
+    fn typo_hint_points_at_the_closest_command() {
+        assert_eq!(closest_command("plugin"), Some("plugins"));
+        assert_eq!(closest_command("comands"), Some("commands"));
+        assert_eq!(closest_command("skils"), Some("skills"));
+        assert_eq!(closest_command("workspace"), Some("workspaces"));
+        assert_eq!(closest_command("zzz-nothing"), None);
     }
 }
