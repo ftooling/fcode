@@ -1509,6 +1509,30 @@ mod tests {
     }
 
     #[test]
+    fn recent_events_returns_the_newest_window_oldest_first() {
+        let (_dir, store) = temp_store();
+        let summary = new_summary("recent", "/repo", "mock-provider/model");
+        store.upsert_session(&summary).expect("session");
+        for seq in 1..=4 {
+            store
+                .append_event(&user_event(summary.id, seq, format!("event {seq}")))
+                .expect("event");
+        }
+        let recent = store.recent_events(summary.id, 2).expect("recent");
+        assert_eq!(
+            recent.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert!(recent[0].seq < recent[1].seq);
+        assert!(
+            store
+                .recent_events(SessionId::new(), 2)
+                .expect("unknown session")
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn fts5_search_finds_events_and_quotes_special_terms() {
         let (_dir, store) = temp_store();
         let summary = new_summary("search", "/repo", "mock-provider/model");

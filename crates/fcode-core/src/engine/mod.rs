@@ -1389,6 +1389,24 @@ impl SessionEngine {
         )?)
     }
 
+    /// Return the newest `limit` events for a session, oldest-first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn recent_events(
+        &self,
+        session_id: SessionId,
+        limit: u32,
+    ) -> Result<Vec<SessionEvent>, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.recent_events(session_id, limit.clamp(1, fcode_protocol::MAX_EVENT_PAGE))?)
+    }
+
     /// Whether newer events exist after `seq`.
     ///
     /// # Errors
