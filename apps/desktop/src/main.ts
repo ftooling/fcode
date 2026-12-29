@@ -5,14 +5,18 @@
 
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
+import { listen } from "@tauri-apps/api/event";
 import {
   acknowledgeUpdateLaunch,
+  apiGet,
+  apiPost,
   daemonHealth,
   fetchWorkspaceInfo,
   getRestoreState,
   getWindowContext,
   openNewWindow,
 } from "./api/client";
+import { commands } from "./bindings";
 import { refreshWordmark, startWordmark } from "./components/brand";
 import { mountBrandLockup } from "./components/brand-lockup";
 import { registerPaletteActions } from "./components/command-palette";
@@ -52,8 +56,21 @@ import {
 } from "./components/shell";
 import { openRenameSessionDialog } from "./components/shell-events";
 import { initTerminal, toggleTerminal } from "./components/terminal";
-import { t } from "./i18n";
+import { getLocale, setLocale, t } from "./i18n";
 import { displayWorkspacePath, sessionDisplayTitle, workspaceName } from "./lib/format";
+import { runSessionPollTick } from "./lib/tray-activity";
+import {
+  POPOVER_BODY_STYLE,
+  buildPopoverSessions,
+  filterResolvedApproval,
+  loadPendingApproval,
+  markApprovalDecided,
+  POPOVER_RECENT_EVENT_LIMIT,
+  type PendingApproval,
+  type PopoverSession,
+  type PopoverSessionStatus,
+  type TrayEvent,
+} from "./lib/tray-popover";
 import {
   applyUpdate,
   fetchEnvironments,
@@ -101,6 +118,212 @@ async function poll(): Promise<void> {
   } finally {
     state.polling = false;
   }
+}
+
+function popoverStatusLabel(status: PopoverSessionStatus): string {
+  if (status === "running") return t("tray.status.running");
+  if (status === "awaiting") return t("tray.status.awaitingApproval");
+  return t("tray.status.idle");
+}
+
+function popoverButton(label: string, primary: boolean): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.style.cssText = [
+    "font: inherit",
+    "font-size: 12px",
+    "padding: 5px 8px",
+    "border-radius: 6px",
+    "cursor: pointer",
+    "border: 1px solid " + (primary ? "#3b82f6" : "#3f3f46"),
+    "background: " + (primary ? "#2563eb" : "#27272a"),
+    "color: #f4f4f5",
+  ].join(";");
+  return button;
+}
+
+async function fetchPendingApproval(sessionId: string): Promise<PendingApproval | null> {
+  try {
+    return await loadPendingApproval({
+      fallbackSummary: t("approval.toolCallFallback"),
+      fetchRecent: async () => {
+        const page = await apiGet<{ events?: TrayEvent[] }>(
+          `/api/v1/sessions/${encodeURIComponent(sessionId)}/events?tail=true&limit=${POPOVER_RECENT_EVENT_LIMIT}`,
+        );
+        return page.events ?? [];
+      },
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function bootPopover(): Promise<void> {
+  document.documentElement.classList.add("tray-popover");
+  installWebViewContextMenuLockdown();
+  document.body.innerHTML = "";
+  document.body.style.cssText = POPOVER_BODY_STYLE;
+  const root = document.createElement("main");
+  root.style.cssText = [
+    "font: 13px/1.4 system-ui, sans-serif",
+    "padding: 10px",
+    "display: flex",
+    "flex-direction: column",
+    "gap: 8px",
+    "min-height: 100vh",
+    "box-sizing: border-box",
+  ].join(";");
+  document.body.appendChild(root);
+
+  const header = document.createElement("header");
+  header.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+  const heading = document.createElement("strong");
+  heading.textContent = t("tray.popover.title");
+  const refreshButton = popoverButton(t("tray.popover.refresh"), false);
+  header.append(heading, refreshButton);
+  const feedback = document.createElement("div");
+  feedback.style.cssText = "font-size:12px;color:#a1a1aa;min-height:16px;";
+  const list = document.createElement("div");
+  list.style.cssText = "display:flex;flex-direction:column;gap:8px;";
+  root.append(header, feedback, list);
+
+  let loading = false;
+  let feedbackTimer: number | undefined;
+  let refresh: () => Promise<void> = async () => {};
+  const setFeedback = (message: string) => {
+    feedback.textContent = message;
+    if (feedbackTimer !== undefined) window.clearTimeout(feedbackTimer);
+    feedbackTimer = window.setTimeout(() => {
+      feedback.textContent = "";
+    }, 4000);
+  };
+
+  const sessionAction = async (action: "open" | "continue_tui", sessionId: string) => {
+    const result = await commands.traySessionAction(action, sessionId).catch((error) => ({
+      status: "error" as const,
+      error: String(error),
+    }));
+    if (result.status === "error") {
+      setFeedback(t("tray.popover.failed", { error: result.error }));
+    }
+  };
+
+  const resolvedApprovals = new Set<string>();
+  const renderApproval = async (
+    container: HTMLElement,
+    sessionId: string,
+    refresh: () => Promise<void>,
+  ) => {
+    const pending = filterResolvedApproval(await fetchPendingApproval(sessionId), resolvedApprovals);
+    if (!pending) return;
+    container.textContent = "";
+    const label = document.createElement("div");
+    label.textContent = t("tray.popover.approval", { summary: pending.summary });
+    label.style.cssText = "font-size:12px;color:#fbbf24;margin-bottom:4px;word-break:break-word;";
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
+    // decision:
+    const decisions: Array<[string, string, boolean]> = [
+      [t("approval.allowOnce"), "approve", true],
+      [t("approval.allowSession"), "approve_for_session", false],
+      [t("approval.deny"), "deny", false],
+    ];
+    for (const [text, decision, primary] of decisions) {
+      const button = popoverButton(text, primary);
+      button.addEventListener("click", async () => {
+        markApprovalDecided(container);
+        try {
+          await apiPost(`/api/v1/sessions/${encodeURIComponent(sessionId)}/approvals`, {
+            approval_id: pending.approvalId,
+            decision,
+          });
+          resolvedApprovals.add(pending.approvalId);
+          setFeedback(t("tray.popover.approved"));
+          await refresh();
+        } catch (error) {
+          setFeedback(t("tray.popover.failed", { error: String(error) }));
+          for (const control of container.querySelectorAll("button")) {
+            control.disabled = false;
+          }
+        }
+      });
+      row.appendChild(button);
+    }
+    container.append(label, row);
+  };
+
+  const renderSessions = (sessions: PopoverSession[]) => {
+    list.textContent = "";
+    if (sessions.length === 0) {
+      const empty = document.createElement("div");
+      empty.textContent = t("tray.popover.empty");
+      empty.style.cssText = "font-size:12px;color:#a1a1aa;";
+      list.appendChild(empty);
+      return;
+    }
+    for (const session of sessions) {
+      const card = document.createElement("section");
+      card.style.cssText =
+        "border:1px solid #27272a;border-radius:8px;padding:8px;background:#18181b;display:flex;flex-direction:column;gap:6px;";
+      const status = document.createElement("div");
+      status.textContent = popoverStatusLabel(session.status);
+      status.style.cssText = "font-size:11px;color:#a1a1aa;";
+      const title = document.createElement("div");
+      title.textContent = session.title;
+      title.style.cssText = "font-weight:600;word-break:break-word;";
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
+      const open = popoverButton(t("tray.action.openDesktop"), true);
+      open.addEventListener("click", () => void sessionAction("open", session.id));
+      const tui = popoverButton(t("tray.action.continueTui"), false);
+      tui.addEventListener("click", () => void sessionAction("continue_tui", session.id));
+      actions.append(open, tui);
+      card.append(status, title, actions);
+      if (session.status === "awaiting") {
+        const approvalSlot = document.createElement("div");
+        card.appendChild(approvalSlot);
+        void renderApproval(approvalSlot, session.id, refresh);
+      }
+      list.appendChild(card);
+    }
+  };
+
+  refresh = async (): Promise<void> => {
+    if (loading) return;
+    loading = true;
+    try {
+      if (list.childElementCount === 0) {
+        setFeedback(t("tray.popover.loading"));
+      }
+      const data = await apiGet<{ sessions?: Array<Record<string, unknown>> }>("/api/v1/sessions");
+      const sessions: PopoverSession[] = buildPopoverSessions(data.sessions ?? []);
+      renderSessions(sessions);
+      setFeedback("");
+    } catch (error) {
+      setFeedback(t("tray.popover.failed", { error: String(error) }));
+    } finally {
+      loading = false;
+    }
+  };
+
+  refreshButton.addEventListener("click", () => void refresh());
+  window.addEventListener("focus", () => void refresh());
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) void refresh();
+  });
+  void listen("tray-popover-refresh", () => {
+    void refresh();
+  }).catch(() => {});
+  void listen<string>("tray-locale-changed", (event) => {
+    const locale = String(event.payload ?? "").trim();
+    if (locale !== "en" && locale !== "tr") return;
+    setLocale(locale);
+    heading.textContent = t("tray.popover.title");
+    refreshButton.textContent = t("tray.popover.refresh");
+    void refresh();
+  }).catch(() => {});
+  await refresh();
 }
 
 async function boot(): Promise<void> {
@@ -320,6 +543,21 @@ async function boot(): Promise<void> {
   startMascotAnimation(() => state.formal);
   applyTheme();
   applyLocaleToChrome();
+  void commands.traySetLocale(getLocale()).catch(() => {});
+  void listen<string>("tray-open-session", (event) => {
+    const sessionId = String(event.payload ?? "").trim();
+    if (sessionId) {
+      void commands.trayAckPendingSession(sessionId).catch(() => {});
+      void switchSession(sessionId);
+    }
+  }).catch(() => {});
+  let startupPendingSession: string | null = null;
+  const pendingTraySession = commands
+    .trayTakePendingSession()
+    .then((pending) => {
+      startupPendingSession = String(pending ?? "").trim() || null;
+    })
+    .catch(() => {});
   installWebViewContextMenuLockdown();
   bindImagePreviewClicks();
   bindEvents(showShellView);
@@ -354,6 +592,7 @@ async function boot(): Promise<void> {
       // repository confirmations so a daemon restart forces reconfirmation.
       invalidateActiveRepoConfirmations();
       void refreshCatalog();
+      void commands.trayRefresh().catch(() => {});
     }
     wasHidden = hidden;
   };
@@ -363,8 +602,14 @@ async function boot(): Promise<void> {
   // Keep background pollers active even if the daemon is offline at initial launch,
   // but skip non-essential UI churn while the window is hidden/minimized to tray.
   setInterval(() => {
-    if (document.hidden && !state.pending) return;
-    void poll();
+    runSessionPollTick({
+      hidden: document.hidden,
+      pending: Boolean(state.pending),
+      approvalPending: state.approval?.state === "pending",
+      poll: () => {
+        void poll();
+      },
+    });
   }, 900);
   setInterval(() => {
     if (document.hidden) return;
@@ -430,14 +675,24 @@ async function boot(): Promise<void> {
     } catch {
       storedActiveSession = "";
     }
-    const linked = windowRoute.session_id
-      || new URLSearchParams(location.search).get("session")
-      || restoreState.active_session_id
-      || storedActiveSession;
-    if (typeof linked === "string" && linked && state.sessions.some((row) => row.id === linked)) {
-      await switchSession(linked);
-    } else {
-      newDraft();
+    await pendingTraySession;
+    const epochBeforeStartupSelection = state.selectionEpoch;
+    const startupCandidates = [
+      startupPendingSession,
+      windowRoute.session_id,
+      new URLSearchParams(location.search).get("session"),
+      restoreState.active_session_id,
+      storedActiveSession,
+    ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "");
+    if (state.selectionEpoch === epochBeforeStartupSelection) {
+      const linked = startupCandidates.find((candidate) =>
+        state.sessions.some((row) => row.id === candidate),
+      );
+      if (linked && linked !== state.session) {
+        await switchSession(linked);
+      } else if (!linked) {
+        newDraft();
+      }
     }
     // Initial main-view render.
     renderShellView("chat");
@@ -468,4 +723,8 @@ async function boot(): Promise<void> {
   }
 }
 
-void boot();
+if (new URLSearchParams(location.search).get("popover") === "1") {
+  void bootPopover();
+} else {
+  void boot();
+}

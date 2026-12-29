@@ -27,7 +27,7 @@ Yerel kodlama ajanı harness'ı. İnsan niyeti girer, doğrulanmış yazılım d
 
 ## Önceki öne çıkanlar
 
-- **Çapraz platform işletim sistemi sandbox'ı (v1.0.7):** `fcode-daemon sandbox-exec`, yerel shell komutlarını Linux Landlock `HardRequirement` (soket filtrelemesi olmadan dosya sistemi yalıtımı), macOS Seatbelt SBPL ve Windows çalışma alanına özel AppContainer + kapanışta öldüren Job Object ile sınırlar. Kurulum hatası 126 ile çıkar ve komut sandbox dışında çalıştırılmaz.
+- **Çapraz platform işletim sistemi sandbox'ı (v1.0.7):** `fcode-daemon sandbox-exec`, yerel shell komutlarını Linux Landlock `HardRequirement` (dosya sistemi yalıtımı ve ağ erişimi reddedildiğinde TCP bind/connect reddi; UDP ve diğer soket aileleri kapsanmaz), macOS Seatbelt SBPL ve Windows çalışma alanına özel AppContainer + kapanışta öldüren Job Object ile sınırlar. Kurulum hatası 126 ile çıkar ve komut sandbox dışında çalıştırılmaz.
 - **Yerel kara kutu eval'ler (`crates/fcode-eval`, v1.0.7):** Python olmadan gerçek daemon ve CLI ikililerine karşı `multi_repo`, `policy_denied`, `active_turn_queue`, `edit_verify_undo` ve `swarm_dedup` senaryolarını çalıştırıp CTRF JSON çıktısı üretir.
 - **Çok depolu, ilke ve kuyruk sertleştirmesi (v1.0.7):** yapılandırılmış `ToolPolicyDenied` sınıflandırması, etkin depo `cwd` yönlendirmesi, çok depolu `project_diagnostics`, HTTP 409 `SessionBusy` kuyruğu, atomik `/undo` kontrol noktası koruması (kardeş sembolik bağlantı takasları dahil) ve katı `llamacpp` loopback kontrolü.
 - **Yükleyici ve TUI cilası (v1.0.7):** yalın `SHA256SUMS.txt` dosya adları ile geriye uyumlu Unix/Windows sağlama toplamı doğrulaması, temiz TUI karşılama yolu ve Signal Red paleti, matematiksel görsel anomali kapıları.

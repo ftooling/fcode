@@ -24,7 +24,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use specta::Type;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent,
+};
 use tauri_specta::{collect_commands, collect_events, Builder};
 
 mod tray;
@@ -56,7 +58,7 @@ fn windows_powershell_exe() -> PathBuf {
 
 /// Only the loopback daemon is ever contacted; the URL follows the active
 /// profile, and `FCODE_DAEMON_URL` is accepted only when it targets loopback.
-fn daemon_url() -> String {
+pub(crate) fn daemon_url() -> String {
     let fallback = format!("http://127.0.0.1:{}", fcode_protocol::profile::http_port());
     let Ok(raw) = std::env::var("FCODE_DAEMON_URL") else {
         return fallback;
@@ -1934,7 +1936,7 @@ fn spawn_project_terminal(path: &Path) -> Result<(), String> {
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
             .map_err(|error| format!("cannot open terminal: {error}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
@@ -2224,6 +2226,7 @@ fn merge_restore_state(
         .and_then(Value::as_str)
         .filter(|value| matches!(*value, "en" | "tr"))
     {
+        tray::set_locale(locale);
         object.insert("locale".to_string(), Value::String(locale.to_string()));
     }
     if let Some(theme) = payload
@@ -2427,6 +2430,47 @@ async fn apply_update_and_restart(
     }
 }
 
+#[tauri::command]
+#[specta::specta]
+async fn tray_set_locale(app: AppHandle, locale: String) -> Result<(), String> {
+    tray::set_locale(&locale);
+    tray::notify_locale_changed(&app, &locale);
+    tray::refresh_sessions_off_thread(&app).await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn tray_refresh(app: AppHandle) -> Result<(), String> {
+    tray::refresh_sessions_off_thread(&app).await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn tray_session_action(
+    app: AppHandle,
+    action: String,
+    session_id: String,
+) -> Result<(), String> {
+    match action.trim() {
+        "open" => tray::open_session_in_desktop(&app, &session_id).await,
+        "continue_tui" => tray::continue_session_in_tui(&session_id),
+        _ => Err("unsupported tray session action".to_string()),
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+fn tray_take_pending_session(window: Window) -> Option<String> {
+    tray::take_pending_session(window.label())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn tray_ack_pending_session(window: Window, expected: String) -> Result<(), String> {
+    tray::ack_pending_session(window.label(), &expected);
+    Ok(())
+}
+
 fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
@@ -2459,7 +2503,12 @@ fn specta_builder() -> Builder<tauri::Wry> {
             acknowledge_update_launch,
             window_context,
             open_new_window,
-            apply_update_and_restart
+            apply_update_and_restart,
+            tray_set_locale,
+            tray_refresh,
+            tray_session_action,
+            tray_take_pending_session,
+            tray_ack_pending_session,
         ])
         .events(collect_events![PtyOutput])
 }
@@ -2533,17 +2582,27 @@ pub fn run() {
                 restore_window_bounds(&window);
                 watch_window_bounds(&window);
             }
+            let locale = read_restore_state()
+                .get("locale")
+                .and_then(Value::as_str)
+                .unwrap_or("en")
+                .to_string();
+            tray::set_locale(&locale);
             let _ = tray::setup(app.handle());
             Ok(())
         })
         .build(context)
         .expect("build fcode desktop")
-        .run(|_app, event| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
-                if tray::should_prevent_exit() {
-                    api.prevent_exit();
-                }
+        .run(|app, event| match event {
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::Destroyed,
+                ..
+            } => tray::on_window_destroyed(app, &label),
+            tauri::RunEvent::ExitRequested { api, .. } if tray::should_prevent_exit() => {
+                api.prevent_exit();
             }
+            _ => {}
         });
 }
 
