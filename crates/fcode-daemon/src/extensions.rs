@@ -1025,6 +1025,16 @@ pub fn set_plugin_enabled_in(
     name: &str,
     enabled: bool,
 ) -> Result<(), String> {
+    // A disable must clear a stored user name even when its manifest is now
+    // broken or missing, so the stale name does not enable the plugin later.
+    if !enabled
+        && load_plugin_enable_state(state_path)
+            .enabled_names
+            .iter()
+            .any(|entry| entry == name)
+    {
+        return persist_plugin_enabled(state_path, name, false);
+    }
     let discovery = discover_plugins_in(workspace, user_root, state_path);
     let plugin = discovery
         .plugins
@@ -1035,19 +1045,23 @@ pub fn set_plugin_enabled_in(
                 .plugins
                 .iter()
                 .find(|plugin| plugin.manifest.name == name)
-        });
-    if let Some(plugin) = plugin {
-        if plugin.scope == "workspace" {
-            return Err(WORKSPACE_PLUGIN_NOT_STARTED_REASON.to_string());
-        }
-        return persist_plugin_enabled(state_path, name, enabled);
+        })
+        .ok_or_else(|| discovery.missing_message(name))?;
+    if plugin.scope == "workspace" {
+        return Err(WORKSPACE_PLUGIN_NOT_STARTED_REASON.to_string());
     }
-    if !enabled && discovery.broken_for(name).is_some() {
-        // Disable only clears the enabled name; a broken manifest cannot start
-        // anyway, so it must not prevent turning the plugin off.
-        return persist_plugin_enabled(state_path, name, false);
-    }
-    Err(discovery.missing_message(name))
+    persist_plugin_enabled(state_path, name, enabled)
+}
+
+/// Validate a staged plugin manifest and every file it references before the
+/// staged directory is moved into the user plugin root.
+fn validate_staged_plugin(staging: &Path) -> Result<(), String> {
+    let manifest_path = staging.join("fcode-plugin.toml");
+    let text = fcode_plugin::read_plugin_manifest(&manifest_path)
+        .map_err(|error| format!("fcode-plugin.toml: {error}"))?;
+    // Full Cordis manifest validation catches tools/middleware/MCP issues.
+    let manifest = fcode_plugin::parse_manifest(&text).map_err(|error| error.to_string())?;
+    fcode_plugin::validate_plugin_files(&manifest, staging).map_err(|error| error.to_string())
 }
 
 /// Install a plugin from a pinned Git repository.
@@ -1093,14 +1107,7 @@ pub fn install_plugin_verified(
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
-    let manifest_path = staging.join("fcode-plugin.toml");
-    let parsed = std::fs::read_to_string(&manifest_path)
-        .map_err(|error| format!("fcode-plugin.toml: {error}"))
-        .and_then(|text| {
-            // Full Cordis manifest validation catches tools/middleware/MCP issues.
-            fcode_plugin::parse_manifest(&text).map_err(|error| error.to_string())
-        });
-    if let Err(error) = parsed {
+    if let Err(error) = validate_staged_plugin(&staging) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
@@ -1386,6 +1393,20 @@ pub fn run_micro_bench(workspace: &Path) -> Result<Vec<MicroBench>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn staged_install_validates_referenced_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stage = dir.path().join("stage");
+        std::fs::create_dir_all(&stage).expect("mkdir");
+        std::fs::write(stage.join("fcode-plugin.toml"), prompter_manifest())
+            .expect("write manifest");
+        let error = super::validate_staged_plugin(&stage)
+            .expect_err("a missing referenced prompt file must fail installation");
+        assert!(error.contains("I/O error"), "{error}");
+        std::fs::write(stage.join("prompt.md"), "You are Prompter.\n").expect("write prompt");
+        super::validate_staged_plugin(&stage).expect("complete staged plugin validates");
+    }
+
     #[cfg(unix)]
     #[test]
     fn staged_install_rejects_symlinks() {
@@ -1687,6 +1708,21 @@ args = ["fmt"]
         super::set_plugin_enabled_in(&workspace, &user_root, &state, "legacy", false)
             .expect("disable must not require a valid manifest");
         assert!(super::load_plugin_state_from(&state).is_empty());
+    }
+
+    #[test]
+    fn disable_clears_state_for_a_removed_plugin_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("empty-workspace");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        std::fs::write(&state, r#"{"enabled":["gone"]}"#).expect("write state");
+        super::set_plugin_enabled_in(&workspace, &user_root, &state, "gone", false)
+            .expect("disable must clear a name whose plugin directory is gone");
+        assert!(super::load_plugin_state_from(&state).is_empty());
+        let error = super::set_plugin_enabled_in(&workspace, &user_root, &state, "gone", true)
+            .expect_err("enabling a missing plugin still fails");
+        assert!(error.contains("not installed"), "{error}");
     }
 
     #[test]

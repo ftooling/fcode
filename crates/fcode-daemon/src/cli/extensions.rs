@@ -135,14 +135,62 @@ fn apply_daemon_plugin_state(discovery: &mut extensions::PluginDiscovery, overvi
         }
         let enabled = daemon_plugins
             .and_then(|plugins| {
-                plugins
-                    .iter()
-                    .find(|entry| entry["name"].as_str() == Some(plugin.manifest.name.as_str()))
+                plugins.iter().find(|entry| {
+                    entry["name"].as_str() == Some(plugin.manifest.name.as_str())
+                        && entry["scope"].as_str() == Some("user")
+                })
             })
             .and_then(|entry| entry["enabled"].as_bool())
             .unwrap_or(false);
         plugin.enabled = enabled;
     }
+}
+
+fn daemon_has_user_plugin(overview: &Value, name: &str) -> bool {
+    overview["snapshot"]["plugins"]
+        .as_array()
+        .is_some_and(|plugins| {
+            plugins.iter().any(|entry| {
+                entry["name"].as_str() == Some(name) && entry["scope"].as_str() == Some("user")
+            })
+        })
+}
+
+/// Apply daemon state when available, leaving discovery unchanged when the
+/// daemon is unreachable or its overview request fails.
+async fn refresh_daemon_plugin_state(
+    api: &Api,
+    discovery: &mut extensions::PluginDiscovery,
+) -> Option<String> {
+    match daemon_plugin_overview(api).await {
+        Ok(Some(overview)) => {
+            apply_daemon_plugin_state(discovery, &overview);
+            None
+        }
+        Ok(None) => None,
+        Err(error) => Some(format!(
+            "warning: daemon plugin state unavailable, showing file state: {error}"
+        )),
+    }
+}
+
+/// Resolve the locally discovered plugin a toggle addresses, using the same
+/// user-first precedence as `set_plugin_enabled_in`.
+fn local_plugin_scope<'a>(
+    discovery: &'a extensions::PluginDiscovery,
+    name: &str,
+) -> Option<&'a str> {
+    discovery
+        .plugins
+        .iter()
+        .find(|plugin| plugin.manifest.name == name && plugin.scope == "user")
+        .or_else(|| {
+            discovery
+                .plugins
+                .iter()
+                .find(|plugin| plugin.manifest.name == name)
+        })
+        .map(|plugin| plugin.scope.as_str())
 }
 
 /// Message printed after `fcode plugins install`; a workspace install is
@@ -175,9 +223,20 @@ async fn toggle_plugin(
     api: &Api,
     name: &str,
     enabled: bool,
+    local_scope: Option<&str>,
     save: impl FnOnce() -> Result<(), String>,
 ) -> Result<PluginToggleOutcome, String> {
+    if local_scope == Some("workspace") {
+        return Err(extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON.to_string());
+    }
     if api.health().await {
+        if local_scope == Some("user") {
+            let overview = api.get("/api/v1/plugins").await?;
+            if !daemon_has_user_plugin(&overview, name) {
+                save()?;
+                return Ok(PluginToggleOutcome::NextDaemonStart);
+            }
+        }
         let action = if enabled { "enable" } else { "disable" };
         let path = format!("/api/v1/plugins/{}/{action}", urlencode(name));
         match api.post(&path, json!({})).await {
@@ -205,8 +264,8 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
             run_async(async move {
                 let mut discovery = extensions::discover_plugins_detailed(&cwd);
                 let api = Api::new()?;
-                if let Some(overview) = daemon_plugin_overview(&api).await? {
-                    apply_daemon_plugin_state(&mut discovery, &overview);
+                if let Some(warning) = refresh_daemon_plugin_state(&api, &mut discovery).await {
+                    eprintln!("{warning}");
                 }
                 if json {
                     println!(
@@ -343,14 +402,17 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
                 .cloned()
                 .ok_or("plugins enable/disable requires a name")?;
             let enabled = command == "enable";
+            let discovery = extensions::discover_plugins_detailed(&cwd);
+            let local_scope = local_plugin_scope(&discovery, &name).map(str::to_string);
             run_async(async move {
                 let api = Api::new()?;
                 let save_name = name.clone();
                 let save_cwd = cwd.clone();
-                let outcome = toggle_plugin(&api, &name, enabled, move || {
-                    extensions::set_plugin_enabled(&save_cwd, &save_name, enabled)
-                })
-                .await?;
+                let outcome =
+                    toggle_plugin(&api, &name, enabled, local_scope.as_deref(), move || {
+                        extensions::set_plugin_enabled(&save_cwd, &save_name, enabled)
+                    })
+                    .await?;
                 match outcome {
                     PluginToggleOutcome::Daemon | PluginToggleOutcome::File => {
                         println!("{} {name}", if enabled { "enabled" } else { "disabled" });
@@ -1113,6 +1175,13 @@ mod tests {
     async fn spawn_plugin_daemon(
         error: Option<&'static str>,
     ) -> (Api, tokio::task::JoinHandle<()>) {
+        spawn_plugin_daemon_with_plugins(error, json!([])).await
+    }
+
+    async fn spawn_plugin_daemon_with_plugins(
+        error: Option<&'static str>,
+        plugins: Value,
+    ) -> (Api, tokio::task::JoinHandle<()>) {
         use axum::extract::Path as AxumPath;
         use axum::http::StatusCode;
         use axum::routing::{get, post};
@@ -1130,8 +1199,19 @@ mod tests {
                 }
             }
         };
+        let overview = json!({ "snapshot": { "plugins": plugins } });
         let app = Router::new()
             .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
+            .route(
+                "/api/v1/plugins",
+                get({
+                    let overview = overview.clone();
+                    move || {
+                        let overview = overview.clone();
+                        async move { Json(overview) }
+                    }
+                }),
+            )
             .route("/api/v1/plugins/{name}/enable", post(handler))
             .route("/api/v1/plugins/{name}/disable", post(handler));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1145,10 +1225,92 @@ mod tests {
         (api, server)
     }
 
+    #[test]
+    fn local_plugin_scope_uses_user_first_precedence() {
+        let both = extensions::PluginDiscovery {
+            plugins: vec![listed_workspace("twin"), listed("twin", false)],
+            broken: Vec::new(),
+        };
+        assert_eq!(local_plugin_scope(&both, "twin"), Some("user"));
+        let workspace_only = extensions::PluginDiscovery {
+            plugins: vec![listed_workspace("twin")],
+            broken: Vec::new(),
+        };
+        assert_eq!(
+            local_plugin_scope(&workspace_only, "twin"),
+            Some("workspace")
+        );
+        assert_eq!(local_plugin_scope(&workspace_only, "missing"), None);
+    }
+
+    #[test]
+    fn list_ignores_builtin_state_for_unloaded_user_plugin_same_name() {
+        let mut discovery = extensions::PluginDiscovery {
+            plugins: vec![listed("custom-statusline-plugin", false)],
+            broken: Vec::new(),
+        };
+        let overview = json!({
+            "snapshot": { "plugins": [
+                {
+                    "name": "custom-statusline-plugin",
+                    "scope": "builtin",
+                    "enabled": true
+                }
+            ]}
+        });
+        apply_daemon_plugin_state(&mut discovery, &overview);
+        assert!(
+            !discovery.plugins[0].enabled,
+            "a builtin record must not enable an unloaded user plugin with the same name"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_warns_and_keeps_file_state_when_daemon_overview_fails() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        let app = Router::new()
+            .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
+            .route(
+                "/api/v1/plugins",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "overview failed") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let api = Api::with_base(format!("http://{addr}")).expect("api");
+        let mut discovery = extensions::PluginDiscovery {
+            plugins: vec![listed("quiet", true)],
+            broken: Vec::new(),
+        };
+        let warning = refresh_daemon_plugin_state(&api, &mut discovery)
+            .await
+            .expect("overview failure must return a warning");
+        assert!(
+            warning.contains("daemon plugin state unavailable") && warning.contains("file state"),
+            "{warning}"
+        );
+        assert!(
+            discovery.plugins[0].enabled,
+            "the file-derived state must remain when the overview fails"
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn toggle_uses_a_running_daemon_instead_of_writing_the_file() {
-        let (api, server) = spawn_plugin_daemon(None).await;
-        let outcome = toggle_plugin(&api, "known", true, || {
+        let (api, server) = spawn_plugin_daemon_with_plugins(
+            None,
+            json!([{ "name": "known", "scope": "user", "enabled": false }]),
+        )
+        .await;
+        let outcome = toggle_plugin(&api, "known", true, Some("user"), || {
             Err("the shared state file must not be touched".to_string())
         })
         .await
@@ -1161,7 +1323,7 @@ mod tests {
     async fn toggle_of_plugin_unknown_to_the_daemon_writes_the_file_for_next_start() {
         let (api, server) = spawn_plugin_daemon(Some("plugin resource not found: fresh")).await;
         let saved = std::cell::Cell::new(false);
-        let outcome = toggle_plugin(&api, "fresh", true, || {
+        let outcome = toggle_plugin(&api, "fresh", true, None, || {
             saved.set(true);
             Ok(())
         })
@@ -1169,6 +1331,58 @@ mod tests {
         .expect("fallback toggle");
         assert_eq!(outcome, PluginToggleOutcome::NextDaemonStart);
         assert!(saved.get());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn toggle_of_unloaded_user_plugin_with_builtin_twin_writes_state_for_next_start() {
+        let (api, server) = spawn_plugin_daemon_with_plugins(
+            None,
+            json!([{
+                "name": "custom-statusline-plugin",
+                "scope": "builtin",
+                "enabled": true
+            }]),
+        )
+        .await;
+        let saved = std::cell::Cell::new(false);
+        let outcome = toggle_plugin(&api, "custom-statusline-plugin", true, Some("user"), || {
+            saved.set(true);
+            Ok(())
+        })
+        .await
+        .expect("unloaded user plugin falls back to the state file");
+        assert_eq!(outcome, PluginToggleOutcome::NextDaemonStart);
+        assert!(
+            saved.get(),
+            "the intended user plugin state must be persisted"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn toggle_refuses_workspace_only_target_before_calling_the_daemon() {
+        let (api, server) = spawn_plugin_daemon(None).await;
+        for enabled in [true, false] {
+            let saved = std::cell::Cell::new(false);
+            let error = toggle_plugin(
+                &api,
+                "custom-statusline-plugin",
+                enabled,
+                Some("workspace"),
+                || {
+                    saved.set(true);
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("workspace plugins cannot be toggled");
+            assert_eq!(error, extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON);
+            assert!(
+                !saved.get(),
+                "a refused workspace toggle must not write state"
+            );
+        }
         server.abort();
     }
 
@@ -1181,7 +1395,7 @@ mod tests {
         let addr = listener.local_addr().expect("listener addr");
         let api = Api::with_base(format!("http://{addr}")).expect("api");
         let saved = std::cell::Cell::new(false);
-        let outcome = toggle_plugin(&api, "quiet", false, || {
+        let outcome = toggle_plugin(&api, "quiet", false, None, || {
             saved.set(true);
             Ok(())
         })
