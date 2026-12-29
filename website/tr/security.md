@@ -178,7 +178,7 @@ Telemetri yerel önceliklidir ve isteğe bağlıdır, sonradan geri alınacak bi
 - Journal başına bir yazıcı kilidi, sembolik bağlantı takma adları dahil.
 - IPC çerçeveleri 4 MiB ile sınırlıdır.
 - Unix soketi `0600` moduyla oluşturulur; kaldırmadan önce soket türü ve dev/ino denetlenir.
-- Windows adlandırılmış kanalları v1.x'te varsayılan kullanıcı güvenlik tanımlayıcısına güvenir; özel bir ACL yol haritası maddesidir.
+- Windows adlandırılmış kanalları v1.x'te varsayılan kullanıcı güvenlik tanımlayıcısına güvenir; özel bir ACL [yol haritasında](https://github.com/ftooling/fcode/blob/main/docs/ROADMAP.md) listelenir.
 - Bir çökme yetim kalmış bir araç yan etkisini asla yeniden yürütmez; claim başarısız olarak kapatılır.
 
 ## Güvenlik açığı bildirme

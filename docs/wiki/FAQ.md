@@ -157,10 +157,13 @@ scrubbed issue bundle locally on demand.
 
 ## Why is the HTTP API unauthenticated?
 
-Because it binds to loopback only and the product targets a single-user machine.
-It accepts loopback `Host` values, rejects non-loopback `Origin` values, and
-sends no permissive CORS header. Do not expose port `8899` to a network:
-remote daemon mode with token auth is on the roadmap, not shipped.
+By default it binds to loopback only and the product targets a single-user
+machine. It accepts loopback `Host` values, rejects non-loopback `Origin`
+values, and sends no permissive CORS header. Do not expose port `8899` to a
+network. Non-loopback binds require `FCODE_ALLOW_REMOTE_API=1` and
+`FCODE_API_TOKEN`, and then every request needs `Authorization: Bearer <token>`;
+see the [Security Model](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
+Planned remote access is in the [Roadmap](https://github.com/ftooling/fcode/blob/main/docs/ROADMAP.md).
 
 ## Which platforms are supported?
 

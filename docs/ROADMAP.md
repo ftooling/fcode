@@ -1,16 +1,61 @@
 # fcode Roadmap
 
-Status: v1.0.7 shipped (`8ed4ba4`); `v1.0.8` hardening PR #81 in review. The milestones below after `v1.0.7` are upcoming work.
+Status: latest release is v1.0.10 ([Releases](https://github.com/ftooling/fcode/releases)). The milestones below are upcoming work.
 
 ---
 
 ## v1.1.0: in progress
 
-- Token-level assistant streaming: OpenAI-compatible/Ollama SSE deltas flow
-  through `EngineNotification::Delta` into daemon SSE `delta` events, IPC
-  `AssistantDelta` notifications, ACP `AgentMessageChunk` updates, TUI
-  provisional bubbles, and batched Desktop rendering. Non-streaming providers
-  emit no deltas and still deliver the durable final message.
+Milestone: [v1.1.0](https://github.com/ftooling/fcode/milestone/3)
+
+Open:
+
+- First-class `--worktree` isolation for one session ([#65](https://github.com/ftooling/fcode/issues/65), [PR #89](https://github.com/ftooling/fcode/pull/89)).
+- Rich tray popover, live session rows, and ask notifications ([PR #91](https://github.com/ftooling/fcode/pull/91)).
+- Desktop and CLI/TUI use the same data folder and config folder ([#114](https://github.com/ftooling/fcode/issues/114)).
+- A CLI command that starts the daemon exits with piped output on Windows ([#112](https://github.com/ftooling/fcode/issues/112)).
+- `fcode plugins` sees the manifest v2 plugins that the daemon loads ([#111](https://github.com/ftooling/fcode/issues/111)).
+- Command groups answer `--help`, and a near miss names the closest command ([#113](https://github.com/ftooling/fcode/issues/113)).
+- Pin the execution environment across remote repository validation and dispatch ([#73](https://github.com/ftooling/fcode/issues/73)).
+- CI formats, lints, and tests the desktop Rust crate ([#97](https://github.com/ftooling/fcode/issues/97)).
+- Website pages show the product with real pictures ([#128](https://github.com/ftooling/fcode/issues/128)).
+- Website pages have their own description and preview picture ([#127](https://github.com/ftooling/fcode/issues/127)).
+
+Done (merged):
+
+- Token-level assistant streaming across providers, daemon SSE, IPC, ACP, TUI, and Desktop ([#86](https://github.com/ftooling/fcode/pull/86)).
+- Repository-scoped policy rules and hard deny paths ([#90](https://github.com/ftooling/fcode/pull/90)).
+- Optional post-edit LSP diagnostics ([#92](https://github.com/ftooling/fcode/pull/92)).
+
+---
+
+## v1.2.0: next
+
+Milestone: [v1.2.0](https://github.com/ftooling/fcode/milestone/2)
+
+- Follow a project's `AGENTS.md` without granting permissions ([#118](https://github.com/ftooling/fcode/issues/118)).
+- Let the agent load enabled installed skills ([#119](https://github.com/ftooling/fcode/issues/119)).
+- Keep long sessions inside the model context window ([#120](https://github.com/ftooling/fcode/issues/120)).
+- Cache MCP tool lists, reconnect when needed, and allow per-server tool toggles ([#64](https://github.com/ftooling/fcode/issues/64)).
+- Hand off or fork a session with a clean summary, without destructive auto-compaction ([#62](https://github.com/ftooling/fcode/issues/62)).
+- Add per-session and per-turn spend caps with a live token readout ([#63](https://github.com/ftooling/fcode/issues/63)).
+- Install a plugin's programs together with the plugin ([#115](https://github.com/ftooling/fcode/issues/115)).
+- Import sessions from other coding agents ([#121](https://github.com/ftooling/fcode/issues/121)).
+- Sign in to remote MCP servers with OAuth ([#124](https://github.com/ftooling/fcode/issues/124)).
+- Ask to widen file access when the OS sandbox denies a command ([#61](https://github.com/ftooling/fcode/issues/61)).
+- Repair common problems with `fcode doctor --fix` ([#122](https://github.com/ftooling/fcode/issues/122)).
+- `.deb` and AppImage packages for Linux ([#123](https://github.com/ftooling/fcode/issues/123)).
+- Publish Homebrew tap, Scoop bucket, WinGet submission, and AUR package ([#66](https://github.com/ftooling/fcode/issues/66)).
+- crates.io OIDC Trusted Publishing, MCP Registry `server.json`, and Zed ACP check ([#67](https://github.com/ftooling/fcode/issues/67)).
+
+---
+
+## v1.3.0: later
+
+Milestone: [v1.3.0](https://github.com/ftooling/fcode/milestone/4)
+
+- Pair another device with your own daemon, off by default and end-to-end encrypted ([#125](https://github.com/ftooling/fcode/issues/125)).
+- Web client for paired devices ([#126](https://github.com/ftooling/fcode/issues/126)).
 
 ---
 
@@ -36,12 +81,6 @@ Status: v1.0.7 shipped (`8ed4ba4`); `v1.0.8` hardening PR #81 in review. The mil
   strict validation, bounded schema_version=1 declarative panels, escaped host
   rendering on Desktop and TUI, surgical accent theming, and per-session
   activation across CLI, TUI, Desktop, and API.
-- Native per-session notes in SQLite (`session_notes`, schema v5): CLI
-  `fcode notes list|add|delete|export`, TUI `/note` and `/notes`, Desktop
-  Inspector Notes, and transcript export integration.
-- Detached daemon turns surviving client disconnects with `async: true`
-  acknowledgement, turn status endpoint, journal/SSE replay, and detached
-  Desktop daemon launch.
 - Canonical repository mutation locks with bounded queueing, structured
   `workspace_lock_busy` errors, SIGKILL-safe advisory release, and Windows Job
   Object child-tree teardown for external MCP and plugin processes.
@@ -53,22 +92,12 @@ Status: v1.0.7 shipped (`8ed4ba4`); `v1.0.8` hardening PR #81 in review. The mil
 
 ## v1.0.5: shipped
 
-- Native Google Vertex AI dialect with pure-Rust ADC/OAuth2 Bearer auth
-  (service-account JWT, authorized_user refresh token, gcloud fallback, cached
-  tokens), global/regional endpoints, native Gemini `functionResponse`,
-  `thoughtSignature` round-trip, and cached token usage.
 - Honest 330-provider catalog with supported/unsupported wire metadata, 25
   presets including `google-vertex`, and local Ollama/LM Studio/llama.cpp/vLLM
   detection.
 - Two-step provider setup (pick provider, paste key or 1-click local/ADC,
   Connect & Test) with Collapsible Advanced / Manual Edit parity across CLI,
   TUI, and Desktop via shared daemon APIs.
-- Per-session `max_steps`, model-aware default `max_tokens`, per-session/prompt
-  `model#variant`, `runtime_mode`, `system_prompt_append`, and structured
-  tool/usage events across ACP and daemon SSE.
-- Per-session external MCP client over stdio, Streamable HTTP, and SSE with
-  ephemeral `mcp_servers`, static `mcp.json`, headless trust policy,
-  `mcp__<server>__<tool>` namespacing, per-server timeouts, and teardown.
 - Enriched opt-in anonymous PostHog `turn_completed` metrics (aggregate tokens,
   steps, stop reason, duration, permission mode, surface, masked provider) with
   zero PII.
@@ -91,9 +120,6 @@ Status: v1.0.7 shipped (`8ed4ba4`); `v1.0.8` hardening PR #81 in review. The mil
   full-width panels, reachable bottom cards, and no horizontal chat overflow.
 - Canonical square brand mark and `fcode` / `f*ckcode` wordmark on About and
   onboarding, with no text-letter logo fallback.
-- Real short git commit SHA baked into every binary plus About metadata, and
-  release metadata fidelity, bindings drift, source-language, and sitemap CI
-  guards.
 - English-only source language policy with a tested guard; Russian comments
   removed from source, tests, and docs.
 
@@ -181,37 +207,21 @@ Status: v1.0.7 shipped (`8ed4ba4`); `v1.0.8` hardening PR #81 in review. The mil
 
 ---
 
-## After 1.0: platform, distribution, and remaining engine milestones
+## Ideas, not planned yet
 
-Still-future engine items:
-
-1. **External MCP tool invocation** (shipped in v1.0.5 for stdio,
-   Streamable HTTP, and SSE; schema lock verification applies to fcode's own
-   MCP server, while user external servers are discovered at connect time).
-
-2. **Swarm synthesis and review**
-   - orchestrator reads worker results and produces a synthesis;
-   - optional patch extraction from worktrees;
-   - human-approved apply/merge flow;
-   - no automatic merge.
-
-3. **Durable multi-process swarm**
-   - shared lock registry outside one daemon process;
-   - cross-process conflict events;
-   - recovery for interrupted swarm runs.
-
-4. **Harness bridge companions**
-   - publish `agy-bridge`, `codex-bridge`, and `claude-bridge` repositories;
-   - signed manifests and revocation;
-   - no remote code execution without a reviewed manifest.
-
-Platform and distribution hardening:
-
-- Windows AppContainer and macOS Seatbelt shell sandboxes shipped in v1.0.7 with real CI escape tests (desktop PTY sandboxing on Windows/macOS remains next).
+- Swarm synthesis and review: orchestrator reads worker results and produces a
+  synthesis, with optional patch extraction from worktrees and a human-approved
+  apply/merge flow; no automatic merge.
+- Durable multi-process swarm: shared lock registry outside one daemon process,
+  cross-process conflict events, and recovery for interrupted runs.
+- Harness bridge companions: publish `agy-bridge`, `codex-bridge`, and
+  `claude-bridge` repositories with signed manifests and revocation; no remote
+  code execution without a reviewed manifest.
+- Desktop terminal sandboxing on Windows and macOS.
 - Signed Windows installer and release provenance (SLSA-style attestations).
 - Reproducible builds and SBOM.
-- Larger-session pagination and compaction strategy in the TUI.
-- Remote daemon mode with token auth and explicit origin policy (never default).
+- Pagination for very large sessions in the TUI.
+- Dedicated ACLs for Windows named pipes.
 
 ---
 

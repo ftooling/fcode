@@ -293,7 +293,7 @@ Telemetry is local-first and opt-in, with nothing to undo afterwards:
 - The Unix socket is created with mode `0600`; socket type and dev/ino are
   checked before removal.
 - Windows named pipes rely on the default user security descriptor in v1.x; a
-  dedicated ACL is a roadmap item.
+  dedicated ACL is listed in the [Roadmap](https://github.com/ftooling/fcode/blob/main/docs/ROADMAP.md).
 - A crash never re-executes an orphaned tool side effect; the claim is closed as
   failed.
 

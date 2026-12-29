@@ -417,7 +417,7 @@ it into the DOM; do not add unsanitized HTML.
   socket itself is mode `0600`. Socket type and dev/ino are checked before
   removal.
 - Windows named pipes rely on the default user security descriptor in v1.0; a
-  dedicated ACL is a roadmap item.
+  dedicated ACL is listed in the [Roadmap](ROADMAP.md).
 - A crash never re-executes an orphaned tool side effect; the claim is closed as
   failed.
 
