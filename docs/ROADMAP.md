@@ -23,7 +23,7 @@ Open:
 
 Done (merged):
 
-- Token-level assistant streaming across providers, daemon SSE, IPC, ACP, TUI, and Desktop ([#86](https://github.com/ftooling/fcode/pull/86)).
+- Token-level assistant streaming for OpenAI-compatible and Ollama providers, through daemon SSE, IPC, ACP, TUI, and Desktop ([#86](https://github.com/ftooling/fcode/pull/86)).
 - Repository-scoped policy rules and hard deny paths ([#90](https://github.com/ftooling/fcode/pull/90)).
 - Optional post-edit LSP diagnostics ([#92](https://github.com/ftooling/fcode/pull/92)).
 

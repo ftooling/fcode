@@ -159,7 +159,7 @@ scrubbed issue bundle locally on demand.
 
 By default it binds to loopback (`127.0.0.1:8899`) and targets a single user on
 one machine. Every request goes through a token and loopback guard: if
-`FCODE_API_TOKEN` is set (non-empty), all requests on every bind require
+`FCODE_API_TOKEN` holds a non-blank value, all requests on every bind require
 `Authorization: Bearer <token>`. The guard also accepts only loopback `Host`
 values (`127.0.0.1`, `localhost`, `[::1]`), rejects cross-site `Sec-Fetch-Site`
 and non-loopback `Origin` values, and sends no permissive CORS header. Do not

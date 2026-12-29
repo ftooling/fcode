@@ -31,7 +31,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ### Fixes & Security Hardening
 
-- MCP `web_fetch` now follows redirects manually up to 5 hops, revalidates scheme, host, SSRF rules, DNS pinning, and redirect loops on every hop, enforces a 10-second overall deadline, and returns the final URL.
+- MCP `web_fetch` now follows redirects manually up to 5 hops, revalidates scheme, host, SSRF rules, DNS pinning, and redirect loops on every hop, keeps a 10-second time budget for the HTTP requests, and returns the final URL.
 
 **Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.8...v1.0.9
 

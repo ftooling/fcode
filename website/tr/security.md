@@ -146,7 +146,7 @@ Salt okunur swarm rolleri `read_file`, `search`, `web_fetch` ve `docs_lookup` ç
 - Sağlayıcı yönlendirmeleri devre dışıdır; TLS rustls kullanır. Yerleşik sağlayıcılar HTTPS gerektirir; özel sağlayıcılar HTTPS veya loopback HTTP'ye izin verir.
 - Masaüstü `add_custom_provider` komutu özel, link-local ve metadata IP literal'lerini (loopback dışında) ve metadata benzeri host adlarını reddeder.
 - MCP OAuth kaynak meta verileri HTTPS, aynı kaynak olmalıdır ve özel/IMDS adresleri engellenir. Uzak MCP sunucuları ilk bağlantıdan önce aynı kaynak ve özel adres doğrulamasından geçer.
-- Daemon HTTP API'si yalnızca loopback `Host` değerlerini kabul eder, açık loopback dışı `Origin` değerlerini ve siteler arası tarayıcı isteklerini reddeder ve `FCODE_API_TOKEN` ayarlıysa her bağlamada `Authorization: Bearer <token>` gerektirir. Loopback dışı bağlamalar ayrıca `FCODE_ALLOW_REMOTE_API=1` ve bir token gerektirir. Daemon izin verici bir CORS başlığı göndermez, böylece bir tarayıcı yanıtları okuyamaz.
+- Daemon HTTP API'si yalnızca loopback `Host` değerlerini kabul eder, açık loopback dışı `Origin` değerlerini ve siteler arası tarayıcı isteklerini reddeder ve `FCODE_API_TOKEN` boş olmayan bir değer taşıyorsa her bağlamada `Authorization: Bearer <token>` gerektirir. Loopback dışı bağlamalar ayrıca `FCODE_ALLOW_REMOTE_API=1` ve bir token gerektirir. Daemon izin verici bir CORS başlığı göndermez, böylece bir tarayıcı yanıtları okuyamaz.
 - SSRF, dosya sistemi sınırı ve shell politikası hataları hepsi kapalı biçimde başarısız olur; DNS doğrulaması istek adresine sabitlenir ve reddedilen bir kanonikleştirme asla çözülmemiş sözcüksel bir yola düşmez.
 
 ::: warning Artık risk

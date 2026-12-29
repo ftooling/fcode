@@ -243,7 +243,7 @@ inside their worktree.
   validation before the first connection.
 - The daemon HTTP API accepts loopback `Host` values only, rejects explicit
   non-loopback `Origin` values and cross-site browser requests, and requires
-  `Authorization: Bearer <token>` on every bind when `FCODE_API_TOKEN` is set.
+  `Authorization: Bearer <token>` on every bind when `FCODE_API_TOKEN` holds a non-blank value.
   Non-loopback binds also require `FCODE_ALLOW_REMOTE_API=1` and a token. The
   daemon sends no permissive CORS header, so a browser cannot read responses.
 - SSRF, filesystem-boundary, and shell policy failures all fail closed; DNS
