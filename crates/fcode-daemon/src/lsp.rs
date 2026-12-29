@@ -303,6 +303,11 @@ enum DiagnosticsError {
     /// The stream lost or corrupted messages, or a server request overran the
     /// deadline. The result cannot be trusted as a clean file.
     Failed,
+    /// The warm entry was poisoned by a cancelled exchange or an intended
+    /// retirement before this exchange began. The caller must drop its
+    /// handle and retry on a fresh server instead of reading this server's
+    /// queue, which may hold a publication that belongs to no live edit.
+    Untrusted,
 }
 
 /// LRU of documents announced to one server: URI -> last sent version.
@@ -435,10 +440,13 @@ struct LspServer {
     /// became unreadable. Diagnostics must then fail instead of claiming the
     /// file has no problems.
     dropped: Arc<AtomicBool>,
-    /// The previous exchange on this server was cancelled before completing:
-    /// its queue may still hold a publication that belongs to no live edit.
-    /// `get_or_start` refuses to reuse such a server.
-    untrusted: bool,
+    /// Poison switch shared with the manager (see `WarmHandle`): a
+    /// cancelled exchange sets it while still holding the async lock, and
+    /// every intentional retirement sets it before releasing the lock or
+    /// removing the map entry. `diagnostics` checks it on entry so a caller
+    /// that queued on the mutex never starts an exchange over the previous
+    /// holder's leftovers, and `get_or_start` refuses to reuse the entry.
+    untrusted: Arc<AtomicBool>,
     /// The result of this exchange was accepted from a publication without
     /// `version`. The server may hold further publications for the same
     /// edit, and those would pass the URI and version checks of a later
@@ -606,7 +614,7 @@ impl LspServer {
             rx,
             queue_bytes,
             dropped,
-            untrusted: false,
+            untrusted: Arc::new(AtomicBool::new(false)),
             unversioned_result: false,
             reader_task: Some(reader_task),
             next_id: 1,
@@ -811,6 +819,9 @@ impl LspServer {
             Ok(uri) => uri.to_string(),
             Err(_) => return Ok(None),
         };
+        if self.untrusted.load(Ordering::Acquire) {
+            return Err(DiagnosticsError::Untrusted);
+        }
         if self.dropped.load(Ordering::Acquire) {
             return Err(DiagnosticsError::Failed);
         }
@@ -938,29 +949,27 @@ impl Drop for LspServer {
 /// between a written `didChange` and its publication, leaving the warm
 /// server with an unattributable publication queued, or with a partial
 /// protocol frame in its stdin. Unless the exchange completed and disarmed
-/// the guard, dropping it poisons the server so the manager never reuses
-/// it, and terminates the process.
+/// the guard, dropping it poisons the shared flag and terminates the
+/// process.
+///
+/// Both actions are deliberately lock-free. `diagnostics_after_edit`
+/// declares this guard after taking the async lock, so the guard drops
+/// while the cancelled task still holds the lock permit: a caller queued
+/// on the mutex observes the poison when it acquires the lock, and the
+/// `ProcessGuard` termination cannot be skipped by a racing lock holder.
 struct ExchangeGuard {
-    server: Option<Arc<AsyncMutex<LspServer>>>,
-}
-
-impl ExchangeGuard {
-    fn disarm(&mut self) {
-        self.server = None;
-    }
+    untrusted: Option<Arc<AtomicBool>>,
+    proc: Option<Arc<ProcessGuard>>,
 }
 
 impl Drop for ExchangeGuard {
     fn drop(&mut self) {
-        let Some(server) = self.server.take() else {
+        let Some(untrusted) = self.untrusted.take() else {
             return;
         };
-        // `diagnostics_after_edit` creates this guard before taking the
-        // async lock, so when a cancellation drops the exchange future the
-        // lock guard is released first and this `try_lock` succeeds.
-        if let Ok(mut server) = server.try_lock() {
-            server.untrusted = true;
-            server.shutdown();
+        untrusted.store(true, Ordering::Release);
+        if let Some(proc) = self.proc.take() {
+            proc.kill();
         }
     }
 }
@@ -1177,6 +1186,19 @@ struct ServerEntry {
     server: Arc<AsyncMutex<LspServer>>,
     guard: Arc<ProcessGuard>,
     command: ServerCommand,
+    /// Same `Arc` as `LspServer::untrusted`; readable without the lock so
+    /// reuse checks and retirement do not need to win the mutex.
+    untrusted: Arc<AtomicBool>,
+}
+
+/// Live handle returned by `get_or_start`: the server mutex plus the two
+/// shared objects an exchange needs for lock-free cleanup (poison flag and
+/// process guard), so cancellation remains effective while another task
+/// holds or takes the mutex.
+struct WarmHandle {
+    server: Arc<AsyncMutex<LspServer>>,
+    untrusted: Arc<AtomicBool>,
+    proc: Arc<ProcessGuard>,
 }
 
 /// Terminates an evicted or removed server: first the process tree, then the
@@ -1333,7 +1355,7 @@ impl LspManager {
         language: LspLanguage,
         root: PathBuf,
         authorize: &F,
-    ) -> Option<Arc<AsyncMutex<LspServer>>>
+    ) -> Option<WarmHandle>
     where
         F: Fn(&str, &[String]) -> bool,
     {
@@ -1369,17 +1391,16 @@ impl LspManager {
                 }
                 return None;
             }
-            // A cancelled exchange poisons its server: its queue may hold
-            // a publication that belongs to no live edit. Retire such an
-            // entry and fall through to start a fresh server instead of
-            // letting the next edit accept the leftover.
-            let poisoned = entry
-                .server
-                .try_lock()
-                .map(|server| server.untrusted)
-                .unwrap_or(false);
-            if !poisoned {
-                return Some(entry.server);
+            // A cancelled exchange or an intentional retirement poisoned
+            // this entry: retire it and fall through to start a fresh
+            // server instead of letting this edit accept the leftovers.
+            // The flag is an atomic, so a busy server is checked too.
+            if !entry.untrusted.load(Ordering::Acquire) {
+                return Some(WarmHandle {
+                    server: entry.server,
+                    untrusted: entry.untrusted,
+                    proc: entry.guard,
+                });
             }
             if let Some(removed) = self.remove_if_current(&key, &entry.server) {
                 retire_server(removed).await;
@@ -1398,6 +1419,7 @@ impl LspManager {
         };
         server.diagnostics_timeout = self.diagnostics_timeout;
         let guard = server.guard.clone();
+        let untrusted = Arc::clone(&server.untrusted);
         let server = Arc::new(AsyncMutex::new(server));
         let mut existing_race = None;
         let evicted = {
@@ -1411,14 +1433,19 @@ impl LspManager {
                 return None;
             }
             if let Some(existing) = servers.get(&key) {
-                let authorized = authorize(&existing.command.program, &existing.command.args);
-                let existing_server = existing.server.clone();
+                let authorized = authorize(&existing.command.program, &existing.command.args)
+                    && !existing.untrusted.load(Ordering::Acquire);
+                let existing_handle = WarmHandle {
+                    server: existing.server.clone(),
+                    untrusted: existing.untrusted.clone(),
+                    proc: existing.guard.clone(),
+                };
                 let stale = if authorized {
                     None
                 } else {
                     servers.remove(&key)
                 };
-                existing_race = Some((authorized, existing_server, stale));
+                existing_race = Some((authorized, existing_handle, stale));
                 None
             } else {
                 servers.insert(
@@ -1427,21 +1454,26 @@ impl LspManager {
                         server: server.clone(),
                         guard: Arc::clone(&guard),
                         command,
+                        untrusted: Arc::clone(&untrusted),
                     },
                 )
             }
         };
-        if let Some((authorized, existing_server, stale)) = existing_race {
+        if let Some((authorized, existing_handle, stale)) = existing_race {
             guard.kill();
             if let Some(stale) = stale {
                 retire_server(stale).await;
             }
-            return authorized.then_some(existing_server);
+            return authorized.then_some(existing_handle);
         }
         if let Some(evicted) = evicted {
             retire_server(evicted).await;
         }
-        Some(server)
+        Some(WarmHandle {
+            server,
+            untrusted,
+            proc: guard,
+        })
     }
 
     fn remove_if_current(
@@ -1502,50 +1534,84 @@ impl LspManager {
         let root =
             std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let server = self
-            .get_or_start(language, root.clone(), &authorize)
-            .await?;
-        // Declared before the async lock guard so a cancellation releases
-        // the lock first and runs the cleanup second. The guard is armed
-        // only once this task holds the server.
-        let mut exchange = ExchangeGuard { server: None };
-        let mut guard = server.lock().await;
-        exchange.server = Some(Arc::clone(&server));
-        let outcome = guard.diagnostics(&root, &path).await;
-        exchange.disarm();
-        match outcome {
-            Ok(result) => {
-                if guard.unversioned_result {
-                    // The result came from an unversioned publication; any
-                    // leftovers for the same edit would pass the checks of
-                    // the next one, so retire the server but keep the result.
+        // One retry after an `Untrusted` hit: the poisoned or retired warm
+        // entry is torn down and this edit then runs against a fresh
+        // server, so a caller that queued behind a cancellation or an
+        // intended retirement still gets diagnostics for its own edit.
+        let mut fresh_try = true;
+        loop {
+            let handle = self
+                .get_or_start(language, root.clone(), &authorize)
+                .await?;
+            let mut guard = handle.server.lock().await;
+            // Declared after the async lock guard so a cancellation drops
+            // this first: the poison lands and the process dies while the
+            // cancelled task still holds the lock permit, so the next
+            // holder can only ever see the poisoned state.
+            let mut exchange = ExchangeGuard {
+                untrusted: Some(Arc::clone(&handle.untrusted)),
+                proc: Some(Arc::clone(&handle.proc)),
+            };
+            let outcome = guard.diagnostics(&root, &path).await;
+            exchange.untrusted = None;
+            exchange.proc = None;
+            let key = ServerKey {
+                language,
+                root: root.clone(),
+            };
+            match outcome {
+                Ok(result) => {
+                    if guard.unversioned_result {
+                        // The result came from an unversioned publication;
+                        // leftovers for the same edit would pass the next
+                        // one's checks, so retire the server but keep the
+                        // result. Poison and removal happen while the
+                        // server lock is still held: no queued caller can
+                        // take this entry between the decision and its
+                        // effects.
+                        handle.untrusted.store(true, Ordering::Release);
+                        guard.shutdown();
+                        let removed = self.remove_if_current(&key, &handle.server);
+                        drop(guard);
+                        if let Some(removed) = removed {
+                            retire_server(removed).await;
+                        }
+                    }
+                    return result;
+                }
+                Err(DiagnosticsError::TimedOut) => {
+                    handle.untrusted.store(true, Ordering::Release);
                     guard.shutdown();
+                    let removed = self.remove_if_current(&key, &handle.server);
                     drop(guard);
-                    let key = ServerKey { language, root };
-                    if let Some(removed) = self.remove_if_current(&key, &server) {
+                    if let Some(removed) = removed {
                         retire_server(removed).await;
                     }
-                    drop(server);
+                    return None;
                 }
-                result
-            }
-            Err(DiagnosticsError::TimedOut) => {
-                guard.shutdown();
-                drop(guard);
-                let key = ServerKey { language, root };
-                if let Some(removed) = self.remove_if_current(&key, &server) {
-                    retire_server(removed).await;
+                Err(DiagnosticsError::Failed) => {
+                    handle.untrusted.store(true, Ordering::Release);
+                    guard.shutdown();
+                    self.forget_failed_server(&key, &handle.server);
+                    drop(guard);
+                    return None;
                 }
-                drop(server);
-                None
-            }
-            Err(DiagnosticsError::Failed) => {
-                guard.shutdown();
-                drop(guard);
-                let key = ServerKey { language, root };
-                self.forget_failed_server(&key, &server);
-                drop(server);
-                None
+                Err(DiagnosticsError::Untrusted) => {
+                    // Someone cancelled or retired this server while the
+                    // handle was in flight: tear the entry down and retry
+                    // on a fresh server once.
+                    drop(guard);
+                    let removed = self.remove_if_current(&key, &handle.server);
+                    if let Some(removed) = removed {
+                        retire_server(removed).await;
+                    }
+                    drop(handle);
+                    if fresh_try {
+                        fresh_try = false;
+                        continue;
+                    }
+                    return None;
+                }
             }
         }
     }
@@ -2856,18 +2922,16 @@ done
         );
         let file = root.path().join("main.rs");
         std::fs::write(&file, "fn main() {}\n").expect("write");
-        // Cancel the first exchange while it waits for the publication
-        // (the mock sends it only 1.2 s after the open), mirroring the
-        // engine dropping the dispatch future when cancellation wins.
-        let waiting = tokio::time::timeout(
-            Duration::from_millis(300),
+        // Cancel the first exchange only after the mock confirms the
+        // didOpen (server startup and initialization get all the time they
+        // need), while the mock's publication - written 1.2 s after the
+        // open - is still pending. This mirrors the engine dropping the
+        // dispatch future when cancellation wins.
+        cancel_exchange_after_opened(
+            &opens,
             manager.diagnostics_after_edit(root.path(), &file, allow_all),
         )
         .await;
-        assert!(
-            waiting.is_err(),
-            "the first exchange must still be waiting when cancelled: {waiting:?}"
-        );
         // Let the delayed publication for the cancelled exchange arrive.
         tokio::time::sleep(Duration::from_millis(1600)).await;
         let second = manager
@@ -2882,6 +2946,229 @@ done
             second.contains("fresh-srv2"),
             "a fresh server must serve the next edit: {second}"
         );
+        manager.shutdown().await;
+    }
+
+    /// Drives `exchange` until the mock confirms the didOpen through the
+    /// `opens` marker file (giving server startup and initialization all
+    /// the time they need), then drops the future to cancel it while the
+    /// mock's delayed publication is still pending. Panics if the exchange
+    /// completes before the didOpen, which would make cancellation
+    /// meaningless.
+    #[cfg(unix)]
+    async fn cancel_exchange_after_opened<F>(opens: &std::path::Path, exchange: F)
+    where
+        F: std::future::Future<Output = Option<String>>,
+    {
+        tokio::pin!(exchange);
+        let start = std::time::Instant::now();
+        while !opens.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the mock never confirmed the didOpen"
+            );
+            tokio::select! {
+                biased;
+                result = exchange.as_mut() => {
+                    panic!("exchange completed before the didOpen was confirmed: {result:?}");
+                }
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+        // Returning drops the pinned future, which cancels the exchange
+        // while the mock's delayed publication is still pending.
+    }
+
+    /// A server whose first open publishes only after a delay, so a second
+    /// caller can queue on the server lock behind that exchange.
+    #[cfg(unix)]
+    const MOCK_LSP_RETIRE_SCRIPT: &str = r#"#!/bin/sh
+opens="$1"
+cr=$(printf '\r')
+send_frame() {
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}
+send_diag() {
+  uri="$1"
+  message="$2"
+  body="{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"message\":\"$message\"}]}}"
+  send_frame "$body"
+}
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%"$cr"}
+  case "$line" in
+    [Cc]ontent-[Ll]ength:*)
+      len=${line#*:}
+      len=$(printf '%s' "$len" | tr -d ' \r')
+      ;;
+    '') continue ;;
+    *) continue ;;
+  esac
+  IFS= read -r blank || exit 0
+  blank=${blank%"$cr"}
+  while [ -n "$blank" ]; do
+    IFS= read -r blank || exit 0
+    blank=${blank%"$cr"}
+  done
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  case "$body" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      send_frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}"
+      ;;
+    *'"method":"textDocument/didOpen"'*)
+      uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+      if [ -e "$opens" ]; then
+        n=$(( $(cat "$opens") + 1 ))
+        printf '%s' "$n" > "$opens"
+        send_diag "$uri" "fresh-${n}"
+      else
+        printf 1 > "$opens"
+        ( sleep 0.5
+          send_diag "$uri" "slow-first" ) &
+      fi
+      ;;
+    *'"method":"textDocument/didChange"'*)
+      uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+      send_diag "$uri" "chg-late"
+      ;;
+    *) ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_exchange_with_queued_caller_serves_the_queued_edit() {
+        let root = tempfile::tempdir().expect("root");
+        let script = write_mock_script(root.path(), "cancel_lsp.sh", MOCK_LSP_CANCEL_SCRIPT);
+        let opens = root.path().join("opens");
+        let args = vec![opens.to_string_lossy().into_owned()];
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(&script, &args, root.path()).await;
+            return;
+        }
+        let manager = Arc::new(LspManager::new().with_command(
+            LspLanguage::Rust,
+            script.to_string_lossy().into_owned(),
+            args,
+        ));
+        let file = root.path().join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("write");
+        let mut first = Box::pin(manager.diagnostics_after_edit(root.path(), &file, allow_all));
+        // Drive the first exchange until the mock confirms the didOpen, so
+        // cancellation always lands mid-exchange regardless of startup
+        // time.
+        let start = std::time::Instant::now();
+        while !opens.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "mock never opened"
+            );
+            tokio::select! {
+                biased;
+                result = first.as_mut() => panic!("first edit finished early: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+        // Queue a second caller on the server lock while the first
+        // exchange holds it: this models two dispatches that no workspace
+        // lock serialized.
+        let queued_manager = Arc::clone(&manager);
+        let queued_root = root.path().to_path_buf();
+        let queued_file = file.clone();
+        let queued = tokio::spawn(async move {
+            queued_manager
+                .diagnostics_after_edit(&queued_root, &queued_file, allow_all)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Cancel the first exchange while its publication is pending.
+        drop(first);
+        let result = tokio::time::timeout(Duration::from_secs(10), queued)
+            .await
+            .expect("queued task")
+            .expect("queued task ran");
+        let result = result.expect("the queued edit must still get diagnostics");
+        assert!(
+            !result.contains("cancelled-stale"),
+            "the queued caller consumed the cancelled exchange's publication: {result}"
+        );
+        assert!(
+            result.contains("fresh-srv2"),
+            "the queued caller must get a fresh server, not the cancelled one: {result}"
+        );
+        manager.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queued_caller_after_unversioned_retirement_gets_fresh_server() {
+        let root = tempfile::tempdir().expect("root");
+        let script = write_mock_script(root.path(), "retire_lsp.sh", MOCK_LSP_RETIRE_SCRIPT);
+        let opens = root.path().join("opens");
+        let args = vec![opens.to_string_lossy().into_owned()];
+        if !sandbox_available() {
+            assert_no_server_without_sandbox(&script, &args, root.path()).await;
+            return;
+        }
+        let manager = Arc::new(LspManager::new().with_command(
+            LspLanguage::Rust,
+            script.to_string_lossy().into_owned(),
+            args,
+        ));
+        let file = root.path().join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("write");
+        // First exchange holds the lock while the mock sits on its
+        // delayed unversioned publication; a second caller queues behind.
+        let first = manager.diagnostics_after_edit(root.path(), &file, allow_all);
+        tokio::pin!(first);
+        let start = std::time::Instant::now();
+        while !opens.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "mock never opened"
+            );
+            tokio::select! {
+                biased;
+                result = first.as_mut() => panic!("first edit finished early: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+        let queued_manager = Arc::clone(&manager);
+        let queued_root = root.path().to_path_buf();
+        let queued_file = file.clone();
+        let queued = tokio::spawn(async move {
+            queued_manager
+                .diagnostics_after_edit(&queued_root, &queued_file, allow_all)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // The first exchange completes on an unversioned publication, so
+        // its server must be retired - with the queued caller still
+        // waiting - before anyone else can use it.
+        let first = first.await.expect("first edit reports");
+        assert!(first.contains("slow-first"), "{first}");
+        let second = tokio::time::timeout(Duration::from_secs(10), queued)
+            .await
+            .expect("queued task")
+            .expect("queued task ran");
+        let second =
+            second.expect("the queued edit must not lose its diagnostics to a retired server");
+        assert!(
+            !second.contains("chg-late") && !second.contains("slow-first"),
+            "the queued edit was served by the retired server: {second}"
+        );
+        assert!(second.contains("fresh-2"), "{second}");
+        // And the intentionally retired entry must not poison the key:
+        // a later edit still gets diagnostics.
+        let third = manager
+            .diagnostics_after_edit(root.path(), &file, allow_all)
+            .await
+            .expect("a later edit must not be disabled by the retirement");
+        assert!(third.contains("fresh-3"), "{third}");
         manager.shutdown().await;
     }
 
@@ -3480,6 +3767,7 @@ done
         let replacement = start_mock_server(&script, &[], root.path().to_path_buf()).await;
         let evicted_guard = evicted.guard.clone();
         let replacement_guard = replacement.guard.clone();
+        let replacement_untrusted = Arc::clone(&replacement.untrusted);
         let evicted = Arc::new(AsyncMutex::new(evicted));
         let replacement = Arc::new(AsyncMutex::new(replacement));
 
@@ -3496,6 +3784,7 @@ done
             ServerEntry {
                 server: Arc::clone(&replacement),
                 guard: replacement_guard,
+                untrusted: replacement_untrusted,
                 command: ServerCommand {
                     program: script.to_string_lossy().into_owned(),
                     args: Vec::new(),
