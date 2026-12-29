@@ -293,13 +293,14 @@ async fn execute_turn(
     let reply =
         match exit {
             Exit::Cancelled => {
-                // The prompt response and terminal idle state are sent before the
-                // slot is released, and the slot stays owned until the executor
-                // has actually observed cancellation and returned. Then flush
-                // what it streamed before releasing the slot: the engine journals
-                // this partial text, so delivering it keeps the client from
-                // reloading to text it was never shown.
-                let result = finish_cancelled(&connection, &request, user_message_id, responder);
+                // The prompt response resolves first so the waiting client is not
+                // held back, but the cancelled Idle state update must not precede
+                // the flushed content: ACP v2 orders produced content ahead of the
+                // idle that reports the cancellation, and clients may stop reading
+                // content once idle arrived. Join the executor, flush its queued
+                // stream, and only then publish the cancelled idle and release the
+                // slot.
+                let responded = responder.respond(PromptResponse::new(user_message_id));
                 let _ = task.await;
                 while let Ok(event) = event_rx.try_recv() {
                     match &event {
@@ -312,6 +313,13 @@ async fn execute_turn(
                     }
                     let _ = send_v2_event(&connection, &request.session_id, &streamed, event);
                 }
+                let result = match responded {
+                    Ok(()) => {
+                        let _ = send_idle(&connection, &request, Some(StopReason::Cancelled));
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                };
                 sessions.finish_prompt(&session_id, &cancel);
                 return result;
             }

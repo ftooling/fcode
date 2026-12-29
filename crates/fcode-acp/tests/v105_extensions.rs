@@ -882,25 +882,30 @@ async fn v1_delivers_queued_chunks_before_the_failure_response() {
     // A fast executor can enqueue the delta and fail before the biased select
     // drains the queue. Returning the error first would leave the client with
     // nothing while the engine journals the partial: it must receive the
-    // streamed text, then the failure.
+    // streamed text, then the failure. The order is recorded at the transport
+    // boundary, so an error delivered before the chunk fails this test even
+    // if the chunk eventually arrives.
     let dir = tempfile::tempdir().expect("tempdir");
     let executor = Arc::new(FailAfterStreamExecutor { text: "Par" });
     let (client_transport, server_transport) = Channel::duplex();
     let server = tokio::spawn(async move {
         fcode_acp::v1::serve_with_transport(server_transport, executor).await
     });
-    let updates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let updates_handler = Arc::clone(&updates);
+    let order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let order_handler = Arc::clone(&order);
+    let order_marker = Arc::clone(&order);
     Client
         .v1()
         .name("fail-drain-test")
         .on_receive_notification(
             async move |notification: agent_client_protocol::v1::schema::SessionNotification,
                         _cx| {
-                updates_handler
-                    .lock()
-                    .expect("updates")
-                    .push(serde_json::to_value(&notification).expect("json"));
+                let value = serde_json::to_value(&notification).expect("json");
+                let text = value["update"]["content"]["text"]
+                    .as_str()
+                    .unwrap_or("other")
+                    .to_string();
+                order_handler.lock().expect("order").push(text);
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -921,6 +926,10 @@ async fn v1_delivers_queued_chunks_before_the_failure_response() {
             }))
             .expect("prompt request");
             let prompt = cx.send_request(prompt_request).block_task().await;
+            order_marker
+                .lock()
+                .expect("order")
+                .push("prompt-error-response".to_string());
             assert!(prompt.is_err(), "the executor failure surfaces as an error");
             tokio::time::sleep(Duration::from_millis(150)).await;
             cx.send_request(CloseSessionRequest::new(new.session_id))
@@ -935,9 +944,17 @@ async fn v1_delivers_queued_chunks_before_the_failure_response() {
         .expect("server exits")
         .expect("server task");
     assert!(result.is_ok());
-    let chunks = chunk_texts(&updates.lock().expect("updates"));
+    let order = order.lock().expect("order").clone();
+    let chunk_at = order
+        .iter()
+        .position(|entry| entry == "Par")
+        .unwrap_or(usize::MAX);
+    let error_at = order
+        .iter()
+        .position(|entry| entry == "prompt-error-response")
+        .expect("the failure response resolves");
     assert!(
-        chunks.iter().any(|(_, text)| text == "Par"),
-        "the queued partial must reach the client before the failure response: {chunks:?}"
+        chunk_at < error_at,
+        "the queued partial must reach the client before the failure response: {order:?}"
     );
 }
