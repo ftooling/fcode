@@ -13,9 +13,14 @@ and editor integrations. The daemon is the sole journal writer, so CLI, TUI,
 Desktop, ACP, and MCP clients share identical session state. One daemon runs per
 journal. There is no Python, LiteLLM, or Electron runtime dependency.
 
-The local daemon exposes HTTP + SSE on http://127.0.0.1:8899. The HTTP API is not
-token-authenticated; run one daemon per user on a single-user machine and do not
-expose port 8899 to a network.
+The local daemon exposes HTTP + SSE on http://127.0.0.1:8899. If FCODE_API_TOKEN
+is set (non-empty), every request on every bind must send Authorization: Bearer
+<token>. Requests also pass loopback Host, Origin, and cross-site Fetch metadata
+checks, and no permissive CORS header is set. Non-loopback binds require
+FCODE_ALLOW_REMOTE_API=1 and FCODE_API_TOKEN, but the loopback Host guard still
+applies; use an SSH tunnel to the loopback port for remote access. Run one
+daemon per user on a single-user machine and do not expose port 8899 to a
+network.
 
 First launch needs no configuration file. Provider presets register from existing
 environment credentials, loopback OpenAI-compatible servers (ollama, lmstudio,
