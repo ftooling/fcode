@@ -719,16 +719,20 @@ async function boot(): Promise<void> {
     }
     await pendingTraySession;
     const epochBeforeStartupSelection = state.selectionEpoch;
-    const linked =
-      startupPendingSession
-      || windowRoute.session_id
-      || new URLSearchParams(location.search).get("session")
-      || restoreState.active_session_id
-      || storedActiveSession;
+    const startupCandidates = [
+      startupPendingSession,
+      windowRoute.session_id,
+      new URLSearchParams(location.search).get("session"),
+      restoreState.active_session_id,
+      storedActiveSession,
+    ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "");
     if (state.selectionEpoch === epochBeforeStartupSelection) {
-      if (typeof linked === "string" && linked && state.sessions.some((row) => row.id === linked)) {
-        if (state.session !== linked) await switchSession(linked);
-      } else {
+      const linked = startupCandidates.find((candidate) =>
+        state.sessions.some((row) => row.id === candidate),
+      );
+      if (linked && linked !== state.session) {
+        await switchSession(linked);
+      } else if (!linked) {
         newDraft();
       }
     }

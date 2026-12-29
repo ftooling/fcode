@@ -17,6 +17,7 @@ const mainTs = read("src/main.ts");
 const storeTs = read("src/state/store.ts");
 const trayActivityTs = read("src/lib/tray-activity.ts");
 const bindingsTs = read("src/bindings.ts");
+const mockDaemonTs = read("e2e/mock-daemon.mjs");
 
 const require = createRequire(new URL("package.json", import.meta.url).href);
 const ts = require("typescript");
@@ -421,12 +422,17 @@ test("startup applies the pending tray session once, ahead of the restored sessi
   assert.ok(mainTs.includes("await pendingTraySession;"));
   assert.match(
     mainTs,
-    /const linked =\s*startupPendingSession\s*\|\|\s*windowRoute\.session_id/,
+    /const startupCandidates = \[[\s\S]*?startupPendingSession,[\s\S]*?windowRoute\.session_id,[\s\S]*?storedActiveSession,\s*\]/,
   );
+  assert.match(
+    mainTs,
+    /const linked = startupCandidates\.find\(\(candidate\) =>\s*state\.sessions\.some\(\(row\) => row\.id === candidate\),?\s*\)/,
+  );
+  assert.match(mockDaemonTs, /if \(command === "tray_take_pending_session"\) return null;/);
   assert.match(mainTs, /const epochBeforeStartupSelection = state\.selectionEpoch;/);
   assert.match(
     mainTs,
-    /if \(state\.selectionEpoch === epochBeforeStartupSelection\)[\s\S]{0,340}?if \(state\.session !== linked\) await switchSession\(linked\);/,
+    /if \(state\.selectionEpoch === epochBeforeStartupSelection\)[\s\S]{0,340}?if \(linked && linked !== state\.session\) \{\s*await switchSession\(linked\);/,
   );
   assert.doesNotMatch(
     mainTs,

@@ -1240,6 +1240,8 @@ export function mockDaemon() {
     }
     if (command === "daemon_log_tail") return "";
     if (command === "list_files") return JSON.stringify(["apps/desktop/src/main.ts", "crates/fcode-core/src/engine.rs", "docs/BENCHMARKS.md"]);
+    if (command === "tray_take_pending_session") return null;
+    if (command === "tray_ack_pending_session") return null;
     if (command === "plugin:event|listen") return 0;
     if (command === "plugin:event|unlisten") return null;
     return JSON.stringify({});
