@@ -217,7 +217,7 @@ Every resolved route lands in the run's events, and any later switch emits
   different model family.
 - The conflict bus is in-process and per-run; one daemon per journal.
 - Durable multi-process swarm locks and swarm synthesis with an approved apply
-  flow are roadmap items, not shipped behavior.
+  flow are not shipped behavior; see the [Roadmap](https://github.com/ftooling/fcode/blob/main/docs/ROADMAP.md).
 
 ## See also
 
