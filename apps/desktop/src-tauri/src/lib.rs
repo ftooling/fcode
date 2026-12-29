@@ -2354,16 +2354,23 @@ async fn shutdown_daemon_for_update() {
     }
     #[cfg(windows)]
     {
-        if let Ok(pid) = std::fs::read_to_string(data_dir().join("daemon.pid"))
+        let data = data_dir();
+        if let Ok(pid) = std::fs::read_to_string(data.join("daemon.pid"))
             .map(|text| text.trim().to_string())
             .and_then(|text| text.parse::<u32>().map_err(|_| std::io::Error::other("pid")))
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            // Verify the PID still belongs to fcode-daemon.exe before killing
-            // its process tree so a stale PID file can never target another app.
+            // Verify the PID still belongs to fcode-daemon.exe for this exact
+            // data folder before killing it so a stale or reused PID can never
+            // target another app or a daemon serving a different data folder.
+            let db = data
+                .join("fcode.sqlite3")
+                .display()
+                .to_string()
+                .replace('\'', "''");
             let script = format!(
-                "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction SilentlyContinue;                  if ($p -and $p.Name -eq 'fcode-daemon.exe') {{ Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue }}"
+                "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction SilentlyContinue;                  if ($p -and $p.Name -eq 'fcode-daemon.exe' -and $p.CommandLine -and $p.CommandLine.IndexOf('--db', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $p.CommandLine.IndexOf('{db}', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {{ Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue }}"
             );
             let _ = std::process::Command::new(windows_powershell_exe())
                 .args([
