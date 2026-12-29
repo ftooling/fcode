@@ -1616,6 +1616,18 @@ fn git_bytes_output(
     git_bytes_output_with(cwd, sandbox, &overrides, args)
 }
 
+/// Forward the sandbox launcher's slow-launch reports. The managed
+/// spawn captures the helper's stderr, which would otherwise throw the
+/// phase timings away with a successful call.
+fn surface_sandbox_diagnostics(stderr: &[u8]) {
+    for line in String::from_utf8_lossy(stderr)
+        .lines()
+        .filter(|line| line.starts_with("fcode-winjob:"))
+    {
+        eprintln!("{line}");
+    }
+}
+
 fn git_bytes_output_with(
     cwd: &Path,
     sandbox: &GitSandbox,
@@ -1625,6 +1637,7 @@ fn git_bytes_output_with(
     let output = git_command_with(cwd, sandbox, overrides)?
         .args(args)
         .output()?;
+    surface_sandbox_diagnostics(&output.stderr);
     if !output.status.success() {
         return Err(ToolsError::Git(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -1661,6 +1674,7 @@ fn git_no_index_diff_bytes_output(
     args: &[&OsStr],
 ) -> Result<Vec<u8>, ToolsError> {
     let output = git_command(cwd, sandbox)?.args(args).output()?;
+    surface_sandbox_diagnostics(&output.stderr);
     if !output.status.success() && (output.status.code() != Some(1) || output.stdout.is_empty()) {
         return Err(ToolsError::Git(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
