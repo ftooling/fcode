@@ -22,11 +22,11 @@ async fn abort_and_join<T>(task: &mut tokio::task::JoinHandle<T>) {
 
 /// Journals the text the client actually streamed when a turn ends without a
 /// complete assistant reply, so the partial answer the client already shows
-/// is the durable truth for every client after a reload.
-fn partial_events_locked(
+/// is the durable truth for every client after a reload. As much text as the
+/// journal frame budget allows is preserved; only what cannot fit is dropped.
+pub(super) fn partial_events_locked(
     projected: &mut fcode_protocol::SessionSummary,
     turn_id: TurnId,
-    model: &str,
     state: &TurnState,
     events: &mut Vec<fcode_protocol::SessionEvent>,
 ) -> Result<(), CoreError> {
@@ -38,18 +38,28 @@ fn partial_events_locked(
     if text.is_empty() {
         return Ok(());
     }
-    let kind = SessionEventKind::AssistantMessage {
-        turn_id,
-        text: truncate(&text, 16_000),
-        reasoning: None,
-        model: model.to_string(),
-        usage: None,
-    };
-    match next_event(projected, kind) {
-        Ok(event) => events.push(event),
-        // A partial draft must never block the turn's own terminal event.
-        Err(CoreError::EventTooLarge(_)) => {}
-        Err(error) => return Err(error),
+    let model = state.model_name();
+    // Fit-to-budget: try the full text, then halve it while the journal
+    // frame rejects it, so a partial that fits is preserved verbatim.
+    let mut limit = text.chars().count();
+    while limit > 0 {
+        let kind = SessionEventKind::AssistantMessage {
+            turn_id,
+            text: truncate(&text, limit),
+            reasoning: None,
+            model: model.clone(),
+            usage: None,
+        };
+        match next_event(projected, kind) {
+            Ok(event) => {
+                events.push(event);
+                return Ok(());
+            }
+            // Halving converges: an empty draft must never block the turn's
+            // own terminal event.
+            Err(CoreError::EventTooLarge(_)) => limit /= 2,
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
@@ -205,6 +215,7 @@ impl SessionEngine {
                 (updates, rename_update, projected.model.clone())
             };
             turn_model = resolved_model;
+            state.set_model(&turn_model);
             for update in updates.drain(..) {
                 self.publish_event(update)?;
             }
@@ -291,7 +302,7 @@ impl SessionEngine {
 
         for round in 0..step_limit {
             if gate.is_cancelled() {
-                self.finalize_cancelled(session_id, turn_id, &turn_model, &state)?;
+                self.finalize_cancelled(session_id, turn_id, &state)?;
                 return Ok(cancelled_outcome(turn_id, step_count, usage_total));
             }
             let request = ModelRequest {
@@ -350,7 +361,7 @@ impl SessionEngine {
                 }
                 None => {
                     abort_and_join(&mut backend_task).await;
-                    self.finalize_cancelled(session_id, turn_id, &turn_model, &state)?;
+                    self.finalize_cancelled(session_id, turn_id, &state)?;
                     return Ok(cancelled_outcome(turn_id, step_count, usage_total));
                 }
             };
@@ -429,7 +440,7 @@ impl SessionEngine {
             ));
             for call in &step.calls {
                 if gate.is_cancelled() {
-                    self.finalize_cancelled(session_id, turn_id, &turn_model, &state)?;
+                    self.finalize_cancelled(session_id, turn_id, &state)?;
                     return Ok(cancelled_outcome(turn_id, step_count, usage_total));
                 }
                 let result = self
@@ -459,7 +470,7 @@ impl SessionEngine {
 
         if let Some(limit) = paused_limit {
             if gate.is_cancelled() {
-                self.finalize_cancelled(session_id, turn_id, &turn_model, &state)?;
+                self.finalize_cancelled(session_id, turn_id, &state)?;
                 return Ok(cancelled_outcome(turn_id, step_count, usage_total));
             }
             let mut wrap_context = tool_context;
@@ -496,7 +507,7 @@ impl SessionEngine {
             return match wrap_result {
                 None => {
                     abort_and_join(&mut wrap_task).await;
-                    self.finalize_cancelled(session_id, turn_id, &turn_model, &state)?;
+                    self.finalize_cancelled(session_id, turn_id, &state)?;
                     Ok(cancelled_outcome(turn_id, step_count, usage_total))
                 }
                 Some(Ok(Ok(reply))) => {
@@ -647,7 +658,7 @@ impl SessionEngine {
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
             let mut events = Vec::new();
-            partial_events_locked(&mut projected, turn_id, model, state, &mut events)?;
+            partial_events_locked(&mut projected, turn_id, state, &mut events)?;
             events.push(next_event(
                 &mut projected,
                 SessionEventKind::TurnCancelled {
@@ -662,14 +673,29 @@ impl SessionEngine {
         projected.status = SessionStatus::Idle;
         let (summary_text, reasoning, usage) = match reply {
             Ok(reply) => (reply.text, reply.reasoning, reply.usage),
-            Err(error) => (
-                format!(
+            Err(error) => {
+                // The wrap-up call streamed text before it failed: that text
+                // is what clients already show, so the durable pause answer
+                // must start with it, not replace it with the generic note.
+                let streamed = state
+                    .streamed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let note = format!(
                     "The step budget was reached before a wrap-up summary could be written ({}). Continue to resume from the saved context.",
                     truncate(&error.to_string(), 240)
-                ),
-                None,
-                None,
-            ),
+                );
+                (
+                    if streamed.is_empty() {
+                        note
+                    } else {
+                        format!("{streamed}\n\n{note}")
+                    },
+                    None,
+                    None,
+                )
+            }
         };
         let summary_text = truncate(&summary_text, 16_000);
         let mut events = Vec::new();
@@ -754,7 +780,7 @@ impl SessionEngine {
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
             let mut events = Vec::new();
-            partial_events_locked(&mut projected, turn_id, model, state, &mut events)?;
+            partial_events_locked(&mut projected, turn_id, state, &mut events)?;
             events.push(next_event(
                 &mut projected,
                 SessionEventKind::TurnCancelled {
@@ -819,7 +845,7 @@ impl SessionEngine {
             }
             Err(error) => {
                 let mut events = Vec::new();
-                partial_events_locked(&mut projected, turn_id, model, state, &mut events)?;
+                partial_events_locked(&mut projected, turn_id, state, &mut events)?;
                 let protocol = error.protocol_error();
                 events.push(next_event(
                     &mut projected,
@@ -836,7 +862,6 @@ impl SessionEngine {
         &self,
         session_id: SessionId,
         turn_id: TurnId,
-        model: &str,
         state: &TurnState,
     ) -> Result<(), CoreError> {
         let _transition = self
@@ -855,7 +880,7 @@ impl SessionEngine {
                 return Ok(());
             }
             let mut events = Vec::new();
-            partial_events_locked(&mut projected, turn_id, model, state, &mut events)?;
+            partial_events_locked(&mut projected, turn_id, state, &mut events)?;
             events.push(next_event(
                 &mut projected,
                 SessionEventKind::TurnCancelled {

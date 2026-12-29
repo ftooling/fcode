@@ -2642,7 +2642,7 @@ async fn cancellation_joins_the_backend_before_publishing_cancellation() {
 /// fails, modelling a turn that ends while streamed text exists only live.
 struct PartialStreamBackend {
     entered: Arc<Notify>,
-    text: &'static str,
+    text: String,
     fail: bool,
 }
 
@@ -2664,7 +2664,7 @@ impl ModelBackend for PartialStreamBackend {
         let sink = delta.expect("engine supplies a delta sink");
         if !self.text.is_empty() {
             (sink)(ModelDelta {
-                text: self.text.to_string(),
+                text: self.text.clone(),
                 reasoning: None,
             });
         }
@@ -2697,7 +2697,7 @@ async fn cancellation_journals_the_partial_stream_reply() {
     let backend_started = entered.notified();
     let backend = Arc::new(PartialStreamBackend {
         entered: Arc::clone(&entered),
-        text: "Hel",
+        text: "Hel".to_string(),
         fail: false,
     });
     let engine = engine(dir.path(), backend);
@@ -2751,7 +2751,7 @@ async fn failed_turn_journals_the_partial_stream_reply() {
     let entered = Arc::new(Notify::new());
     let backend = Arc::new(PartialStreamBackend {
         entered: Arc::clone(&entered),
-        text: "Par",
+        text: "Par".to_string(),
         fail: true,
     });
     let engine = engine(dir.path(), backend);
@@ -2841,4 +2841,101 @@ async fn deltas_are_dropped_after_the_session_is_ended() {
         .expect("prompt joins")
         .expect("join");
     assert!(outcome.is_ok(), "the turn finishes cleanly: {outcome:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_session_journals_the_partial_stream_reply() {
+    // end_session is a terminal-event producer of its own: the streamed
+    // partial must be journaled before its cancellation and session end, or
+    // the clients that already showed the text reload to less than the
+    // journal records.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let entered = Arc::new(Notify::new());
+    let backend_started = entered.notified();
+    let backend = Arc::new(PartialStreamBackend {
+        entered: Arc::clone(&entered),
+        text: "Hel".to_string(),
+        fail: false,
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(started.summary.id, "stream then end".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), backend_started)
+        .await
+        .expect("backend step starts");
+    engine
+        .end_session(started.summary.id, EndReason::Completed)
+        .expect("end session");
+    let kinds = journal_kinds(&engine, started.summary.id);
+    let assistant = kinds
+        .iter()
+        .position(
+            |kind| matches!(kind, SessionEventKind::AssistantMessage { text, .. } if text == "Hel"),
+        )
+        .expect("the streamed partial is journaled by end_session");
+    let cancelled = kinds
+        .iter()
+        .position(|kind| matches!(kind, SessionEventKind::TurnCancelled { .. }))
+        .expect("the cancellation is journaled");
+    let ended = kinds
+        .iter()
+        .position(|kind| matches!(kind, SessionEventKind::SessionEnded { .. }))
+        .expect("the session end is journaled");
+    assert!(
+        assistant < cancelled && cancelled < ended,
+        "partial, then cancellation, then session end: {assistant} {cancelled} {ended}"
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("prompt joins")
+        .expect("join");
+    assert!(outcome.is_ok(), "the turn finishes cleanly: {outcome:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_partial_is_journaled_whole_when_the_frame_fits_it() {
+    // The budget for a durable partial is the journal frame, not a fixed
+    // prose cap: text the clients already received must survive a reload in
+    // full when the event budget has room for it.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let streamed = "x".repeat(20_000);
+    let entered = Arc::new(Notify::new());
+    let backend = Arc::new(PartialStreamBackend {
+        entered: Arc::clone(&entered),
+        text: streamed.clone(),
+        fail: true,
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let error = engine
+        .submit_prompt(started.summary.id, "stream a lot then fail".into())
+        .await
+        .expect_err("the backend failure surfaces");
+    assert!(matches!(error, CoreError::Backend(_)));
+    let kinds = journal_kinds(&engine, started.summary.id);
+    let journaled = kinds
+        .iter()
+        .find_map(|kind| match kind {
+            SessionEventKind::AssistantMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("the partial is journaled");
+    assert_eq!(
+        journaled.len(),
+        streamed.len(),
+        "a partial that fits the journal frame must not be truncated"
+    );
 }

@@ -357,11 +357,28 @@ struct TurnState {
     /// the turn's assistant message, so every client keeps showing exactly
     /// what the journal records.
     streamed: std::sync::Mutex<String>,
+    /// Model the turn runs on, set once the route is resolved; the durable
+    /// partial reply is recorded under it.
+    model: std::sync::Mutex<String>,
 }
 
 impl TurnState {
     fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    fn set_model(&self, model: &str) {
+        *self
+            .model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = model.to_string();
+    }
+
+    fn model_name(&self) -> String {
+        self.model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn try_cancel(&self) -> bool {
@@ -1247,6 +1264,12 @@ impl SessionEngine {
                             || (phase == PHASE_RUNNING && turn.state.try_cancel()));
                     if cancel_owns {
                         turn.gate.cancel();
+                        turn::partial_events_locked(
+                            &mut projected,
+                            turn.turn_id,
+                            &turn.state,
+                            &mut events,
+                        )?;
                         let event = next_event(
                             &mut projected,
                             SessionEventKind::TurnCancelled {
