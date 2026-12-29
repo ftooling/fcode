@@ -457,6 +457,19 @@ mod imp {
         }
     }
 
+    /// The one-line signal that acting on `root`'s grant is deferred because
+    /// the usage lock cannot be held exclusively. The lock cannot tell a
+    /// sibling launch (which revokes on its own exit) apart from an
+    /// unrelated same-user handle on the lock file (which can hold the
+    /// deferral open indefinitely); this line is the only signal that lets
+    /// a later reader tell the harmless case from the persistent one.
+    fn usage_lock_deferral(action: &str, root: &Path, code: u32) -> String {
+        format!(
+            "fcode-winjob: deferring {action} for {} (usage lock busy with code {code})",
+            root.display()
+        )
+    }
+
     /// Strips a leftover explicit grant for `sid` on `root` when no launch is
     /// using the root, and reports whether the strip ran.
     ///
@@ -472,8 +485,19 @@ mod imp {
         root: &Path,
         sid: PSID,
     ) -> Result<bool, io::Error> {
-        let Ok(probe) = open_root_lock(lock_path, true) else {
-            return Ok(false);
+        let probe = match open_root_lock(lock_path, true) {
+            Ok(probe) => probe,
+            Err(code) => {
+                // The probe is the only usage signal, so a failed probe
+                // must not consume the anomaly silently: whatever holds
+                // the lock (a live launch or an unrelated handle) also
+                // keeps any stale grant from being reconciled.
+                eprintln!(
+                    "{}",
+                    usage_lock_deferral("reconciliation of a possibly stale grant", root, code)
+                );
+                return Ok(false);
+            }
         };
         revoke_grants(root, sid)?;
         drop(probe);
@@ -587,9 +611,20 @@ mod imp {
             // open only succeeds when no other launch is using this root.
             let exclusive = match open_root_lock(&self.lock_path, true) {
                 Ok(handle) => handle,
-                // 32/33 are the sharing and lock violation codes: another
-                // launch still uses the root and its own exit revokes.
-                Err(32) | Err(33) => return,
+                // 32/33 are the sharing and lock violation codes. If
+                // another launch holds the root, its own exit revokes and
+                // this line is noise on an otherwise busy day; if an
+                // unrelated same-user handle holds it, the grant stays
+                // revoked-late until that handle closes, and this line is
+                // the only surviving evidence. The two cases cannot be
+                // told apart from the error code, so log both.
+                Err(code @ (32 | 33)) => {
+                    eprintln!(
+                        "{}",
+                        usage_lock_deferral("revocation of its grant", &self.root, code)
+                    );
+                    return;
+                }
                 Err(code) => {
                     // The usage signal itself is unusable (a replaced or
                     // corrupted lock file, a denied open). Revoking blindly
@@ -2159,6 +2194,26 @@ mod imp {
         // Only the test helpers name the well-known-SID type; the library
         // code uses the constants through `IsWellKnownSid` calls.
         use windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE;
+
+        #[test]
+        fn usage_lock_deferrals_name_the_action_the_root_and_the_code() {
+            // The deferral lines are the only surviving evidence when a
+            // grant outlives the commands that asked for it, so each must
+            // say what was deferred, of which root, and why.
+            let line = usage_lock_deferral("revocation of its grant", Path::new("C:\\x\\root"), 32);
+            assert!(line.starts_with("fcode-winjob: "), "{line}");
+            assert!(
+                line.contains("deferring revocation of its grant for C:\\x\\root"),
+                "{line}"
+            );
+            assert!(line.contains("code 32"), "{line}");
+            let line = usage_lock_deferral(
+                "reconciliation of a possibly stale grant",
+                Path::new("/y"),
+                5,
+            );
+            assert!(line.contains("code 5"), "{line}");
+        }
 
         #[test]
         fn dacl_report_names_the_owner_and_the_grants() {
