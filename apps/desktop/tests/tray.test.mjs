@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
 
@@ -13,6 +14,33 @@ const tr = JSON.parse(read("src/i18n/tr.json"));
 const trayRs = read("src-tauri/src/tray.rs");
 const libRs = read("src-tauri/src/lib.rs");
 const mainTs = read("src/main.ts");
+const storeTs = read("src/state/store.ts");
+const trayActivityTs = read("src/lib/tray-activity.ts");
+
+const require = createRequire(new URL("package.json", import.meta.url).href);
+const ts = require("typescript");
+
+function loadTsModule(relative) {
+  const source = read(relative);
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+    },
+    fileName: relative,
+  });
+  const exportNames = new Set();
+  for (const match of outputText.matchAll(
+    /export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g,
+  )) {
+    exportNames.add(match[1]);
+  }
+  const transformed = outputText
+    .replace(/export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\s)/g, "")
+    .replace(/export\s*\{[^}]*\};?/g, "");
+  const factory = new Function(`"use strict";\n${transformed}\nreturn { ${[...exportNames].join(", ")} };`);
+  return factory();
+}
 
 const TRAY_KEYS = [
   "tray.menu.open",
@@ -118,8 +146,8 @@ test("desktop background transitions notify the Rust tray bridge only when hidde
   assert.ok(mainTs.includes("observeBackgroundActivity"));
   assert.ok(mainTs.includes("document.hidden"));
   assert.ok(mainTs.includes("trayNotifyBackground"));
-  assert.ok(mainTs.includes('"approval_required"'));
-  assert.ok(mainTs.includes('"turn_finished"'));
+  assert.ok(trayActivityTs.includes('"approval_required"'));
+  assert.ok(trayActivityTs.includes('"turn_finished"'));
   assert.ok(mainTs.includes("traySetLocale"));
   assert.ok(mainTs.includes("trayRefresh"));
 });
@@ -136,6 +164,124 @@ test("Rust bridge registers tray commands and exports them through specta", () =
   }
   assert.ok(libRs.includes("tray::set_locale"));
   assert.ok(libRs.includes("tray::setup"));
+});
+
+test("popover styles allow scrolling and prioritize active sessions before truncation", () => {
+  const popover = loadTsModule("src/lib/tray-popover.ts");
+  assert.match(popover.POPOVER_BODY_STYLE, /overflow-y:\s*auto/);
+  assert.ok(mainTs.includes("POPOVER_BODY_STYLE"));
+  const sessions = popover.buildPopoverSessions([
+    { id: "idle-1", title: "Idle one", status: "idle" },
+    { id: "idle-2", title: "Idle two", status: "idle" },
+    { id: "idle-3", title: "Idle three", status: "idle" },
+    { id: "idle-4", title: "Idle four", status: "idle" },
+    { id: "idle-5", title: "Idle five", status: "idle" },
+    { id: "run-6", title: "Running", status: "active" },
+    { id: "ask-7", title: "Approval", status: "awaiting_approval" },
+  ]);
+  assert.deepEqual(
+    sessions.map((session) => session.id),
+    ["ask-7", "run-6", "idle-1", "idle-2", "idle-3"],
+  );
+  assert.ok(mainTs.includes("buildPopoverSessions(data.sessions"));
+});
+
+test("popover approval replay pages beyond the snapshot's first event page", async () => {
+  const popover = loadTsModule("src/lib/tray-popover.ts");
+  const firstPage = Array.from({ length: 100 }, (_, index) => ({
+    seq: index + 1,
+    kind: { type: "user_message", data: { text: "older" } },
+  }));
+  const calls = [];
+  const pending = await popover.loadPendingApproval({
+    initialEvents: firstPage,
+    lastSeq: 102,
+    fallbackSummary: "tool call",
+    fetchPage: async (afterSeq, limit) => {
+      calls.push([afterSeq, limit]);
+      return [
+        {
+          seq: 101,
+          kind: {
+            type: "approval_requested",
+            data: { approval_id: "approval-101", summary: "run command" },
+          },
+        },
+        { seq: 102, kind: { type: "assistant_message", data: {} } },
+      ];
+    },
+  });
+  assert.deepEqual(calls, [[100, 200]]);
+  assert.deepEqual(pending, { approvalId: "approval-101", summary: "run command" });
+
+  const resolved = await popover.loadPendingApproval({
+    initialEvents: [
+      {
+        seq: 1,
+        kind: { type: "approval_requested", data: { approval_id: "approval-1", summary: "old" } },
+      },
+    ],
+    lastSeq: 250,
+    fallbackSummary: "tool call",
+    fetchPage: async (afterSeq) => {
+      if (afterSeq === 1) {
+        return [{ seq: 150, kind: { type: "approval_resolved", data: { approval_id: "approval-1" } } }];
+      }
+      return [{ seq: 250, kind: { type: "assistant_message", data: {} } }];
+    },
+  });
+  assert.equal(resolved, null);
+  assert.ok(mainTs.includes("loadPendingApproval("));
+  assert.ok(mainTs.includes("/events?after_seq="));
+});
+
+test("hidden idle ticks observe completion before skipping API polling", () => {
+  const activity = loadTsModule("src/lib/tray-activity.ts");
+  const tracker = new activity.TrayActivityTracker();
+  const active = tracker.observe({
+    hidden: true,
+    active: true,
+    approvalPending: false,
+    approvalId: "",
+    sessionId: "ses-1",
+    title: "Fix tray",
+  });
+  assert.equal(active.refresh, true);
+  assert.equal(active.notice, null);
+  const finished = tracker.observe({
+    hidden: true,
+    active: false,
+    approvalPending: false,
+    approvalId: "",
+    sessionId: "ses-1",
+    title: "Fix tray",
+  });
+  assert.equal(finished.notice?.kind, "turn_finished");
+  assert.equal(finished.notice?.sessionId, "ses-1");
+
+  let observed = 0;
+  let polled = 0;
+  activity.runSessionPollTick({
+    hidden: true,
+    pending: false,
+    approvalPending: false,
+    observe: () => {
+      observed += 1;
+    },
+    poll: () => {
+      polled += 1;
+    },
+  });
+  assert.equal(observed, 1);
+  assert.equal(polled, 0);
+  assert.ok(mainTs.includes("runSessionPollTick({"));
+});
+
+test("tray locale changes sync from the shared locale path and update the popover", () => {
+  assert.match(storeTs, /export function persistLocale[\s\S]*?traySetLocale\(locale\)[\s\S]*?\n\}/);
+  assert.ok(libRs.includes("tray::notify_locale_changed"));
+  assert.ok(trayRs.includes("tray-locale-changed"));
+  assert.ok(mainTs.includes('listen<string>("tray-locale-changed"'));
 });
 
 test("tray rust bridge uses installed app identity and off-thread commands", () => {

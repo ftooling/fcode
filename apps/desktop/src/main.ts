@@ -56,8 +56,17 @@ import {
 } from "./components/shell";
 import { openRenameSessionDialog } from "./components/shell-events";
 import { initTerminal, toggleTerminal } from "./components/terminal";
-import { getLocale, t } from "./i18n";
+import { getLocale, setLocale, t } from "./i18n";
 import { displayWorkspacePath, sessionDisplayTitle, workspaceName } from "./lib/format";
+import { TrayActivityTracker, runSessionPollTick } from "./lib/tray-activity";
+import {
+  POPOVER_BODY_STYLE,
+  buildPopoverSessions,
+  loadPendingApproval,
+  type PendingApproval,
+  type PopoverSession,
+  type PopoverSessionStatus,
+} from "./lib/tray-popover";
 import {
   applyUpdate,
   fetchEnvironments,
@@ -91,9 +100,7 @@ import {
 } from "./state/actions";
 import { persistLocale, rememberWorkspace, saveWorkspaces, state } from "./state/store";
 
-let backgroundWasActive = false;
-let lastBackgroundNotice = "";
-let lastTrayActivityKey = "";
+const trayActivity = new TrayActivityTracker();
 
 async function observeBackgroundActivity(): Promise<void> {
   const status = String(state.sessionStatus ?? "");
@@ -105,36 +112,26 @@ async function observeBackgroundActivity(): Promise<void> {
     || status === "running"
     || status === "awaiting_approval"
     || approvalPending;
-  if (!document.hidden) {
-    backgroundWasActive = activeNow;
-    lastBackgroundNotice = "";
-  }
-  const activityKey = `${activeNow ? "active" : "idle"}:${approvalPending ? String(approval?.approval_id ?? "") : ""}`;
-  if (activityKey !== lastTrayActivityKey) {
-    lastTrayActivityKey = activityKey;
+  const decision = trayActivity.observe({
+    hidden: document.hidden,
+    active: activeNow,
+    approvalPending,
+    approvalId: String(approval?.approval_id ?? ""),
+    sessionId: state.session ?? "",
+    title: state.title ?? "",
+  });
+  if (decision.refresh) {
     void commands.trayRefresh().catch(() => {});
   }
-  if (document.hidden) {
-    if (approvalPending) {
-      const approvalId = String(approval?.approval_id ?? "");
-      const noticeKey = `approval:${approvalId}`;
-      if (noticeKey !== lastBackgroundNotice) {
-        lastBackgroundNotice = noticeKey;
-        await commands
-          .trayNotifyBackground("approval_required", state.session || null, state.title || null)
-          .catch(() => null);
-      }
-    } else if (backgroundWasActive && !activeNow) {
-      const noticeKey = `finished:${state.session ?? ""}:${state.title ?? ""}`;
-      if (noticeKey !== lastBackgroundNotice) {
-        lastBackgroundNotice = noticeKey;
-        await commands
-          .trayNotifyBackground("turn_finished", state.session || null, state.title || null)
-          .catch(() => null);
-      }
-    }
+  if (decision.notice) {
+    await commands
+      .trayNotifyBackground(
+        decision.notice.kind,
+        decision.notice.sessionId,
+        decision.notice.title,
+      )
+      .catch(() => null);
   }
-  backgroundWasActive = activeNow;
 }
 
 async function poll(): Promise<void> {
@@ -154,26 +151,6 @@ async function poll(): Promise<void> {
   } finally {
     state.polling = false;
   }
-}
-
-type PopoverSessionStatus = "running" | "awaiting" | "idle";
-
-interface PopoverSession {
-  id: string;
-  title: string;
-  status: PopoverSessionStatus;
-}
-
-interface PendingApproval {
-  approvalId: string;
-  summary: string;
-}
-
-function popoverStatus(raw: unknown): PopoverSessionStatus {
-  const text = String(raw ?? "").trim().toLowerCase();
-  if (text === "running" || text === "active") return "running";
-  if (text === "awaiting_approval") return "awaiting";
-  return "idle";
 }
 
 function popoverStatusLabel(status: PopoverSessionStatus): string {
@@ -201,29 +178,23 @@ function popoverButton(label: string, primary: boolean): HTMLButtonElement {
 
 async function fetchPendingApproval(sessionId: string): Promise<PendingApproval | null> {
   try {
-    const snapshot = await apiGet<{ events?: Array<{ kind?: { type?: string; data?: Record<string, unknown> } }> }>(
-      `/api/v1/sessions/${encodeURIComponent(sessionId)}`,
-    );
-    let pending: PendingApproval | null = null;
-    for (const event of snapshot.events ?? []) {
-      const type = event.kind?.type;
-      const data = event.kind?.data ?? {};
-      if (type === "approval_requested") {
-        const approvalId = String(data.approval_id ?? "");
-        if (approvalId) {
-          pending = {
-            approvalId,
-            summary: String(data.summary ?? t("approval.toolCallFallback")),
-          };
-        }
-      } else if (type === "approval_resolved") {
-        const resolvedId = String(data.approval_id ?? "");
-        if (!pending || !resolvedId || pending.approvalId === resolvedId) {
-          pending = null;
-        }
-      }
-    }
-    return pending;
+    const snapshot = await apiGet<{
+      summary?: { last_seq?: number };
+      events?: Array<{ seq?: number; kind?: { type?: string; data?: Record<string, unknown> } }>;
+    }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
+    return await loadPendingApproval({
+      initialEvents: snapshot.events ?? [],
+      lastSeq: Number(snapshot.summary?.last_seq ?? 0),
+      fallbackSummary: t("approval.toolCallFallback"),
+      fetchPage: async (afterSeq, limit) => {
+        const page = await apiGet<{
+          events?: Array<{ seq?: number; kind?: { type?: string; data?: Record<string, unknown> } }>;
+        }>(
+          `/api/v1/sessions/${encodeURIComponent(sessionId)}/events?after_seq=${afterSeq}&limit=${limit}`,
+        );
+        return page.events ?? [];
+      },
+    });
   } catch {
     return null;
   }
@@ -232,7 +203,7 @@ async function fetchPendingApproval(sessionId: string): Promise<PendingApproval 
 async function bootPopover(): Promise<void> {
   document.documentElement.classList.add("tray-popover");
   document.body.innerHTML = "";
-  document.body.style.cssText = "margin:0;background:#111113;color:#f4f4f5;";
+  document.body.style.cssText = POPOVER_BODY_STYLE;
   const root = document.createElement("main");
   root.style.cssText = [
     "font: 13px/1.4 system-ui, sans-serif",
@@ -362,18 +333,7 @@ async function bootPopover(): Promise<void> {
         setFeedback(t("tray.popover.loading"));
       }
       const data = await apiGet<{ sessions?: Array<Record<string, unknown>> }>("/api/v1/sessions");
-      const sessions: PopoverSession[] = (data.sessions ?? [])
-        .map((entry) => {
-          const id = String(entry.id ?? "").trim();
-          const rawTitle = String(entry.title ?? "").trim();
-          return {
-            id,
-            title: rawTitle || id,
-            status: popoverStatus(entry.status),
-          };
-        })
-        .filter((entry) => entry.id.length > 0)
-        .slice(0, 5);
+      const sessions: PopoverSession[] = buildPopoverSessions(data.sessions ?? []);
       renderSessions(sessions);
       setFeedback("");
     } catch (error) {
@@ -389,6 +349,14 @@ async function bootPopover(): Promise<void> {
     if (!document.hidden) void refresh();
   });
   void listen("tray-popover-refresh", () => {
+    void refresh();
+  }).catch(() => {});
+  void listen<string>("tray-locale-changed", (event) => {
+    const locale = String(event.payload ?? "").trim();
+    if (locale !== "en" && locale !== "tr") return;
+    setLocale(locale);
+    heading.textContent = t("tray.popover.title");
+    refreshButton.textContent = t("tray.popover.refresh");
     void refresh();
   }).catch(() => {});
   await refresh();
@@ -660,8 +628,17 @@ async function boot(): Promise<void> {
   // Keep background pollers active even if the daemon is offline at initial launch,
   // but skip non-essential UI churn while the window is hidden/minimized to tray.
   setInterval(() => {
-    if (document.hidden && !state.pending && state.approval?.state !== "pending") return;
-    void poll();
+    runSessionPollTick({
+      hidden: document.hidden,
+      pending: Boolean(state.pending),
+      approvalPending: state.approval?.state === "pending",
+      observe: () => {
+        void observeBackgroundActivity();
+      },
+      poll: () => {
+        void poll();
+      },
+    });
   }, 900);
   setInterval(() => {
     if (document.hidden) return;
