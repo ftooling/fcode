@@ -1,3 +1,8 @@
+---
+description: "fcode deposunu nasıl kuracağınızı, Rust ve belge kurallarını, yerel kontrolleri ve temiz bir değişikliğin nasıl hazırlanacağını öğrenin."
+tagline: "Proje kurulumu, katkı kuralları ve tüm yerel kontroller nasıl çalıştırılır."
+---
+
 # Katkıda Bulunma
 
 Durum: v1.0.10. fcode, AGPL-3.0-or-later altında geliştirilir. Katkıda bulunan sözleşmesi, ürünün tabi tutulduğu sözleşmenin aynısıdır: küçük değişiklikler, gerçek kanıt ve arkasında çalıştırılabilir bir komut olmadan hiçbir iddia yok.

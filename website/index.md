@@ -2,8 +2,10 @@
 layout: home
 homeShowcase: true
 title: fcode
+previewTitle: "Open source coding agent, written in Rust"
 titleTemplate: native coding-agent harness
-description: Native Rust coding-agent harness with one event-sourced daemon, Ratatui TUI, Tauri v2 desktop app, native swarm, and strict model allowlist.
+description: "fcode is an open source, local-first coding agent written in Rust: terminal UI, desktop app, CLI and MCP share one daemon on your own machine."
+tagline: "One local service powers the terminal, desktop app, CLI and MCP on your machine."
 ---
 
 # fcode

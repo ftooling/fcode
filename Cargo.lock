@@ -834,6 +834,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "dunce",
  "fcode-acp",
  "fcode-brand",
@@ -1002,6 +1003,7 @@ dependencies = [
 name = "fcode-tools"
 version = "1.0.10"
 dependencies = [
+ "base64 0.23.1",
  "fcode-protocol",
  "fcode-winjob",
  "gix",
@@ -1043,6 +1045,7 @@ version = "1.0.10"
 dependencies = [
  "rustix",
  "sha2 0.10.9",
+ "tempfile",
  "windows-sys 0.101.0",
 ]
 
