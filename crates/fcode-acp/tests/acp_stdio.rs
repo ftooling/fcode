@@ -536,3 +536,163 @@ async fn auth_required_respects_terminal_capability_for_v1_and_v2() {
         server.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn auth_required_respects_terminal_capability_for_v1_and_v2() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for protocol in [1_u8, 2_u8] {
+        let mut server = Server::start(protocol, "unconfigured").await;
+        server
+            .send(if protocol == 1 {
+                initialize_v1_with_terminal(false)
+            } else {
+                initialize_v2_with_terminal(false)
+            })
+            .await;
+        let init = server.response(1, &mut Vec::new()).await;
+        assert_no_auth_methods(&init);
+        server
+            .send(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": {"cwd": dir.path(), "mcpServers": []}
+            }))
+            .await;
+        let new = server.response(2, &mut Vec::new()).await;
+        let session_id = new["result"]["sessionId"].as_str().expect("session id");
+        if protocol == 2 {
+            let initial = server.read().await;
+            assert_eq!(initial["params"]["update"]["state"], "idle");
+        }
+        server
+            .send(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "fail closed"}]
+                }
+            }))
+            .await;
+        let mut notifications = Vec::new();
+        let error = server.response(3, &mut notifications).await;
+        assert_auth_required_without_terminal_methods(&error);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn v2_auth_login_rejects_terminal_method_and_logout_is_idempotent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join("config").join("fcode");
+    let data = dir.path().join("data").join("fcode");
+    std::fs::create_dir_all(&config).expect("config dir");
+    std::fs::create_dir_all(&data).expect("data dir");
+    let providers = config.join("providers.toml");
+    let secrets = config.join("secrets.env");
+    std::fs::write(&providers, "# keep provider configuration\n").expect("providers.toml");
+    std::fs::write(&secrets, "TEST_PROVIDER_API_KEY=keep-me\n").expect("secrets.env");
+    let home = dir.path();
+    let mut server = Server::start_with_env(
+        2,
+        "echo",
+        &[
+            ("HOME", home),
+            ("USERPROFILE", home),
+            ("FCODE_CONFIG_DIR", &config),
+            ("FCODE_DATA_DIR", &data),
+            ("XDG_CONFIG_HOME", &dir.path().join("xdg-config")),
+            ("XDG_DATA_HOME", &dir.path().join("xdg-data")),
+        ],
+    )
+    .await;
+    server.send(initialize_v2()).await;
+    let init = server.response(1, &mut Vec::new()).await;
+    assert_v2_terminal_auth(&init);
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": dir.path(), "mcpServers": []}
+        }))
+        .await;
+    let new = server.response(2, &mut Vec::new()).await;
+    let session_id = new["result"]["sessionId"].as_str().expect("session id");
+    let initial = server.read().await;
+    assert_eq!(initial["params"]["update"]["state"], "idle");
+
+    // The configured echo executor answers before logout.
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "before logout"}]
+            }
+        }))
+        .await;
+    let mut notifications = Vec::new();
+    let prompt = server.response(3, &mut notifications).await;
+    assert!(
+        prompt.get("result").is_some(),
+        "configured session must answer before logout: {prompt}"
+    );
+    let mut saw_idle = notifications.iter().any(|value| {
+        value["params"]["update"]["state"] == "idle"
+            && value["params"]["update"]["stopReason"] == "end_turn"
+    });
+    while !saw_idle {
+        let value = server.read().await;
+        saw_idle = value["params"]["update"]["state"] == "idle"
+            && value["params"]["update"]["stopReason"] == "end_turn";
+    }
+
+    for (id, method_id) in [(4_u64, "fcode-setup"), (5, "unknown-method")] {
+        server
+            .send(json!({
+                "jsonrpc": "2.0", "id": id, "method": "auth/login",
+                "params": {"methodId": method_id}
+            }))
+            .await;
+        let error = server.response(id, &mut Vec::new()).await;
+        assert_eq!(error["error"]["code"], -32602, "auth/login: {error}");
+    }
+
+    for id in [6_u64, 7] {
+        server
+            .send(json!({
+                "jsonrpc": "2.0", "id": id, "method": "auth/logout",
+                "params": {}
+            }))
+            .await;
+        let logout = server.response(id, &mut Vec::new()).await;
+        assert_eq!(logout["result"], json!({}), "auth/logout: {logout}");
+    }
+
+    // Logout ends this connection's authenticated state without deleting the
+    // stored provider configuration.
+    server
+        .send(json!({
+            "jsonrpc": "2.0", "id": 8, "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "after logout"}]
+            }
+        }))
+        .await;
+    let mut notifications = Vec::new();
+    let error = server.response(8, &mut notifications).await;
+    assert_auth_required(&error);
+    assert!(
+        notifications.is_empty(),
+        "post-logout rejection must not insert a user message: {notifications:?}"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&providers).expect("providers.toml"),
+        "# keep provider configuration\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&secrets).expect("secrets.env"),
+        "TEST_PROVIDER_API_KEY=keep-me\n"
+    );
+    server.shutdown().await;
+}

@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v2::schema::{
     AgentCapabilities, AgentMessage, AuthMethod, AuthMethodTerminal, CancelSessionNotification,
-    CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk, IdleStateUpdate,
-    Implementation, InitializeRequest, InitializeResponse, McpCapabilities, McpHttpCapabilities,
+    CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk,
+    IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse, LoginAuthRequest,
+    LoginAuthResponse, LogoutAuthRequest, LogoutAuthResponse, McpCapabilities, McpHttpCapabilities,
     McpServer, McpStdioCapabilities, MessageId, NewSessionRequest, NewSessionResponse,
     PromptRequest, PromptResponse, RunningStateUpdate, SessionCapabilities,
     SessionSystemPromptCapabilities, SessionUpdate, StateUpdate, StopReason, SystemPrompt,
@@ -43,6 +44,7 @@ where
 {
     let sessions = Arc::new(SessionRegistry::default());
     let terminal_auth = Arc::new(AtomicBool::new(false));
+    let logged_out = Arc::new(AtomicBool::new(false));
     Agent
         .v2()
         .name("fcode-acp-v2")
@@ -84,6 +86,32 @@ where
                         .capabilities(capabilities)
                         .auth_methods(advertised_auth_methods(terminal_enabled)),
                     )
+                }
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: LoginAuthRequest,
+                        responder: Responder<LoginAuthResponse>,
+                        _connection: ConnectionTo<agent_client_protocol::Client>| {
+                responder.respond_with_error(Error::invalid_params().data(format!(
+                    "authentication method `{}` does not support auth/login; terminal setup runs outside the connection",
+                    request.method_id.0
+                )))
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let logged_out = Arc::clone(&logged_out);
+                async move |_request: LogoutAuthRequest,
+                            responder: Responder<LogoutAuthResponse>,
+                            _connection: ConnectionTo<agent_client_protocol::Client>| {
+                    // Terminate this connection's authenticated state without
+                    // deleting the stored provider configuration; a new
+                    // connection picks up the configured model again.
+                    logged_out.store(true, Ordering::SeqCst);
+                    responder.respond(LogoutAuthResponse::new())
                 }
             },
             on_receive_request!(),
@@ -134,10 +162,12 @@ where
                 let sessions = Arc::clone(&sessions);
                 let executor = Arc::clone(&executor);
                 let terminal_auth = Arc::clone(&terminal_auth);
+                let logged_out = Arc::clone(&logged_out);
                 async move |request: PromptRequest,
                             responder: Responder<PromptResponse>,
                             connection: ConnectionTo<agent_client_protocol::Client>| {
                     let terminal_enabled = terminal_auth.load(Ordering::SeqCst);
+                    let logged_out = logged_out.load(Ordering::SeqCst);
                     let session_id = request.session_id.to_string();
                     let (cwd, cancel, config) = match sessions.begin_prompt(&session_id) {
                         PromptStart::Ready {
@@ -170,6 +200,11 @@ where
                             );
                         }
                     };
+                    if logged_out {
+                        sessions.finish_prompt(&session_id, &cancel);
+                        return responder
+                            .respond_with_error(auth_required_error(terminal_enabled));
+                    }
                     let user_message_id = MessageId::new(Uuid::new_v4().to_string());
                     let opening = [
                         SessionUpdate::StateUpdate(StateUpdate::Running(
