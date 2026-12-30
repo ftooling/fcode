@@ -14,8 +14,8 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -52,10 +52,15 @@ $doc.LoadXml($xml)
 $toast = New-Object Windows.UI.Notifications.ToastNotification $doc
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:FCODE_NOTIFY_APP_ID).Show($toast)"#;
 
+const LOCALE_EN: u8 = 0;
+const LOCALE_TR: u8 = 1;
+const LOCALE_FA: u8 = 2;
+const FA_I18N_JSON: &str = include_str!("../../src/i18n/fa.json");
+
 static TRAY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIGHTWEIGHT_MODE: AtomicBool = AtomicBool::new(true);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
-static LOCALE_TR: AtomicBool = AtomicBool::new(false);
+static LOCALE: AtomicU8 = AtomicU8::new(LOCALE_EN);
 static SESSIONS: Mutex<Vec<TraySession>> = Mutex::new(Vec::new());
 static SESSIONS_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 static PENDING_SESSION: Mutex<Option<(String, String)>> = Mutex::new(None);
@@ -67,28 +72,40 @@ static MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
 enum TrayLocale {
     En,
     Tr,
+    Fa,
 }
 
 impl TrayLocale {
     fn from_tag(tag: &str) -> Self {
-        if tag.trim().eq_ignore_ascii_case("tr") {
+        let normalized = tag.trim();
+        if normalized.eq_ignore_ascii_case("tr") {
             Self::Tr
+        } else if normalized.eq_ignore_ascii_case("fa") {
+            Self::Fa
         } else {
             Self::En
         }
     }
 
+    fn code(self) -> u8 {
+        match self {
+            Self::En => LOCALE_EN,
+            Self::Tr => LOCALE_TR,
+            Self::Fa => LOCALE_FA,
+        }
+    }
+
     fn current() -> Self {
-        if LOCALE_TR.load(Ordering::SeqCst) {
-            Self::Tr
-        } else {
-            Self::En
+        match LOCALE.load(Ordering::SeqCst) {
+            LOCALE_TR => Self::Tr,
+            LOCALE_FA => Self::Fa,
+            _ => Self::En,
         }
     }
 }
 
 /// Localized tray and notification strings. Every user-visible label is
-/// resolved through this table so EN/TR parity can be unit tested.
+/// resolved through this table so EN/TR/FA parity can be unit tested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TrayStrings {
     menu_open: &'static str,
@@ -159,10 +176,71 @@ const STRINGS_TR: TrayStrings = TrayStrings {
     notification_session_fallback: "Oturum",
 };
 
+fn fa_json() -> &'static serde_json::Value {
+    static FA_JSON: OnceLock<serde_json::Value> = OnceLock::new();
+    FA_JSON.get_or_init(|| serde_json::from_str(FA_I18N_JSON).unwrap_or(serde_json::Value::Null))
+}
+
+fn fa_field(key: &str, fallback: &'static str) -> &'static str {
+    fa_json()
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(fallback)
+}
+
+fn strings_fa() -> TrayStrings {
+    TrayStrings {
+        menu_open: fa_field("tray.menu.open", STRINGS_EN.menu_open),
+        menu_popover: fa_field("tray.menu.popover", STRINGS_EN.menu_popover),
+        menu_hide: fa_field("tray.menu.hide", STRINGS_EN.menu_hide),
+        menu_lightweight: fa_field("tray.menu.lightweight", STRINGS_EN.menu_lightweight),
+        menu_tui_latest: fa_field("tray.menu.tuiLatest", STRINGS_EN.menu_tui_latest),
+        menu_quit: fa_field("tray.menu.quit", STRINGS_EN.menu_quit),
+        sessions_title: fa_field("tray.sessions.title", STRINGS_EN.sessions_title),
+        sessions_empty: fa_field("tray.sessions.empty", STRINGS_EN.sessions_empty),
+        sessions_unavailable: fa_field(
+            "tray.sessions.unavailable",
+            STRINGS_EN.sessions_unavailable,
+        ),
+        status_running: fa_field("tray.status.running", STRINGS_EN.status_running),
+        status_awaiting_approval: fa_field(
+            "tray.status.awaitingApproval",
+            STRINGS_EN.status_awaiting_approval,
+        ),
+        status_idle: fa_field("tray.status.idle", STRINGS_EN.status_idle),
+        action_open_desktop: fa_field("tray.action.openDesktop", STRINGS_EN.action_open_desktop),
+        action_continue_tui: fa_field("tray.action.continueTui", STRINGS_EN.action_continue_tui),
+        popover_title: fa_field("tray.popover.title", STRINGS_EN.popover_title),
+        notification_turn_finished_title: fa_field(
+            "tray.notification.turnFinished.title",
+            STRINGS_EN.notification_turn_finished_title,
+        ),
+        notification_turn_finished_body: fa_field(
+            "tray.notification.turnFinished.body",
+            STRINGS_EN.notification_turn_finished_body,
+        ),
+        notification_approval_title: fa_field(
+            "tray.notification.approval.title",
+            STRINGS_EN.notification_approval_title,
+        ),
+        notification_approval_body: fa_field(
+            "tray.notification.approval.body",
+            STRINGS_EN.notification_approval_body,
+        ),
+        notification_session_fallback: fa_field(
+            "tray.notification.sessionFallback",
+            STRINGS_EN.notification_session_fallback,
+        ),
+    }
+}
+
 fn tray_strings(locale: TrayLocale) -> TrayStrings {
     match locale {
         TrayLocale::En => STRINGS_EN,
         TrayLocale::Tr => STRINGS_TR,
+        TrayLocale::Fa => strings_fa(),
     }
 }
 
@@ -326,8 +404,7 @@ pub fn on_window_destroyed(app: &AppHandle, label: &str) {
 
 /// Update the language used by tray menus, tooltips, and notifications.
 pub fn set_locale(locale: &str) {
-    let is_tr = matches!(TrayLocale::from_tag(locale), TrayLocale::Tr);
-    LOCALE_TR.store(is_tr, Ordering::SeqCst);
+    LOCALE.store(TrayLocale::from_tag(locale).code(), Ordering::SeqCst);
 }
 
 fn target_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
@@ -885,6 +962,20 @@ fn rebuild_menu_from_cache(app: &AppHandle) {
     apply_menu_if_changed(app, &sessions, unavailable, true);
 }
 
+/// Immediately rebuild the native tray menu from cached sessions when the
+/// active locale changed, without waiting for a daemon fetch.
+pub fn rebuild_menu_on_locale_change(app: &AppHandle) {
+    if !TRAY_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    let sessions = SESSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let unavailable = SESSIONS_UNAVAILABLE.load(Ordering::SeqCst);
+    apply_menu_if_changed(app, &sessions, unavailable, false);
+}
+
 fn refresh_sessions_capture(app: &AppHandle) -> Option<Vec<TraySession>> {
     let _guard = SESSION_REFRESH_LOCK
         .lock()
@@ -1355,8 +1446,12 @@ pub fn notify_background(
     Ok(true)
 }
 
-/// Tell an already-created quick-panel window about a locale change.
+/// Tell an already-created quick-panel window about a locale change and update
+/// its native window title.
 pub fn notify_locale_changed(app: &AppHandle, locale: &str) {
+    if let Some(popover) = app.get_webview_window(POPOVER_LABEL) {
+        let _ = popover.set_title(tray_strings(TrayLocale::from_tag(locale)).popover_title);
+    }
     let _ = app.emit_to(POPOVER_LABEL, "tray-locale-changed", locale.to_string());
 }
 
@@ -1823,6 +1918,13 @@ mod tests {
         assert!(changed_menu_state(
             Some(&rendered),
             std::slice::from_ref(&session),
+            false,
+            TrayLocale::Fa,
+        )
+        .is_some());
+        assert!(changed_menu_state(
+            Some(&rendered),
+            std::slice::from_ref(&session),
             true,
             TrayLocale::En,
         )
@@ -1840,21 +1942,40 @@ mod tests {
     }
 
     #[test]
-    fn status_labels_include_indicators_in_both_locales() {
+    fn from_tag_maps_en_tr_fa_and_falls_back_to_en() {
+        assert_eq!(TrayLocale::from_tag("en"), TrayLocale::En);
+        assert_eq!(TrayLocale::from_tag("tr"), TrayLocale::Tr);
+        assert_eq!(TrayLocale::from_tag(" TR "), TrayLocale::Tr);
+        assert_eq!(TrayLocale::from_tag("fa"), TrayLocale::Fa);
+        assert_eq!(TrayLocale::from_tag(" FA "), TrayLocale::Fa);
+        assert_eq!(TrayLocale::from_tag("de"), TrayLocale::En);
+        assert_eq!(TrayLocale::from_tag(""), TrayLocale::En);
+    }
+
+    #[test]
+    fn status_labels_include_indicators_in_all_locales() {
         let en = tray_strings(TrayLocale::En);
         let tr = tray_strings(TrayLocale::Tr);
-        assert!(en.status_running.starts_with('●'));
-        assert!(en.status_awaiting_approval.starts_with('◆'));
-        assert!(en.status_idle.starts_with('○'));
-        assert!(tr.status_running.starts_with('●'));
-        assert!(tr.status_awaiting_approval.starts_with('◆'));
-        assert!(tr.status_idle.starts_with('○'));
+        let fa = tray_strings(TrayLocale::Fa);
+        for strings in [en, tr, fa] {
+            assert!(strings.status_running.starts_with('●'));
+            assert!(strings.status_awaiting_approval.starts_with('◆'));
+            assert!(strings.status_idle.starts_with('○'));
+        }
         assert_ne!(en.menu_open, tr.menu_open);
+        assert_ne!(en.menu_open, fa.menu_open);
+        assert_ne!(en.menu_quit, fa.menu_quit);
         assert_ne!(en.action_open_desktop, tr.action_open_desktop);
+        assert_ne!(en.action_open_desktop, fa.action_open_desktop);
         assert_ne!(en.action_continue_tui, tr.action_continue_tui);
+        assert_ne!(en.action_continue_tui, fa.action_continue_tui);
         assert_ne!(
             en.notification_turn_finished_title,
             tr.notification_turn_finished_title
+        );
+        assert_ne!(
+            en.notification_turn_finished_title,
+            fa.notification_turn_finished_title
         );
     }
 
@@ -1864,123 +1985,148 @@ mod tests {
             serde_json::from_str(include_str!("../../src/i18n/en.json")).expect("en json");
         let tr: serde_json::Value =
             serde_json::from_str(include_str!("../../src/i18n/tr.json")).expect("tr json");
+        let fa: serde_json::Value =
+            serde_json::from_str(include_str!("../../src/i18n/fa.json")).expect("fa json");
+        let fa_strings = tray_strings(TrayLocale::Fa);
         let keys = [
-            ("tray.menu.open", STRINGS_EN.menu_open, STRINGS_TR.menu_open),
+            (
+                "tray.menu.open",
+                STRINGS_EN.menu_open,
+                STRINGS_TR.menu_open,
+                fa_strings.menu_open,
+            ),
             (
                 "tray.menu.popover",
                 STRINGS_EN.menu_popover,
                 STRINGS_TR.menu_popover,
+                fa_strings.menu_popover,
             ),
-            ("tray.menu.hide", STRINGS_EN.menu_hide, STRINGS_TR.menu_hide),
+            (
+                "tray.menu.hide",
+                STRINGS_EN.menu_hide,
+                STRINGS_TR.menu_hide,
+                fa_strings.menu_hide,
+            ),
             (
                 "tray.menu.lightweight",
                 STRINGS_EN.menu_lightweight,
                 STRINGS_TR.menu_lightweight,
+                fa_strings.menu_lightweight,
             ),
             (
                 "tray.menu.tuiLatest",
                 STRINGS_EN.menu_tui_latest,
                 STRINGS_TR.menu_tui_latest,
+                fa_strings.menu_tui_latest,
             ),
-            ("tray.menu.quit", STRINGS_EN.menu_quit, STRINGS_TR.menu_quit),
+            (
+                "tray.menu.quit",
+                STRINGS_EN.menu_quit,
+                STRINGS_TR.menu_quit,
+                fa_strings.menu_quit,
+            ),
             (
                 "tray.sessions.title",
                 STRINGS_EN.sessions_title,
                 STRINGS_TR.sessions_title,
+                fa_strings.sessions_title,
             ),
             (
                 "tray.sessions.empty",
                 STRINGS_EN.sessions_empty,
                 STRINGS_TR.sessions_empty,
+                fa_strings.sessions_empty,
             ),
             (
                 "tray.sessions.unavailable",
                 STRINGS_EN.sessions_unavailable,
                 STRINGS_TR.sessions_unavailable,
+                fa_strings.sessions_unavailable,
             ),
             (
                 "tray.status.running",
                 STRINGS_EN.status_running,
                 STRINGS_TR.status_running,
+                fa_strings.status_running,
             ),
             (
                 "tray.status.awaitingApproval",
                 STRINGS_EN.status_awaiting_approval,
                 STRINGS_TR.status_awaiting_approval,
+                fa_strings.status_awaiting_approval,
             ),
             (
                 "tray.status.idle",
                 STRINGS_EN.status_idle,
                 STRINGS_TR.status_idle,
+                fa_strings.status_idle,
             ),
             (
                 "tray.action.openDesktop",
                 STRINGS_EN.action_open_desktop,
                 STRINGS_TR.action_open_desktop,
+                fa_strings.action_open_desktop,
             ),
             (
                 "tray.action.continueTui",
                 STRINGS_EN.action_continue_tui,
                 STRINGS_TR.action_continue_tui,
+                fa_strings.action_continue_tui,
             ),
             (
                 "tray.popover.title",
                 STRINGS_EN.popover_title,
                 STRINGS_TR.popover_title,
+                fa_strings.popover_title,
+            ),
+            (
+                "tray.notification.turnFinished.title",
+                STRINGS_EN.notification_turn_finished_title,
+                STRINGS_TR.notification_turn_finished_title,
+                fa_strings.notification_turn_finished_title,
+            ),
+            (
+                "tray.notification.turnFinished.body",
+                STRINGS_EN.notification_turn_finished_body,
+                STRINGS_TR.notification_turn_finished_body,
+                fa_strings.notification_turn_finished_body,
+            ),
+            (
+                "tray.notification.approval.title",
+                STRINGS_EN.notification_approval_title,
+                STRINGS_TR.notification_approval_title,
+                fa_strings.notification_approval_title,
+            ),
+            (
+                "tray.notification.approval.body",
+                STRINGS_EN.notification_approval_body,
+                STRINGS_TR.notification_approval_body,
+                fa_strings.notification_approval_body,
+            ),
+            (
+                "tray.notification.sessionFallback",
+                STRINGS_EN.notification_session_fallback,
+                STRINGS_TR.notification_session_fallback,
+                fa_strings.notification_session_fallback,
             ),
         ];
-        for (key, en_value, tr_value) in keys {
+        for (key, en_value, tr_value, fa_value) in keys {
             assert_eq!(
                 en.get(key).and_then(|v| v.as_str()),
                 Some(en_value),
-                "{key}"
+                "en:{key}"
             );
             assert_eq!(
                 tr.get(key).and_then(|v| v.as_str()),
                 Some(tr_value),
-                "{key}"
+                "tr:{key}"
+            );
+            assert_eq!(
+                fa.get(key).and_then(|v| v.as_str()),
+                Some(fa_value),
+                "fa:{key}"
             );
         }
-        assert_eq!(
-            en.get("tray.notification.turnFinished.title")
-                .and_then(|v| v.as_str()),
-            Some(STRINGS_EN.notification_turn_finished_title)
-        );
-        assert_eq!(
-            en.get("tray.notification.turnFinished.body")
-                .and_then(|v| v.as_str()),
-            Some(STRINGS_EN.notification_turn_finished_body)
-        );
-        assert_eq!(
-            en.get("tray.notification.approval.title")
-                .and_then(|v| v.as_str()),
-            Some(STRINGS_EN.notification_approval_title)
-        );
-        assert_eq!(
-            en.get("tray.notification.approval.body")
-                .and_then(|v| v.as_str()),
-            Some(STRINGS_EN.notification_approval_body)
-        );
-        assert_eq!(
-            tr.get("tray.notification.turnFinished.title")
-                .and_then(|v| v.as_str()),
-            Some(STRINGS_TR.notification_turn_finished_title)
-        );
-        assert_eq!(
-            tr.get("tray.notification.turnFinished.body")
-                .and_then(|v| v.as_str()),
-            Some(STRINGS_TR.notification_turn_finished_body)
-        );
-        assert_eq!(
-            tr.get("tray.notification.approval.title")
-                .and_then(|v| v.as_str()),
-            Some(STRINGS_TR.notification_approval_title)
-        );
-        assert_eq!(
-            tr.get("tray.notification.approval.body")
-                .and_then(|v| v.as_str()),
-            Some(STRINGS_TR.notification_approval_body)
-        );
     }
 
     #[test]
@@ -1995,6 +2141,23 @@ mod tests {
         let approval = notification_text(BackgroundNotice::ApprovalRequired, None, TrayLocale::Tr);
         assert_eq!(approval.title, "Onay gerekli");
         assert!(approval.body.contains("Oturum"));
+        let fa_approval =
+            notification_text(BackgroundNotice::ApprovalRequired, None, TrayLocale::Fa);
+        let fa_strings = tray_strings(TrayLocale::Fa);
+        assert_eq!(fa_approval.title, fa_strings.notification_approval_title);
+        assert!(fa_approval
+            .body
+            .contains(fa_strings.notification_session_fallback));
+        let fa_finished = notification_text(
+            BackgroundNotice::TurnFinished,
+            Some("Fix tray"),
+            TrayLocale::Fa,
+        );
+        assert_eq!(
+            fa_finished.title,
+            fa_strings.notification_turn_finished_title
+        );
+        assert!(fa_finished.body.contains("Fix tray"));
         assert_eq!(
             BackgroundNotice::parse("approval_required"),
             Some(BackgroundNotice::ApprovalRequired)

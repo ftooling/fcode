@@ -408,7 +408,7 @@ export async function pickWorkspace(): Promise<void> {
     return;
   }
   try {
-    const selected = await open({ directory: true, multiple: false, title: "Open a workspace" });
+    const selected = await open({ directory: true, multiple: false, title: t("workspace.switcher.open") });
     if (typeof selected === "string" && selected) await openWorkspace(selected);
   } catch (error) {
     hooks.toast(`folder picker failed: ${String(error)}`);
