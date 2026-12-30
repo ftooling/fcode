@@ -518,5 +518,14 @@
   "tray.notification.turnFinished.body": "{title} در پس‌زمینه پایان یافت.",
   "tray.notification.approval.title": "نیاز به تأیید",
   "tray.notification.approval.body": "{title} متوقف شده و در انتظار تأیید است.",
-  "tray.notification.sessionFallback": "نشست"
+  "tray.notification.sessionFallback": "نشست",
+  "diff.baselineLabel": "وضعیت پایه جلسه",
+  "diff.baselineNoGit": "مخزن گیت وجود ندارد (وضعیت پایه در شروع جلسه ثبت شد).",
+  "diff.baselineUnknown": "نامشخص",
+  "diff.baselineDirtyOne": "۱ فایل تغییرکرده در شروع",
+  "diff.baselineDirtyMany": "{count} فایل تغییرکرده در شروع",
+  "diff.baselineDirtyAtLeast": "حداقل {count} فایل تغییرکرده در شروع",
+  "diff.baselineDirtyUnknown": "وضعیت تغییرات در شروع نامشخص است",
+  "diff.baselineSummary": "{branch} @ {head} ({dirty})",
+  "diff.baselineSummaryNoHead": "{branch} ({dirty})"
 }

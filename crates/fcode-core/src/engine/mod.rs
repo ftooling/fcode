@@ -728,22 +728,66 @@ impl SessionEngine {
             return Ok(Some(baseline));
         }
         let baseline = crate::workspace::capture_baseline_async(PathBuf::from(cwd)).await?;
-        self.persist_workspace_baseline(session_id, Some(&baseline))?;
+        let existing_or_remote = {
+            let _transition = self
+                .inner
+                .transition
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let marker = self.load_workspace_marker_with_store(&store, session_id);
+            if marker.remote {
+                self.inner
+                    .remote_sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(session_id);
+                return Ok(None);
+            }
+            if let Some(existing) = marker.baseline {
+                Some(existing)
+            } else {
+                self.persist_workspace_baseline_locked(&store, session_id, Some(&baseline))?;
+                None
+            }
+        };
+        if let Some(existing) = existing_or_remote {
+            crate::workspace::check_workspace_async(PathBuf::from(cwd), existing.clone()).await?;
+            return Ok(Some(existing));
+        }
+        self.inner
+            .baselines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id, baseline.clone());
         Ok(Some(baseline))
     }
 
     fn is_remote_session(&self, session_id: SessionId) -> bool {
-        {
-            let remote = self
-                .inner
-                .remote_sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if remote.contains(&session_id) {
-                return true;
-            }
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remote = self
+            .inner
+            .remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if remote.contains(&session_id) {
+            return true;
         }
-        let marker = self.load_workspace_marker(session_id);
+        drop(remote);
+        let marker = self.load_workspace_marker_with_store(&store, session_id);
         if marker.remote {
             self.inner
                 .remote_sessions
@@ -781,6 +825,14 @@ impl SessionEngine {
             .store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.load_workspace_marker_with_store(&store, session_id)
+    }
+
+    fn load_workspace_marker_with_store(
+        &self,
+        store: &fcode_memory::MemoryStore,
+        session_id: SessionId,
+    ) -> WorkspaceMarker {
         let raw = match store.session_options_json(session_id) {
             Ok(Some(encoded)) => encoded,
             Ok(None) => return WorkspaceMarker::default(),
@@ -801,21 +853,12 @@ impl SessionEngine {
         }
     }
 
-    fn persist_workspace_baseline(
+    fn persist_workspace_baseline_locked(
         &self,
+        store: &fcode_memory::MemoryStore,
         session_id: SessionId,
         baseline: Option<&WorkspaceBaseline>,
-    ) -> Result<(), CoreError> {
-        let _transition = self
-            .inner
-            .transition
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let store = self
-            .inner
-            .store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ) -> Result<Option<WorkspaceBaseline>, CoreError> {
         let mut record = match store.session_options_json(session_id)? {
             Some(encoded) => {
                 serde_json::from_str::<SessionOptionsRecord>(&encoded).unwrap_or_default()
@@ -829,15 +872,7 @@ impl SessionEngine {
         }
         let encoded = serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?;
         store.set_session_options(session_id, &encoded)?;
-        drop(store);
-        if let Some(baseline) = record.workspace_baseline {
-            self.inner
-                .baselines
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(session_id, baseline);
-        }
-        Ok(())
+        Ok(record.workspace_baseline)
     }
 
     fn set_remote_workspace_with_store(
@@ -996,14 +1031,24 @@ impl SessionEngine {
                 .store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store.insert_session_and_event(&summary, &event)?;
+            let options_json = if remote_workspace {
+                let record = SessionOptionsRecord {
+                    remote_workspace: Some(true),
+                    ..SessionOptionsRecord::default()
+                };
+                Some(serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?)
+            } else {
+                None
+            };
+            store.insert_session_event_and_options(&summary, &event, options_json.as_deref())?;
             if remote_workspace {
-                // Persist the marker before the first turn and before releasing
-                // the transition lock so a restarted daemon never checks the
-                // remote path against the local filesystem and no observer sees
-                // a remote session without its marker.
-                self.set_remote_workspace_with_store(&store, session_id, true)?;
+                self.inner
+                    .remote_sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(session_id);
             }
+            // Publish only after the session-creation transaction has committed.
             self.publish_event(JournalUpdate { event, summary })?;
         }
         if request.options != SessionOptions::default() {
@@ -1927,7 +1972,24 @@ impl SessionEngine {
         );
         summary.last_seq = 1;
         summary.event_count = 1;
-        store.insert_session_and_event(&summary, &started)?;
+        let options_json = if remote_workspace {
+            let record = SessionOptionsRecord {
+                remote_workspace: Some(true),
+                ..SessionOptionsRecord::default()
+            };
+            Some(serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?)
+        } else {
+            None
+        };
+        store.insert_session_event_and_options(&summary, &started, options_json.as_deref())?;
+        if remote_workspace {
+            self.inner
+                .remote_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(summary.id);
+        }
+        // Publish only after the session-creation transaction has committed.
         self.publish_event(JournalUpdate {
             event: started,
             summary: summary.clone(),
@@ -1958,9 +2020,6 @@ impl SessionEngine {
                 event: copied,
                 summary: summary.clone(),
             })?;
-        }
-        if remote_workspace {
-            self.set_remote_workspace_with_store(&store, summary.id, true)?;
         }
         drop(store);
         drop(_transition);

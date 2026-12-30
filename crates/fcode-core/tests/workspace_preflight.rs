@@ -220,6 +220,48 @@ async fn missing_workspace_directory_fails_the_next_turn_before_inference() {
 }
 
 #[tokio::test]
+async fn preflight_failure_records_error_event_before_returning() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_repo(dir.path());
+    let backend = RecordingBackend::new();
+    let (engine, _data) = engine(backend.clone());
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let id = started.summary.id;
+    engine
+        .submit_prompt(id, "first".into())
+        .await
+        .expect("first turn");
+
+    fs::remove_dir_all(dir.path().join(".git")).expect("remove .git");
+    let error = engine
+        .submit_prompt(id, "second".into())
+        .await
+        .expect_err("missing .git must fail fast");
+    assert!(matches!(error, CoreError::Workspace(_)), "{error}");
+
+    let events = engine.events(id, 0, 100).expect("events");
+    let last = events.last().expect("last event");
+    match &last.kind {
+        fcode_protocol::SessionEventKind::Error { error } => {
+            assert!(
+                error.message.contains("git directory") || error.message.contains("workspace"),
+                "{}",
+                error.message
+            );
+        }
+        other => panic!("expected terminal Error event, got {other:?}"),
+    }
+    // Session should remain resumable (not stuck active) after preflight error.
+    assert_eq!(
+        engine.snapshot(id).expect("snapshot").summary.status,
+        fcode_protocol::SessionStatus::Idle
+    );
+}
+
+#[tokio::test]
 async fn non_git_tempdir_session_runs_normally() {
     let dir = tempfile::tempdir().expect("tempdir");
     let backend = RecordingBackend::new();
@@ -356,6 +398,113 @@ fn unborn_branch_records_branch_without_head() {
     assert_eq!(baseline.head, None);
     assert_eq!(baseline.head_ref.as_deref(), Some("refs/heads/unborn"));
     fcode_core::check_workspace(dir.path(), &baseline).expect("preflight");
+}
+
+#[test]
+fn subdirectory_workspace_discovers_parent_repo_and_scopes_dirty_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_repo(dir.path());
+    let nested = dir.path().join("crates").join("alpha");
+    fs::create_dir_all(&nested).expect("create nested");
+    fs::write(nested.join("nested_dirty.txt"), "nested\n").expect("write nested dirty");
+    fs::write(dir.path().join("outside_dirty.txt"), "outside\n").expect("write outside dirty");
+
+    let baseline = fcode_core::capture_baseline(&nested).expect("baseline");
+    assert!(baseline.git);
+    assert!(baseline.head.is_some());
+    assert!(baseline.dirty_state_known);
+    assert!(!baseline.dirty_paths_truncated);
+    assert_eq!(baseline.dirty_files, vec!["nested_dirty.txt".to_string()]);
+    fcode_core::check_workspace(&nested, &baseline).expect("preflight");
+}
+
+#[test]
+fn capped_dirty_scan_marks_baseline_truncated() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_repo(dir.path());
+    for index in 0..fcode_core::MAX_BASELINE_DIRTY_FILES + 4 {
+        fs::write(dir.path().join(format!("dirty_{index:03}.txt")), "x\n")
+            .expect("write dirty file");
+    }
+
+    let baseline = fcode_core::capture_baseline(dir.path()).expect("baseline");
+    assert!(baseline.git);
+    assert!(baseline.dirty_state_known);
+    assert!(baseline.dirty_paths_truncated);
+    assert_eq!(
+        baseline.dirty_files.len(),
+        fcode_core::MAX_BASELINE_DIRTY_FILES
+    );
+    let prompt = baseline.prompt_context();
+    assert!(prompt.contains("truncated"), "{prompt}");
+    assert!(!prompt.contains("clean tree"), "{prompt}");
+}
+
+#[test]
+fn failed_dirty_scan_marks_baseline_dirty_state_unknown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_repo(dir.path());
+    fs::write(
+        dir.path().join(".git").join("index"),
+        b"corrupt git index content",
+    )
+    .expect("corrupt index");
+
+    let baseline = fcode_core::capture_baseline(dir.path()).expect("baseline");
+    assert!(baseline.git);
+    assert!(baseline.head.is_some());
+    assert!(!baseline.dirty_state_known);
+    assert!(baseline.dirty_files.is_empty());
+    let prompt = baseline.prompt_context();
+    assert!(prompt.contains("dirty state unknown"), "{prompt}");
+    assert!(!prompt.contains("clean tree"), "{prompt}");
+}
+
+#[test]
+fn missing_commit_oid_fails_baseline_capture_and_preflight() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_repo(dir.path());
+    let baseline = fcode_core::capture_baseline(dir.path()).expect("baseline");
+    assert!(baseline.head.is_some());
+
+    let branch = String::from_utf8(
+        Command::new("git")
+            .current_dir(dir.path())
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .expect("rev-parse branch")
+            .stdout,
+    )
+    .expect("utf8")
+    .trim()
+    .to_string();
+    let missing_oid = "deadbeef".repeat(5);
+    fs::write(
+        dir.path()
+            .join(".git")
+            .join("refs")
+            .join("heads")
+            .join(branch),
+        format!("{missing_oid}\n"),
+    )
+    .expect("point branch at a missing commit");
+
+    let capture_error = fcode_core::capture_baseline(dir.path())
+        .expect_err("HEAD pointing to a missing commit must fail baseline capture");
+    assert!(
+        capture_error
+            .to_string()
+            .contains("missing from repository"),
+        "{capture_error}"
+    );
+    let preflight_error = fcode_core::check_workspace(dir.path(), &baseline)
+        .expect_err("preflight must reject a missing HEAD commit object");
+    assert!(
+        preflight_error
+            .to_string()
+            .contains("missing from repository"),
+        "{preflight_error}"
+    );
 }
 
 #[tokio::test]

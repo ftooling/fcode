@@ -17,11 +17,21 @@ function baselineSummary(baseline: WorkspaceBaselineView): string {
   if (!baseline.git) return t("diff.baselineNoGit");
   const branch = baseline.branch?.trim() || t("diff.baselineUnknown");
   const head = shortHead(baseline.head);
-  const dirty = baseline.dirty_files.length;
-  const dirtyLabel =
-    dirty === 1
-      ? t("diff.baselineDirtyOne")
-      : t("diff.baselineDirtyMany", { count: dirty });
+  const dirtyKnown = baseline.dirty_state_known !== false;
+  let dirtyLabel: string;
+  if (!dirtyKnown) {
+    dirtyLabel = t("diff.baselineDirtyUnknown");
+  } else {
+    const dirty = baseline.dirty_files.length;
+    if (baseline.dirty_paths_truncated) {
+      dirtyLabel = t("diff.baselineDirtyAtLeast", { count: dirty });
+    } else {
+      dirtyLabel =
+        dirty === 1
+          ? t("diff.baselineDirtyOne")
+          : t("diff.baselineDirtyMany", { count: dirty });
+    }
+  }
   return head
     ? t("diff.baselineSummary", { branch, head, dirty: dirtyLabel })
     : t("diff.baselineSummaryNoHead", { branch, dirty: dirtyLabel });

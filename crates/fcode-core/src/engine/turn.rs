@@ -117,7 +117,37 @@ impl SessionEngine {
             let history = load_history(&store, session_id)?;
             (summary, history)
         };
-        let workspace_baseline = self.preflight_workspace(session_id, &summary.cwd).await?;
+        let workspace_baseline = match self.preflight_workspace(session_id, &summary.cwd).await {
+            Ok(baseline) => baseline,
+            Err(error) => {
+                let protocol = error.protocol_error();
+                let _transition = self
+                    .inner
+                    .transition
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let store = self
+                    .inner
+                    .store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut projected = store.session(session_id)?;
+                if !projected.status.is_terminal() {
+                    let event = next_event(
+                        &mut projected,
+                        SessionEventKind::Error {
+                            error: protocol.clone(),
+                        },
+                    )?;
+                    store.append_event_and_summary(&event, &projected)?;
+                    self.publish_event(JournalUpdate {
+                        event,
+                        summary: projected,
+                    })?;
+                }
+                return Err(error);
+            }
+        };
         let first_user_turn = history
             .iter()
             .all(|turn| turn.role != crate::backend::ModelRole::User);

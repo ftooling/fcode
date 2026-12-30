@@ -82,6 +82,46 @@ const escapeHtml = (value) =>
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 
+test("diff panel renders unknown/truncated dirty baseline states", () => {
+  const diff = loadTsModule("src/components/diff.ts", {
+    "../i18n": { t },
+    "../lib/format": { escapeHtml },
+  });
+
+  const truncated = diff.renderDiffPanel({
+    diff: [],
+    diffMode: "unified",
+    diffPath: null,
+    diffFilter: "",
+    workspaceBaseline: {
+      git: true,
+      branch: "main",
+      head: "abcdef1234567890",
+      dirty_files: Array.from({ length: 256 }, (_, i) => `f${i}.rs`),
+      dirty_paths_truncated: true,
+      dirty_state_known: true,
+    },
+  });
+  assert.match(truncated, /at least 256 dirty files at start/);
+
+  const unknown = diff.renderDiffPanel({
+    diff: [],
+    diffMode: "unified",
+    diffPath: null,
+    diffFilter: "",
+    workspaceBaseline: {
+      git: true,
+      branch: "main",
+      head: "abcdef1234567890",
+      dirty_files: [],
+      dirty_paths_truncated: false,
+      dirty_state_known: false,
+    },
+  });
+  assert.match(unknown, /dirty state unknown at start/);
+  assert.doesNotMatch(unknown, /clean tree at session start|No dirty files/);
+});
+
 test("diff panel renders workspace baseline banner when baseline is present", () => {
   const diff = loadTsModule("src/components/diff.ts", {
     "../i18n": { t },
@@ -207,6 +247,8 @@ test("loadSessionSummary maps workspace_baseline from snapshot into state", asyn
     head: "1234567890abcdef",
     head_ref: "refs/heads/feat/x",
     dirty_files: ["one.rs"],
+    dirty_paths_truncated: false,
+    dirty_state_known: true,
   });
   assert.equal(state.title, "t");
   assert.equal(state.cwd, "/tmp/repo");
@@ -235,4 +277,86 @@ test("diff panel escapes malicious branch names in baseline banner", () => {
   assert.doesNotMatch(html, /<script>alert\("x"\)<\/script>/);
   assert.doesNotMatch(html, /<img onerror=boom src=x>/);
   assert.match(html, /&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt;&lt;img onerror=boom src=x&gt;/);
+});
+
+
+test("loadSessionSummary refreshes diff inspector only when baseline changes", async () => {
+  const state = {
+    session: "s1",
+    selectionEpoch: 1,
+    sessionSummary: null,
+    workspaceBaseline: null,
+    sessionSpend: null,
+    sessionStatus: "idle",
+    pending: false,
+    title: "old",
+    model: "",
+    cwd: "",
+    messages: [],
+    inspector: "diff",
+  };
+
+  let inspectorRenders = 0;
+  const hooks = { renderChat: () => {}, renderInspector: () => { inspectorRenders += 1; }, toast: () => {} };
+  let baselinePayload = {
+    git: true,
+    branch: "main",
+    head: "abc123",
+    head_ref: "refs/heads/main",
+    dirty_files: ["a.rs"],
+    dirty_paths_truncated: false,
+    dirty_state_known: true,
+  };
+
+  const apiGet = async (url) => {
+    if (url === "/api/v1/sessions/s1") {
+      return {
+        summary: { id: "s1", title: "t", status: "idle", model: "m", cwd: "/tmp/repo" },
+        workspace_baseline: baselinePayload,
+      };
+    }
+    if (url === "/api/v1/sessions/s1/spend") {
+      return { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, estimated_cost_usd: 0 };
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+
+  const mod = loadTsModule("src/state/actions-session.ts", {
+    "../api/client": { apiGet, apiPost: async () => ({}), apiDelete: async () => ({}), describeError: (e) => ({ message: String(e), code: "" }), openSseStream: () => () => {} },
+    "../components/approval": {},
+    "../components/chat": { parseDiff: () => [] },
+    "../i18n": { t },
+    "../lib/composer-history": { pushPromptHistory: () => {} },
+    "../lib/format": { formatId: (v) => String(v ?? ""), humanStatus: (v) => String(v ?? ""), modelWithEffort: (m) => m, statusClass: () => "", workspaceName: (p) => String(p).split("/").pop(), type: undefined },
+    "../lib/mentions": { parseMentionPaths: () => [] },
+    "../lib/selection-queue": { selectionQueue: { runUser: async (_o, fn) => fn({ cancelled: () => false }), runStartup: async (_o, fn) => fn({ cancelled: () => false }), hasUserTask: () => false, noteUserChoice: () => {} } },
+    "../lib/session-transcript": { buildTranscriptMarkdown: () => "" },
+    "./actions-vertical": { activateVertical: async () => {}, addSessionNote: async () => {}, applyVerticalAccent: () => {}, loadSessionNotes: async () => {}, loadSessionVertical: async () => {}, loadVerticalPanels: async () => {}, loadVerticals: async () => {} },
+    "./store": {
+      clearStreamingDeltas: () => {},
+      dequeuePrompt: () => null,
+      enqueuePrompt: () => {},
+      finalizeStreamTurn: () => {},
+      flushStreamingDeltas: () => {},
+      provisionalStreamingTurn: () => null,
+      queueAssistantDelta: () => {},
+      removeQueuedPrompt: () => {},
+      setBaseModel: (m) => { state.model = String(m ?? ""); },
+      state,
+      streamingBufferTurn: () => null,
+    },
+    "./actions-context": { el: () => null, hooks, pushSystemNote: () => {}, syncWindowTitle: () => {} },
+    "./actions-settings": { handleSettingsSlash: async () => {}, patchSettings: async () => {}, refreshCatalog: async () => {} },
+    "./actions-workspace": { handleWorkspaceSlash: async () => {} },
+  });
+
+  await mod.loadSessionSummary();
+  assert.equal(inspectorRenders, 1);
+
+  await mod.loadSessionSummary();
+  assert.equal(inspectorRenders, 1, "unchanged baseline must not rerender diff inspector");
+
+  baselinePayload = { ...baselinePayload, dirty_files: ["a.rs", "b.rs"] };
+  await mod.loadSessionSummary();
+  assert.equal(inspectorRenders, 2);
 });

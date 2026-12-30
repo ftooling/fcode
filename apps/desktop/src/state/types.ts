@@ -296,6 +296,8 @@ export interface WorkspaceBaselineView {
   head?: string;
   head_ref?: string;
   dirty_files: string[];
+  dirty_paths_truncated?: boolean;
+  dirty_state_known?: boolean;
 }
 
 export interface UiState {

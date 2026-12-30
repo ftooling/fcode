@@ -1261,5 +1261,7 @@
   "wizard.reasonAzure": "Azure OpenAI uyumlu bir geçit gerekir.",
   "wizard.reasonVertexAnthropic": "Vertex OAuth veya bir geçit gerekir.",
   "wizard.reasonNoEndpoint": "Gelişmiş ayarlarda uç nokta URL'si belirtin.",
-  "wizard.reasonGeneric": "Bu sürüm tarafından desteklenmiyor."
+  "wizard.reasonGeneric": "Bu sürüm tarafından desteklenmiyor.",
+  "diff.baselineDirtyAtLeast": "başlangıçta en az {count} kirli dosya",
+  "diff.baselineDirtyUnknown": "başlangıçta kirli durum bilinmiyor"
 }

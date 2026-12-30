@@ -2316,6 +2316,8 @@ mod tests {
             head: Some("abcdef0123456789abcdef0123456789abcdef01".to_string()),
             head_ref: Some("refs/heads/feat/workspace-preflight-176".to_string()),
             dirty_files: vec!["src/main.rs".to_string()],
+            dirty_paths_truncated: false,
+            dirty_state_known: true,
         });
         backend.step(test_request).await.expect("step");
         let requests = transport.requests.lock().expect("requests");

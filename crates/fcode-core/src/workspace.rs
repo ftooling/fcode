@@ -46,6 +46,17 @@ pub struct WorkspaceBaseline {
     /// Workspace-relative paths that were dirty when the baseline was taken.
     #[serde(default)]
     pub dirty_files: Vec<String>,
+    /// Whether the dirty path list was capped at [`MAX_BASELINE_DIRTY_FILES`].
+    #[serde(default)]
+    pub dirty_paths_truncated: bool,
+    /// Whether the dirty status scan completed. When `false`, `dirty_files`
+    /// is incomplete and must not be presented as a clean-tree claim.
+    #[serde(default = "default_dirty_state_known")]
+    pub dirty_state_known: bool,
+}
+
+fn default_dirty_state_known() -> bool {
+    true
 }
 
 impl WorkspaceBaseline {
@@ -66,8 +77,21 @@ impl WorkspaceBaseline {
             parts.push(format!("ref `{head_ref}`"));
         }
         let mut line = format!("Workspace baseline: git {}", parts.join(", "));
-        if self.dirty_files.is_empty() {
+        if !self.dirty_state_known {
+            line.push_str("; dirty state unknown (status scan failed or timed out)");
+        } else if self.dirty_files.is_empty() {
             line.push_str("; clean tree at session start");
+        } else if self.dirty_paths_truncated {
+            let files = self
+                .dirty_files
+                .iter()
+                .map(|path| format!("`{path}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            line.push_str(&format!(
+                "; at least {} initial dirty files (truncated): {files}",
+                self.dirty_files.len()
+            ));
         } else {
             let files = self
                 .dirty_files
@@ -117,11 +141,24 @@ fn check_workspace_dir(cwd: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn open_repo(cwd: &Path) -> Result<Option<gix::Repository>, CoreError> {
+struct OpenRepo {
+    repo: gix::Repository,
+    /// Workspace path relative to repository workdir, when workspace is a subdirectory.
+    workspace_prefix: Option<PathBuf>,
+}
+
+fn open_repo(cwd: &Path) -> Result<Option<OpenRepo>, CoreError> {
     let dot_git = cwd.join(".git");
     match fs::symlink_metadata(&dot_git) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(_) => {
+            let repo = gix::open(cwd)
+                .map_err(|error| workspace_error(cwd, "cannot open git repository at", error))?;
+            return Ok(Some(OpenRepo {
+                repo,
+                workspace_prefix: None,
+            }));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(workspace_error(
                 &dot_git,
@@ -131,10 +168,53 @@ fn open_repo(cwd: &Path) -> Result<Option<gix::Repository>, CoreError> {
         }
     }
 
-    match gix::open(cwd) {
-        Ok(repo) => Ok(Some(repo)),
-        Err(error) => Err(workspace_error(cwd, "cannot open git repository at", error)),
-    }
+    let discovered = gix::discover(cwd);
+    let repo = match discovered {
+        Ok(repo) => repo,
+        Err(_) => return Ok(None),
+    };
+    let workdir = repo.workdir().ok_or_else(|| {
+        workspace_error(
+            cwd,
+            "cannot resolve git workdir for repository at",
+            "bare repository",
+        )
+    })?;
+    let workdir = workdir
+        .canonicalize()
+        .map_err(|error| workspace_error(workdir, "cannot canonicalize git workdir at", error))?;
+    let cwd_canon = cwd
+        .canonicalize()
+        .map_err(|error| workspace_error(cwd, "cannot canonicalize workspace at", error))?;
+    let prefix = cwd_canon
+        .strip_prefix(&workdir)
+        .map_err(|_| {
+            workspace_error(
+                cwd,
+                "selected workspace is outside discovered git workdir for",
+                format!("workdir `{}`", workdir.display()),
+            )
+        })?
+        .to_path_buf();
+    let workspace_prefix = if prefix.as_os_str().is_empty() {
+        None
+    } else {
+        Some(prefix)
+    };
+    Ok(Some(OpenRepo {
+        repo,
+        workspace_prefix,
+    }))
+}
+
+fn verify_head_object(repo: &gix::Repository, cwd: &Path, oid: &str) -> Result<(), CoreError> {
+    let id = gix::ObjectId::from_hex(oid.as_bytes()).map_err(|error| {
+        workspace_error(cwd, "git HEAD points to an invalid object id at", error)
+    })?;
+    repo.find_object(id).map_err(|error| {
+        workspace_error(cwd, "git HEAD object is missing from repository at", error)
+    })?;
+    Ok(())
 }
 
 fn read_head(repo: &gix::Repository, cwd: &Path) -> Result<HeadInfo, CoreError> {
@@ -166,8 +246,11 @@ fn read_head(repo: &gix::Repository, cwd: &Path) -> Result<HeadInfo, CoreError> 
                 .map(|id| id.to_string())
                 .or_else(|| {
                     // Resolve through the repository so packed/worktree refs work.
-                    repo.head_id().ok().map(|id| id.to_string())
+                    repo.head_id().ok().map(|id| id.detach().to_string())
                 });
+            if let Some(oid) = &head {
+                verify_head_object(repo, cwd, oid)?;
+            }
             Ok(HeadInfo {
                 branch: Some(branch),
                 head,
@@ -176,6 +259,7 @@ fn read_head(repo: &gix::Repository, cwd: &Path) -> Result<HeadInfo, CoreError> 
         }
         gix::head::Kind::Detached { target, peeled } => {
             let oid = peeled.unwrap_or(target).to_string();
+            verify_head_object(repo, cwd, &oid)?;
             Ok(HeadInfo {
                 branch: Some(oid.chars().take(12).collect()),
                 head: Some(oid),
@@ -185,7 +269,17 @@ fn read_head(repo: &gix::Repository, cwd: &Path) -> Result<HeadInfo, CoreError> 
     }
 }
 
-fn dirty_files(repo: &gix::Repository, cwd: &Path) -> Result<Vec<String>, CoreError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirtyScan {
+    files: Vec<String>,
+    truncated: bool,
+}
+
+fn dirty_files(
+    repo: &gix::Repository,
+    cwd: &Path,
+    workspace_prefix: Option<&Path>,
+) -> Result<DirtyScan, CoreError> {
     let mut platform = repo
         .status(gix::progress::Discard)
         .map_err(|error| workspace_error(cwd, "cannot inspect git status at", error))?;
@@ -194,6 +288,7 @@ fn dirty_files(repo: &gix::Repository, cwd: &Path) -> Result<Vec<String>, CoreEr
         .into_iter(Vec::<gix::bstr::BString>::new())
         .map_err(|error| workspace_error(cwd, "cannot inspect git status at", error))?;
     let mut files = BTreeSet::new();
+    let mut truncated = false;
     for item in iter {
         let item =
             item.map_err(|error| workspace_error(cwd, "cannot read git status at", error))?;
@@ -204,14 +299,31 @@ fn dirty_files(repo: &gix::Repository, cwd: &Path) -> Result<Vec<String>, CoreEr
         let Some(path) = path else {
             continue;
         };
-        if !path.is_empty() {
-            files.insert(path);
+        if path.is_empty() {
+            continue;
+        }
+        let relative = if let Some(prefix) = workspace_prefix {
+            let path = PathBuf::from(&path);
+            match path.strip_prefix(prefix) {
+                Ok(rel) => rel.to_string_lossy().into_owned(),
+                Err(_) => continue,
+            }
+        } else {
+            path
+        };
+        if relative.is_empty() {
+            continue;
         }
         if files.len() >= MAX_BASELINE_DIRTY_FILES {
+            truncated = true;
             break;
         }
+        files.insert(relative);
     }
-    Ok(files.into_iter().collect())
+    Ok(DirtyScan {
+        files: files.into_iter().collect(),
+        truncated,
+    })
 }
 
 fn tree_index_path(change: &gix::diff::index::Change) -> Option<String> {
@@ -237,18 +349,52 @@ fn index_worktree_path(item: &gix::status::index_worktree::Item) -> Option<Strin
 
 fn capture_baseline_sync(cwd: &Path) -> Result<WorkspaceBaseline, CoreError> {
     check_workspace_dir(cwd)?;
-    let Some(repo) = open_repo(cwd)? else {
+    let Some(opened) = open_repo(cwd)? else {
         return Ok(WorkspaceBaseline::default());
     };
-    let head = read_head(&repo, cwd)?;
-    let dirty_files = dirty_files(&repo, cwd)?;
+    let head = read_head(&opened.repo, cwd)?;
+    let dirty = match dirty_files(&opened.repo, cwd, opened.workspace_prefix.as_deref()) {
+        Ok(scan) => Some(scan),
+        Err(error) => {
+            tracing::warn!(%error, path = %cwd.display(), "workspace dirty status scan failed; preserving known HEAD baseline");
+            None
+        }
+    };
     Ok(WorkspaceBaseline {
         git: true,
         branch: head.branch,
         head: head.head,
         head_ref: head.head_ref,
-        dirty_files,
+        dirty_files: dirty
+            .as_ref()
+            .map(|scan| scan.files.clone())
+            .unwrap_or_default(),
+        dirty_paths_truncated: dirty.as_ref().is_some_and(|scan| scan.truncated),
+        dirty_state_known: dirty.is_some(),
     })
+}
+
+fn capture_head_sync(cwd: &Path) -> Result<Option<(HeadInfo, Option<PathBuf>)>, CoreError> {
+    check_workspace_dir(cwd)?;
+    let Some(opened) = open_repo(cwd)? else {
+        return Ok(None);
+    };
+    let head = read_head(&opened.repo, cwd)?;
+    Ok(Some((head, opened.workspace_prefix)))
+}
+
+fn capture_dirty_sync(
+    cwd: &Path,
+    workspace_prefix: Option<PathBuf>,
+) -> Result<DirtyScan, CoreError> {
+    let opened = open_repo(cwd)?.ok_or_else(|| {
+        workspace_error(
+            cwd,
+            "cannot open git repository at",
+            "repository disappeared during baseline capture",
+        )
+    })?;
+    dirty_files(&opened.repo, cwd, workspace_prefix.as_deref())
 }
 
 fn check_workspace_sync(cwd: &Path, baseline: &WorkspaceBaseline) -> Result<(), CoreError> {
@@ -256,13 +402,13 @@ fn check_workspace_sync(cwd: &Path, baseline: &WorkspaceBaseline) -> Result<(), 
     if !baseline.git {
         return Ok(());
     }
-    let repo = open_repo(cwd)?.ok_or_else(|| {
+    let opened = open_repo(cwd)?.ok_or_else(|| {
         CoreError::Workspace(format!(
             "git directory `.git` is missing from workspace `{}` after the session baseline was recorded; restore the git repository or start a new session",
             cwd.display()
         ))
     })?;
-    let head = read_head(&repo, cwd)?;
+    let head = read_head(&opened.repo, cwd)?;
     if baseline.head.is_some() && head.head.is_none() {
         return Err(CoreError::Workspace(format!(
             "git HEAD in `{}` no longer resolves to a commit (baseline had `{}`); restore the repository or start a new session",
@@ -292,6 +438,25 @@ where
     }
 }
 
+async fn run_blocking_optional<T, F>(cwd: &Path, job: F) -> Option<Result<T, CoreError>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, CoreError> + Send + 'static,
+{
+    let cwd_display = cwd.display().to_string();
+    let handle = tokio::task::spawn_blocking(job);
+    match tokio::time::timeout(WORKSPACE_GIT_TIMEOUT, handle).await {
+        Ok(Ok(result)) => Some(result),
+        Ok(Err(error)) => Some(Err(CoreError::Workspace(format!(
+            "workspace dirty status capture for `{cwd_display}` failed: {error}; restore the repository or start a new session"
+        )))),
+        Err(_) => {
+            tracing::warn!(path = %cwd_display, timeout_secs = WORKSPACE_GIT_TIMEOUT.as_secs(), "workspace dirty status scan timed out; preserving known HEAD baseline");
+            None
+        }
+    }
+}
+
 /// Capture the workspace baseline once, on a session's first turn.
 ///
 /// # Errors
@@ -310,10 +475,40 @@ pub fn capture_baseline(cwd: &Path) -> Result<WorkspaceBaseline, CoreError> {
 /// the git metadata read times out or panics.
 pub async fn capture_baseline_async(cwd: PathBuf) -> Result<WorkspaceBaseline, CoreError> {
     let cwd_for_job = cwd.clone();
-    run_blocking("workspace baseline capture", &cwd, move || {
-        capture_baseline_sync(&cwd_for_job)
+    let head = run_blocking("workspace baseline capture", &cwd, move || {
+        capture_head_sync(&cwd_for_job)
     })
-    .await
+    .await?;
+    let Some((head, workspace_prefix)) = head else {
+        return Ok(WorkspaceBaseline::default());
+    };
+    let cwd_for_dirty = cwd.clone();
+    let dirty = run_blocking_optional(&cwd, move || {
+        capture_dirty_sync(&cwd_for_dirty, workspace_prefix)
+    })
+    .await;
+    let dirty = match dirty {
+        Some(Ok(scan)) => Some(scan),
+        Some(Err(error)) => {
+            // Dirty scan failed (not timeout): keep baseline capture resilient but
+            // surface a warning by recording unknown dirty state.
+            tracing::warn!(%error, path = %cwd.display(), "workspace dirty status scan failed; preserving known HEAD baseline");
+            None
+        }
+        None => None,
+    };
+    Ok(WorkspaceBaseline {
+        git: true,
+        branch: head.branch,
+        head: head.head,
+        head_ref: head.head_ref,
+        dirty_files: dirty
+            .as_ref()
+            .map(|scan| scan.files.clone())
+            .unwrap_or_default(),
+        dirty_paths_truncated: dirty.as_ref().is_some_and(|scan| scan.truncated),
+        dirty_state_known: dirty.is_some(),
+    })
 }
 
 /// Capture a baseline that requires the workspace to be a git repository.

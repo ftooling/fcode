@@ -1261,5 +1261,7 @@
   "wizard.reasonAzure": "Needs an Azure OpenAI-compatible gateway.",
   "wizard.reasonVertexAnthropic": "Requires Vertex OAuth or a gateway.",
   "wizard.reasonNoEndpoint": "Set an endpoint URL in Advanced settings.",
-  "wizard.reasonGeneric": "Not supported by this build."
+  "wizard.reasonGeneric": "Not supported by this build.",
+  "diff.baselineDirtyAtLeast": "at least {count} dirty files at start",
+  "diff.baselineDirtyUnknown": "dirty state unknown at start"
 }
