@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Furkan Köykıran -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 330" width="720" height="330" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">İsteğe bağlı köprü, aynı fcode sınırı</title>
+  <desc id="diagram-desc">fcode, sınırlı görevi stdio üzerinden bir MCP köprü sunucusuna verir; köprü başka bir kodlama ajanına devreder ve sınırlı sonucu geri akıtır. Değiştiren eylemler fcode journal'ında ApprovalResolved bekler. Köprü çökmesi araç hatasıdır ve yeniden yürütülmez.</desc>
+  <style>
+    .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 20px; font-weight: 700; fill: #12151C; }
+    .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12.5px; fill: #3F4A56; }
+    .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 650; fill: #12151C; }
+    .small { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12px; fill: #3F4A56; }
+    .note { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13.5px; fill: #12151C; }
+    .faint { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: #56616D; }
+    .mono { font-family: ui-monospace, "IBM Plex Mono", Menlo, Consolas, monospace; font-size: 11px; fill: #3F4A56; }
+  </style>
+  <defs>
+    <marker id="arrow-b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#3F4A56"/>
+    </marker>
+    <marker id="arrow-b-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#C42B33"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="718" height="328" rx="14" fill="#FFFFFF" stroke="#D5DBE2"/>
+  <text class="title" x="24" y="36">İsteğe bağlı köprü, aynı fcode sınırı</text>
+  <text class="sub" x="24" y="58">İncelenmiş manifestten kurulan MCP stdio köprüsü.</text>
+  <rect x="20" y="78" width="180" height="104" rx="10" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="label" x="110" y="112" text-anchor="middle">fcode</text>
+  <text class="small" x="110" y="136" text-anchor="middle">engine · journal</text>
+  <text class="small" x="110" y="156" text-anchor="middle">workspace scope</text>
+  <rect x="270" y="78" width="180" height="104" rx="10" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="label" x="360" y="112" text-anchor="middle">Harness bridge</text>
+  <text class="small" x="360" y="136" text-anchor="middle">stdio üzerinden MCP</text>
+  <text class="small" x="360" y="156" text-anchor="middle">ilerleme akıtır</text>
+  <rect x="520" y="78" width="180" height="104" rx="10" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="label" x="610" y="112" text-anchor="middle">External harness</text>
+  <text class="small" x="610" y="136" text-anchor="middle">başka bir kodlama ajanı</text>
+  <line x1="200" y1="102" x2="266" y2="102" stroke="#3F4A56" stroke-width="1.6" marker-end="url(#arrow-b)"/>
+  <line x1="450" y1="102" x2="516" y2="102" stroke="#3F4A56" stroke-width="1.6" marker-end="url(#arrow-b)"/>
+  <line x1="520" y1="160" x2="454" y2="160" stroke="#3F4A56" stroke-width="1.6" marker-end="url(#arrow-b)"/>
+  <line x1="270" y1="160" x2="204" y2="160" stroke="#C42B33" stroke-width="1.6" marker-end="url(#arrow-b-accent)"/>
+  <text class="faint" x="235" y="94" text-anchor="middle">görev</text>
+  <text class="faint" x="485" y="94" text-anchor="middle">devret</text>
+  <text class="faint" x="485" y="178" text-anchor="middle">sonuç</text>
+  <text class="faint" x="235" y="178" text-anchor="middle" fill="#C42B33">onay</text>
+  <rect x="20" y="204" width="680" height="96" rx="10" fill="#ECEEF1" stroke="#D5DBE2"/>
+  <text class="mono" x="40" y="230" letter-spacing="1.2" fill="#56616D">SINIR</text>
+  <text class="note" x="40" y="258">Değiştiren eylemler fcode journal'ında ApprovalResolved bekler.</text>
+  <text class="note" x="40" y="282">Köprü çökmesi araç hatasıdır ve asla yeniden yürütülmez.</text>
+</svg>

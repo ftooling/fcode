@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Furkan Köykıran -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 562" width="360" height="562" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Tek daemon, beş kullanım yolu</title>
+  <desc id="diagram-desc">CLI, TUI ve Masaüstü loopback HTTP ve SSE ile fcode-daemon'a bağlanır. fcode-daemon, fcode.sqlite3 SQLite WAL günlüğünün tek yazarıdır. MCP ve ACP stdio üzerinden kendi süreçleri olarak çalışır: MCP fcode-tools politika motorunu ve şema kilidini paylaşır; ACP kendi SessionEngine'i ve fcode-acp.sqlite3 günlüğüyle çalışır.</desc>
+  <style>
+    .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 18px; font-weight: 700; fill: #F4F5F7; }
+    .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 650; fill: #F4F5F7; }
+    .small { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13.5px; fill: #A3B0BE; }
+    .note { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; fill: #F4F5F7; }
+    .faint { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; fill: #7C8A99; }
+    .mono { font-family: ui-monospace, "IBM Plex Mono", Menlo, Consolas, monospace; font-size: 13px; fill: #A3B0BE; }
+    .accent { fill: #FF6B70; }
+  </style>
+  <defs>
+    <marker id="arrow-a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#A3B0BE"/>
+    </marker>
+    <marker id="arrow-a-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#E5484D"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="358" height="560" rx="14" fill="#090D12" stroke="#1E2935"/>
+  <text class="title" x="18" y="34">Tek daemon, beş kullanım yolu</text>
+  <rect x="18" y="56" width="100" height="44" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="68.0" y="84" text-anchor="middle">CLI</text>
+  <rect x="130" y="56" width="100" height="44" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="180.0" y="84" text-anchor="middle">TUI</text>
+  <rect x="242" y="56" width="100" height="44" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="292.0" y="84" text-anchor="middle">Masaüstü</text>
+  <line x1="100" y1="102" x2="100" y2="120" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-a)"/>
+  <line x1="260" y1="102" x2="260" y2="120" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-a)"/>
+  <text class="small" x="180" y="116" text-anchor="middle">loopback HTTP + SSE</text>
+  <rect x="18" y="124" width="324" height="148" rx="10" fill="#0E141B" stroke="#2C3A4A"/>
+  <text class="label" x="34" y="153">fcode-daemon</text>
+  <text class="small" x="34" y="178">ajan döngüsü · journal</text>
+  <text class="small" x="34" y="200">fcode.sqlite3 tek yazarı</text>
+  <text class="note" x="34" y="222">SQLite WAL günlüğü</text>
+  <text class="small" x="34" y="244">fcode-tools politika + şema kilidi</text>
+  <text class="mono" x="18" y="292" letter-spacing="0.8">AYRI STDIO SÜREÇLERİ</text>
+  <rect x="18" y="304" width="324" height="112" rx="10" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="34" y="332">MCP sunucusu</text>
+  <text class="small" x="34" y="356">kendi stdio süreci</text>
+  <text class="small" x="34" y="377">fcode-tools politika motorunu</text>
+  <text class="small" x="34" y="398">ve şema kilidini paylaşır</text>
+  <rect x="18" y="432" width="324" height="112" rx="10" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="34" y="460">ACP sunucusu</text>
+  <text class="small" x="34" y="484">kendi stdio süreci</text>
+  <text class="small" x="34" y="505">kendi SessionEngine'i</text>
+  <text class="small" x="34" y="526">fcode-acp.sqlite3 günlüğü</text>
+</svg>
