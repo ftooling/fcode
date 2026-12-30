@@ -446,15 +446,38 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
+          pack_dir="$(mktemp -d)"
+          trap 'rm -rf "${pack_dir}"' EXIT
           for package_dir in fcode-linux-x64 fcode-linux-arm64 fcode-darwin-x64 fcode-darwin-arm64 fcode-win32-x64 main; do
             manifest="dist/npm/${package_dir}/package.json"
             name="$(node -p "require('./${manifest}').name")"
             version="$(node -p "require('./${manifest}').version")"
-            published="$(npm view "${name}@${version}" version 2>/dev/null || true)"
-            published="$(printf '%s' "${published}" | tr -d '[:space:]')"
-            if [ "${published}" = "${version}" ]; then
-              echo "${name}@${version} is already published; skipping"
-              continue
+            local_integrity="$(
+              cd "dist/npm/${package_dir}"
+              npm pack --json --ignore-scripts --pack-destination "${pack_dir}" |
+                node -e '
+                  let input = "";
+                  process.stdin.on("data", (chunk) => { input += chunk; });
+                  process.stdin.on("end", () => {
+                    const parsed = JSON.parse(input.trim());
+                    const entries = Array.isArray(parsed) ? parsed : Object.values(parsed);
+                    const integrity = entries[0] && entries[0].integrity;
+                    if (!integrity) process.exit(1);
+                    process.stdout.write(integrity);
+                  });
+                '
+            )"
+            published_integrity="$(
+              npm view "${name}@${version}" dist.integrity 2>/dev/null || true
+            )"
+            published_integrity="$(printf '%s' "${published_integrity}" | tr -d '[:space:]')"
+            if [ -n "${published_integrity}" ]; then
+              if [ "${published_integrity}" = "${local_integrity}" ]; then
+                echo "${name}@${version} is already published with matching integrity; skipping"
+                continue
+              fi
+              echo "::error::${name}@${version} is already published with different integrity (registry: ${published_integrity}, local: ${local_integrity})" >&2
+              exit 1
             fi
             (cd "dist/npm/${package_dir}" && npm publish --access public --provenance)
           done

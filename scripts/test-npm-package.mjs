@@ -383,6 +383,10 @@ async function waitFor(check, timeoutMs, message) {
   throw new Error(message);
 }
 
+function shellQuote(value) {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 function runShim(shimPath, args, cwd) {
   if (process.platform === "win32") {
     return spawnSync(`"${shimPath}"`, args, {
@@ -822,8 +826,15 @@ async function main() {
       installedHostDir,
       hostPlatform.os === "win32" ? "fcode.exe" : "fcode",
     );
-    copyFileSync(process.execPath, hostBinary);
-    if (process.platform !== "win32") chmodSync(hostBinary, 0o755);
+    if (process.platform === "win32") {
+      copyFileSync(process.execPath, hostBinary);
+    } else {
+      writeFileSync(
+        hostBinary,
+        `#!/bin/sh\nexec ${shellQuote(process.execPath)} "$@"\n`,
+      );
+      chmodSync(hostBinary, 0o755);
+    }
     const helper = path.join(work, "helper.cjs");
     writeFileSync(
       helper,
