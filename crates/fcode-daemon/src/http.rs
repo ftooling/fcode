@@ -1472,6 +1472,10 @@ async fn undo(
     let reverted = store
         .revert(id, turn, call, &validated_cwd)
         .map_err(|error| {
+            // `revert` can restore earlier files before failing on a later
+            // one; drop the whole session's hashes so partially reverted files
+            // never keep a stale write baseline.
+            state.read_file_hashes.clear_session(id);
             (
                 StatusCode::BAD_REQUEST,
                 Json(ApiError {

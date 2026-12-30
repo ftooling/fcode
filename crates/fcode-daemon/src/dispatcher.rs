@@ -441,10 +441,10 @@ impl WorkspaceDispatcher {
             let root = remote_posix_cwd(env_id, cwd);
             let path = authorize_remote_target(&root, &args.path, env_id, "read_file").await?;
             let script = format!("cat -- {}", environments::shell_quote(&path));
-            let output = remote_stdout(env_id, &PathBuf::from(&root), &script)
+            let remote_output = remote_stdout(env_id, &PathBuf::from(&root), &script)
                 .await
                 .map_err(remote_output_error)?;
-            let lines: Vec<&str> = output
+            let lines: Vec<&str> = remote_output
                 .lines()
                 .map(|line| line.strip_suffix('\r').unwrap_or(line))
                 .collect();
@@ -456,7 +456,17 @@ impl WorkspaceDispatcher {
                     .map(|(index, text)| format!("{:>4}#{}|{}", index + 1, line_hash(text), text))
                     .collect::<Vec<_>>()
                     .join("\n");
-                return Ok(bounded(rendered));
+                let (output, truncated) = bounded_with_status(rendered);
+                if !truncated {
+                    self.record_remote_read_local_hash(
+                        policy,
+                        session_id,
+                        &root,
+                        &path,
+                        remote_output.as_bytes(),
+                    );
+                }
+                return Ok(output);
             }
             let start = args.start_line.unwrap_or(1).max(1).min(total.max(1));
             let end = args.end_line.unwrap_or(total).max(start).min(total.max(1));
@@ -470,9 +480,12 @@ impl WorkspaceDispatcher {
         }
         let path = Self::authorize(policy, &args.path, Access::Read, "read_file")?;
         let (file, bytes) = read_anchored_with_bytes(&path).map_err(tools_error)?;
-        self.file_hashes.record(session_id, &path, &bytes);
         if args.start_line.is_none() && args.end_line.is_none() {
-            return Ok(bounded(file.render()));
+            let (output, truncated) = bounded_with_status(file.render());
+            if !truncated {
+                self.file_hashes.record(session_id, &path, &bytes);
+            }
+            return Ok(output);
         }
         let total = u32::try_from(file.len()).unwrap_or(u32::MAX);
         let start = args.start_line.unwrap_or(1).max(1).min(total.max(1));
@@ -484,6 +497,35 @@ impl WorkspaceDispatcher {
             }
         }
         Ok(bounded(out.join("\n")))
+    }
+
+    /// Record a whole-file hash for a remote read only when the exact same
+    /// bytes are reachable through the local workspace policy, such as a WSL
+    /// distribution mounted at a UNC path. `write_file` writes through the
+    /// local policy root, so remote bytes with no identical local counterpart
+    /// must never authorize a local overwrite.
+    fn record_remote_read_local_hash(
+        &self,
+        policy: &Policy,
+        session_id: SessionId,
+        root: &str,
+        target: &str,
+        remote_bytes: &[u8],
+    ) {
+        let base = environments::normalize_remote_base(root);
+        let relative = target
+            .strip_prefix(&base)
+            .unwrap_or(target)
+            .trim_start_matches('/');
+        let Ok(local_path) = Self::authorize(policy, relative, Access::Read, "read_file") else {
+            return;
+        };
+        if let Ok(local_bytes) = std::fs::read(&local_path)
+            && local_bytes == remote_bytes
+        {
+            self.file_hashes
+                .record(session_id, &local_path, &local_bytes);
+        }
     }
 
     async fn search(
@@ -618,9 +660,15 @@ impl WorkspaceDispatcher {
                 "edit_file requires at least one edit".to_string(),
             ));
         }
-        let (receipt, written) = apply_edits_with_bytes(&path, &ops).map_err(tools_error)?;
-        self.file_hashes
-            .record(invocation.session_id, &path, &written);
+        let (receipt, pre_bytes, written) =
+            apply_edits_with_bytes(&path, &ops).map_err(tools_error)?;
+        let recorded = self.file_hashes.get(invocation.session_id, &path);
+        if recorded == Some(sha256(&pre_bytes)) {
+            self.file_hashes
+                .record(invocation.session_id, &path, &written);
+        } else {
+            self.file_hashes.remove(invocation.session_id, &path);
+        }
         let mut out = format!(
             "applied {} edit(s) to {} ({} -> {} lines)\n{}",
             receipt.applied,
@@ -652,9 +700,14 @@ impl WorkspaceDispatcher {
                 let current_hash = sha256(&current);
                 match &recorded {
                     None => {
+                        let recovery = match read_anchored_with_bytes(&path) {
+                            Ok(_) => format!("call read_file on {} first", path.display()),
+                            Err(error) => format!(
+                                "read_file cannot read it ({error}); delete it with delete_file, then call write_file to recreate it"
+                            ),
+                        };
                         return Err(CoreError::Workspace(format!(
-                            "write_file refuses to overwrite existing file {}: this session has not read it yet; call read_file on {} first",
-                            path.display(),
+                            "write_file refuses to overwrite existing file {}: this session has not read it yet; {recovery}",
                             path.display()
                         )));
                     }
@@ -2677,9 +2730,14 @@ fn tools_error_for_with_approval(
     }
 }
 
-fn bounded(mut text: String) -> String {
+fn bounded(text: String) -> String {
+    bounded_with_status(text).0
+}
+
+fn bounded_with_status(mut text: String) -> (String, bool) {
+    let truncated = text.len() > MAX_TOOL_OUTPUT;
     truncate_utf8(&mut text, MAX_TOOL_OUTPUT);
-    text
+    (text, truncated)
 }
 
 fn append_bounded(output: &mut String, block: &str) {
@@ -4196,10 +4254,10 @@ mod stale_write_tests {
             session,
             dir.path(),
             "read_file",
-            json!({"path": "file.txt", "start_line": 1, "end_line": 1}),
+            json!({"path": "file.txt"}),
         )
         .await
-        .expect("partial read records hash");
+        .expect("full read records hash");
 
         call_tool(
             &dispatcher,
@@ -4497,5 +4555,355 @@ mod stale_write_tests {
         .await
         .expect("session can recreate a file it deleted");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "recreated\n");
+    }
+
+    #[tokio::test]
+    async fn partial_and_truncated_reads_do_not_authorize_write_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file.txt");
+        std::fs::write(&path, "alpha\nbeta\n").expect("seed");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt", "start_line": 1, "end_line": 1}),
+        )
+        .await
+        .expect("partial read succeeds");
+        assert!(
+            !dispatcher.file_hashes().contains(session, &path),
+            "partial read must not record a whole-file hash"
+        );
+        let error = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "blind overwrite\n"}),
+        )
+        .await
+        .expect_err("partial read must not authorize write_file");
+        assert!(
+            error.to_string().contains("has not read it yet"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "alpha\nbeta\n"
+        );
+
+        let large_path = dir.path().join("large.txt");
+        let large = "x\n".repeat(4000);
+        std::fs::write(&large_path, &large).expect("seed large");
+        let output = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "read_file",
+            json!({"path": "large.txt"}),
+        )
+        .await
+        .expect("full read of large file succeeds");
+        assert!(
+            output.contains("output truncated"),
+            "rendered read must be truncated to exercise the bound"
+        );
+        assert!(
+            !dispatcher.file_hashes().contains(session, &large_path),
+            "truncated read must not record a whole-file hash"
+        );
+        let error = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "large.txt", "content": "blind overwrite\n"}),
+        )
+        .await
+        .expect_err("truncated read must not authorize write_file");
+        assert!(
+            error.to_string().contains("has not read it yet"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(std::fs::read_to_string(&large_path).expect("read"), large);
+    }
+
+    #[tokio::test]
+    async fn partial_and_truncated_rereads_do_not_overwrite_prior_baseline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file.txt");
+        std::fs::write(&path, "alpha\nbeta\n").expect("seed");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect("full read establishes baseline");
+        let baseline = dispatcher.file_hashes().get(session, &path);
+        assert_eq!(baseline, Some(sha256(b"alpha\nbeta\n")));
+
+        std::fs::write(&path, "alpha\nGAMMA\n").expect("external change");
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt", "start_line": 1, "end_line": 1}),
+        )
+        .await
+        .expect("partial reread succeeds");
+        assert_eq!(
+            dispatcher.file_hashes().get(session, &path),
+            baseline,
+            "partial reread must not overwrite the prior baseline"
+        );
+        let error = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "blind overwrite\n"}),
+        )
+        .await
+        .expect_err("partial reread must not mask the external change");
+        assert!(
+            error.to_string().contains("changed on disk"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "alpha\nGAMMA\n"
+        );
+
+        let large = "x\n".repeat(4000);
+        std::fs::write(&path, &large).expect("external change to large file");
+        let output = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect("truncated reread succeeds");
+        assert!(
+            output.contains("output truncated"),
+            "rendered reread must be truncated"
+        );
+        assert_eq!(
+            dispatcher.file_hashes().get(session, &path),
+            baseline,
+            "truncated reread must not overwrite the prior baseline"
+        );
+        let error = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "blind overwrite\n"}),
+        )
+        .await
+        .expect_err("truncated reread must not mask the external change");
+        assert!(
+            error.to_string().contains("changed on disk"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), large);
+    }
+
+    #[tokio::test]
+    async fn edit_file_outside_anchored_lines_invalidates_write_permission() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file.txt");
+        std::fs::write(&path, "alpha\nbeta\n").expect("seed");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect("full read establishes baseline");
+
+        std::fs::write(&path, "alpha\nBETA\n").expect("external edit on line 2");
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "edit_file",
+            json!({
+                "path": "file.txt",
+                "edits": [{
+                    "op": "replace",
+                    "line": 1,
+                    "hash": line_hash("alpha"),
+                    "text": "ALPHA"
+                }]
+            }),
+        )
+        .await
+        .expect("anchored edit on unchanged line 1 succeeds");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "ALPHA\nBETA\n"
+        );
+        assert!(
+            !dispatcher.file_hashes().contains(session, &path),
+            "edit against a mismatched pre-edit baseline must drop the hash"
+        );
+
+        let error = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "blind overwrite\n"}),
+        )
+        .await
+        .expect_err("write_file must still require a full read after edit");
+        assert!(
+            error.to_string().contains("has not read it yet"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "ALPHA\nBETA\n"
+        );
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect("full reread re-establishes baseline");
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "informed overwrite\n"}),
+        )
+        .await
+        .expect("write succeeds after full reread");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "informed overwrite\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_directs_unreadable_existing_file_to_delete_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("binary.bin");
+        let bytes = vec![0xff, 0xfe, b'\n'];
+        std::fs::write(&path, &bytes).expect("seed non-UTF-8 file");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+
+        let error = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "binary.bin", "content": "recreated\n"}),
+        )
+        .await
+        .expect_err("non-UTF-8 existing file must refuse overwrite");
+        assert!(
+            error.to_string().contains("read_file cannot read it")
+                && error.to_string().contains("delete_file"),
+            "error must direct caller to delete_file: {error}"
+        );
+        assert_eq!(std::fs::read(&path).expect("read"), bytes);
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "delete_file",
+            json!({"path": "binary.bin"}),
+        )
+        .await
+        .expect("delete unreadable file");
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "binary.bin", "content": "recreated\n"}),
+        )
+        .await
+        .expect("recreate after delete succeeds");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "recreated\n");
+
+        let huge_path = dir.path().join("huge.txt");
+        let huge = std::fs::File::create(&huge_path).expect("create huge");
+        let size = fcode_tools::MAX_FILE_BYTES + 4096;
+        huge.set_len(size).expect("sparse oversized file");
+        drop(huge);
+        let error = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "huge.txt", "content": "recreated\n"}),
+        )
+        .await
+        .expect_err("oversized existing file must refuse overwrite");
+        assert!(
+            error.to_string().contains("read_file cannot read it")
+                && error.to_string().contains("delete_file"),
+            "error must direct caller to delete_file: {error}"
+        );
+    }
+
+    #[test]
+    fn remote_read_hash_only_records_matching_local_mount_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file.txt");
+        std::fs::write(&path, "local\n").expect("seed");
+        let policy = Policy::new(dir.path()).expect("policy");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+
+        dispatcher.record_remote_read_local_hash(
+            &policy,
+            session,
+            "/srv/app",
+            "/srv/app/file.txt",
+            b"remote\n",
+        );
+        assert!(
+            !dispatcher.file_hashes().contains(session, &path),
+            "remote bytes that differ from the local mount must not authorize write_file"
+        );
+        dispatcher.record_remote_read_local_hash(
+            &policy,
+            session,
+            "/srv/app",
+            "/srv/app/file.txt",
+            b"local\n",
+        );
+        assert_eq!(
+            dispatcher.file_hashes().get(session, &path),
+            Some(sha256(b"local\n"))
+        );
     }
 }

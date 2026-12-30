@@ -286,7 +286,8 @@ pub fn read_anchored(path: impl AsRef<Path>) -> Result<AnchoredFile, ToolsError>
     read_anchored_with_bytes(path).map(|(file, _)| file)
 }
 
-/// Apply a validated edit batch atomically, returning the exact bytes written.
+/// Apply a validated edit batch atomically, returning the pre-edit bytes read
+/// from the validated buffer alongside the receipt and the exact bytes written.
 ///
 /// # Errors
 ///
@@ -296,12 +297,12 @@ pub fn read_anchored(path: impl AsRef<Path>) -> Result<AnchoredFile, ToolsError>
 pub fn apply_edits_with_bytes(
     path: impl AsRef<Path>,
     edits: &[EditOp],
-) -> Result<(EditReceipt, Vec<u8>), ToolsError> {
+) -> Result<(EditReceipt, Vec<u8>, Vec<u8>), ToolsError> {
     if edits.is_empty() {
         return Err(ToolsError::EmptyEdit);
     }
     let path = path.as_ref();
-    let file = read_anchored(path)?;
+    let (file, pre_bytes) = read_anchored_with_bytes(path)?;
     let mut seen = std::collections::BTreeSet::new();
     for edit in edits {
         let anchor = edit.anchor();
@@ -370,6 +371,7 @@ pub fn apply_edits_with_bytes(
             lines_after: lines.len(),
             applied,
         },
+        pre_bytes,
         bytes,
     ))
 }
@@ -382,7 +384,7 @@ pub fn apply_edits_with_bytes(
 /// an anchor is invalid, and an I/O error when writing fails. No file bytes are
 /// changed unless every anchor validates.
 pub fn apply_edits(path: impl AsRef<Path>, edits: &[EditOp]) -> Result<EditReceipt, ToolsError> {
-    apply_edits_with_bytes(path, edits).map(|(receipt, _)| receipt)
+    apply_edits_with_bytes(path, edits).map(|(receipt, _, _)| receipt)
 }
 
 fn split_text(text: &str) -> Vec<String> {
@@ -499,6 +501,22 @@ mod tests {
             Err(ToolsError::StaleAnchor { .. })
         ));
         assert_eq!(fs::read_to_string(&path).expect("content"), "alpha\nbeta\n");
+    }
+
+    #[test]
+    fn apply_edits_with_bytes_returns_pre_and_post_edit_bytes() {
+        let original = b"alpha\nbeta\n".to_vec();
+        let (_dir, path) = temp_file(&original);
+        let anchor = line_hash("alpha");
+        let edits = vec![EditOp::Replace {
+            anchor: HashAnchor::new(1, anchor).expect("anchor"),
+            text: "ALPHA".to_string(),
+        }];
+        let (receipt, pre_bytes, written) = apply_edits_with_bytes(&path, &edits).expect("apply");
+        assert_eq!(receipt.applied, 1);
+        assert_eq!(pre_bytes, original, "pre-edit bytes match validated buffer");
+        assert_eq!(written, b"ALPHA\nbeta\n".to_vec());
+        assert_eq!(fs::read(&path).expect("read back"), written);
     }
 
     #[test]
