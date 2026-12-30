@@ -12,6 +12,7 @@
 //! instead executed inside that environment.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -564,9 +565,30 @@ impl WorkspaceDispatcher {
         let Ok(local_path) = Self::authorize(policy, relative, Access::Read, "read_file") else {
             return;
         };
-        if let Ok(local_bytes) = std::fs::read(&local_path)
-            && local_bytes == remote_bytes
+        let Ok(meta) = std::fs::metadata(&local_path) else {
+            return;
+        };
+        if !meta.file_type().is_file() || meta.len() != remote_bytes.len() as u64 {
+            return;
+        }
+        let Ok(file) = std::fs::File::open(&local_path) else {
+            return;
+        };
+        let Ok(file_meta) = file.metadata() else {
+            return;
+        };
+        if !file_meta.file_type().is_file() {
+            return;
+        }
+        let mut local_bytes = Vec::new();
+        if file
+            .take(remote_bytes.len() as u64 + 1)
+            .read_to_end(&mut local_bytes)
+            .is_err()
         {
+            return;
+        }
+        if local_bytes == remote_bytes {
             self.file_hashes
                 .record(session_id, &local_path, &local_bytes);
         }
@@ -5020,5 +5042,65 @@ mod stale_write_tests {
             dispatcher.file_hashes().get(session, &path),
             Some(sha256(b"local\n"))
         );
+    }
+
+    #[test]
+    fn remote_read_hash_rejects_non_regular_and_oversized_local_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = Policy::new(dir.path()).expect("policy");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+
+        let dir_path = dir.path().join("adir");
+        std::fs::create_dir(&dir_path).expect("mkdir");
+        let dir_len = std::fs::metadata(&dir_path).expect("dir metadata").len();
+        dispatcher.record_remote_read_local_hash(
+            &policy,
+            session,
+            "/srv/app",
+            "/srv/app/adir",
+            &vec![0_u8; usize::try_from(dir_len).expect("dir size fits usize")],
+        );
+        assert!(
+            !dispatcher.file_hashes().contains(session, &dir_path),
+            "directory must not be recorded even when metadata length matches"
+        );
+
+        let huge_path = dir.path().join("huge.txt");
+        let huge = std::fs::File::create(&huge_path).expect("create huge");
+        huge.set_len(1024 * 1024).expect("sparse oversized file");
+        drop(huge);
+        dispatcher.record_remote_read_local_hash(
+            &policy,
+            session,
+            "/srv/app",
+            "/srv/app/huge.txt",
+            b"small\n",
+        );
+        assert!(
+            !dispatcher.file_hashes().contains(session, &huge_path),
+            "size-mismatched local file must not be read or recorded"
+        );
+
+        #[cfg(unix)]
+        {
+            let fifo_path = dir.path().join("fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success(), "mkfifo must succeed");
+            dispatcher.record_remote_read_local_hash(
+                &policy,
+                session,
+                "/srv/app",
+                "/srv/app/fifo",
+                b"",
+            );
+            assert!(
+                !dispatcher.file_hashes().contains(session, &fifo_path),
+                "FIFO must not be opened or recorded"
+            );
+        }
     }
 }
