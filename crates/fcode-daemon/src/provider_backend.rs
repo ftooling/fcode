@@ -1498,7 +1498,7 @@ fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "write_file",
-            "Create or replace a workspace file. Prefer edit_file for existing files.",
+            "Create or replace a workspace file. Prefer edit_file for existing files; overwriting an existing file requires calling read_file first in the current session.",
             json!({
                 "type": "object",
                 "properties": {

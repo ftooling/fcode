@@ -20,8 +20,8 @@ use async_trait::async_trait;
 use fcode_core::{CoreError, ToolDispatcher, ToolInvocation};
 use fcode_plugin::{CordisRuntime, MiddlewareDecision};
 use fcode_protocol::SessionId;
-use fcode_tools::hash_edit::{EditOp, HashAnchor, line_hash};
-use fcode_tools::{Access, Policy, SearchEngine, apply_edits, read_anchored};
+use fcode_tools::hash_edit::{AnchoredFile, EditOp, HashAnchor, line_hash};
+use fcode_tools::{Access, Policy, SearchEngine, apply_edits_with_bytes, read_anchored};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -58,15 +58,87 @@ tokio::task_local! {
     static TEST_REMOTE_CANONICALIZER: TestRemoteCanonicalizer;
 }
 
-type FileHashCache = Arc<RwLock<HashMap<(SessionId, PathBuf), String>>>;
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
-fn read_file_bytes(path: &Path) -> Result<Vec<u8>, CoreError> {
-    std::fs::read(path)
-        .map_err(|error| CoreError::Workspace(format!("read {}: {error}", path.display())))
+type SessionFileHashes = HashMap<(SessionId, PathBuf), [u8; 32]>;
+
+/// Session-scoped SHA-256 cache of file bytes last observed by `read_file` or
+/// produced by a successful mutation in the same session.
+///
+/// `write_file` uses this to refuse blind overwrites of files that changed on
+/// disk (or were never read) since the session last observed them. `/undo` and
+/// session teardown invalidate entries so stale hashes cannot strand a path.
+#[derive(Debug, Clone, Default)]
+pub struct ReadFileHashes(Arc<RwLock<SessionFileHashes>>);
+
+impl ReadFileHashes {
+    /// Create an empty hash cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn record(&self, session: SessionId, path: &Path, bytes: &[u8]) {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((session, path.to_path_buf()), sha256(bytes));
+    }
+
+    fn get(&self, session: SessionId, path: &Path) -> Option<[u8; 32]> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(session, path.to_path_buf()))
+            .cloned()
+    }
+
+    /// Whether one exact `(session, path)` hash entry is cached.
+    #[must_use]
+    pub fn contains(&self, session: SessionId, path: &Path) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(session, path.to_path_buf()))
+    }
+
+    fn remove(&self, session: SessionId, path: &Path) {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(session, path.to_path_buf()));
+    }
+
+    /// Drop all cached hashes for one session.
+    pub fn clear_session(&self, session: SessionId) {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(cached_session, _), _| *cached_session != session);
+    }
+
+    /// Drop cached hashes for the given absolute paths in one session.
+    ///
+    /// Both the lexical path and its canonical form are removed so undone
+    /// creations (where the file no longer exists) clear the exact key that
+    /// `read_file` recorded before the revert.
+    pub fn invalidate_paths(&self, session: SessionId, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        for path in paths {
+            let canonical = dunce::canonicalize(&path).unwrap_or_else(|_| {
+                match (path.parent(), path.file_name()) {
+                    (Some(parent), Some(name)) => dunce::canonicalize(parent)
+                        .map(|canonical_parent| canonical_parent.join(name))
+                        .unwrap_or_else(|_| path.clone()),
+                    _ => path.clone(),
+                }
+            });
+            guard.remove(&(session, path));
+            guard.remove(&(session, canonical));
+        }
+    }
 }
 
 /// Real filesystem, search, and shell dispatcher.
@@ -82,7 +154,7 @@ pub struct WorkspaceDispatcher {
     workspace_locks: Option<Arc<WorkspaceLockRegistry>>,
     active_repos: Option<Arc<ActiveRepoRegistry>>,
     lsp: Option<Arc<LspManager>>,
-    file_hashes: FileHashCache,
+    file_hashes: Arc<ReadFileHashes>,
 }
 
 impl Default for WorkspaceDispatcher {
@@ -114,8 +186,22 @@ impl WorkspaceDispatcher {
             workspace_locks: None,
             active_repos: None,
             lsp: LspManager::from_env().map(Arc::new),
-            file_hashes: Arc::new(RwLock::new(HashMap::new())),
+            file_hashes: Arc::new(ReadFileHashes::new()),
         }
+    }
+
+    /// Attach the shared session-scoped file hash cache used by `/undo` and
+    /// session teardown to invalidate stale hashes.
+    #[must_use]
+    pub fn with_file_hashes(mut self, hashes: Arc<ReadFileHashes>) -> Self {
+        self.file_hashes = hashes;
+        self
+    }
+
+    /// Shared session-scoped file hash cache.
+    #[must_use]
+    pub fn file_hashes(&self) -> Arc<ReadFileHashes> {
+        Arc::clone(&self.file_hashes)
     }
 
     /// Attach the shared execution environment registry used to route
@@ -305,25 +391,6 @@ impl WorkspaceDispatcher {
         Ok(PathBuf::from(canonical_selected))
     }
 
-    fn record_file_hash(&self, session: SessionId, path: &Path, bytes: &[u8]) {
-        self.file_hashes
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((session, path.to_path_buf()), sha256_hex(bytes));
-    }
-
-    fn refresh_file_hash(&self, session: SessionId, path: &Path) {
-        match std::fs::read(path) {
-            Ok(bytes) => self.record_file_hash(session, path, &bytes),
-            Err(_) => {
-                self.file_hashes
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&(session, path.to_path_buf()));
-            }
-        }
-    }
-
     fn authorize(
         policy: &Policy,
         path: &str,
@@ -390,9 +457,10 @@ impl WorkspaceDispatcher {
             return Ok(bounded(out.join("\n")));
         }
         let path = Self::authorize(policy, &args.path, Access::Read, "read_file")?;
-        let file = read_anchored(&path).map_err(tools_error)?;
-        let bytes = read_file_bytes(&path)?;
-        self.record_file_hash(session_id, &path, &bytes);
+        let bytes = std::fs::read(&path)
+            .map_err(|error| CoreError::Workspace(format!("read {}: {error}", path.display())))?;
+        let file = AnchoredFile::from_bytes(&path, &bytes).map_err(tools_error)?;
+        self.file_hashes.record(session_id, &path, &bytes);
         if args.start_line.is_none() && args.end_line.is_none() {
             return Ok(bounded(file.render()));
         }
@@ -540,8 +608,9 @@ impl WorkspaceDispatcher {
                 "edit_file requires at least one edit".to_string(),
             ));
         }
-        let receipt = apply_edits(&path, &ops).map_err(tools_error)?;
-        self.refresh_file_hash(invocation.session_id, &path);
+        let (receipt, written) = apply_edits_with_bytes(&path, &ops).map_err(tools_error)?;
+        self.file_hashes
+            .record(invocation.session_id, &path, &written);
         let mut out = format!(
             "applied {} edit(s) to {} ({} -> {} lines)\n{}",
             receipt.applied,
@@ -567,15 +636,10 @@ impl WorkspaceDispatcher {
         }
         let args: Args = parse(arguments)?;
         let path = Self::authorize(policy, &args.path, Access::Write, "write_file")?;
-        let recorded = self
-            .file_hashes
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(invocation.session_id, path.clone()))
-            .cloned();
+        let recorded = self.file_hashes.get(invocation.session_id, &path);
         let (existed, previous) = match std::fs::read(&path) {
             Ok(current) => {
-                let current_hash = sha256_hex(&current);
+                let current_hash = sha256(&current);
                 match &recorded {
                     None => {
                         return Err(CoreError::Workspace(format!(
@@ -596,8 +660,10 @@ impl WorkspaceDispatcher {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if recorded.is_some() {
+                    self.file_hashes.remove(invocation.session_id, &path);
                     return Err(CoreError::Workspace(format!(
-                        "write_file refuses to write {}: the file was deleted since this session last read it; re-read or recreate it explicitly first",
+                        "write_file refuses to write {}: file {} was deleted externally since this session last read it; call write_file again to recreate it",
+                        path.display(),
                         path.display()
                     )));
                 }
@@ -652,7 +718,8 @@ impl WorkspaceDispatcher {
                 path.display()
             )));
         }
-        self.refresh_file_hash(invocation.session_id, &path);
+        self.file_hashes
+            .record(invocation.session_id, &path, args.content.as_bytes());
         let mut diff = Vec::new();
         for (index, line) in String::from_utf8_lossy(&previous).lines().enumerate() {
             diff.push(format!("- {} | {line}", index + 1));
@@ -822,10 +889,7 @@ impl WorkspaceDispatcher {
                 .map_err(CoreError::Workspace)?;
         }
         std::fs::remove_file(&path).map_err(|error| CoreError::Workspace(error.to_string()))?;
-        self.file_hashes
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(invocation.session_id, path.clone()));
+        self.file_hashes.remove(invocation.session_id, &path);
         Ok(format!("deleted {}", path.display()))
     }
 
@@ -4271,12 +4335,27 @@ mod stale_write_tests {
         .expect_err("write after external deletion must be refused");
         assert!(matches!(error, CoreError::Workspace(_)), "{error:?}");
         assert!(
-            error.to_string().contains("deleted"),
-            "error must explain file was deleted: {error}"
+            error.to_string().contains("deleted externally")
+                && error.to_string().contains("call write_file again"),
+            "error must explain deletion and give an actionable recovery step: {error}"
         );
         assert!(
             !path.exists(),
             "refused write must not recreate deleted file"
+        );
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "resurrected\n"}),
+        )
+        .await
+        .expect("second write_file recovers after stale entry is cleared");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "resurrected\n"
         );
     }
 

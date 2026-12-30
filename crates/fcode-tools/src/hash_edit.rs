@@ -98,6 +98,44 @@ pub struct AnchoredFile {
 }
 
 impl AnchoredFile {
+    /// Build an anchored view from an in-memory byte buffer.
+    ///
+    /// Callers that already read the file can use this so the anchors, the
+    /// rendered content, and any recorded hash all derive from the same bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolsError::TooLarge`] or [`ToolsError::NotUtf8`].
+    pub fn from_bytes(path: impl Into<PathBuf>, bytes: &[u8]) -> Result<Self, ToolsError> {
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(ToolsError::TooLarge {
+                size: bytes.len() as u64,
+                limit: MAX_FILE_BYTES,
+            });
+        }
+        let text =
+            std::str::from_utf8(bytes).map_err(|error| ToolsError::NotUtf8(error.to_string()))?;
+        let crlf = text.contains("\r\n");
+        let normalized = if crlf {
+            text.replace("\r\n", "\n")
+        } else {
+            text.to_string()
+        };
+        let trailing_newline = normalized.ends_with('\n');
+        let body = normalized.strip_suffix('\n').unwrap_or(&normalized);
+        let lines = if body.is_empty() && !trailing_newline {
+            Vec::new()
+        } else {
+            body.split('\n').map(str::to_string).collect()
+        };
+        Ok(Self {
+            path: path.into(),
+            lines,
+            crlf,
+            trailing_newline,
+        })
+    }
+
     /// Path that was read.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -219,36 +257,20 @@ pub fn read_anchored(path: impl AsRef<Path>) -> Result<AnchoredFile, ToolsError>
         });
     }
     let bytes = fs::read(path)?;
-    let text = String::from_utf8(bytes).map_err(|error| ToolsError::NotUtf8(error.to_string()))?;
-    let crlf = text.contains("\r\n");
-    let normalized = if crlf {
-        text.replace("\r\n", "\n")
-    } else {
-        text
-    };
-    let trailing_newline = normalized.ends_with('\n');
-    let body = normalized.strip_suffix('\n').unwrap_or(&normalized);
-    let lines = if body.is_empty() && !trailing_newline {
-        Vec::new()
-    } else {
-        body.split('\n').map(str::to_string).collect()
-    };
-    Ok(AnchoredFile {
-        path: path.to_path_buf(),
-        lines,
-        crlf,
-        trailing_newline,
-    })
+    AnchoredFile::from_bytes(path, &bytes)
 }
 
-/// Apply a validated edit batch atomically.
+/// Apply a validated edit batch atomically, returning the exact bytes written.
 ///
 /// # Errors
 ///
 /// Returns [`ToolsError::StaleAnchor`] or [`ToolsError::LineOutOfRange`] when
 /// an anchor is invalid, and an I/O error when writing fails. No file bytes are
 /// changed unless every anchor validates.
-pub fn apply_edits(path: impl AsRef<Path>, edits: &[EditOp]) -> Result<EditReceipt, ToolsError> {
+pub fn apply_edits_with_bytes(
+    path: impl AsRef<Path>,
+    edits: &[EditOp],
+) -> Result<(EditReceipt, Vec<u8>), ToolsError> {
     if edits.is_empty() {
         return Err(ToolsError::EmptyEdit);
     }
@@ -313,13 +335,28 @@ pub fn apply_edits(path: impl AsRef<Path>, edits: &[EditOp]) -> Result<EditRecei
         content.push_str(if file.crlf { "\r\n" } else { "\n" });
     }
     let permissions = fs::metadata(path)?.permissions();
-    write_atomic(path, content.as_bytes(), permissions)?;
-    Ok(EditReceipt {
-        path: path.to_path_buf(),
-        lines_before: file.len(),
-        lines_after: lines.len(),
-        applied,
-    })
+    let bytes = content.into_bytes();
+    write_atomic(path, &bytes, permissions)?;
+    Ok((
+        EditReceipt {
+            path: path.to_path_buf(),
+            lines_before: file.len(),
+            lines_after: lines.len(),
+            applied,
+        },
+        bytes,
+    ))
+}
+
+/// Apply a validated edit batch atomically.
+///
+/// # Errors
+///
+/// Returns [`ToolsError::StaleAnchor`] or [`ToolsError::LineOutOfRange`] when
+/// an anchor is invalid, and an I/O error when writing fails. No file bytes are
+/// changed unless every anchor validates.
+pub fn apply_edits(path: impl AsRef<Path>, edits: &[EditOp]) -> Result<EditReceipt, ToolsError> {
+    apply_edits_with_bytes(path, edits).map(|(receipt, _)| receipt)
 }
 
 fn split_text(text: &str) -> Vec<String> {

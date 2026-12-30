@@ -254,6 +254,241 @@ async fn undo_refuses_sibling_repo_mismatch_and_restores_original_repo() {
     );
 }
 
+#[tokio::test]
+async fn undo_invalidates_read_hashes_for_reverted_creation_and_existing_edit() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let canonical_workspace = dunce::canonicalize(&workspace).expect("canonical workspace");
+    std::fs::write(workspace.join("keep.txt"), "before\n").expect("seed");
+
+    let checkpoints = Arc::new(CheckpointStore::new(temp.path().join("checkpoints")));
+    let permissions = Arc::new(PermissionRegistry::new());
+    let active = Arc::new(ActiveRepoRegistry::new());
+    let read_file_hashes = Arc::new(fcode_daemon::dispatcher::ReadFileHashes::new());
+    let dispatcher = Arc::new(
+        WorkspaceDispatcher::new()
+            .with_checkpoints(Arc::clone(&checkpoints))
+            .with_file_hashes(Arc::clone(&read_file_hashes)),
+    );
+    let engine = SessionEngine::open_with_parts(
+        temp.path().join("undo-hashes.sqlite3"),
+        Arc::new(NoopBackend),
+        Some(dispatcher.clone() as Arc<dyn ToolDispatcher>),
+        None,
+    )
+    .expect("engine");
+    let state = Arc::new(
+        DaemonState::new(engine)
+            .with_checkpoints(Arc::clone(&checkpoints))
+            .with_permissions(Arc::clone(&permissions))
+            .with_active_repos(Arc::clone(&active))
+            .with_read_file_hashes(Arc::clone(&read_file_hashes)),
+    );
+    let app = http::router(state);
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "cwd": workspace.display().to_string(),
+                        "model": "mock/model",
+                        "title": "undo hashes",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("create session");
+    assert_eq!(created.status(), StatusCode::OK);
+    let created = body_json(created).await;
+    let session = SessionId::from_str(created["session"]["id"].as_str().expect("session id"))
+        .expect("session id");
+    permissions.set(session, PermissionMode::AutoEdit);
+    active.set(session, canonical_workspace.display().to_string());
+
+    // Case 1: create foo.txt with write_file, undo reverts it (existed=false),
+    // then write_file foo.txt again succeeds instead of being stranded.
+    let turn_create = TurnId::new();
+    dispatcher
+        .dispatch(fcode_core::ToolInvocation {
+            session_id: session,
+            cwd: canonical_workspace.clone(),
+            bound_cwd: None,
+            turn_id: turn_create,
+            call_id: ToolCallId::new(),
+            tool: "write_file".to_string(),
+            arguments: json!({"path": "foo.txt", "content": "hello\n"}),
+            approved_by_user: false,
+        })
+        .await
+        .expect("create foo.txt");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("foo.txt")).expect("foo"),
+        "hello\n"
+    );
+
+    let undone = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session}/undo"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"turn_id": turn_create.to_string()}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("undo create");
+    assert_eq!(undone.status(), StatusCode::OK);
+    assert!(
+        !workspace.join("foo.txt").exists(),
+        "undo should remove reverted creation"
+    );
+
+    dispatcher
+        .dispatch(fcode_core::ToolInvocation {
+            session_id: session,
+            cwd: canonical_workspace.clone(),
+            bound_cwd: None,
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new(),
+            tool: "write_file".to_string(),
+            arguments: json!({"path": "foo.txt", "content": "recreated\n"}),
+            approved_by_user: false,
+        })
+        .await
+        .expect("write after reverted creation must not be stranded");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("foo.txt")).expect("foo recreated"),
+        "recreated\n"
+    );
+
+    // Case 2: existing file read then edited/written, undo reverts content,
+    // and the next write_file follows normal read/unchanged semantics.
+    dispatcher
+        .dispatch(fcode_core::ToolInvocation {
+            session_id: session,
+            cwd: canonical_workspace.clone(),
+            bound_cwd: None,
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new(),
+            tool: "read_file".to_string(),
+            arguments: json!({"path": "keep.txt"}),
+            approved_by_user: false,
+        })
+        .await
+        .expect("read keep.txt");
+    let turn_edit = TurnId::new();
+    dispatcher
+        .dispatch(fcode_core::ToolInvocation {
+            session_id: session,
+            cwd: canonical_workspace.clone(),
+            bound_cwd: None,
+            turn_id: turn_edit,
+            call_id: ToolCallId::new(),
+            tool: "write_file".to_string(),
+            arguments: json!({"path": "keep.txt", "content": "after\n"}),
+            approved_by_user: false,
+        })
+        .await
+        .expect("write keep.txt");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("keep.txt")).expect("keep after"),
+        "after\n"
+    );
+
+    let undone_edit = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session}/undo"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"turn_id": turn_edit.to_string()}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("undo edit");
+    assert_eq!(undone_edit.status(), StatusCode::OK);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("keep.txt")).expect("keep reverted"),
+        "before\n",
+        "undo should restore original content"
+    );
+
+    let err = dispatcher
+        .dispatch(fcode_core::ToolInvocation {
+            session_id: session,
+            cwd: canonical_workspace.clone(),
+            bound_cwd: None,
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new(),
+            tool: "write_file".to_string(),
+            arguments: json!({"path": "keep.txt", "content": "stale\n"}),
+            approved_by_user: false,
+        })
+        .await
+        .expect_err("stale hash should be invalidated so normal read-first semantics apply");
+    assert!(
+        err.to_string().contains("read_file") || err.to_string().contains("changed on disk"),
+        "unexpected error: {err}"
+    );
+
+    dispatcher
+        .dispatch(fcode_core::ToolInvocation {
+            session_id: session,
+            cwd: canonical_workspace.clone(),
+            bound_cwd: None,
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new(),
+            tool: "read_file".to_string(),
+            arguments: json!({"path": "keep.txt"}),
+            approved_by_user: false,
+        })
+        .await
+        .expect("re-read keep.txt after undo");
+    dispatcher
+        .dispatch(fcode_core::ToolInvocation {
+            session_id: session,
+            cwd: canonical_workspace.clone(),
+            bound_cwd: None,
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new(),
+            tool: "write_file".to_string(),
+            arguments: json!({"path": "keep.txt", "content": "clean\n"}),
+            approved_by_user: false,
+        })
+        .await
+        .expect("write after re-read succeeds");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("keep.txt")).expect("keep final"),
+        "clean\n"
+    );
+
+    let cached_path = canonical_workspace.join("keep.txt");
+    assert!(
+        read_file_hashes.contains(session, &cached_path),
+        "successful write must record the exact written bytes hash"
+    );
+    let deleted = app
+        .oneshot(
+            Request::delete(format!("/api/v1/sessions/{session}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("delete session");
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert!(
+        !read_file_hashes.contains(session, &cached_path),
+        "session deletion must evict cached file hashes"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn undo_rejects_symlink_swapped_child_repo_without_touching_outside() {
