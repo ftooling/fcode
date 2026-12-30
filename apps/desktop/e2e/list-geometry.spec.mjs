@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+// Regression coverage for list rows that used to grow fixed-height notes over
+// their neighbours: provider catalog, settings providers, models, MCP and
+// extension cards. Every row must stay inside its list and every pair of rows
+// must stay disjoint at desktop widths in both supported locales.
+
+import { test, expect } from "playwright/test";
+import { mockDaemon } from "./mock-daemon.mjs";
+
+const WIDTHS = [900, 1280, 1680];
+const LOCALES = ["en", "tr"];
+
+async function openDesktop(page, width, locale) {
+  await page.setViewportSize({ width, height: 1000 });
+  await page.addInitScript((value) => {
+    localStorage.setItem("fcode-theme", "dark");
+    localStorage.setItem("fcode-locale", value);
+    localStorage.setItem("fcode-onboarding-done", "1");
+    localStorage.setItem(
+      "fcode-mock-settings",
+      JSON.stringify({ theme: "dark", locale: value, onboarding_completed: true, formal_mascot: false }),
+    );
+  }, locale);
+  await page.addInitScript(mockDaemon);
+  await page.goto("/?scenario=welcome", { waitUntil: "networkidle" });
+  await page.waitForTimeout(300);
+}
+
+async function auditList(page, label, listSelector, rowSelector, containerSelector = "") {
+  const report = await page.evaluate(({ listSelector, rowSelector, containerSelector }) => {
+    const problems = [];
+    const lists = [...document.querySelectorAll(listSelector)].filter((list) => list.getClientRects().length > 0);
+    if (lists.length === 0) problems.push(`${listSelector} is missing`);
+    const container = containerSelector ? document.querySelector(containerSelector) : null;
+    const containerRect = container?.getBoundingClientRect() ?? null;
+    if (container && container.scrollWidth > container.clientWidth + 1) {
+      problems.push(`container ${containerSelector} scrollWidth ${container.scrollWidth} > clientWidth ${container.clientWidth}`);
+    }
+    for (const [listIndex, list] of lists.entries()) {
+      const listRect = list.getBoundingClientRect();
+      if (list.scrollWidth > list.clientWidth + 1) {
+        problems.push(`list ${listIndex} scrollWidth ${list.scrollWidth} > clientWidth ${list.clientWidth}`);
+      }
+      if (containerRect && (listRect.left < containerRect.left - 1 || listRect.right > containerRect.right + 1)) {
+        problems.push(`list ${listIndex} extends outside ${containerSelector}`);
+      }
+      const rows = [...list.querySelectorAll(rowSelector)].filter((row) => row.getClientRects().length > 0);
+      const rects = rows.map((row) => row.getBoundingClientRect());
+      for (const [rowIndex, row] of rows.entries()) {
+        const rect = rects[rowIndex];
+        if (rect.left < listRect.left - 1 || rect.right > listRect.right + 1) {
+          problems.push(`row ${rowIndex} is wider than list ${listIndex}`);
+        }
+        if (row.scrollWidth > row.clientWidth + 1) {
+          problems.push(`row ${rowIndex} scrollWidth ${row.scrollWidth} > clientWidth ${row.clientWidth}`);
+        }
+        if (row.scrollHeight > row.clientHeight + 1) {
+          problems.push(`row ${rowIndex} scrollHeight ${row.scrollHeight} > clientHeight ${row.clientHeight}`);
+        }
+      }
+      for (let a = 0; a < rects.length; a += 1) {
+        for (let b = a + 1; b < rects.length; b += 1) {
+          const dx = Math.min(rects[a].right, rects[b].right) - Math.max(rects[a].left, rects[b].left);
+          const dy = Math.min(rects[a].bottom, rects[b].bottom) - Math.max(rects[a].top, rects[b].top);
+          if (dx > 1 && dy > 1) problems.push(`rows ${a} and ${b} overlap in list ${listIndex}`);
+        }
+      }
+    }
+    return problems;
+  }, { listSelector, rowSelector, containerSelector });
+  expect(report, `${label}: ${listSelector}`).toEqual([]);
+}
+
+for (const width of WIDTHS) {
+  for (const locale of LOCALES) {
+    test(`list rows stay inside their lists at ${width}px (${locale})`, async ({ page }) => {
+      await openDesktop(page, width, locale);
+      const settings = page.locator("[data-shell-view='settings']");
+
+      await page.click("#side-tabs [data-tab='settings']");
+      await settings.locator(".settings-hub-nav [data-settings='providers']").click();
+      await expect(settings.locator(".provider-list")).toBeVisible();
+      await auditList(page, "provider rows", ".provider-list", ".provider-row", "[data-shell-view='settings'] .settings-hub-pane");
+
+      await page.evaluate(() => {
+        document.querySelectorAll(".provider-list .provider-row").forEach((row, index) => {
+          const name = row.querySelector("strong");
+          const meta = row.querySelector(".meta");
+          if (index === 0 && name) {
+            name.textContent = "Provider With A Very Long Unbreakable Name_abcdefghijklmnopqrstuvwxyz0123456789";
+          }
+          if (meta) {
+            meta.textContent = "https://gateway.example.com/very/long/note/that/could/overflow/the/provider/row/without/wrapping"
+              + (index === 0 ? "/unbreakable_token_without_any_spaces_abcdefghijklmnopqrstuvwxyz0123456789" : "");
+          }
+        });
+      });
+      await auditList(page, "provider rows with long notes", ".provider-list", ".provider-row", "[data-shell-view='settings'] .settings-hub-pane");
+
+      await settings.locator("[data-action='open-provider-wizard']").first().click();
+      const wizard = page.locator("#modal-card .provider-wizard");
+      await expect(wizard).toBeVisible();
+      const expectedTitle = locale === "tr" ? "Sağlayıcı bağla" : "Connect a provider";
+      await expect(wizard.locator("h2")).toHaveText(expectedTitle);
+      await auditList(page, "provider catalog", ".provider-catalog-list", ".provider-catalog-item", "#modal-card");
+      const catalogDetails = await page.evaluate(() => {
+        const items = [...document.querySelectorAll(".provider-catalog-item")];
+        const bedrock = document.querySelector("[data-wizard-preset='amazon-bedrock']");
+        if (!bedrock) return { error: "amazon-bedrock row missing" };
+        const name = bedrock.querySelector(".provider-catalog-name");
+        const reason = bedrock.querySelector(".provider-catalog-reason");
+        if (!name || !reason) return { error: "bedrock name or reason missing" };
+        const nameRect = name.getBoundingClientRect();
+        const reasonRect = reason.getBoundingClientRect();
+        const order = [...bedrock.children].map((child) => child.className);
+        return {
+          order,
+          reasonBelowName: reasonRect.top >= nameRect.bottom - 1,
+          reasonInsideRow: reasonRect.bottom <= bedrock.getBoundingClientRect().bottom + 1,
+          flexOrderPreserved: items.every((item) =>
+            [...item.children].every((child) => getComputedStyle(child).order === "0")),
+        };
+      });
+      expect(catalogDetails.error, "catalog details").toBeUndefined();
+      expect(catalogDetails.order.slice(0, 3).join(" ")).toContain("provider-catalog-name");
+      expect(catalogDetails.order[1]).toContain("wire-badge");
+      expect(catalogDetails.order[2]).toContain("auth-unsupported");
+      expect(catalogDetails.order.at(-1)).toBe("provider-catalog-reason");
+      expect(catalogDetails.reasonBelowName, "bedrock note wraps below its name").toBe(true);
+      expect(catalogDetails.reasonInsideRow, "bedrock note stays inside its row").toBe(true);
+      expect(catalogDetails.flexOrderPreserved, "chips keep DOM order").toBe(true);
+      await page.locator("#modal-card [data-wizard-close]").click();
+      await expect(wizard).toBeHidden();
+
+      await settings.locator(".settings-hub-nav [data-settings='models']").click();
+      await expect(settings.locator(".models-list").first()).toBeVisible();
+      await page.evaluate(() => {
+        document.querySelectorAll(".models-list .model-catalog-row").forEach((row, index) => {
+          if (index === 0) {
+            const sub = row.querySelector(".model-row-sub");
+            if (sub) {
+              const badge = document.createElement("span");
+              badge.className = "badge";
+              badge.textContent = "a-very-long-capability-note-that-should-wrap-or-not-overflow-the-row-abcdefghijklmnopqrstuvwxyz";
+              sub.appendChild(badge);
+            }
+          }
+          if (index === 1) {
+            const name = row.querySelector(".model-row-name strong");
+            if (name) name.textContent = "a-very-long-model-name-without-any-spaces-abcdefghijklmnopqrstuvwxyz0123456789";
+          }
+        });
+      });
+      await auditList(page, "model rows with long notes", ".models-list", ".model-catalog-row", "[data-shell-view='settings'] .settings-hub-pane");
+
+      await settings.locator(".settings-hub-nav [data-settings='mcp']").click();
+      await expect(settings.locator(".mcp-server-list")).toBeVisible();
+      await page.evaluate(() => {
+        document.querySelectorAll(".mcp-server-list .mcp-server-card").forEach((card, index) => {
+          if (index === 0) {
+            const name = card.querySelector(".name");
+            if (name) {
+              const dot = name.querySelector(".status-dot");
+              name.textContent = "";
+              if (dot) name.appendChild(dot);
+              name.append("very-long-mcp-server-name-without-spaces-abcdefghijklmnopqrstuvwxyz0123456789");
+            }
+          }
+          if (index === 1) {
+            const meta = card.querySelector(".meta");
+            if (meta) {
+              meta.textContent = "global · https://mcp.example.com/very/long/note/that/could/overflow/the/mcp/row/without/wrapping"
+                + "/unbreakable_token_without_spaces_abcdefghijklmnopqrstuvwxyz0123456789";
+            }
+          }
+          if (index === 2) {
+            const actions = card.querySelector(".row-actions");
+            if (actions) {
+              const badge = document.createElement("span");
+              badge.className = "badge";
+              badge.textContent = "a-very-long-action-note-without-spaces-abcdefghijklmnopqrstuvwxyz0123456789";
+              actions.appendChild(badge);
+            }
+          }
+        });
+      });
+      await auditList(page, "mcp rows with long notes", ".mcp-server-list", ".mcp-server-card", "[data-shell-view='settings'] .settings-hub-pane");
+
+      for (const section of ["plugins", "skills"]) {
+        await settings.locator(`.settings-hub-nav [data-settings='${section}']`).click();
+        await expect(settings.locator(".hub-plugins .plugin-list")).toBeVisible();
+        await page.evaluate(() => {
+          document.querySelectorAll(".hub-plugins .plugin-list .plugin-card").forEach((card, index) => {
+            if (index === 0) {
+              const meta = card.querySelector(":scope > .meta:not(.plugin-path)");
+              if (meta) {
+                meta.textContent = "This is a very long extension note that should wrap cleanly inside its own card without extending past the list edge "
+                  + "abcdefghijklmnopqrstuvwxyz0123456789".repeat(2)
+                  + " unbreakable_token_without_spaces_abcdefghijklmnopqrstuvwxyz0123456789";
+              }
+            }
+            if (index === 1) {
+              const title = card.querySelector(".plugin-card-title strong");
+              if (title) title.textContent = "very-long-extension-name-without-any-spaces-abcdefghijklmnopqrstuvwxyz0123456789";
+            }
+            if (index === 2) {
+              const meta = card.querySelector(".plugin-card-meta");
+              if (meta) {
+                const badge = document.createElement("span");
+                badge.className = "badge";
+                badge.textContent = "a-very-long-capability-without-spaces-abcdefghijklmnopqrstuvwxyz0123456789";
+                meta.appendChild(badge);
+              }
+            }
+            if (index === 3) {
+              const path = card.querySelector(".plugin-path");
+              if (path) {
+                path.textContent = "/very/long/path/that/should/not/overflow/the/extension/card/abcdefghijklmnopqrstuvwxyz0123456789/"
+                  + "segment/".repeat(15);
+              }
+            }
+          });
+        });
+        await auditList(
+          page,
+          `${section} cards with long notes`,
+          ".hub-plugins .plugin-list",
+          ".plugin-card",
+          "[data-shell-view='settings'] .settings-hub-pane",
+        );
+      }
+    });
+  }
+}

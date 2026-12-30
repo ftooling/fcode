@@ -112,14 +112,14 @@ html[data-theme="solarized-light"] .brand-light-only { display: inline-block; }
 }
 .side-item {
   display: flex; flex-direction: column; gap: 3px;
-  width: 100%; min-height: 32px; padding: 5px 7px; margin-bottom: 3px;
+  width: 100%; min-width: 0; max-width: 100%; min-height: 32px; padding: 5px 7px; margin-bottom: 3px;
   border-radius: var(--radius-sm); border: 1px solid transparent; text-align: left;
 }
 .side-item:hover { background: var(--elevated-2); }
 .side-item.active { background: var(--elevated-2); border-color: var(--hairline); }
-.side-item .row { display: flex; align-items: center; justify-content: space-between; gap: 5px; flex-wrap: wrap; }
-.side-item .name { font-weight: 600; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.side-item .meta { color: var(--text-faint); font-family: var(--mono); font-size: 9px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-item .row { display: flex; align-items: center; justify-content: space-between; gap: 5px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.side-item .name { min-width: 0; max-width: 100%; font-weight: 600; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-item .meta { min-width: 0; max-width: 100%; color: var(--text-faint); font-family: var(--mono); font-size: 9px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-form { display: flex; flex-direction: column; gap: 5px; padding: 6px 2px; }
 .side-form input, .side-form select, .side-form textarea {
   width: 100%; min-height: 28px; padding: 5px 8px;
