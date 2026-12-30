@@ -39,6 +39,8 @@ export const PAGE_ORDER = [
   'security',
   'privacy',
   'benchmarks',
+  'compare',
+  'changelog',
   'standards',
   'contributing',
 ]
