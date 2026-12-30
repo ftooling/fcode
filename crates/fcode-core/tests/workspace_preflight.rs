@@ -267,3 +267,150 @@ async fn remote_session_skips_local_preflight() {
     assert_eq!(engine.session_baseline(id), None);
     assert_eq!(backend.requests()[0].workspace_baseline, None);
 }
+
+#[tokio::test]
+async fn linked_worktree_records_baseline_and_preflights() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let main = dir.path().join("main");
+    init_repo(&main);
+    let wt = dir.path().join("wt");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+
+    let backend = RecordingBackend::new();
+    let (engine, _data) = engine(backend.clone());
+    let started = engine.start_session(request(&wt)).await.expect("start");
+    let id = started.summary.id;
+    engine
+        .submit_prompt(id, "first".into())
+        .await
+        .expect("first turn");
+    let baseline = engine.session_baseline(id).expect("baseline");
+    assert!(baseline.git);
+    assert_eq!(baseline.branch.as_deref(), Some("feature"));
+    assert!(baseline.head.is_some());
+
+    fs::write(wt.join("dirty.txt"), "x\n").expect("dirty");
+    engine
+        .submit_prompt(id, "second".into())
+        .await
+        .expect("second turn");
+    assert_eq!(engine.session_baseline(id), Some(baseline));
+    assert_eq!(backend.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn detached_head_records_short_head_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_repo(dir.path());
+    let head = String::from_utf8(
+        Command::new("git")
+            .current_dir(dir.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse")
+            .stdout,
+    )
+    .expect("utf8")
+    .trim()
+    .to_string();
+    git(dir.path(), &["checkout", "-q", "--detach"]);
+
+    let backend = RecordingBackend::new();
+    let (engine, _data) = engine(backend.clone());
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let id = started.summary.id;
+    engine
+        .submit_prompt(id, "first".into())
+        .await
+        .expect("first turn");
+    let baseline = engine.session_baseline(id).expect("baseline");
+    assert_eq!(baseline.head.as_deref(), Some(head.as_str()));
+    assert_eq!(baseline.head_ref, None);
+    assert_eq!(baseline.branch.as_deref(), Some(&head[..12]));
+}
+
+#[test]
+fn unborn_branch_records_branch_without_head() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path()).expect("create");
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["checkout", "-q", "-b", "unborn"]);
+
+    let baseline = fcode_core::capture_baseline(dir.path()).expect("baseline");
+    assert!(baseline.git);
+    assert_eq!(baseline.branch.as_deref(), Some("unborn"));
+    assert_eq!(baseline.head, None);
+    assert_eq!(baseline.head_ref.as_deref(), Some("refs/heads/unborn"));
+    fcode_core::check_workspace(dir.path(), &baseline).expect("preflight");
+}
+
+#[tokio::test]
+async fn engine_restart_preserves_baseline_and_remote_marker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_repo(dir.path());
+    let data = tempfile::tempdir().expect("data");
+    let db = data.path().join("fcode.sqlite3");
+
+    let backend = RecordingBackend::new();
+    let engine = SessionEngine::open(&db, backend.clone()).expect("engine");
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let id = started.summary.id;
+    engine
+        .submit_prompt(id, "first".into())
+        .await
+        .expect("first turn");
+    let baseline = engine.session_baseline(id).expect("baseline");
+    drop(engine);
+
+    let reopened = SessionEngine::open(&db, RecordingBackend::new()).expect("reopen");
+    assert_eq!(reopened.session_baseline(id), Some(baseline.clone()));
+    // A second prompt after reopen should use the persisted baseline, not recapture.
+    fs::write(dir.path().join("later.txt"), "later\n").expect("write");
+    reopened
+        .submit_prompt(id, "second".into())
+        .await
+        .expect("second");
+    assert_eq!(reopened.session_baseline(id), Some(baseline));
+    drop(reopened);
+
+    // Remote marker persists too.
+    let backend2 = RecordingBackend::new();
+    let engine2 = SessionEngine::open(&db, backend2.clone()).expect("engine2");
+    let remote = engine2
+        .start_session_remote(StartSessionRequest {
+            cwd: "/nonexistent/remote/workspace".to_string(),
+            model: "mock-alpha/model-fast".to_string(),
+            title: Some("remote".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions::default(),
+        })
+        .await
+        .expect("remote");
+    let remote_id = remote.summary.id;
+    drop(engine2);
+    let reopened2 = SessionEngine::open(&db, backend2.clone()).expect("reopen2");
+    assert_eq!(reopened2.session_baseline(remote_id), None);
+    reopened2
+        .submit_prompt(remote_id, "hello".into())
+        .await
+        .expect("remote after reopen");
+    assert_eq!(backend2.requests().len(), 1);
+    assert_eq!(backend2.requests()[0].workspace_baseline, None);
+}

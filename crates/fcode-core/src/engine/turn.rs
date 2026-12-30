@@ -117,7 +117,7 @@ impl SessionEngine {
             let history = load_history(&store, session_id)?;
             (summary, history)
         };
-        let workspace_baseline = self.preflight_workspace(session_id, &summary.cwd)?;
+        let workspace_baseline = self.preflight_workspace(session_id, &summary.cwd).await?;
         let first_user_turn = history
             .iter()
             .all(|turn| turn.role != crate::backend::ModelRole::User);

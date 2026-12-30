@@ -38,7 +38,7 @@ use crate::backend::{
 use crate::error::CoreError;
 use crate::telemetry;
 use crate::tool::{ApprovalGate, ToolClaim, ToolDispatcher, ToolInvocation};
-use crate::workspace::{WorkspaceBaseline, capture_baseline, check_workspace};
+use crate::workspace::WorkspaceBaseline;
 
 /// Broadcast capacity for journal updates.
 pub const EVENT_BUS_CAPACITY: usize = 512;
@@ -132,6 +132,23 @@ pub struct SessionOptions {
     pub max_turn_cost_usd: Option<f64>,
     /// Optional per-session cumulative estimated USD spend cap.
     pub max_session_cost_usd: Option<f64>,
+}
+
+/// Durable session metadata alongside runtime options in the SQLite store.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SessionOptionsRecord {
+    #[serde(flatten)]
+    options: SessionOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_baseline: Option<WorkspaceBaseline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_workspace: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WorkspaceMarker {
+    remote: bool,
+    baseline: Option<WorkspaceBaseline>,
 }
 
 /// Per-prompt overrides layered on top of [`SessionOptions`].
@@ -609,8 +626,15 @@ impl SessionEngine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             store.session(session_id)?;
+            let mut record = match store.session_options_json(session_id)? {
+                Some(encoded) => {
+                    serde_json::from_str::<SessionOptionsRecord>(&encoded).unwrap_or_default()
+                }
+                None => SessionOptionsRecord::default(),
+            };
+            record.options = options.clone();
             let encoded =
-                serde_json::to_string(&options).map_err(fcode_memory::MemoryError::Json)?;
+                serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?;
             store.set_session_options(session_id, &encoded)?;
         }
         self.inner
@@ -642,8 +666,8 @@ impl SessionEngine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match store.session_options_json(session_id) {
-                Ok(Some(encoded)) => match serde_json::from_str::<SessionOptions>(&encoded) {
-                    Ok(options) => Some(options),
+                Ok(Some(encoded)) => match serde_json::from_str::<SessionOptionsRecord>(&encoded) {
+                    Ok(record) => Some(record.options),
                     Err(error) => {
                         tracing::warn!(
                             %error,
@@ -676,12 +700,7 @@ impl SessionEngine {
     /// Workspace baseline recorded on this session's first local turn, if any.
     #[must_use]
     pub fn session_baseline(&self, session_id: SessionId) -> Option<WorkspaceBaseline> {
-        self.inner
-            .baselines
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&session_id)
-            .cloned()
+        self.cached_baseline(session_id)
     }
 
     /// Record the session baseline once and run the cheap pre-turn workspace
@@ -696,32 +715,152 @@ impl SessionEngine {
     /// Returns [`CoreError::Workspace`] when the workspace directory is missing
     /// or unreadable, or when a `.git` directory recorded in the baseline has
     /// vanished or broken since then.
-    pub fn preflight_workspace(
+    pub async fn preflight_workspace(
         &self,
         session_id: SessionId,
         cwd: &str,
     ) -> Result<Option<WorkspaceBaseline>, CoreError> {
-        let is_remote = self
-            .inner
-            .remote_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&session_id);
-        if is_remote {
+        if self.is_remote_session(session_id) {
             return Ok(None);
         }
-        let mut baselines = self
-            .inner
+        if let Some(baseline) = self.cached_baseline(session_id) {
+            crate::workspace::check_workspace_async(PathBuf::from(cwd), baseline.clone()).await?;
+            return Ok(Some(baseline));
+        }
+        let baseline = crate::workspace::capture_baseline_async(PathBuf::from(cwd)).await?;
+        self.persist_workspace_baseline(session_id, Some(&baseline))?;
+        Ok(Some(baseline))
+    }
+
+    fn is_remote_session(&self, session_id: SessionId) -> bool {
+        {
+            let remote = self
+                .inner
+                .remote_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if remote.contains(&session_id) {
+                return true;
+            }
+        }
+        let marker = self.load_workspace_marker(session_id);
+        if marker.remote {
+            self.inner
+                .remote_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(session_id);
+        }
+        marker.remote
+    }
+
+    fn cached_baseline(&self, session_id: SessionId) -> Option<WorkspaceBaseline> {
+        {
+            let cache = self
+                .inner
+                .baselines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(baseline) = cache.get(&session_id) {
+                return Some(baseline.clone());
+            }
+        }
+        let marker = self.load_workspace_marker(session_id);
+        let baseline = marker.baseline?;
+        self.inner
             .baselines
             .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id, baseline.clone());
+        Some(baseline)
+    }
+
+    fn load_workspace_marker(&self, session_id: SessionId) -> WorkspaceMarker {
+        let store = self
+            .inner
+            .store
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(baseline) = baselines.get(&session_id) {
-            check_workspace(Path::new(cwd), baseline)?;
-            return Ok(Some(baseline.clone()));
+        let raw = match store.session_options_json(session_id) {
+            Ok(Some(encoded)) => encoded,
+            Ok(None) => return WorkspaceMarker::default(),
+            Err(error) => {
+                tracing::warn!(%error, %session_id, "stored session options could not be loaded");
+                return WorkspaceMarker::default();
+            }
+        };
+        match serde_json::from_str::<SessionOptionsRecord>(&raw) {
+            Ok(record) => WorkspaceMarker {
+                remote: record.remote_workspace.unwrap_or(false),
+                baseline: record.workspace_baseline,
+            },
+            Err(error) => {
+                tracing::warn!(%error, %session_id, "stored session options could not be decoded");
+                WorkspaceMarker::default()
+            }
         }
-        let baseline = capture_baseline(Path::new(cwd))?;
-        baselines.insert(session_id, baseline.clone());
-        Ok(Some(baseline))
+    }
+
+    fn persist_workspace_baseline(
+        &self,
+        session_id: SessionId,
+        baseline: Option<&WorkspaceBaseline>,
+    ) -> Result<(), CoreError> {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut record = match store.session_options_json(session_id)? {
+            Some(encoded) => {
+                serde_json::from_str::<SessionOptionsRecord>(&encoded).unwrap_or_default()
+            }
+            None => SessionOptionsRecord::default(),
+        };
+        if baseline.is_some() && record.workspace_baseline.is_some() {
+            // Baseline is recorded once at first turn and must never be overwritten.
+        } else {
+            record.workspace_baseline = baseline.cloned();
+        }
+        let encoded = serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?;
+        store.set_session_options(session_id, &encoded)?;
+        drop(store);
+        if let Some(baseline) = record.workspace_baseline {
+            self.inner
+                .baselines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(session_id, baseline);
+        }
+        Ok(())
+    }
+
+    fn persist_remote_marker(&self, session_id: SessionId) -> Result<(), CoreError> {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut record = match store.session_options_json(session_id)? {
+            Some(encoded) => {
+                serde_json::from_str::<SessionOptionsRecord>(&encoded).unwrap_or_default()
+            }
+            None => SessionOptionsRecord::default(),
+        };
+        record.remote_workspace = Some(true);
+        let encoded = serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?;
+        store.set_session_options(session_id, &encoded)?;
+        Ok(())
     }
 
     /// Create a session and optionally submit its first prompt.
@@ -789,13 +928,6 @@ impl SessionEngine {
         let mut summary = new_summary(title, cwd_text, request.model);
         summary.status = SessionStatus::Idle;
         let session_id = summary.id;
-        if remote {
-            self.inner
-                .remote_sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(session_id);
-        }
         let event = SessionEvent::new(
             session_id,
             1,
@@ -828,6 +960,11 @@ impl SessionEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             store.insert_session_and_event(&summary, &event)?;
             self.publish_event(JournalUpdate { event, summary })?;
+        }
+        if remote {
+            // Persist the marker before the first turn so a restarted daemon
+            // never checks the remote path against the local filesystem.
+            self.persist_remote_marker(session_id)?;
         }
         if request.options != SessionOptions::default() {
             let options = request.options.clone();

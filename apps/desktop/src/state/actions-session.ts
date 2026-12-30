@@ -415,6 +415,26 @@ export async function loadSessionSummary(): Promise<void> {
   const snapshot = await apiGet<Json>(`/api/v1/sessions/${session}`);
   if (state.session !== session || state.selectionEpoch !== epoch) return;
   state.sessionSummary = snapshot.summary ?? snapshot.session?.summary ?? snapshot.session ?? null;
+  const rawBaseline = (snapshot as { workspace_baseline?: unknown }).workspace_baseline;
+  if (rawBaseline && typeof rawBaseline === "object" && "git" in (rawBaseline as Record<string, unknown>)) {
+    const baseline = rawBaseline as Record<string, unknown>;
+    const dirtyFiles = Array.isArray(baseline.dirty_files)
+      ? baseline.dirty_files.map((value) => String(value))
+      : [];
+    state.workspaceBaseline = {
+      git: Boolean(baseline.git),
+      ...(typeof baseline.branch === "string" && baseline.branch
+        ? { branch: baseline.branch }
+        : {}),
+      ...(typeof baseline.head === "string" && baseline.head ? { head: baseline.head } : {}),
+      ...(typeof baseline.head_ref === "string" && baseline.head_ref
+        ? { head_ref: baseline.head_ref }
+        : {}),
+      dirty_files: dirtyFiles,
+    };
+  } else {
+    state.workspaceBaseline = null;
+  }
   const summary = state.sessionSummary;
   if (summary) {
     state.title = summary.title ?? state.title;
@@ -576,6 +596,7 @@ function applyNewDraft(options: NewDraftOptions = {}): void {
   state.session = null;
   persistActiveSession(null);
   state.sessionSummary = null;
+  state.workspaceBaseline = null;
   state.sessionSpend = null;
   state.sessionMcp = null;
   state.sessionStatus = "idle";
@@ -817,6 +838,7 @@ function commitSessionSwitch(
   state.approval = null;
   state.approvalInspect = false;
   state.sessionMcp = null;
+  state.workspaceBaseline = null;
   state.sessionSpend = null;
   pendingUserImages = [];
   pendingUserPromptText = "";

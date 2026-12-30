@@ -1124,10 +1124,15 @@ async fn session_turn_status(
             "status": "completed",
             "outcome": crate::turns::outcome_json(&outcome),
         }),
-        Err(message) => json!({
-            "status": "failed",
-            "error": message,
-        }),
+        Err(error) => {
+            let (status, Json(body)) = api_error(&error);
+            json!({
+                "status": "failed",
+                "code": body.code,
+                "error": body.message,
+                "httpStatus": status.as_u16(),
+            })
+        }
     });
     Ok(Json(json!({
         "sessionId": id,
@@ -1892,6 +1897,70 @@ mod tests {
         assert_eq!(spend["input_tokens"], json!(60_000));
         assert_eq!(spend["output_tokens"], json!(8_000));
         assert_eq!(spend["estimated_cost_usd"], json!(0.3));
+    }
+
+    /// A workspace preflight failure must reach `/prompt` as a structured 400
+    /// (bad local workspace), never as a 502 backend/provider failure.
+    #[tokio::test]
+    async fn prompt_workspace_preflight_failure_returns_400_not_502() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_workspace = tempfile::tempdir().expect("git workspace");
+        let status = std::process::Command::new("git")
+            .current_dir(git_workspace.path())
+            .args(["init", "-q"])
+            .status()
+            .expect("git init");
+        assert!(status.success());
+
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let app = router(Arc::new(DaemonState::new(engine)));
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": git_workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "git preflight",
+            })),
+        )
+        .await;
+        let id = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let first = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{id}/prompt"),
+            Some(json!({ "text": "hello" })),
+        )
+        .await;
+        assert_eq!(first["stop"], json!("completed"));
+        std::fs::remove_dir_all(git_workspace.path().join(".git")).expect("remove .git");
+
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/sessions/{id}/prompt"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({ "text": "second" })).expect("body"),
+            ))
+            .expect("request");
+        let response = app.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("bytes");
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["code"], json!("Workspace"));
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("git directory"))
+        );
     }
 
     #[test]
