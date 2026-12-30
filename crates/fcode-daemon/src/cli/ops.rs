@@ -315,7 +315,7 @@ pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
     }
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     if setup {
-        return runtime.block_on(providers::cmd_provider_connect(Vec::new()));
+        return runtime.block_on(providers::cmd_provider_setup());
     }
     let data = data_dir();
     std::fs::create_dir_all(&data).map_err(|error| error.to_string())?;

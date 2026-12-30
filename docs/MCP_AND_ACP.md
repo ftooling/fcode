@@ -145,8 +145,9 @@ in v1, `capabilities.auth.terminal` in v2), `initialize` advertises a `terminal`
 method with `args: ["--setup"]` and `AUTH_REQUIRED` includes the same method;
 clients that did not opt in receive no authentication method. `fcode acp --setup`
 reuses the interactive provider connect flow (`fcode providers connect`) in a
-terminal, and without a TTY it exits with `fcode providers connect <id>` (or
-`--key-env <ENV>`) commands instead of starting the daemon. ACP v2 also
+terminal, exits with an error when the connection test fails, and without a TTY
+it exits with `fcode providers connect <id>` (or `--key-env <ENV>`) commands
+instead of starting the daemon. ACP v2 also
 implements `auth/login` (rejecting the terminal method with `-32602`) and
 `auth/logout` (ending the connection's authenticated state without deleting
 stored provider configuration).

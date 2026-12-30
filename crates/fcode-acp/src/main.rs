@@ -102,15 +102,81 @@ fn fcode_program() -> std::path::PathBuf {
 }
 
 fn run_fcode(args: &[&str], context: &str, install_hint: &str) -> std::process::ExitCode {
-    match std::process::Command::new(fcode_program())
-        .args(args)
-        .status()
-    {
-        Ok(status) if status.success() => std::process::ExitCode::SUCCESS,
+    let mut command = std::process::Command::new(fcode_program());
+    command.args(args);
+    run_command(command, context, install_hint)
+}
+
+#[cfg(unix)]
+fn run_command(
+    mut command: std::process::Command,
+    context: &str,
+    install_hint: &str,
+) -> std::process::ExitCode {
+    use std::os::unix::process::CommandExt;
+    // Replace this process so the delegated server keeps the launcher's pid,
+    // stdio handles, signal delivery, and exit status without an orphan.
+    let error = command.exec();
+    eprintln!("fcode-acp: cannot run `{context}` ({error}); {install_hint}");
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(windows)]
+fn run_command(
+    mut command: std::process::Command,
+    context: &str,
+    install_hint: &str,
+) -> std::process::ExitCode {
+    let job = match fcode_winjob::JobObject::create() {
+        Ok(job) => job,
+        Err(error) => {
+            eprintln!(
+                "fcode-acp: cannot create job object for `{context}` ({error}); {install_hint}"
+            );
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let mut child = match job.spawn_suspended(&mut command) {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("fcode-acp: cannot run `{context}` ({error}); {install_hint}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match child.wait() {
         Ok(status) => {
-            eprintln!("fcode-acp: {context} failed with {status}");
+            // Dropping the kill-on-close job also ends descendants the server
+            // may have left behind once this launcher returns.
+            drop(job);
+            match status.code() {
+                Some(code) => std::process::exit(code),
+                None => {
+                    eprintln!("fcode-acp: `{context}` ended without an exit code");
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("fcode-acp: `{context}` wait failed ({error}); {install_hint}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn run_command(
+    mut command: std::process::Command,
+    context: &str,
+    install_hint: &str,
+) -> std::process::ExitCode {
+    match command.status() {
+        Ok(status) => match status.code() {
+            Some(code) => std::process::ExitCode::from(u8::try_from(code).unwrap_or(1)),
+            None => {
+                eprintln!("fcode-acp: `{context}` ended without an exit code");
+                std::process::ExitCode::FAILURE
+            }
+        },
         Err(error) => {
             eprintln!("fcode-acp: cannot run `{context}` ({error}); {install_hint}");
             std::process::ExitCode::FAILURE

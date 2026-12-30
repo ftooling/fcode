@@ -74,13 +74,27 @@ impl Server {
         }
     }
 
-    async fn shutdown(mut self) {
+    async fn shutdown(mut self) -> Vec<Value> {
         drop(self.stdin);
+        let mut drained = Vec::new();
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(10), self.lines.next_line())
+                .await
+                .expect("stdout drain timeout")
+                .expect("read stdout");
+            let Some(line) = line else {
+                break;
+            };
+            let value: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|error| panic!("bad JSON {line}: {error}"));
+            drained.push(value);
+        }
         let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
             .await
             .expect("server exits")
             .expect("wait");
         assert!(status.success(), "server exit status: {status}");
+        drained
     }
 }
 
@@ -341,8 +355,8 @@ async fn invalid_workspace_and_unconfigured_executor_fail_closed() {
     let mut notifications = Vec::new();
     let error = server.response(4, &mut notifications).await;
     assert_auth_required(&error);
+    notifications.extend(server.shutdown().await);
     assert!(notifications.is_empty(), "no fake answer may be streamed");
-    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -461,11 +475,11 @@ async fn v2_unconfigured_executor_rejects_before_inserting_user_message() {
     let mut notifications = Vec::new();
     let error = server.response(3, &mut notifications).await;
     assert_auth_required(&error);
+    notifications.extend(server.shutdown().await);
     assert!(
         notifications.is_empty(),
         "a pre-insertion rejection must not emit running, user_message, or idle updates: {notifications:?}"
     );
-    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -612,6 +626,7 @@ async fn v2_auth_login_rejects_terminal_method_and_logout_is_idempotent() {
     let mut notifications = Vec::new();
     let error = server.response(8, &mut notifications).await;
     assert_auth_required(&error);
+    notifications.extend(server.shutdown().await);
     assert!(
         notifications.is_empty(),
         "post-logout rejection must not insert a user message: {notifications:?}"
@@ -625,5 +640,4 @@ async fn v2_auth_login_rejects_terminal_method_and_logout_is_idempotent() {
         std::fs::read_to_string(&secrets).expect("secrets.env"),
         "TEST_PROVIDER_API_KEY=keep-me\n"
     );
-    server.shutdown().await;
 }
