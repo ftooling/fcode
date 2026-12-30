@@ -95,3 +95,68 @@ export function createStartupRestoreGate(
     run,
   };
 }
+
+export interface StartupSelectionDeps {
+  /** Selection epoch recorded when the window started. */
+  startupEpoch: number;
+  selectionEpoch: () => number;
+  hasTrayRequest: () => boolean;
+  routeWorkspace: string | null;
+  currentWorkspace: () => string;
+  openWorkspace: (path: string) => Promise<void>;
+  startupCandidates: () => string[];
+  hasSession: (sessionId: string) => boolean;
+  currentSession: () => string | null;
+  switchSession: (sessionId: string) => Promise<void>;
+  newDraft: () => void;
+}
+
+export interface StartupSelection {
+  /** Apply the routed workspace unless the user or tray selected something since startup. */
+  restoreWorkspace: () => Promise<void>;
+  /** Apply the startup session or draft unless the user or tray selected something since startup. */
+  applyStartupSession: () => Promise<void>;
+}
+
+export function createStartupSelection(deps: StartupSelectionDeps): StartupSelection {
+  const superseded = () =>
+    deps.selectionEpoch() !== deps.startupEpoch || deps.hasTrayRequest();
+  return {
+    async restoreWorkspace() {
+      const route = deps.routeWorkspace?.trim() ?? "";
+      if (!route || route === deps.currentWorkspace() || superseded()) return;
+      await deps.openWorkspace(route);
+    },
+    async applyStartupSession() {
+      if (superseded()) return;
+      const linked = deps.startupCandidates().find((candidate) => deps.hasSession(candidate));
+      if (linked && linked !== deps.currentSession()) {
+        await deps.switchSession(linked);
+      } else if (!linked) {
+        deps.newDraft();
+      }
+    },
+  };
+}
+
+export interface DaemonReconnectDeps {
+  startupGate: { run: () => Promise<boolean> };
+  traySessions: { drain: () => Promise<boolean> };
+  invalidate: () => void;
+}
+
+export function withDaemonReconnect<T extends object>(
+  hooks: T,
+  deps: DaemonReconnectDeps,
+): T & { onDaemonConnectionChanged: (online: boolean) => void } {
+  return {
+    ...hooks,
+    onDaemonConnectionChanged: (online: boolean) => {
+      deps.invalidate();
+      if (online) {
+        void deps.startupGate.run();
+        void deps.traySessions.drain();
+      }
+    },
+  };
+}

@@ -60,7 +60,7 @@ import { initTerminal, toggleTerminal } from "./components/terminal";
 import { getLocale, setLocale, t } from "./i18n";
 import { displayWorkspacePath, sessionDisplayTitle, workspaceName } from "./lib/format";
 import { runSessionPollTick } from "./lib/tray-activity";
-import { createStartupRestoreGate } from "./lib/startup-restore";
+import { createStartupRestoreGate, createStartupSelection, withDaemonReconnect } from "./lib/startup-restore";
 import { createTraySessionCoordinator } from "./lib/tray-session";
 import {
   POPOVER_BODY_STYLE,
@@ -360,6 +360,7 @@ async function boot(): Promise<void> {
     });
   });
 
+  const startupEpoch = state.selectionEpoch;
   let workspaceRestored = false;
   const traySessions = createTraySessionCoordinator({
     isDaemonOnline: () => state.daemonOnline,
@@ -475,6 +476,33 @@ async function boot(): Promise<void> {
   (window as unknown as { __fcodeShowShellView?: (v: ShellView) => void }).__fcodeShowShellView = showShellView;
   (window as unknown as { __fcodeRenderShellView?: () => void }).__fcodeRenderShellView = () => renderShellView((state.activeView as ShellView) || "chat");
 
+  const startupSelection = createStartupSelection({
+    startupEpoch,
+    selectionEpoch: () => state.selectionEpoch,
+    hasTrayRequest: () => traySessions.hasRequest(),
+    routeWorkspace: windowRoute.cwd ? String(windowRoute.cwd) : null,
+    currentWorkspace: () => state.cwd,
+    openWorkspace: (path) => openWorkspace(path, { preserveSelectionEpoch: true }),
+    startupCandidates: () => {
+      let storedActiveSession = "";
+      try {
+        storedActiveSession = localStorage.getItem("fcode-active-session") ?? "";
+      } catch {
+        storedActiveSession = "";
+      }
+      return [
+        windowRoute.session_id,
+        new URLSearchParams(location.search).get("session"),
+        restoreState.active_session_id,
+        storedActiveSession,
+      ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "");
+    },
+    hasSession: (sessionId) => state.sessions.some((row) => row.id === sessionId),
+    currentSession: () => state.session,
+    switchSession: (sessionId) => switchSession(sessionId),
+    newDraft: () => newDraft(),
+  });
+
   const startupGate = createStartupRestoreGate({
     checkDaemon: async () => {
       await daemonHealth();
@@ -509,37 +537,13 @@ async function boot(): Promise<void> {
           },
         });
       }
-      if (windowRoute.cwd && String(windowRoute.cwd) !== state.cwd) {
-        await openWorkspace(String(windowRoute.cwd));
-      }
+      await startupSelection.restoreWorkspace();
       workspaceRestored = true;
     },
     onReady: async () => {
-      let storedActiveSession = "";
-      try {
-        storedActiveSession = localStorage.getItem("fcode-active-session") ?? "";
-      } catch {
-        storedActiveSession = "";
-      }
       await pendingTraySession;
       await traySessions.drain();
-      const epochBeforeStartupSelection = state.selectionEpoch;
-      const startupCandidates = [
-        windowRoute.session_id,
-        new URLSearchParams(location.search).get("session"),
-        restoreState.active_session_id,
-        storedActiveSession,
-      ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "");
-      if (!traySessions.hasRequest() && state.selectionEpoch === epochBeforeStartupSelection) {
-        const linked = startupCandidates.find((candidate) =>
-          state.sessions.some((row) => row.id === candidate),
-        );
-        if (linked && linked !== state.session) {
-          await switchSession(linked);
-        } else if (!linked) {
-          newDraft();
-        }
-      }
+      await startupSelection.applyStartupSession();
       // Initial main-view render.
       renderShellView("chat");
       await loadMemory();
@@ -580,7 +584,7 @@ async function boot(): Promise<void> {
     },
   });
 
-  registerActionHooks({
+  registerActionHooks(withDaemonReconnect({
     renderChat,
     renderSidePanel,
     renderInspector: () => renderInspectorView(startSwarm),
@@ -601,14 +605,11 @@ async function boot(): Promise<void> {
     closeModal,
     openRenameSession: () => openRenameSessionDialog(),
     showShellView,
-    onDaemonConnectionChanged: (online) => {
-      invalidateActiveRepoConfirmations();
-      if (online) {
-        void startupGate.run();
-        void traySessions.drain();
-      }
-    },
-  });
+  }, {
+    startupGate,
+    traySessions,
+    invalidate: invalidateActiveRepoConfirmations,
+  }));
   setStreamingRenderCallback(renderChat);
 
   registerPaletteActions(() => [

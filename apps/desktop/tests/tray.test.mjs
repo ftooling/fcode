@@ -506,20 +506,9 @@ test("startup applies the pending tray session once, ahead of the restored sessi
   );
   assert.ok(mainTs.includes("await pendingTraySession;"));
   assert.ok(mainTs.includes("await traySessions.drain();"));
-  assert.match(
-    mainTs,
-    /const startupCandidates = \[[\s\S]*?windowRoute\.session_id,[\s\S]*?storedActiveSession,\s*\]/,
-  );
-  assert.match(
-    mainTs,
-    /const linked = startupCandidates\.find\(\(candidate\) =>\s*state\.sessions\.some\(\(row\) => row\.id === candidate\),?\s*\)/,
-  );
+  assert.ok(mainTs.includes("createStartupSelection"));
+  assert.match(mainTs, /startupCandidates: \(\) =>/);
   assert.match(mockDaemonTs, /if \(command === "tray_take_pending_session"\) return null;/);
-  assert.match(mainTs, /const epochBeforeStartupSelection = state\.selectionEpoch;/);
-  assert.match(
-    mainTs,
-    /if \(!traySessions\.hasRequest\(\) && state\.selectionEpoch === epochBeforeStartupSelection\)[\s\S]{0,420}?if \(linked && linked !== state\.session\) \{\s*await switchSession\(linked\);/,
-  );
   assert.match(
     mainTs,
     /listen<string>\("tray-open-session",[\s\S]{0,260}?traySessions\.request\(sessionId\)/,
@@ -783,6 +772,42 @@ test("a newer tray request is not stranded when the superseded attempt fails", a
   assert.deepEqual(acks, ["ses-a", "ses-b"]);
 });
 
+test("a user selection while restoration is pending supersedes a queued tray pick", async () => {
+  const { createTraySessionCoordinator: create } = loadTsModule("src/lib/tray-session.ts");
+  let restored = false;
+  let current = "ses-old";
+  let epoch = 0;
+  const switches = [];
+  const acks = [];
+  const coordinator = create({
+    isDaemonOnline: () => true,
+    isWorkspaceRestored: () => restored,
+    currentSession: () => current,
+    selectionEpoch: () => epoch,
+    switchSession: async (id) => {
+      switches.push(id);
+      epoch += 1;
+      current = id;
+    },
+    ack: async (id) => {
+      acks.push(id);
+    },
+  });
+
+  assert.equal(await coordinator.request("ses-picked"), false);
+  assert.equal(coordinator.hasPending(), true);
+
+  // The user selects another session before restoration finishes.
+  current = "ses-user";
+  epoch += 1;
+  restored = true;
+  assert.equal(await coordinator.drain(), false);
+  assert.equal(current, "ses-user");
+  assert.deepEqual(switches, []);
+  assert.deepEqual(acks, ["ses-picked"]);
+  assert.equal(coordinator.hasPending(), false);
+});
+
 test("tray requests wait for startup workspace restoration on the immediate path", async () => {
   const { createTraySessionCoordinator: create } = loadTsModule("src/lib/tray-session.ts");
   let online = true;
@@ -812,8 +837,6 @@ test("tray requests wait for startup workspace restoration on the immediate path
   assert.deepEqual(switches, []);
   assert.deepEqual(acks, []);
 
-  // Startup restoration may itself reset the selection epoch.
-  epoch += 1;
   assert.equal(await coordinator.drain(), false);
   assert.deepEqual(switches, []);
   assert.deepEqual(acks, []);
@@ -828,11 +851,11 @@ test("tray requests wait for startup workspace restoration on the immediate path
 test("startup gates tray coordinator until workspace restoration completes", () => {
   assert.match(mainTs, /isWorkspaceRestored: \(\) => workspaceRestored/);
   assert.match(mainTs, /selectionEpoch: \(\) => state\.selectionEpoch/);
-  const restoredAt = mainTs.indexOf("workspaceRestored = true;");
+  const restoreAt = mainTs.indexOf("await startupSelection.restoreWorkspace();");
+  const restoredAt = mainTs.indexOf("workspaceRestored = true;", restoreAt);
   const drainAt = mainTs.indexOf("await traySessions.drain();");
-  const openWorkspaceAt = mainTs.indexOf("await openWorkspace(String(windowRoute.cwd));");
-  assert.ok(openWorkspaceAt >= 0);
-  assert.ok(restoredAt > openWorkspaceAt);
+  assert.ok(restoreAt >= 0);
+  assert.ok(restoredAt > restoreAt);
   assert.ok(drainAt > restoredAt);
 });
 
@@ -940,11 +963,161 @@ test("startup restoration releases tray picks after a final failure", async () =
   assert.deepEqual(ready, [true]);
 });
 
-test("desktop boot retries startup restoration on reconnect and ends the block", () => {
+test("a late restoration keeps the session chosen from the tray or by the user", async () => {
+  const { createStartupSelection } = loadTsModule("src/lib/startup-restore.ts");
+  const { createTraySessionCoordinator } = loadTsModule("src/lib/tray-session.ts");
+  let restored = false;
+  let online = true;
+  let current = null;
+  let epoch = 0;
+  let cwd = "/workspace/original";
+  const opened = [];
+  const switches = [];
+  const acks = [];
+  let drafts = 0;
+  const coordinator = createTraySessionCoordinator({
+    isDaemonOnline: () => online,
+    isWorkspaceRestored: () => restored,
+    currentSession: () => current,
+    selectionEpoch: () => epoch,
+    switchSession: async (id) => {
+      switches.push(id);
+      epoch += 1;
+      current = id;
+      cwd = "/workspace/picked";
+    },
+    ack: async (id) => {
+      acks.push(id);
+    },
+  });
+  const selection = createStartupSelection({
+    startupEpoch: epoch,
+    selectionEpoch: () => epoch,
+    hasTrayRequest: () => coordinator.hasRequest(),
+    routeWorkspace: "/workspace/routed",
+    currentWorkspace: () => cwd,
+    openWorkspace: async (path) => {
+      opened.push(path);
+      cwd = path;
+      drafts += 1;
+    },
+    startupCandidates: () => ["ses-routed"],
+    hasSession: () => true,
+    currentSession: () => current,
+    switchSession: async (id) => {
+      switches.push(id);
+      epoch += 1;
+      current = id;
+    },
+    newDraft: () => {
+      drafts += 1;
+      epoch += 1;
+      current = null;
+    },
+  });
+
+  await coordinator.request("ses-picked");
+  await selection.restoreWorkspace();
+  assert.deepEqual(opened, []);
+  assert.equal(drafts, 0);
+  restored = true;
+  assert.equal(await coordinator.drain(), true);
+  await selection.applyStartupSession();
+  assert.equal(current, "ses-picked");
+  assert.deepEqual(switches, ["ses-picked"]);
+  assert.deepEqual(acks, ["ses-picked"]);
+  assert.deepEqual(opened, []);
+  assert.equal(drafts, 0);
+
+  // A user selection made while a reconnect restoration is in flight also wins.
+  current = "ses-user";
+  epoch += 1;
+  cwd = "/workspace/user";
+  const retrySelection = createStartupSelection({
+    startupEpoch: 0,
+    selectionEpoch: () => epoch,
+    hasTrayRequest: () => coordinator.hasRequest(),
+    routeWorkspace: "/workspace/routed",
+    currentWorkspace: () => cwd,
+    openWorkspace: async (path) => {
+      opened.push(path);
+    },
+    startupCandidates: () => ["ses-routed"],
+    hasSession: () => true,
+    currentSession: () => current,
+    switchSession: async (id) => {
+      switches.push(id);
+    },
+    newDraft: () => {
+      drafts += 1;
+    },
+  });
+  await retrySelection.restoreWorkspace();
+  await retrySelection.applyStartupSession();
+  assert.equal(current, "ses-user");
+  assert.deepEqual(opened, []);
+  assert.equal(drafts, 0);
+  assert.deepEqual(switches, ["ses-picked"]);
+});
+
+test("desktop boot retries startup restoration on reconnect and ends the block", async () => {
+  const { createStartupRestoreGate, withDaemonReconnect } = loadTsModule("src/lib/startup-restore.ts");
   assert.ok(mainTs.includes("createStartupRestoreGate"));
-  assert.match(mainTs, /onDaemonConnectionChanged:[\s\S]*?void startupGate\.run\(\)/);
+  assert.ok(mainTs.includes("withDaemonReconnect"));
   assert.match(mainTs, /if \(final\) workspaceRestored = true;/);
   assert.match(mainTs, /onFailure:[\s\S]*?workspaceRestored = true;/);
+
+  let daemonUp = false;
+  let restoreCalls = 0;
+  let drainCalls = 0;
+  let invalidated = 0;
+  let restored;
+  const restoreFinished = new Promise((resolve) => {
+    restored = resolve;
+  });
+  const gate = createStartupRestoreGate({
+    checkDaemon: async () => {
+      if (!daemonUp) throw new Error("daemon offline");
+    },
+    restore: async () => {
+      restoreCalls += 1;
+      restored();
+    },
+    onOffline: () => {},
+    onFailure: () => {},
+    onReady: () => {},
+  });
+  assert.equal(await gate.run(), false);
+
+  let registered;
+  const register = (hooks) => {
+    registered = hooks;
+  };
+  register(withDaemonReconnect({}, {
+    startupGate: gate,
+    traySessions: {
+      drain: async () => {
+        drainCalls += 1;
+        return false;
+      },
+    },
+    invalidate: () => {
+      invalidated += 1;
+    },
+  }));
+  assert.equal(typeof registered.onDaemonConnectionChanged, "function");
+  registered.onDaemonConnectionChanged(false);
+  assert.equal(invalidated, 1);
+  assert.equal(restoreCalls, 0);
+  assert.equal(drainCalls, 0);
+
+  daemonUp = true;
+  registered.onDaemonConnectionChanged(true);
+  await restoreFinished;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(restoreCalls, 1);
+  assert.equal(gate.isRestored(), true);
+  assert.equal(drainCalls, 1);
 });
 
 test("deciding an approval disables every sibling control before the POST and restores on failure", () => {

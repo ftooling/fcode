@@ -64,7 +64,6 @@ export function createTraySessionCoordinator(
 ): TraySessionCoordinator {
   let pending: string | null = null;
   let pendingEpoch = 0;
-  let workspaceReady = false;
   let requested = false;
   let revision = 0;
   let draining: Promise<boolean> | null = null;
@@ -82,13 +81,6 @@ export function createTraySessionCoordinator(
   const run = async (): Promise<boolean> => {
     let applied = false;
     if (!deps.isWorkspaceRestored()) return applied;
-    if (!workspaceReady) {
-      // Startup workspace restoration may itself select a draft or session;
-      // it must not look like newer user navigation for a tray pick that was
-      // queued before restoration finished.
-      workspaceReady = true;
-      pendingEpoch = deps.selectionEpoch();
-    }
     while (pending && deps.isDaemonOnline()) {
       if (deps.selectionEpoch() !== pendingEpoch) {
         // A newer explicit selection superseded this tray request.
