@@ -16,6 +16,7 @@ import {
 } from "./image-attachments";
 import { isTauri } from "../api/client";
 import { t } from "../i18n";
+import { promptHistory, pushPromptHistory } from "../lib/composer-history";
 import { escapeHtml } from "../lib/format";
 import {
   fuzzyMatchFiles,
@@ -34,7 +35,6 @@ let slashFloat: FloatingController | null = null;
 let mentionFloat: FloatingController | null = null;
 let queuePreviewFloat: FloatingController | null = null;
 
-const promptHistory: string[] = [];
 let historyIndex = -1;
 let historyDraft = "";
 
@@ -230,10 +230,7 @@ export function bindComposerEvents({ onCyclePermission }: ComposerBindings): voi
   const submit = () => {
     const text = prompt.value;
     const clean = text.trim();
-    if (clean) {
-      promptHistory.push(clean);
-      if (promptHistory.length > 100) promptHistory.shift();
-    }
+    if (clean) pushPromptHistory(clean);
     historyIndex = -1;
     historyDraft = "";
     resetInput();
