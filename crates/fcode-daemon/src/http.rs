@@ -334,6 +334,10 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/sessions/{id}/handoff", post(handoff_session))
         .route("/api/v1/sessions/{id}/undo", post(undo))
         .route("/api/v1/sessions/{id}/checkpoints", get(checkpoints))
+        .route(
+            "/api/v1/sessions/{id}/workspace-baseline",
+            get(workspace_baseline),
+        )
         .route("/api/v1/sessions/{id}/mcp", get(session_mcp))
         .route(
             "/api/v1/sessions/{id}/permission",
@@ -476,6 +480,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         branch_session,
         undo,
         checkpoints,
+        workspace_baseline,
         session_mcp,
         permission,
         set_permission
@@ -991,7 +996,27 @@ async fn snapshot_session(
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
     let snapshot = state.engine.snapshot(id).map_err(|e| api_error(&e))?;
-    Ok(Json(json!(snapshot)))
+    let baseline = state.engine.session_baseline(id);
+    Ok(Json(json!({
+        "summary": snapshot.summary,
+        "events": snapshot.events,
+        "workspace_baseline": baseline,
+    })))
+}
+
+#[utoipa::path(get, path = "/api/v1/sessions/{id}/workspace-baseline", responses((status = 200, description = "Session workspace baseline")))]
+async fn workspace_baseline(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    state
+        .engine
+        .snapshot(id)
+        .map_err(|error| api_error(&error))?;
+    Ok(Json(
+        json!({ "baseline": state.engine.session_baseline(id) }),
+    ))
 }
 
 #[utoipa::path(delete, path = "/api/v1/sessions/{id}", responses((status = 200, description = "Deleted")))]
@@ -1520,7 +1545,10 @@ async fn checkpoints(
             }),
         )
     })?;
-    Ok(Json(json!({ "turns": store.turns(id) })))
+    Ok(Json(json!({
+        "turns": store.turns(id),
+        "workspace_baseline": state.engine.session_baseline(id),
+    })))
 }
 
 #[utoipa::path(get, path = "/api/v1/sessions/{id}/permission", responses((status = 200, description = "Permission mode")))]

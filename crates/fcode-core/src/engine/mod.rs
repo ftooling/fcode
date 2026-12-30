@@ -38,6 +38,7 @@ use crate::backend::{
 use crate::error::CoreError;
 use crate::telemetry;
 use crate::tool::{ApprovalGate, ToolClaim, ToolDispatcher, ToolInvocation};
+use crate::workspace::{WorkspaceBaseline, capture_baseline, check_workspace};
 
 /// Broadcast capacity for journal updates.
 pub const EVENT_BUS_CAPACITY: usize = 512;
@@ -331,6 +332,10 @@ struct Inner {
     approvals: Option<Arc<dyn ApprovalGate>>,
     active: Mutex<HashMap<SessionId, ActiveTurn>>,
     session_options: Mutex<HashMap<SessionId, SessionOptions>>,
+    /// Workspace baseline captured on the first local turn of each session.
+    baselines: Mutex<HashMap<SessionId, WorkspaceBaseline>>,
+    /// Sessions whose cwd lives on a remote host and has no local directory.
+    remote_sessions: Mutex<std::collections::BTreeSet<SessionId>>,
     max_steps: AtomicUsize,
     bus: broadcast::Sender<EngineNotification>,
     /// Serializes terminal session transitions so `SessionEnded` stays last.
@@ -542,6 +547,8 @@ impl SessionEngine {
                 approvals,
                 active: Mutex::new(HashMap::new()),
                 session_options: Mutex::new(HashMap::new()),
+                baselines: Mutex::new(HashMap::new()),
+                remote_sessions: Mutex::new(std::collections::BTreeSet::new()),
                 max_steps: AtomicUsize::new(initial_max_agent_steps()),
                 bus,
                 transition: Mutex::new(()),
@@ -666,6 +673,57 @@ impl SessionEngine {
         options
     }
 
+    /// Workspace baseline recorded on this session's first local turn, if any.
+    #[must_use]
+    pub fn session_baseline(&self, session_id: SessionId) -> Option<WorkspaceBaseline> {
+        self.inner
+            .baselines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session_id)
+            .cloned()
+    }
+
+    /// Record the session baseline once and run the cheap pre-turn workspace
+    /// check on `cwd`.
+    ///
+    /// Remote sessions have no directory on the daemon host and return `Ok(None)`.
+    /// Plain non-git workspaces record `git: false` and only verify that the
+    /// directory still exists and is readable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Workspace`] when the workspace directory is missing
+    /// or unreadable, or when a `.git` directory recorded in the baseline has
+    /// vanished or broken since then.
+    pub fn preflight_workspace(
+        &self,
+        session_id: SessionId,
+        cwd: &str,
+    ) -> Result<Option<WorkspaceBaseline>, CoreError> {
+        let is_remote = self
+            .inner
+            .remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&session_id);
+        if is_remote {
+            return Ok(None);
+        }
+        let mut baselines = self
+            .inner
+            .baselines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(baseline) = baselines.get(&session_id) {
+            check_workspace(Path::new(cwd), baseline)?;
+            return Ok(Some(baseline.clone()));
+        }
+        let baseline = capture_baseline(Path::new(cwd))?;
+        baselines.insert(session_id, baseline.clone());
+        Ok(Some(baseline))
+    }
+
     /// Create a session and optionally submit its first prompt.
     ///
     /// # Errors
@@ -679,7 +737,7 @@ impl SessionEngine {
             return Err(CoreError::InvalidRequest("model must not be empty".into()));
         }
         let cwd = canonical_workspace(&request.cwd)?;
-        self.start_session_resolved(request, cwd.display().to_string())
+        self.start_session_resolved(request, cwd.display().to_string(), false)
             .await
     }
 
@@ -711,13 +769,14 @@ impl SessionEngine {
                 "remote cwd must be an absolute POSIX path or remote URI".into(),
             ));
         }
-        self.start_session_resolved(request, cwd).await
+        self.start_session_resolved(request, cwd, true).await
     }
 
     async fn start_session_resolved(
         &self,
         request: StartSessionRequest,
         cwd_text: String,
+        remote: bool,
     ) -> Result<StartedSession, CoreError> {
         // Never seed a session title with the workspace folder name. The first
         // user prompt replaces the placeholder immediately and a background
@@ -730,6 +789,13 @@ impl SessionEngine {
         let mut summary = new_summary(title, cwd_text, request.model);
         summary.status = SessionStatus::Idle;
         let session_id = summary.id;
+        if remote {
+            self.inner
+                .remote_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(session_id);
+        }
         let event = SessionEvent::new(
             session_id,
             1,
@@ -1361,6 +1427,16 @@ impl SessionEngine {
         drop(store);
         self.inner
             .session_options
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session_id);
+        self.inner
+            .baselines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session_id);
+        self.inner
+            .remote_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&session_id);

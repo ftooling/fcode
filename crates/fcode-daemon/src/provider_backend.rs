@@ -1115,6 +1115,10 @@ impl ProviderBackend {
             "{AGENT_SYSTEM_PROMPT}\n\nWorkspace: {}",
             request.cwd.display()
         );
+        if let Some(baseline) = &request.workspace_baseline {
+            system.push_str("\n\n");
+            system.push_str(&baseline.prompt_context());
+        }
         if let Some(append) = request
             .system_prompt_append
             .as_deref()
@@ -2014,6 +2018,7 @@ mod tests {
             tool_context: Vec::new(),
             system_prompt_append: None,
             max_tokens: None,
+            workspace_baseline: None,
         }
     }
 
@@ -2263,6 +2268,40 @@ mod tests {
         assert_eq!(second["max_tokens"], json!(1024));
         let third: Value = serde_json::from_slice(&requests[2].body).expect("body");
         assert_eq!(third["max_tokens"], json!(65_536));
+    }
+
+    #[tokio::test]
+    async fn workspace_baseline_reaches_the_system_prompt() {
+        let transport = MockTransport::new(vec![chat_response(json!({
+            "role": "assistant",
+            "content": "ok"
+        }))]);
+        let backend = ProviderBackend::new(Arc::new(transport.clone()))
+            .with_custom_provider(
+                "mock-provider",
+                "http://127.0.0.1:9/v1",
+                "FCODE_TEST_API_KEY",
+                vec!["gemini-4-neon".to_string()],
+                Vec::new(),
+            )
+            .expect("custom provider")
+            .with_key("FCODE_TEST_API_KEY", "test-key");
+        let mut test_request = request("mock-provider/gemini-4-neon", "hi");
+        test_request.workspace_baseline = Some(fcode_core::WorkspaceBaseline {
+            git: true,
+            branch: Some("feat/workspace-preflight-176".to_string()),
+            head: Some("abcdef0123456789abcdef0123456789abcdef01".to_string()),
+            head_ref: Some("refs/heads/feat/workspace-preflight-176".to_string()),
+            dirty_files: vec!["src/main.rs".to_string()],
+        });
+        backend.step(test_request).await.expect("step");
+        let requests = transport.requests.lock().expect("requests");
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("body");
+        let system = body["messages"][0]["content"].as_str().expect("system");
+        assert!(system.contains("Workspace baseline: git"));
+        assert!(system.contains("feat/workspace-preflight-176"));
+        assert!(system.contains("abcdef0123456789"));
+        assert!(system.contains("initial dirty files: `src/main.rs`"));
     }
 
     #[test]

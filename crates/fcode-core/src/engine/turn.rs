@@ -117,6 +117,7 @@ impl SessionEngine {
             let history = load_history(&store, session_id)?;
             (summary, history)
         };
+        let workspace_baseline = self.preflight_workspace(session_id, &summary.cwd)?;
         let first_user_turn = history
             .iter()
             .all(|turn| turn.role != crate::backend::ModelRole::User);
@@ -289,6 +290,7 @@ impl SessionEngine {
             tool_context: Vec::new(),
             system_prompt_append: session_options.system_prompt_append.clone(),
             max_tokens: max_tokens.or(session_options.max_tokens),
+            workspace_baseline,
         };
         let span = telemetry::model_span(&request_base, capture);
         let step_limit = max_steps

@@ -74,6 +74,7 @@ fn request() -> ModelRequest {
         tool_context: Vec::new(),
         system_prompt_append: None,
         max_tokens: None,
+        workspace_baseline: None,
     }
 }
 
