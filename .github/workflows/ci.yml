@@ -214,14 +214,10 @@ jobs:
 
       - name: Install Tauri system packages (Linux)
         if: matrix.os == 'ubuntu-24.04'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libxdo-dev \
-            libssl-dev
+        timeout-minutes: 10
+        uses: ./.github/actions/install-linux-packages # zizmor: ignore[self-repository] actionlint 1.7.12 does not parse $/ self-repository syntax
+        with:
+          package-set: tauri
 
       - name: Format desktop Rust crate
         if: matrix.os == 'ubuntu-24.04'
@@ -373,11 +369,14 @@ jobs:
       - name: Verify benchmark claims
         run: bash scripts/check-bench-claims.sh
 
+      - name: Install brand asset packages
+        timeout-minutes: 10
+        uses: ./.github/actions/install-linux-packages # zizmor: ignore[self-repository] actionlint 1.7.12 does not parse $/ self-repository syntax
+        with:
+          package-set: brand-assets
+
       - name: Verify brand assets and RGBA corners
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends imagemagick librsvg2-bin
-          bash scripts/check-brand-assets.sh
+        run: bash scripts/check-brand-assets.sh
 
   workflow-hardening:
     name: Workflow hardening

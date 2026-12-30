@@ -14,17 +14,27 @@ The coding agent that lives on your computer. Open source, written in Rust. Use 
 
 ## Install
 
-macOS / Linux:
+**Linux and macOS**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
 ```
 
-Windows:
+**Windows (PowerShell)**
 
 ```powershell
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 ```
+
+**Or use a package manager**
+
+```bash
+npm install -g @ftooling/fcode      # Linux and macOS (x64, arm64), Windows (x64)
+brew install ftooling/tap/fcode     # macOS, Linux
+scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode   # Windows
+```
+
+Try it without installing: `npx @ftooling/fcode`.
 
 ## Start in the terminal. Finish on the desktop.
 

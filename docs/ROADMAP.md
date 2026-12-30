@@ -45,7 +45,7 @@ Milestone: [v1.2.0](https://github.com/ftooling/fcode/milestone/2)
 - Ask to widen file access when the OS sandbox denies a command ([#61](https://github.com/ftooling/fcode/issues/61)).
 - Repair common problems with `fcode doctor --fix` ([#122](https://github.com/ftooling/fcode/issues/122)).
 - `.deb` and AppImage packages for Linux ([#123](https://github.com/ftooling/fcode/issues/123)).
-- Publish Homebrew tap, Scoop bucket, WinGet submission, and AUR package ([#66](https://github.com/ftooling/fcode/issues/66)).
+- Publish WinGet submission and AUR package ([#66](https://github.com/ftooling/fcode/issues/66)).
 - crates.io OIDC Trusted Publishing, MCP Registry `server.json`, and Zed ACP check ([#67](https://github.com/ftooling/fcode/issues/67)).
 
 ---

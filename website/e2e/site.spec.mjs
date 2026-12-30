@@ -443,6 +443,33 @@ test("hero copy announces the recorded command after switching install tabs", as
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
+test("hero install offers npm, brew, scoop and the npx try command in EN and TR", async ({ page }) => {
+  const tracker = trackPage(page);
+  const expected = {
+    unix: "curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash",
+    windows: "irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex",
+    npm: "npm install -g @ftooling/fcode",
+    brew: "brew install ftooling/tap/fcode",
+    scoop: "scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode",
+  };
+  await page.goto(BASE, { waitUntil: "networkidle" });
+  for (const [id, command] of Object.entries(expected)) {
+    const tab = page.locator(`[data-install-os="${id}"]`);
+    await expect(tab, `EN install tab ${id}`).toBeVisible();
+    await tab.click();
+    await expect(page.locator(".hero-install-row .hero-install-cmd"), `EN install command ${id}`).toContainText(command);
+  }
+  await expect(page.locator("[data-hero-try]")).toContainText("Try it");
+  await expect(page.locator("[data-hero-try] .hero-install-try-cmd")).toContainText("npx @ftooling/fcode");
+  await page.goto(`${BASE}tr/`, { waitUntil: "networkidle" });
+  await expect(page.locator("[data-install-os='npm']")).toHaveText("npm");
+  await expect(page.locator("[data-hero-try]")).toContainText("Dene");
+  await expect(page.locator("[data-hero-try] .hero-install-try-cmd")).toContainText("npx @ftooling/fcode");
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
+});
+
 test("hero media sits right of copy on desktop, below install on phones, and honors reduced motion", async ({ page, request }) => {
   const tracker = trackPage(page);
   const serverHtml = await (await request.get(BASE)).text();

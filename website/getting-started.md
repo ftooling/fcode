@@ -26,6 +26,30 @@ change.
 | Linux desktop build | WebKitGTK 4.1 and GTK 3 development packages |
 | Optional tools | `cargo-nextest`, `cargo-deny`, `cargo-xwin`, `just`, `lefthook` |
 
+## Install
+
+**Linux and macOS**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
+```
+
+**Or use a package manager**
+
+```bash
+npm install -g @ftooling/fcode      # Linux and macOS (x64, arm64), Windows (x64)
+brew install ftooling/tap/fcode     # macOS, Linux
+scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode   # Windows
+```
+
+Try it without installing: `npx @ftooling/fcode`.
+
 ## Install from source
 
 ```bash
@@ -60,11 +84,7 @@ That installs the `fcode-cli` package's binaries: both `fcode` and `fcode-daemon
 `fcode-mcp` next to it (the release build above does exactly that).
 
 ::: tip Release-channel installs
-Prebuilt archives for Linux and macOS, and a Windows installer, plus
-`SHA256SUMS.txt`, are published on the
-[GitHub releases page](https://github.com/ftooling/fcode/releases), and the
-PowerShell and curl channels are documented on the
-[home page](./).
+Prebuilt archives, the Windows installer, and `SHA256SUMS.txt` are published on the [latest release](https://github.com/ftooling/fcode/releases/latest).
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
