@@ -27,6 +27,7 @@ export interface TrayEvent {
 export const POPOVER_BODY_STYLE =
   "margin:0;background:#111113;color:#f4f4f5;overflow-y:auto;overflow-x:hidden;";
 export const POPOVER_RECENT_EVENT_LIMIT = 200;
+export const POPOVER_EVENT_PAGE_SIZE = 500;
 const POPOVER_SESSION_LIMIT = 5;
 
 const STATUS_PRIORITY: Record<PopoverSessionStatus, number> = {
@@ -115,6 +116,7 @@ function applyApprovalEvent(
 
 export interface TraySessionSummary {
   last_seq?: number;
+  status?: string;
 }
 
 /** Snapshot envelope as served by the daemon and tolerated by the desktop store. */
@@ -124,18 +126,34 @@ export interface TraySnapshot {
   events?: TrayEvent[];
 }
 
+/** Mirror of `loadSessionSummary`'s envelope resolution in the desktop store. */
+function snapshotSummary(snapshot: TraySnapshot | null | undefined): TraySessionSummary | null {
+  if (!snapshot) return null;
+  return snapshot.summary ?? snapshot.session?.summary ?? snapshot.session ?? null;
+}
+
+function awaitingApprovalStatus(raw: unknown): boolean {
+  return String(raw ?? "").trim().toLowerCase() === "awaiting_approval";
+}
+
 /**
- * Replay approval events from the latest bounded event window so a pending
- * request near the tail is found or cleared without walking the whole journal.
+ * Replay approval events from the latest bounded event window. When the
+ * session is waiting on approval but the request fell outside that window,
+ * replay the journal from the first event so the older request is found.
  */
 export async function loadPendingApproval(options: {
   snapshot?: TraySnapshot | null;
   initialEvents?: TrayEvent[];
   events?: TrayEvent[];
+  sessionStatus?: string | null;
+  awaitingApproval?: boolean;
+  lastSeq?: number;
   fetchRecent?: (limit: number) => Promise<TrayEvent[]>;
+  fetchPage?: (afterSeq: number, limit: number) => Promise<TrayEvent[]>;
   fallbackSummary: string;
 }): Promise<PendingApproval | null> {
-  const { snapshot = null, fetchRecent, fallbackSummary } = options;
+  const { snapshot = null, fetchRecent, fetchPage, fallbackSummary } = options;
+  const summary = snapshotSummary(snapshot);
   let pending: PendingApproval | null = null;
   const apply = (events: TrayEvent[]) => {
     for (const event of events) {
@@ -149,6 +167,27 @@ export async function loadPendingApproval(options: {
   apply(initialEvents);
   if (fetchRecent) {
     apply(await fetchRecent(POPOVER_RECENT_EVENT_LIMIT));
+  }
+  if (pending) return pending;
+  const status = options.awaitingApproval !== undefined
+    ? (options.awaitingApproval ? "awaiting_approval" : "")
+    : options.sessionStatus ?? summary?.status;
+  if (!awaitingApprovalStatus(status) || !fetchPage) return pending;
+  const targetSeq = Number(options.lastSeq ?? summary?.last_seq ?? Number.NaN);
+  pending = null;
+  let cursor = 0;
+  for (;;) {
+    const page = await fetchPage(cursor, POPOVER_EVENT_PAGE_SIZE);
+    if (!page.length) break;
+    const before = cursor;
+    for (const event of page) {
+      pending = applyApprovalEvent(pending, event, fallbackSummary);
+      const seq = Number(event.seq ?? 0);
+      if (Number.isFinite(seq) && seq > cursor) cursor = seq;
+    }
+    if (cursor <= before) break;
+    if (Number.isFinite(targetSeq) && targetSeq > 0 && cursor >= targetSeq) break;
+    if (page.length < POPOVER_EVENT_PAGE_SIZE) break;
   }
   return pending;
 }
