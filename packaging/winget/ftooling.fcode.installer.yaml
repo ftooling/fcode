@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.31.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 PackageIdentifier: ftooling.fcode
 PackageVersion: 1.0.10
 InstallerType: nullsoft
@@ -22,4 +22,4 @@ Installers:
     InstallerSha256: 3622e77fbaff0542d5e0381d466b5b743494608339e3c7d593298d77820619fb
     ProductCode: fcode
 ManifestType: installer
-ManifestVersion: 1.31.0
+ManifestVersion: 1.28.0

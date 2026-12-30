@@ -8,7 +8,7 @@
 <h1 align="center">fcode</h1>
 
 <p align="center">
-  <a href="https://github.com/ftooling/fcode/releases/tag/v1.0.7"><img alt="Release v1.0.7" src="https://img.shields.io/badge/release-v1.0.7-e5484d.svg" /></a>
+  <a href="https://github.com/ftooling/fcode/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ftooling/fcode?style=flat&label=release&color=e5484d" /></a>
   <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7dd3a8.svg" /></a>
 </p>
 
@@ -23,34 +23,17 @@ fcode is an open source, local-first coding agent written in Rust. Use it in the
 
 ## Install
 
-**Linux and macOS**
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
-```
-
-**Windows (PowerShell)**
-
-```powershell
-irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
-```
-
-**Homebrew (macOS and Linux)**
-
-```bash
-brew install ftooling/tap/fcode
-```
-
-**Scoop (Windows)**
-
-```powershell
-scoop bucket add ftooling https://github.com/ftooling/scoop-bucket
-scoop install fcode
-```
+| System | Command |
+|---|---|
+| Linux, macOS | `curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh \| bash` |
+| Windows | `irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 \| iex` |
+| macOS, Linux (Homebrew) | `brew install ftooling/tap/fcode` |
+| Windows (Scoop) | `scoop bucket add fcode https://github.com/ftooling/scoop-bucket` then `scoop install fcode` |
+| Linux x64/arm64, macOS x64/arm64, Windows x64 (npm) | `npm install -g @ftooling/fcode` or `npx @ftooling/fcode` |
 
 **Desktop installer**
 
-Windows Desktop installer (`fcode_1.0.7_x64-setup.exe`, bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp` with `SHA256SUMS.txt`) is published under [Releases](https://github.com/ftooling/fcode/releases/tag/v1.0.7).
+Windows Desktop installer (bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp`) is published with `SHA256SUMS.txt` on the [latest release](https://github.com/ftooling/fcode/releases/latest).
 
 **From source**
 
@@ -58,7 +41,7 @@ Windows Desktop installer (`fcode_1.0.7_x64-setup.exe`, bundling Desktop + `fcod
 cargo install --git https://github.com/ftooling/fcode.git fcode-cli
 ```
 
-Package-manager packaging (WinGet, AUR, crates.io) is tracked in [#66](https://github.com/ftooling/fcode/issues/66) and [#67](https://github.com/ftooling/fcode/issues/67).
+More package channels are tracked in [#66](https://github.com/ftooling/fcode/issues/66) and [#67](https://github.com/ftooling/fcode/issues/67).
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 

@@ -3,12 +3,17 @@
 # Copyright (C) 2026 Furkan Köykıran
 #
 # Update Homebrew/Scoop/WinGet/AUR packaging metadata from a release
-# SHA256SUMS.txt file. Usage: scripts/update-packaging-hashes.sh path/to/SHA256SUMS.txt
+# SHA256SUMS.txt file. Usage: scripts/update-packaging-hashes.sh path/to/SHA256SUMS.txt [YYYY-MM-DD]
 
 set -euo pipefail
 
 sums="${1:-}"
-[[ -n "$sums" && -f "$sums" ]] || { echo "usage: $0 SHA256SUMS.txt" >&2; exit 2; }
+[[ -n "$sums" && -f "$sums" ]] || { echo "usage: $0 SHA256SUMS.txt [YYYY-MM-DD]" >&2; exit 2; }
+release_date="${2:-$(date -u +%Y-%m-%d)}"
+if [[ ! "$release_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+  echo "release date must be YYYY-MM-DD: $release_date" >&2
+  exit 2
+fi
 
 lookup() {
   local asset="$1"
@@ -32,13 +37,13 @@ for name in linux_x64 linux_arm win_x64 mac_arm mac_x64 installer; do
   fi
 done
 
-python3 - "$version" "$linux_x64" "$linux_arm" "$win_x64" "$mac_arm" "$mac_x64" "$installer" <<'PY'
+python3 - "$version" "$linux_x64" "$linux_arm" "$win_x64" "$mac_arm" "$mac_x64" "$installer" "$release_date" <<'PY'
 import json
 import pathlib
 import re
 import sys
 
-version, linux_x64, linux_arm, win_x64, mac_arm, mac_x64, installer = sys.argv[1:8]
+version, linux_x64, linux_arm, win_x64, mac_arm, mac_x64, installer, release_date = sys.argv[1:9]
 for digest in (linux_x64, linux_arm, win_x64, mac_arm, mac_x64, installer):
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise SystemExit(f"malformed checksum: {digest}")
@@ -113,6 +118,7 @@ text = re.sub(
     text,
 )
 text = re.sub(r"^(\s*InstallerSha256: ).*$", rf"\g<1>{installer}", text, flags=re.M)
+text = re.sub(r"^ReleaseDate: .*$", f'ReleaseDate: "{release_date}"', text, flags=re.M)
 installer_path.write_text(text)
 
 locale_path = winget_dir / "ftooling.fcode.locale.en-US.yaml"

@@ -8,6 +8,7 @@ pkgbase = fcode-bin
 	license = AGPL-3.0-or-later
 	depends = glibc
 	depends = gcc-libs
+	depends = git
 	provides = fcode
 	conflicts = fcode
 	options = !strip

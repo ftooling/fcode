@@ -14,6 +14,16 @@ of that daemon.
 | Linux desktop build | WebKitGTK 4.1 and GTK 3 development packages |
 | Optional tools | `cargo-nextest`, `cargo-deny`, `cargo-xwin`, `just`, `lefthook` |
 
+## Install
+
+| System | Command |
+|---|---|
+| Linux, macOS | `curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh \| bash` |
+| Windows | `irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 \| iex` |
+| macOS, Linux (Homebrew) | `brew install ftooling/tap/fcode` |
+| Windows (Scoop) | `scoop bucket add fcode https://github.com/ftooling/scoop-bucket` then `scoop install fcode` |
+| Linux x64/arm64, macOS x64/arm64, Windows x64 (npm) | `npm install -g @ftooling/fcode` or `npx @ftooling/fcode` |
+
 ## Install from source
 
 ```bash
@@ -49,9 +59,9 @@ That installs the `fcode-cli` package's two binaries: `fcode` and
 that.
 
 ::: tip Release-channel installs
-Prebuilt binaries, `SHA256SUMS.txt`, and `fcode_1.0.6_x64-setup.exe` ship on
-[ftooling/fcode Releases](https://github.com/ftooling/fcode/releases) and verify
-checksums automatically during `install.sh` / `install.ps1` execution.
+Prebuilt binaries, `SHA256SUMS.txt`, and the Windows installer ship on the
+[latest release](https://github.com/ftooling/fcode/releases/latest). The one-line
+installers verify checksums automatically during `install.sh` / `install.ps1`.
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
