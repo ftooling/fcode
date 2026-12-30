@@ -16,11 +16,18 @@ import {
 } from "../components/session-info";
 import { t } from "../i18n";
 import { displayWorkspacePath, modelWithEffort, workspaceName, type Json } from "../lib/format";
+import { createSelectionEpochGuard } from "../lib/startup-restore";
 import { openRemoteBrowserModal } from "../ui/remote-browser";
 import { dismissWorkspace, rememberWorkspace, state } from "./store";
 import { el, hooks, syncWindowTitle } from "./actions-context";
 import { refreshCatalog } from "./actions-settings";
-import { newDraft, refreshSessionMcp, switchSession, syncSelectedRepoToDaemon } from "./actions-session";
+import {
+  newDraft,
+  refreshSessionMcp,
+  switchSession,
+  syncSelectedRepoToDaemon,
+  type NewDraftOptions,
+} from "./actions-session";
 import {
   parseWorkspaceEnvironment,
   remoteWorkspacePath,
@@ -37,8 +44,15 @@ type UiStateAlias = {
   enabled: boolean;
 };
 
-export async function openWorkspace(path: string): Promise<void> {
+export async function openWorkspace(path: string, options: NewDraftOptions = {}): Promise<void> {
+  const selectionGuard =
+    options.selectionGuard ??
+    (options.preserveSelectionEpoch
+      ? createSelectionEpochGuard(state.selectionEpoch, () => state.selectionEpoch)
+      : null);
+  const unchanged = () => !selectionGuard || selectionGuard.unchanged();
   try {
+    if (!unchanged()) return;
     let parsed = parseWorkspaceEnvironment(path);
     const activeRemote = activeRemoteEnvironment();
     if (!parsed.isRemote && path.startsWith("/") && activeRemote) {
@@ -50,6 +64,7 @@ export async function openWorkspace(path: string): Promise<void> {
     // Opening a project always syncs the active environment to the project's
     // own environment (local, WSL distro, or SSH host).
     await syncActiveEnvironmentId(envId, { toastError: false });
+    if (!unchanged()) return;
 
     let resolvedPath = parsed.rawPath;
     let branchHint = "main";
@@ -67,6 +82,7 @@ export async function openWorkspace(path: string): Promise<void> {
     const info = isSsh
       ? { cwd: resolvedPath, branch: branchHint }
       : await selectWorkspace(resolvedPath);
+    if (!unchanged()) return;
     state.cwd = String(info.cwd ?? resolvedPath);
     state.branch = String(info.branch ?? branchHint);
     el("#branch")!.textContent = state.branch;
@@ -79,9 +95,11 @@ export async function openWorkspace(path: string): Promise<void> {
     const menu = el("#workspace-menu");
     if (menu) menu.hidden = true;
     syncWindowTitle();
-    newDraft();
+    newDraft(selectionGuard ? { ...options, selectionGuard } : options);
     await refreshCatalog();
+    if (!unchanged()) return;
     await loadWorkspaceFiles();
+    if (!unchanged()) return;
     if (!isSsh) {
       await fetchWorkspaceRepos(state.cwd);
     }

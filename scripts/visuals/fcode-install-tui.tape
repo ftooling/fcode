@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
-# VHS demo 1: fcode v1.0.8 CLI + doctor + Ratatui TUI quick tour
+# VHS demo 1: fcode CLI + Ratatui TUI quick tour
+# Run from scripts/visuals: vhs fcode-install-tui.tape
 
-Output "fcode-install-tui.gif"
+Output "../../website/public/demo/fcode-install-tui.gif"
 Set Shell "bash"
 Set FontSize 14
 Set Width 1120

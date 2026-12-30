@@ -64,7 +64,7 @@ fn read_line(prompt: &str) -> Result<String, String> {
     Ok(line.trim().to_string())
 }
 
-fn stdin_is_interactive() -> bool {
+pub(super) fn stdin_is_interactive() -> bool {
     use std::io::IsTerminal as _;
     std::io::stdin().is_terminal()
 }
@@ -260,11 +260,19 @@ async fn cmd_provider_local(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-async fn cmd_provider_connect(args: Vec<String>) -> Result<(), String> {
-    connect_provider_with_api(args, None).await
+pub(super) async fn cmd_provider_connect(args: Vec<String>) -> Result<(), String> {
+    connect_provider_with_api(args, None, false).await
 }
 
-async fn connect_provider_with_api(mut args: Vec<String>, api: Option<Api>) -> Result<(), String> {
+pub(super) async fn cmd_provider_setup() -> Result<(), String> {
+    connect_provider_with_api(Vec::new(), None, true).await
+}
+
+async fn connect_provider_with_api(
+    mut args: Vec<String>,
+    api: Option<Api>,
+    fail_on_test_failure: bool,
+) -> Result<(), String> {
     let json_out = args.iter().any(|arg| arg == "--json");
     let mut id = None;
     let mut key = None;
@@ -422,18 +430,19 @@ async fn connect_provider_with_api(mut args: Vec<String>, api: Option<Api>) -> R
         body["chat_models"] = json!(models);
     }
     let res = api.post("/api/v1/providers/connect", body).await?;
+    let ok = res["test"]["ok"].as_bool().unwrap_or(false);
+    let skipped = res["test"]["skipped"].as_bool().unwrap_or(false);
     if json_out {
         println!(
             "{}",
             serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
         );
     } else {
-        let ok = res["test"]["ok"].as_bool().unwrap_or(false);
         println!(
             "{} {} connected · test {}",
             if ok { "✓" } else { "!" },
             id,
-            if res["test"]["skipped"].as_bool().unwrap_or(false) {
+            if skipped {
                 "skipped".to_string()
             } else if ok {
                 format!(
@@ -448,6 +457,12 @@ async fn connect_provider_with_api(mut args: Vec<String>, api: Option<Api>) -> R
                 )
             }
         );
+    }
+    if fail_on_test_failure && !skipped && !ok {
+        return Err(format!(
+            "provider `{id}` connection test failed: {}",
+            res["test"]["error"].as_str().unwrap_or("unknown error")
+        ));
     }
     Ok(())
 }
@@ -568,8 +583,60 @@ mod tests {
         }
     }
 
+    async fn failing_handler(
+        State(seen): State<Arc<Mutex<Vec<String>>>>,
+        uri: axum::http::Uri,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        seen.lock()
+            .expect("seen")
+            .push(format!("{} {}", uri.path(), body));
+        match uri.path() {
+            "/api/v1/providers/connect" => Json(json!({
+                "ok": true,
+                "provider": {"id": "mock-local"},
+                "test": {
+                    "ok": false,
+                    "skipped": false,
+                    "models_count": 0,
+                    "latency_ms": 2,
+                    "error": "connection refused"
+                },
+                "models": ["m1"]
+            })),
+            _ => Json(json!({"ok": true})),
+        }
+    }
+
     async fn health() -> Json<Value> {
         Json(json!({"status": "ok"}))
+    }
+
+    async fn failing_connect_router(
+        seen: Arc<Mutex<Vec<String>>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new()
+            .route("/healthz", get(health))
+            .route(
+                "/api/v1/providers/catalog",
+                get(|| async {
+                    Json(json!({"ok": true, "providers": [
+                        {"id": "mock-local", "name": "Mock Local", "tier": "local", "wire": "openai_chat", "supported": true, "local": true, "models": ["m1"]}
+                    ]}))
+                }),
+            )
+            .route("/api/v1/providers/local/probe", post(failing_handler))
+            .route("/api/v1/providers/connect", post(failing_handler))
+            .with_state(seen);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        (base, server)
     }
 
     #[tokio::test]
@@ -606,6 +673,7 @@ mod tests {
                 "--json".to_string(),
             ],
             Some(api),
+            false,
         )
         .await
         .expect("connect");
@@ -622,5 +690,38 @@ mod tests {
         assert!(connect_call.contains("\"id\":\"mock-local\""));
         assert!(connect_call.contains("\"api_key\":\"sk-test\""));
         assert!(connect_call.contains("\"base_url\":\"http://127.0.0.1:4321/v1\""));
+    }
+
+    #[tokio::test]
+    async fn acp_setup_fails_when_the_connection_test_fails() {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (base, server) = failing_connect_router(Arc::clone(&seen)).await;
+        let api = Api::with_base(base.clone()).expect("api");
+        let args = vec![
+            "mock-local".to_string(),
+            "--key".to_string(),
+            "sk-test".to_string(),
+            "--base-url".to_string(),
+            "http://127.0.0.1:4321/v1".to_string(),
+        ];
+        let setup_error = connect_provider_with_api(args.clone(), Some(api), true)
+            .await
+            .expect_err("setup must fail when the connection test fails");
+        assert!(
+            setup_error.contains("connection test failed"),
+            "unexpected error: {setup_error}"
+        );
+        assert!(
+            setup_error.contains("connection refused"),
+            "unexpected error: {setup_error}"
+        );
+
+        // `fcode providers connect` keeps its documented behavior and returns
+        // success after saving even when the connection test fails.
+        let api = Api::with_base(base).expect("api");
+        connect_provider_with_api(args, Some(api), false)
+            .await
+            .expect("providers connect keeps saving on test failure");
+        server.abort();
     }
 }

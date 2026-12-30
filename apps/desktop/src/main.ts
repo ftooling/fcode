@@ -11,6 +11,7 @@ import {
   apiGet,
   apiPost,
   daemonHealth,
+  describeError,
   fetchWorkspaceInfo,
   getRestoreState,
   getWindowContext,
@@ -59,6 +60,13 @@ import { initTerminal, toggleTerminal } from "./components/terminal";
 import { getLocale, setLocale, t } from "./i18n";
 import { displayWorkspacePath, sessionDisplayTitle, workspaceName } from "./lib/format";
 import { runSessionPollTick } from "./lib/tray-activity";
+import {
+  createSelectionEpochGuard,
+  createStartupRestoreGate,
+  createStartupSelection,
+  withDaemonReconnect,
+} from "./lib/startup-restore";
+import { createTraySessionCoordinator } from "./lib/tray-session";
 import {
   POPOVER_BODY_STYLE,
   buildPopoverSessions,
@@ -143,13 +151,23 @@ function popoverButton(label: string, primary: boolean): HTMLButtonElement {
   return button;
 }
 
-async function fetchPendingApproval(sessionId: string): Promise<PendingApproval | null> {
+async function fetchPendingApproval(
+  sessionId: string,
+  awaitingApproval: boolean,
+): Promise<PendingApproval | null> {
   try {
     return await loadPendingApproval({
+      awaitingApproval,
       fallbackSummary: t("approval.toolCallFallback"),
       fetchRecent: async () => {
         const page = await apiGet<{ events?: TrayEvent[] }>(
           `/api/v1/sessions/${encodeURIComponent(sessionId)}/events?tail=true&limit=${POPOVER_RECENT_EVENT_LIMIT}`,
+        );
+        return page.events ?? [];
+      },
+      fetchPage: async (afterSeq, limit) => {
+        const page = await apiGet<{ events?: TrayEvent[] }>(
+          `/api/v1/sessions/${encodeURIComponent(sessionId)}/events?after_seq=${afterSeq}&limit=${limit}`,
         );
         return page.events ?? [];
       },
@@ -213,9 +231,13 @@ async function bootPopover(): Promise<void> {
   const renderApproval = async (
     container: HTMLElement,
     sessionId: string,
+    awaitingApproval: boolean,
     refresh: () => Promise<void>,
   ) => {
-    const pending = filterResolvedApproval(await fetchPendingApproval(sessionId), resolvedApprovals);
+    const pending = filterResolvedApproval(
+      await fetchPendingApproval(sessionId, awaitingApproval),
+      resolvedApprovals,
+    );
     if (!pending) return;
     container.textContent = "";
     const label = document.createElement("div");
@@ -283,7 +305,7 @@ async function bootPopover(): Promise<void> {
       if (session.status === "awaiting") {
         const approvalSlot = document.createElement("div");
         card.appendChild(approvalSlot);
-        void renderApproval(approvalSlot, session.id, refresh);
+        void renderApproval(approvalSlot, session.id, session.status === "awaiting", refresh);
       }
       list.appendChild(card);
     }
@@ -346,6 +368,8 @@ async function waitForDaemonHealth(): Promise<void> {
 }
 
 async function boot(): Promise<void> {
+  const startupEpoch = state.selectionEpoch;
+  const startupGuard = createSelectionEpochGuard(startupEpoch, () => state.selectionEpoch);
   state.daemonConnecting = true;
   window.addEventListener("error", (event) => {
     surfaceReportableError({
@@ -362,6 +386,32 @@ async function boot(): Promise<void> {
       context: "unhandled-rejection",
     });
   });
+
+  let workspaceRestored = false;
+  const traySessions = createTraySessionCoordinator({
+    isDaemonOnline: () => state.daemonOnline,
+    isWorkspaceRestored: () => workspaceRestored,
+    currentSession: () => state.session,
+    selectionEpoch: () => state.selectionEpoch,
+    switchSession: (sessionId) => switchSession(sessionId),
+    ack: async (sessionId) => {
+      await commands.trayAckPendingSession(sessionId);
+    },
+    reportError: (error) => {
+      toast(describeError(error).message);
+    },
+  });
+  void listen<string>("tray-open-session", (event) => {
+    const sessionId = String(event.payload ?? "").trim();
+    if (sessionId) void traySessions.request(sessionId);
+  }).catch(() => {});
+  const pendingTraySession = commands
+    .trayTakePendingSession()
+    .then(async (pending) => {
+      const sessionId = String(pending ?? "").trim();
+      if (sessionId) await traySessions.request(sessionId);
+    })
+    .catch(() => {});
 
   const restoreState = await getRestoreState().catch(() => ({} as Record<string, unknown>));
   const windowRoute = await getWindowContext().catch(() => ({} as { cwd?: string | null; session_id?: string | null }));
@@ -452,7 +502,120 @@ async function boot(): Promise<void> {
   (window as unknown as { __fcodeShowShellView?: (v: ShellView) => void }).__fcodeShowShellView = showShellView;
   (window as unknown as { __fcodeRenderShellView?: () => void }).__fcodeRenderShellView = () => renderShellView((state.activeView as ShellView) || "chat");
 
-  registerActionHooks({
+  const startupSelection = createStartupSelection({
+    startupEpoch,
+    selectionEpoch: () => state.selectionEpoch,
+    selectionGuard: startupGuard,
+    hasTrayRequest: () => traySessions.hasRequest(),
+    routeWorkspace: windowRoute.cwd ? String(windowRoute.cwd) : null,
+    currentWorkspace: () => state.cwd,
+    openWorkspace: (path) =>
+      openWorkspace(path, { preserveSelectionEpoch: true, selectionGuard: startupGuard }),
+    startupCandidates: () => {
+      let storedActiveSession = "";
+      try {
+        storedActiveSession = localStorage.getItem("fcode-active-session") ?? "";
+      } catch {
+        storedActiveSession = "";
+      }
+      return [
+        windowRoute.session_id,
+        new URLSearchParams(location.search).get("session"),
+        restoreState.active_session_id,
+        storedActiveSession,
+      ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "");
+    },
+    hasSession: (sessionId) => state.sessions.some((row) => row.id === sessionId),
+    currentSession: () => state.session,
+    switchSession: (sessionId) => switchSession(sessionId),
+    newDraft: () => newDraft({ selectionGuard: startupGuard }),
+  });
+
+  const startupGate = createStartupRestoreGate({
+    checkDaemon: async () => {
+      await waitForDaemonHealth();
+    },
+    restore: async () => {
+      state.daemonConnecting = false;
+      state.daemonOnline = true;
+      await syncSettingsFromDaemon();
+      await refreshCatalog();
+      await refreshSchedules();
+      await refreshMcp();
+      await loadExtensions();
+      await loadWorkspaceFiles();
+      syncWindowTitle();
+      if (state.cwd) await fetchWorkspaceRepos(state.cwd);
+      await fetchEnvironments();
+      await syncEnvironmentForWorkspace(state.cwd);
+      void fetchUpdateStatus(false);
+      const scenario = new URLSearchParams(location.search).get("scenario");
+      const onboardingDone = localStorage.getItem("fcode-onboarding-done") === "1";
+      if (scenario === "onboarding" || (!state.onboardingCompleted && !onboardingDone && !scenario)) {
+        renderOnboardingModal({
+          onThemeChange: (id) => {
+            state.theme = id;
+            applyTheme();
+          },
+          onOpenImporter: () => openImporterModal((msg) => toast(msg)),
+          onConnectProvider: () => {
+            void loadProviderCatalog().then(() => openWizardDialog());
+          },
+          onComplete: () => {
+            renderChat();
+          },
+        });
+      }
+      await startupSelection.restoreWorkspace();
+      workspaceRestored = true;
+    },
+    onReady: async () => {
+      await pendingTraySession;
+      await traySessions.drain();
+      await startupSelection.applyStartupSession();
+      // Initial main-view render.
+      renderShellView("chat");
+      await loadMemory();
+      renderSidePanel();
+      renderInspectorView(startSwarm);
+      const acknowledged = () => {
+        void acknowledgeUpdateLaunch();
+      };
+      if (whatsNewQuery === "force") {
+        openWhatsNew({
+          version: state.version,
+          remoteNotes: state.updateStatus?.notes ?? undefined,
+          onDismiss: acknowledged,
+        });
+      } else if (whatsNewQuery) {
+        maybeOpenWhatsNewAfterUpgrade(whatsNewQuery, acknowledged);
+      } else if (justUpdatedFrom) {
+        maybeOpenWhatsNewAfterUpgrade(justUpdatedFrom, acknowledged);
+      }
+    },
+    onOffline: (error, final) => {
+      if (final) workspaceRestored = true;
+      state.daemonConnecting = false;
+      state.daemonOnline = false;
+      $("#daemon-dot").classList.remove("ready");
+      $("#environment").textContent = t("sidebar.daemonOffline");
+      renderChat();
+      renderSidePanel();
+      toast(`daemon offline: ${String(error)}`);
+    },
+    onFailure: (error) => {
+      workspaceRestored = true;
+      state.daemonConnecting = false;
+      state.daemonOnline = false;
+      $("#daemon-dot").classList.remove("ready");
+      $("#environment").textContent = t("sidebar.daemonOffline");
+      renderChat();
+      renderSidePanel();
+      toast(`workspace restore failed: ${String(error)}`);
+    },
+  });
+
+  registerActionHooks(withDaemonReconnect({
     renderChat,
     renderSidePanel,
     renderInspector: () => renderInspectorView(startSwarm),
@@ -473,8 +636,11 @@ async function boot(): Promise<void> {
     closeModal,
     openRenameSession: () => openRenameSessionDialog(),
     showShellView,
-    onDaemonConnectionChanged: () => invalidateActiveRepoConfirmations(),
-  });
+  }, {
+    startupGate,
+    traySessions,
+    invalidate: invalidateActiveRepoConfirmations,
+  }));
   setStreamingRenderCallback(renderChat);
 
   registerPaletteActions(() => [
@@ -564,20 +730,6 @@ async function boot(): Promise<void> {
   applyTheme();
   applyLocaleToChrome();
   void commands.traySetLocale(getLocale()).catch(() => {});
-  void listen<string>("tray-open-session", (event) => {
-    const sessionId = String(event.payload ?? "").trim();
-    if (sessionId) {
-      void commands.trayAckPendingSession(sessionId).catch(() => {});
-      void switchSession(sessionId);
-    }
-  }).catch(() => {});
-  let startupPendingSession: string | null = null;
-  const pendingTraySession = commands
-    .trayTakePendingSession()
-    .then((pending) => {
-      startupPendingSession = String(pending ?? "").trim() || null;
-    })
-    .catch(() => {});
   installWebViewContextMenuLockdown();
   bindImagePreviewClicks();
   bindEvents(showShellView);
@@ -622,6 +774,7 @@ async function boot(): Promise<void> {
   // Keep background pollers active even if the daemon is offline at initial launch,
   // but skip non-essential UI churn while the window is hidden/minimized to tray.
   setInterval(() => {
+    if (state.daemonOnline && traySessions.hasPending()) void traySessions.drain();
     runSessionPollTick({
       hidden: document.hidden,
       pending: Boolean(state.pending),
@@ -655,94 +808,7 @@ async function boot(): Promise<void> {
     }
   }, 1200);
 
-  try {
-    await waitForDaemonHealth();
-    state.daemonConnecting = false;
-    state.daemonOnline = true;
-    await syncSettingsFromDaemon();
-    await refreshCatalog();
-    await refreshSchedules();
-    await refreshMcp();
-    await loadExtensions();
-    await loadWorkspaceFiles();
-    syncWindowTitle();
-    if (state.cwd) await fetchWorkspaceRepos(state.cwd);
-    await fetchEnvironments();
-    await syncEnvironmentForWorkspace(state.cwd);
-    void fetchUpdateStatus(false);
-    const scenario = new URLSearchParams(location.search).get("scenario");
-    const onboardingDone = localStorage.getItem("fcode-onboarding-done") === "1";
-    if (scenario === "onboarding" || (!state.onboardingCompleted && !onboardingDone && !scenario)) {
-      renderOnboardingModal({
-        onThemeChange: (id) => {
-          state.theme = id;
-          applyTheme();
-        },
-        onOpenImporter: () => openImporterModal((msg) => toast(msg)),
-        onConnectProvider: () => {
-          void loadProviderCatalog().then(() => openWizardDialog());
-        },
-        onComplete: () => {
-          renderChat();
-        },
-      });
-    }
-    if (windowRoute.cwd && String(windowRoute.cwd) !== state.cwd) {
-      await openWorkspace(String(windowRoute.cwd));
-    }
-    let storedActiveSession = "";
-    try {
-      storedActiveSession = localStorage.getItem("fcode-active-session") ?? "";
-    } catch {
-      storedActiveSession = "";
-    }
-    await pendingTraySession;
-    const epochBeforeStartupSelection = state.selectionEpoch;
-    const startupCandidates = [
-      startupPendingSession,
-      windowRoute.session_id,
-      new URLSearchParams(location.search).get("session"),
-      restoreState.active_session_id,
-      storedActiveSession,
-    ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "");
-    if (state.selectionEpoch === epochBeforeStartupSelection) {
-      const linked = startupCandidates.find((candidate) =>
-        state.sessions.some((row) => row.id === candidate),
-      );
-      if (linked && linked !== state.session) {
-        await switchSession(linked);
-      } else if (!linked) {
-        newDraft();
-      }
-    }
-    // Initial main-view render.
-    renderShellView("chat");
-    await loadMemory();
-    renderSidePanel();
-    renderInspectorView(startSwarm);
-    const acknowledged = () => {
-      void acknowledgeUpdateLaunch();
-    };
-    if (whatsNewQuery === "force") {
-      openWhatsNew({
-        version: state.version,
-        remoteNotes: state.updateStatus?.notes ?? undefined,
-        onDismiss: acknowledged,
-      });
-    } else if (whatsNewQuery) {
-      maybeOpenWhatsNewAfterUpgrade(whatsNewQuery, acknowledged);
-    } else if (justUpdatedFrom) {
-      maybeOpenWhatsNewAfterUpgrade(justUpdatedFrom, acknowledged);
-    }
-  } catch (error) {
-    state.daemonConnecting = false;
-    state.daemonOnline = false;
-    $("#daemon-dot").classList.remove("ready");
-    $("#environment").textContent = t("sidebar.daemonOffline");
-    renderChat();
-    renderSidePanel();
-    toast(`daemon offline: ${String(error)}`);
-  }
+  void startupGate.run();
 }
 
 if (new URLSearchParams(location.search).get("popover") === "1") {

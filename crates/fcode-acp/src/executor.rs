@@ -310,6 +310,17 @@ pub trait PromptExecutor: Send + Sync + 'static {
     /// Returns [`ExecutorError`] when no answer can be produced.
     fn execute(&self, context: &PromptContext) -> Result<PromptReply, ExecutorError>;
 
+    /// Whether the backend is configured to accept prompts.
+    ///
+    /// ACP v2 checks this before inserting the user message so an unconfigured
+    /// prompt is rejected with `AUTH_REQUIRED` without emitting a `UserMessage`
+    /// update. Executors that can fail only after insertion may still return
+    /// [`ExecutorError::Unconfigured`]; the v2 server reports that through an
+    /// error idle state.
+    fn is_ready(&self) -> bool {
+        true
+    }
+
     /// Release per-session resources (external MCP clients, registries) when
     /// the host closes a session.
     fn close_session(&self, _session_id: &str) {}
@@ -340,6 +351,10 @@ pub struct UnconfiguredExecutor;
 impl PromptExecutor for UnconfiguredExecutor {
     fn execute(&self, _context: &PromptContext) -> Result<PromptReply, ExecutorError> {
         Err(ExecutorError::Unconfigured)
+    }
+
+    fn is_ready(&self) -> bool {
+        false
     }
 }
 

@@ -42,7 +42,8 @@ USAGE:
     fcode run <prompt>           Run one real agent turn
     fcode swarm <goal>           Orchestrate a plan/critic/worker swarm
     fcode daemon [OPTIONS]       Start the daemon
-    fcode acp [--protocol 1|2]   Start the ACP server with the real engine
+    fcode acp [--protocol 1|2] [--setup]
+                                 Start the ACP server or provider setup
     fcode mcp <COMMAND>          Manage MCP servers, native presets and bridges
     fcode models                 Show the strict model allowlist
     fcode providers [COMMAND]    list, search, connect, local, keys, test, add, delete, reload

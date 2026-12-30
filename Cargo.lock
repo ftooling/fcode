@@ -799,6 +799,7 @@ dependencies = [
  "agent-client-protocol",
  "fcode-mcp",
  "fcode-protocol",
+ "fcode-winjob",
  "serde_json",
  "tempfile",
  "thiserror",

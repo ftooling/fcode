@@ -83,7 +83,19 @@ fcode acp --protocol 2
 `--protocol requires 1 or 2`. There is no echo executor on the product path:
 each ACP session maps to a real fcode session with its own journal
 (`fcode-acp.sqlite3`), one foreground turn at a time, with cooperative
-cancellation.
+cancellation. ACP initialize responses advertise a `terminal` authentication
+method whose `args` are `["--setup"]` only when the client opts into terminal
+authentication; `AUTH_REQUIRED` carries the method under the same condition.
+Running `fcode acp --setup` reuses the interactive provider connect flow
+(`fcode providers connect`) in a terminal, and without a TTY it prints the
+non-interactive `fcode providers connect <id>` or `--key-env <ENV>` commands
+instead of starting the daemon. ACP v2 also implements `auth/login` and
+`auth/logout`; logout ends the connection's authenticated state without deleting
+stored provider configuration. When no usable model is resolved, sessions stay
+up and return `AUTH_REQUIRED` (`-32000`) until setup completes and the ACP client
+restarts the server, while a reachable local provider that needs no API key
+counts as usable. A non-empty `FCODE_MODEL` without provider credentials selects
+the engine executor and surfaces internal errors rather than `AUTH_REQUIRED`.
 
 ## Provider wire formats
 

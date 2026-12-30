@@ -200,47 +200,49 @@ onBeforeUnmount(() => {
       :title="ariaLabel"
       @click="onPreviewClick"
     >
-      <template v-if="card.kind === 'video' && card.video">
-        <img
-          class="surface-frame surface-still"
-          :class="{ 'is-hidden': videoReady }"
-          :src="withBase(card.video.still)"
-          :alt="card.frames[0]?.alt ?? card.video.alt"
-          width="720"
-          height="450"
-          loading="lazy"
-          decoding="async"
-        />
-        <video
-          ref="videoEl"
-          class="surface-frame surface-video"
-          :class="{ 'is-ready': videoReady }"
-          muted
-          loop
-          playsinline
-          preload="metadata"
-          aria-hidden="true"
-          tabindex="-1"
-        >
-          <source :src="withBase(card.video.webm)" type="video/webm" />
-          <source :src="withBase(card.video.mp4)" type="video/mp4" />
-        </video>
-      </template>
-      <template v-else>
-        <img
-          v-for="(frame, index) in card.frames"
-          :key="frame.src"
-          class="surface-frame"
-          :class="{ 'is-active': index === frameIndex }"
-          :src="withBase(frame.src)"
-          :alt="frame.alt"
-          width="720"
-          height="450"
-          loading="lazy"
-          decoding="async"
-          :aria-hidden="index === frameIndex ? undefined : 'true'"
-        />
-      </template>
+      <span class="surface-stage">
+        <template v-if="card.kind === 'video' && card.video">
+          <img
+            class="surface-frame surface-still"
+            :class="{ 'is-hidden': videoReady }"
+            :src="withBase(card.video.still)"
+            :alt="card.frames[0]?.alt ?? card.video.alt"
+            :width="card.frames[0]?.width ?? 1200"
+            :height="card.frames[0]?.height ?? 720"
+            loading="lazy"
+            decoding="async"
+          />
+          <video
+            ref="videoEl"
+            class="surface-frame surface-video"
+            :class="{ 'is-ready': videoReady }"
+            muted
+            loop
+            playsinline
+            preload="metadata"
+            aria-hidden="true"
+            tabindex="-1"
+          >
+            <source :src="withBase(card.video.webm)" type="video/webm" />
+            <source :src="withBase(card.video.mp4)" type="video/mp4" />
+          </video>
+        </template>
+        <template v-else>
+          <img
+            v-for="(frame, index) in card.frames"
+            :key="frame.src"
+            class="surface-frame"
+            :class="{ 'is-active': index === frameIndex }"
+            :src="withBase(frame.src)"
+            :alt="frame.alt"
+            :width="frame.width"
+            :height="frame.height"
+            loading="lazy"
+            decoding="async"
+            :aria-hidden="index === frameIndex ? undefined : 'true'"
+          />
+        </template>
+      </span>
       <span class="surface-caption mono-label">
         <span class="surface-caption-text" aria-live="polite">{{ captionLabel }}</span>
         <span v-if="frameCount > 1" class="surface-bars" aria-hidden="true">

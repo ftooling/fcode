@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
 # VHS demo 2: fcode daemon <-> TUI attach continuity
+# Run from scripts/visuals: vhs fcode-attach.tape
 
-Output "fcode-attach.gif"
+Output "../../website/public/demo/fcode-attach.gif"
 Set Shell "bash"
 Set FontSize 14
 Set Width 1120

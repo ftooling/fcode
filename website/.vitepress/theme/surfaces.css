@@ -161,17 +161,16 @@
 }
 
 .surface-media {
-  position: relative;
-  display: block;
+  display: flex;
+  flex-direction: column;
   width: 100%;
-  aspect-ratio: 16 / 10;
   padding: 0;
   overflow: hidden;
   border: 0;
   border-top: 1px solid var(--ft-border);
   border-bottom: 1px solid var(--ft-border);
   border-radius: 0;
-  background: var(--ft-plate);
+  background: var(--ft-bg);
   color: inherit;
   text-align: left;
   cursor: pointer;
@@ -182,18 +181,25 @@
   outline-offset: -2px;
 }
 
+.surface-stage {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  background: var(--ft-plate);
+}
+
 .surface-frame {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
-  object-position: top center;
+  object-fit: contain;
+  object-position: center;
   opacity: 0;
   pointer-events: none;
-  transition:
-    opacity 260ms var(--ft-ease),
-    transform 300ms var(--ft-ease);
+  transition: opacity 260ms var(--ft-ease);
 }
 
 .surface-frame.is-active,
@@ -209,17 +215,7 @@
   opacity: 1;
 }
 
-.surface-card[data-surface-active="true"] .surface-frame.is-active,
-.surface-card[data-surface-active="true"] .surface-video.is-ready {
-  transform: scale(1.015);
-}
-
 .surface-caption {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  left: 0;
-  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -478,11 +474,6 @@
   .ecosystem-item,
   .ecosystem-item .logo-mark {
     transition: none;
-  }
-
-  .surface-card[data-surface-active="true"] .surface-frame.is-active,
-  .surface-card[data-surface-active="true"] .surface-video.is-ready {
-    transform: none;
   }
 }
 
