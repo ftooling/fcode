@@ -18,13 +18,24 @@ struct Server {
 
 impl Server {
     async fn start(protocol: u8, executor: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_fcode-acp"))
+        Self::start_with_env(protocol, executor, &[]).await
+    }
+
+    async fn start_with_env(
+        protocol: u8,
+        executor: &str,
+        envs: &[(&str, &std::path::Path)],
+    ) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fcode-acp"));
+        command
             .args(["--protocol", &protocol.to_string(), "--executor", executor])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn fcode-acp");
+            .stderr(Stdio::piped());
+        for (name, value) in envs {
+            command.env(name, value);
+        }
+        let mut child = command.spawn().expect("spawn fcode-acp");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = child.stdout.take().expect("stdout");
         Self {
@@ -74,23 +85,41 @@ impl Server {
 }
 
 fn initialize_v1() -> Value {
+    initialize_v1_with_terminal(true)
+}
+
+fn initialize_v1_with_terminal(terminal: bool) -> Value {
+    let client_capabilities = if terminal {
+        json!({"auth": {"terminal": true}})
+    } else {
+        json!({})
+    };
     json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {
             "protocolVersion": 1,
-            "clientCapabilities": {},
+            "clientCapabilities": client_capabilities,
             "clientInfo": {"name": "acp-test", "version": "1"}
         }
     })
 }
 
 fn initialize_v2() -> Value {
+    initialize_v2_with_terminal(true)
+}
+
+fn initialize_v2_with_terminal(terminal: bool) -> Value {
+    let capabilities = if terminal {
+        json!({"auth": {"terminal": {}}})
+    } else {
+        json!({})
+    };
     json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {
             "protocolVersion": 2,
             "info": {"name": "acp-test", "version": "1"},
-            "capabilities": {}
+            "capabilities": capabilities
         }
     })
 }
@@ -140,6 +169,30 @@ fn assert_auth_required(error: &Value) {
         error["error"]["data"]["message"]
             .as_str()
             .is_some_and(|text| text.contains("fcode acp --setup"))
+    );
+}
+
+fn assert_auth_required_without_terminal_methods(error: &Value) {
+    assert_eq!(error["error"]["code"], -32000);
+    assert!(
+        error["error"]["data"]["authMethods"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "no terminal method may be advertised without client opt-in: {error}"
+    );
+    assert!(
+        error["error"]["data"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("fcode acp --setup"))
+    );
+}
+
+fn assert_no_auth_methods(init: &Value) {
+    assert!(
+        init["result"]["authMethods"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "no auth method may be advertised without client opt-in: {init}"
     );
 }
 
@@ -293,18 +346,30 @@ async fn invalid_workspace_and_unconfigured_executor_fail_closed() {
 }
 
 #[tokio::test]
-async fn initialize_advertises_terminal_setup_for_v1_and_v2() {
+async fn initialize_advertises_terminal_setup_only_when_client_opts_in() {
     let mut v1 = Server::start(1, "echo").await;
     v1.send(initialize_v1()).await;
     let init_v1 = v1.response(1, &mut Vec::new()).await;
     assert_v1_terminal_auth(&init_v1);
     v1.shutdown().await;
 
+    let mut v1_plain = Server::start(1, "echo").await;
+    v1_plain.send(initialize_v1_with_terminal(false)).await;
+    let init_v1_plain = v1_plain.response(1, &mut Vec::new()).await;
+    assert_no_auth_methods(&init_v1_plain);
+    v1_plain.shutdown().await;
+
     let mut v2 = Server::start(2, "echo").await;
     v2.send(initialize_v2()).await;
     let init_v2 = v2.response(1, &mut Vec::new()).await;
     assert_v2_terminal_auth(&init_v2);
     v2.shutdown().await;
+
+    let mut v2_plain = Server::start(2, "echo").await;
+    v2_plain.send(initialize_v2_with_terminal(false)).await;
+    let init_v2_plain = v2_plain.response(1, &mut Vec::new()).await;
+    assert_no_auth_methods(&init_v2_plain);
+    v2_plain.shutdown().await;
 }
 
 #[tokio::test]
@@ -428,4 +493,46 @@ async fn v2_unconfigured_executor_emits_terminal_idle_after_error() {
         "no assistant message on failure"
     );
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_required_respects_terminal_capability_for_v1_and_v2() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for protocol in [1_u8, 2_u8] {
+        let mut server = Server::start(protocol, "unconfigured").await;
+        server
+            .send(if protocol == 1 {
+                initialize_v1_with_terminal(false)
+            } else {
+                initialize_v2_with_terminal(false)
+            })
+            .await;
+        let init = server.response(1, &mut Vec::new()).await;
+        assert_no_auth_methods(&init);
+        server
+            .send(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": {"cwd": dir.path(), "mcpServers": []}
+            }))
+            .await;
+        let new = server.response(2, &mut Vec::new()).await;
+        let session_id = new["result"]["sessionId"].as_str().expect("session id");
+        if protocol == 2 {
+            let initial = server.read().await;
+            assert_eq!(initial["params"]["update"]["state"], "idle");
+        }
+        server
+            .send(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "fail closed"}]
+                }
+            }))
+            .await;
+        let mut notifications = Vec::new();
+        let error = server.response(3, &mut notifications).await;
+        assert_auth_required_without_terminal_methods(&error);
+        server.shutdown().await;
+    }
 }

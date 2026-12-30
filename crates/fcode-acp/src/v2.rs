@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v2::schema::{
@@ -41,38 +42,49 @@ where
     T: ConnectTo<Agent> + Send + 'static,
 {
     let sessions = Arc::new(SessionRegistry::default());
+    let terminal_auth = Arc::new(AtomicBool::new(false));
     Agent
         .v2()
         .name("fcode-acp-v2")
         .on_receive_request(
-            async move |request: InitializeRequest,
-                        responder: Responder<InitializeResponse>,
-                        _connection: ConnectionTo<agent_client_protocol::Client>| {
-                if request.protocol_version != ProtocolVersion::V2 {
-                    return responder.respond_with_error(Error::from(
-                        agent_client_protocol::v2::schema::Error::unsupported_protocol_version(
-                            request.protocol_version,
-                            &[ProtocolVersion::V2],
-                        ),
-                    ));
-                }
-                let capabilities = AgentCapabilities::new().session(
-                    SessionCapabilities::new()
-                        .mcp(
-                            McpCapabilities::new()
-                                .stdio(McpStdioCapabilities::new())
-                                .http(McpHttpCapabilities::new()),
+            {
+                let terminal_auth = Arc::clone(&terminal_auth);
+                async move |request: InitializeRequest,
+                            responder: Responder<InitializeResponse>,
+                            _connection: ConnectionTo<agent_client_protocol::Client>| {
+                    if request.protocol_version != ProtocolVersion::V2 {
+                        return responder.respond_with_error(Error::from(
+                            agent_client_protocol::v2::schema::Error::unsupported_protocol_version(
+                                request.protocol_version,
+                                &[ProtocolVersion::V2],
+                            ),
+                        ));
+                    }
+                    let terminal_enabled = request
+                        .capabilities
+                        .auth
+                        .as_ref()
+                        .and_then(|auth| auth.terminal.as_ref())
+                        .is_some();
+                    terminal_auth.store(terminal_enabled, Ordering::SeqCst);
+                    let capabilities = AgentCapabilities::new().session(
+                        SessionCapabilities::new()
+                            .mcp(
+                                McpCapabilities::new()
+                                    .stdio(McpStdioCapabilities::new())
+                                    .http(McpHttpCapabilities::new()),
+                            )
+                            .system_prompt(SessionSystemPromptCapabilities::new()),
+                    );
+                    responder.respond(
+                        InitializeResponse::new(
+                            ProtocolVersion::V2,
+                            Implementation::new("fcode", fcode_protocol::PROTOCOL_VERSION),
                         )
-                        .system_prompt(SessionSystemPromptCapabilities::new()),
-                );
-                responder.respond(
-                    InitializeResponse::new(
-                        ProtocolVersion::V2,
-                        Implementation::new("fcode", fcode_protocol::PROTOCOL_VERSION),
+                        .capabilities(capabilities)
+                        .auth_methods(advertised_auth_methods(terminal_enabled)),
                     )
-                    .capabilities(capabilities)
-                    .auth_methods(terminal_auth_methods()),
-                )
+                }
             },
             on_receive_request!(),
         )
@@ -121,9 +133,11 @@ where
             {
                 let sessions = Arc::clone(&sessions);
                 let executor = Arc::clone(&executor);
+                let terminal_auth = Arc::clone(&terminal_auth);
                 async move |request: PromptRequest,
                             responder: Responder<PromptResponse>,
                             connection: ConnectionTo<agent_client_protocol::Client>| {
+                    let terminal_enabled = terminal_auth.load(Ordering::SeqCst);
                     let session_id = request.session_id.to_string();
                     let (cwd, cancel, config) = match sessions.begin_prompt(&session_id) {
                         PromptStart::Ready {
@@ -197,6 +211,7 @@ where
                             context,
                             cancel,
                             user_message_id,
+                            terminal_enabled,
                         )
                         .await
                         {
@@ -248,6 +263,7 @@ async fn execute_turn(
     mut context: PromptContext,
     cancel: Arc<CancelToken>,
     user_message_id: MessageId,
+    terminal_enabled: bool,
 ) -> Result<()> {
     let session_id = request.session_id.to_string();
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ExecutorEvent>();
@@ -353,7 +369,9 @@ async fn execute_turn(
                 }
                 let _ = send_idle(&connection, &request, None);
                 let protocol_error = match error {
-                    crate::executor::ExecutorError::Unconfigured => auth_required_error(),
+                    crate::executor::ExecutorError::Unconfigured => {
+                        auth_required_error(terminal_enabled)
+                    }
                     other => Error::internal_error().data(other.to_string()),
                 };
                 let response = responder.respond_with_error(protocol_error);
@@ -441,10 +459,19 @@ fn terminal_auth_methods() -> Vec<AuthMethod> {
     )]
 }
 
-fn auth_required_error() -> Error {
+fn advertised_auth_methods(terminal_enabled: bool) -> Vec<AuthMethod> {
+    if terminal_enabled {
+        terminal_auth_methods()
+    } else {
+        Vec::new()
+    }
+}
+
+fn auth_required_error(terminal_enabled: bool) -> Error {
     Error::auth_required().data(json!({
         "message": crate::AUTH_REQUIRED_MESSAGE,
-        "authMethods": serde_json::to_value(terminal_auth_methods()).unwrap_or(Value::Null),
+        "authMethods": serde_json::to_value(advertised_auth_methods(terminal_enabled))
+            .unwrap_or(Value::Null),
     }))
 }
 
