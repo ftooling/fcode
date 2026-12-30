@@ -137,7 +137,30 @@ the daemon session registry (`crates/fcode-daemon/src/mcp_session.rs`):
 ```bash
 fcode acp --protocol 1
 fcode acp --protocol 2
+fcode acp --setup
 ```
+
+When the client opts into terminal authentication (`clientCapabilities.auth.terminal`
+in v1, `capabilities.auth.terminal` in v2), `initialize` advertises a `terminal`
+method with `args: ["--setup"]` and `AUTH_REQUIRED` includes the same method;
+clients that did not opt in receive no authentication method. `fcode acp --setup`
+reuses the interactive provider connect flow (`fcode providers connect`) in a
+terminal, exits with an error when the connection test fails, and without a TTY
+it exits with `fcode providers connect <id>` (or `--key-env <ENV>`) commands
+instead of starting the daemon. ACP v2 also
+implements `auth/login` (rejecting the terminal method with `-32602`) and
+`auth/logout` (ending the connection's authenticated state without deleting
+stored provider configuration).
+
+The server resolves `FCODE_MODEL`, the default model, or the first ready route
+from the built-in catalog (including a `vultr` key from the environment) or
+custom providers. When no usable model is resolved, the server stays up and
+returns `AUTH_REQUIRED` (`-32000`) for prompts, while a detected loopback
+provider that needs no API key counts as usable. Setup persists configuration
+in a separate process, so the ACP client must restart the server before prompts
+use the new model. If `FCODE_MODEL` names a provider without credentials, the
+engine executor is still selected and prompt failures are internal errors, not
+`AUTH_REQUIRED`.
 
 ### Engine executor
 

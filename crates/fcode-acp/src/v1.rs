@@ -6,15 +6,16 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse, ContentBlock,
-    ContentChunk, InitializeRequest, InitializeResponse, McpCapabilities, McpServer, MessageId,
-    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionCapabilities,
-    SessionNotification, SessionSystemPromptCapabilities, SessionUpdate, StopReason, SystemPrompt,
-    SystemPromptMode, TextContent, ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, UsageUpdate,
+    AgentCapabilities, AuthMethod, AuthMethodTerminal, CancelNotification, CloseSessionRequest,
+    CloseSessionResponse, ContentBlock, ContentChunk, InitializeRequest, InitializeResponse,
+    McpCapabilities, McpServer, MessageId, NewSessionRequest, NewSessionResponse, PromptRequest,
+    PromptResponse, SessionCapabilities, SessionNotification, SessionSystemPromptCapabilities,
+    SessionUpdate, StopReason, SystemPrompt, SystemPromptMode, TextContent, ToolCall, ToolCallId,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -41,33 +42,42 @@ where
     T: ConnectTo<Agent> + Send + 'static,
 {
     let sessions = Arc::new(SessionRegistry::default());
+    let terminal_auth = Arc::new(AtomicBool::new(false));
     Agent
         .v1()
         .name("fcode-acp-v1")
         .on_receive_request(
-            async move |request: InitializeRequest,
-                        responder: Responder<InitializeResponse>,
-                        _connection: ConnectionTo<Client>| {
-                if request.protocol_version != ProtocolVersion::V1 {
-                    return responder.respond_with_error(Error::invalid_params().data(format!(
-                        "this endpoint supports ACP v1 only, got {}",
-                        request.protocol_version.as_u16()
-                    )));
+            {
+                let terminal_auth = Arc::clone(&terminal_auth);
+                async move |request: InitializeRequest,
+                            responder: Responder<InitializeResponse>,
+                            _connection: ConnectionTo<Client>| {
+                    if request.protocol_version != ProtocolVersion::V1 {
+                        return responder.respond_with_error(Error::invalid_params().data(
+                            format!(
+                                "this endpoint supports ACP v1 only, got {}",
+                                request.protocol_version.as_u16()
+                            ),
+                        ));
+                    }
+                    let terminal_enabled = request.client_capabilities.auth.terminal;
+                    terminal_auth.store(terminal_enabled, Ordering::SeqCst);
+                    let capabilities = AgentCapabilities::new()
+                        .mcp_capabilities(McpCapabilities::new().http(true).sse(true))
+                        .session_capabilities(
+                            SessionCapabilities::new()
+                                .system_prompt(SessionSystemPromptCapabilities::new()),
+                        );
+                    responder.respond(
+                        InitializeResponse::new(ProtocolVersion::V1)
+                            .agent_capabilities(capabilities)
+                            .agent_info(agent_client_protocol::v1::schema::Implementation::new(
+                                "fcode",
+                                fcode_protocol::PROTOCOL_VERSION,
+                            ))
+                            .auth_methods(advertised_auth_methods(terminal_enabled)),
+                    )
                 }
-                let capabilities = AgentCapabilities::new()
-                    .mcp_capabilities(McpCapabilities::new().http(true).sse(true))
-                    .session_capabilities(
-                        SessionCapabilities::new()
-                            .system_prompt(SessionSystemPromptCapabilities::new()),
-                    );
-                responder.respond(
-                    InitializeResponse::new(ProtocolVersion::V1)
-                        .agent_capabilities(capabilities)
-                        .agent_info(agent_client_protocol::v1::schema::Implementation::new(
-                            "fcode",
-                            fcode_protocol::PROTOCOL_VERSION,
-                        )),
-                )
             },
             on_receive_request!(),
         )
@@ -104,9 +114,11 @@ where
             {
                 let sessions = Arc::clone(&sessions);
                 let executor = Arc::clone(&executor);
+                let terminal_auth = Arc::clone(&terminal_auth);
                 async move |request: PromptRequest,
                             responder: Responder<PromptResponse>,
                             connection: ConnectionTo<Client>| {
+                    let terminal_enabled = terminal_auth.load(Ordering::SeqCst);
                     let session_id = request.session_id.to_string();
                     let (cwd, cancel, config) = match sessions.begin_prompt(&session_id) {
                         PromptStart::Ready {
@@ -160,6 +172,7 @@ where
                             connection,
                             context,
                             cancel,
+                            terminal_enabled,
                         )
                         .await
                         {
@@ -200,6 +213,7 @@ where
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_turn(
     executor: Arc<dyn PromptExecutor>,
     sessions: Arc<SessionRegistry>,
@@ -208,6 +222,7 @@ async fn execute_turn(
     connection: ConnectionTo<Client>,
     mut context: PromptContext,
     cancel: Arc<CancelToken>,
+    terminal_enabled: bool,
 ) -> Result<()> {
     let session_id = request.session_id.to_string();
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ExecutorEvent>();
@@ -301,8 +316,13 @@ async fn execute_turn(
                     }
                     let _ = send_v1_event(&connection, &request.session_id, &streamed, event);
                 }
-                let result =
-                    responder.respond_with_error(Error::internal_error().data(error.to_string()));
+                let protocol_error = match error {
+                    crate::executor::ExecutorError::Unconfigured => {
+                        auth_required_error(terminal_enabled)
+                    }
+                    other => Error::internal_error().data(other.to_string()),
+                };
+                let result = responder.respond_with_error(protocol_error);
                 sessions.finish_prompt(&session_id, &cancel);
                 return result;
             }
@@ -364,6 +384,35 @@ async fn execute_turn(
     let result = responder.respond(PromptResponse::new(stop_reason));
     sessions.finish_prompt(&session_id, &cancel);
     result
+}
+
+fn terminal_auth_methods() -> Vec<AuthMethod> {
+    vec![AuthMethod::Terminal(
+        AuthMethodTerminal::new(crate::TERMINAL_AUTH_ID, crate::TERMINAL_AUTH_NAME)
+            .description(crate::TERMINAL_AUTH_DESCRIPTION)
+            .args(
+                crate::TERMINAL_AUTH_ARGS
+                    .iter()
+                    .map(|arg| (*arg).to_string())
+                    .collect(),
+            ),
+    )]
+}
+
+fn advertised_auth_methods(terminal_enabled: bool) -> Vec<AuthMethod> {
+    if terminal_enabled {
+        terminal_auth_methods()
+    } else {
+        Vec::new()
+    }
+}
+
+fn auth_required_error(terminal_enabled: bool) -> Error {
+    Error::auth_required().data(json!({
+        "message": crate::AUTH_REQUIRED_MESSAGE,
+        "authMethods": serde_json::to_value(advertised_auth_methods(terminal_enabled))
+            .unwrap_or(Value::Null),
+    }))
 }
 
 fn meta_map(value: Value) -> Option<Map<String, Value>> {

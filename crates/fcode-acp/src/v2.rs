@@ -6,16 +6,19 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v2::schema::{
-    AgentCapabilities, AgentMessage, CancelSessionNotification, CloseSessionRequest,
-    CloseSessionResponse, ContentBlock, ContentChunk, IdleStateUpdate, Implementation,
-    InitializeRequest, InitializeResponse, McpCapabilities, McpHttpCapabilities, McpServer,
-    McpStdioCapabilities, MessageId, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, RunningStateUpdate, SessionCapabilities, SessionSystemPromptCapabilities,
-    SessionUpdate, StateUpdate, StopReason, SystemPrompt, TextContent, ToolCallId, ToolCallStatus,
-    ToolCallUpdate, UpdateSessionNotification, UsageUpdate, UserMessage,
+    AgentCapabilities, AgentMessage, AuthMethod, AuthMethodTerminal, CancelSessionNotification,
+    CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk, ErrorStopReason,
+    IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse, LoginAuthRequest,
+    LoginAuthResponse, LogoutAuthRequest, LogoutAuthResponse, McpCapabilities, McpHttpCapabilities,
+    McpServer, McpStdioCapabilities, MessageId, NewSessionRequest, NewSessionResponse,
+    PromptRequest, PromptResponse, RunningStateUpdate, SessionCapabilities,
+    SessionSystemPromptCapabilities, SessionUpdate, StateUpdate, StopReason, SystemPrompt,
+    TextContent, ToolCallId, ToolCallStatus, ToolCallUpdate, UpdateSessionNotification,
+    UsageUpdate, UserMessage,
 };
 use agent_client_protocol::v2::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -40,37 +43,76 @@ where
     T: ConnectTo<Agent> + Send + 'static,
 {
     let sessions = Arc::new(SessionRegistry::default());
+    let terminal_auth = Arc::new(AtomicBool::new(false));
+    let logged_out = Arc::new(AtomicBool::new(false));
     Agent
         .v2()
         .name("fcode-acp-v2")
         .on_receive_request(
-            async move |request: InitializeRequest,
-                        responder: Responder<InitializeResponse>,
-                        _connection: ConnectionTo<agent_client_protocol::Client>| {
-                if request.protocol_version != ProtocolVersion::V2 {
-                    return responder.respond_with_error(Error::from(
-                        agent_client_protocol::v2::schema::Error::unsupported_protocol_version(
-                            request.protocol_version,
-                            &[ProtocolVersion::V2],
-                        ),
-                    ));
-                }
-                let capabilities = AgentCapabilities::new().session(
-                    SessionCapabilities::new()
-                        .mcp(
-                            McpCapabilities::new()
-                                .stdio(McpStdioCapabilities::new())
-                                .http(McpHttpCapabilities::new()),
+            {
+                let terminal_auth = Arc::clone(&terminal_auth);
+                async move |request: InitializeRequest,
+                            responder: Responder<InitializeResponse>,
+                            _connection: ConnectionTo<agent_client_protocol::Client>| {
+                    if request.protocol_version != ProtocolVersion::V2 {
+                        return responder.respond_with_error(Error::from(
+                            agent_client_protocol::v2::schema::Error::unsupported_protocol_version(
+                                request.protocol_version,
+                                &[ProtocolVersion::V2],
+                            ),
+                        ));
+                    }
+                    let terminal_enabled = request
+                        .capabilities
+                        .auth
+                        .as_ref()
+                        .and_then(|auth| auth.terminal.as_ref())
+                        .is_some();
+                    terminal_auth.store(terminal_enabled, Ordering::SeqCst);
+                    let capabilities = AgentCapabilities::new().session(
+                        SessionCapabilities::new()
+                            .mcp(
+                                McpCapabilities::new()
+                                    .stdio(McpStdioCapabilities::new())
+                                    .http(McpHttpCapabilities::new()),
+                            )
+                            .system_prompt(SessionSystemPromptCapabilities::new()),
+                    );
+                    responder.respond(
+                        InitializeResponse::new(
+                            ProtocolVersion::V2,
+                            Implementation::new("fcode", fcode_protocol::PROTOCOL_VERSION),
                         )
-                        .system_prompt(SessionSystemPromptCapabilities::new()),
-                );
-                responder.respond(
-                    InitializeResponse::new(
-                        ProtocolVersion::V2,
-                        Implementation::new("fcode", fcode_protocol::PROTOCOL_VERSION),
+                        .capabilities(capabilities)
+                        .auth_methods(advertised_auth_methods(terminal_enabled)),
                     )
-                    .capabilities(capabilities),
-                )
+                }
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: LoginAuthRequest,
+                        responder: Responder<LoginAuthResponse>,
+                        _connection: ConnectionTo<agent_client_protocol::Client>| {
+                responder.respond_with_error(Error::invalid_params().data(format!(
+                    "authentication method `{}` does not support auth/login; terminal setup runs outside the connection",
+                    request.method_id.0
+                )))
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let logged_out = Arc::clone(&logged_out);
+                async move |_request: LogoutAuthRequest,
+                            responder: Responder<LogoutAuthResponse>,
+                            _connection: ConnectionTo<agent_client_protocol::Client>| {
+                    // Terminate this connection's authenticated state without
+                    // deleting the stored provider configuration; a new
+                    // connection picks up the configured model again.
+                    logged_out.store(true, Ordering::SeqCst);
+                    responder.respond(LogoutAuthResponse::new())
+                }
             },
             on_receive_request!(),
         )
@@ -119,9 +161,13 @@ where
             {
                 let sessions = Arc::clone(&sessions);
                 let executor = Arc::clone(&executor);
+                let terminal_auth = Arc::clone(&terminal_auth);
+                let logged_out = Arc::clone(&logged_out);
                 async move |request: PromptRequest,
                             responder: Responder<PromptResponse>,
                             connection: ConnectionTo<agent_client_protocol::Client>| {
+                    let terminal_enabled = terminal_auth.load(Ordering::SeqCst);
+                    let logged_out = logged_out.load(Ordering::SeqCst);
                     let session_id = request.session_id.to_string();
                     let (cwd, cancel, config) = match sessions.begin_prompt(&session_id) {
                         PromptStart::Ready {
@@ -154,6 +200,11 @@ where
                             );
                         }
                     };
+                    if logged_out || !executor.is_ready() {
+                        sessions.finish_prompt(&session_id, &cancel);
+                        return responder
+                            .respond_with_error(auth_required_error(terminal_enabled));
+                    }
                     let user_message_id = MessageId::new(Uuid::new_v4().to_string());
                     let opening = [
                         SessionUpdate::StateUpdate(StateUpdate::Running(
@@ -195,6 +246,7 @@ where
                             context,
                             cancel,
                             user_message_id,
+                            terminal_enabled,
                         )
                         .await
                         {
@@ -246,6 +298,7 @@ async fn execute_turn(
     mut context: PromptContext,
     cancel: Arc<CancelToken>,
     user_message_id: MessageId,
+    terminal_enabled: bool,
 ) -> Result<()> {
     let session_id = request.session_id.to_string();
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ExecutorEvent>();
@@ -349,11 +402,30 @@ async fn execute_turn(
                     }
                     let _ = send_v2_event(&connection, &request.session_id, &streamed, event);
                 }
-                let _ = send_idle(&connection, &request, None);
-                let response =
-                    responder.respond_with_error(Error::internal_error().data(error.to_string()));
-                sessions.finish_prompt(&session_id, &cancel);
-                return response;
+                match error {
+                    crate::executor::ExecutorError::Unconfigured => {
+                        // The user message was already inserted. ACP v2 requires
+                        // the prompt response to stay successful and carries the
+                        // failure in the terminal idle state instead.
+                        let protocol_error: agent_client_protocol::v2::schema::Error =
+                            auth_required_error(terminal_enabled).into();
+                        let stop = StopReason::Error(ErrorStopReason::new().error(protocol_error));
+                        let responded = responder.respond(PromptResponse::new(user_message_id));
+                        let result = match responded {
+                            Ok(()) => send_idle(&connection, &request, Some(stop)),
+                            Err(error) => Err(error),
+                        };
+                        sessions.finish_prompt(&session_id, &cancel);
+                        return result;
+                    }
+                    other => {
+                        let _ = send_idle(&connection, &request, None);
+                        let protocol_error = Error::internal_error().data(other.to_string());
+                        let response = responder.respond_with_error(protocol_error);
+                        sessions.finish_prompt(&session_id, &cancel);
+                        return response;
+                    }
+                }
             }
         };
     while let Ok(event) = event_rx.try_recv() {
@@ -421,6 +493,35 @@ async fn execute_turn(
     let idle = send_idle(&connection, &request, Some(stop_reason));
     sessions.finish_prompt(&session_id, &cancel);
     idle
+}
+
+fn terminal_auth_methods() -> Vec<AuthMethod> {
+    vec![AuthMethod::Terminal(
+        AuthMethodTerminal::new(crate::TERMINAL_AUTH_ID, crate::TERMINAL_AUTH_NAME)
+            .description(crate::TERMINAL_AUTH_DESCRIPTION)
+            .args(
+                crate::TERMINAL_AUTH_ARGS
+                    .iter()
+                    .map(|arg| (*arg).to_string())
+                    .collect(),
+            ),
+    )]
+}
+
+fn advertised_auth_methods(terminal_enabled: bool) -> Vec<AuthMethod> {
+    if terminal_enabled {
+        terminal_auth_methods()
+    } else {
+        Vec::new()
+    }
+}
+
+fn auth_required_error(terminal_enabled: bool) -> Error {
+    Error::auth_required().data(json!({
+        "message": crate::AUTH_REQUIRED_MESSAGE,
+        "authMethods": serde_json::to_value(advertised_auth_methods(terminal_enabled))
+            .unwrap_or(Value::Null),
+    }))
 }
 
 fn meta_map(value: Value) -> Map<String, Value> {
