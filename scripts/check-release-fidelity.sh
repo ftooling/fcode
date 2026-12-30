@@ -45,7 +45,15 @@ need_version packaging/homebrew/fcode.rb 'version "[0-9][^"]*"' "homebrew formul
 need_version packaging/winget/ftooling.fcode.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget manifest"
 need_version packaging/winget/ftooling.fcode.installer.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget installer"
 need_version packaging/winget/ftooling.fcode.locale.en-US.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget locale"
+need_version packaging/npm/main/package.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "npm package.json"
 need_version apps/desktop/src/brand/mascot-sprites.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "mascot sprites"
+
+for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
+  if ! grep -qE "\"@ftooling/fcode-${platform}\"[[:space:]]*:[[:space:]]*\"${version}\"" packaging/npm/main/package.json; then
+    echo "RELEASE_FIDELITY_FAIL: npm optional dependency fcode-${platform} != ${version} in packaging/npm/main/package.json" >&2
+    fail=1
+  fi
+done
 
 # Version-coupled build paths must derive from the same field.
 if grep -qE 'fcode_[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?_x64-setup\.exe' justfile; then
