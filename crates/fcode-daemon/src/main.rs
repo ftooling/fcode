@@ -204,12 +204,11 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
             .with_workspace_locks(std::sync::Arc::clone(&workspace_locks))
             .with_active_repos(std::sync::Arc::clone(&active_repos)),
     );
-    let engine = SessionEngine::open_with_parts(
-        &options.db,
-        backend,
-        Some(dispatcher),
-        Some(approval_gate),
-    )?;
+    let engine_db = options.db.clone();
+    let engine = tokio::task::spawn_blocking(move || {
+        SessionEngine::open_with_parts(&engine_db, backend, Some(dispatcher), Some(approval_gate))
+    })
+    .await??;
     if let Some(max_steps) = options.max_steps {
         engine.set_max_agent_steps(max_steps);
     } else if std::env::var(fcode_core::MAX_AGENT_STEPS_ENV).is_err()

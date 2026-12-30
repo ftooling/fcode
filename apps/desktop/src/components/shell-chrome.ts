@@ -86,7 +86,11 @@ export function composerPlaceholder(): string {
 function updateEnvironmentLabels(): void {
   const label = activeEnvironmentLabel(state);
   const envEl = q<HTMLElement>("#environment");
-  if (envEl) envEl.textContent = state.daemonOnline ? label : t("sidebar.daemonOffline");
+  if (envEl) {
+    envEl.textContent = state.daemonConnecting
+      ? t("status.connecting")
+      : state.daemonOnline ? label : t("sidebar.daemonOffline");
+  }
   const envDeck = q<HTMLElement>("#environment-deck");
   if (envDeck) envDeck.textContent = label;
 }

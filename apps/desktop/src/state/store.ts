@@ -126,6 +126,7 @@ export const state: UiState = {
   daemon: "",
   version: desktopPkg.version,
   daemonOnline: false,
+  daemonConnecting: false,
   locale: loadStoredLocale(),
   session: null,
   sessionSummary: null,

@@ -201,7 +201,7 @@ body {
   padding: 0 !important;
 }
 
-.VPNavBar .container {
+.VPNavBar > .wrapper > .container {
   max-width: calc(var(--ft-web-container) + 2 * var(--ft-web-gutter)) !important;
   padding-inline: var(--ft-web-gutter) !important;
   height: var(--ft-web-header-h);

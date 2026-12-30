@@ -1060,6 +1060,70 @@ test("a late restoration keeps the session chosen from the tray or by the user",
   assert.deepEqual(switches, ["ses-picked"]);
 });
 
+test("clicking New session while the daemon is still away wins over startup restoration", async () => {
+  const { createStartupRestoreGate, createStartupSelection } =
+    loadTsModule("src/lib/startup-restore.ts");
+  let epoch = 0;
+  let current = "ses-A";
+  let cwd = "/workspace/original";
+  let daemonUp = false;
+  const opened = [];
+  const switches = [];
+  let drafts = 0;
+  const selection = createStartupSelection({
+    startupEpoch: 0,
+    selectionEpoch: () => epoch,
+    hasTrayRequest: () => false,
+    routeWorkspace: "/workspace/routed",
+    currentWorkspace: () => cwd,
+    openWorkspace: async (path) => {
+      opened.push(path);
+      cwd = path;
+      drafts += 1;
+    },
+    startupCandidates: () => ["ses-A"],
+    hasSession: () => true,
+    currentSession: () => current,
+    switchSession: async (id) => {
+      switches.push(id);
+      epoch += 1;
+      current = id;
+    },
+    newDraft: () => {
+      drafts += 1;
+      epoch += 1;
+      current = null;
+    },
+  });
+  const gate = createStartupRestoreGate({
+    checkDaemon: async () => {
+      if (!daemonUp) throw new Error("daemon offline");
+    },
+    restore: async () => {
+      await selection.restoreWorkspace();
+    },
+    onOffline: () => {},
+    onFailure: () => {},
+    onReady: async () => {
+      await selection.applyStartupSession();
+    },
+  });
+  assert.equal(await gate.run(), false);
+
+  // The user clicks New session while the daemon is still offline.
+  drafts += 1;
+  epoch += 1;
+  current = null;
+
+  daemonUp = true;
+  assert.equal(await gate.run(), true);
+  assert.deepEqual(opened, []);
+  assert.deepEqual(switches, []);
+  assert.equal(cwd, "/workspace/original");
+  assert.equal(current, null);
+  assert.equal(drafts, 1, "startup must not add a draft after the user's click");
+});
+
 test("desktop boot retries startup restoration on reconnect and ends the block", async () => {
   const { createStartupRestoreGate, withDaemonReconnect } = loadTsModule("src/lib/startup-restore.ts");
   assert.ok(mainTs.includes("createStartupRestoreGate"));
