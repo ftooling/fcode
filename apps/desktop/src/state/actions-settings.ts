@@ -66,6 +66,9 @@ export async function loadProvidersManage(): Promise<void> {
   } catch {
     // Real daemon may be unavailable under mockDaemon; keep baseline list.
   }
+  // Managed entries carry only ids and wires; Settings provider rows resolve
+  // display names and auth hints from the catalog metadata by provider id.
+  await loadProviderCatalog();
   if (state.settingsHubOpen) hooks.openSettingsHub();
 }
 

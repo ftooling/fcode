@@ -112,7 +112,9 @@ function toCatalogEntry(raw: any, detectedLocal = false): CatalogEntry | null {
   const baseName = String(raw.name ?? raw.display_name ?? id);
   return {
     id,
-    name: DISPLAY_NAMES[id] ?? baseName,
+    // Own properties only: a provider id like `constructor` must not resolve
+    // to the inherited Object prototype members.
+    name: Object.prototype.hasOwnProperty.call(DISPLAY_NAMES, id) ? DISPLAY_NAMES[id] : baseName,
     baseUrl: String(raw.base_url ?? raw.baseUrl ?? raw.url ?? ""),
     wire,
     authMode,
@@ -182,7 +184,9 @@ function catalogFromState(state: UiState): CatalogEntry[] {
   for (const item of Array.isArray(s.providers) ? s.providers : []) {
     const entry = toCatalogEntry(item);
     if (!entry || seen.has(entry.id)) continue;
-    if (!item.tier && entry.category !== "local" && entry.id !== "vultr" && entry.id !== "mock-provider") {
+    // Managed entries without catalog tier are custom unless they are local
+    // servers; vultr is a builtin that must not land in the Custom group.
+    if (!item.tier && entry.category !== "local" && entry.id !== "vultr") {
       entry.category = "custom";
     }
     seen.add(entry.id);
@@ -199,6 +203,29 @@ function catalogFromState(state: UiState): CatalogEntry[] {
     return a.name.localeCompare(b.name);
   });
   return entries;
+}
+
+export type ProviderDisplayMeta = { name: string; local: boolean; authMode: string };
+
+/**
+ * Display metadata for managed provider rows, keyed by provider id. The
+ * daemon's `/api/v1/providers/manage` entries carry only ids, wires and
+ * readiness, so views resolve human names, the local flag and the auth mode
+ * from the same catalog and preset metadata the wizard uses. Custom providers
+ * that match neither keep their id and wire-based defaults.
+ */
+export function providerDisplayMetaById(state: UiState): Map<string, ProviderDisplayMeta> {
+  const byId = new Map<string, CatalogEntry>();
+  for (const entry of catalogFromState(state)) {
+    const existing = byId.get(entry.id);
+    // Preset and catalog names win over detected-local placeholder names.
+    if (!existing || (existing.detected && !entry.detected)) byId.set(entry.id, entry);
+  }
+  const out = new Map<string, ProviderDisplayMeta>();
+  for (const [id, entry] of byId) {
+    out.set(id, { name: entry.name, local: entry.local, authMode: entry.authMode });
+  }
+  return out;
 }
 
 function authBadge(mode: string): string {
@@ -389,7 +416,9 @@ export function renderProviderWizardModal(state: UiState, selectedProviderId?: s
   const keys: any[] = Array.isArray(provider.keys) ? provider.keys : [];
   const scope = provider.workspace_cwd ? "workspace" : "global";
   const pidHtml = escapeHtml(pid);
-  const displayName = escapeHtml(String(provider.name ?? provider.id ?? catalogEntry?.name ?? preset?.name ?? pid));
+  // The managed entry carries only the id; prefer the catalog or preset
+  // display name so "google-vertex" renders as "Google Vertex AI".
+  const displayName = escapeHtml(String(provider.name ?? catalogEntry?.name ?? preset?.name ?? provider.id ?? pid));
   const modelsValue = escapeHtml((Array.isArray(provider.chat_models) ? provider.chat_models : catalogEntry?.models ?? []).join(", "));
   const isLocal = Boolean(catalogEntry?.local) || preset?.local || authMode === "Local";
   const isVertexOrAdc = wire === "vertex" || authMode === "ADC / Cloud IAM";
