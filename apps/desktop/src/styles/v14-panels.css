@@ -456,7 +456,7 @@ body.reduce-motion .onboarding-card { animation: none; }
 .release-notes-card { width: min(700px, 100%); }
 .release-notes-scroll { max-height: min(70vh, 640px); overflow-y: auto; }
 .release-notes-actions { display: flex; justify-content: flex-end; margin-top: 12px; }
-.markdown-body { color: var(--text-secondary); font-size: 11.5px; line-height: 1.6; overflow-wrap: anywhere; }
+.markdown-body { direction: ltr; text-align: left; color: var(--text-secondary); font-size: 11.5px; line-height: 1.6; overflow-wrap: anywhere; }
 .markdown-body > :first-child { margin-top: 0; }
 .markdown-body > :last-child { margin-bottom: 0; }
 .markdown-body h1,
@@ -483,6 +483,8 @@ body.reduce-motion .onboarding-card { animation: none; }
 .markdown-body a { color: var(--teal); text-decoration: none; }
 .markdown-body a:hover { text-decoration: underline; text-underline-offset: 2px; }
 .markdown-body code {
+  direction: ltr;
+  unicode-bidi: isolate;
   padding: 1px 5px;
   border-radius: 5px;
   border: 1px solid var(--hairline);
@@ -492,6 +494,8 @@ body.reduce-motion .onboarding-card { animation: none; }
   font-size: 10.5px;
 }
 .markdown-body pre {
+  direction: ltr;
+  text-align: left;
   margin: 0 0 var(--space-3);
   padding: 10px 12px;
   overflow: auto;
@@ -499,7 +503,7 @@ body.reduce-motion .onboarding-card { animation: none; }
   border: 1px solid var(--hairline);
   background: var(--canvas);
 }
-.markdown-body pre code { border: 0; background: transparent; padding: 0; }
+.markdown-body pre code { border: 0; background: transparent; padding: 0; unicode-bidi: normal; }
 .markdown-body table { width: 100%; border-collapse: collapse; margin: 0 0 var(--space-3); font-size: 11px; }
 .markdown-body th,
 .markdown-body td { padding: 5px 8px; border: 1px solid var(--hairline); text-align: left; }

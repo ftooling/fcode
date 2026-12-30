@@ -235,11 +235,12 @@ test("settings and onboarding language pickers render from LOCALE_OPTIONS", () =
   assert.ok(onboarding.includes("LOCALE_OPTIONS.map"), "onboarding-wizard.ts must render language buttons from LOCALE_OPTIONS");
 });
 
-test("code, tool output, approval args, diffs, and daemon logs stay LTR in RTL mode", () => {
+test("code, tool output, approval args, diffs, daemon logs, and markdown previews stay LTR in RTL mode", () => {
   const chatCss = readFileSync(new URL("../src/styles/chat.css", import.meta.url), "utf8");
   const composerCss = readFileSync(new URL("../src/styles/composer.css", import.meta.url), "utf8");
   const inspectorCss = readFileSync(new URL("../src/styles/inspector.css", import.meta.url), "utf8");
   const layoutCss = readFileSync(new URL("../src/styles/layout.css", import.meta.url), "utf8");
+  const panelsCss = readFileSync(new URL("../src/styles/v14-panels.css", import.meta.url), "utf8");
 
   assert.match(chatCss, /\.message-body code \{[^}]*direction:\s*ltr;[^}]*unicode-bidi:\s*isolate;/);
   assert.match(chatCss, /\.message-body pre \{[^}]*direction:\s*ltr;[^}]*text-align:\s*left;/);
@@ -250,6 +251,10 @@ test("code, tool output, approval args, diffs, and daemon logs stay LTR in RTL m
   assert.match(inspectorCss, /\.diff-line \{[^}]*direction:\s*ltr;[^}]*text-align:\s*left;/);
   assert.match(inspectorCss, /\.diff-split \{[^}]*direction:\s*ltr;/);
   assert.match(layoutCss, /\.daemon-log \{[^}]*direction:\s*ltr;[^}]*text-align:\s*left;/);
+  assert.match(panelsCss, /\.markdown-body \{[^}]*direction:\s*ltr;[^}]*text-align:\s*left;/);
+  assert.match(panelsCss, /\.markdown-body code \{[^}]*direction:\s*ltr;[^}]*unicode-bidi:\s*isolate;/);
+  assert.match(panelsCss, /\.markdown-body pre \{[^}]*direction:\s*ltr;[^}]*text-align:\s*left;/);
+  assert.match(panelsCss, /\.markdown-body pre code \{[^}]*unicode-bidi:\s*normal;/);
 });
 
 test("native restore-state locale filter accepts en, tr, and fa", () => {
