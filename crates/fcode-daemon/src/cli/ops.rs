@@ -307,6 +307,12 @@ pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
             other => return Err(format!("unknown acp option `{other}`")),
         }
     }
+    if setup && !providers::stdin_is_interactive() {
+        return Err(
+            "fcode acp --setup requires an interactive terminal; run `fcode providers connect <id>` (or `fcode providers connect <id> --key-env <ENV>`) and restart the ACP client"
+                .to_string(),
+        );
+    }
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     if setup {
         return runtime.block_on(providers::cmd_provider_connect(Vec::new()));

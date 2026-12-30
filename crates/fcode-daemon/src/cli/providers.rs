@@ -64,7 +64,7 @@ fn read_line(prompt: &str) -> Result<String, String> {
     Ok(line.trim().to_string())
 }
 
-fn stdin_is_interactive() -> bool {
+pub(super) fn stdin_is_interactive() -> bool {
     use std::io::IsTerminal as _;
     std::io::stdin().is_terminal()
 }
