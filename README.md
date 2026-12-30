@@ -23,6 +23,8 @@ fcode is an open source, local-first coding agent written in Rust. Use it in the
 
 ## Install
 
+**Recommended:** the one-line install script. It needs nothing else and checks the SHA-256 sums before installing.
+
 **Linux and macOS**
 
 ```bash
@@ -35,17 +37,42 @@ curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 ```
 
-**Or use a package manager**
+<details>
+<summary>Other ways to install</summary>
+
+**npm**
 
 ```bash
 npm install -g @ftooling/fcode      # Linux x64/arm64 (glibc), macOS x64/arm64, Windows x64
-brew install ftooling/tap/fcode     # macOS, Linux
-scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode   # Windows
 ```
 
-Try it without installing: `npx @ftooling/fcode`.
+**Homebrew (macOS, Linux)**
 
-Desktop app for Windows: the installer is on the [latest release](https://github.com/ftooling/fcode/releases/latest).
+```bash
+brew install ftooling/tap/fcode
+```
+
+**Scoop (Windows)**
+
+```powershell
+scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode
+```
+
+**Try it once with npx**
+
+```bash
+npx @ftooling/fcode
+```
+
+**Desktop app for Windows**
+
+The installer is on the [latest release](https://github.com/ftooling/fcode/releases/latest). It is not signed yet; verify the download with `SHA256SUMS.txt`.
+
+**From source**
+
+Build steps and requirements are in the [getting-started guide](https://ftooling.dev/fcode/getting-started#install-from-source).
+
+</details>
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 

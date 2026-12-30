@@ -5,7 +5,7 @@ tagline: "fcode'un izlediği protokoller ve biçimler, denetleyebileceğiniz sab
 
 # Açık Standartlar
 
-Durum: v1.0.10. fcode, sahibi olmadığı protokolleri konuşur. Bu sayfa, ağaçta gerçekte neyin sabitlendiğini kaydeder: crate sürümleri `Cargo.lock` dosyasından, protokol sürümleri müzakere kodundan gelir; böylece iddiayı kaynağa karşı denetleyebilirsiniz.
+Durum: v1.1.0. fcode, sahibi olmadığı protokolleri konuşur. Bu sayfa, ağaçta gerçekte neyin sabitlendiğini kaydeder: crate sürümleri `Cargo.lock` dosyasından, protokol sürümleri müzakere kodundan gelir; böylece iddiayı kaynağa karşı denetleyebilirsiniz.
 
 ## Standartlara uygunluk
 
@@ -20,11 +20,18 @@ v1.0.6 çalıştırması `benchmarks/results.json` ve `benchmarks/harness-bench-
 
 ## Protokol yüzeyleri
 
-| Protokol | v1.0.6 içindeki sürüm | Giriş noktası |
+| Protokol | v1.1.0 içindeki sürüm | Giriş noktası |
 |---|---|---|
 | **MCP** (Model Context Protocol) | `rmcp` 3.14.0 ile müzakere edilir; `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28` destekler | `fcode mcp serve`, `fcode mcp <COMMAND>` |
 | **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.9.0; `--protocol 1` ve `--protocol 2` | `fcode acp --protocol 1\|2` |
-| **HTTP + SSE** | loopback HTTP üzerinden JSON, yeniden oynatma için `text/event-stream` | `http://127.0.0.1:8899` |
+| **HTTP + SSE** | loopback HTTP üzerinden JSON, yeniden oynatma ve canlı delta'lar için `text/event-stream` | `http://127.0.0.1:8899` |
+
+Asistan yanıtları OpenAI uyumlu ve Ollama sağlayıcılarında token token akar.
+Delta'lar istemcilere daemon SSE `event: delta` çerçeveleri, IPC
+`AssistantDelta` bildirimleri, ACP `AgentMessageChunk` güncellemeleri, TUI
+canlı baloncukları ve toplu işlenen Masaüstü çizimi olarak ulaşır. Akış
+desteklemeyen sağlayıcılar tek bir nihai mesaj gönderir ve her istemci akan
+metni journal yanıtıyla uzlaştırır.
 
 ### MCP
 
@@ -47,7 +54,7 @@ Sunucunun sundukları:
 - Stdio aktarımı yalnızca protokol çerçeveleri yazar: stdout'ta log gürültüsü yoktur.
 
 ::: warning Sunucu ve doğrulanmış istemci
-v1.0.6, stdio üzerinden MCP **sunucusunu** ve stdio, Streamable HTTP ve SSE aktarımlarına sahip gerçek bir harici MCP **istemcisini** sunar. Oturumlar statik `mcp.json` sunucularına artı host tarafından enjekte edilen oturum başına `mcp_servers` sunucularına bağlanır; araçlar `mcp__<server>__<tool>` ad alanındadır. Stdio sunucuları `approval-required` çalışma zamanı modunda `trust_mcp=true` veya `trusted=true` gerektirir. Uzak uç noktalar, aynı kaynak doğrulaması, DNS sabitleme ve özel ile IMDS adreslerinin reddiyle birlikte HTTPS kullanmalıdır (açık loopback HTTP/HTTPS sunucularına izin verilir). Statik `mcp.json` bağlantı hataları loglanır ve atlanır; host tarafından enjekte edilen geçici bağlantı hataları oturum oluşturmayı temiz biçimde başarısız yapar ve oturumlar bitince veya silinince tüm istemcileri kapatır. Crate ayrıca şema kilidini, SSRF korumasını ve yönetim komutlarını (`mcp add`, `toggle`, `inspect`, `remove`, `add-connector`) korur.
+fcode, stdio üzerinden MCP **sunucusunu** ve stdio, Streamable HTTP ve SSE aktarımlarına sahip gerçek bir harici MCP **istemcisini** sunar. Oturumlar statik `mcp.json` sunucularına artı host tarafından enjekte edilen oturum başına `mcp_servers` sunucularına bağlanır; araçlar `mcp__<server>__<tool>` ad alanındadır. Stdio sunucuları `approval-required` çalışma zamanı modunda `trust_mcp=true` veya `trusted=true` gerektirir. Uzak uç noktalar, aynı kaynak doğrulaması, DNS sabitleme ve özel ile IMDS adreslerinin reddiyle birlikte HTTPS kullanmalıdır (açık loopback HTTP/HTTPS sunucularına izin verilir). Statik `mcp.json` bağlantı hataları loglanır ve atlanır; host tarafından enjekte edilen geçici bağlantı hataları oturum oluşturmayı temiz biçimde başarısız yapar ve oturumlar bitince veya silinince tüm istemcileri kapatır. Crate ayrıca şema kilidini, SSRF korumasını ve yönetim komutlarını (`mcp add`, `toggle`, `inspect`, `remove`, `add-connector`) korur.
 :::
 
 ### ACP
@@ -72,7 +79,7 @@ fcode acp --protocol 2
 | `vertex` | Google Vertex AI `generateContent` | saf Rust Google Cloud ADC/OAuth2 |
 | `ollama` | `openai_chat` için loopback takma adı | yerel loopback sunucuları tarafından kullanılır |
 
-Adaptörler `reasoning_content` alanını turlar arasında korur (boş ama mevcut olanlar dahil), araç kimliklerini ve argümanlarını saklar, böylece motor araç mesajlarını yeniden oynatabilir; adlandırılmış hata olaylarını ve kesilmiş akışları kısmi bir sonucu kaydetmek yerine reddeder.
+Adaptörler `reasoning_content` alanını turlar arasında korur (boş ama mevcut olanlar dahil), araç kimliklerini ve argümanlarını saklar, böylece motor araç mesajlarını yeniden oynatabilir; wire biçiminin desteklediği yerde metin ve muhakeme delta'larını akıtır ve adlandırılmış hata olaylarını kısmi bir sonuç kaydetmek yerine reddeder.
 
 ## Gözlemlenebilirlik
 
@@ -127,7 +134,6 @@ Araç zinciri tabanı: **Rust 1.90** (çalışma alanı `Cargo.toml` içindeki `
 
 - Çalışma zamanı bağımlılık ağacının hiçbir yerinde **Python yok ve LiteLLM yok**.
 - **Electron yok**; masaüstü, sistem webview'ı ile Tauri v2'dir.
-- **İstemcilere token düzeyinde akış yok.** Protokol asistan delta'larını taşır, ancak motor v1.0.6 içinde bunları yaymaz: istemciler tam adımları alır. Kısmi delta işlemeyi duyurmuyoruz.
 - **Varsayılan OTLP dışa aktarımı yok**: telemetri, isteğe bağlı OTLP dışa aktarımı açıkça yapılandırılmadıkça yerel SQLite'dır (yukarıya bakın).
 - Journal'ın **makineler arası eşitlemesi yok**.
 
