@@ -1,0 +1,33 @@
+{
+  "name": "@ftooling/fcode",
+  "version": "1.0.10",
+  "description": "Native coding-agent harness with CLI, TUI, daemon, and MCP server.",
+  "license": "AGPL-3.0-or-later",
+  "homepage": "https://ftooling.dev/fcode/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ftooling/fcode"
+  },
+  "bin": {
+    "fcode": "bin/fcode.js"
+  },
+  "main": "bin/fcode.js",
+  "files": [
+    "bin",
+    "LICENSE",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "@ftooling/fcode-linux-x64": "1.0.10",
+    "@ftooling/fcode-linux-arm64": "1.0.10",
+    "@ftooling/fcode-darwin-x64": "1.0.10",
+    "@ftooling/fcode-darwin-arm64": "1.0.10",
+    "@ftooling/fcode-win32-x64": "1.0.10"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
