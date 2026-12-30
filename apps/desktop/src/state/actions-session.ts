@@ -56,7 +56,7 @@ function persistActiveSession(id: string | null): void {
 }
 
 let closeSse: (() => void) | null = null;
-let createInFlight: Promise<void> | null = null;
+let createInFlight: Promise<string | null> | null = null;
 /** Serializes prompt submission so rapid double-submit cannot race the daemon. */
 let submitInFlight = false;
 let queueDrainTimer: ReturnType<typeof setTimeout> | null = null;
@@ -665,14 +665,14 @@ export async function syncSelectedRepoToDaemon(sessionId = state.session): Promi
   }
 }
 
-export async function createSession(): Promise<void> {
-  await selectionQueue.runUser(queueOptions("session"), (context) =>
+export async function createSession(): Promise<string | null> {
+  return await selectionQueue.runUser(queueOptions("session"), (context) =>
     createSessionTask(context),
   );
 }
 
-async function createSessionTask(context: SelectionContext): Promise<void> {
-  if (context.cancelled()) return;
+async function createSessionTask(context: SelectionContext): Promise<string | null> {
+  if (context.cancelled()) return null;
   const selectionBeforeCreate = state.selectionEpoch;
   const created = await apiPost<Json>("/api/v1/sessions", {
     cwd: state.cwd,
@@ -687,7 +687,7 @@ async function createSessionTask(context: SelectionContext): Promise<void> {
     surface: "desktop",
     ...sessionCreateOptions(state),
   });
-  if (context.cancelled() || state.selectionEpoch !== selectionBeforeCreate) return;
+  if (context.cancelled() || state.selectionEpoch !== selectionBeforeCreate) return null;
   const sessionId = String(
     created.session?.id ?? created.session?.summary?.id ?? created.summary?.id ?? created.id ?? "",
   ).trim();
@@ -698,7 +698,7 @@ async function createSessionTask(context: SelectionContext): Promise<void> {
   state.session = sessionId;
   persistActiveSession(sessionId);
   await syncSelectedRepoToDaemon(sessionId);
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   clearStreamingDeltas();
   state.events = [];
   state.messages = [];
@@ -715,34 +715,38 @@ async function createSessionTask(context: SelectionContext): Promise<void> {
       // Daemon may validate lazily on prompt.
     }
   }
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   await refreshCatalog();
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   await loadEvents(true);
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   await loadSessionSummary();
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   await refreshSessionMcp(sessionId);
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   await loadSessionNotes(sessionId);
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   await loadSessionVertical(sessionId);
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   attachSessionStream(sessionId);
+  return sessionId;
 }
 
-export async function ensureSession(): Promise<void> {
-  if (state.session) return;
-  if (createInFlight) {
-    await createInFlight;
-    return;
+export async function ensureSession(): Promise<string | null> {
+  if (state.session) return state.session;
+  if (!createInFlight) {
+    state.creating = true;
+    createInFlight = createSession()
+      .catch((error) => {
+        hooks.toast(`session failed: ${String(error)}`);
+        return null;
+      })
+      .finally(() => {
+        state.creating = false;
+        createInFlight = null;
+      });
   }
-  state.creating = true;
-  createInFlight = createSession().finally(() => {
-    state.creating = false;
-    createInFlight = null;
-  });
-  await createInFlight;
+  return await createInFlight;
 }
 
 export function attachSessionStream(sessionId: string): void {
@@ -754,24 +758,32 @@ export function attachSessionStream(sessionId: string): void {
   });
 }
 
+interface CommittedSessionSwitch {
+  id: string;
+  epoch: number;
+  guard?: () => boolean;
+}
+
 export async function switchSession(
   id: string,
   options: SwitchSessionOptions = {},
 ): Promise<void> {
   const taskOptions = queueOptions("session", { guard: options.guard });
-  if ((options.selectionSource ?? "user") === "startup") {
-    await selectionQueue.runStartup(taskOptions, (context) =>
-      switchSessionTask(id, context),
-    );
-    return;
-  }
-  await selectionQueue.runUser(taskOptions, (context) =>
-    switchSessionTask(id, context),
-  );
+  const commit = (context: SelectionContext): CommittedSessionSwitch | null =>
+    commitSessionSwitch(id, context, options.guard);
+  const committed = (options.selectionSource ?? "user") === "startup"
+    ? await selectionQueue.runStartup(taskOptions, commit)
+    : await selectionQueue.runUser(taskOptions, commit);
+  if (!committed) return;
+  await hydrateSession(committed);
 }
 
-async function switchSessionTask(id: string, context: SelectionContext): Promise<void> {
-  if (context.cancelled()) return;
+function commitSessionSwitch(
+  id: string,
+  context: SelectionContext,
+  guard?: () => boolean,
+): CommittedSessionSwitch | null {
+  if (context.cancelled()) return null;
   // Selecting a session from any page (including Automations/MCP/Settings)
   // immediately returns to the chat surface and keeps nav highlight in sync.
   hooks.showShellView?.("chat");
@@ -792,18 +804,28 @@ async function switchSessionTask(id: string, context: SelectionContext): Promise
   pendingUserImages = [];
   pendingUserPromptText = "";
   hooks.renderChat();
+  return { id, epoch, guard };
+}
+
+async function hydrateSession(committed: CommittedSessionSwitch): Promise<void> {
+  const { id, epoch, guard } = committed;
+  // Hydration runs outside the serialized selection commit so a newer session
+  // selection can commit immediately and cancel the stale reads.
+  const cancelled = () =>
+    Boolean(guard?.()) || state.selectionEpoch !== epoch || state.session !== id;
+  if (cancelled()) return;
   await loadEvents(true);
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== id) return;
+  if (cancelled()) return;
   await loadSessionSummary();
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== id) return;
+  if (cancelled()) return;
   await syncSelectedRepoToDaemon(id);
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== id) return;
+  if (cancelled()) return;
   await refreshSessionMcp(id);
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== id) return;
+  if (cancelled()) return;
   await loadSessionNotes(id);
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== id) return;
+  if (cancelled()) return;
   await loadSessionVertical(id);
-  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== id) return;
+  if (cancelled()) return;
   syncWindowTitle();
   attachSessionStream(id);
   if (deferredBusyRetrySessions.has(id)) {
@@ -888,24 +910,29 @@ export async function sendPrompt(text: string): Promise<void> {
     queueFollowUp(trimmed, state.session);
     return;
   }
-  if (!state.session) {
+  let targetSession = state.session;
+  const createdForPrompt = !targetSession;
+  if (!targetSession) {
     try {
-      await ensureSession();
+      targetSession = await ensureSession();
     } catch (error) {
       hooks.toast(`session failed: ${String(error)}`);
       return;
     }
+    if (!targetSession) return;
   }
-  if (!state.session) return;
-  clearQueueDrainForSession(state.session);
+  if (!targetSession) return;
+  clearQueueDrainForSession(targetSession);
   // Capture the target session before any synchronization await so a mid-await
   // session switch cannot redirect this prompt into another conversation.
-  const targetSession = state.session;
   const selectionEpoch = state.selectionEpoch;
   submitInFlight = true;
   try {
     await syncSelectedRepoToDaemon(targetSession);
-    if (state.session !== targetSession || state.selectionEpoch !== selectionEpoch) {
+    if (
+      !createdForPrompt &&
+      (state.session !== targetSession || state.selectionEpoch !== selectionEpoch)
+    ) {
       queueFollowUp(trimmed, targetSession);
       return;
     }

@@ -128,10 +128,11 @@ function createActionsModule() {
     showShellView: () => {},
     setInspector: () => {},
   };
+  let apiGetImpl = async (path) => (path.includes("/events") ? { events: [] } : {});
   let apiPostImpl = async () => ({});
   const stubs = {
     "../api/client": {
-      apiGet: async (path) => (path.includes("/events") ? { events: [] } : {}),
+      apiGet: async (path) => apiGetImpl(path),
       apiPost: async (path, body) => {
         calls.push({ path, body });
         return apiPostImpl(path, body);
@@ -217,6 +218,9 @@ function createActionsModule() {
     state,
     toasts,
     calls,
+    setApiGet: (fn) => {
+      apiGetImpl = fn;
+    },
     setApiPost: (fn) => {
       apiPostImpl = fn;
     },
@@ -601,6 +605,68 @@ test("native busy retry stays paused when Stop was requested", async () => {
   assert.deepEqual(
     harness.state.queuedPrompts.map((item) => item.text),
     ["stop while busy"],
+  );
+});
+
+test("first prompt stays bound to the session created before a queued switch", async () => {
+  const harness = createActionsModule();
+  harness.state.session = null;
+  let releaseCreate;
+  harness.setApiPost(async (path) => {
+    if (path === "/api/v1/sessions") {
+      return new Promise((resolve) => {
+        releaseCreate = () => resolve({ session: { id: "session-created" } });
+      });
+    }
+    if (path.endsWith("/prompt")) return { stop: "completed" };
+    return {};
+  });
+  const sending = harness.actions.sendPrompt("first prompt");
+  for (let attempt = 0; attempt < 20 && !releaseCreate; attempt += 1) await tick();
+  assert.ok(releaseCreate, "session creation should be pending");
+  const switching = harness.actions.switchSession("session-B");
+  releaseCreate();
+  await Promise.all([sending, switching]);
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.deepEqual(
+    prompts.map((call) => call.path),
+    ["/api/v1/sessions/session-created/prompt"],
+  );
+  assert.equal(harness.state.session, "session-B");
+});
+
+test("newer session selection is not blocked by slow events hydration", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-old";
+  let releaseEvents;
+  harness.setApiGet(async (path) => {
+    if (path.includes("/sessions/session-A/events")) {
+      return new Promise((resolve) => {
+        releaseEvents = () =>
+          resolve({
+            events: [
+              { seq: 1, kind: { type: "user_message", data: { text: "stale A" } } },
+            ],
+          });
+      });
+    }
+    if (path.includes("/events")) return { events: [] };
+    return {};
+  });
+  const selectingA = harness.actions.switchSession("session-A");
+  for (let attempt = 0; attempt < 20 && !releaseEvents; attempt += 1) await tick();
+  assert.ok(releaseEvents, "session A hydration should be pending");
+  const selectingB = harness.actions.switchSession("session-B");
+  for (let attempt = 0; attempt < 20 && harness.state.session !== "session-B"; attempt += 1) {
+    await tick();
+  }
+  assert.equal(harness.state.session, "session-B");
+  releaseEvents();
+  await Promise.all([selectingA, selectingB]);
+  assert.equal(harness.state.session, "session-B");
+  assert.equal(
+    harness.state.messages.some((message) => message.text === "stale A"),
+    false,
   );
 });
 

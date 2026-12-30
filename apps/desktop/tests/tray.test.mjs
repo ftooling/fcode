@@ -1378,10 +1378,13 @@ test("a session picked while openWorkspace waits is kept (issue 160)", async () 
   const harness = createWorkspaceActionsHarness({
     selectWorkspace: (path) => {
       selectedPaths.push(path);
-      selectStarted();
-      return new Promise((resolve) => {
-        releaseSelect = () => resolve({ cwd: path, branch: "main" });
-      });
+      if (path === "/workspace/routed") {
+        selectStarted();
+        return new Promise((resolve) => {
+          releaseSelect = () => resolve({ cwd: path, branch: "main" });
+        });
+      }
+      return Promise.resolve({ cwd: path, branch: "main" });
     },
   });
   const switches = [];
@@ -1415,7 +1418,7 @@ test("a session picked while openWorkspace waits is kept (issue 160)", async () 
   await restoring;
   await selection.applyStartupSession();
 
-  assert.deepEqual(selectedPaths, ["/workspace/routed"]);
+  assert.deepEqual(selectedPaths, ["/workspace/routed", "/workspace/original"]);
   assert.equal(harness.state.cwd, "/workspace/original");
   assert.equal(harness.state.session, "ses-B");
   assert.equal(harness.draftCalls(), 0);
@@ -1424,13 +1427,17 @@ test("a session picked while openWorkspace waits is kept (issue 160)", async () 
 
 test("user environment choice during a cancelled restore is kept", async () => {
   let releaseRoute;
+  let daemonActive = "local";
   const harness = createWorkspaceActionsHarness({
     parseWorkspaceEnvironment: routedSshParser,
     apiPost: async (path, body) => {
-      if (path === "/api/v1/environments/active" && body?.id === "ssh:dev") {
-        await new Promise((resolve) => {
-          releaseRoute = resolve;
-        });
+      if (path === "/api/v1/environments/active") {
+        daemonActive = String(body?.id ?? "");
+        if (body?.id === "ssh:dev") {
+          await new Promise((resolve) => {
+            releaseRoute = resolve;
+          });
+        }
       }
       return {};
     },
@@ -1449,13 +1456,15 @@ test("user environment choice during a cancelled restore is kept", async () => {
   assert.equal(harness.storage.get("fcode-environment"), "ssh:other");
   releaseRoute();
   await restoring;
+  for (let attempt = 0; attempt < 20; attempt += 1) await nextWorkspaceTick();
   assert.equal(harness.state.cwd, "/workspace/original");
   assert.equal(harness.state.activeEnvironmentId, "ssh:other");
   assert.equal(harness.storage.get("fcode-environment"), "ssh:other");
+  assert.equal(daemonActive, "ssh:other");
   const activePosts = harness.apiPostCalls
     .filter((call) => call.path === "/api/v1/environments/active")
     .map((call) => call.body.id);
-  assert.deepEqual(activePosts, ["ssh:dev", "ssh:other"]);
+  assert.deepEqual(activePosts, ["ssh:dev", "ssh:other", "ssh:other"]);
 });
 
 test("cancelled startup restore never binds the startup environment to a newer session", async () => {
@@ -1517,6 +1526,73 @@ test("a newer user workspace selection replaces a waiting startup workspace", as
   await Promise.all([restoring, opening]);
   assert.deepEqual(selectedPaths, ["/workspace/routed", "/workspace/user"]);
   assert.equal(harness.state.cwd, "/workspace/user");
+});
+
+test("cancelled workspace restore reconciles native workspace after selection", async () => {
+  let releaseEnv;
+  let activePosts = 0;
+  let nativeWorkspace = "/workspace/original";
+  const harness = createWorkspaceActionsHarness({
+    selectWorkspace: async (path) => {
+      nativeWorkspace = path;
+      return { cwd: path, branch: "main" };
+    },
+    apiPost: async (path) => {
+      if (path === "/api/v1/environments/active") {
+        activePosts += 1;
+        if (activePosts === 1) {
+          await new Promise((resolve) => {
+            releaseEnv = resolve;
+          });
+        }
+      }
+      return {};
+    },
+  });
+  const restoring = harness.actions.openWorkspace("/workspace/startup", {
+    preserveSelectionEpoch: true,
+    selectionSource: "startup",
+  });
+  for (let attempt = 0; attempt < 20 && !releaseEnv; attempt += 1) await nextWorkspaceTick();
+  assert.ok(releaseEnv, "environment sync should be pending");
+  assert.equal(nativeWorkspace, "/workspace/startup");
+  harness.state.selectionEpoch = 1;
+  releaseEnv();
+  await restoring;
+  assert.equal(harness.state.cwd, "/workspace/original");
+  assert.equal(nativeWorkspace, "/workspace/original");
+});
+
+test("cancelled deferred environment sync reconciles completed daemon write", async () => {
+  let releaseRoute;
+  let daemonActive = "local";
+  const harness = createWorkspaceActionsHarness({
+    parseWorkspaceEnvironment: routedSshParser,
+    apiPost: async (path, body) => {
+      if (path === "/api/v1/environments/active") {
+        daemonActive = String(body?.id ?? "");
+        if (body?.id === "ssh:dev") {
+          await new Promise((resolve) => {
+            releaseRoute = resolve;
+          });
+        }
+      }
+      return {};
+    },
+  });
+  const restoring = harness.actions.openWorkspace("/workspace/routed", {
+    preserveSelectionEpoch: true,
+    selectionSource: "startup",
+  });
+  for (let attempt = 0; attempt < 20 && !releaseRoute; attempt += 1) await nextWorkspaceTick();
+  assert.ok(releaseRoute, "environment sync should be pending");
+  assert.equal(daemonActive, "ssh:dev");
+  harness.state.selectionEpoch = 1;
+  releaseRoute();
+  await restoring;
+  assert.equal(harness.state.activeEnvironmentId, "local");
+  assert.equal(harness.storage.get("fcode-environment"), undefined);
+  assert.equal(daemonActive, "local");
 });
 
 test("desktop boot retries startup restoration on reconnect and ends the block", async () => {

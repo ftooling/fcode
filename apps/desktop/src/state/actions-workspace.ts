@@ -49,18 +49,49 @@ type UiStateAlias = {
 };
 
 let workspaceSelectionTail: Promise<unknown> = Promise.resolve();
+let workspaceWriteSerial = 0;
+let lastNativeWorkspaceWrite: { token: number } | null = null;
+
+interface ResolvedWorkspaceSelection {
+  info: Json | null;
+  token: number | null;
+}
 
 function selectWorkspaceWhenCurrent(
   resolvedPath: string,
   context: SelectionContext,
-): Promise<Json | null> {
+): Promise<ResolvedWorkspaceSelection> {
   const previous = workspaceSelectionTail;
   const pending = previous.catch(() => undefined).then(async () => {
-    if (context.cancelled()) return null;
-    return await selectWorkspace(resolvedPath);
+    if (context.cancelled()) return { info: null, token: null };
+    const token = ++workspaceWriteSerial;
+    const info = await selectWorkspace(resolvedPath);
+    lastNativeWorkspaceWrite = { token };
+    return { info, token };
   });
   workspaceSelectionTail = pending.catch(() => undefined);
   return pending;
+}
+
+/**
+ * Restore the native workspace after a cancelled task already committed a
+ * resolution. Skip the restore when a newer workspace write now owns it.
+ */
+async function reconcileUncommittedWorkspace(
+  token: number | null,
+  previousWorkspace: string,
+): Promise<void> {
+  if (token === null) return;
+  const previous = workspaceSelectionTail;
+  const pending = previous.catch(() => undefined).then(async () => {
+    if (lastNativeWorkspaceWrite?.token !== token) return;
+    const target = previousWorkspace || state.cwd;
+    if (!target) return;
+    await selectWorkspace(target);
+    lastNativeWorkspaceWrite = { token: ++workspaceWriteSerial };
+  });
+  workspaceSelectionTail = pending.catch(() => undefined);
+  await pending.catch(() => undefined);
 }
 
 export async function openWorkspace(path: string, options: NewDraftOptions = {}): Promise<void> {
@@ -83,7 +114,9 @@ async function openWorkspaceTask(
   context: SelectionContext,
 ): Promise<void> {
   const epochAtStart = state.selectionEpoch;
+  const workspaceBefore = state.cwd;
   let committed = false;
+  let nativeWriteToken: number | null = null;
   const scoped: SelectionContext = {
     source: context.source,
     scopes: context.scopes,
@@ -119,8 +152,13 @@ async function openWorkspaceTask(
     // applied after every await has passed a cancellation checkpoint.
     let info: Json | null = { cwd: resolvedPath, branch: branchHint };
     if (!isSsh) {
-      info = await selectWorkspaceWhenCurrent(resolvedPath, scoped);
-      if (scoped.cancelled() || !info) return;
+      const selection = await selectWorkspaceWhenCurrent(resolvedPath, scoped);
+      nativeWriteToken = selection.token;
+      if (scoped.cancelled() || !selection.info) {
+        await reconcileUncommittedWorkspace(nativeWriteToken, workspaceBefore);
+        return;
+      }
+      info = selection.info;
     }
 
     // Opening a project always syncs the active environment to the project's
@@ -130,7 +168,10 @@ async function openWorkspaceTask(
       context: scoped,
       deferApply: true,
     });
-    if (scoped.cancelled()) return;
+    if (scoped.cancelled()) {
+      await reconcileUncommittedWorkspace(nativeWriteToken, workspaceBefore);
+      return;
+    }
 
     state.cwd = String(info.cwd ?? resolvedPath);
     state.branch = String(info.branch ?? branchHint);
@@ -145,6 +186,7 @@ async function openWorkspaceTask(
     if (menu) menu.hidden = true;
     syncWindowTitle();
     committed = true;
+    nativeWriteToken = null;
     newDraft({ ...options, fromSelectionTask: true });
     const committedCwd = state.cwd;
     const committedEnv = state.activeEnvironmentId || "local";
@@ -154,6 +196,7 @@ async function openWorkspaceTask(
       await fetchWorkspaceRepos(committedCwd, { onlyIfCurrent: true, envId: committedEnv });
     }
   } catch (error) {
+    await reconcileUncommittedWorkspace(nativeWriteToken, workspaceBefore);
     if (!scoped.cancelled()) hooks.toast(`workspace failed: ${String(error)}`);
   }
 }
@@ -208,6 +251,38 @@ function scopeContextToEpoch(context: SelectionContext, epoch: number): Selectio
   };
 }
 
+interface EnvironmentIntent {
+  serial: number;
+  id: string;
+}
+
+let environmentIntentSerial = 0;
+let latestEnvironmentIntent: EnvironmentIntent | null = null;
+
+/**
+ * After a cancelled sync already wrote the daemon, restore the daemon to the
+ * winning selection. Re-check after each write so a newer choice is never
+ * overwritten by a stale reconciliation.
+ */
+async function reconcileCancelledEnvironmentWrite(
+  intent: EnvironmentIntent,
+): Promise<void> {
+  let lastPostedId = intent.id;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const latest = latestEnvironmentIntent;
+    const winningId = latest && latest.serial > intent.serial
+      ? latest.id
+      : ((state.activeEnvironmentId || "local").trim() || "local");
+    if (winningId === lastPostedId) return;
+    try {
+      await apiPost("/api/v1/environments/active", { id: winningId });
+    } catch {
+      return;
+    }
+    lastPostedId = winningId;
+  }
+}
+
 /** Sync the daemon + UI labels to one environment id (without opening a browser). */
 async function syncActiveEnvironmentId(
   id: string,
@@ -222,6 +297,8 @@ async function syncActiveEnvironmentId(
   const cancelled = () => Boolean(context?.cancelled());
   if (cancelled()) return null;
   const sessionAtStart = state.session;
+  const intent: EnvironmentIntent = { serial: ++environmentIntentSerial, id: targetId };
+  latestEnvironmentIntent = intent;
   const applyState = () => {
     state.activeEnvironmentId = targetId;
     try {
@@ -237,8 +314,10 @@ async function syncActiveEnvironmentId(
   };
   const applyEarly = Boolean(options.applyBeforeSync) && !options.deferApply;
   if (applyEarly) applyState();
+  let activeWriteCompleted = false;
   try {
     await apiPost("/api/v1/environments/active", { id: targetId });
+    activeWriteCompleted = true;
     if (!cancelled() && sessionAtStart && state.session === sessionAtStart) {
       await apiPost(`/api/v1/sessions/${sessionAtStart}/environment`, {
         environment_id: targetId,
@@ -249,7 +328,10 @@ async function syncActiveEnvironmentId(
       hooks.toast(`environment sync failed: ${String(error)}`);
     }
   }
-  if (cancelled()) return null;
+  if (cancelled()) {
+    if (activeWriteCompleted) await reconcileCancelledEnvironmentWrite(intent);
+    return null;
+  }
   if (!applyEarly) applyState();
   hooks.renderChat();
   hooks.renderSidePanel();
