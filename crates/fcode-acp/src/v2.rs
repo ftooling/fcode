@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v2::schema::{
     AgentCapabilities, AgentMessage, AuthMethod, AuthMethodTerminal, CancelSessionNotification,
-    CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk,
+    CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk, ErrorStopReason,
     IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse, LoginAuthRequest,
     LoginAuthResponse, LogoutAuthRequest, LogoutAuthResponse, McpCapabilities, McpHttpCapabilities,
     McpServer, McpStdioCapabilities, MessageId, NewSessionRequest, NewSessionResponse,
@@ -200,7 +200,7 @@ where
                             );
                         }
                     };
-                    if logged_out {
+                    if logged_out || !executor.is_ready() {
                         sessions.finish_prompt(&session_id, &cancel);
                         return responder
                             .respond_with_error(auth_required_error(terminal_enabled));
@@ -402,16 +402,30 @@ async fn execute_turn(
                     }
                     let _ = send_v2_event(&connection, &request.session_id, &streamed, event);
                 }
-                let _ = send_idle(&connection, &request, None);
-                let protocol_error = match error {
+                match error {
                     crate::executor::ExecutorError::Unconfigured => {
-                        auth_required_error(terminal_enabled)
+                        // The user message was already inserted. ACP v2 requires
+                        // the prompt response to stay successful and carries the
+                        // failure in the terminal idle state instead.
+                        let protocol_error: agent_client_protocol::v2::schema::Error =
+                            auth_required_error(terminal_enabled).into();
+                        let stop = StopReason::Error(ErrorStopReason::new().error(protocol_error));
+                        let responded = responder.respond(PromptResponse::new(user_message_id));
+                        let result = match responded {
+                            Ok(()) => send_idle(&connection, &request, Some(stop)),
+                            Err(error) => Err(error),
+                        };
+                        sessions.finish_prompt(&session_id, &cancel);
+                        return result;
                     }
-                    other => Error::internal_error().data(other.to_string()),
-                };
-                let response = responder.respond_with_error(protocol_error);
-                sessions.finish_prompt(&session_id, &cancel);
-                return response;
+                    other => {
+                        let _ = send_idle(&connection, &request, None);
+                        let protocol_error = Error::internal_error().data(other.to_string());
+                        let response = responder.respond_with_error(protocol_error);
+                        sessions.finish_prompt(&session_id, &cancel);
+                        return response;
+                    }
+                }
             }
         };
     while let Ok(event) = event_rx.try_recv() {

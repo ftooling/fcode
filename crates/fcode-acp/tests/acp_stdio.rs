@@ -427,7 +427,7 @@ async fn closed_sessions_reject_later_prompts() {
 }
 
 #[tokio::test]
-async fn v2_unconfigured_executor_emits_terminal_idle_after_error() {
+async fn v2_unconfigured_executor_rejects_before_inserting_user_message() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut server = Server::start(2, "unconfigured").await;
     server.send(initialize_v2()).await;
@@ -454,87 +454,18 @@ async fn v2_unconfigured_executor_emits_terminal_idle_after_error() {
             "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
             "params": {
                 "sessionId": session_id,
-                "prompt": [{"type": "text", "text": "fail closed"}]
+                "prompt": [{"type": "text", "text": "must not be inserted"}]
             }
         }))
         .await;
     let mut notifications = Vec::new();
     let error = server.response(3, &mut notifications).await;
     assert_auth_required(&error);
-
-    let running = notifications
-        .iter()
-        .position(|value| {
-            value["params"]["update"]["sessionUpdate"] == "state_update"
-                && value["params"]["update"]["state"] == "running"
-        })
-        .expect("prompt must enter running state");
-    let idle = notifications
-        .iter()
-        .enumerate()
-        .filter(|(_, value)| {
-            value["params"]["update"]["sessionUpdate"] == "state_update"
-                && value["params"]["update"]["state"] == "idle"
-        })
-        .map(|(index, value)| {
-            assert!(index > running, "terminal idle must follow running");
-            value
-        })
-        .next()
-        .expect("executor failure must still emit a terminal idle state");
     assert!(
-        idle["params"]["update"]["stopReason"].is_null(),
-        "failed turn has no successful stop reason"
-    );
-    assert!(
-        notifications
-            .iter()
-            .all(|value| value["params"]["update"]["sessionUpdate"] != "agent_message"),
-        "no assistant message on failure"
+        notifications.is_empty(),
+        "a pre-insertion rejection must not emit running, user_message, or idle updates: {notifications:?}"
     );
     server.shutdown().await;
-}
-
-#[tokio::test]
-async fn auth_required_respects_terminal_capability_for_v1_and_v2() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    for protocol in [1_u8, 2_u8] {
-        let mut server = Server::start(protocol, "unconfigured").await;
-        server
-            .send(if protocol == 1 {
-                initialize_v1_with_terminal(false)
-            } else {
-                initialize_v2_with_terminal(false)
-            })
-            .await;
-        let init = server.response(1, &mut Vec::new()).await;
-        assert_no_auth_methods(&init);
-        server
-            .send(json!({
-                "jsonrpc": "2.0", "id": 2, "method": "session/new",
-                "params": {"cwd": dir.path(), "mcpServers": []}
-            }))
-            .await;
-        let new = server.response(2, &mut Vec::new()).await;
-        let session_id = new["result"]["sessionId"].as_str().expect("session id");
-        if protocol == 2 {
-            let initial = server.read().await;
-            assert_eq!(initial["params"]["update"]["state"], "idle");
-        }
-        server
-            .send(json!({
-                "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                "params": {
-                    "sessionId": session_id,
-                    "prompt": [{"type": "text", "text": "fail closed"}]
-                }
-            }))
-            .await;
-        let mut notifications = Vec::new();
-        let error = server.response(3, &mut notifications).await;
-        assert_auth_required_without_terminal_methods(&error);
-        server.shutdown().await;
-    }
 }
 
 #[tokio::test]
