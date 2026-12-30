@@ -53,7 +53,9 @@ kapısından geçer.
 
 - Yol politikası hedefleri kanonikleştirir, dizin kaçışlarını ve sembolik bağlantı
   kaçışlarını reddeder ve kimlik bilgisi depoları, anahtar malzemesi, `.env*`,
-  `.git` ile `.fcode` için yerleşik katı retleri uygular. Bir depo sınırı
+  `.git` ile `.fcode` için yerleşik katı retleri uygular. Yerleşik politika
+  `.env.example`, `.env.sample` ve `.env.template` şablonlarına açıkça izin
+  verirken gerçek `.env*` gizli dosyaları engellenmiş kalır. Bir depo sınırı
   `.fcode/policy.toml` yazma izin listeleri ve katı ret kurallarıyla
   daraltabilir, ancak genişletemez.
 - Kabuk komutları çıplak izin listesindeki adlardan olmalı, temizlenmiş bir
@@ -108,12 +110,15 @@ kalır. Dikey paketler v2; doğrulanmış modlar, istemler ve host tarafından
 kaçışlı metin olarak çizilen bildirimsel JSON panelleri ekler; hiçbir eklenti
 HTML, CSS veya JavaScript'i çalıştırılmaz.
 
-Harness köprüleri, sınırlı bir görevi başka bir düzeneğe devrederken çalışma
-alanı kapsamını, journal'ı ve onay sınırını fcode'da tutan isteğe bağlı bir MCP
-devir sözleşmesidir. Üç eşlik eden köprü deposu (`agy-bridge`, `codex-bridge` ve
-`claude-bridge`) planlanmıştır ve v1.1.0'da pakete dahil değildir; manifest ve
-kurulum yolu vardır ve altı yerel MCP ön ayarı bugün çalışır. Bkz.
-[Harness Köprüleri](./harness-bridges.md) ve [Uzantılar](./extensions.md).
+Harness köprüleri, sınırlı bir görevi başka bir düzeneğe devretmek için isteğe
+bağlı bir MCP devir sözleşmesidir. fcode köprü manifestindeki `workspace_scope`
+alanını doğrular, journal'ı tutar ve çalışma alanı kapsamı ile onayları
+iletir; kapsamı ve onay sınırını kendi çalışma zamanı içinde uygulamak köprü
+sürecinin sorumluluğundadır. Üç eşlik eden köprü deposu (`agy-bridge`,
+`codex-bridge` ve `claude-bridge`) planlanmıştır ve v1.1.0'da pakete dahil
+değildir; manifest ve kurulum yolu vardır ve altı yerel MCP ön ayarı bugün
+çalışır. Bkz. [Harness Köprüleri](./harness-bridges.md) ve
+[Uzantılar](./extensions.md).
 
 ## Dürüst ödünleşimler
 

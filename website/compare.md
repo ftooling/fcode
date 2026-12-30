@@ -51,7 +51,9 @@ every side effect passes through a daemon-side gate that fails closed.
 
 - Path policy canonicalizes targets, rejects traversal and symlink escapes, and
   enforces built-in hard denies for credential stores, key material, `.env*`,
-  `.git`, and `.fcode`. A repository can tighten the boundary with
+  `.git`, and `.fcode`. The built-in policy explicitly permits `.env.example`,
+  `.env.sample`, and `.env.template` templates while real `.env*` secret files
+  stay blocked. A repository can tighten the boundary with
   `.fcode/policy.toml` write allowlists and hard deny rules, but cannot widen it.
 - Shell commands must be bare allowlisted names, run with a sanitized
   environment and a 180 second timeout, and execute through the OS sandbox:
@@ -102,10 +104,12 @@ declarative JSON panels rendered as escaped text by the host; no plugin HTML,
 CSS, or JavaScript executes.
 
 Harness bridges are an optional MCP delegation contract for handing a bounded
-task to another harness while fcode keeps the workspace scope, journal, and
-approval boundary. The three companion bridge repositories (`agy-bridge`,
-`codex-bridge`, and `claude-bridge`) are planned and not bundled in v1.1.0; the
-manifest and install path exist, and the six native MCP presets work today. See
+task to another harness. fcode validates `workspace_scope` in the bridge
+manifest, keeps the journal, and forwards the workspace scope and approvals;
+the bridge process itself is responsible for enforcing them inside its own
+runtime. The three companion bridge repositories (`agy-bridge`, `codex-bridge`,
+and `claude-bridge`) are planned and not bundled in v1.1.0; the manifest and
+install path exist, and the six native MCP presets work today. See
 [Harness Bridges](./harness-bridges.md) and [Extensions](./extensions.md).
 
 ## Honest trade-offs

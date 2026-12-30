@@ -108,7 +108,7 @@ fcode run "..."      # tek seferlik başsız çalıştırma
 
 ## Kıyaslamalar
 
-v1.0.6 kanıtı ([çalıştırma 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json)): Ubuntu'da 1.27 ms sıcak `fcode --version` açılışı (Windows'ta 30.92 ms), aynı komut için 4.1 MiB tepe RSS, 46,269 `LINE#HASH` düzenleme/s ve Hermes Harness-Bench'te 7/7 (100.0%). Tam tablolar: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+v1.0.6 kanıtı ([çalıştırma 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json)): Ubuntu'da 1.27 ms sıcak `fcode --version` açılışı (Windows'ta 30.92 ms), aynı komut için 4.1 MiB tepe RSS, 46.269 `LINE#HASH` düzenleme/s ve Hermes Harness-Bench'te 7/7 (100.0%). Tam tablolar: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 <details>
 <summary>fcode nasıl karşılaştırılır (üst kaynak belgeler 2026-12-23 tarihinde denetlendi; ölçülen CLI sürümleri 51396888809 çalıştırmasından ve results.json dosyasından)</summary>

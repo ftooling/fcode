@@ -170,7 +170,7 @@ Her yama sürümü dahil tam liste için
 | v1.0.7 | 2026-12-26 | İşletim sistemi sandbox yardımcısı, yerel Python'suz değerlendirme paketi, çok depolu yönlendirme, sıkılaştırılmış yükleyiciler | [v1.0.7](https://github.com/ftooling/fcode/releases/tag/v1.0.7) |
 | v1.0.4 | 2026-12-21 | Adım bütçesi, duraklat ve devam et, tipli daemon hataları, UI cilası, genel ağaç temizliği | [v1.0.4](https://github.com/ftooling/fcode/releases/tag/v1.0.4) |
 | v1.0.3 | 2026-12-20 | Sağlayıcı, masaüstü UX, gizlilik ve sürüm cilası | [v1.0.3](https://github.com/ftooling/fcode/releases/tag/v1.0.3) |
-| v1.0.2 | 2026-12-20 | Masaüstü bağlam menüleri, `@` dosya bahisleri, güncelleme hapı, sürüm notları beslemesi | [v1.0.2](https://github.com/ftooling/fcode/releases/tag/v1.0.2) |
+| v1.0.2 | 2026-12-20 | Masaüstü bağlam menüleri, `@` ile dosya referansları, güncelleme hapı, sürüm notları beslemesi | [v1.0.2](https://github.com/ftooling/fcode/releases/tag/v1.0.2) |
 | v1.0.1 | 2026-12-19 | Tekrarlanabilir kıyaslama iş akışı ve Windows ölçüm düzeltmeleri | [v1.0.1](https://github.com/ftooling/fcode/releases/tag/v1.0.1) |
 | v1.0.0 | 2026-12-18 | İlk genel sürüm: yerel Rust daemon, TUI, masaüstü uygulaması, MCP/ACP, bellek, `/swarm` | [v1.0.0](https://github.com/ftooling/fcode/releases/tag/v1.0.0) |
 
