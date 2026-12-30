@@ -45,6 +45,8 @@ scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install f
 
 Try it without installing: `npx @ftooling/fcode`.
 
+Desktop app for Windows: the installer is on the [latest release](https://github.com/ftooling/fcode/releases/latest).
+
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
 SignPath Foundation has approved fcode; test-signing CI is active, and production Authenticode signing turns on once the HSM release certificate is issued. Until then releases are unsigned and verified with `SHA256SUMS.txt` (see [SECURITY.md](SECURITY.md)).
