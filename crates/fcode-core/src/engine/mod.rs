@@ -491,8 +491,37 @@ impl SessionEngine {
         dispatcher: Option<Arc<dyn ToolDispatcher>>,
         approvals: Option<Arc<dyn ApprovalGate>>,
     ) -> Result<Self, CoreError> {
+        Self::open_with_parts_and_wait(
+            path,
+            backend,
+            dispatcher,
+            approvals,
+            WRITER_LOCK_WAIT,
+            || {},
+        )
+    }
+
+    /// Test-only entry point that overrides the writer-lock wait window so
+    /// tests of a live owner stay fast.
+    #[doc(hidden)]
+    pub fn open_with_writer_lock_wait(
+        path: impl AsRef<Path>,
+        backend: SharedBackend,
+        wait: Duration,
+    ) -> Result<Self, CoreError> {
+        Self::open_with_parts_and_wait(path, backend, None, None, wait, || {})
+    }
+
+    fn open_with_parts_and_wait(
+        path: impl AsRef<Path>,
+        backend: SharedBackend,
+        dispatcher: Option<Arc<dyn ToolDispatcher>>,
+        approvals: Option<Arc<dyn ApprovalGate>>,
+        wait: Duration,
+        on_contention: impl FnMut(),
+    ) -> Result<Self, CoreError> {
         let path = canonical_db_path(path.as_ref())?;
-        let lock = acquire_writer_lock(&path)?;
+        let lock = acquire_writer_lock_with_wait(&path, wait, on_contention)?;
         let store = MemoryStore::open(&path)?;
         Self::from_parts(store, backend, dispatcher, approvals, Some(lock))
     }

@@ -24,16 +24,20 @@ pub(super) fn canonical_db_path(path: &Path) -> Result<PathBuf, CoreError> {
     Ok(parent.join(name))
 }
 
-/// How long [`acquire_writer_lock`] waits for a lagging lock release before
-/// declaring the journal owned by another engine. The OS frees a record lock
-/// when the previous owner's last handle closes, which can land scheduler
-/// ticks after that owner stopped using the journal; a macOS CI runner lost
-/// that race on a same-process reopen. The workspace lock registry bounds
-/// its waits the same way.
-const WRITER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
-const WRITER_LOCK_RETRIES: u32 = 80;
+/// How long the writer lock waits for a lagging release before declaring the
+/// journal owned by another engine. The OS frees a record lock when the
+/// previous owner's last handle closes, which can take seconds on a slow or
+/// busy disk during a fast daemon restart. Tests use the inner wait argument
+/// to keep live-owner refusal fast.
+pub(super) const WRITER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Poll interval while the previous writer releases its handle.
+const WRITER_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
-pub(super) fn acquire_writer_lock(path: &Path) -> Result<File, CoreError> {
+pub(super) fn acquire_writer_lock_with_wait(
+    path: &Path,
+    wait: std::time::Duration,
+    mut on_contention: impl FnMut(),
+) -> Result<File, CoreError> {
     let mut lock_name = path.as_os_str().to_os_string();
     lock_name.push(".lock");
     let lock_path = PathBuf::from(lock_name);
@@ -46,21 +50,29 @@ pub(super) fn acquire_writer_lock(path: &Path) -> Result<File, CoreError> {
         .map_err(|error| CoreError::Workspace(format!("journal lock: {error}")))?;
     // A held lock is a real contention signal, so retry only on lock-busy
     // errors and keep the wait bounded: a live second engine is still
-    // refused, just after up to `WRITER_LOCK_WAIT * WRITER_LOCK_RETRIES`.
-    for _ in 0..WRITER_LOCK_RETRIES {
+    // refused once the wait window closes.
+    let deadline = std::time::Instant::now() + wait;
+    loop {
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(file),
             Err(error) if !is_lock_busy(&error) => {
                 return Err(CoreError::Workspace(format!("journal lock: {error}")));
             }
-            Err(_) => std::thread::sleep(WRITER_LOCK_WAIT),
+            Err(_) => {
+                on_contention();
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                std::thread::sleep(WRITER_LOCK_POLL.min(deadline - now));
+            }
         }
     }
     // The wait window closed: contention now means a live second engine.
     match file.try_lock_exclusive() {
         Ok(()) => Ok(file),
         Err(error) if is_lock_busy(&error) => Err(CoreError::Workspace(format!(
-            "journal {} is already owned by another engine",
+            "journal {} is already owned by another engine (the fcode daemon or another fcode app); close the other app or stop its daemon (press Ctrl+C in the terminal running `fcode daemon`, or Quit fcode from the desktop tray), then try again",
             path.display()
         ))),
         Err(error) => Err(CoreError::Workspace(format!("journal lock: {error}"))),
@@ -672,5 +684,41 @@ mod path_tests {
             path.file_name().and_then(|n| n.to_str()),
             Some("fcode.sqlite3")
         );
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn writer_lock_waits_for_a_signalled_release() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("engine.sqlite3");
+        let held =
+            acquire_writer_lock_with_wait(&db, Duration::from_secs(5), || {}).expect("hold lock");
+        let (contended_tx, contended_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            release_rx.recv().expect("release signal");
+            drop(held);
+        });
+        let opener = std::thread::spawn(move || {
+            acquire_writer_lock_with_wait(&db, Duration::from_secs(5), || {
+                let _ = contended_tx.send(());
+            })
+        });
+        contended_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("contention observed before release");
+        release_tx.send(()).expect("signal owner to release");
+        let lock = opener
+            .join()
+            .expect("opener thread")
+            .expect("lock acquired after release");
+        drop(lock);
+        owner.join().expect("owner thread");
     }
 }

@@ -572,12 +572,16 @@ async fn publish_delta_broadcasts_delta_notification() {
     }
 }
 
-#[tokio::test]
-async fn journal_has_one_exclusive_writer() {
+#[test]
+fn journal_has_one_exclusive_writer() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("fcode.sqlite3");
     let first = SessionEngine::open(&db, ScriptedBackend::new(Vec::new())).expect("first engine");
-    let second = SessionEngine::open(&db, ScriptedBackend::new(Vec::new()));
+    let second = SessionEngine::open_with_writer_lock_wait(
+        &db,
+        ScriptedBackend::new(Vec::new()),
+        Duration::from_millis(20),
+    );
     assert!(second.is_err(), "a second writer must be rejected");
     drop(first);
     SessionEngine::open(&db, ScriptedBackend::new(Vec::new())).expect("lock released");
@@ -2943,21 +2947,30 @@ async fn a_large_partial_is_journaled_whole_when_the_frame_fits_it() {
 #[test]
 fn open_waits_for_a_dying_previous_owner_to_release_the_journal() {
     // The journal writer lock releases when the previous owner's last
-    // handle closes, which the OS may delay by scheduler ticks after that
-    // owner stopped using the journal: a macOS CI runner reopened the
-    // journal in the same instant the previous engine's last Arc dropped
-    // and the reopen lost the race. Reopening must wait briefly for the
-    // lagging release. The wait stays bounded, so a second engine that is
-    // actually alive and running is still refused (see the paired test).
+    // handle closes, which the OS may delay after that owner stopped using
+    // the journal: a slow disk during a fast restart can lose the reopen
+    // race. Reopening waits for the lagging release, and the release is
+    // signalled instead of guessed with a fixed sleep.
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("engine.sqlite3");
     let previous =
         SessionEngine::open(&db, Arc::new(FailingBackend)).expect("open previous engine");
+    let (opener_started_tx, opener_started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
     let dying = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(120));
+        release_rx.recv().expect("release signal");
         drop(previous);
     });
-    let reopened = SessionEngine::open(&db, Arc::new(FailingBackend))
+    let opener_db = db.clone();
+    let opener = std::thread::spawn(move || {
+        opener_started_tx.send(()).expect("opener started signal");
+        SessionEngine::open(&opener_db, Arc::new(FailingBackend))
+    });
+    opener_started_rx.recv().expect("opener thread started");
+    release_tx.send(()).expect("signal dying owner to release");
+    let reopened = opener
+        .join()
+        .expect("opener thread")
         .expect("reopen must wait out a lagging lock release");
     drop(reopened);
     dying.join().expect("dying owner thread");
@@ -2967,19 +2980,27 @@ fn open_waits_for_a_dying_previous_owner_to_release_the_journal() {
 fn open_still_refuses_a_journal_a_live_engine_holds() {
     // The bounded wait must not soften the exclusivity contract: an engine
     // that is alive and holding the journal loses the reopen with the same
-    // clear error once the wait window closes.
+    // clear error once the wait window closes. The inner wait override keeps
+    // this refusal fast while the product default stays five seconds.
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("engine.sqlite3");
     let holder = SessionEngine::open(&db, Arc::new(FailingBackend)).expect("open holder");
-    let error = match SessionEngine::open(&db, Arc::new(FailingBackend)) {
+    let error = match SessionEngine::open_with_writer_lock_wait(
+        &db,
+        Arc::new(FailingBackend),
+        Duration::from_millis(20),
+    ) {
         Ok(_) => panic!("a live engine must keep the journal"),
         Err(error) => error,
     };
+    let message = error.to_string();
     assert!(
-        error
-            .to_string()
-            .contains("already owned by another engine"),
+        message.contains("already owned by another engine"),
         "unexpected error: {error}"
+    );
+    assert!(
+        message.contains("fcode daemon") && message.contains("close the other app"),
+        "error should say what holds the journal and how to stop it: {error}"
     );
     drop(holder);
 }
