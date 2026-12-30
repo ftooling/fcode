@@ -140,7 +140,7 @@ concurrent runs do not share one global lock registry. Treat the bus as per-run
 prevention plus reporting, not as a distributed transaction.
 
 <figure class="shot">
-  <img src="/demo/fcode-desktop-mission-panel-dark.webp" width="454" height="654" alt="fcode desktop Mission Control panel showing agents, running workers, file-lock badges, and the agent message log for a /swarm run." loading="eager" decoding="async" />
+  <img src="/demo/fcode-desktop-mission-panel-dark.webp" width="454" height="654" alt="fcode desktop Mission Control panel showing agents, running workers, file-lock badges, and the agent message log for a /swarm run." loading="lazy" decoding="async" />
   <figcaption>Mission Control showing a native /swarm run with its agents, file locks, and messages.</figcaption>
 </figure>
 

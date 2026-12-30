@@ -42,16 +42,11 @@ const VIEWPORTS = [
 ];
 const DEMO_FILES = [
   "fcode-attach.gif",
-  "fcode-desktop-automations-dark.webp",
   "fcode-desktop-diff-panel-dark.webp",
-  "fcode-desktop-mcp-dark.webp",
   "fcode-desktop-mission-panel-dark.webp",
-  "fcode-desktop-notes-dark.webp",
   "fcode-desktop-notes-panel-dark.webp",
   "fcode-desktop-session-dark.webp",
   "fcode-desktop-session-light.webp",
-  "fcode-desktop-swarm-dark.webp",
-  "fcode-desktop-verticals-dark.webp",
   "fcode-desktop-verticals-status-dark.webp",
   "fcode-install-tui.gif",
   "fcode-swarm-mcp.gif",

@@ -27,17 +27,10 @@ const { chromium } = desktopRequire("playwright");
 const sharp = websiteRequire("sharp");
 
 const SESSION_ID = "019b0000-0000-7000-8000-000000000001";
-const FULL_WIDTH = 1680;
-const FULL_HEIGHT = 1050;
 const MAX_BYTES = 120 * 1024;
 const EXPECTED = {
   "fcode-desktop-session-dark.webp": [1680, 1050],
   "fcode-desktop-session-light.webp": [1680, 1050],
-  "fcode-desktop-automations-dark.webp": [1680, 1050],
-  "fcode-desktop-mcp-dark.webp": [1680, 1050],
-  "fcode-desktop-swarm-dark.webp": [1680, 1050],
-  "fcode-desktop-verticals-dark.webp": [1680, 1050],
-  "fcode-desktop-notes-dark.webp": [1680, 1050],
   "fcode-desktop-mission-panel-dark.webp": [742, 1068],
   "fcode-desktop-diff-panel-dark.webp": [742, 530],
   "fcode-desktop-notes-panel-dark.webp": [686, 510],
@@ -125,13 +118,9 @@ async function assertCleanSession(page, label, version) {
   }
 }
 
-async function writeWebp(png, name, { resize = false } = {}) {
+async function writeWebp(png, name) {
   const target = path.join(outDir, name);
-  let pipeline = sharp(png);
-  if (resize) {
-    pipeline = pipeline.resize(FULL_WIDTH, FULL_HEIGHT, { fit: "fill" });
-  }
-  const buffer = await pipeline.webp({ quality: 88, effort: 6, smartSubsample: true }).toBuffer();
+  const buffer = await sharp(png).webp({ quality: 88, effort: 6, smartSubsample: true }).toBuffer();
   writeFileSync(target, buffer);
   const size = statSync(target).size;
   if (size < 4096) throw new Error(`picture ${name} is suspiciously small (${size} bytes)`);
@@ -239,28 +228,8 @@ try {
   results.push(await writeWebp(await sessionPage.screenshot({ type: "png" }), "fcode-desktop-session-light.webp"));
   await sessionPage.close();
 
-  // Full-window docs captures at 1440x900 and 2x density (2880x1800 source),
-  // published at 1680x1050.
+  // Inspector panel captures at 1440x900 and 2x density.
   const page = await stagePage(browser);
-  await page.goto(url, { waitUntil: "networkidle" });
-  await page.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
-  await page.locator(".tool-group").first().waitFor({ state: "visible", timeout: 15_000 });
-  await page.waitForTimeout(800);
-  await page.click("#side-tabs [data-tab='schedules']");
-  await page.locator("[data-shell-view='automations']").waitFor({ state: "visible" });
-  await page.locator(".automation-card").first().waitFor({ state: "visible", timeout: 10_000 });
-  await page.waitForTimeout(400);
-  await assertCleanPage(page, "automations");
-  results.push(
-    await writeWebp(await page.screenshot({ type: "png" }), "fcode-desktop-automations-dark.webp", { resize: true }),
-  );
-
-  await page.click("#side-tabs [data-tab='mcp']");
-  await page.locator("[data-shell-view='mcp']").waitFor({ state: "visible" });
-  await page.waitForTimeout(400);
-  await assertCleanPage(page, "mcp");
-  results.push(await writeWebp(await page.screenshot({ type: "png" }), "fcode-desktop-mcp-dark.webp", { resize: true }));
-
   await page.goto(url, { waitUntil: "networkidle" });
   await page.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
   await page.waitForTimeout(1600);
@@ -269,7 +238,6 @@ try {
   await page.locator("#inspector-body .mission-graph").waitFor({ state: "visible", timeout: 10_000 });
   await page.waitForTimeout(500);
   await assertCleanPage(page, "swarm");
-  results.push(await writeWebp(await page.screenshot({ type: "png" }), "fcode-desktop-swarm-dark.webp", { resize: true }));
   const missionClip = await panelContentClip(page, "#inspector-body");
   results.push(
     await writeWebp(
@@ -300,7 +268,6 @@ try {
       "fcode-desktop-notes-panel-dark.webp",
     ),
   );
-  results.push(await writeWebp(await page.screenshot({ type: "png" }), "fcode-desktop-notes-dark.webp", { resize: true }));
 
   // Vertical pack: declarative panels in topbar, sidebar, workbench,
   // and the inspector tab, all rendered from the neutral acme-release fixture.
@@ -319,7 +286,6 @@ try {
   await page.locator("#inspector-body [data-vertical-panel='acme_release_status'] .vertical-ledger-row").first().waitFor({ state: "visible", timeout: 10_000 });
   await page.waitForTimeout(500);
   await assertCleanPage(page, "verticals");
-  results.push(await writeWebp(await page.screenshot({ type: "png" }), "fcode-desktop-verticals-dark.webp", { resize: true }));
   const verticalsClip = await boxClip(page, "#inspector-body .vertical-panel");
   results.push(
     await writeWebp(

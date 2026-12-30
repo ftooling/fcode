@@ -34,7 +34,7 @@ Tek çalışma alanı üzerinde üç sütun:
 - **Terminal çekmecesi**: gerçek bir `portable-pty` kabuğu ve daemon log takibi.
 
 <figure class="shot">
-  <img src="/demo/fcode-desktop-diff-panel-dark.webp" width="430" height="307" alt="fcode masaüstü Denetçi Diff paneli, src/middleware/rateLimit.ts dosyasında hız sınırlayıcı düzenlemesini ve Unified ile Side-by-side denetimlerini gösteriyor." loading="eager" decoding="async" />
+  <img src="/demo/fcode-desktop-diff-panel-dark.webp" width="430" height="307" alt="fcode masaüstü Denetçi Diff paneli, src/middleware/rateLimit.ts dosyasında hız sınırlayıcı düzenlemesini ve Unified ile Side-by-side denetimlerini gösteriyor." loading="lazy" decoding="async" />
   <figcaption>Hız sınırlayıcı ara yazılımındaki oturum düzenlemesini gösteren Denetçi Diff paneli.</figcaption>
 </figure>
 
@@ -174,6 +174,6 @@ Artık risklerin tam listesi, ön yüzün neden güvenilir kod olarak kalması g
 Masaüstü, etkin dikey paketleri üst çubuk rozeti, denetçi sekmesi, kenar çubuğu paneli ve sohbet workbench şeridi olarak kaçışlı bildirimsel şablonlarla ve cerrahi bir `--vertical-accent` CSS değişkeniyle işler. Denetçi Notları sekmesi oturum başına notları transkriptlerle birlikte ekler, siler ve dışa aktarır. Tauri kabuğu `fcode-daemon` sürecini ayrık başlatır ve yeniden açılışta sağlıklı bir daemon'u yeniden kullanır; turlar daemon'a ait görevlerde yürütülür, böylece pencereyi kapatmak etkin bir turu kesmez ve yeniden açmak kalıcı journal'ı yeniden oynatır.
 
 <figure class="shot">
-  <img src="/demo/fcode-desktop-notes-panel-dark.webp" width="343" height="255" alt="fcode masaüstü Denetçi Notları paneli, başlık, zaman damgası, gövde ve Sil düğmeleriyle kaydedilmiş iki hız sınırı notunu listeliyor." loading="lazy" decoding="async" />
+  <img src="/demo/fcode-desktop-notes-panel-dark.webp" width="343" height="255" alt="fcode masaüstü Denetçi Notları paneli, başlık, zaman damgası, gövde ve Sil düğmeleriyle kaydedilmiş bir hız sınırı ara yazılım notunu ve bir sürüm kontrol listesini listeliyor." loading="lazy" decoding="async" />
   <figcaption>Kaydedilmiş oturum notlarıyla Masaüstü Denetçi Notları paneli.</figcaption>
 </figure>

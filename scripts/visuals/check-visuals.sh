@@ -319,11 +319,6 @@ def check_tree_paths():
 desktop_webps = [
     ("fcode-desktop-session-dark", 1680, 1050),
     ("fcode-desktop-session-light", 1680, 1050),
-    ("fcode-desktop-automations-dark", 1680, 1050),
-    ("fcode-desktop-mcp-dark", 1680, 1050),
-    ("fcode-desktop-swarm-dark", 1680, 1050),
-    ("fcode-desktop-verticals-dark", 1680, 1050),
-    ("fcode-desktop-notes-dark", 1680, 1050),
     ("fcode-desktop-mission-panel-dark", 742, 1068),
     ("fcode-desktop-diff-panel-dark", 742, 530),
     ("fcode-desktop-notes-panel-dark", 686, 510),

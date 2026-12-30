@@ -49,7 +49,7 @@ Three columns over one workspace:
 - **Terminal drawer**: a real `portable-pty` shell plus a daemon log tail.
 
 <figure class="shot">
-  <img src="/demo/fcode-desktop-diff-panel-dark.webp" width="430" height="307" alt="fcode desktop Inspector Diff panel showing a rate limiter edit to src/middleware/rateLimit.ts with Unified and Side-by-side controls." loading="eager" decoding="async" />
+  <img src="/demo/fcode-desktop-diff-panel-dark.webp" width="430" height="307" alt="fcode desktop Inspector Diff panel showing a rate limiter edit to src/middleware/rateLimit.ts with Unified and Side-by-side controls." loading="lazy" decoding="async" />
   <figcaption>Inspector Diff panel showing a session edit to the rate limiter middleware.</figcaption>
 </figure>
 
@@ -256,6 +256,6 @@ daemon-owned tasks so closing the window does not interrupt an active turn, and
 reopening replays the durable journal.
 
 <figure class="shot">
-  <img src="/demo/fcode-desktop-notes-panel-dark.webp" width="343" height="255" alt="fcode desktop Inspector Notes panel listing two saved rate-limit notes with titles, timestamps, bodies, and Delete buttons." loading="lazy" decoding="async" />
+  <img src="/demo/fcode-desktop-notes-panel-dark.webp" width="343" height="255" alt="fcode desktop Inspector Notes panel listing a saved rate-limit middleware note and a release checklist with titles, timestamps, bodies, and Delete buttons." loading="lazy" decoding="async" />
   <figcaption>Desktop Inspector Notes panel with saved per-session notes.</figcaption>
 </figure>

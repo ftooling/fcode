@@ -119,6 +119,6 @@ transcript exports. CoALA memory layers remain the shared long-term knowledge
 store; notes are scoped to one session.
 
 <figure class="shot">
-  <img src="/demo/fcode-desktop-notes-panel-dark.webp" width="343" height="255" alt="fcode desktop Inspector Notes panel listing two saved rate-limit notes with titles, timestamps, bodies, and Delete buttons." loading="eager" decoding="async" />
+  <img src="/demo/fcode-desktop-notes-panel-dark.webp" width="343" height="255" alt="fcode desktop Inspector Notes panel listing a saved rate-limit middleware note and a release checklist with titles, timestamps, bodies, and Delete buttons." loading="lazy" decoding="async" />
   <figcaption>Desktop Inspector Notes panel with saved per-session notes.</figcaption>
 </figure>

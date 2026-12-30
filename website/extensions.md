@@ -347,7 +347,7 @@ trust in approval-required sessions. See `examples/plugins/example-vertical` and
 ADR 0017.
 
 <figure class="shot">
-  <img src="/demo/fcode-desktop-verticals-status-dark.webp" width="343" height="175" alt="fcode desktop Release Status ledger panel showing Ready to ship, four test rows with 14 / 14 passing, review threads, and workspace locks." loading="eager" decoding="async" />
+  <img src="/demo/fcode-desktop-verticals-status-dark.webp" width="343" height="175" alt="fcode desktop Release Status ledger panel showing Ready to ship and four rows: Tests 14 / 14 passing, Review threads 0 open, Bundle delta -1.8 KB, and Workspace locks 1 held." loading="lazy" decoding="async" />
   <figcaption>Release Status ledger panel with tests, review threads, and workspace locks.</figcaption>
 </figure>
 
