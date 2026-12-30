@@ -358,9 +358,12 @@ async function boot(): Promise<void> {
     });
   });
 
+  let workspaceRestored = false;
   const traySessions = createTraySessionCoordinator({
     isDaemonOnline: () => state.daemonOnline,
+    isWorkspaceRestored: () => workspaceRestored,
     currentSession: () => state.session,
+    selectionEpoch: () => state.selectionEpoch,
     switchSession: (sessionId) => switchSession(sessionId),
     ack: async (sessionId) => {
       await commands.trayAckPendingSession(sessionId);
@@ -694,6 +697,7 @@ async function boot(): Promise<void> {
     if (windowRoute.cwd && String(windowRoute.cwd) !== state.cwd) {
       await openWorkspace(String(windowRoute.cwd));
     }
+    workspaceRestored = true;
     let storedActiveSession = "";
     try {
       storedActiveSession = localStorage.getItem("fcode-active-session") ?? "";
