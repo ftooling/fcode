@@ -171,37 +171,58 @@ function verifyArchives(archivesDir, version) {
   return verified;
 }
 
+function toForwardSlashes(value) {
+  return value.split(path.sep).join("/").replace(/\\/g, "/");
+}
+
+function relativeToolPath(fromDir, targetPath) {
+  const relative = path.relative(fromDir, targetPath);
+  return relative ? toForwardSlashes(relative) : ".";
+}
+
+function spawnFailureMessage(command, result) {
+  if (result.error) return result.error.message;
+  if (result.signal) return `${command} was terminated by ${result.signal}`;
+  return `${command} exited with ${result.status}`;
+}
+
 function listArchiveMembers(archivePath) {
+  const archiveDir = path.dirname(archivePath);
+  const archiveName = path.basename(archivePath);
   if (archivePath.endsWith(".tar.gz")) {
-    const result = spawnSync("tar", ["-tzf", archivePath], {
+    const result = spawnSync("tar", ["-tzf", archiveName], {
       encoding: "utf8",
+      cwd: archiveDir,
     });
     if (result.error) {
       throw new Error(
-        `cannot list ${path.basename(archivePath)}: ${result.error.message}`,
+        `cannot list ${archiveName}: ${result.error.message}`,
       );
     }
     if (result.status !== 0) {
       throw new Error(
-        `cannot list ${path.basename(archivePath)}: tar exited with ${result.status}`,
+        `cannot list ${archiveName}: ${spawnFailureMessage("tar", result)}`,
       );
     }
     return result.stdout.split(/\r?\n/).filter((line) => line.length > 0);
   }
   const attempts = [
-    ["unzip", ["-Z1", archivePath], false],
-    ["7z", ["l", "-ba", "-slt", archivePath], true],
-    ["tar", ["-tf", archivePath], false],
+    ["unzip", ["-Z1", archiveName], false],
+    ["7z", ["l", "-ba", "-slt", archiveName], true],
+    ["tar", ["-tf", archiveName], false],
   ];
   let lastError = "no listing tool available";
   for (const [command, args, is7z] of attempts) {
-    const result = spawnSync(command, args, { encoding: "utf8" });
+    const result = spawnSync(command, args, {
+      encoding: "utf8",
+      cwd: archiveDir,
+    });
     if (result.error) {
       lastError = result.error.message;
       continue;
     }
     if (result.status !== 0) {
-      lastError = `${command} exited with ${result.status}`;
+      lastError = spawnFailureMessage(command, result);
       continue;
     }
     if (is7z) {
@@ -211,7 +232,8 @@ function listArchiveMembers(archivePath) {
         const member = line.slice("Path = ".length);
         if (
           entries.length === 0 &&
-          path.resolve(member) === path.resolve(archivePath)
+          path.resolve(archiveDir, member) ===
+            path.resolve(archiveDir, archiveName)
         ) {
           continue;
         }
@@ -221,9 +243,7 @@ function listArchiveMembers(archivePath) {
     }
     return result.stdout.split(/\r?\n/).filter((line) => line.length > 0);
   }
-  throw new Error(
-    `cannot list ${path.basename(archivePath)}: ${lastError}`,
-  );
+  throw new Error(`cannot list ${archiveName}: ${lastError}`);
 }
 
 function validateArchiveMembers(archivePath, members, expectedTop) {
@@ -258,40 +278,42 @@ function validateArchiveMembers(archivePath, members, expectedTop) {
 }
 
 function extractArchive(archivePath, destination) {
+  const archiveDir = path.dirname(archivePath);
+  const archiveName = path.basename(archivePath);
+  const relativeDestination = relativeToolPath(archiveDir, destination);
   if (archivePath.endsWith(".tar.gz")) {
     const result = spawnSync(
       "tar",
-      ["-xzf", archivePath, "-C", destination],
-      { stdio: "inherit" },
+      ["-xzf", archiveName, "-C", relativeDestination],
+      { stdio: "inherit", cwd: archiveDir },
     );
     if (result.error) {
       throw new Error(
-        `cannot extract ${path.basename(archivePath)}: ${result.error.message}`,
+        `cannot extract ${archiveName}: ${result.error.message}`,
       );
     }
     if (result.status !== 0) {
       throw new Error(
-        `cannot extract ${path.basename(archivePath)}: tar exited with ${result.status}`,
+        `cannot extract ${archiveName}: ${spawnFailureMessage("tar", result)}`,
       );
     }
     return;
   }
   const attempts = [
-    ["unzip", ["-q", archivePath, "-d", destination]],
-    ["7z", ["x", "-y", `-o${destination}`, archivePath]],
-    ["tar", ["-xf", archivePath, "-C", destination]],
+    ["unzip", ["-q", archiveName, "-d", relativeDestination]],
+    ["7z", ["x", "-y", `-o${relativeDestination}`, archiveName]],
+    ["tar", ["-xf", archiveName, "-C", relativeDestination]],
   ];
   let lastError = "no extraction tool available";
   for (const [command, args] of attempts) {
-    const result = spawnSync(command, args, { stdio: "inherit" });
+    const result = spawnSync(command, args, {
+      stdio: "inherit",
+      cwd: archiveDir,
+    });
     if (!result.error && result.status === 0) return;
-    lastError = result.error
-      ? result.error.message
-      : `${command} exited with ${result.status}`;
+    lastError = spawnFailureMessage(command, result);
   }
-  throw new Error(
-    `cannot extract ${path.basename(archivePath)}: ${lastError}`,
-  );
+  throw new Error(`cannot extract ${archiveName}: ${lastError}`);
 }
 
 function copyMainPackage(outRoot, version) {
@@ -379,7 +401,7 @@ function buildPlatformPackage(platform, version, archivePath, workDir, outRoot) 
     copyFileSync(source, destination);
     if (platform.os !== "win32") {
       const mode = statSync(source).mode & 0o777;
-      if ((mode & 0o111) === 0) {
+      if (process.platform !== "win32" && (mode & 0o111) === 0) {
         throw new Error(
           `archive for ${platform.id} has a non-executable program: ${program.name}`,
         );

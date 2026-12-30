@@ -139,7 +139,22 @@ function npmCliPath() {
     "/usr/lib/node_modules/npm/bin/npm-cli.js",
     "/usr/share/nodejs/npm/bin/npm-cli.js",
   ];
-  return candidates.find((candidate) => candidate && existsSync(candidate));
+  return candidates.find(
+    (candidate) =>
+      candidate && /\.[cm]?js$/i.test(candidate) && existsSync(candidate),
+  );
+}
+
+function npmCmdPath() {
+  if (process.platform !== "win32") return null;
+  const candidates = [
+    process.env.npm_execpath,
+    path.join(path.dirname(process.execPath), "npm.cmd"),
+  ];
+  return candidates.find(
+    (candidate) =>
+      candidate && /\.cmd$/i.test(candidate) && existsSync(candidate),
+  );
 }
 
 function runNpm(args, options = {}) {
@@ -150,23 +165,37 @@ function runNpm(args, options = {}) {
       ...options,
     });
   }
-  return spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", args, {
+  if (process.platform === "win32") {
+    return spawnSync(`"${npmCmdPath() || "npm.cmd"}"`, args, {
+      encoding: "utf8",
+      shell: true,
+      ...options,
+    });
+  }
+  return spawnSync("npm", args, {
     encoding: "utf8",
-    shell: process.platform === "win32",
     ...options,
   });
 }
 
 function createTar(archivePath, stagingDir, topName) {
+  const archiveDir = path.dirname(archivePath);
+  const archiveName = path.basename(archivePath);
+  const relativeStaging = path.relative(archiveDir, stagingDir);
+  const stagingArg =
+    relativeStaging.split(path.sep).join("/").replace(/\\/g, "/") || ".";
   const result = spawnSync(
     "tar",
-    ["-czf", archivePath, "-C", stagingDir, topName],
-    { encoding: "utf8" },
+    ["-czf", archiveName, "-C", stagingArg, topName],
+    { encoding: "utf8", cwd: archiveDir },
   );
-  if (result.status !== 0) {
-    throw new Error(
-      `tar failed: ${result.error ? result.error.message : result.stderr}`,
-    );
+  if (result.error || result.status !== 0) {
+    const reason = result.error
+      ? result.error.message
+      : result.signal
+        ? `terminated by ${result.signal}`
+        : result.stderr;
+    throw new Error(`tar failed: ${reason}`);
   }
 }
 
@@ -356,13 +385,30 @@ async function waitFor(check, timeoutMs, message) {
 
 function runShim(shimPath, args, cwd) {
   if (process.platform === "win32") {
-    return spawnSync(shimPath, args, {
+    return spawnSync(`"${shimPath}"`, args, {
       encoding: "utf8",
       cwd,
       shell: true,
     });
   }
   return spawnSync(shimPath, args, { encoding: "utf8", cwd });
+}
+
+function parseNpmPack(result, label) {
+  let parsed;
+  try {
+    parsed = JSON.parse(result.stdout.trim());
+  } catch (error) {
+    throw new Error(`${label}: invalid npm pack JSON: ${error.message}`);
+  }
+  const entries = Array.isArray(parsed) ? parsed : Object.values(parsed);
+  return entries.map((entry) => ({
+    ...entry,
+    files: (entry.files || []).map((file) => ({
+      ...file,
+      path: String(file.path).replace(/\\/g, "/"),
+    })),
+  }));
 }
 
 async function main() {
@@ -495,7 +541,7 @@ async function main() {
       for (const name of files) {
         const file = path.join(binDir, name);
         assert.ok(statSync(file).isFile());
-        if (platform.os !== "win32") {
+        if (process.platform !== "win32" && platform.os !== "win32") {
           assert.ok((statSync(file).mode & 0o111) !== 0);
         }
       }
@@ -551,7 +597,10 @@ async function main() {
       0,
       `npm pack failed for optional win32 package:\n${optionalPack.stderr}`,
     );
-    const optionalPacked = JSON.parse(optionalPack.stdout.trim());
+    const optionalPacked = parseNpmPack(
+      optionalPack,
+      "optional win32 package",
+    );
     assert.deepEqual(
       optionalPacked[0].files.map((file) => file.path).sort(),
       [
@@ -587,7 +636,7 @@ async function main() {
           `npm pack failed for ${dirName}:\n${result.stdout}\n${result.stderr}`,
         );
       }
-      const packed = JSON.parse(result.stdout.trim());
+      const packed = parseNpmPack(result, dirName);
       assert.equal(packed.length, 1);
       const expectedPackedFiles =
         dirName === "main"
