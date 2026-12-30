@@ -77,10 +77,12 @@
 .locale-switcher button.active { background: var(--teal-soft); color: var(--teal); border-color: var(--teal); font-weight: 600; }
 .provider-list { display: flex; flex-direction: column; gap: 5px; margin-top: 8px; }
 .provider-list .provider-row {
-  display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.5fr) auto auto;
-  gap: 8px; align-items: center; min-width: 0; padding: 7px 10px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px; align-items: center; width: 100%; min-width: 0; padding: 7px 10px;
   border: 1px solid var(--hairline); border-radius: 8px; background: var(--elevated-2);
 }
+.provider-list .provider-row-meta { justify-content: flex-end; }
+.provider-list .provider-row .badge.offline { color: var(--text-faint); }
 .provider-list .provider-row-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .provider-list .provider-row-main strong { min-width: 0; overflow-wrap: anywhere; }
 .provider-list .provider-row-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }

@@ -10,6 +10,7 @@ import { renderPluginsSection, renderSkillsSection } from "./plugins-view";
 import { renderAutomationsPage } from "./automations";
 import { renderTelemetryDashboardMarkup } from "./telemetry-dashboard";
 import { renderUpdaterSection } from "./updater-modal";
+import { providerDisplayMetaById, providerHint } from "./provider-wizard";
 
 const MIN = "";
 
@@ -427,6 +428,9 @@ function providerSourceLabel(source: "builtin" | "preset" | "custom"): string {
 function hubProviders(state: UiState): string {
   const s = state as any;
   const providers: any[] = Array.isArray(s.providers) ? s.providers : [];
+  // The daemon's managed-provider entries carry only ids and wires, so names
+  // and auth hints resolve from the catalog/preset metadata map by provider id.
+  const displayMeta = providerDisplayMetaById(state);
   return `<div class="hub-section" data-settings-section="providers">
     <div class="settings-row">
       <h2>${escapeHtml(tabLabel("providers"))}</h2>
@@ -437,24 +441,25 @@ function hubProviders(state: UiState): string {
     </div>
     <p class="hint">${escapeHtml(t("wizard.multiKeysHint"))}</p>
     <div class="provider-list">
-      ${providers
+      ${[...providers]
+        .sort((a, b) => Number(Boolean(b?.ready)) - Number(Boolean(a?.ready)))
         .map((provider: any, index: number) => {
-          const name = escapeHtml(String(provider?.name ?? provider?.id ?? `provider-${index}`));
-          const url = escapeHtml(String(provider?.base_url ?? ""));
+          const providerId = String(provider?.id ?? "");
+          const meta = displayMeta.get(providerId);
+          const name = escapeHtml(String(meta?.name || provider?.name || providerId || `provider-${index}`));
           const ready = Boolean(provider?.ready);
           const keyCount = Array.isArray(provider?.keys) ? provider.keys.length : 0;
-          const wire = escapeHtml(String(provider?.wire ?? "openai_chat"));
-          const providerId = String(provider?.id ?? "");
+          const isLocal = Boolean(meta?.local) || Boolean(provider?.local) || String(provider?.wire ?? "").startsWith("ollama");
+          const hint = escapeHtml(providerHint(meta?.authMode ?? String(provider?.auth_mode ?? provider?.auth ?? ""), isLocal));
           const sourceKind = providerSource(provider);
           return `<div class="provider-row" data-provider-id="${escapeHtml(providerId)}" data-provider-source="${sourceKind}">
             <div class="provider-row-main">
               <strong>${name}</strong>
-              <span class="meta">${url}</span>
+              <span class="meta provider-row-hint">${hint}</span>
             </div>
             <div class="provider-row-meta">
               <span class="badge source-badge">${escapeHtml(providerSourceLabel(sourceKind))}</span>
-              <span class="badge wire-badge">${wire}</span>
-              <span class="badge ${ready ? "ready" : ""}">${escapeHtml(ready ? t("status.ready") : t("status.offline"))}</span>
+              <span class="badge provider-row-state ${ready ? "ready" : "offline"}">${escapeHtml(ready ? t("status.ready") : t("status.offline"))}</span>
               <span class="hint">${escapeHtml(t("pool.keyCount", { count: keyCount }))}</span>
               <button type="button" class="ghost-button small" data-action="open-provider-wizard" data-provider-id="${escapeHtml(providerId)}" ${MIN}>${escapeHtml(t("wizard.manage"))}</button>
               ${(sourceKind === "custom" || Boolean(provider.base_url) || keyCount > 0) && providerId !== "vultr" ? `<button type="button" class="icon-button small" data-action="delete-provider" data-provider-id="${escapeHtml(providerId)}" title="${escapeHtml(`${t("common.delete")} ${name}`)}" aria-label="${escapeHtml(`${t("common.delete")} ${name}`)}">${escapeHtml("\u2715")}</button>` : ""}
