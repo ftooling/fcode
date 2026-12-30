@@ -61,10 +61,26 @@ export async function openWorkspace(path: string, options: NewDraftOptions = {})
       );
     }
     const envId = parsed.isRemote ? parsed.envId : "local";
+    const targetEnvId = envId.trim() || "local";
+    const previousEnvironmentId = state.activeEnvironmentId || "local";
+    const previousCwd = state.cwd;
+    const restoreEnvironment = async () => {
+      if (
+        state.cwd === previousCwd &&
+        state.activeEnvironmentId === targetEnvId &&
+        previousEnvironmentId !== targetEnvId
+      ) {
+        await syncActiveEnvironmentId(previousEnvironmentId, { toastError: false });
+      }
+    };
     // Opening a project always syncs the active environment to the project's
     // own environment (local, WSL distro, or SSH host).
-    await syncActiveEnvironmentId(envId, { toastError: false });
     if (!unchanged()) return;
+    await syncActiveEnvironmentId(envId, { toastError: false });
+    if (!unchanged() || state.activeEnvironmentId !== targetEnvId) {
+      await restoreEnvironment();
+      return;
+    }
 
     let resolvedPath = parsed.rawPath;
     let branchHint = "main";
@@ -82,9 +98,19 @@ export async function openWorkspace(path: string, options: NewDraftOptions = {})
     const info = isSsh
       ? { cwd: resolvedPath, branch: branchHint }
       : await selectWorkspace(resolvedPath);
-    if (!unchanged()) return;
+    if (!unchanged() || state.activeEnvironmentId !== targetEnvId) {
+      try {
+        if (!isSsh && previousCwd && !previousCwd.startsWith("ssh://") && state.cwd === previousCwd) {
+          await selectWorkspace(previousCwd);
+        }
+      } finally {
+        await restoreEnvironment();
+      }
+      return;
+    }
     state.cwd = String(info.cwd ?? resolvedPath);
     state.branch = String(info.branch ?? branchHint);
+    const workspaceCwd = state.cwd;
     el("#branch")!.textContent = state.branch;
     el("#workspace-name")!.textContent = workspaceName(state.cwd);
     el("#workspace-path")!.textContent = displayWorkspacePath(state.cwd);
@@ -97,11 +123,11 @@ export async function openWorkspace(path: string, options: NewDraftOptions = {})
     syncWindowTitle();
     newDraft(selectionGuard ? { ...options, selectionGuard } : options);
     await refreshCatalog();
-    if (!unchanged()) return;
+    if (state.cwd !== workspaceCwd) return;
     await loadWorkspaceFiles();
-    if (!unchanged()) return;
+    if (state.cwd !== workspaceCwd) return;
     if (!isSsh) {
-      await fetchWorkspaceRepos(state.cwd);
+      await fetchWorkspaceRepos(workspaceCwd);
     }
   } catch (error) {
     hooks.toast(`workspace failed: ${String(error)}`);
@@ -209,8 +235,10 @@ export async function fetchWorkspaceRepos(cwd = state.cwd): Promise<void> {
     state.selectedRepoPath = null;
     return;
   }
+  const targetIsActive = cwd === state.cwd;
   try {
     const res = await apiGet<WorkspaceGitSummaryLike>(`/api/v1/git/repos?cwd=${encodeURIComponent(cwd)}`);
+    if (targetIsActive && state.cwd !== cwd) return;
     const repos = Array.isArray(res.repos) ? res.repos : [];
     state.discoveredRepos = repos;
     if (repos.length > 0) {
@@ -367,21 +395,24 @@ export async function selectEnvironment(idOrName: string): Promise<void> {
 
 /** Refresh the git-tracked file list used by the composer `@` mention picker. */
 export async function loadWorkspaceFiles(): Promise<void> {
-  if (!state.cwd) {
+  const cwd = state.cwd;
+  if (!cwd) {
     state.workspaceFiles = [];
     return;
   }
   const envId = state.activeEnvironmentId || "local";
+  const showsWorkspace = () => state.cwd === cwd && (state.activeEnvironmentId || "local") === envId;
   try {
-    await apiPost("/api/v1/workspaces/authorize", { cwd: state.cwd, environment_id: envId });
+    await apiPost("/api/v1/workspaces/authorize", { cwd, environment_id: envId });
   } catch {
     // Older daemons do not require explicit workspace authorization.
   }
+  if (!showsWorkspace()) return;
   try {
     const res = await apiGet<{ files?: string[] }>(
-      `/api/v1/files?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(envId)}&limit=5000`,
+      `/api/v1/files?cwd=${encodeURIComponent(cwd)}&environment_id=${encodeURIComponent(envId)}&limit=5000`,
     );
-    if (Array.isArray(res.files)) {
+    if (showsWorkspace() && Array.isArray(res.files)) {
       state.workspaceFiles = res.files.map(String);
     }
   } catch {

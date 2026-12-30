@@ -1181,6 +1181,7 @@ test("a session picked while openWorkspace waits is kept (issue 160)", async () 
       isTauri: () => false,
       selectWorkspace: (path) => {
         selectedPaths.push(path);
+        if (selectedPaths.length > 1) return Promise.resolve({ cwd: path, branch: "main" });
         selectStarted();
         return new Promise((resolve) => {
           releaseSelect = () => resolve({ cwd: path, branch: "main" });
@@ -1278,11 +1279,260 @@ test("a session picked while openWorkspace waits is kept (issue 160)", async () 
   await restoring;
   await selection.applyStartupSession();
 
-  assert.deepEqual(selectedPaths, ["/workspace/routed"]);
+  assert.deepEqual(selectedPaths, ["/workspace/routed", "/workspace/original"]);
   assert.equal(state.cwd, "/workspace/original");
   assert.equal(state.session, "ses-B");
   assert.equal(draftCalls, 0);
   assert.deepEqual(switches, []);
+});
+
+const nextWorkspaceTick = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+function routedSshParser(raw) {
+  if (String(raw) === "/workspace/routed") {
+    return {
+      kind: "ssh",
+      isRemote: true,
+      envId: "ssh:dev",
+      name: "dev",
+      posixPath: "/srv/app",
+      rawPath: "ssh:dev:/srv/app",
+    };
+  }
+  return {
+    kind: "local",
+    isRemote: false,
+    envId: "local",
+    name: "",
+    posixPath: "",
+    rawPath: String(raw),
+  };
+}
+
+function createWorkspaceActionsHarness(options = {}) {
+  const state = {
+    session: "ses-old",
+    selectionEpoch: 0,
+    cwd: "/workspace/original",
+    branch: "main",
+    activeEnvironmentId: "local",
+    discoveredEnvironments: [],
+    workspaceFiles: [],
+    discoveredRepos: [],
+    selectedRepoPath: null,
+    loadingMemory: false,
+    ...(options.state ?? {}),
+  };
+  const storage = new Map();
+  globalThis.localStorage = {
+    getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, value) => storage.set(key, String(value)),
+    removeItem: (key) => storage.delete(key),
+    clear: () => storage.clear(),
+  };
+  const apiGetCalls = [];
+  const apiPostCalls = [];
+  let apiGetImpl = options.apiGet ?? (async () => ({}));
+  let apiPostImpl = options.apiPost ?? (async () => ({}));
+  let selectWorkspaceImpl = options.selectWorkspace ?? (async (path) => ({ cwd: path, branch: "main" }));
+  const stubs = {
+    "@tauri-apps/plugin-dialog": { open: async () => null },
+    "../api/client": {
+      apiGet: async (path) => {
+        apiGetCalls.push(path);
+        return apiGetImpl(path);
+      },
+      apiPost: async (path, body) => {
+        apiPostCalls.push({ path, body });
+        return apiPostImpl(path, body);
+      },
+      isTauri: () => Boolean(options.isTauri),
+      selectWorkspace: (path) => selectWorkspaceImpl(path),
+    },
+    "../components/importer-modal": { openImporterModal: () => {} },
+    "../components/session-info": {
+      copyResumeCommand: () => {},
+      copySessionDetails: () => {},
+      copySessionId: () => {},
+      copySessionTranscript: () => {},
+      openSessionInfo: () => {},
+    },
+    "../i18n": { t: (key) => key },
+    "../lib/format": {
+      displayWorkspacePath: (value) => String(value),
+      modelWithEffort: (model) => model,
+      workspaceName: (path) => String(path).split("/").filter(Boolean).pop() ?? "",
+    },
+    "../lib/startup-restore": {
+      createSelectionEpochGuard: (startupEpoch, selectionEpoch) => ({
+        unchanged: () => selectionEpoch() === startupEpoch,
+      }),
+    },
+    "../ui/remote-browser": { openRemoteBrowserModal: () => {} },
+    "./store": {
+      state,
+      dismissWorkspace: () => {},
+      rememberWorkspace: () => {},
+    },
+    "./actions-context": {
+      el: () => ({ textContent: "", placeholder: "", hidden: false }),
+      hooks: {
+        renderWorkspaceTabs: () => {},
+        renderChat: () => {},
+        renderSidePanel: () => {},
+        toast: () => {},
+      },
+      syncWindowTitle: () => {},
+    },
+    "./actions-settings": { refreshCatalog: async () => {} },
+    "./actions-session": {
+      newDraft: (draftOptions = {}) => {
+        if (!draftOptions.preserveSelectionEpoch) state.selectionEpoch += 1;
+        state.session = null;
+      },
+      refreshSessionMcp: async () => {},
+      switchSession: async () => {},
+      syncSelectedRepoToDaemon: async () => {},
+    },
+    "./environments": {
+      parseWorkspaceEnvironment: options.parseWorkspaceEnvironment ?? ((raw) => ({
+        kind: "local",
+        isRemote: false,
+        envId: "local",
+        name: "",
+        posixPath: "",
+        rawPath: String(raw),
+      })),
+      remoteWorkspacePath: (_id, _name, path) => path,
+      wslUncPath: (_name, path) => String(path),
+    },
+  };
+  const actions = loadTsModule("src/state/actions-workspace.ts", stubs);
+  return {
+    actions,
+    state,
+    storage,
+    apiGetCalls,
+    apiPostCalls,
+    setApiGet: (fn) => {
+      apiGetImpl = fn;
+    },
+    setApiPost: (fn) => {
+      apiPostImpl = fn;
+    },
+  };
+}
+
+test("cancelled startup restore during environment sync restores the earlier environment", async () => {
+  let releaseEnv;
+  const harness = createWorkspaceActionsHarness({
+    parseWorkspaceEnvironment: routedSshParser,
+    apiPost: async (path, body) => {
+      if (path === "/api/v1/environments/active" && body?.id === "ssh:dev") {
+        await new Promise((resolve) => {
+          releaseEnv = resolve;
+        });
+      }
+      return {};
+    },
+  });
+  const guard = { unchanged: () => harness.state.selectionEpoch === 0 };
+  const restoring = harness.actions.openWorkspace("/workspace/routed", {
+    preserveSelectionEpoch: true,
+    selectionGuard: guard,
+  });
+  for (let attempt = 0; attempt < 20 && !releaseEnv; attempt += 1) await nextWorkspaceTick();
+  assert.ok(releaseEnv, "environment sync should be pending");
+  harness.state.selectionEpoch = 1;
+  harness.state.session = "ses-new";
+  releaseEnv();
+  await restoring;
+  assert.equal(harness.state.cwd, "/workspace/original");
+  assert.equal(harness.state.activeEnvironmentId, "local");
+  assert.equal(harness.storage.get("fcode-environment"), "local");
+  assert.equal(harness.state.session, "ses-new");
+  const activePosts = harness.apiPostCalls
+    .filter((call) => call.path === "/api/v1/environments/active")
+    .map((call) => call.body.id);
+  assert.deepEqual(activePosts, ["ssh:dev", "local"]);
+});
+
+test("cancelled startup restore during file loading still loads metadata for the shown workspace", async () => {
+  let releaseFiles;
+  const harness = createWorkspaceActionsHarness({
+    state: {
+      workspaceFiles: ["old.ts"],
+      discoveredRepos: [{ path: "/workspace/original", name: "original", is_root: true }],
+      selectedRepoPath: "/workspace/original",
+    },
+    apiGet: async (path) => {
+      if (path.startsWith("/api/v1/files?")) {
+        await new Promise((resolve) => {
+          releaseFiles = resolve;
+        });
+        return { files: ["routed.ts"] };
+      }
+      if (path.startsWith("/api/v1/git/repos?")) {
+        const cwd = new URL(path, "http://localhost").searchParams.get("cwd");
+        assert.equal(cwd, "/workspace/routed");
+        return {
+          repos: [{ path: "/workspace/routed", name: "routed", is_root: true, branch: "main" }],
+        };
+      }
+      return {};
+    },
+  });
+  const guard = { unchanged: () => harness.state.selectionEpoch === 0 };
+  const restoring = harness.actions.openWorkspace("/workspace/routed", {
+    preserveSelectionEpoch: true,
+    selectionGuard: guard,
+  });
+  for (let attempt = 0; attempt < 20 && !releaseFiles; attempt += 1) await nextWorkspaceTick();
+  assert.ok(releaseFiles, "file loading should be pending");
+  assert.equal(harness.state.cwd, "/workspace/routed");
+  harness.state.selectionEpoch = 1;
+  harness.state.session = "ses-new";
+  releaseFiles();
+  await restoring;
+  assert.equal(harness.state.cwd, "/workspace/routed");
+  assert.equal(harness.state.session, "ses-new");
+  assert.deepEqual(harness.state.workspaceFiles, ["routed.ts"]);
+  assert.deepEqual(harness.state.discoveredRepos.map((repo) => repo.path), ["/workspace/routed"]);
+  assert.equal(harness.state.selectedRepoPath, "/workspace/routed");
+});
+
+test("user environment choice during a cancelled restore is kept", async () => {
+  let releaseRoute;
+  const harness = createWorkspaceActionsHarness({
+    parseWorkspaceEnvironment: routedSshParser,
+    apiPost: async (path, body) => {
+      if (path === "/api/v1/environments/active" && body?.id === "ssh:dev") {
+        await new Promise((resolve) => {
+          releaseRoute = resolve;
+        });
+      }
+      return {};
+    },
+  });
+  const guard = { unchanged: () => harness.state.selectionEpoch === 0 };
+  const restoring = harness.actions.openWorkspace("/workspace/routed", {
+    preserveSelectionEpoch: true,
+    selectionGuard: guard,
+  });
+  for (let attempt = 0; attempt < 20 && !releaseRoute; attempt += 1) await nextWorkspaceTick();
+  assert.ok(releaseRoute, "environment sync should be pending");
+  harness.state.selectionEpoch = 1;
+  await harness.actions.selectEnvironment("ssh:other");
+  assert.equal(harness.state.activeEnvironmentId, "ssh:other");
+  releaseRoute();
+  await restoring;
+  assert.equal(harness.state.cwd, "/workspace/original");
+  assert.equal(harness.state.activeEnvironmentId, "ssh:other");
+  assert.equal(harness.storage.get("fcode-environment"), "ssh:other");
+  const activePosts = harness.apiPostCalls
+    .filter((call) => call.path === "/api/v1/environments/active")
+    .map((call) => call.body.id);
+  assert.deepEqual(activePosts, ["ssh:dev", "ssh:other"]);
 });
 
 test("desktop boot retries startup restoration on reconnect and ends the block", async () => {
