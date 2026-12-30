@@ -96,6 +96,11 @@ export function createStartupRestoreGate(
   };
 }
 
+export interface StartupSelectionStepOptions {
+  selectionSource?: "startup";
+  guard?: () => boolean;
+}
+
 export interface StartupSelectionDeps {
   /** Selection epoch recorded when the window started. */
   startupEpoch: number;
@@ -103,12 +108,12 @@ export interface StartupSelectionDeps {
   hasTrayRequest: () => boolean;
   routeWorkspace: string | null;
   currentWorkspace: () => string;
-  openWorkspace: (path: string) => Promise<void>;
+  openWorkspace: (path: string, options?: StartupSelectionStepOptions) => Promise<void>;
   startupCandidates: () => string[];
   hasSession: (sessionId: string) => boolean;
   currentSession: () => string | null;
-  switchSession: (sessionId: string) => Promise<void>;
-  newDraft: () => void;
+  switchSession: (sessionId: string, options?: StartupSelectionStepOptions) => Promise<void>;
+  newDraft: (options?: StartupSelectionStepOptions) => void;
 }
 
 export interface StartupSelection {
@@ -125,15 +130,15 @@ export function createStartupSelection(deps: StartupSelectionDeps): StartupSelec
     async restoreWorkspace() {
       const route = deps.routeWorkspace?.trim() ?? "";
       if (!route || route === deps.currentWorkspace() || superseded()) return;
-      await deps.openWorkspace(route);
+      await deps.openWorkspace(route, { selectionSource: "startup", guard: superseded });
     },
     async applyStartupSession() {
       if (superseded()) return;
       const linked = deps.startupCandidates().find((candidate) => deps.hasSession(candidate));
       if (linked && linked !== deps.currentSession()) {
-        await deps.switchSession(linked);
+        await deps.switchSession(linked, { selectionSource: "startup" });
       } else if (!linked) {
-        deps.newDraft();
+        deps.newDraft({ selectionSource: "startup", guard: superseded });
       }
     },
   };

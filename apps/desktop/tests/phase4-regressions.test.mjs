@@ -69,7 +69,19 @@ function loadTsModule(rel, stubs = {}) {
   }
 }
 
+const { createSelectionQueue } = loadTsModule("src/lib/selection-queue.ts");
+
 function createActionsModule() {
+  const promptEl = {
+    value: "",
+    focused: false,
+    focus() {
+      this.focused = true;
+    },
+    dispatchEvent() {
+      return true;
+    },
+  };
   const state = {
     session: "session-1",
     sessionSummary: null,
@@ -116,6 +128,8 @@ function createActionsModule() {
   };
   const toasts = [];
   const calls = [];
+  const history = [];
+  const selectionQueue = createSelectionQueue();
   globalThis.localStorage = createStorage();
   const hooks = {
     renderChat: () => {},
@@ -126,10 +140,12 @@ function createActionsModule() {
     showShellView: () => {},
     setInspector: () => {},
   };
+  let apiGetImpl = async (path) => (path.includes("/events") ? { events: [] } : {});
   let apiPostImpl = async () => ({});
+  let parseMentionPathsImpl = () => [];
   const stubs = {
     "../api/client": {
-      apiGet: async (path) => (path.includes("/events") ? { events: [] } : {}),
+      apiGet: async (path) => apiGetImpl(path),
       apiPost: async (path, body) => {
         calls.push({ path, body });
         return apiPostImpl(path, body);
@@ -145,6 +161,9 @@ function createActionsModule() {
     },
     "../components/chat": { parseDiff: () => [] },
     "../i18n": { t: (key) => key },
+    "../lib/composer-history": {
+      pushPromptHistory: (text) => history.push(text),
+    },
     "../lib/format": {
       formatId: (value) => String(value),
       humanStatus: (value) => String(value),
@@ -152,7 +171,10 @@ function createActionsModule() {
       statusClass: () => "",
       workspaceName: (path) => String(path).split("/").filter(Boolean).pop() ?? "",
     },
-    "../lib/mentions": { parseMentionPaths: () => [] },
+    "../lib/mentions": {
+      parseMentionPaths: (text, files) => parseMentionPathsImpl(text, files),
+    },
+    "../lib/selection-queue": { selectionQueue },
     "../lib/session-transcript": { buildTranscriptMarkdown: () => "" },
     "./actions-vertical": {
       activateVertical: async () => false,
@@ -196,7 +218,7 @@ function createActionsModule() {
       state,
     },
     "./actions-context": {
-      el: () => null,
+      el: (selector) => (selector === "#prompt" ? promptEl : null),
       hooks,
       pushSystemNote: () => {},
       syncWindowTitle: () => {},
@@ -214,8 +236,273 @@ function createActionsModule() {
     state,
     toasts,
     calls,
+    history,
+    selectionQueue,
+    prompt: promptEl,
+    setApiGet: (fn) => {
+      apiGetImpl = fn;
+    },
     setApiPost: (fn) => {
       apiPostImpl = fn;
+    },
+    setParseMentionPaths: (fn) => {
+      parseMentionPathsImpl = fn;
+    },
+  };
+}
+
+function createIntegratedActionsHarness() {
+  const promptEl = {
+    value: "",
+    focused: false,
+    placeholder: "",
+    textContent: "",
+    hidden: false,
+    focus() {
+      this.focused = true;
+    },
+    dispatchEvent() {
+      return true;
+    },
+  };
+  const makeEl = () => ({
+    textContent: "",
+    placeholder: "",
+    hidden: false,
+    focus() {},
+    dispatchEvent() {
+      return true;
+    },
+  });
+  const state = {
+    session: null,
+    sessionSummary: null,
+    sessionStatus: "idle",
+    selectionEpoch: 0,
+    pending: false,
+    creating: false,
+    attachments: [],
+    messages: [],
+    events: [],
+    lastSeq: 0,
+    title: "test",
+    branch: "main",
+    cwd: "/workspace/A",
+    activeEnvironmentId: "local",
+    discoveredEnvironments: [],
+    workspaceFiles: [],
+    discoveredRepos: [],
+    selectedRepoPath: null,
+    loadingMemory: false,
+    queuedPrompts: [],
+    queuedPrompt: null,
+    model: "mock/model",
+    reasoning: "high",
+    turnMaxSteps: null,
+    turnMaxTokens: null,
+    turnModel: "",
+    sessionRuntimeMode: "",
+    sessionSystemPromptAppend: "",
+    sessionMaxSteps: null,
+    sessionMaxTokens: null,
+    sessionTrustMcp: false,
+    sessionMcpServers: [],
+    diff: [],
+    diffCall: null,
+    diffPath: null,
+    approval: null,
+    approvalInspect: false,
+    swarm: null,
+    swarmRuns: [],
+    sessionMcp: null,
+    sessionSpend: null,
+    activeVertical: null,
+    verticalPanelData: {},
+    sessionNotes: [],
+    inspector: "swarm",
+    sideTab: "sessions",
+    pendingUserImages: [],
+  };
+  const toasts = [];
+  const calls = [];
+  const getPaths = [];
+  const history = [];
+  const nativeWorkspaceCalls = [];
+  let nativeWorkspace = state.cwd;
+  let daemonActiveEnvironmentId = state.activeEnvironmentId;
+  const selectionQueue = createSelectionQueue();
+  globalThis.localStorage = createStorage();
+  const hooks = {
+    renderChat: () => {},
+    renderInspector: () => {},
+    renderSidePanel: () => {},
+    renderWorkspaceTabs: () => {},
+    toast: (message) => toasts.push(message),
+    showShellView: () => {},
+    setInspector: () => {},
+  };
+  let apiGetImpl = async (path) => {
+    if (path.includes("/events")) return { events: [] };
+    return {};
+  };
+  let apiPostImpl = async () => ({});
+  let selectWorkspaceImpl = async (path) => ({ cwd: path, branch: "main" });
+  let parseWorkspaceEnvironmentImpl = (raw) => ({
+    kind: "local",
+    isRemote: false,
+    envId: "local",
+    name: "",
+    posixPath: "",
+    rawPath: String(raw),
+  });
+  const stubs = {
+    "@tauri-apps/plugin-dialog": { open: async () => null },
+    "../api/client": {
+      apiGet: async (path) => {
+        getPaths.push(path);
+        return apiGetImpl(path);
+      },
+      apiPost: async (path, body) => {
+        calls.push({ path, body });
+        const result = await apiPostImpl(path, body);
+        if (path === "/api/v1/environments/active" && typeof body?.id === "string") {
+          daemonActiveEnvironmentId = body.id;
+        }
+        return result;
+      },
+      apiDelete: async () => ({}),
+      describeError: (error) => ({
+        message: String(error?.message ?? error),
+        details: JSON.stringify(error ?? {}),
+        code: String(error?.code ?? ""),
+      }),
+      isTauri: () => false,
+      selectWorkspace: async (path) => {
+        nativeWorkspaceCalls.push(path);
+        const info = await selectWorkspaceImpl(path);
+        nativeWorkspace = String(info?.cwd ?? path);
+        return info;
+      },
+      openSseStream: () => () => {},
+    },
+    "../components/chat": { parseDiff: () => [] },
+    "../components/importer-modal": { openImporterModal: () => {} },
+    "../components/session-info": {
+      copyResumeCommand: () => {},
+      copySessionDetails: () => {},
+      copySessionId: () => {},
+      copySessionTranscript: () => {},
+      openSessionInfo: () => {},
+    },
+    "../i18n": { t: (key) => key },
+    "../lib/composer-history": {
+      pushPromptHistory: (text) => history.push(text),
+    },
+    "../lib/format": {
+      displayWorkspacePath: (value) => String(value),
+      formatId: (value) => String(value),
+      humanStatus: (value) => String(value),
+      modelWithEffort: (model) => model,
+      statusClass: () => "",
+      workspaceName: (path) => String(path).split("/").filter(Boolean).pop() ?? "",
+    },
+    "../lib/mentions": {
+      parseMentionPaths: (text, files) =>
+        text.includes("@README.md") && files.includes("README.md") ? ["README.md"] : [],
+    },
+    "../lib/selection-queue": { selectionQueue },
+    "../lib/session-transcript": { buildTranscriptMarkdown: () => "" },
+    "../ui/remote-browser": { openRemoteBrowserModal: () => {} },
+    "./actions-vertical": {
+      activateVertical: async () => false,
+      addSessionNote: async () => false,
+      applyVerticalAccent: () => {},
+      loadSessionNotes: async () => {},
+      loadSessionVertical: async () => {},
+      loadVerticalPanels: async () => {},
+      loadVerticals: async () => {},
+    },
+    "./store": {
+      state,
+      dismissWorkspace: () => {},
+      rememberWorkspace: () => {},
+      clearStreamingDeltas: () => {},
+      finalizeStreamTurn: () => {},
+      provisionalStreamingTurn: () => null,
+      streamingBufferTurn: () => null,
+      flushStreamingDeltas: () => {},
+      queueAssistantDelta: () => {},
+      dequeuePrompt: () => {
+        const next = state.queuedPrompts.shift() ?? null;
+        state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+        return next;
+      },
+      enqueuePrompt: (text, kind = "follow-up", sessionId) => {
+        const clean = String(text).trim();
+        if (!clean) return;
+        const origin = `${sessionId ?? ""}`.trim();
+        const entry = { id: `q-${state.queuedPrompts.length}`, text: clean, kind };
+        if (origin) entry.sessionId = origin;
+        if (kind === "steer") state.queuedPrompts.unshift(entry);
+        else state.queuedPrompts.push(entry);
+        state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+      },
+      removeQueuedPrompt: (id) => {
+        state.queuedPrompts = state.queuedPrompts.filter((item) => item.id !== id);
+      },
+      setBaseModel: (model) => {
+        state.model = model;
+      },
+    },
+    "./actions-context": {
+      el: (selector) => (selector === "#prompt" ? promptEl : makeEl()),
+      hooks,
+      pushSystemNote: () => {},
+      syncWindowTitle: () => {},
+    },
+    "./actions-settings": {
+      handleSettingsSlash: async () => false,
+      patchSettings: async () => {},
+      refreshCatalog: async () => {},
+    },
+    "./environments": {
+      parseWorkspaceEnvironment: (raw) => parseWorkspaceEnvironmentImpl(raw),
+      remoteWorkspacePath: (_id, _name, path) => path,
+      wslUncPath: (_name, path) => String(path),
+    },
+  };
+  const sessionStubs = {
+    ...stubs,
+    "./actions-workspace": { handleWorkspaceSlash: async () => false },
+  };
+  const sessionActions = loadTsModule("src/state/actions-session.ts", sessionStubs);
+  const workspaceActions = loadTsModule("src/state/actions-workspace.ts", {
+    ...stubs,
+    "./actions-session": sessionActions,
+  });
+  return {
+    state,
+    toasts,
+    calls,
+    getPaths,
+    history,
+    nativeWorkspaceCalls,
+    nativeWorkspace: () => nativeWorkspace,
+    daemonActiveEnvironmentId: () => daemonActiveEnvironmentId,
+    prompt: promptEl,
+    sessionActions,
+    workspaceActions,
+    setApiGet: (fn) => {
+      apiGetImpl = fn;
+    },
+    setApiPost: (fn) => {
+      apiPostImpl = fn;
+    },
+    setSelectWorkspace: (fn) => {
+      selectWorkspaceImpl = fn;
+    },
+    setParseWorkspaceEnvironment: (fn) => {
+      parseWorkspaceEnvironmentImpl = fn;
     },
   };
 }
@@ -477,6 +764,346 @@ test("sendPrompt keeps the captured session when a switch happens during repo sy
   );
 });
 
+test("cancelled session creation restores the submitted prompt to the composer", async () => {
+  const harness = createActionsModule();
+  harness.state.session = null;
+  harness.state.selectionEpoch = 1;
+  harness.state.attachments = [
+    { name: "diagram.png", kind: "image", dataBase64: "AAAA", mimeType: "image/png" },
+  ];
+  let releaseCreate;
+  harness.setApiPost(async (path) => {
+    if (path === "/api/v1/sessions") {
+      return new Promise((resolve) => {
+        releaseCreate = () => resolve({ session: { id: "session-cancelled" } });
+      });
+    }
+    return {};
+  });
+  const pending = harness.actions.sendPrompt("keep this prompt");
+  for (let attempt = 0; attempt < 20 && !releaseCreate; attempt += 1) await tick();
+  assert.ok(releaseCreate, "session creation should be in flight");
+  harness.actions.newDraft();
+  await pending;
+  assert.equal(harness.prompt.value, "keep this prompt");
+  assert.equal(harness.prompt.focused, true);
+  assert.equal(harness.state.attachments.length, 1);
+  assert.equal(harness.state.attachments[0].name, "diagram.png");
+  assert.ok(harness.toasts.includes("composer.promptRestored"));
+  assert.equal(harness.calls.filter((call) => call.path.endsWith("/prompt")).length, 0);
+  releaseCreate();
+  await tick();
+});
+
+test("newer composer draft survives cancelled session creation and keeps failed prompt in history", async () => {
+  const harness = createActionsModule();
+  harness.state.session = null;
+  harness.state.selectionEpoch = 1;
+  harness.state.attachments = [
+    { name: "diagram.png", kind: "image", dataBase64: "AAAA", mimeType: "image/png" },
+  ];
+  let releaseCreate;
+  harness.setApiPost(async (path) => {
+    if (path === "/api/v1/sessions") {
+      return new Promise((resolve) => {
+        releaseCreate = () => resolve({ session: { id: "session-cancelled" } });
+      });
+    }
+    return {};
+  });
+  const pending = harness.actions.sendPrompt("earlier failed prompt");
+  for (let attempt = 0; attempt < 20 && !releaseCreate; attempt += 1) await tick();
+  assert.ok(releaseCreate, "session creation should be in flight");
+  harness.prompt.value = "newer draft while waiting";
+  harness.state.attachments = [
+    { name: "fresh.txt", kind: "file", path: "/tmp/fresh.txt" },
+  ];
+  harness.actions.newDraft();
+  await pending;
+  assert.equal(harness.prompt.value, "newer draft while waiting");
+  assert.deepEqual(
+    harness.state.attachments.map((item) => item.name),
+    ["fresh.txt"],
+  );
+  assert.deepEqual(harness.history, ["earlier failed prompt"]);
+  assert.ok(harness.toasts.includes("composer.promptKept"));
+  assert.equal(harness.toasts.includes("composer.promptRestored"), false);
+  assert.equal(harness.calls.filter((call) => call.path.endsWith("/prompt")).length, 0);
+  releaseCreate();
+  await tick();
+});
+
+test("first prompt resolves mentions against its originating workspace after a switch", async () => {
+  const harness = createActionsModule();
+  harness.state.session = null;
+  harness.state.selectionEpoch = 1;
+  harness.state.cwd = "/workspace/A";
+  harness.state.activeEnvironmentId = "local";
+  harness.state.workspaceFiles = [];
+  harness.setParseMentionPaths((text, files) =>
+    text.includes("@README.md") && files.includes("README.md") ? ["README.md"] : [],
+  );
+  const getPaths = [];
+  let releaseCreate;
+  harness.setApiGet(async (path) => {
+    getPaths.push(path);
+    if (path.startsWith("/api/v1/files?")) return { files: ["README.md"] };
+    if (path.startsWith("/api/v1/files/content?")) {
+      return {
+        content: path.includes(encodeURIComponent("/workspace/A"))
+          ? "# workspace A readme"
+          : "# workspace B readme",
+      };
+    }
+    if (path.includes("/events")) return { events: [] };
+    return {};
+  });
+  harness.setApiPost(async (path) => {
+    if (path === "/api/v1/sessions") {
+      return new Promise((resolve) => {
+        releaseCreate = () => resolve({ session: { id: "session-new" } });
+      });
+    }
+    if (path.endsWith("/prompt")) return { stop: "completed" };
+    return {};
+  });
+  const pending = harness.actions.sendPrompt("inspect @README.md");
+  for (let attempt = 0; attempt < 20 && !releaseCreate; attempt += 1) await tick();
+  assert.ok(releaseCreate, "session creation should be in flight");
+  const switching = harness.actions.switchSession("session-B");
+  harness.state.cwd = "/workspace/B";
+  harness.state.activeEnvironmentId = "ssh:b";
+  harness.state.workspaceFiles = [];
+  releaseCreate();
+  await Promise.all([pending, switching]);
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].path, "/api/v1/sessions/session-new/prompt");
+  assert.match(prompts[0].body.text, /# workspace A readme/);
+  assert.equal(prompts[0].body.text.includes("workspace B"), false);
+  const authorize = harness.calls.find((call) => call.path === "/api/v1/workspaces/authorize");
+  assert.equal(authorize.body.cwd, "/workspace/A");
+  assert.equal(authorize.body.environment_id, "local");
+  const fileGets = getPaths.filter((path) => path.startsWith("/api/v1/files"));
+  assert.ok(fileGets.length >= 2);
+  for (const path of fileGets) {
+    assert.ok(path.includes(`cwd=${encodeURIComponent("/workspace/A")}`), path);
+    assert.ok(path.includes("environment_id=local"), path);
+  }
+});
+
+test("pending openWorkspace cancels stale session creation and restores prompt on the committed remote workspace", async () => {
+  const harness = createIntegratedActionsHarness();
+  harness.state.cwd = "/workspace/A";
+  harness.state.activeEnvironmentId = "local";
+  harness.state.workspaceFiles = [];
+  harness.setParseWorkspaceEnvironment((raw) => {
+    if (String(raw) === "/workspace/B") {
+      return {
+        kind: "ssh",
+        isRemote: true,
+        envId: "ssh:b",
+        name: "b",
+        posixPath: "/srv/b",
+        rawPath: "ssh:b:/srv/b",
+      };
+    }
+    return {
+      kind: "local",
+      isRemote: false,
+      envId: "local",
+      name: "",
+      posixPath: "",
+      rawPath: String(raw),
+    };
+  });
+  let releaseEnv;
+  harness.setApiPost(async (path, body) => {
+    if (path === "/api/v1/environments/active" && body?.id === "ssh:b") {
+      await new Promise((resolve) => {
+        releaseEnv = resolve;
+      });
+    }
+    if (path === "/api/v1/sessions") return { session: { id: "session-new" } };
+    if (path.endsWith("/prompt")) return { stop: "completed" };
+    return {};
+  });
+  harness.setApiGet(async (path) => {
+    if (path.startsWith("/api/v1/files?")) return { files: ["README.md"] };
+    if (path.startsWith("/api/v1/files/content?")) {
+      return {
+        content: path.includes(encodeURIComponent("/workspace/A"))
+          ? "# workspace A readme"
+          : "# workspace B readme",
+      };
+    }
+    if (path.includes("/events")) return { events: [] };
+    return {};
+  });
+
+  const openingB = harness.workspaceActions.openWorkspace("/workspace/B");
+  for (let attempt = 0; attempt < 20 && !releaseEnv; attempt += 1) await tick();
+  assert.ok(releaseEnv, "workspace B environment sync should be pending");
+  assert.equal(harness.state.cwd, "/workspace/A");
+
+  const submitting = harness.sessionActions.sendPrompt("inspect @README.md");
+  await tick();
+  assert.equal(
+    harness.calls.some((call) => call.path === "/api/v1/sessions"),
+    false,
+    "session creation should wait behind the pending workspace switch",
+  );
+  releaseEnv();
+  await Promise.all([openingB, submitting]);
+  await tick();
+
+  assert.equal(harness.state.session, null);
+  assert.equal(harness.state.cwd, "ssh://b/srv/b");
+  assert.equal(harness.state.activeEnvironmentId, "ssh:b");
+  assert.equal(harness.daemonActiveEnvironmentId(), "ssh:b");
+  assert.equal(
+    harness.calls.some((call) => call.path === "/api/v1/sessions"),
+    false,
+    "stale session creation must not run against the old workspace",
+  );
+  assert.equal(
+    harness.calls.some((call) => call.path.endsWith("/prompt")),
+    false,
+  );
+  assert.equal(harness.prompt.value, "inspect @README.md");
+  assert.ok(harness.toasts.includes("composer.promptRestored"));
+});
+
+test("workspace switch committed before queued creation keeps native workspace and cancels creation", async () => {
+  const harness = createIntegratedActionsHarness();
+  harness.state.cwd = "/workspace/A";
+  harness.state.activeEnvironmentId = "local";
+  harness.state.workspaceFiles = [];
+  let releaseSelectWorkspace;
+  harness.setSelectWorkspace(async (path) => {
+    await new Promise((resolve) => {
+      releaseSelectWorkspace = resolve;
+    });
+    return { cwd: path, branch: "main" };
+  });
+  harness.setApiPost(async (path) => {
+    if (path === "/api/v1/sessions") return { session: { id: "session-new" } };
+    if (path.endsWith("/prompt")) return { stop: "completed" };
+    return {};
+  });
+  harness.setApiGet(async (path) => {
+    if (path.startsWith("/api/v1/files?")) {
+      return {
+        files: path.includes(`cwd=${encodeURIComponent("/workspace/A")}`)
+          ? ["README.md"]
+          : ["B.md"],
+      };
+    }
+    if (path.startsWith("/api/v1/files/content?")) {
+      return {
+        content: path.includes(encodeURIComponent("/workspace/A"))
+          ? "# workspace A readme"
+          : "# workspace B readme",
+      };
+    }
+    if (path.includes("/events")) return { events: [] };
+    return {};
+  });
+
+  const openingB = harness.workspaceActions.openWorkspace("/workspace/B");
+  for (let attempt = 0; attempt < 20 && !releaseSelectWorkspace; attempt += 1) await tick();
+  assert.ok(releaseSelectWorkspace, "workspace B native selection should be pending");
+  assert.equal(harness.state.cwd, "/workspace/A");
+
+  const submitting = harness.sessionActions.sendPrompt("first prompt");
+  await tick();
+  assert.equal(
+    harness.calls.some((call) => call.path === "/api/v1/sessions"),
+    false,
+    "session creation should wait behind the pending workspace switch",
+  );
+  releaseSelectWorkspace();
+  await Promise.all([openingB, submitting]);
+  await tick();
+
+  assert.equal(harness.state.session, null);
+  assert.equal(harness.state.cwd, "/workspace/B");
+  assert.equal(harness.state.activeEnvironmentId, "local");
+  assert.equal(harness.state.workspaceFiles.includes("README.md"), false);
+  assert.deepEqual(harness.nativeWorkspaceCalls, ["/workspace/B"]);
+  assert.equal(harness.nativeWorkspace(), "/workspace/B");
+  assert.equal(harness.daemonActiveEnvironmentId(), "local");
+  assert.equal(
+    harness.calls.some((call) => call.path === "/api/v1/sessions"),
+    false,
+    "stale session creation must not run against the old workspace",
+  );
+  assert.equal(
+    harness.calls.some((call) => call.path.endsWith("/prompt")),
+    false,
+  );
+  assert.equal(harness.prompt.value, "first prompt");
+  assert.ok(harness.toasts.includes("composer.promptRestored"));
+});
+
+test("session selection commits while workspace file refresh is pending", async () => {
+  const harness = createIntegratedActionsHarness();
+  harness.state.session = null;
+  harness.state.cwd = "/workspace/A";
+  harness.state.activeEnvironmentId = "local";
+  let releaseFiles;
+  let markFilesStarted;
+  const filesStarted = new Promise((resolve) => {
+    markFilesStarted = resolve;
+  });
+  harness.setApiGet(async (path) => {
+    if (path.startsWith("/api/v1/files?")) {
+      markFilesStarted();
+      await new Promise((resolve) => {
+        releaseFiles = resolve;
+      });
+      return { files: ["late-b.txt"] };
+    }
+    if (path === "/api/v1/sessions/session-B") {
+      return {
+        summary: {
+          id: "session-B",
+          title: "B",
+          status: "idle",
+          cwd: "/workspace/A",
+        },
+      };
+    }
+    if (path.includes("/events")) return { events: [] };
+    return {};
+  });
+  harness.setApiPost(async () => ({}));
+
+  const opening = harness.workspaceActions.openWorkspace("/workspace/B");
+  const started = await Promise.race([
+    filesStarted.then(() => true),
+    new Promise((resolve) => setTimeout(() => resolve(false), 200)),
+  ]);
+  assert.equal(started, true, "workspace file refresh should start after the commit");
+  assert.ok(releaseFiles, "workspace file refresh should stay pending");
+  assert.equal(harness.state.cwd, "/workspace/B");
+  assert.equal(harness.state.session, null);
+
+  const switching = harness.sessionActions.switchSession("session-B");
+  for (let attempt = 0; attempt < 20 && harness.state.session !== "session-B"; attempt += 1) {
+    await tick();
+  }
+  assert.equal(harness.state.session, "session-B");
+  for (let attempt = 0; attempt < 20 && harness.state.cwd !== "/workspace/A"; attempt += 1) {
+    await tick();
+  }
+  releaseFiles();
+  await Promise.all([opening, switching]);
+  await tick();
+  assert.equal(harness.state.session, "session-B");
+  assert.equal(harness.state.workspaceFiles.includes("late-b.txt"), false);
+});
+
 test("busy-409 retry stays bound to its originating session after a switch", async () => {
   const harness = createActionsModule();
   harness.state.session = "session-A";
@@ -598,6 +1225,68 @@ test("native busy retry stays paused when Stop was requested", async () => {
   assert.deepEqual(
     harness.state.queuedPrompts.map((item) => item.text),
     ["stop while busy"],
+  );
+});
+
+test("first prompt stays bound to the session created before a queued switch", async () => {
+  const harness = createActionsModule();
+  harness.state.session = null;
+  let releaseCreate;
+  harness.setApiPost(async (path) => {
+    if (path === "/api/v1/sessions") {
+      return new Promise((resolve) => {
+        releaseCreate = () => resolve({ session: { id: "session-created" } });
+      });
+    }
+    if (path.endsWith("/prompt")) return { stop: "completed" };
+    return {};
+  });
+  const sending = harness.actions.sendPrompt("first prompt");
+  for (let attempt = 0; attempt < 20 && !releaseCreate; attempt += 1) await tick();
+  assert.ok(releaseCreate, "session creation should be pending");
+  const switching = harness.actions.switchSession("session-B");
+  releaseCreate();
+  await Promise.all([sending, switching]);
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.deepEqual(
+    prompts.map((call) => call.path),
+    ["/api/v1/sessions/session-created/prompt"],
+  );
+  assert.equal(harness.state.session, "session-B");
+});
+
+test("newer session selection is not blocked by slow events hydration", async () => {
+  const harness = createActionsModule();
+  harness.state.session = "session-old";
+  let releaseEvents;
+  harness.setApiGet(async (path) => {
+    if (path.includes("/sessions/session-A/events")) {
+      return new Promise((resolve) => {
+        releaseEvents = () =>
+          resolve({
+            events: [
+              { seq: 1, kind: { type: "user_message", data: { text: "stale A" } } },
+            ],
+          });
+      });
+    }
+    if (path.includes("/events")) return { events: [] };
+    return {};
+  });
+  const selectingA = harness.actions.switchSession("session-A");
+  for (let attempt = 0; attempt < 20 && !releaseEvents; attempt += 1) await tick();
+  assert.ok(releaseEvents, "session A hydration should be pending");
+  const selectingB = harness.actions.switchSession("session-B");
+  for (let attempt = 0; attempt < 20 && harness.state.session !== "session-B"; attempt += 1) {
+    await tick();
+  }
+  assert.equal(harness.state.session, "session-B");
+  releaseEvents();
+  await Promise.all([selectingA, selectingB]);
+  assert.equal(harness.state.session, "session-B");
+  assert.equal(
+    harness.state.messages.some((message) => message.text === "stale A"),
+    false,
   );
 });
 

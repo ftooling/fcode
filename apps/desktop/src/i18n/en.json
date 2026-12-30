@@ -762,6 +762,8 @@
   "composer.imageDimensions": "Image dimensions exceed the {size}px limit.",
   "composer.imageDuplicate": "That image is already attached.",
   "composer.imageUnreadable": "Could not read that image.",
+  "composer.promptRestored": "Session was not created. Your prompt was restored to the composer.",
+  "composer.promptKept": "Session was not created. Your newer draft was kept and the previous prompt is in composer history.",
   "brand.tagline": "native coding-agent harness",
   "composer.cancelQueued": "Cancel queued prompt",
   "composer.editQueued": "Edit queued prompt",
@@ -1240,5 +1242,15 @@
   "tray.notification.turnFinished.body": "{title} finished in the background.",
   "tray.notification.approval.title": "Approval required",
   "tray.notification.approval.body": "{title} paused and is waiting for approval.",
-  "tray.notification.sessionFallback": "Session"
+  "tray.notification.sessionFallback": "Session",
+  "wizard.hintLocal": "Local",
+  "wizard.hintApiKey": "API key",
+  "wizard.hintSignIn": "Sign-in",
+  "wizard.hintCloud": "Cloud IAM",
+  "wizard.available": "Available",
+  "wizard.reasonBedrock": "Needs a Bedrock-compatible OpenAI gateway.",
+  "wizard.reasonAzure": "Needs an Azure OpenAI-compatible gateway.",
+  "wizard.reasonVertexAnthropic": "Requires Vertex OAuth or a gateway.",
+  "wizard.reasonNoEndpoint": "Set an endpoint URL in Advanced settings.",
+  "wizard.reasonGeneric": "Not supported by this build."
 }

@@ -484,7 +484,8 @@ export function mockDaemon() {
     { id: "google", name: "Google Gemini", wire: "gemini_generate_content", auth_kind: "api_key", env_var: "GEMINI_API_KEY", default_base_url: "https://generativelanguage.googleapis.com/v1beta", popular: true, configured: false, models: ["gemini-2.5-pro", "gemini-2.5-flash"], source: "preset" },
     { id: "openrouter", name: "OpenRouter", wire: "openai_chat", auth_kind: "api_key", env_var: "OPENROUTER_API_KEY", default_base_url: "https://openrouter.ai/api/v1", popular: true, configured: false, models: ["openai/gpt-5"], source: "preset" },
     { id: "ollama", name: "Ollama (Local)", wire: "ollama_chat", auth_kind: "local_no_key", env_var: "", default_base_url: "http://127.0.0.1:11434/v1", popular: true, configured: false, models: ["qwen3:8b"], source: "preset" },
-    { id: "mock-provider", name: "Mock Provider", wire: "openai_chat", auth_kind: "api_key", env_var: "FCODE_TEST_API_KEY", default_base_url: "http://127.0.0.1:9/v1", popular: true, configured: true, models: ["mock-model-fast", "mock-model-pro"], source: "custom", base_url: "http://127.0.0.1:9/v1", ready: true, keys: [{ id: "key-1", name: "primary" }] },
+    // Like the real daemon, the catalog only serves known catalog providers;
+    // custom providers from providers.toml never appear here.
     { id: "vultr", name: "Vultr", wire: "openai_chat", auth_kind: "api_key", env_var: "VULTR_API_KEY", default_base_url: "https://api.vultrinference.com/v1", popular: false, configured: true, models: [], source: "builtin", base_url: "https://api.vultrinference.com/v1", ready: true, keys: [] },
     { id: "google-vertex", name: "Google Vertex AI", tier: "popular", wire: "vertex", auth_mode: "adc", base_url: "https://aiplatform.googleapis.com", api_key_env: "", local: false, supported: true, models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", output: 65536, tool_call: true, reasoning: true }, { id: "gemini-4-hydrogen" }], all_models: [] },
     { id: "amazon-bedrock", name: "Amazon Bedrock", tier: "popular", wire: "bedrock", auth_mode: "cloud_iam", base_url: "", api_key_env: "AWS_ACCESS_KEY_ID", local: false, supported: false, unsupported_reason: "Bedrock wire dialect is not implemented in native Rust; use a Bedrock-compatible OpenAI gateway", models: [] },
@@ -514,6 +515,47 @@ export function mockDaemon() {
     if (entry.api_key_env === undefined) entry.api_key_env = entry.env_var || "";
     if (!entry.tier) entry.tier = entry.popular ? "popular" : entry.id === "vultr" ? "cloud" : "local";
   });
+  // Mirrors the real daemon's `provider_entry` payload (crates/fcode-daemon/
+  // src/providers_api.rs): ids, wire, config and readiness only. No `name`,
+  // `local` or `auth_mode`, so views must resolve those from catalog or
+  // preset metadata like they do against the real daemon.
+  const providerManageEntry = (id, source, overrides = {}) => ({
+    id,
+    source,
+    base_url: "",
+    wire: "openai",
+    api_key_env: null,
+    rotation: null,
+    cooldown_base_secs: null,
+    chat_models: [],
+    image_models: [],
+    enabled_models: [],
+    disabled_models: [],
+    default_model: null,
+    ready: false,
+    keys: [],
+    ...overrides,
+  });
+  const providerManageList = [
+    providerManageEntry("vultr", "builtin", { base_url: "https://api.vultrinference.com/v1", ready: true }),
+    providerManageEntry("openai", "preset", { base_url: "https://api.openai.com/v1", wire: "openai_responses", api_key_env: "OPENAI_API_KEY", chat_models: ["gpt-5", "gpt-5-mini"] }),
+    providerManageEntry("anthropic", "preset", { base_url: "https://api.anthropic.com", wire: "anthropic_messages", api_key_env: "ANTHROPIC_API_KEY", chat_models: ["claude-sonnet-4-20250514"] }),
+    providerManageEntry("gemini", "preset", { base_url: "https://generativelanguage.googleapis.com/v1beta", wire: "gemini_native", api_key_env: "GEMINI_API_KEY", chat_models: ["gemini-2.5-pro", "gemini-2.5-flash"] }),
+    providerManageEntry("openrouter", "preset", { base_url: "https://openrouter.ai/api/v1", wire: "openai_chat", api_key_env: "OPENROUTER_API_KEY", chat_models: ["openai/gpt-5"] }),
+    providerManageEntry("google-vertex", "preset", { base_url: "https://aiplatform.googleapis.com", wire: "vertex" }),
+    providerManageEntry("ollama", "preset", { base_url: "http://127.0.0.1:11434/v1", wire: "ollama", chat_models: ["qwen3:8b"] }),
+    providerManageEntry("lmstudio", "preset", { base_url: "http://127.0.0.1:1234/v1", chat_models: [] }),
+    providerManageEntry("mock-provider", "custom", {
+      base_url: "http://127.0.0.1:9/v1",
+      api_key_env: "FCODE_TEST_API_KEY",
+      chat_models: ["mock-model-fast", "mock-model-pro"],
+      ready: true,
+      keys: [{ id: "key-1", name: "primary", enabled: true, priority: 0, weight: 1, has_api_key: true, api_key_env: null }],
+    }),
+  ];
+  if (isCleanVisuals) {
+    providerManageList.push(providerManageEntry("demo", "custom", { base_url: "http://127.0.0.1:9/v1", ready: true, chat_models: ["local-model"] }));
+  }
   const memoryItems = [
     { id: "m1", layer: "semantic", content: "Existing semantic invariant" },
   ];
@@ -752,7 +794,7 @@ export function mockDaemon() {
       ],
       providers: providerCatalog,
     },
-    "/api/v1/providers/manage": { providers: providerCatalog },
+    "/api/v1/providers/manage": { providers: providerManageList },
     "/api/v1/providers/catalog": { providers: providerCatalog, total: providerCatalog.length },
     "/api/v1/models": { models: [
       ...(isCleanVisuals ? [{ route: cleanModel, capability: "chat", ready: true }] : []),
@@ -1228,8 +1270,11 @@ export function mockDaemon() {
       if (providerMatch) {
         const id = decodeURIComponent(providerMatch[1] ?? "");
         const entry = providerCatalog.find((item) => item.id === id);
-        if (!entry || entry.source === "builtin") return JSON.stringify({ ok: false, error: "provider cannot be deleted" });
-        providerCatalog.splice(providerCatalog.indexOf(entry), 1);
+        const managed = providerManageList.find((item) => item.id === id);
+        const builtin = entry?.source === "builtin" || managed?.source === "builtin";
+        if ((!entry && !managed) || builtin) return JSON.stringify({ ok: false, error: "provider cannot be deleted" });
+        if (entry) providerCatalog.splice(providerCatalog.indexOf(entry), 1);
+        if (managed) providerManageList.splice(providerManageList.indexOf(managed), 1);
         return JSON.stringify({ ok: true, id });
       }
       const memoryMatch = /^\/api\/v1\/memory\/([^/]+)$/.exec(path);
