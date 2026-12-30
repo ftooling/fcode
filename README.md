@@ -17,7 +17,7 @@ fcode is an open source, local-first coding agent written in Rust. Use it in the
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="website/public/demo/fcode-desktop-session-light.webp" type="image/webp" />
-    <img src="website/public/demo/fcode-desktop-session-dark.webp" width="840" height="525" alt="fcode desktop session in acme-api adding a Retry-After header with a tool call, an expanded file edit diff, and passing tests." loading="eager" decoding="async" />
+    <img src="website/public/demo/fcode-desktop-session-dark.webp" width="840" alt="fcode desktop session in acme-api adding a Retry-After header with a tool call, an expanded file edit diff, and passing tests." loading="eager" decoding="async" />
   </picture>
 </p>
 
@@ -73,7 +73,7 @@ fcode run "..."      # single-shot headless run
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="website/public/diagrams/architecture-light.svg" type="image/svg+xml" />
-    <img src="website/public/diagrams/architecture-dark.svg" width="840" height="585" alt="Diagram: CLI, TUI, and Desktop share one fcode-daemon and SQLite journal over loopback HTTP and SSE; MCP and ACP run as separate stdio processes." loading="lazy" decoding="async" />
+    <img src="website/public/diagrams/architecture-dark.svg" width="840" alt="Diagram: CLI, TUI, and Desktop share one fcode-daemon and SQLite journal over loopback HTTP and SSE; MCP and ACP run as separate stdio processes." loading="lazy" decoding="async" />
   </picture>
 </p>
 
