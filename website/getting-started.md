@@ -11,8 +11,14 @@ that daemon. This page covers v1.1.0 and gets you from install to a verified
 change.
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/architecture-dark.svg" alt="Diagram titled One daemon, five ways to use it: CLI, TUI, and Desktop connect to fcode-daemon over loopback HTTP and SSE; the daemon is the sole writer of the fcode.sqlite3 SQLite WAL journal. MCP and ACP run as separate stdio processes: MCP shares the fcode-tools policy engine and schema lock, and ACP has its own SessionEngine and fcode-acp.sqlite3 journal." width="1120" height="780" loading="eager" decoding="async" />
-  <img class="light-only" src="/diagrams/architecture-light.svg" alt="Light-theme diagram titled One daemon, five ways to use it: CLI, TUI, and Desktop connect to fcode-daemon over loopback HTTP and SSE; the daemon is the sole writer of the fcode.sqlite3 SQLite WAL journal. MCP and ACP run as separate stdio processes: MCP shares the fcode-tools policy engine and schema lock, and ACP has its own SessionEngine and fcode-acp.sqlite3 journal." width="1120" height="780" loading="eager" decoding="async" />
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/architecture-dark-phone.svg" width="360" height="562" />
+    <img src="/diagrams/architecture-dark.svg" alt="Diagram titled One daemon, five ways to use it: CLI, TUI, and Desktop connect to fcode-daemon over loopback HTTP and SSE; the daemon is the sole writer of the fcode.sqlite3 SQLite WAL journal. MCP and ACP run as separate stdio processes: MCP shares the fcode-tools policy engine and schema lock, and ACP has its own SessionEngine and fcode-acp.sqlite3 journal." width="1120" height="780" loading="eager" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/architecture-light-phone.svg" width="360" height="562" />
+    <img src="/diagrams/architecture-light.svg" alt="Light-theme diagram titled One daemon, five ways to use it: CLI, TUI, and Desktop connect to fcode-daemon over loopback HTTP and SSE; the daemon is the sole writer of the fcode.sqlite3 SQLite WAL journal. MCP and ACP run as separate stdio processes: MCP shares the fcode-tools policy engine and schema lock, and ACP has its own SessionEngine and fcode-acp.sqlite3 journal." width="1120" height="780" loading="eager" decoding="async" />
+  </picture>
   <figcaption>One daemon and journal for CLI, TUI, and Desktop; MCP and ACP run as separate processes.</figcaption>
 </figure>
 

@@ -16,6 +16,11 @@ Durum: v1.1.0. fcode'da model yönlendirme açık kalır ve iki kural her yerde 
 
 `/connect`, TUI'de 330 bilinen sağlayıcının aranabilir kataloğunu açar: barındırılan API'ler, ağ geçitleri ve yerel çıkarım sunucuları. Aynı katalog, Masaüstü sağlayıcı sihirbazını (`/providers` veya **Connect Provider**) destekler. Her girdi temel URL'yi, beş wire protokolünden birini (`openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_native`, `vertex`) ve kimlik bilgisi ortam değişkeninin adını sağlar. Bir girdi seçmek, düzenlenebilir bir model listesiyle `providers.toml` kaydı yazar; bir kimlik bilgisi mevcut olana kadar (veya sunucu loopback olana kadar) hiçbir şey kaydolmaz. CLI aynı kataloğu `fcode providers search <query>` ve `fcode providers connect <id>` komutlarıyla gezer.
 
+<figure class="shot">
+  <img src="/demo/fcode-desktop-provider-wizard-dark.webp" width="846" height="912" alt="Connect a provider başlıklı fcode masaüstü sağlayıcı sihirbazı: beş girdili yerel sunucular grubu ve Ollama, Anthropic, OpenAI, Google Gemini, OpenRouter ile Amazon Bedrock dahil on iki sağlayıcılı popüler katalog; Amazon Bedrock, wire lehçesi yerel Rust ile uygulanmadığı için Kullanılamaz notuyla işaretli." loading="lazy" decoding="async" />
+  <figcaption>Masaüstü sağlayıcı sihirbazı, TUI'deki aynı /connect kataloğunu yerel sunucular ve popüler sağlayıcılar olarak ikiye ayırır.</figcaption>
+</figure>
+
 ## Yaygın rotalar
 
 | Sağlayıcı | Rota örneği | Kimlik bilgisi |

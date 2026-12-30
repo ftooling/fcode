@@ -9,8 +9,14 @@ fcode, Rust ile yazılmış yerel bir kodlama ajanı düzeneğidir. Journal'ın 
 kadar yol gösterir.
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/architecture-dark-tr.svg" alt="Tek daemon, beş kullanım yolu başlıklı fcode mimarisi diyagramı: CLI, TUI ve Masaüstü loopback HTTP ve SSE üzerinden fcode-daemon'a bağlanır; daemon fcode.sqlite3 SQLite WAL günlüğünün tek yazarıdır. MCP ve ACP stdio üzerinden ayrı süreçler olarak çalışır: MCP fcode-tools politika motorunu ve şema kilidini paylaşır, ACP kendi SessionEngine'i ve fcode-acp.sqlite3 günlüğüyle çalışır." width="1120" height="780" loading="eager" decoding="async" />
-  <img class="light-only" src="/diagrams/architecture-light-tr.svg" alt="Açık temada Tek daemon, beş kullanım yolu başlıklı fcode mimarisi diyagramı: CLI, TUI ve Masaüstü loopback HTTP ve SSE üzerinden fcode-daemon'a bağlanır; daemon fcode.sqlite3 SQLite WAL günlüğünün tek yazarıdır. MCP ve ACP stdio üzerinden ayrı süreçler olarak çalışır: MCP fcode-tools politika motorunu ve şema kilidini paylaşır, ACP kendi SessionEngine'i ve fcode-acp.sqlite3 günlüğüyle çalışır." width="1120" height="780" loading="eager" decoding="async" />
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/architecture-dark-tr-phone.svg" width="360" height="562" />
+    <img src="/diagrams/architecture-dark-tr.svg" alt="Tek daemon, beş kullanım yolu başlıklı fcode mimarisi diyagramı: CLI, TUI ve Masaüstü loopback HTTP ve SSE üzerinden fcode-daemon'a bağlanır; daemon fcode.sqlite3 SQLite WAL günlüğünün tek yazarıdır. MCP ve ACP stdio üzerinden ayrı süreçler olarak çalışır: MCP fcode-tools politika motorunu ve şema kilidini paylaşır, ACP kendi SessionEngine'i ve fcode-acp.sqlite3 günlüğüyle çalışır." width="1120" height="780" loading="eager" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/architecture-light-tr-phone.svg" width="360" height="562" />
+    <img src="/diagrams/architecture-light-tr.svg" alt="Açık temada Tek daemon, beş kullanım yolu başlıklı fcode mimarisi diyagramı: CLI, TUI ve Masaüstü loopback HTTP ve SSE üzerinden fcode-daemon'a bağlanır; daemon fcode.sqlite3 SQLite WAL günlüğünün tek yazarıdır. MCP ve ACP stdio üzerinden ayrı süreçler olarak çalışır: MCP fcode-tools politika motorunu ve şema kilidini paylaşır, ACP kendi SessionEngine'i ve fcode-acp.sqlite3 günlüğüyle çalışır." width="1120" height="780" loading="eager" decoding="async" />
+  </picture>
   <figcaption>CLI, TUI ve Masaüstü için tek daemon ve günlük; MCP ve ACP ayrı süreçler olarak çalışır.</figcaption>
 </figure>
 

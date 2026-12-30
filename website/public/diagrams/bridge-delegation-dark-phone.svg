@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Furkan Köykıran -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 640" width="360" height="640" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Optional bridge, same fcode boundary</title>
+  <desc id="diagram-desc">fcode sends a bounded task over stdio to an MCP bridge server, which delegates to another coding agent and streams back a bounded result. Mutating actions wait for ApprovalResolved in the fcode journal. A bridge crash is a tool failure and is never re-executed.</desc>
+  <style>
+    .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 18px; font-weight: 700; fill: #F4F5F7; }
+    .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 650; fill: #F4F5F7; }
+    .small { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13.5px; fill: #A3B0BE; }
+    .note { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; fill: #F4F5F7; }
+    .faint { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; fill: #7C8A99; }
+    .mono { font-family: ui-monospace, "IBM Plex Mono", Menlo, Consolas, monospace; font-size: 13px; fill: #A3B0BE; }
+    .accent { fill: #FF6B70; }
+  </style>
+  <defs>
+    <marker id="arrow-down" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#A3B0BE"/>
+    </marker>
+    <marker id="arrow-up" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#E5484D"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="358" height="638" rx="14" fill="#090D12" stroke="#1E2935"/>
+  <text class="title" x="18" y="31">Optional bridge, same</text>
+  <text class="title" x="18" y="54">fcode boundary</text>
+  <text class="small" x="18" y="75">MCP stdio bridge from a reviewed manifest.</text>
+  <rect x="18" y="92" width="324" height="88" rx="10" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="32" y="121">fcode</text>
+  <text class="small" x="32" y="145">engine · journal</text>
+  <text class="small" x="32" y="166">workspace scope</text>
+  <rect x="18" y="234" width="324" height="88" rx="10" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="32" y="263">Harness bridge</text>
+  <text class="small" x="32" y="287">MCP over stdio</text>
+  <text class="small" x="32" y="308">streams progress</text>
+  <rect x="18" y="376" width="324" height="88" rx="10" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="32" y="405">External harness</text>
+  <text class="small" x="32" y="429">another coding agent</text>
+  <text class="small" x="32" y="450">bounded result</text>
+  <line x1="92" y1="184" x2="92" y2="230" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-down)"/>
+  <text class="faint" x="106" y="212.0">task</text>
+  <line x1="268" y1="230" x2="268" y2="184" stroke="#E5484D" stroke-width="1.6" marker-end="url(#arrow-up)"/>
+  <text class="faint accent" x="254" y="212.0" text-anchor="end">approval</text>
+  <line x1="92" y1="326" x2="92" y2="372" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-down)"/>
+  <text class="faint" x="106" y="354.0">delegate</text>
+  <line x1="268" y1="372" x2="268" y2="326" stroke="#E5484D" stroke-width="1.6" marker-end="url(#arrow-up)"/>
+  <text class="faint accent" x="254" y="354.0" text-anchor="end">result</text>
+  <rect x="18" y="480" width="324" height="142" rx="10" fill="#131B24" stroke="#1E2935"/>
+  <text class="mono" x="34" y="504" letter-spacing="1.2">BOUNDARY</text>
+  <text class="note" x="34" y="530">Mutating actions wait for ApprovalResolved</text>
+  <text class="note" x="34" y="552">in the fcode journal.</text>
+  <text class="note" x="34" y="578">A bridge crash is a tool failure</text>
+  <text class="note" x="34" y="600">and is never re-executed.</text>
+</svg>
