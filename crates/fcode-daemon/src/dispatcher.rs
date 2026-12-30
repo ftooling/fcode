@@ -789,7 +789,10 @@ impl WorkspaceDispatcher {
                 let current_hash = sha256(&current);
                 match &recorded {
                     None => {
-                        let normal = format!("call read_file on {} first", path.display());
+                        let normal = format!(
+                            "call read_file on {} without start_line or end_line first",
+                            path.display()
+                        );
                         let recovery = write_file_recovery(&path, &normal);
                         return Err(CoreError::Workspace(format!(
                             "write_file refuses to overwrite existing file {}: this session has not read it yet; {recovery}",
@@ -797,8 +800,10 @@ impl WorkspaceDispatcher {
                         )));
                     }
                     Some(known) if known != &current_hash => {
-                        let recovery =
-                            write_file_recovery(&path, "re-read it with read_file before writing");
+                        let recovery = write_file_recovery(
+                            &path,
+                            "re-read it with read_file, without start_line or end_line, before writing",
+                        );
                         return Err(CoreError::Workspace(format!(
                             "write_file refuses to overwrite {}: file changed on disk since this session last read it; {recovery}",
                             path.display()
@@ -2838,6 +2843,9 @@ fn bounded_with_status(mut text: String) -> (String, bool) {
 /// Recovery hint when `write_file` lacks a matching whole-file hash.
 fn write_file_recovery(path: &Path, normal: &str) -> String {
     match read_anchored_with_bytes(path) {
+        Err(fcode_tools::ToolsError::TooLarge { size, limit }) => format!(
+            "the file is {size} bytes, which exceeds the {limit} byte read and checkpoint limit; ask the user to move or remove it outside the file tools, then call write_file to recreate it"
+        ),
         Err(error) => format!(
             "read_file cannot read it ({error}); delete it with delete_file, then call write_file to recreate it"
         ),
@@ -5168,6 +5176,55 @@ message = "blocked by policy"
         .await
         .expect("recreate after delete succeeds");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "recreated\n");
+    }
+
+    #[tokio::test]
+    async fn write_file_oversized_existing_file_needs_manual_removal_with_checkpoints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let checkpoints = crate::checkpoints::CheckpointStore::new(dir.path().join("checkpoints"));
+        let dispatcher =
+            WorkspaceDispatcher::new().with_checkpoints(std::sync::Arc::new(checkpoints));
+        let session = SessionId::new();
+
+        let binary_path = dir.path().join("binary.bin");
+        let bytes = vec![0xff, 0xfe, b'\n'];
+        std::fs::write(&binary_path, &bytes).expect("seed non-UTF-8 file");
+        let error = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "binary.bin", "content": "recreated\n"}),
+        )
+        .await
+        .expect_err("non-UTF-8 existing file must refuse overwrite");
+        assert!(
+            error.to_string().contains("read_file cannot read it")
+                && error.to_string().contains("delete_file"),
+            "small unreadable file should still suggest delete_file: {error}"
+        );
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "delete_file",
+            json!({"path": "binary.bin"}),
+        )
+        .await
+        .expect("delete_file can checkpoint small unreadable file");
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "binary.bin", "content": "recreated\n"}),
+        )
+        .await
+        .expect("recreate after delete succeeds");
+        assert_eq!(
+            std::fs::read_to_string(&binary_path).expect("read"),
+            "recreated\n"
+        );
 
         let huge_path = dir.path().join("huge.txt");
         let huge = std::fs::File::create(&huge_path).expect("create huge");
@@ -5183,10 +5240,35 @@ message = "blocked by policy"
         )
         .await
         .expect_err("oversized existing file must refuse overwrite");
+        let message = error.to_string();
         assert!(
-            error.to_string().contains("read_file cannot read it")
-                && error.to_string().contains("delete_file"),
-            "error must direct caller to delete_file: {error}"
+            message.contains("exceeds the")
+                && message.contains("byte read and checkpoint limit")
+                && message.contains("move or remove it outside the file tools"),
+            "oversized file should report checkpoint limit and manual removal: {message}"
+        );
+        assert!(
+            !message.contains("delete it with delete_file"),
+            "oversized file must not recommend delete_file: {message}"
+        );
+
+        let delete_error = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "delete_file",
+            json!({"path": "huge.txt"}),
+        )
+        .await
+        .expect_err("delete_file should fail for oversized file when checkpoints are enabled");
+        assert!(
+            delete_error.to_string().contains("checkpoint"),
+            "delete_file failure should be due to checkpointing: {delete_error}"
+        );
+        assert_eq!(
+            std::fs::metadata(&huge_path).expect("metadata").len(),
+            size,
+            "oversized file should remain untouched"
         );
     }
 
