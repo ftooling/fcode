@@ -152,6 +152,7 @@
   "settings.language": "Dil",
   "settings.language.en": "İngilizce",
   "settings.language.tr": "Türkçe",
+  "settings.language.fa": "Farsça",
   "settings.fontSize": "Yazı boyutu",
   "settings.fontSize.unit": "{size}px",
   "settings.telemetry": "Anonim telemetriyi etkinleştir",

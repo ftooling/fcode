@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
-import { getLocale, t } from "../i18n";
+import { getLocale, LOCALE_OPTIONS, t, type Locale } from "../i18n";
 import { escapeHtml } from "../lib/format";
 import { THEME_OPTIONS } from "../lib/themes";
 import type { McpServer, SettingsSection, UiState } from "../state/types";
@@ -371,15 +371,18 @@ export function renderSettingsPanel(state: UiState): string {
   </div>`;
 }
 
-function hubGeneral(locale: "en" | "tr", state: UiState): string {
+function hubGeneral(locale: Locale, state: UiState): string {
   const maxSteps = Number.isFinite(state.maxAgentSteps) ? state.maxAgentSteps : 64;
+  const localeButtons = LOCALE_OPTIONS.map(
+    (option) =>
+      `<button type="button" data-set-locale="${option.code}" lang="${option.code}" class="ghost-button ${locale === option.code ? "active" : ""}" ${MIN}>${escapeHtml(option.label)}</button>`,
+  ).join("\n        ");
   return `<div class="hub-section" data-settings-section="general">
     <h2>${escapeHtml(tabLabel("general"))}</h2>
     <div class="hub-block settings-card">
       <h3>${escapeHtml(t("settings.language"))}</h3>
       <div class="locale-switcher">
-        <button type="button" data-set-locale="en" class="ghost-button ${locale === "en" ? "active" : ""}" ${MIN}>${escapeHtml(t("settings.language.en"))}</button>
-        <button type="button" data-set-locale="tr" class="ghost-button ${locale === "tr" ? "active" : ""}" ${MIN}>${escapeHtml(t("settings.language.tr"))}</button>
+        ${localeButtons}
       </div>
       <p class="hint">${escapeHtml(t("settings.generalHint"))}</p>
     </div>
@@ -732,7 +735,7 @@ function hubAbout(state: UiState): string {
   </div>`;
 }
 
-function renderHubSection(section: SettingsSection, state: UiState, locale: "en" | "tr"): string {
+function renderHubSection(section: SettingsSection, state: UiState, locale: Locale): string {
   switch (String(section)) {
     case "appearance":
       return hubAppearance(state);
