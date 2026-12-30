@@ -5,7 +5,7 @@ tagline: "Masaüstü uygulaması: yerleşim, kısayollar, ayarlar ve güncelleme
 
 # Masaüstü Uygulaması
 
-`fcode-desktop`, TUI'nin kullandığı aynı loopback daemon üzerinden çalışan TypeScript istemcili bir Tauri v2 uygulamasıdır. Bu sayfa v1.0.10 sürümünü anlatır. Her panel (transkript, diff, swarm grafiği, bellek, zamanlamalar) özel bir kopya değil, daemon durumunun bir yansımasıdır.
+`fcode-desktop`, TUI'nin kullandığı aynı loopback daemon üzerinden çalışan TypeScript istemcili bir Tauri v2 uygulamasıdır. Bu sayfa v1.1.0 sürümünü anlatır. Her panel (transkript, diff, swarm grafiği, bellek, zamanlamalar) özel bir kopya değil, daemon durumunun bir yansımasıdır.
 
 AppShell kalıcıdır. Yerleşim, açık sekmeler, kenar çubuğu durumu, denetçi seçimi ve terminal çekmecesi çalışma alanı değişimlerinden ve yeniden başlatmalardan sonra korunur; yeni bir pencere değil, aynı pencereyi geri alırsınız.
 
@@ -166,7 +166,7 @@ Windows sidecar ve yükleyici hattı:
 
 ```bash
 just desktop-win     # xwin build of fcode/fcode-daemon/fcode-tui/fcode-mcp + NSIS bundle
-just stage-win       # stage binaries and fcode_1.0.10_x64-setup.exe for inspection
+just stage-win       # stage binaries and fcode_1.1.0_x64-setup.exe for inspection
 just visual-verify   # screenshot the running app for the PR evidence
 ```
 

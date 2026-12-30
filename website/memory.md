@@ -5,7 +5,7 @@ tagline: "How fcode stores sessions and memory, searches them and lets you inspe
 
 # Memory
 
-Status: v1.0.10. fcode keeps the append-only **session journal** (the source of
+Status: v1.1.0. fcode keeps the append-only **session journal** (the source of
 truth for every turn) and the **CoALA memory** layers on top of it in a local
 SQLite database, in WAL mode under the daemon's data directory. A local SQLite
 **`TelemetryStore`** sits alongside them.

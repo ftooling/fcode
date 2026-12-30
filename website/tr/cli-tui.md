@@ -23,7 +23,7 @@ Bu sayfada belgelenen CLI yüzeylerinin üç kısa VHS terminal kaydı. GIF'ler 
 
 ## `fcode --help`
 
-v1.0.10 üzerinde `fcode --help` çıktısı birebir:
+v1.1.0 üzerinde `fcode --help` çıktısı birebir:
 
 ```text
 fcode: native coding-agent harness
@@ -32,18 +32,20 @@ USAGE:
     fcode                        Start the interactive TUI
     fcode <directory>            Start the TUI in a workspace
     fcode tui                    Explicit TUI entry point
+    fcode attach <SESSION_ID>    Attach the TUI live to a running daemon session
     fcode run <prompt>           Run one real agent turn
     fcode swarm <goal>           Orchestrate a plan/critic/worker swarm
     fcode daemon [OPTIONS]       Start the daemon
-    fcode acp [--protocol 1|2]   Start the ACP server with the real engine
+    fcode acp [--protocol 1|2] [--setup]
+                                 Start the ACP server or provider setup
     fcode mcp <COMMAND>          Manage MCP servers, native presets and bridges
     fcode models                 Show the strict model allowlist
-    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, reload
+    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, delete, reload
     fcode sessions               List sessions
     fcode notes <COMMAND>        list, add, delete, export per-session notes
     fcode memory <COMMAND>       remember, search, list, inspect, prune
-    fcode automations <COMMAND>  list, plan, add, run, toggle, remove
-    fcode schedule <COMMAND>     Alias for automations (add, list, remove, enable, disable)
+    fcode automations <COMMAND>  list, plan, add, run, toggle, enable, disable, remove
+    fcode schedule <COMMAND>     Alias for automations
     fcode skills <COMMAND>       Discover or install pinned skills
     fcode plugins <COMMAND>      list, create, inspect, install, enable, disable, reload, run
     fcode commands <COMMAND>     list and run plugin slash commands
@@ -52,10 +54,13 @@ USAGE:
     fcode connectors <COMMAND>   Show one-click connector templates
     fcode workspaces <COMMAND>   Recent, pinned, and remembered workspaces
     fcode tree                   List fcode git worktrees
+    fcode worktree <COMMAND>     create, list, inspect, diff, patch, apply, remove
     fcode bench [--json]         Run reproducible local micro-benchmarks
     fcode doctor [--redact]      Diagnose credentials, daemon, and data dir
     fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
     fcode update [--check|--yes] Check and verify GitHub Releases updates
+    fcode help [COMMAND]         Print this help, or the help of a command
+    --profile <NAME>             Runtime profile: dev (8900), rc (8898), stable (8899)
     --version, -h, --help
 
 RUN OPTIONS:
@@ -63,6 +68,7 @@ RUN OPTIONS:
     --model <ROUTE>    Provider/model (default: FCODE_MODEL or first ready model)
     --max-steps <N>    Agent step budget per turn (4..512, default 64)
     --runtime-mode <mode>  approval-required, auto-accept-edits, auto, or full-access
+    --worktree [name]  Isolate this session in a git worktree
     --json             Machine-readable final object
     --output-format <fmt>  text, json, or stream-json (NDJSON events)
 
@@ -71,9 +77,18 @@ SWARM OPTIONS:
     --plan-model <ROUTE>  --critic-model <ROUTE>  --worker-model <ROUTE>
     --parallel <1-4>      --no-worktrees
     --json
+
+WORKTREE OPTIONS:
+    --cwd <PATH>          Workspace (default: current directory)
+    --base <REV>          Base revision for create (default: HEAD, e.g. HEAD~1 or HEAD^)
+    --output, -o <PATH>   Write exact patch bytes to a file (patch)
+    --digest <SHA256>     Require the reviewed patch digest before applying (apply, required with --yes)
+    --yes, --approve      Confirm applying the reviewed patch named by --digest (apply)
+    --force               Remove a dirty, unreadable or unreachable-detached worktree or unmerged branch (remove)
+    --json                Machine-readable JSON output
 ```
 
-Varsayılan rota `FCODE_MODEL` değişkeninden gelir, yoksa ilk hazır sağlayıcıya düşer. `fcode --version` sürümü ve derlemeye gömülü kısa git commit SHA'sını yazar (`fcode 1.0.10 (commit abc1234)`).
+Varsayılan rota `FCODE_MODEL` değişkeninden gelir, yoksa ilk hazır sağlayıcıya düşer. `fcode --version` sürümü ve derlemeye gömülü kısa git commit SHA'sını yazar (`fcode 1.1.0 (commit abc1234)`).
 
 ## Headless çalıştırmalar
 

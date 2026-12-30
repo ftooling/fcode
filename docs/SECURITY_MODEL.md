@@ -1,6 +1,6 @@
 # fcode Security Model
 
-Status: v1.0.6. Only boundaries implemented in the code are listed here.
+Status: v1.1.0. Only boundaries implemented in the code are listed here.
 
 ---
 
@@ -543,7 +543,7 @@ anything is scheduled:
   Production Authenticode signing is gated behind the repository variable
   `SIGNPATH_RELEASE_ENABLED == 'true'` and the `release-signing` policy using the
   SignPath HSM release certificate. It remains disabled until that certificate
-  is issued, so v1.0.6 release artifacts ship unsigned and are verified with
+  is issued, so current release artifacts ship unsigned and are verified with
   SHA-256 checksums.
 
 ---
