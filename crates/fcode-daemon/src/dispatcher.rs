@@ -66,6 +66,16 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 
 type SessionFileHashes = HashMap<(SessionId, PathBuf), [u8; 32]>;
 
+/// Normalize a path into a stable cache key for `ReadFileHashes`.
+///
+/// `Policy::authorize_path` returns paths canonicalized by `std::fs::canonicalize`,
+/// which on Windows can include a `\\?\` verbatim prefix, while invalidation
+/// resolves paths with `dunce::canonicalize` (which strips that prefix). Stripping
+/// the prefix on both sides keeps the same file mapped to the same key.
+fn canonical_hash_key(path: &Path) -> PathBuf {
+    dunce::simplified(path).to_path_buf()
+}
+
 /// Session-scoped SHA-256 cache of file bytes last observed by `read_file` or
 /// produced by a successful mutation in the same session.
 ///
@@ -86,14 +96,14 @@ impl ReadFileHashes {
         self.0
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((session, path.to_path_buf()), sha256(bytes));
+            .insert((session, canonical_hash_key(path)), sha256(bytes));
     }
 
     fn get(&self, session: SessionId, path: &Path) -> Option<[u8; 32]> {
         self.0
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&(session, path.to_path_buf()))
+            .get(&(session, canonical_hash_key(path)))
             .cloned()
     }
 
@@ -103,14 +113,14 @@ impl ReadFileHashes {
         self.0
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&(session, path.to_path_buf()))
+            .contains_key(&(session, canonical_hash_key(path)))
     }
 
     fn remove(&self, session: SessionId, path: &Path) {
         self.0
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(session, path.to_path_buf()));
+            .remove(&(session, canonical_hash_key(path)));
     }
 
     /// Drop all cached hashes for one session.
@@ -137,8 +147,8 @@ impl ReadFileHashes {
                     _ => path.clone(),
                 }
             });
-            guard.remove(&(session, path));
-            guard.remove(&(session, canonical));
+            guard.remove(&(session, canonical_hash_key(&path)));
+            guard.remove(&(session, canonical_hash_key(&canonical)));
         }
     }
 }
@@ -2869,6 +2879,59 @@ message = "post reviewed"
             !dispatcher.file_hashes().contains(session, &path),
             "failed read must not record a hash entry"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_hash_key_strips_windows_verbatim_prefix() {
+        let verbatim = PathBuf::from(r"\\?\C:\workspace\foo.txt");
+        let plain = PathBuf::from(r"C:\workspace\foo.txt");
+        assert_eq!(canonical_hash_key(&verbatim), canonical_hash_key(&plain));
+
+        let verbatim_unc = PathBuf::from(r"\\?\UNC\server\share\foo.txt");
+        let plain_unc = PathBuf::from(r"\\server\share\foo.txt");
+        assert_eq!(
+            canonical_hash_key(&verbatim_unc),
+            canonical_hash_key(&plain_unc)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_file_hashes_match_verbatim_and_non_verbatim_paths() {
+        let hashes = ReadFileHashes::new();
+        let session = SessionId::new();
+        let verbatim = PathBuf::from(r"\\?\C:\workspace\foo.txt");
+        let plain = PathBuf::from(r"C:\workspace\foo.txt");
+
+        hashes.record(session, &verbatim, b"hello");
+        assert!(hashes.contains(session, &plain));
+        assert_eq!(hashes.get(session, &plain), Some(sha256(b"hello")));
+
+        hashes.remove(session, &plain);
+        assert!(!hashes.contains(session, &verbatim));
+
+        hashes.record(session, &plain, b"again");
+        assert!(hashes.contains(session, &verbatim));
+        hashes.invalidate_paths(session, [verbatim]);
+        assert!(
+            !hashes.contains(session, &plain),
+            "invalidate must clear both verbatim and non-verbatim key forms"
+        );
+    }
+
+    #[test]
+    fn read_file_hashes_use_consistent_key_normalization() {
+        let hashes = ReadFileHashes::new();
+        let session = SessionId::new();
+        let path = PathBuf::from("/tmp/fcode-read-hash-key.txt");
+
+        hashes.record(session, &path, b"hello");
+        assert!(hashes.contains(session, &path));
+        assert_eq!(hashes.get(session, &path), Some(sha256(b"hello")));
+
+        hashes.invalidate_paths(session, [path.clone()]);
+        assert!(!hashes.contains(session, &path));
     }
 }
 
