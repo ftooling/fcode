@@ -8,11 +8,9 @@ import BrandWordmark from './BrandWordmark.vue'
 import EcosystemStrip from './EcosystemStrip.vue'
 import HomePage from './HomePage.vue'
 import LocaleSwitcher from './LocaleSwitcher.vue'
-import ProductShowcase from './ProductShowcase.vue'
 import SiteFooter from './SiteFooter.vue'
 import SurfaceCards from './SurfaceCards.vue'
 import './custom.css'
-import './showcase.css'
 import './home.css'
 import './surfaces.css'
 
@@ -39,7 +37,6 @@ export default {
   }),
   enhanceApp({ app }: { app: { component: (name: string, component: unknown) => void } }) {
     app.component('BrandWordmark', BrandWordmark)
-    app.component('ProductShowcase', ProductShowcase)
     app.component('SiteFooter', SiteFooter)
     app.component('SurfaceCards', SurfaceCards)
     app.component('EcosystemStrip', EcosystemStrip)

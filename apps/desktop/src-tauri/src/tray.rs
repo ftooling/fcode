@@ -20,9 +20,7 @@ use std::time::Duration;
 
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{
-    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
-};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 const MENU_OPEN: &str = "tray_open";
 const MENU_POPOVER: &str = "tray_popover";
@@ -520,9 +518,8 @@ fn fetch_http_body(base: &str, path: &str) -> Option<String> {
     } else {
         format!("{host}:{port}")
     };
-    let request = format!(
-        "GET {path} HTTP/1.0\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
-    );
+    let request =
+        format!("GET {path} HTTP/1.0\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).ok()?;
     let mut buf = Vec::new();
     stream.take(256 * 1024).read_to_end(&mut buf).ok()?;
@@ -535,8 +532,7 @@ fn fetch_daemon_body(path: &str) -> Option<String> {
 }
 
 fn fetch_latest_session_id() -> Option<String> {
-    fetch_daemon_body("/api/v1/sessions")
-        .and_then(|body| parse_latest_session_id(&body))
+    fetch_daemon_body("/api/v1/sessions").and_then(|body| parse_latest_session_id(&body))
 }
 
 fn fetch_tray_sessions() -> Result<Vec<TraySession>, ()> {
@@ -755,8 +751,7 @@ fn build_tray_menu(
         }
     } else {
         for session in sessions {
-            let session_sub =
-                Submenu::new(app, session_menu_label(session, strings), true)?;
+            let session_sub = Submenu::new(app, session_menu_label(session, strings), true)?;
             let open_desktop = MenuItem::with_id(
                 app,
                 format!("{SESSION_OPEN_PREFIX}{}", session.id),
@@ -791,9 +786,7 @@ fn build_tray_menu(
     Ok(menu)
 }
 
-fn cache_sessions(
-    result: Result<Vec<TraySession>, ()>,
-) -> (Vec<TraySession>, bool) {
+fn cache_sessions(result: Result<Vec<TraySession>, ()>) -> (Vec<TraySession>, bool) {
     let mut guard = SESSIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1025,12 +1018,7 @@ fn start_background_monitor(app: &AppHandle) {
                         BackgroundNotice::TurnFinished => "turn_finished",
                         BackgroundNotice::ApprovalRequired => "approval_required",
                     };
-                    let _ = notify_background(
-                        &app,
-                        kind,
-                        Some(&session.id),
-                        Some(&session.title),
-                    );
+                    let _ = notify_background(&app, kind, Some(&session.id), Some(&session.title));
                 }
             }
         })
@@ -1049,19 +1037,19 @@ fn popover_position(
     let width = (POPOVER_WIDTH * scale).round() as i32;
     let height = (POPOVER_HEIGHT * scale).round() as i32;
     let margin = (f64::from(MARGIN) * scale).round() as i32;
-    let max_x = (monitor_size.0 as i32).saturating_sub(width + margin).max(0);
-    let max_y = (monitor_size.1 as i32).saturating_sub(height + margin).max(0);
+    let max_x = (monitor_size.0 as i32)
+        .saturating_sub(width + margin)
+        .max(0);
+    let max_y = (monitor_size.1 as i32)
+        .saturating_sub(height + margin)
+        .max(0);
     (
         monitor_origin.0.saturating_add(max_x),
         monitor_origin.1.saturating_add(max_y),
     )
 }
 
-fn monitor_for_click<P, F, G>(
-    click_point: Option<(f64, f64)>,
-    find_at: F,
-    primary: G,
-) -> Option<P>
+fn monitor_for_click<P, F, G>(click_point: Option<(f64, f64)>, find_at: F, primary: G) -> Option<P>
 where
     F: FnOnce(f64, f64) -> Option<P>,
     G: FnOnce() -> Option<P>,
@@ -1155,13 +1143,9 @@ fn toggle_popover_on_main(
     Ok(true)
 }
 
-fn toggle_popover_blocking(
-    app: &AppHandle,
-    click_point: Option<(f64, f64)>,
-) -> Result<(), String> {
-    let shown = run_on_main_thread_blocking(app, move |app| {
-        toggle_popover_on_main(app, click_point)
-    })??;
+fn toggle_popover_blocking(app: &AppHandle, click_point: Option<(f64, f64)>) -> Result<(), String> {
+    let shown =
+        run_on_main_thread_blocking(app, move |app| toggle_popover_on_main(app, click_point))??;
     if shown {
         refresh_sessions(app);
     }
@@ -1194,7 +1178,10 @@ pub fn ack_pending_session(label: &str, expected: &str) {
     let mut guard = PENDING_SESSION
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard.as_ref().is_some_and(|(l, s)| l == label && s == expected) {
+    if guard
+        .as_ref()
+        .is_some_and(|(l, s)| l == label && s == expected)
+    {
         *guard = None;
     }
 }
@@ -1209,9 +1196,7 @@ pub async fn open_session_in_desktop(app: &AppHandle, session_id: &str) -> Resul
 
 fn open_session_in_desktop_blocking(app: &AppHandle, session_id: &str) -> Result<(), String> {
     let id = session_id.trim().to_string();
-    run_on_main_thread_blocking(app, move |app| {
-        open_session_in_desktop_on_main(app, &id)
-    })?
+    run_on_main_thread_blocking(app, move |app| open_session_in_desktop_on_main(app, &id))?
 }
 
 fn open_session_in_desktop_on_main(app: &AppHandle, id: &str) -> Result<(), String> {
@@ -1452,12 +1437,11 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             TRAY_ACTIVE.store(true, Ordering::SeqCst);
             *RENDERED_MENU
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                Some(TrayMenuState {
-                    sessions,
-                    unavailable: sessions_unavailable,
-                    locale: TrayLocale::current(),
-                });
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(TrayMenuState {
+                sessions,
+                unavailable: sessions_unavailable,
+                locale: TrayLocale::current(),
+            });
             refresh_sessions_in_background(app);
         }
         Err(error) => {
@@ -1511,10 +1495,14 @@ mod tests {
 
     #[test]
     fn parse_latest_session_id_prefers_active_then_first() {
-        let body = r#"{"sessions":[{"id":"idle-1","status":"idle"},{"id":"run-2","status":"running"}]}"#;
+        let body =
+            r#"{"sessions":[{"id":"idle-1","status":"idle"},{"id":"run-2","status":"running"}]}"#;
         assert_eq!(parse_latest_session_id(body).as_deref(), Some("run-2"));
         let only_idle = r#"{"sessions":[{"id":"idle-1","status":"idle"}]}"#;
-        assert_eq!(parse_latest_session_id(only_idle).as_deref(), Some("idle-1"));
+        assert_eq!(
+            parse_latest_session_id(only_idle).as_deref(),
+            Some("idle-1")
+        );
         assert_eq!(parse_latest_session_id(r#"{"sessions":[]}"#), None);
         assert_eq!(parse_latest_session_id("not json"), None);
     }
@@ -1590,9 +1578,7 @@ mod tests {
             format!("http://{addr}")
         }
 
-        let ok_base = serve_once(
-            "HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\n{\"sessions\":[]}",
-        );
+        let ok_base = serve_once("HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\n{\"sessions\":[]}");
         assert_eq!(
             fetch_http_body(&ok_base, "/api/v1/sessions").as_deref(),
             Some("{\"sessions\":[]}")
@@ -1780,12 +1766,24 @@ mod tests {
 
     #[test]
     fn quit_destroys_a_lingering_popover_only_when_the_app_should_exit() {
-        assert!(should_destroy_popover_on_last_window(0, true, true, false, false));
-        assert!(!should_destroy_popover_on_last_window(1, true, true, false, false));
-        assert!(!should_destroy_popover_on_last_window(0, false, true, false, false));
-        assert!(!should_destroy_popover_on_last_window(0, true, true, true, false));
-        assert!(should_destroy_popover_on_last_window(0, true, true, true, true));
-        assert!(should_destroy_popover_on_last_window(0, true, false, true, false));
+        assert!(should_destroy_popover_on_last_window(
+            0, true, true, false, false
+        ));
+        assert!(!should_destroy_popover_on_last_window(
+            1, true, true, false, false
+        ));
+        assert!(!should_destroy_popover_on_last_window(
+            0, false, true, false, false
+        ));
+        assert!(!should_destroy_popover_on_last_window(
+            0, true, true, true, false
+        ));
+        assert!(should_destroy_popover_on_last_window(
+            0, true, true, true, true
+        ));
+        assert!(should_destroy_popover_on_last_window(
+            0, true, false, true, false
+        ));
     }
 
     #[test]
@@ -1926,8 +1924,16 @@ mod tests {
             ),
         ];
         for (key, en_value, tr_value) in keys {
-            assert_eq!(en.get(key).and_then(|v| v.as_str()), Some(en_value), "{key}");
-            assert_eq!(tr.get(key).and_then(|v| v.as_str()), Some(tr_value), "{key}");
+            assert_eq!(
+                en.get(key).and_then(|v| v.as_str()),
+                Some(en_value),
+                "{key}"
+            );
+            assert_eq!(
+                tr.get(key).and_then(|v| v.as_str()),
+                Some(tr_value),
+                "{key}"
+            );
         }
         assert_eq!(
             en.get("tray.notification.turnFinished.title")
@@ -1980,11 +1986,7 @@ mod tests {
         );
         assert_eq!(finished.title, "Turn finished");
         assert!(finished.body.contains("Fix tray"));
-        let approval = notification_text(
-            BackgroundNotice::ApprovalRequired,
-            None,
-            TrayLocale::Tr,
-        );
+        let approval = notification_text(BackgroundNotice::ApprovalRequired, None, TrayLocale::Tr);
         assert_eq!(approval.title, "Onay gerekli");
         assert!(approval.body.contains("Oturum"));
         assert_eq!(
