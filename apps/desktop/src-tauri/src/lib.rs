@@ -2216,7 +2216,7 @@ fn merge_restore_state(
     if let Some(locale) = payload
         .get("locale")
         .and_then(Value::as_str)
-        .filter(|value| matches!(*value, "en" | "tr"))
+        .filter(|value| matches!(*value, "en" | "tr" | "fa"))
     {
         tray::set_locale(locale);
         object.insert("locale".to_string(), Value::String(locale.to_string()));

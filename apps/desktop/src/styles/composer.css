@@ -125,7 +125,7 @@
 .approval-head { display: flex; align-items: center; gap: 8px; }
 .approval-kind { color: var(--amber); font-family: var(--mono); font-size: 10px; letter-spacing: 0.04em; text-transform: uppercase; }
 .approval-summary { color: var(--text); font-family: var(--mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.approval-args { margin: 7px 0 0; max-height: 150px; overflow: auto; padding: 7px 9px; border: 1px solid var(--hairline); border-radius: 6px; background: var(--canvas); color: var(--text-secondary); font-family: var(--mono); font-size: 10px; }
+.approval-args { direction: ltr; text-align: left; margin: 7px 0 0; max-height: 150px; overflow: auto; padding: 7px 9px; border: 1px solid var(--hairline); border-radius: 6px; background: var(--canvas); color: var(--text-secondary); font-family: var(--mono); font-size: 10px; }
 .approval-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
 .approval-actions button { min-height: 28px; }
 .approval-actions .primary-button { background: var(--amber); color: #17130a; }

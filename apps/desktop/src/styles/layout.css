@@ -150,7 +150,7 @@
 .terminal-actions { display: flex; align-items: center; gap: 8px; }
 #terminal { flex: 1; padding: 4px 8px; overflow: hidden; }
 #terminal .xterm { height: 100%; }
-.daemon-log { flex: 1; margin: 0; padding: 10px 12px; overflow: auto; color: #93a7b8; font-family: var(--mono); font-size: 11px; white-space: pre-wrap; }
+.daemon-log { direction: ltr; text-align: left; flex: 1; margin: 0; padding: 10px 12px; overflow: auto; color: #93a7b8; font-family: var(--mono); font-size: 11px; white-space: pre-wrap; }
 
 @media (max-width: 1180px) {
   #app { grid-template-columns: 228px minmax(0, 1fr); }
