@@ -244,11 +244,6 @@ remove actions. **Open Raw Config** opens a schema-validated in-app editor plus
 an **Open in system editor** action; **Open config folder** reveals the live
 `mcp.json` location.
 
-<figure class="shot">
-  <img src="/demo/card/desktop-mcp.webp" alt="fcode desktop MCP page listing connected tools, native presets, and stdio servers." width="720" height="450" />
-  <figcaption>Desktop MCP page listing connected tools, native presets, and stdio servers.</figcaption>
-</figure>
-
 ### Remote MCP servers
 
 `fcode mcp add` also accepts a remote endpoint:
@@ -352,13 +347,8 @@ trust in approval-required sessions. See `examples/plugins/example-vertical` and
 ADR 0017.
 
 <figure class="shot">
-  <img src="/demo/card/verticals-pack.webp" alt="fcode desktop showing a Vertical Pack workbench with declarative release status, details, and checks panels." width="720" height="450" />
-  <figcaption>Desktop workbench with a Vertical Pack showing release status, details, and checks panels.</figcaption>
-</figure>
-
-<figure class="shot">
-  <img src="/demo/card/verticals-status.webp" alt="Close-up of the fcode Release Status status ledger panel with tests, review threads, and workspace locks." width="540" height="338" />
-  <figcaption>Close-up of the Release Status ledger with tests, review threads, and workspace locks.</figcaption>
+  <img src="/demo/fcode-desktop-verticals-status-dark.webp" width="343" height="175" alt="fcode desktop Release Status ledger panel showing Ready to ship and four rows: Tests 14 / 14 passing, Review threads 0 open, Bundle delta -1.8 KB, and Workspace locks 1 held." loading="lazy" decoding="async" />
+  <figcaption>Release Status ledger panel with tests, review threads, and workspace locks.</figcaption>
 </figure>
 
 ## Build your own vertical pack

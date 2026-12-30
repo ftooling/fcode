@@ -169,8 +169,8 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       terminalTitle: 'terminal',
       terminalAlt: 'fcode terminal app showing the welcome screen and a session prompt.',
       desktopTitle: 'desktop',
-      desktopDarkAlt: 'fcode desktop app in dark theme showing a session workspace, transcript, sidebar, and checks matrix.',
-      desktopLightAlt: 'fcode desktop app in light theme showing a session workspace, transcript, sidebar, and checks matrix.',
+      desktopDarkAlt: 'fcode desktop app in dark theme showing a session in acme-api that adds a Retry-After header with a file edit diff and passing tests.',
+      desktopLightAlt: 'fcode desktop app in light theme showing a session in acme-api that adds a Retry-After header with a file edit diff and passing tests.',
     },
     edit: {
       windowTitle: 'edit check',
@@ -294,8 +294,8 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       terminalTitle: 'terminal',
       terminalAlt: 'fcode terminal uygulaması karşılama ekranını ve oturum istemini gösteriyor.',
       desktopTitle: 'masaüstü',
-      desktopDarkAlt: 'fcode masaüstü uygulaması koyu temada oturum çalışma alanı, transkript, kenar çubuğu ve denetim matrisi gösteriyor.',
-      desktopLightAlt: 'fcode masaüstü uygulaması açık temada oturum çalışma alanı, transkript, kenar çubuğu ve denetim matrisi gösteriyor.',
+      desktopDarkAlt: 'fcode masaüstü uygulaması koyu temada acme-api içinde Retry-After başlığı ekleyen, dosya düzenleme farkı ve geçen testleri gösteren bir oturum gösteriyor.',
+      desktopLightAlt: 'fcode masaüstü uygulaması açık temada acme-api içinde Retry-After başlığı ekleyen, dosya düzenleme farkı ve geçen testleri gösteren bir oturum gösteriyor.',
     },
     edit: {
       windowTitle: 'düzenleme denetimi',
