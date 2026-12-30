@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Furkan Köykıran
+
+pkgname=fcode-bin
+pkgver=1.0.10
+pkgrel=1
+pkgdesc="Native Rust coding-agent harness with TUI, desktop app, swarm and MCP/ACP"
+arch=('x86_64' 'aarch64')
+url="https://github.com/ftooling/fcode"
+license=('AGPL-3.0-or-later')
+depends=('glibc' 'gcc-libs' 'git')
+provides=('fcode')
+conflicts=('fcode')
+options=('!strip' '!debug')
+source_x86_64=("https://github.com/ftooling/fcode/releases/download/v${pkgver}/fcode-v${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
+sha256sums_x86_64=('9b10eef9fc437c6323c45eb024d07c3a5b09dfe6558bea16843591f48093f835')
+source_aarch64=("https://github.com/ftooling/fcode/releases/download/v${pkgver}/fcode-v${pkgver}-aarch64-unknown-linux-gnu.tar.gz")
+sha256sums_aarch64=('46359d535dfd8e180e4b105dc43ba4d54a3d840d0ae23c086b07887c15fe685e')
+
+package() {
+  local triple
+  case "$CARCH" in
+    x86_64) triple="x86_64-unknown-linux-gnu" ;;
+    aarch64) triple="aarch64-unknown-linux-gnu" ;;
+    *) error "unsupported architecture: $CARCH" ;;
+  esac
+
+  local dir="$srcdir/fcode-v$pkgver-$triple"
+  install -Dm755 "$dir/fcode" "$pkgdir/usr/bin/fcode"
+  install -Dm755 "$dir/fcode-daemon" "$pkgdir/usr/bin/fcode-daemon"
+  install -Dm755 "$dir/fcode-tui" "$pkgdir/usr/bin/fcode-tui"
+  install -Dm755 "$dir/fcode-mcp" "$pkgdir/usr/bin/fcode-mcp"
+  install -Dm644 "$dir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

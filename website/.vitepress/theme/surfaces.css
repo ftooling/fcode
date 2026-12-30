@@ -548,6 +548,7 @@
 
 .hero-install-tabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   border-bottom: 1px solid var(--ft-code-border);
   background: var(--ft-bg-alt);
@@ -623,6 +624,41 @@
 .hero-copy-btn.is-copied {
   background: var(--ft-accent-soft);
   color: var(--ft-accent-ink);
+}
+
+.hero-install-try {
+  display: flex;
+  align-items: stretch;
+  border-top: 1px solid var(--ft-code-border);
+}
+
+.hero-install-try-label {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 0 0.85rem;
+  border-right: 1px solid var(--ft-code-border);
+  background: var(--ft-bg-alt);
+  font-family: var(--ft-font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ft-text-3);
+  white-space: nowrap;
+}
+
+.hero-install-try-cmd {
+  flex: 1;
+  min-width: 0;
+  padding: 0.55rem 0.85rem;
+  overflow-x: auto;
+  font-family: var(--ft-font-mono);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--ft-text-2);
+  white-space: nowrap;
+  scrollbar-width: thin;
 }
 
 .hero-inner .hero-release-row {
@@ -719,6 +755,7 @@ html[lang='tr'] .kicker,
 html[lang='tr'] .terminal-meta,
 html[lang='tr'] .status-stamp,
 html[lang='tr'] .hero-install-tab,
+html[lang='tr'] .hero-install-try-label,
 html[lang='tr'] .hero-copy-btn,
 html[lang='tr'] .status-pill,
 html[lang='tr'] .release-chip,
@@ -757,12 +794,27 @@ html[lang='tr'] .copy-control {
     word-break: break-all;
   }
 
-  .hero-copy-btn {
+  .hero-install-row .hero-copy-btn {
     width: 100%;
     justify-content: center;
     padding: 0.55rem 0.9rem;
     border-top: 1px solid var(--ft-code-border);
     border-left: 0;
+  }
+
+  .hero-install-try {
+    flex-wrap: wrap;
+  }
+
+  .hero-install-try-label {
+    width: 100%;
+    padding: 0.4rem 0.85rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--ft-code-border);
+  }
+
+  .hero-install-try-cmd {
+    padding: 0.55rem 0.85rem;
   }
 
   .ecosystem-groups {
@@ -799,6 +851,7 @@ html[lang^='tr'] .kicker,
 html[lang^='tr'] .terminal-meta,
 html[lang^='tr'] .status-stamp,
 html[lang^='tr'] .hero-install-tab,
+html[lang^='tr'] .hero-install-try-label,
 html[lang^='tr'] .hero-copy-btn,
 html[lang^='tr'] .status-pill,
 html[lang^='tr'] .release-chip,
