@@ -9,13 +9,14 @@ use std::sync::Arc;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v2::schema::{
-    AgentCapabilities, AgentMessage, CancelSessionNotification, CloseSessionRequest,
-    CloseSessionResponse, ContentBlock, ContentChunk, IdleStateUpdate, Implementation,
-    InitializeRequest, InitializeResponse, McpCapabilities, McpHttpCapabilities, McpServer,
-    McpStdioCapabilities, MessageId, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, RunningStateUpdate, SessionCapabilities, SessionSystemPromptCapabilities,
-    SessionUpdate, StateUpdate, StopReason, SystemPrompt, TextContent, ToolCallId, ToolCallStatus,
-    ToolCallUpdate, UpdateSessionNotification, UsageUpdate, UserMessage,
+    AgentCapabilities, AgentMessage, AuthMethod, AuthMethodTerminal, CancelSessionNotification,
+    CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk, IdleStateUpdate,
+    Implementation, InitializeRequest, InitializeResponse, McpCapabilities, McpHttpCapabilities,
+    McpServer, McpStdioCapabilities, MessageId, NewSessionRequest, NewSessionResponse,
+    PromptRequest, PromptResponse, RunningStateUpdate, SessionCapabilities,
+    SessionSystemPromptCapabilities, SessionUpdate, StateUpdate, StopReason, SystemPrompt,
+    TextContent, ToolCallId, ToolCallStatus, ToolCallUpdate, UpdateSessionNotification,
+    UsageUpdate, UserMessage,
 };
 use agent_client_protocol::v2::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -69,7 +70,8 @@ where
                         ProtocolVersion::V2,
                         Implementation::new("fcode", fcode_protocol::PROTOCOL_VERSION),
                     )
-                    .capabilities(capabilities),
+                    .capabilities(capabilities)
+                    .auth_methods(terminal_auth_methods()),
                 )
             },
             on_receive_request!(),
@@ -350,8 +352,11 @@ async fn execute_turn(
                     let _ = send_v2_event(&connection, &request.session_id, &streamed, event);
                 }
                 let _ = send_idle(&connection, &request, None);
-                let response =
-                    responder.respond_with_error(Error::internal_error().data(error.to_string()));
+                let protocol_error = match error {
+                    crate::executor::ExecutorError::Unconfigured => auth_required_error(),
+                    other => Error::internal_error().data(other.to_string()),
+                };
+                let response = responder.respond_with_error(protocol_error);
                 sessions.finish_prompt(&session_id, &cancel);
                 return response;
             }
@@ -421,6 +426,26 @@ async fn execute_turn(
     let idle = send_idle(&connection, &request, Some(stop_reason));
     sessions.finish_prompt(&session_id, &cancel);
     idle
+}
+
+fn terminal_auth_methods() -> Vec<AuthMethod> {
+    vec![AuthMethod::Terminal(
+        AuthMethodTerminal::new(crate::TERMINAL_AUTH_ID, crate::TERMINAL_AUTH_NAME)
+            .description(crate::TERMINAL_AUTH_DESCRIPTION)
+            .args(
+                crate::TERMINAL_AUTH_ARGS
+                    .iter()
+                    .map(|arg| (*arg).to_string())
+                    .collect(),
+            ),
+    )]
+}
+
+fn auth_required_error() -> Error {
+    Error::auth_required().data(json!({
+        "message": crate::AUTH_REQUIRED_MESSAGE,
+        "authMethods": serde_json::to_value(terminal_auth_methods()).unwrap_or(Value::Null),
+    }))
 }
 
 fn meta_map(value: Value) -> Map<String, Value> {

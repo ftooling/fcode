@@ -57,7 +57,7 @@ fcode acp --protocol 1
 fcode acp --protocol 2
 ```
 
-`--protocol` yalnızca `1` veya `2` değerini ayrıştırır, aksi halde `--protocol requires 1 or 2` hatası verir. Ürün yolunda bir echo yürütücüsü yoktur: her ACP oturumu kendi journal'ına (`fcode-acp.sqlite3`) sahip gerçek bir fcode oturumuna eşlenir, aynı anda tek bir ön plan turu çalışır ve işbirlikçi iptal desteklenir.
+`--protocol` yalnızca `1` veya `2` değerini ayrıştırır, aksi halde `--protocol requires 1 or 2` hatası verir. Ürün yolunda bir echo yürütücüsü yoktur: her ACP oturumu kendi journal'ına (`fcode-acp.sqlite3`) sahip gerçek bir fcode oturumuna eşlenir, aynı anda tek bir ön plan turu çalışır ve işbirlikçi iptal desteklenir. ACP initialize yanıtları `args` değeri `["--setup"]` olan bir `terminal` kimlik doğrulama yöntemi duyurur; `fcode acp --setup` çalıştırmak, bir sağlayıcıyı terminalde yapılandırmak için var olan etkileşimli sağlayıcı bağlama akışını (`fcode providers connect`) yeniden kullanır. Kullanılabilir modeli olmayan oturumlar bu kurulum akışını işaret eden `AUTH_REQUIRED` (`-32000`) hatası döndürür; API anahtarı gerektirmeyen erişilebilir bir yerel sağlayıcı ise kullanılabilir sayılır.
 
 ## Sağlayıcı wire biçimleri
 

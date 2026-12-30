@@ -21,6 +21,19 @@ pub use executor::{
 };
 pub use options::{PromptContextOptions, PromptOverrides, SessionConfig};
 
+/// Identifier of the terminal setup authentication method.
+pub const TERMINAL_AUTH_ID: &str = "fcode-setup";
+/// Human-readable name of the terminal setup authentication method.
+pub const TERMINAL_AUTH_NAME: &str = "Terminal setup";
+/// Description of what the terminal setup flow configures.
+pub const TERMINAL_AUTH_DESCRIPTION: &str =
+    "Configure an fcode provider and model in a terminal using the existing provider connect flow.";
+/// Arguments appended to the agent command for terminal authentication.
+pub const TERMINAL_AUTH_ARGS: &[&str] = &["--setup"];
+/// Actionable explanation attached to `AUTH_REQUIRED` errors.
+pub const AUTH_REQUIRED_MESSAGE: &str =
+    "Authentication required: run `fcode acp --setup` in a terminal to configure a provider.";
+
 /// ACP protocol version to serve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcpProtocol {

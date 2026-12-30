@@ -19,6 +19,7 @@ OPTIONS:
     --protocol <1|2>   ACP protocol version (default: 1)
     --executor <NAME>  `unconfigured` (default, fail closed) or `echo`
                        (deterministic protocol fixture for tests)
+    --setup            Run interactive provider setup through `fcode acp --setup`
     --version          Print the version and exit
     -h, --help         Print this help and exit
 
@@ -29,6 +30,7 @@ The daemon will inject the real event-sourced executor through
 struct Options {
     protocol: AcpProtocol,
     executor: ExecutorChoice,
+    setup: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -41,8 +43,10 @@ fn parse_args() -> Result<Option<Options>, String> {
     let mut args = std::env::args().skip(1);
     let mut protocol = AcpProtocol::V1;
     let mut executor = ExecutorChoice::Unconfigured;
+    let mut setup = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--setup" => setup = true,
             "--protocol" => {
                 let value = args
                     .next()
@@ -74,7 +78,36 @@ fn parse_args() -> Result<Option<Options>, String> {
             other => return Err(format!("unknown argument `{other}`; try --help")),
         }
     }
-    Ok(Some(Options { protocol, executor }))
+    Ok(Some(Options {
+        protocol,
+        executor,
+        setup,
+    }))
+}
+
+fn run_setup() -> std::process::ExitCode {
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+        .map(|dir| dir.join(format!("fcode{}", std::env::consts::EXE_SUFFIX)));
+    let candidate = sibling.filter(|path| path.is_file());
+    let program = candidate.unwrap_or_else(|| std::path::PathBuf::from("fcode"));
+    match std::process::Command::new(&program)
+        .args(["acp", "--setup"])
+        .status()
+    {
+        Ok(status) if status.success() => std::process::ExitCode::SUCCESS,
+        Ok(status) => {
+            eprintln!("fcode-acp: provider setup failed with {status}");
+            std::process::ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!(
+                "fcode-acp: cannot run `fcode acp --setup` ({error}); install fcode or run `fcode providers connect <id>`"
+            );
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 #[tokio::main]
@@ -87,6 +120,9 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    if options.setup {
+        return run_setup();
+    }
     let executor: Arc<dyn fcode_acp::PromptExecutor> = match options.executor {
         ExecutorChoice::Echo => Arc::new(EchoExecutor::new("fcode")),
         ExecutorChoice::Unconfigured => Arc::new(UnconfiguredExecutor),

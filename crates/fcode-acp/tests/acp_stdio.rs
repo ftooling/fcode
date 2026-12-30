@@ -95,6 +95,54 @@ fn initialize_v2() -> Value {
     })
 }
 
+fn assert_v1_terminal_auth(init: &Value) {
+    let methods = init["result"]["authMethods"]
+        .as_array()
+        .expect("v1 authMethods");
+    let terminal = methods
+        .iter()
+        .find(|method| method["type"] == "terminal")
+        .expect("v1 terminal auth method");
+    assert_eq!(terminal["id"], "fcode-setup");
+    assert_eq!(terminal["name"], "Terminal setup");
+    assert_eq!(terminal["args"], json!(["--setup"]));
+    assert!(
+        terminal["description"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    );
+}
+
+fn assert_v2_terminal_auth(init: &Value) {
+    let methods = init["result"]["authMethods"]
+        .as_array()
+        .expect("v2 authMethods");
+    let terminal = methods
+        .iter()
+        .find(|method| method["type"] == "terminal")
+        .expect("v2 terminal auth method");
+    assert_eq!(terminal["methodId"], "fcode-setup");
+    assert_eq!(terminal["name"], "Terminal setup");
+    assert_eq!(terminal["args"], json!(["--setup"]));
+    assert!(
+        terminal["description"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    );
+}
+
+fn assert_auth_required(error: &Value) {
+    assert_eq!(error["error"]["code"], -32000);
+    let method = &error["error"]["data"]["authMethods"][0];
+    assert_eq!(method["type"], "terminal");
+    assert_eq!(method["args"], json!(["--setup"]));
+    assert!(
+        error["error"]["data"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("fcode acp --setup"))
+    );
+}
+
 #[tokio::test]
 async fn v1_new_session_prompt_streams_agent_chunk_and_end_turn() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -103,6 +151,7 @@ async fn v1_new_session_prompt_streams_agent_chunk_and_end_turn() {
     let init = server.response(1, &mut Vec::new()).await;
     assert_eq!(init["result"]["protocolVersion"], 1);
     assert_eq!(init["result"]["agentInfo"]["name"], "fcode");
+    assert_v1_terminal_auth(&init);
 
     server
         .send(json!({
@@ -146,6 +195,7 @@ async fn v2_prompt_echoes_user_message_and_streams_agent_message() {
     let init = server.response(1, &mut Vec::new()).await;
     assert_eq!(init["result"]["protocolVersion"], 2);
     assert_eq!(init["result"]["info"]["name"], "fcode");
+    assert_v2_terminal_auth(&init);
 
     server
         .send(json!({
@@ -206,7 +256,8 @@ async fn invalid_workspace_and_unconfigured_executor_fail_closed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut server = Server::start(1, "unconfigured").await;
     server.send(initialize_v1()).await;
-    server.response(1, &mut Vec::new()).await;
+    let init = server.response(1, &mut Vec::new()).await;
+    assert_v1_terminal_auth(&init);
 
     server
         .send(json!({
@@ -236,9 +287,24 @@ async fn invalid_workspace_and_unconfigured_executor_fail_closed() {
         .await;
     let mut notifications = Vec::new();
     let error = server.response(4, &mut notifications).await;
-    assert_eq!(error["error"]["code"], -32603);
+    assert_auth_required(&error);
     assert!(notifications.is_empty(), "no fake answer may be streamed");
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn initialize_advertises_terminal_setup_for_v1_and_v2() {
+    let mut v1 = Server::start(1, "echo").await;
+    v1.send(initialize_v1()).await;
+    let init_v1 = v1.response(1, &mut Vec::new()).await;
+    assert_v1_terminal_auth(&init_v1);
+    v1.shutdown().await;
+
+    let mut v2 = Server::start(2, "echo").await;
+    v2.send(initialize_v2()).await;
+    let init_v2 = v2.response(1, &mut Vec::new()).await;
+    assert_v2_terminal_auth(&init_v2);
+    v2.shutdown().await;
 }
 
 #[tokio::test]
@@ -300,7 +366,8 @@ async fn v2_unconfigured_executor_emits_terminal_idle_after_error() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut server = Server::start(2, "unconfigured").await;
     server.send(initialize_v2()).await;
-    server.response(1, &mut Vec::new()).await;
+    let init = server.response(1, &mut Vec::new()).await;
+    assert_v2_terminal_auth(&init);
     server
         .send(json!({
             "jsonrpc": "2.0", "id": 2, "method": "session/new",
@@ -328,7 +395,7 @@ async fn v2_unconfigured_executor_emits_terminal_idle_after_error() {
         .await;
     let mut notifications = Vec::new();
     let error = server.response(3, &mut notifications).await;
-    assert_eq!(error["error"]["code"], -32603);
+    assert_auth_required(&error);
 
     let running = notifications
         .iter()

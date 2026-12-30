@@ -11,6 +11,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 
 ### New Features
 
+- ACP authentication: `fcode acp` v1/v2 initialize responses advertise a `terminal` auth method with `args: ["--setup"]` backed by the existing interactive provider connect flow (`fcode acp --setup`). Without a usable model the server stays up and returns `AUTH_REQUIRED` (`-32000`) on prompts with that method, while a reachable keyless local model counts as usable.
 - Token-level assistant streaming: OpenAI-compatible and Ollama SSE deltas propagate through `EngineNotification::Delta` into daemon SSE `event: delta` frames, IPC `AssistantDelta` notifications, ACP `AgentMessageChunk` updates, TUI provisional bubbles, and batched Desktop rendering. Non-streaming providers degrade to a single final message without errors or duplicate text on retry. The authoritative journal reply is reconciled against the streamed text: suppression only on an exact match, the missing tail under the same per-message id for a truncated stream, and the whole reply for a divergent one. Cancelled and failed turns journal their streamed partial text before the terminal event, within the journal's event size budget, so every client reloads to what the journal records.
 
 ### Fixes & Security Hardening

@@ -260,7 +260,7 @@ async fn cmd_provider_local(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-async fn cmd_provider_connect(args: Vec<String>) -> Result<(), String> {
+pub(super) async fn cmd_provider_connect(args: Vec<String>) -> Result<(), String> {
     connect_provider_with_api(args, None).await
 }
 

@@ -137,7 +137,15 @@ the daemon session registry (`crates/fcode-daemon/src/mcp_session.rs`):
 ```bash
 fcode acp --protocol 1
 fcode acp --protocol 2
+fcode acp --setup
 ```
+
+Every `initialize` response advertises a `terminal` authentication method with
+`args: ["--setup"]`; `fcode acp --setup` reuses the interactive provider
+connect flow (`fcode providers connect`) in a terminal. When no usable model is
+configured, the server stays up and returns `AUTH_REQUIRED` (`-32000`) for
+prompts with that setup method, while a detected loopback provider that needs
+no API key counts as usable.
 
 ### Engine executor
 

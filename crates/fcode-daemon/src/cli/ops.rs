@@ -295,6 +295,7 @@ pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
 
 pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
     let mut protocol = fcode_acp::AcpProtocol::V1;
+    let mut setup = false;
     let mut iter = args.drain(..);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -302,13 +303,17 @@ pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
                 let value = iter.next().ok_or("--protocol requires 1 or 2")?;
                 protocol = value.parse()?;
             }
+            "--setup" => setup = true,
             other => return Err(format!("unknown acp option `{other}`")),
         }
+    }
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    if setup {
+        return runtime.block_on(providers::cmd_provider_connect(Vec::new()));
     }
     let data = data_dir();
     std::fs::create_dir_all(&data).map_err(|error| error.to_string())?;
     let backend = ProviderBackend::from_env().map_err(|error| error.to_string())?;
-    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     runtime
         .block_on(backend.refresh_local_providers())
         .map_err(|error| error.to_string())?;
@@ -316,40 +321,43 @@ pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| (!DEFAULT_MODEL.trim().is_empty()).then(|| DEFAULT_MODEL.to_string()))
-        .or_else(|| local_first_ready_route(&backend))
-        .ok_or_else(|| {
-            "no model configured: set FCODE_MODEL, run `/connect` in the TUI, or run `fcode providers connect <id>`"
-                .to_string()
-        })?;
-    let mcp = crate::McpSessionRegistry::new();
-    let backend = backend.with_mcp(std::sync::Arc::clone(&mcp));
-    let permissions = std::sync::Arc::new(crate::permission::PermissionRegistry::new());
-    let plugins = std::sync::Arc::new(std::sync::RwLock::new(
-        crate::plugins_api::discover_and_load_runtime(),
-    ));
-    let dispatcher = WorkspaceDispatcher::new()
-        .with_permissions(std::sync::Arc::clone(&permissions))
-        .with_plugins(plugins)
-        .with_mcp(std::sync::Arc::clone(&mcp));
-    let approval_gate: std::sync::Arc<dyn fcode_core::ApprovalGate> =
-        std::sync::Arc::new(crate::acp_executor::HeadlessApprovalGate::new(
-            std::sync::Arc::clone(&permissions),
-            Some(std::sync::Arc::clone(&mcp)),
+        .or_else(|| local_first_ready_route(&backend));
+    let executor: std::sync::Arc<dyn fcode_acp::PromptExecutor> = if let Some(model) = model {
+        let mcp = crate::McpSessionRegistry::new();
+        let backend = backend.with_mcp(std::sync::Arc::clone(&mcp));
+        let permissions = std::sync::Arc::new(crate::permission::PermissionRegistry::new());
+        let plugins = std::sync::Arc::new(std::sync::RwLock::new(
+            crate::plugins_api::discover_and_load_runtime(),
         ));
-    let engine = SessionEngine::open_with_parts(
-        data.join("fcode-acp.sqlite3"),
-        std::sync::Arc::new(backend),
-        Some(std::sync::Arc::new(dispatcher)),
-        Some(approval_gate),
-    )
-    .map_err(|error| error.to_string())?;
-    let executor = runtime.block_on(async {
-        std::sync::Arc::new(
-            EngineAcpExecutor::new(engine, model)
-                .with_mcp(mcp)
-                .with_permissions(permissions),
+        let dispatcher = WorkspaceDispatcher::new()
+            .with_permissions(std::sync::Arc::clone(&permissions))
+            .with_plugins(plugins)
+            .with_mcp(std::sync::Arc::clone(&mcp));
+        let approval_gate: std::sync::Arc<dyn fcode_core::ApprovalGate> =
+            std::sync::Arc::new(crate::acp_executor::HeadlessApprovalGate::new(
+                std::sync::Arc::clone(&permissions),
+                Some(std::sync::Arc::clone(&mcp)),
+            ));
+        let engine = SessionEngine::open_with_parts(
+            data.join("fcode-acp.sqlite3"),
+            std::sync::Arc::new(backend),
+            Some(std::sync::Arc::new(dispatcher)),
+            Some(approval_gate),
         )
-    });
+        .map_err(|error| error.to_string())?;
+        runtime.block_on(async {
+            std::sync::Arc::new(
+                EngineAcpExecutor::new(engine, model)
+                    .with_mcp(mcp)
+                    .with_permissions(permissions),
+            )
+        })
+    } else {
+        eprintln!(
+            "fcode acp: no usable model configured; prompts return AUTH_REQUIRED until `fcode acp --setup` connects a provider"
+        );
+        std::sync::Arc::new(fcode_acp::UnconfiguredExecutor)
+    };
     runtime
         .block_on(fcode_acp::serve_stdio(protocol, executor))
         .map_err(|error| error.to_string())
@@ -360,21 +368,23 @@ pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
 /// allowlist first, then custom providers.
 fn local_first_ready_route(backend: &ProviderBackend) -> Option<String> {
     let ready = backend.ready_providers();
+    let routes = backend.custom_routes();
     if let Ok(catalog) = ProviderCatalog::builtin() {
         for entry in catalog.entries() {
-            if !ready.iter().any(|id| id == entry.provider.as_str()) {
+            let provider = entry.provider.as_str();
+            if !ready.iter().any(|id| id == provider) {
                 continue;
             }
-            if let Some(model) = entry
-                .models
-                .iter()
-                .find(|model| model.capability == fcode_provider::ModelCapability::Chat)
-            {
-                return Some(format!("{}/{}", entry.provider.as_str(), model.model));
+            if let Some(route) = routes.iter().find(|route| {
+                route
+                    .split_once('/')
+                    .is_some_and(|(name, _)| name == provider)
+            }) {
+                return Some(route.clone());
             }
         }
     }
-    backend.custom_routes().into_iter().find(|route| {
+    routes.into_iter().find(|route| {
         route
             .split_once('/')
             .is_some_and(|(name, _)| ready.iter().any(|id| id == name))
@@ -384,6 +394,39 @@ fn local_first_ready_route(backend: &ProviderBackend) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct OfflineTransport;
+
+    #[async_trait::async_trait]
+    impl fcode_provider::HttpTransport for OfflineTransport {
+        async fn send(
+            &self,
+            _request: fcode_provider::HttpRequest,
+        ) -> Result<fcode_provider::HttpResponse, fcode_provider::ProviderError> {
+            Err(fcode_provider::ProviderError::Transport(
+                "offline test transport".to_string(),
+            ))
+        }
+    }
+
+    #[test]
+    fn local_keyless_model_is_a_usable_acp_route() {
+        let mut backend = ProviderBackend::new(std::sync::Arc::new(OfflineTransport));
+        backend
+            .with_custom_endpoint(
+                "lmstudio",
+                "http://127.0.0.1:1234/v1",
+                None,
+                fcode_provider::WireKind::OpenAiChat,
+                vec!["local-model".to_string()],
+                Vec::new(),
+            )
+            .expect("local provider");
+        assert_eq!(
+            local_first_ready_route(&backend).as_deref(),
+            Some("lmstudio/local-model")
+        );
+    }
 
     fn split_lines(redact: bool) -> String {
         doctor_split_journal_lines(
