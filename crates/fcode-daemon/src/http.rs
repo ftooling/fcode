@@ -1028,6 +1028,7 @@ async fn delete_session(
     state.engine.delete_session(id).map_err(|e| api_error(&e))?;
     state.permissions.clear(id);
     state.read_only.clear(id);
+    state.read_file_hashes.clear_session(id);
     state.approvals.clear_session(id);
     state.policies.clear(id);
     state.active_repos.clear(id);
@@ -1515,6 +1516,10 @@ async fn undo(
     let reverted = store
         .revert(id, turn, call, &validated_cwd)
         .map_err(|error| {
+            // `revert` can restore earlier files before failing on a later
+            // one; drop the whole session's hashes so partially reverted files
+            // never keep a stale write baseline.
+            state.read_file_hashes.clear_session(id);
             (
                 StatusCode::BAD_REQUEST,
                 Json(ApiError {
@@ -1525,6 +1530,11 @@ async fn undo(
                 }),
             )
         })?;
+    let reverted_paths = reverted
+        .iter()
+        .map(|relative| validated_cwd.join(relative))
+        .collect::<Vec<_>>();
+    state.read_file_hashes.invalidate_paths(id, reverted_paths);
     Ok(Json(json!({
         "reverted": reverted,
         "turn_id": turn.map(|turn| turn.to_string()),

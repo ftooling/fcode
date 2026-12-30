@@ -202,6 +202,8 @@ function themeConfigFor(locale: SiteLocale) {
               collapsed: false,
               items: [
                 { text: 'Kıyaslamalar', link: '/tr/benchmarks' },
+                { text: 'Karşılaştırma', link: '/tr/compare' },
+                { text: 'Sürüm Notları', link: '/tr/changelog' },
                 { text: 'Açık Standartlar', link: '/tr/standards' },
                 { text: 'Katkıda Bulunma', link: '/tr/contributing' },
               ],
@@ -242,6 +244,8 @@ function themeConfigFor(locale: SiteLocale) {
               collapsed: false,
               items: [
                 { text: 'Benchmarks', link: '/benchmarks' },
+                { text: 'Compare', link: '/compare' },
+                { text: 'Changelog', link: '/changelog' },
                 { text: 'Open Standards', link: '/standards' },
                 { text: 'Contributing', link: '/contributing' },
               ],

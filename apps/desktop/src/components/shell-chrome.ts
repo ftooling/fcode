@@ -24,7 +24,7 @@ import { renderPanelSlot } from "./vertical-panels";
 import { applyVerticalAccent } from "../state/actions-vertical";
 import { startWorking, stopWorking, updateWorking } from "./working";
 import { bindArtifactsPanelEvents, extractArtifactsFromMarkdown, renderArtifactsPanel } from "./artifacts-panel";
-import { t } from "../i18n";
+import { getLocaleDirection, t } from "../i18n";
 import { displayWorkspacePath, escapeHtml, humanStatus, sessionDisplayTitle, statusClass, workspaceName } from "../lib/format";
 import { computeWindowTitle } from "../state/actions-context";
 import { activityForState, collapsedProjects, resolvedTheme, resolvedThemeId, state } from "../state/store";
@@ -117,6 +117,7 @@ export function applyTheme(): void {
 }
 export function applyLocaleToChrome(): void {
   document.documentElement.lang = state.locale;
+  document.documentElement.dir = getLocaleDirection(state.locale);
   document.title = computeWindowTitle();
   const brandTag = document.querySelector<HTMLElement>(".brand-tag");
   if (brandTag) brandTag.textContent = t("brand.tagline");

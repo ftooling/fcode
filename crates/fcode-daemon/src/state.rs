@@ -15,6 +15,7 @@ use fcode_swarm::SwarmHub;
 use crate::active_repo::ActiveRepoRegistry;
 use crate::approval::ApprovalBroker;
 use crate::checkpoints::CheckpointStore;
+use crate::dispatcher::ReadFileHashes;
 use crate::environments::EnvironmentRegistry;
 use crate::mcp_session::McpSessionRegistry;
 use crate::permission::PermissionRegistry;
@@ -45,6 +46,9 @@ pub struct DaemonState {
     pub read_only: ReadOnlyRegistry,
     /// Durable pre-edit checkpoints.
     pub checkpoints: Option<Arc<CheckpointStore>>,
+    /// Session-scoped hashes of file bytes last observed by tools. Shared with
+    /// the dispatcher so `/undo` and session deletion can invalidate them.
+    pub read_file_hashes: Arc<ReadFileHashes>,
     /// Session-scoped permission modes.
     pub permissions: Arc<PermissionRegistry>,
     /// Per-session active vertical/mode registry.
@@ -94,6 +98,7 @@ impl DaemonState {
             telemetry: Arc::new(Mutex::new(telemetry)),
             read_only: ReadOnlyRegistry::new(),
             checkpoints: None,
+            read_file_hashes: Arc::new(ReadFileHashes::new()),
             permissions: Arc::new(PermissionRegistry::new()),
             verticals: VerticalRegistry::new(),
             turns: TurnRuntime::new(),
@@ -237,6 +242,13 @@ impl DaemonState {
     #[must_use]
     pub fn with_checkpoints(mut self, store: Arc<CheckpointStore>) -> Self {
         self.checkpoints = Some(store);
+        self
+    }
+
+    /// Attach the shared read-file hash cache used by the dispatcher.
+    #[must_use]
+    pub fn with_read_file_hashes(mut self, hashes: Arc<ReadFileHashes>) -> Self {
+        self.read_file_hashes = hashes;
         self
     }
 

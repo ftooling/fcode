@@ -4,7 +4,7 @@
 //! Central reactive store and state helpers for the desktop shell.
 
 import desktopPkg from "../../package.json";
-import { setLocale, type Locale } from "../i18n";
+import { isLocale, setLocale, type Locale } from "../i18n";
 import { workspaceName } from "../lib/format";
 import { THEME_OPTIONS } from "../lib/themes";
 import {
@@ -76,7 +76,7 @@ export function saveWorkspaces(): void {
 
 export function loadStoredLocale(): Locale {
   const saved = localStorage.getItem(LOCALE_STORAGE);
-  const initial: Locale = saved === "tr" ? "tr" : "en";
+  const initial: Locale = isLocale(saved) ? saved : "en";
   setLocale(initial);
   return initial;
 }
@@ -85,7 +85,6 @@ export function persistLocale(locale: Locale): void {
   state.locale = locale;
   localStorage.setItem(LOCALE_STORAGE, locale);
   setLocale(locale);
-  document.documentElement.lang = locale;
   if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
     void import("../bindings")
       .then(({ commands }) => commands.traySetLocale(locale))

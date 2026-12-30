@@ -11,6 +11,7 @@ const root = path.resolve(import.meta.dirname, "..");
 const read = (relative) => fs.readFileSync(path.join(root, relative), "utf8");
 const en = JSON.parse(read("src/i18n/en.json"));
 const tr = JSON.parse(read("src/i18n/tr.json"));
+const fa = JSON.parse(read("src/i18n/fa.json"));
 const trayRs = read("src-tauri/src/tray.rs");
 const libRs = read("src-tauri/src/lib.rs");
 const mainTs = read("src/main.ts");
@@ -99,18 +100,21 @@ function placeholders(value) {
     .sort();
 }
 
-test("EN and TR dictionaries contain every tray key with matching placeholders", () => {
+test("EN, TR, and FA dictionaries contain every tray key with matching placeholders", () => {
   for (const key of TRAY_KEYS) {
     assert.equal(typeof en[key], "string", `missing EN key ${key}`);
     assert.equal(typeof tr[key], "string", `missing TR key ${key}`);
+    assert.equal(typeof fa[key], "string", `missing FA key ${key}`);
     assert.ok(en[key].trim().length > 0, `empty EN value for ${key}`);
     assert.ok(tr[key].trim().length > 0, `empty TR value for ${key}`);
-    assert.deepEqual(placeholders(en[key]), placeholders(tr[key]), `placeholder mismatch for ${key}`);
+    assert.ok(fa[key].trim().length > 0, `empty FA value for ${key}`);
+    assert.deepEqual(placeholders(en[key]), placeholders(tr[key]), `TR placeholder mismatch for ${key}`);
+    assert.deepEqual(placeholders(en[key]), placeholders(fa[key]), `FA placeholder mismatch for ${key}`);
   }
 });
 
-test("tray status labels carry the required indicators in both locales", () => {
-  for (const dictionary of [en, tr]) {
+test("tray status labels carry the required indicators in all locales", () => {
+  for (const dictionary of [en, tr, fa]) {
     assert.ok(dictionary["tray.status.running"].startsWith("●"));
     assert.ok(dictionary["tray.status.awaitingApproval"].startsWith("◆"));
     assert.ok(dictionary["tray.status.idle"].startsWith("○"));
@@ -175,10 +179,14 @@ test("tray popover opens on the clicked icon monitor inside its work area", () =
   assert.ok(trayRs.includes("position_popover_window(app, &window, click_point)"));
 });
 
-test("tray includes EN/TR localization and native background notifications", () => {
+test("tray includes EN/TR/FA localization and native background notifications", () => {
   assert.ok(trayRs.includes("const STRINGS_EN: TrayStrings"));
   assert.ok(trayRs.includes("const STRINGS_TR: TrayStrings"));
+  assert.ok(trayRs.includes('include_str!("../../src/i18n/fa.json")'));
   assert.ok(trayRs.includes("enum TrayLocale"));
+  assert.ok(trayRs.includes("TrayLocale::Fa"));
+  assert.ok(trayRs.includes("rebuild_menu_on_locale_change"));
+  assert.ok(trayRs.includes("popover.set_title"));
   assert.ok(trayRs.includes("notify-send"));
   assert.ok(trayRs.includes("osascript"));
   assert.ok(trayRs.includes("ToastNotificationManager"));
@@ -442,7 +450,9 @@ test("hidden idle ticks skip API polling while active or pending sessions keep r
 
 test("tray locale changes sync from the shared locale path and update the popover", () => {
   assert.match(storeTs, /export function persistLocale[\s\S]*?traySetLocale\(locale\)[\s\S]*?\n\}/);
+  assert.ok(storeTs.includes("traySetLocale(locale)"));
   assert.ok(libRs.includes("tray::notify_locale_changed"));
+  assert.ok(libRs.includes("tray::rebuild_menu_on_locale_change"));
   assert.ok(trayRs.includes("tray-locale-changed"));
   assert.ok(mainTs.includes('listen<string>("tray-locale-changed"'));
 });
