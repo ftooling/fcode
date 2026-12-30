@@ -19,8 +19,9 @@ pub use manifest::{
     MAX_SYSTEM_PROMPT_FILE_BYTES, MAX_VERTICAL_MODES, MAX_VERTICAL_PANELS,
     MAX_VERTICAL_PROMPT_BYTES, PluginCommand, PluginManifest, PluginMcpBridgeDef,
     PluginMiddlewareDef, PluginModeDef, PluginPanelActionDef, PluginToolDef, PluginTriggerDef,
-    PluginUiPanelDef, PluginVerticalDef, parse_manifest, read_plugin_text_file, scaffold_plugin,
-    valid_hex_color, validate_plugin_files, validate_relative_plugin_path,
+    PluginUiPanelDef, PluginVerticalDef, parse_manifest, read_plugin_manifest,
+    read_plugin_text_file, scaffold_plugin, valid_hex_color, validate_plugin_files,
+    validate_relative_plugin_path,
 };
 pub use panel::{
     MAX_PANEL_ENTRIES, MAX_PANEL_JSON_BYTES, MAX_PANEL_STRING_CHARS, MAX_TABLE_COLUMNS,

@@ -325,7 +325,7 @@ pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
     let backend = backend.with_mcp(std::sync::Arc::clone(&mcp));
     let permissions = std::sync::Arc::new(crate::permission::PermissionRegistry::new());
     let plugins = std::sync::Arc::new(std::sync::RwLock::new(
-        crate::plugins_api::discover_and_load_runtime(None),
+        crate::plugins_api::discover_and_load_runtime(),
     ));
     let dispatcher = WorkspaceDispatcher::new()
         .with_permissions(std::sync::Arc::clone(&permissions))
