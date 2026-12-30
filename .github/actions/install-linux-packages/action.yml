@@ -1,0 +1,66 @@
+name: Install Linux packages
+description: Install an Ubuntu package set with bounded apt network timeouts and retries.
+inputs:
+  package-set:
+    description: Package set to install (tauri, brand-assets, or visuals).
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install apt packages
+      shell: bash
+      env:
+        APT_PACKAGE_SET: ${{ inputs.package-set }}
+      run: |
+        set -euo pipefail
+        case "$APT_PACKAGE_SET" in
+          tauri)
+            packages=(
+              libwebkit2gtk-4.1-dev
+              libayatana-appindicator3-dev
+              librsvg2-dev
+              libxdo-dev
+              libssl-dev
+            )
+            ;;
+          brand-assets)
+            packages=(imagemagick librsvg2-bin)
+            ;;
+          visuals)
+            packages=(ffmpeg imagemagick)
+            ;;
+          *)
+            echo "Unknown package set: $APT_PACKAGE_SET" >&2
+            exit 2
+            ;;
+        esac
+
+        apt_options=(
+          -o DPkg::Lock::Timeout=60
+          -o Acquire::Retries=3
+          -o Acquire::http::Timeout=20
+          -o Acquire::https::Timeout=20
+        )
+
+        install_killed=false
+        run_apt() {
+          local status=0
+          sudo timeout --kill-after=10 100 apt-get "${apt_options[@]}" update || status=$?
+          if (( status != 0 )); then
+            return "$status"
+          fi
+          sudo timeout --kill-after=10 240 apt-get "${apt_options[@]}" install -y --no-install-recommends "$@" || status=$?
+          if (( status == 124 || status == 137 )); then
+            install_killed=true
+          fi
+          return "$status"
+        }
+
+        status=0
+        run_apt "${packages[@]}" || status=$?
+        if (( status != 0 )); then
+          if [[ "$install_killed" == true ]]; then
+            sudo dpkg --configure -a || true
+          fi
+          run_apt "${packages[@]}"
+        fi

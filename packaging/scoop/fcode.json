@@ -7,7 +7,8 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/ftooling/fcode/releases/download/v1.0.10/fcode-v1.0.10-x86_64-pc-windows-msvc.zip",
-      "hash": "REPLACE_WITH_RELEASE_SHA256"
+      "hash": "a1efbe0c438202b3f2d14a4ebc5a9bb34ee917ecf1a6fcf99f8d7b84997c0f64",
+      "extract_dir": "fcode-v1.0.10-x86_64-pc-windows-msvc"
     }
   },
   "bin": [
@@ -22,7 +23,12 @@
   "autoupdate": {
     "architecture": {
       "64bit": {
-        "url": "https://github.com/ftooling/fcode/releases/download/v$version/fcode-v$version-x86_64-pc-windows-msvc.zip"
+        "url": "https://github.com/ftooling/fcode/releases/download/v$version/fcode-v$version-x86_64-pc-windows-msvc.zip",
+        "hash": {
+          "url": "https://github.com/ftooling/fcode/releases/download/v$version/SHA256SUMS",
+          "regex": "([a-fA-F0-9]{64})\\s+fcode-v$version-x86_64-pc-windows-msvc\\.zip"
+        },
+        "extract_dir": "fcode-v$version-x86_64-pc-windows-msvc"
       }
     }
   }

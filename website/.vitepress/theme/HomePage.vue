@@ -14,22 +14,36 @@ const locale = computed<Locale>(() => localeFromRelativePath(page.value.relative
 const copy = computed(() => HOME_COPY[locale.value])
 const ui = computed(() => SHARED_UI[locale.value])
 
-const heroInstallKind = ref<'unix' | 'windows'>('unix')
-const heroInstall = computed(() => ({
-  id: heroInstallKind.value,
-  label: heroInstallKind.value === 'unix' ? copy.value.install.rowsLabel.unix : copy.value.install.rowsLabel.windows,
-  command: heroInstallKind.value === 'unix' ? INSTALL_COMMANDS.unix : INSTALL_COMMANDS.windows,
-}))
+type InstallTabId = Exclude<keyof typeof INSTALL_COMMANDS, 'try'>
+const INSTALL_TAB_IDS: InstallTabId[] = ['unix', 'windows', 'npm', 'brew', 'scoop']
+
+const heroInstallKind = ref<InstallTabId>('unix')
+const heroInstallTabs = computed(() =>
+  INSTALL_TAB_IDS.map((id) => ({
+    id,
+    label:
+      id === 'unix'
+        ? copy.value.hero.osUnix
+        : id === 'windows'
+          ? copy.value.hero.osWindows
+          : copy.value.install.rowsLabel[id],
+    command: INSTALL_COMMANDS[id],
+  })),
+)
+const heroInstall = computed(
+  () => heroInstallTabs.value.find((tab) => tab.id === heroInstallKind.value) ?? heroInstallTabs.value[0],
+)
 
 const copiedId = ref('')
 const copiedAnnouncement = computed(() => {
-  if (copiedId.value === 'hero-unix') {
-    return `${copy.value.install.copied} ${copy.value.install.rowsLabel.unix}`
+  if (!copiedId.value.startsWith('hero-')) return ''
+  const id = copiedId.value.slice('hero-'.length)
+  if (id === 'try') {
+    return `${copy.value.install.copied} ${copy.value.install.tryLabel}`
   }
-  if (copiedId.value === 'hero-windows') {
-    return `${copy.value.install.copied} ${copy.value.install.rowsLabel.windows}`
-  }
-  return ''
+  const rowLabels = copy.value.install.rowsLabel
+  if (!(id in rowLabels)) return ''
+  return `${copy.value.install.copied} ${rowLabels[id as keyof typeof rowLabels]}`
 })
 const prefersReducedMotion = ref<boolean | null>(null)
 let heroVideo: HTMLVideoElement | null = null
@@ -120,26 +134,17 @@ onBeforeUnmount(() => {
             <div class="hero-install" data-hero-install>
               <div class="hero-install-tabs" role="tablist" :aria-label="copy.hero.installLabel">
                 <button
+                  v-for="tab in heroInstallTabs"
+                  :key="tab.id"
                   type="button"
                   role="tab"
                   class="hero-install-tab"
-                  :class="{ 'is-active': heroInstallKind === 'unix' }"
-                  :aria-selected="heroInstallKind === 'unix' ? 'true' : 'false'"
-                  data-install-os="unix"
-                  @click="heroInstallKind = 'unix'"
+                  :class="{ 'is-active': heroInstallKind === tab.id }"
+                  :aria-selected="heroInstallKind === tab.id ? 'true' : 'false'"
+                  :data-install-os="tab.id"
+                  @click="heroInstallKind = tab.id"
                 >
-                  {{ copy.hero.osUnix }}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  class="hero-install-tab"
-                  :class="{ 'is-active': heroInstallKind === 'windows' }"
-                  :aria-selected="heroInstallKind === 'windows' ? 'true' : 'false'"
-                  data-install-os="windows"
-                  @click="heroInstallKind = 'windows'"
-                >
-                  {{ copy.hero.osWindows }}
+                  {{ tab.label }}
                 </button>
               </div>
               <div class="hero-install-row">
@@ -153,6 +158,20 @@ onBeforeUnmount(() => {
                   @click="copyCommand(`hero-${heroInstall.id}`, heroInstall.command)"
                 >
                   {{ copiedId === `hero-${heroInstall.id}` ? copy.install.copied : copy.install.copy }}
+                </button>
+              </div>
+              <div class="hero-install-try" data-hero-try>
+                <span class="hero-install-try-label">{{ copy.install.tryLabel }}</span>
+                <code class="hero-install-try-cmd"><span class="term-prompt" aria-hidden="true">$</span> {{ INSTALL_COMMANDS.try }}</code>
+                <button
+                  type="button"
+                  class="hero-copy-btn"
+                  :class="{ 'is-copied': copiedId === 'hero-try' }"
+                  :aria-label="`${copy.install.copyAriaPrefix} ${copy.install.tryLabel}`"
+                  data-hero-try-copy
+                  @click="copyCommand('hero-try', INSTALL_COMMANDS.try)"
+                >
+                  {{ copiedId === 'hero-try' ? copy.install.copied : copy.install.copy }}
                 </button>
               </div>
             </div>

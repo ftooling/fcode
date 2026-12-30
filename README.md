@@ -8,7 +8,7 @@
 <h1 align="center">fcode</h1>
 
 <p align="center">
-  <a href="https://github.com/ftooling/fcode/releases/tag/v1.0.7"><img alt="Release v1.0.7" src="https://img.shields.io/badge/release-v1.0.7-e5484d.svg" /></a>
+  <a href="https://github.com/ftooling/fcode/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ftooling/fcode?style=flat&label=release&color=e5484d" /></a>
   <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7dd3a8.svg" /></a>
 </p>
 
@@ -35,17 +35,17 @@ curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 ```
 
-**Desktop installer**
-
-Windows Desktop installer (`fcode_1.0.7_x64-setup.exe`, bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp` with `SHA256SUMS.txt`) is published under [Releases](https://github.com/ftooling/fcode/releases/tag/v1.0.7).
-
-**From source**
+**Or use a package manager**
 
 ```bash
-cargo install --git https://github.com/ftooling/fcode.git fcode-cli
+npm install -g @ftooling/fcode      # Linux (glibc) and macOS (x64, arm64), Windows (x64)
+brew install ftooling/tap/fcode     # macOS, Linux
+scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode   # Windows
 ```
 
-Package-manager packaging (Homebrew, Scoop, WinGet, AUR, crates.io) is tracked in [#66](https://github.com/ftooling/fcode/issues/66) and [#67](https://github.com/ftooling/fcode/issues/67).
+Try it without installing: `npx @ftooling/fcode`.
+
+Desktop app for Windows: the installer is on the [latest release](https://github.com/ftooling/fcode/releases/latest).
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 

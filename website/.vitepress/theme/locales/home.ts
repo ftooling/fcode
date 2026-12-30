@@ -102,13 +102,18 @@ export interface HomeCopy {
     copy: string
     copied: string
     copyAriaPrefix: string
-    rowsLabel: { unix: string; windows: string }
+    tryLabel: string
+    rowsLabel: { unix: string; windows: string; npm: string; brew: string; scoop: string }
   }
 }
 
 export const INSTALL_COMMANDS = {
   unix: 'curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash',
   windows: 'irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex',
+  npm: 'npm install -g @ftooling/fcode',
+  brew: 'brew install ftooling/tap/fcode',
+  scoop: 'scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode',
+  try: 'npx @ftooling/fcode',
 } as const
 
 export const HOME_COPY: Record<Locale, HomeCopy> = {
@@ -233,7 +238,8 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       copy: 'Copy',
       copied: 'Copied',
       copyAriaPrefix: 'Copy',
-      rowsLabel: { unix: 'macOS / Linux', windows: 'Windows' },
+      tryLabel: 'Try it',
+      rowsLabel: { unix: 'macOS / Linux', windows: 'Windows', npm: 'npm', brew: 'brew', scoop: 'scoop' },
     },
   },
   tr: {
@@ -357,7 +363,8 @@ export const HOME_COPY: Record<Locale, HomeCopy> = {
       copy: 'Kopyala',
       copied: 'Kopyalandı',
       copyAriaPrefix: 'Kopyala:',
-      rowsLabel: { unix: 'macOS / Linux', windows: 'Windows' },
+      tryLabel: 'Dene',
+      rowsLabel: { unix: 'macOS / Linux', windows: 'Windows', npm: 'npm', brew: 'brew', scoop: 'scoop' },
     },
   },
 }
