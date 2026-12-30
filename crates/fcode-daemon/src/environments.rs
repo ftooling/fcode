@@ -1088,9 +1088,21 @@ async fn bind_session_environment(
         state.environments.restrict_local(session);
     }
     state.environments.bind_session(session, &environment.id);
+    let effective_env = state.environments.for_session(session);
+    let is_remote = effective_env != DEFAULT_ENVIRONMENT_ID;
+    match state.engine.set_remote_workspace(session, is_remote) {
+        Ok(()) => {}
+        Err(fcode_core::CoreError::Store(fcode_memory::MemoryError::SessionNotFound(_)))
+        | Err(fcode_core::CoreError::SessionNotFound(_)) => {
+            // Environment binding can be recorded before the engine session is
+            // fully materialized; there is no persisted marker to update yet.
+        }
+        Err(error) => return Err(bad_request(format!("session: {error}"))),
+    }
     Ok(Json(json!({
         "session_id": id,
-        "environment_id": environment.id,
+        "environment_id": effective_env,
+        "remote_workspace": is_remote,
     })))
 }
 

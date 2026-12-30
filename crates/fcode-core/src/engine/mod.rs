@@ -841,6 +841,23 @@ impl SessionEngine {
     }
 
     fn persist_remote_marker(&self, session_id: SessionId) -> Result<(), CoreError> {
+        self.set_remote_workspace(session_id, true)
+    }
+
+    /// Mark a session as remote-backed (`true`) or local (`false`).
+    ///
+    /// This updates both the in-memory remote-session cache and the persisted
+    /// session record so preflight and environment routing stay aligned after
+    /// rebinds, restarts, branch, and handoff.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the session record cannot be updated.
+    pub fn set_remote_workspace(
+        &self,
+        session_id: SessionId,
+        is_remote: bool,
+    ) -> Result<(), CoreError> {
         let _transition = self
             .inner
             .transition
@@ -857,10 +874,27 @@ impl SessionEngine {
             }
             None => SessionOptionsRecord::default(),
         };
-        record.remote_workspace = Some(true);
+        record.remote_workspace = Some(is_remote);
         let encoded = serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?;
         store.set_session_options(session_id, &encoded)?;
+        drop(store);
+        let mut remote = self
+            .inner
+            .remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_remote {
+            remote.insert(session_id);
+        } else {
+            remote.remove(&session_id);
+        }
         Ok(())
+    }
+
+    /// Returns `true` when the session workspace lives on a remote host.
+    #[must_use]
+    pub fn session_is_remote(&self, session_id: SessionId) -> bool {
+        self.is_remote_session(session_id)
     }
 
     /// Create a session and optionally submit its first prompt.
@@ -1857,6 +1891,7 @@ impl SessionEngine {
             .transition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let source_remote = self.is_remote_session(source);
         let store = self
             .inner
             .store
@@ -1913,6 +1948,11 @@ impl SessionEngine {
                 event: copied,
                 summary: summary.clone(),
             })?;
+        }
+        drop(store);
+        drop(_transition);
+        if source_remote {
+            self.set_remote_workspace(summary.id, true)?;
         }
         Ok(summary)
     }

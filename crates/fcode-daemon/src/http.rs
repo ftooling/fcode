@@ -1263,6 +1263,11 @@ async fn branch_session(
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
     let parent_local_only = state.session_is_local_only(id);
+    let parent_env_id = if parent_local_only {
+        crate::environments::DEFAULT_ENVIRONMENT_ID.to_string()
+    } else {
+        state.environments.for_session(id)
+    };
     let summary = state
         .engine
         .branch_session(id, body.title)
@@ -1270,9 +1275,15 @@ async fn branch_session(
     if parent_local_only {
         state.environments.restrict_local(summary.id);
     } else {
-        let env_id = state.environments.for_session(id);
-        state.environments.bind_session(summary.id, &env_id);
+        state.environments.bind_session(summary.id, &parent_env_id);
     }
+    let is_remote = !parent_local_only
+        && (parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID
+            || state.engine.session_is_remote(id));
+    state
+        .engine
+        .set_remote_workspace(summary.id, is_remote)
+        .map_err(|e| api_error(&e))?;
     Ok(Json(json!({ "session": summary })))
 }
 
@@ -1374,35 +1385,50 @@ async fn handoff_session(
         Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{summary}"),
         _ => summary.clone(),
     };
-    let started = state
-        .engine
-        .start_session(StartSessionRequest {
-            cwd: snapshot.summary.cwd.clone(),
-            model,
-            title: Some(child_title),
-            prompt: None,
-            options: SessionOptions {
-                system_prompt_append: Some(append),
-                ..base_options
-            },
-        })
-        .await
-        .map_err(|error| api_error(&error))?;
+    let parent_local_only = state.session_is_local_only(parent_id);
+    let parent_env_id = if parent_local_only {
+        crate::environments::DEFAULT_ENVIRONMENT_ID.to_string()
+    } else {
+        state.environments.for_session(parent_id)
+    };
+    let parent_remote = !parent_local_only
+        && (state.engine.session_is_remote(parent_id)
+            || parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID);
+    let request = StartSessionRequest {
+        cwd: snapshot.summary.cwd.clone(),
+        model,
+        title: Some(child_title),
+        prompt: None,
+        options: SessionOptions {
+            system_prompt_append: Some(append),
+            ..base_options
+        },
+    };
+    let started = if parent_remote {
+        state.engine.start_session_remote(request).await
+    } else {
+        state.engine.start_session(request).await
+    }
+    .map_err(|error| api_error(&error))?;
     let child_id = started.summary.id;
     let mode = state.permissions.mode(parent_id);
     state.permissions.set(child_id, mode);
     let policy = state.policies.get(parent_id);
     state.policies.set(child_id, policy);
-    if state.session_is_local_only(parent_id) {
+    if parent_local_only {
         state.environments.restrict_local(child_id);
     } else {
-        let env_id = state.environments.for_session(parent_id);
-        state.environments.bind_session(child_id, &env_id);
+        state.environments.bind_session(child_id, &parent_env_id);
     }
+    state
+        .engine
+        .set_remote_workspace(child_id, parent_remote && !parent_local_only)
+        .map_err(|error| api_error(&error))?;
     Ok(Json(json!({
         "parent_session_id": parent_id,
         "session": started.summary,
         "handoff_summary": summary,
+        "remote_workspace": parent_remote,
     })))
 }
 

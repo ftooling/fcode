@@ -2305,3 +2305,156 @@ async fn http_session_stream_normalizes_a_cursor_beyond_the_tail() {
         "live deltas must keep streaming for a normalized cursor: {text}"
     );
 }
+
+#[tokio::test]
+async fn bind_environment_endpoint_syncs_remote_workspace_marker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(DaemonState::new(engine(dir.path())));
+    let app = http::router(state.clone());
+
+    let create = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "cwd": dir.path(),
+                        "model": "mock-provider/mock-model-fast",
+                        "title": "local"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("create");
+    let created = body_json(create).await;
+    let id = created["session"]["id"].as_str().expect("session id");
+    let session_id: fcode_protocol::SessionId = id.parse().expect("session id parse");
+
+    // Force remote marker (simulates a prior remote bind) then rebind to local.
+    state
+        .engine
+        .set_remote_workspace(session_id, true)
+        .expect("set remote");
+    assert!(state.engine.session_is_remote(session_id));
+
+    let rebound = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{id}/environment"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "environment_id": "local" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("rebind");
+    assert_eq!(rebound.status(), StatusCode::OK);
+    let rebound_json = body_json(rebound).await;
+    assert_eq!(rebound_json["environment_id"], "local");
+    assert_eq!(rebound_json["remote_workspace"], false);
+    assert!(!state.engine.session_is_remote(session_id));
+
+    // Flipping back to remote via engine then local again keeps preflight local.
+    state
+        .engine
+        .set_remote_workspace(session_id, true)
+        .expect("set remote again");
+    let rebound_local = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{id}/environment"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "environment_id": "local" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("rebind local");
+    assert_eq!(rebound_local.status(), StatusCode::OK);
+    assert!(!state.engine.session_is_remote(session_id));
+}
+
+#[tokio::test]
+async fn branch_and_handoff_from_remote_session_preserve_remote_marker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(DaemonState::new(engine(dir.path())));
+    let app = http::router(state.clone());
+
+    let started = state
+        .engine
+        .start_session_remote(fcode_core::StartSessionRequest {
+            cwd: "/nonexistent/remote/workspace".to_string(),
+            model: "mock-provider/mock-model-fast".to_string(),
+            title: Some("remote parent".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions::default(),
+        })
+        .await
+        .expect("remote start");
+    let parent_id = started.summary.id.to_string();
+    state
+        .environments
+        .bind_session(started.summary.id, "ssh:remote-test");
+
+    let branched = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent_id}/branch"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "title": "remote branch" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("branch");
+    assert_eq!(branched.status(), StatusCode::OK);
+    let branched_json = body_json(branched).await;
+    let branch_id: fcode_protocol::SessionId = branched_json["session"]["id"]
+        .as_str()
+        .expect("branch id")
+        .parse()
+        .expect("parse branch id");
+    assert!(state.engine.session_is_remote(branch_id));
+
+    let handoff = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent_id}/handoff"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "title": "remote handoff" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("handoff");
+    assert_eq!(handoff.status(), StatusCode::OK);
+    let handoff_json = body_json(handoff).await;
+    let child_id: fcode_protocol::SessionId = handoff_json["session"]["id"]
+        .as_str()
+        .expect("handoff id")
+        .parse()
+        .expect("parse handoff id");
+    assert!(state.engine.session_is_remote(child_id));
+    assert_eq!(handoff_json["remote_workspace"], true);
+
+    // Turns on both children skip local workspace preflight.
+    state
+        .engine
+        .submit_prompt(branch_id, "branch prompt".to_string())
+        .await
+        .expect("branch turn");
+    state
+        .engine
+        .submit_prompt(child_id, "handoff prompt".to_string())
+        .await
+        .expect("handoff turn");
+    assert_eq!(state.engine.session_baseline(branch_id), None);
+    assert_eq!(state.engine.session_baseline(child_id), None);
+
+    // Remote marker survives restart/reopen.
+    let db = dir.path().join("daemon.sqlite3");
+    drop(app);
+    drop(state);
+    let reopened = SessionEngine::open(&db, Arc::new(TestBackend)).expect("reopen");
+    assert!(reopened.session_is_remote(branch_id));
+    assert!(reopened.session_is_remote(child_id));
+}

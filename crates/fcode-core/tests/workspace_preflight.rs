@@ -414,3 +414,139 @@ async fn engine_restart_preserves_baseline_and_remote_marker() {
     assert_eq!(backend2.requests().len(), 1);
     assert_eq!(backend2.requests()[0].workspace_baseline, None);
 }
+
+#[tokio::test]
+async fn remote_marker_rebind_local_to_remote_to_local_controls_preflight() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_repo(dir.path());
+    let data = tempfile::tempdir().expect("data");
+    let db = data.path().join("fcode.sqlite3");
+    let engine = SessionEngine::open(&db, RecordingBackend::new()).expect("engine");
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let id = started.summary.id;
+
+    // Local session: preflight captures baseline.
+    engine
+        .submit_prompt(id, "first".into())
+        .await
+        .expect("first turn");
+    let baseline = engine.session_baseline(id).expect("baseline");
+    assert!(baseline.git);
+
+    // Rebind to remote: local preflight is skipped.
+    engine.set_remote_workspace(id, true).expect("set remote");
+    let remote_preflight = engine
+        .preflight_workspace(id, "/nonexistent/remote/workspace")
+        .await
+        .expect("remote preflight");
+    assert_eq!(remote_preflight, None);
+
+    // Rebind back to local: preflight checks the local workspace again.
+    engine.set_remote_workspace(id, false).expect("set local");
+    let local_preflight = engine
+        .preflight_workspace(id, &dir.path().display().to_string())
+        .await
+        .expect("local preflight");
+    assert_eq!(local_preflight, Some(baseline.clone()));
+
+    // Marker persists across restart.
+    drop(engine);
+    let reopened = SessionEngine::open(&db, RecordingBackend::new()).expect("reopen");
+    assert!(!reopened.session_is_remote(id));
+    let after_reopen = reopened
+        .preflight_workspace(id, &dir.path().display().to_string())
+        .await
+        .expect("preflight after reopen");
+    assert_eq!(after_reopen, Some(baseline));
+}
+
+#[tokio::test]
+async fn remote_marker_rebind_persists_remote_state_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_repo(dir.path());
+    let data = tempfile::tempdir().expect("data");
+    let db = data.path().join("fcode.sqlite3");
+    let engine = SessionEngine::open(&db, RecordingBackend::new()).expect("engine");
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let id = started.summary.id;
+
+    engine.set_remote_workspace(id, true).expect("set remote");
+    drop(engine);
+
+    let reopened = SessionEngine::open(&db, RecordingBackend::new()).expect("reopen");
+    assert!(reopened.session_is_remote(id));
+    let preflight = reopened
+        .preflight_workspace(id, "/nonexistent/remote/workspace")
+        .await
+        .expect("remote preflight after reopen");
+    assert_eq!(preflight, None);
+}
+
+#[tokio::test]
+async fn branch_from_remote_session_preserves_remote_marker() {
+    let backend = RecordingBackend::new();
+    let (engine, _data) = engine(backend.clone());
+    let remote = engine
+        .start_session_remote(StartSessionRequest {
+            cwd: "/nonexistent/remote/workspace".to_string(),
+            model: "mock-alpha/model-fast".to_string(),
+            title: Some("remote".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions::default(),
+        })
+        .await
+        .expect("start remote");
+    let parent = remote.summary.id;
+
+    let branched = engine
+        .branch_session(parent, Some("remote branch".to_string()))
+        .expect("branch");
+    assert!(engine.session_is_remote(branched.id));
+    let preflight = engine
+        .preflight_workspace(branched.id, "/nonexistent/remote/workspace")
+        .await
+        .expect("branch preflight");
+    assert_eq!(preflight, None);
+    engine
+        .submit_prompt(branched.id, "hello".into())
+        .await
+        .expect("prompt on branched remote");
+    assert_eq!(backend.requests().len(), 1);
+    assert_eq!(backend.requests()[0].workspace_baseline, None);
+}
+
+#[tokio::test]
+async fn branch_remote_marker_persists_across_restart() {
+    let data = tempfile::tempdir().expect("data");
+    let db = data.path().join("fcode.sqlite3");
+    let engine = SessionEngine::open(&db, RecordingBackend::new()).expect("engine");
+    let remote = engine
+        .start_session_remote(StartSessionRequest {
+            cwd: "/nonexistent/remote/workspace".to_string(),
+            model: "mock-alpha/model-fast".to_string(),
+            title: Some("remote".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions::default(),
+        })
+        .await
+        .expect("start remote");
+    let branched = engine
+        .branch_session(remote.summary.id, Some("branch".to_string()))
+        .expect("branch");
+    let branched_id = branched.id;
+    drop(engine);
+
+    let reopened = SessionEngine::open(&db, RecordingBackend::new()).expect("reopen");
+    assert!(reopened.session_is_remote(branched_id));
+    let preflight = reopened
+        .preflight_workspace(branched_id, "/nonexistent/remote/workspace")
+        .await
+        .expect("preflight");
+    assert_eq!(preflight, None);
+}

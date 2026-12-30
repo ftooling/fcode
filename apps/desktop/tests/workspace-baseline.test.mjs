@@ -211,3 +211,28 @@ test("loadSessionSummary maps workspace_baseline from snapshot into state", asyn
   assert.equal(state.title, "t");
   assert.equal(state.cwd, "/tmp/repo");
 });
+
+test("diff panel escapes malicious branch names in baseline banner", () => {
+  const diff = loadTsModule("src/components/diff.ts", {
+    "../i18n": { t },
+    "../lib/format": { escapeHtml },
+  });
+
+  const html = diff.renderDiffPanel({
+    diff: [],
+    diffMode: "unified",
+    diffPath: null,
+    diffFilter: "",
+    workspaceBaseline: {
+      git: true,
+      branch: `feat/<script>alert("x")</script><img onerror=boom src=x>`,
+      head: "abcdef1234567890",
+      dirty_files: [],
+    },
+  });
+
+  assert.match(html, /data-workspace-baseline="1"/);
+  assert.doesNotMatch(html, /<script>alert\("x"\)<\/script>/);
+  assert.doesNotMatch(html, /<img onerror=boom src=x>/);
+  assert.match(html, /&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt;&lt;img onerror=boom src=x&gt;/);
+});
