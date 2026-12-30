@@ -73,7 +73,37 @@ type SessionFileHashes = HashMap<(SessionId, PathBuf), [u8; 32]>;
 /// resolves paths with `dunce::canonicalize` (which strips that prefix). Stripping
 /// the prefix on both sides keeps the same file mapped to the same key.
 fn canonical_hash_key(path: &Path) -> PathBuf {
-    dunce::simplified(path).to_path_buf()
+    strip_windows_verbatim_prefix(dunce::simplified(path))
+}
+
+/// Strip Windows verbatim path prefixes for stable hash-key comparison.
+///
+/// `dunce::simplified` removes the `\\?\` prefix for verbatim disk paths
+/// (`\\?\C:\...`) but leaves verbatim UNC paths (`\\?\UNC\server\share`)
+/// unchanged. Normalize the UNC form to `\\server\share` so both sides of the
+/// cache key use the same plain path shape.
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let bytes = s.as_bytes();
+    // Match \\?\UNC\ (case-insensitive for UNC).
+    if bytes.len() >= 8
+        && bytes[0] == b'\\'
+        && bytes[1] == b'\\'
+        && bytes[2] == b'?'
+        && bytes[3] == b'\\'
+        && (bytes[4] == b'U' || bytes[4] == b'u')
+        && (bytes[5] == b'N' || bytes[5] == b'n')
+        && (bytes[6] == b'C' || bytes[6] == b'c')
+        && bytes[7] == b'\\'
+    {
+        // `rest` includes the leading backslash (`\server\share`), so prefix one
+        // more backslash to produce the standard UNC form (`\\server\share`).
+        let rest = &s[7..];
+        return PathBuf::from(format!("\\{rest}"));
+    }
+    path.to_path_buf()
 }
 
 /// Session-scoped SHA-256 cache of file bytes last observed by `read_file` or
@@ -2936,6 +2966,34 @@ message = "post reviewed"
         assert!(
             !dispatcher.file_hashes().contains(session, &path),
             "failed read must not record a hash entry"
+        );
+    }
+
+    #[test]
+    fn canonical_hash_key_normalizes_verbatim_unc() {
+        let verbatim_unc = PathBuf::from(r"\\?\UNC\server\share\foo.txt");
+        let plain_unc = PathBuf::from(r"\\server\share\foo.txt");
+        assert_eq!(
+            canonical_hash_key(&verbatim_unc),
+            canonical_hash_key(&plain_unc)
+        );
+
+        let verbatim_unc_lower = PathBuf::from(r"\\?\unc\server\share\foo.txt");
+        assert_eq!(
+            canonical_hash_key(&verbatim_unc_lower),
+            canonical_hash_key(&plain_unc)
+        );
+        assert_eq!(
+            canonical_hash_key(&plain_unc),
+            PathBuf::from(r"\\server\share\foo.txt")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UnC\server\share")),
+            PathBuf::from(r"\\server\share")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\")),
+            PathBuf::from(r"\\")
         );
     }
 
