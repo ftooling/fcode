@@ -1126,7 +1126,7 @@ async fn session_turn_status(
             "outcome": crate::turns::outcome_json(&outcome),
         }),
         Err(error) => {
-            let (status, Json(body)) = api_error(&error);
+            let (status, Json(body)) = api_error(error.as_ref());
             json!({
                 "status": "failed",
                 "code": body.code,
@@ -1269,6 +1269,21 @@ async fn branch_session(
     } else {
         state.environments.for_session(id)
     };
+    if !parent_local_only
+        && state.engine.session_is_remote(id)
+        && state.environments.explicit_for_session(id).is_none()
+        && parent_env_id == crate::environments::DEFAULT_ENVIRONMENT_ID
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                code: "environment_rebind_required".into(),
+                message: "parent session has a remote workspace marker but no environment binding after restart; rebind the session environment before branching".into(),
+                retryable: false,
+                details: None,
+            }),
+        ));
+    }
     let is_remote = parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
     let summary = state
         .engine
@@ -1386,6 +1401,21 @@ async fn handoff_session(
     } else {
         state.environments.for_session(parent_id)
     };
+    if !parent_local_only
+        && state.engine.session_is_remote(parent_id)
+        && state.environments.explicit_for_session(parent_id).is_none()
+        && parent_env_id == crate::environments::DEFAULT_ENVIRONMENT_ID
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                code: "environment_rebind_required".into(),
+                message: "parent session has a remote workspace marker but no environment binding after restart; rebind the session environment before handoff".into(),
+                retryable: false,
+                details: None,
+            }),
+        ));
+    }
     let is_remote = parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
     let request = StartSessionRequest {
         cwd: snapshot.summary.cwd.clone(),

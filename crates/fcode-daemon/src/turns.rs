@@ -23,7 +23,7 @@ use crate::session_policy::SessionPolicy;
 use crate::state::DaemonState;
 
 /// Completion payload observed by waiters and async status queries.
-pub type TurnCompletion = Result<TurnOutcome, CoreError>;
+pub type TurnCompletion = Result<TurnOutcome, Arc<CoreError>>;
 trait CloneTurnCompletion {
     fn clone_result(&self) -> TurnCompletion;
 }
@@ -32,25 +32,8 @@ impl CloneTurnCompletion for TurnCompletion {
     fn clone_result(&self) -> TurnCompletion {
         match self {
             Ok(outcome) => Ok(outcome.clone()),
-            Err(error) => Err(clone_core_error(error)),
+            Err(error) => Err(Arc::clone(error)),
         }
-    }
-}
-
-fn clone_core_error(error: &CoreError) -> CoreError {
-    match error {
-        CoreError::Store(inner) => CoreError::backend(inner.to_string()),
-        CoreError::SessionNotFound(id) => CoreError::SessionNotFound(*id),
-        CoreError::SessionBusy(id) => CoreError::SessionBusy(*id),
-        CoreError::DuplicateTurn(id) => CoreError::DuplicateTurn(*id),
-        CoreError::SessionClosed(id) => CoreError::SessionClosed(*id),
-        CoreError::InvalidRequest(message) => CoreError::InvalidRequest(message.clone()),
-        CoreError::EventTooLarge(message) => CoreError::EventTooLarge(message.clone()),
-        CoreError::ToolPolicyDenied(denial) => CoreError::ToolPolicyDenied(denial.clone()),
-        CoreError::Backend(message) => CoreError::Backend(message.clone()),
-        CoreError::RateLimited(message) => CoreError::RateLimited(message.clone()),
-        CoreError::TimedOut(message) => CoreError::TimedOut(message.clone()),
-        CoreError::Workspace(message) => CoreError::Workspace(message.clone()),
     }
 }
 
@@ -134,7 +117,9 @@ impl TurnWaiter {
                 {
                     return value;
                 }
-                return Err(CoreError::backend("turn task ended without an outcome"));
+                return Err(Arc::new(CoreError::backend(
+                    "turn task ended without an outcome",
+                )));
             }
             if let Some(value) = self
                 .rx
@@ -483,7 +468,7 @@ impl TurnRuntime {
             let started = Instant::now();
             let outcome = engine.run_ticket_with_images(ticket, text, images).await;
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let completion: TurnCompletion = outcome;
+            let completion: TurnCompletion = outcome.map_err(Arc::new);
             match &completion {
                 Ok(outcome) => {
                     let stop_reason = match outcome.stop {
@@ -590,8 +575,9 @@ impl Drop for TurnFinishGuard {
         if self.finished {
             return;
         }
-        let completion: TurnCompletion =
-            Err(CoreError::backend("turn task panicked before completion"));
+        let completion: TurnCompletion = Err(Arc::new(CoreError::backend(
+            "turn task panicked before completion",
+        )));
         let finish_outcome = TurnFinishOutcome::Aborted;
         let completion = Arc::new(completion);
         self.turns
@@ -674,7 +660,7 @@ pub async fn run_or_accept(
     options: PromptOptions,
     async_requested: bool,
     enqueue: bool,
-) -> Result<Value, CoreError> {
+) -> Result<Value, Arc<CoreError>> {
     let turn_id = TurnId::new();
     let policy = state.policies.get(session_id);
     let permission = state.permissions.mode(session_id);
@@ -707,7 +693,7 @@ pub async fn run_or_accept(
                 "queuePosition": position,
             }));
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(Arc::new(error)),
     };
     if async_requested {
         return Ok(json!({
@@ -738,7 +724,7 @@ mod tests {
             runtime.record_completion(
                 session_id,
                 turn_id,
-                Arc::new(Err(CoreError::backend("done"))),
+                Arc::new(Err(Arc::new(CoreError::backend("done")))),
             );
         }
         assert!(runtime.completed(entries[0].0, entries[0].1).is_none());
@@ -820,5 +806,25 @@ mod tests {
             turns.completed(session_id, turn_id),
             Some(Err(error)) if error.to_string().contains("panicked")
         ));
+    }
+
+    #[test]
+    fn completion_preserves_non_backend_error_variant() {
+        let runtime = TurnRuntime::default();
+        let session_id = SessionId::new();
+        let turn_id = TurnId::new();
+        runtime.record_completion(
+            session_id,
+            turn_id,
+            Arc::new(Err(Arc::new(CoreError::Store(
+                fcode_memory::MemoryError::InvalidData("boom".to_string()),
+            )))),
+        );
+
+        let completion = runtime.completed(session_id, turn_id).expect("completion");
+        match completion {
+            Err(error) => assert!(matches!(&*error, CoreError::Store(_))),
+            Ok(_) => panic!("expected error completion"),
+        }
     }
 }

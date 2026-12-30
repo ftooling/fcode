@@ -479,6 +479,9 @@ pub struct EnvironmentRegistry {
     /// Fail-closed latch: set when worktree constraints could not be restored at
     /// startup, so every session is treated as local-only until a clean restore.
     local_only_all: AtomicBool,
+    /// Serializes session binding + remote-marker updates so concurrent binds
+    /// cannot interleave and leave routing state diverged from persistence.
+    bind_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for EnvironmentRegistry {
@@ -496,6 +499,7 @@ impl EnvironmentRegistry {
             sessions: Mutex::new(BTreeMap::new()),
             local_only: Mutex::new(BTreeSet::new()),
             local_only_all: AtomicBool::new(false),
+            bind_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -559,6 +563,30 @@ impl EnvironmentRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(session, id.to_string());
+    }
+
+    /// Remove an explicit per-session binding, restoring fallback to the
+    /// active default environment.
+    pub fn unbind_session(&self, session: SessionId) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&session);
+    }
+
+    /// Explicit per-session binding, if one exists.
+    #[must_use]
+    pub fn explicit_for_session(&self, session: SessionId) -> Option<String> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&session)
+            .cloned()
+    }
+
+    /// Lock guarding session bind + remote marker updates.
+    pub async fn lock_bind(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.bind_lock.lock().await
     }
 
     /// Environment in effect for one session: `local` for a local-only
@@ -1102,7 +1130,8 @@ async fn bind_session_environment(
         ));
     }
     let environment = lookup_environment(&body.environment_id).await?;
-    let previous_env = state.environments.for_session(session);
+    let _bind_guard = state.environments.lock_bind().await;
+    let previous_binding = state.environments.explicit_for_session(session);
     let was_local_only = state.environments.is_local_only(session);
     if local_only {
         state.environments.restrict_local(session);
@@ -1115,8 +1144,10 @@ async fn bind_session_environment(
         // cannot diverge when the marker update fails.
         if was_local_only {
             state.environments.restrict_local(session);
+        } else if let Some(previous) = previous_binding {
+            state.environments.bind_session(session, &previous);
         } else {
-            state.environments.bind_session(session, &previous_env);
+            state.environments.unbind_session(session);
         }
         return Err(core_error_response(error));
     }
@@ -2160,5 +2191,28 @@ mod route_tests {
                 .as_str()
                 .is_some_and(|text| text.contains("browse"))
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_bind_without_prior_binding_does_not_pin_session_to_local() {
+        let (app, state) = test_app();
+        let unknown_session = SessionId::new();
+
+        let (status, value) = call(
+            app,
+            "POST",
+            &format!("/api/v1/sessions/{unknown_session}/environment"),
+            Some(json!({ "environment_id": "local" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(value["code"], "not_found");
+        assert_eq!(
+            state.environments.explicit_for_session(unknown_session),
+            None
+        );
+
+        state.environments.set_active("ssh:dev");
+        assert_eq!(state.environments.for_session(unknown_session), "ssh:dev");
     }
 }

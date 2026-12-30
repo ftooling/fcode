@@ -2487,3 +2487,74 @@ async fn branch_and_handoff_from_remote_session_preserve_remote_marker() {
     assert!(reopened.session_is_remote(branch_id));
     assert!(reopened.session_is_remote(child_id));
 }
+
+#[tokio::test]
+async fn branch_and_handoff_reject_remote_marker_without_binding_after_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("daemon.sqlite3");
+    let engine = SessionEngine::open(&db, Arc::new(TestBackend)).expect("engine");
+    let state = Arc::new(DaemonState::new(engine));
+    let parent = state
+        .engine
+        .start_session_remote(fcode_core::StartSessionRequest {
+            cwd: "/srv/remote/repo".to_string(),
+            model: "mock-provider/mock-model-fast".to_string(),
+            title: Some("remote parent".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions::default(),
+        })
+        .await
+        .expect("start remote parent")
+        .summary
+        .id;
+
+    // Simulate restart: persisted remote marker remains, but no explicit in-memory binding.
+    state.environments.unbind_session(parent);
+    assert!(state.engine.session_is_remote(parent));
+    assert_eq!(state.environments.explicit_for_session(parent), None);
+
+    let app = http::router(Arc::clone(&state));
+
+    let branched = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/branch"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "title": "child" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("branch");
+    assert_eq!(branched.status(), StatusCode::CONFLICT);
+    let branched_json = body_json(branched).await;
+    assert_eq!(branched_json["code"], "environment_rebind_required");
+    assert!(
+        state
+            .engine
+            .list_sessions(20)
+            .expect("list")
+            .iter()
+            .all(|s| s.id == parent)
+    );
+
+    let handoff = app
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/handoff"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "title": "handoff" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("handoff");
+    assert_eq!(handoff.status(), StatusCode::CONFLICT);
+    let handoff_json = body_json(handoff).await;
+    assert_eq!(handoff_json["code"], "environment_rebind_required");
+    assert!(
+        state
+            .engine
+            .list_sessions(20)
+            .expect("list")
+            .iter()
+            .all(|s| s.id == parent)
+    );
+}
