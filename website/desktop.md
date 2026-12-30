@@ -49,9 +49,8 @@ Three columns over one workspace:
 - **Terminal drawer**: a real `portable-pty` shell plus a daemon log tail.
 
 <figure class="shot">
-  <img class="dark-only" src="/demo/card/desktop-sessions.webp" alt="fcode desktop app in dark theme showing a session workspace, transcript, sidebar, and checks matrix." width="720" height="450" />
-  <img class="light-only" src="/demo/desktop-light.webp" alt="fcode desktop app in light theme showing a session workspace, transcript, sidebar, and checks matrix." width="1440" height="900" />
-  <figcaption>Desktop session workspace and checks matrix.</figcaption>
+  <img src="/demo/fcode-desktop-diff-panel-dark.webp" width="430" height="307" alt="fcode desktop Inspector Diff panel showing a rate limiter edit to src/middleware/rateLimit.ts with Unified and Side-by-side controls." loading="lazy" decoding="async" />
+  <figcaption>Inspector Diff panel showing a session edit to the rate limiter middleware.</figcaption>
 </figure>
 
 ## Context menus and hover actions
@@ -202,16 +201,6 @@ variant is a client hint, stripped before the HTTP call.
   token consumption.
 - **Theme**: Light/Dark system toggles, persists per-session.
 
-<figure class="shot">
-  <img src="/demo/desktop-settings.webp" alt="fcode desktop Settings hub with sections for providers, models, MCP, plugins, skills, connectors, automations, telemetry, updates, shortcuts, and about." width="1440" height="900" />
-  <figcaption>Settings hub with sections for providers, models, MCP, extensions, automations, telemetry, updates, shortcuts, and about.</figcaption>
-</figure>
-
-<figure class="shot">
-  <img src="/demo/card/desktop-automations.webp" alt="fcode desktop Automations page with active routines and starter plans." width="720" height="450" />
-  <figcaption>Automations page with active routines and starter plans.</figcaption>
-</figure>
-
 ## Updates, profiles, and reporting
 
 - **Profiles:** `FCODE_PROFILE=dev|rc|stable` (or `fcode --profile dev`) isolates config, data, IPC sockets, and loopback ports. `dev` uses `fcode-dev` and port `8900`; `rc` uses `fcode-rc` and port `8898`; `stable` keeps `fcode` and `8899`.
@@ -267,6 +256,6 @@ daemon-owned tasks so closing the window does not interrupt an active turn, and
 reopening replays the durable journal.
 
 <figure class="shot">
-  <img src="/demo/card/desktop-notes.webp" alt="fcode desktop inspector showing the Notes pane with saved per-session notes." width="720" height="450" />
+  <img src="/demo/fcode-desktop-notes-panel-dark.webp" width="343" height="255" alt="fcode desktop Inspector Notes panel listing a saved rate-limit middleware note and a release checklist with titles, timestamps, bodies, and Delete buttons." loading="lazy" decoding="async" />
   <figcaption>Desktop Inspector Notes panel with saved per-session notes.</figcaption>
 </figure>

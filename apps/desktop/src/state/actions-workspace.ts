@@ -20,7 +20,13 @@ import { openRemoteBrowserModal } from "../ui/remote-browser";
 import { dismissWorkspace, rememberWorkspace, state } from "./store";
 import { el, hooks, syncWindowTitle } from "./actions-context";
 import { refreshCatalog } from "./actions-settings";
-import { newDraft, refreshSessionMcp, switchSession, syncSelectedRepoToDaemon } from "./actions-session";
+import {
+  newDraft,
+  refreshSessionMcp,
+  switchSession,
+  syncSelectedRepoToDaemon,
+  type NewDraftOptions,
+} from "./actions-session";
 import {
   parseWorkspaceEnvironment,
   remoteWorkspacePath,
@@ -37,7 +43,7 @@ type UiStateAlias = {
   enabled: boolean;
 };
 
-export async function openWorkspace(path: string): Promise<void> {
+export async function openWorkspace(path: string, options: NewDraftOptions = {}): Promise<void> {
   try {
     let parsed = parseWorkspaceEnvironment(path);
     const activeRemote = activeRemoteEnvironment();
@@ -79,7 +85,7 @@ export async function openWorkspace(path: string): Promise<void> {
     const menu = el("#workspace-menu");
     if (menu) menu.hidden = true;
     syncWindowTitle();
-    newDraft();
+    newDraft(options);
     await refreshCatalog();
     await loadWorkspaceFiles();
     if (!isSsh) {

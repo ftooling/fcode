@@ -8,6 +8,7 @@ on:
       - "apps/desktop/**"
       - "crates/fcode-tui/**"
       - "scripts/visuals/**"
+      - "website/public/demo/**"
       - "assets/demo/**"
       - ".github/actions/install-linux-packages/**"
       - ".github/workflows/visuals.yml"
@@ -42,6 +43,9 @@ jobs:
           corepack prepare pnpm@10.15.0 --activate
           node --version
           pnpm --version
+
+      - name: Install website image tooling
+        run: pnpm --dir website install --frozen-lockfile
 
       - name: Build Desktop bundle
         run: |
@@ -83,7 +87,7 @@ jobs:
       - name: Capture neutral TUI screenshots
         run: bash scripts/visuals/tui-visuals.sh visuals/tui
 
-      - name: Validate generated PNGs
+      - name: Validate generated WebPs
         run: bash scripts/visuals/check-visuals.sh visuals
 
       - name: Upload neutral visuals
@@ -91,7 +95,6 @@ jobs:
         with:
           name: fcode-neutral-visuals
           path: |
-            visuals/desktop/*.png
-            visuals/tui/*.png
-            visuals/tui/*.gif
+            visuals/desktop/*.webp
+            visuals/tui/*.webp
           if-no-files-found: error

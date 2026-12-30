@@ -40,10 +40,6 @@ Kurulum yapmadan deneyin: `npx @ftooling/fcode`.
 
 Terminalde başla, masaüstünde devam et. İkisi de aynı oturumu gösterir; istediğin an geçiş yapabilirsin.
 
-![fcode terminal uygulaması karşılama ekranını ve oturum istemini gösteriyor](/demo/tui-welcome.png)
-
-![fcode masaüstü uygulaması oturum çalışma alanı ve denetim matrisini gösteriyor](/demo/desktop-dark.png)
-
 [Masaüstü uygulaması](./desktop.md)
 
 ## Az önce değiştirdiğin satırın üstüne yazamaz.

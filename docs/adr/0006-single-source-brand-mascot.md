@@ -39,7 +39,7 @@ TUI and Desktop render from the same spec; 100% pixel parity is asserted by the
 - A deliberate sprite edit requires updating the spec and `spec-sha256`
   together in one atomic change.
 - Demo screenshots were regenerated from the single-source pipeline; the
-  `assets/demo/` set is the only supported capture set.
+  `website/public/demo/` set is the only supported capture set.
 - Adding a state or renderer is a single-crate change with shared tests.
 
 ## Alternatives

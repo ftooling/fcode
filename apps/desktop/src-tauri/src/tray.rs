@@ -468,8 +468,13 @@ fn parse_sessions(body: &str) -> Result<Vec<TraySession>, ()> {
         .collect();
     // Stable sort keeps daemon recency order inside each status bucket.
     sessions.sort_by_key(|session| session.status.priority());
-    sessions.truncate(MAX_TRAY_SESSIONS);
     Ok(sessions)
+}
+
+/// The menu shows only the highest-priority slice, while monitoring and
+/// notification comparisons observe every session the daemon reported.
+fn menu_sessions(sessions: &[TraySession]) -> &[TraySession] {
+    &sessions[..sessions.len().min(MAX_TRAY_SESSIONS)]
 }
 
 fn parse_latest_session_id(body: &str) -> Option<String> {
@@ -750,7 +755,7 @@ fn build_tray_menu(
             sessions_menu.append(&empty)?;
         }
     } else {
-        for session in sessions {
+        for session in menu_sessions(sessions) {
             let session_sub = Submenu::new(app, session_menu_label(session, strings), true)?;
             let open_desktop = MenuItem::with_id(
                 app,
@@ -1229,13 +1234,6 @@ pub fn continue_session_in_tui(session_id: &str) -> Result<(), String> {
     launch_tui_for(Some(session_id))
 }
 
-/// True when no ordinary window (the main window or any secondary window) is
-/// visible and unminimized. The quick panel does not count as a foreground
-/// window for notifications.
-fn is_main_hidden(app: &AppHandle) -> bool {
-    !is_hidden_from_ordinary_windows(app)
-}
-
 /// True when every ordinary window (all labels except the quick panel) is
 /// absent, hidden, or minimized. The popover never counts as a foreground
 /// window for notifications.
@@ -1329,7 +1327,7 @@ pub fn notify_background(
     session_id: Option<&str>,
     session_title: Option<&str>,
 ) -> Result<bool, String> {
-    if !is_main_hidden(app) {
+    if !is_hidden_from_ordinary_windows(app) {
         return Ok(false);
     }
     let Some(notice) = BackgroundNotice::parse(kind) else {
@@ -1508,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_sessions_limits_to_five_and_orders_active_before_idle() {
+    fn parse_sessions_keeps_every_session_for_monitoring_and_menu_limits_to_five() {
         let body = r#"{"sessions":[
             {"id":"idle-1","title":"One","status":"idle"},
             {"id":"idle-2","title":"Two","status":"idle"},
@@ -1520,7 +1518,7 @@ mod tests {
             {"id":"bad","title":"No Status"}
         ]}"#;
         let sessions = parse_sessions(body).expect("sessions");
-        assert_eq!(sessions.len(), 5);
+        assert_eq!(sessions.len(), 8);
         assert_eq!(sessions[0].id, "ask-7");
         assert_eq!(sessions[0].status, TraySessionStatus::AwaitingApproval);
         assert_eq!(sessions[1].id, "run-6");
@@ -1528,6 +1526,14 @@ mod tests {
         assert!(sessions[2..]
             .iter()
             .all(|session| session.status == TraySessionStatus::Idle));
+        let menu = menu_sessions(&sessions);
+        assert_eq!(menu.len(), MAX_TRAY_SESSIONS);
+        assert_eq!(
+            menu.iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ask-7", "run-6", "idle-1", "idle-2", "idle-3"]
+        );
     }
 
     #[test]

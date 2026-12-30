@@ -123,6 +123,8 @@ export interface SurfaceFrame {
   src: string
   label: string
   alt: string
+  width: number
+  height: number
 }
 
 export interface SurfaceCardCopy {
@@ -207,28 +209,15 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         summary:
-          'Sessions, checks matrix, per-session notes, MCP presets, and automations in one native window.',
+          'Sessions, tool calls with edit diffs, per-session notes, MCP presets, and automations in one native window.',
         kind: 'frames',
         frames: [
           {
-            src: '/demo/card/desktop-sessions.webp',
-            label: 'Sessions + checks matrix',
-            alt: 'fcode Tauri v2 desktop app in dark theme showing a session workspace and checks matrix.',
-          },
-          {
-            src: '/demo/card/desktop-notes.webp',
-            label: 'Per-session notes',
-            alt: 'fcode desktop inspector showing the Notes pane with saved per-session notes.',
-          },
-          {
-            src: '/demo/card/desktop-mcp.webp',
-            label: 'MCP tools + presets',
-            alt: 'fcode desktop MCP page listing connected tools, native presets, and stdio servers.',
-          },
-          {
-            src: '/demo/card/desktop-automations.webp',
-            label: 'Automations',
-            alt: 'fcode desktop Automations page with active routines and starter plans.',
+            src: '/demo/fcode-desktop-session-dark.webp',
+            label: 'Sessions + edit diffs',
+            alt: 'fcode Tauri v2 desktop app in dark theme showing a session with a file edit diff and passing tests.',
+            width: 1680,
+            height: 1050,
           },
         ],
         linkLabel: 'Open fcode docs',
@@ -246,15 +235,17 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         kind: 'video',
         frames: [
           {
-            src: '/demo/card/tui-welcome.webp',
+            src: '/demo/fcode-tui-welcome.webp',
             label: 'Welcome capture',
             alt: 'fcode Ratatui terminal UI welcome screen showing the current release and a session prompt.',
+            width: 1200,
+            height: 720,
           },
         ],
         video: {
-          webm: '/demo/tui-welcome.webm',
-          mp4: '/demo/tui-welcome.mp4',
-          still: '/demo/card/tui-welcome.webp',
+          webm: '/demo/fcode-tui-welcome.webm',
+          mp4: '/demo/fcode-tui-welcome.mp4',
+          still: '/demo/fcode-tui-welcome.webp',
           label: 'fcode Ratatui TUI welcome capture (v1.0.7-rc.2)',
           alt: 'Recorded fcode Ratatui terminal UI welcome screen from v1.0.7-rc.2.',
         },
@@ -273,14 +264,11 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         kind: 'frames',
         frames: [
           {
-            src: '/demo/card/swarm-mission.webp',
-            label: 'Mission Control',
-            alt: 'fcode desktop showing a native /swarm run with planner, critic, and worker status in Mission Control.',
-          },
-          {
-            src: '/demo/card/swarm-agents.webp',
+            src: '/demo/fcode-desktop-mission-panel-dark.webp',
             label: 'Agents + file locks close-up',
             alt: 'Close-up of the fcode Mission Control panel showing agents, active workers, and file locks.',
+            width: 742,
+            height: 1068,
           },
         ],
         linkLabel: 'Open fcode docs',
@@ -298,14 +286,11 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         kind: 'frames',
         frames: [
           {
-            src: '/demo/card/verticals-pack.webp',
-            label: 'Vertical Pack v2 workbench',
-            alt: 'fcode desktop showing a Vertical Pack workbench with declarative release status, details, and checks panels.',
-          },
-          {
-            src: '/demo/card/verticals-status.webp',
+            src: '/demo/fcode-desktop-verticals-status-dark.webp',
             label: 'Release Status close-up',
-            alt: 'Close-up of the fcode Release Status status ledger panel with tests, review threads, and workspace locks.',
+            alt: 'Close-up of the fcode Release Status status ledger panel with tests, review threads, bundle delta, and workspace locks.',
+            width: 686,
+            height: 350,
           },
         ],
         linkLabel: 'Open fcode docs',
@@ -328,28 +313,15 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         summary:
-          'Oturumlar, denetim matrisi, oturum başına notlar, MCP ön ayarları ve otomasyonlar tek yerel pencerede.',
+          'Oturumlar, düzenleme farkları gösteren araç çağrıları, oturum başına notlar, MCP ön ayarları ve otomasyonlar tek yerel pencerede.',
         kind: 'frames',
         frames: [
           {
-            src: '/demo/card/desktop-sessions.webp',
-            label: 'Oturumlar + denetim matrisi',
-            alt: 'fcode Tauri v2 masaüstü uygulaması koyu temada bir oturum çalışma alanı ve denetim matrisi gösteriyor.',
-          },
-          {
-            src: '/demo/card/desktop-notes.webp',
-            label: 'Oturum başına notlar',
-            alt: 'fcode masaüstü denetçisi kaydedilmiş oturum notlarıyla Notes panelini gösteriyor.',
-          },
-          {
-            src: '/demo/card/desktop-mcp.webp',
-            label: 'MCP araçları + ön ayarlar',
-            alt: 'fcode masaüstü MCP sayfası bağlı araçları, yerel ön ayarları ve stdio sunucularını listeliyor.',
-          },
-          {
-            src: '/demo/card/desktop-automations.webp',
-            label: 'Otomasyonlar',
-            alt: 'fcode masaüstü Automations sayfası etkin rutinleri ve başlangıç planlarını gösteriyor.',
+            src: '/demo/fcode-desktop-session-dark.webp',
+            label: 'Oturumlar + düzenleme farkları',
+            alt: 'fcode Tauri v2 masaüstü uygulaması koyu temada bir oturumda dosya düzenleme farkını ve geçen testleri gösteriyor.',
+            width: 1680,
+            height: 1050,
           },
         ],
         linkLabel: 'fcode dokümanları',
@@ -367,15 +339,17 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         kind: 'video',
         frames: [
           {
-            src: '/demo/card/tui-welcome.webp',
+            src: '/demo/fcode-tui-welcome.webp',
             label: 'Karşılama kaydı',
             alt: 'fcode Ratatui terminal arayüzü karşılama ekranı güncel sürümü ve oturum istemini gösteriyor.',
+            width: 1200,
+            height: 720,
           },
         ],
         video: {
-          webm: '/demo/tui-welcome.webm',
-          mp4: '/demo/tui-welcome.mp4',
-          still: '/demo/card/tui-welcome.webp',
+          webm: '/demo/fcode-tui-welcome.webm',
+          mp4: '/demo/fcode-tui-welcome.mp4',
+          still: '/demo/fcode-tui-welcome.webp',
           label: 'Ratatui TUI (v1.0.7-rc.2)',
           alt: 'fcode Ratatui terminal arayüzü karşılama ekranının v1.0.7-rc.2 kaydı.',
         },
@@ -394,14 +368,11 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         kind: 'frames',
         frames: [
           {
-            src: '/demo/card/swarm-mission.webp',
-            label: 'Kontrol Paneli',
-            alt: 'fcode masaüstü Görev Kontrolü içinde planlayıcı, eleştirmen ve çalışan durumlarıyla yerel /swarm koşusunu gösteriyor.',
-          },
-          {
-            src: '/demo/card/swarm-agents.webp',
+            src: '/demo/fcode-desktop-mission-panel-dark.webp',
             label: 'Ajanlar + dosya kilitleri yakın plan',
             alt: 'fcode Görev Kontrolü panelinin ajanları, etkin çalışanları ve dosya kilitlerini gösteren yakın plan.',
+            width: 742,
+            height: 1068,
           },
         ],
         linkLabel: 'fcode dokümanları',
@@ -419,14 +390,11 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         kind: 'frames',
         frames: [
           {
-            src: '/demo/card/verticals-pack.webp',
-            label: 'Vertical Pack v2 çalışma tezgahı',
-            alt: 'fcode masaüstü bildirimsel sürüm durumu, ayrıntı ve denetim panelleriyle bir Vertical Pack çalışma tezgahı gösteriyor.',
-          },
-          {
-            src: '/demo/card/verticals-status.webp',
+            src: '/demo/fcode-desktop-verticals-status-dark.webp',
             label: 'Sürüm durumu yakın plan',
-            alt: 'fcode Release Status durum defteri panelinin testler, inceleme dizileri ve çalışma alanı kilitleriyle yakın planı.',
+            alt: 'fcode Release Status durum defteri panelinin testler, inceleme dizileri, paket farkı ve çalışma alanı kilitleriyle yakın planı.',
+            width: 686,
+            height: 350,
           },
         ],
         linkLabel: 'fcode dokümanları',

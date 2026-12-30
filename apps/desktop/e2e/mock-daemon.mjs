@@ -7,7 +7,11 @@
 export function mockDaemon() {
   const params = new URLSearchParams(location.search);
   const scenario = params.get("scenario") ?? "welcome";
-  const cwd = scenario === "visuals" ? "/workspace/acme-api" : "/workspace/fcode";
+  const isVisuals = scenario === "visuals" || scenario === "visuals-clean";
+  const isCleanVisuals = scenario === "visuals-clean";
+  const releaseVersion = isVisuals && params.get("version") ? params.get("version") : "1.0.6";
+  const cleanModel = "demo/local-model";
+  const cwd = isVisuals ? "/workspace/acme-api" : "/workspace/fcode";
   const rawWorkspaceCwd = scenario === "verbatim"
     ? "\\\\?\\UNC\\wsl.localhost\\fcode-dev\\home\\user\\work\\fcode"
     : cwd;
@@ -112,17 +116,17 @@ export function mockDaemon() {
     : null;
   const updateStatus = () => ({
     update_available: scenario === "update" || scenario === "update-progress",
-    latest_version: scenario === "update" || scenario === "update-progress" ? "v1.5.0" : "v1.0.6",
-    current_version: "1.0.6",
+    latest_version: scenario === "update" || scenario === "update-progress" ? "v1.5.0" : `v${releaseVersion}`,
+    current_version: releaseVersion,
     channel: settings.update_channel,
     status: scenario === "update" || scenario === "update-progress" ? "update_available" : "up_to_date",
     notes_summary: scenario === "update" || scenario === "update-progress"
       ? "v1.5.0 · faster artifact previews, richer multi-repo discovery, and safer approvals."
-      : "fcode v1.0.6 is the current release.",
+      : `fcode v${releaseVersion} is the current release.`,
     notes: scenario === "update" || scenario === "update-progress"
       ? "## What's Changed\n\n### New Features\n\n- **Faster artifact previews** with sandboxed rendering\n- Rich multi-repo discovery ([#20](https://github.com/ftooling/fcode/pull/20))\n\n### Bug Fixes\n\n- Safer approvals and provider recovery"
       : "## What's Changed\n\n### Bug Fixes\n\n- **Provider recovery** and branch switching polish",
-    release_url: scenario === "update" || scenario === "update-progress" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : "https://github.com/ftooling/fcode/releases/tag/v1.0.6",
+    release_url: scenario === "update" || scenario === "update-progress" ? "https://github.com/ftooling/fcode/releases/tag/v1.5.0" : `https://github.com/ftooling/fcode/releases/tag/v${releaseVersion}`,
     asset_name: scenario === "update" || scenario === "update-progress" ? "fcode_1.5.0_x64-setup.exe" : null,
   });
 
@@ -171,13 +175,13 @@ export function mockDaemon() {
   });
 
   const bugReport = (title, notes) => {
-    const safeTitle = String(title || "Bug report: fcode v1.0.6");
+    const safeTitle = String(title || `Bug report: fcode v${releaseVersion}`);
     const details = String(notes ?? "").trim() || "Diagnostics are scrubbed before this preview is produced.";
     const markdown = [
       `# ${safeTitle}`,
       "",
       "## Environment",
-      "- Version: 1.0.6",
+      `- Version: ${releaseVersion}`,
       "- Workspace: /home/<USER>/workspace/fcode",
       "- Runtime: desktop mock",
       "",
@@ -194,9 +198,9 @@ export function mockDaemon() {
 
   const wslCwd = "\\\\wsl.localhost\\fcode-dev\\home\\user\\work\\fcode";
   const sessions = [
-    { id: "019b0000-0000-7000-8000-000000000001", title: scenario === "visuals" ? "Add rate-limit middleware" : "fcode", status: "idle", model: "mock-provider/mock-model-fast", last_seq: 9, cwd: scenario === "wsl" ? wslCwd : rawWorkspaceCwd, updated_at: new Date(now - 120000).toISOString() },
-    { id: "019b0000-0000-7000-8000-000000000002", title: scenario === "visuals" ? "Document API headers" : "terminal grid audit", status: "active", model: "mock-provider/mock-model-pro", last_seq: 4, cwd, updated_at: new Date(now - 3600000).toISOString() },
-    { id: "019b0000-0000-7000-8000-000000000003", title: scenario === "visuals" ? "swarm · release prep" : "swarm · provider docs", status: "completed", model: "mock-provider/mock-model-pro", last_seq: 22, cwd, updated_at: new Date(now - 86400000).toISOString() },
+    { id: "019b0000-0000-7000-8000-000000000001", title: isCleanVisuals ? "Add Retry-After header" : scenario === "visuals" ? "Add rate-limit middleware" : "fcode", status: "idle", model: isCleanVisuals ? cleanModel : "mock-provider/mock-model-fast", last_seq: isCleanVisuals ? 8 : 9, cwd: scenario === "wsl" ? wslCwd : rawWorkspaceCwd, updated_at: new Date(now - 120000).toISOString() },
+    { id: "019b0000-0000-7000-8000-000000000002", title: isCleanVisuals ? "Document response headers" : scenario === "visuals" ? "Document API headers" : "terminal grid audit", status: "active", model: isCleanVisuals ? cleanModel : "mock-provider/mock-model-pro", last_seq: 4, cwd, updated_at: new Date(now - 3600000).toISOString() },
+    { id: "019b0000-0000-7000-8000-000000000003", title: isCleanVisuals ? "Update rate limit tests" : scenario === "visuals" ? "swarm · release prep" : "swarm · provider docs", status: "completed", model: isCleanVisuals ? cleanModel : "mock-provider/mock-model-pro", last_seq: 22, cwd, updated_at: new Date(now - 86400000).toISOString() },
   ];
   if (scenario === "multiproject") {
     sessions.push({
@@ -327,7 +331,20 @@ export function mockDaemon() {
     acmeEvents.push({ seq: acmeSeq++, kind: { type: "tool_call_requested", data: { turn_id: "ta", call_id: callId, tool: "run_command", arguments: { program: program[0], args: program[1] } } } });
     acmeEvents.push({ seq: acmeSeq++, kind: { type: "tool_call_completed", data: { call_id: callId, ok: true, output: "passed" } } });
   }
+  const editCallId = `acme-edit-${acmeSeq}`;
+  acmeEvents.push({ seq: acmeSeq++, kind: { type: "tool_call_requested", data: { turn_id: "ta", call_id: editCallId, tool: "edit_file", arguments: { path: "src/middleware/rateLimit.ts" } } } });
+  acmeEvents.push({ seq: acmeSeq++, kind: { type: "tool_call_completed", data: { call_id: editCallId, ok: true, output: "applied 2 edit(s) to src/middleware/rateLimit.ts (18 -> 22 lines)\n- 14 |   const limit = 60;\n- 15 |   const windowMs = 60_000;\n+ 14 |   const capacity = 120;\n+ 15 |   const refillPerSecond = 2;\n+ 16 |   const headers = { \"Retry-After\": \"1\" };\n+ 17 |   return rateLimit({ capacity, refillPerSecond, headers });" } } });
   acmeEvents.push({ seq: acmeSeq++, kind: { type: "assistant_message", data: { text: acmeMarkdown, reasoning: "Wire the limiter into the app, add headers, then verify the checks.", model: "mock-provider/mock-model-fast", usage: { input_tokens: 1480, output_tokens: 420 } } } });
+  const cleanEvents = [
+    { seq: 1, kind: { type: "session_started", data: { cwd, model: cleanModel, title: "Add Retry-After header" } } },
+    { seq: 2, kind: { type: "user_message", data: { text: "Add a Retry-After header to the rate limiter and run the tests." } } },
+    { seq: 3, kind: { type: "assistant_message", data: { text: "", model: cleanModel } } },
+    { seq: 4, kind: { type: "tool_call_requested", data: { turn_id: "tc", call_id: "clean-read", tool: "read_file", arguments: { path: "src/middleware/rateLimit.ts" } } } },
+    { seq: 5, kind: { type: "tool_call_completed", data: { call_id: "clean-read", ok: true, output: "read src/middleware/rateLimit.ts (18 lines)" } } },
+    { seq: 6, kind: { type: "tool_call_requested", data: { turn_id: "tc", call_id: "clean-edit", tool: "edit_file", arguments: { path: "src/middleware/rateLimit.ts" } } } },
+    { seq: 7, kind: { type: "tool_call_completed", data: { call_id: "clean-edit", ok: true, output: "+ 12 |   res.setHeader(\"Retry-After\", \"1\");" } } },
+    { seq: 8, kind: { type: "assistant_message", data: { text: "Added `Retry-After` to the limiter; all 12 tests pass.", model: cleanModel } } },
+  ];
   const longChatEvents = [{ seq: 1, kind: { type: "session_started", data: { cwd, model: "mock-provider/mock-model-fast", title: "Long scroll transcript" } } }];
   let longSeq = 2;
   for (let index = 1; index <= 18; index += 1) {
@@ -437,7 +454,9 @@ export function mockDaemon() {
                 ? longPromptEvents
                 : scenario === "visuals"
                   ? acmeEvents
-                  : scenario === "chat" || scenario === "swarm" ? chatEvents : [];
+                  : scenario === "visuals-clean"
+                    ? cleanEvents
+                    : scenario === "chat" || scenario === "swarm" ? chatEvents : [];
   const runtimeEvents = new Map();
   const baseEventsFor = (sessionId) => {
     if (sessionId === sessions[0].id) return sessionEvents;
@@ -452,9 +471,9 @@ export function mockDaemon() {
   };
   const summary = {
     id: sessions[0].id,
-    title: scenario === "markdown" ? "Markdown & tool groups" : scenario === "dogfooding" ? "Dogfooding tool groups" : scenario === "longchat" ? "Long scroll transcript" : scenario === "pause" ? "Paused long task" : scenario === "error" ? "Error card fixture" : scenario === "longprompt" ? "Long prompt fixture" : scenario === "visuals" ? "Add rate-limit middleware" : scenario === "chat" || scenario === "approval" || scenario === "swarm" ? "Harden approvals" : "fcode",
+    title: scenario === "markdown" ? "Markdown & tool groups" : scenario === "dogfooding" ? "Dogfooding tool groups" : scenario === "longchat" ? "Long scroll transcript" : scenario === "pause" ? "Paused long task" : scenario === "error" ? "Error card fixture" : scenario === "longprompt" ? "Long prompt fixture" : scenario === "visuals" ? "Add rate-limit middleware" : scenario === "visuals-clean" ? "Add Retry-After header" : scenario === "chat" || scenario === "approval" || scenario === "swarm" ? "Harden approvals" : "fcode",
     status: scenario === "approval" ? "awaiting_approval" : "idle",
-    model: "mock-provider/mock-model-fast",
+    model: isCleanVisuals ? cleanModel : "mock-provider/mock-model-fast",
     cwd: rawWorkspaceCwd,
     event_count: sessionEvents.length + 1,
     last_seq: sessionEvents.at(-1)?.seq ?? 1,
@@ -470,6 +489,23 @@ export function mockDaemon() {
     { id: "google-vertex", name: "Google Vertex AI", tier: "popular", wire: "vertex", auth_mode: "adc", base_url: "https://aiplatform.googleapis.com", api_key_env: "", local: false, supported: true, models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", output: 65536, tool_call: true, reasoning: true }, { id: "gemini-4-hydrogen" }], all_models: [] },
     { id: "amazon-bedrock", name: "Amazon Bedrock", tier: "popular", wire: "bedrock", auth_mode: "cloud_iam", base_url: "", api_key_env: "AWS_ACCESS_KEY_ID", local: false, supported: false, unsupported_reason: "Bedrock wire dialect is not implemented in native Rust; use a Bedrock-compatible OpenAI gateway", models: [] },
   ];
+  if (isCleanVisuals && !providerCatalog.some((entry) => entry.id === "demo")) {
+    providerCatalog.unshift({
+      id: "demo",
+      name: "Demo",
+      wire: "openai_chat",
+      auth_kind: "api_key",
+      env_var: "",
+      default_base_url: "http://127.0.0.1:9/v1",
+      popular: false,
+      configured: true,
+      models: ["local-model"],
+      source: "custom",
+      base_url: "http://127.0.0.1:9/v1",
+      ready: true,
+      keys: [],
+    });
+  }
   providerCatalog.forEach((entry) => {
     if (entry.supported === undefined) entry.supported = true;
     if (!entry.base_url) entry.base_url = entry.default_base_url || "";
@@ -485,7 +521,7 @@ export function mockDaemon() {
     {
       id: "builtin:swarm",
       name: "swarm",
-      version: "1.0.6",
+      version: releaseVersion,
       enabled: true,
       builtin: true,
       description: "Built-in /swarm multi-agent coordinator skill",
@@ -601,7 +637,7 @@ export function mockDaemon() {
     return branchState.get(key);
   };
   const systemInfo = {
-    version: "1.0.6",
+    version: releaseVersion,
     os: "linux",
     arch: "x86_64",
     target: "x86_64-unknown-linux-gnu",
@@ -657,7 +693,7 @@ export function mockDaemon() {
       schema_version: 1,
       kind: "key_value",
       entries: [
-        { key: "Version", value: "1.0.6" },
+        { key: "Version", value: releaseVersion },
         { key: "Branch", value: "main" },
         { key: "Owner", value: "Release crew" },
         { key: "Window", value: "17:40 UTC" },
@@ -710,12 +746,16 @@ export function mockDaemon() {
     },
     "/api/v1/providers": {
       builtin: [{ id: "vultr", ready: true, builtin: true, source: "builtin" }],
-      custom: [{ id: "mock-provider", ready: true, builtin: false, source: "custom", base_url: "http://127.0.0.1:9/v1" }],
+      custom: [
+        ...(isCleanVisuals ? [{ id: "demo", ready: true, builtin: false, source: "custom", base_url: "http://127.0.0.1:9/v1" }] : []),
+        { id: "mock-provider", ready: true, builtin: false, source: "custom", base_url: "http://127.0.0.1:9/v1" },
+      ],
       providers: providerCatalog,
     },
     "/api/v1/providers/manage": { providers: providerCatalog },
     "/api/v1/providers/catalog": { providers: providerCatalog, total: providerCatalog.length },
     "/api/v1/models": { models: [
+      ...(isCleanVisuals ? [{ route: cleanModel, capability: "chat", ready: true }] : []),
       { route: "mock-provider/mock-model-fast", capability: "chat", ready: true },
       { route: "mock-provider/mock-model-pro", capability: "chat", ready: true, context_window: 200000, vision: true, tools: true, reasoning: true },
       { route: "mock-provider/mock-model-very-long-identifier-with-context-window-plus-extra", capability: "chat", ready: true },
@@ -755,7 +795,7 @@ export function mockDaemon() {
   };
   const invoke = async (command, args = {}) => {
     if (command === "daemon_health") return "ok";
-    if (command === "workspace_info") return JSON.stringify({ cwd: rawWorkspaceCwd, branch: "main", daemon: "http://127.0.0.1:8899", version: scenario === "whatsnew" ? "1.0.7-rc.1" : "1.0.6" });
+    if (command === "workspace_info") return JSON.stringify({ cwd: rawWorkspaceCwd, branch: "main", daemon: "http://127.0.0.1:8899", version: scenario === "whatsnew" ? "1.0.7-rc.1" : releaseVersion });
     if (command === "set_workspace") return JSON.stringify({ cwd: args.path ?? cwd, branch: "main" });
     if (command === "daemon_get") {
       const path = String(args.path ?? "");

@@ -41,27 +41,18 @@ const VIEWPORTS = [
   { width: 390, height: 844 },
 ];
 const DEMO_FILES = [
-  "desktop-dark.png",
-  "desktop-light.png",
-  "desktop-swarm.png",
-  "desktop-automations.png",
-  "desktop-mcp.png",
-  "desktop-settings.png",
-  "desktop-verticals.png",
-  "desktop-notes.png",
-  "tui-welcome.png",
-  "tui-welcome.gif",
-  "tui-welcome.webm",
-  "tui-welcome.mp4",
-  "card/desktop-sessions.webp",
-  "card/desktop-notes.webp",
-  "card/desktop-mcp.webp",
-  "card/desktop-automations.webp",
-  "card/tui-welcome.webp",
-  "card/swarm-mission.webp",
-  "card/swarm-agents.webp",
-  "card/verticals-pack.webp",
-  "card/verticals-status.webp",
+  "fcode-attach.gif",
+  "fcode-desktop-diff-panel-dark.webp",
+  "fcode-desktop-mission-panel-dark.webp",
+  "fcode-desktop-notes-panel-dark.webp",
+  "fcode-desktop-session-dark.webp",
+  "fcode-desktop-session-light.webp",
+  "fcode-desktop-verticals-status-dark.webp",
+  "fcode-install-tui.gif",
+  "fcode-swarm-mcp.gif",
+  "fcode-tui-welcome.mp4",
+  "fcode-tui-welcome.webm",
+  "fcode-tui-welcome.webp",
 ];
 
 function decodeHtml(value) {
@@ -154,6 +145,16 @@ async function brokenImages(page) {
     });
     const broken = [];
     for (const image of visible) {
+      if (image.loading === "lazy" && !image.complete) {
+        image.scrollIntoView({ block: "center" });
+        await Promise.race([
+          new Promise((resolve) => {
+            image.addEventListener("load", resolve, { once: true });
+            image.addEventListener("error", resolve, { once: true });
+          }),
+          new Promise((resolve) => setTimeout(resolve, 10000)),
+        ]);
+      }
       let ok = true;
       try {
         await image.decode();
@@ -162,6 +163,7 @@ async function brokenImages(page) {
       }
       if (!ok || !image.complete || image.naturalWidth <= 0) broken.push({ src: image.src, ok: false });
     }
+    window.scrollTo(0, 0);
     return broken;
   });
 }
@@ -389,13 +391,13 @@ test("hero shows the terminal video inline and uses a still for reduced motion",
   await expect(video).toHaveAttribute("muted", "");
   await expect(video).toHaveAttribute("loop", "");
   await expect(video).toHaveAttribute("playsinline", "");
-  await expect(video).toHaveAttribute("poster", "/fcode/demo/tui-welcome.png");
+  await expect(video).toHaveAttribute("poster", "/fcode/demo/fcode-tui-welcome.webp");
   const sources = await video.locator("source").evaluateAll((els) =>
     els.map((el) => ({ src: el.getAttribute("src"), type: el.getAttribute("type") })),
   );
   expect(sources).toEqual([
-    { src: "/fcode/demo/tui-welcome.webm", type: "video/webm" },
-    { src: "/fcode/demo/tui-welcome.mp4", type: "video/mp4" },
+    { src: "/fcode/demo/fcode-tui-welcome.webm", type: "video/webm" },
+    { src: "/fcode/demo/fcode-tui-welcome.mp4", type: "video/mp4" },
   ]);
   await expect(media.locator("img.hero-video-still")).toHaveCount(0);
   await expect.poll(
@@ -507,7 +509,7 @@ test("hero media sits right of copy on desktop, below install on phones, and hon
   await expect(media.locator("video.hero-video")).toHaveCount(0);
   await expect(media.locator("[data-hero-video-toggle]")).toHaveCount(0);
   await expect(media.locator("img.hero-video-still")).toBeVisible();
-  await expect(media.locator("img.hero-video-still")).toHaveAttribute("src", "/fcode/demo/tui-welcome.png");
+  await expect(media.locator("img.hero-video-still")).toHaveAttribute("src", "/fcode/demo/fcode-tui-welcome.webp");
   expect(videoRequests, "reduced motion never loads hero video").toEqual([]);
   const motion = await page.evaluate(() => {
     const wordmark = document.querySelector(".wordmark-face");
