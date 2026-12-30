@@ -967,6 +967,180 @@ test("pending openWorkspace keeps session creation and mentions on the originati
   }
 });
 
+test("session activation commits its captured workspace environment and files", async () => {
+  const harness = createIntegratedActionsHarness();
+  harness.state.cwd = "/workspace/A";
+  harness.state.activeEnvironmentId = "local";
+  harness.state.workspaceFiles = [];
+  harness.setParseWorkspaceEnvironment((raw) => {
+    if (String(raw) === "/workspace/B") {
+      return {
+        kind: "ssh",
+        isRemote: true,
+        envId: "ssh:b",
+        name: "b",
+        posixPath: "/srv/b",
+        rawPath: "ssh:b:/srv/b",
+      };
+    }
+    return {
+      kind: "local",
+      isRemote: false,
+      envId: "local",
+      name: "",
+      posixPath: "",
+      rawPath: String(raw),
+    };
+  });
+  let releaseEnv;
+  harness.setApiPost(async (path, body) => {
+    if (path === "/api/v1/environments/active" && body?.id === "ssh:b") {
+      await new Promise((resolve) => {
+        releaseEnv = resolve;
+      });
+    }
+    if (path === "/api/v1/sessions") return { session: { id: "session-new" } };
+    if (path.endsWith("/prompt")) return { stop: "completed" };
+    return {};
+  });
+  harness.setApiGet(async (path) => {
+    if (path.startsWith("/api/v1/files?")) {
+      return {
+        files: path.includes(`cwd=${encodeURIComponent("/workspace/A")}`)
+          ? ["README.md"]
+          : ["B.md"],
+      };
+    }
+    if (path.startsWith("/api/v1/files/content?")) {
+      return {
+        content: path.includes(encodeURIComponent("/workspace/A"))
+          ? "# workspace A readme"
+          : "# workspace B readme",
+      };
+    }
+    if (path === "/api/v1/sessions/session-new") {
+      return {
+        summary: {
+          id: "session-new",
+          title: "new",
+          status: "idle",
+          cwd: "/workspace/A",
+        },
+      };
+    }
+    if (path.includes("/events")) return { events: [] };
+    return {};
+  });
+
+  const openingB = harness.workspaceActions.openWorkspace("/workspace/B");
+  for (let attempt = 0; attempt < 20 && !releaseEnv; attempt += 1) await tick();
+  assert.ok(releaseEnv, "workspace B environment sync should be pending");
+  const submitting = harness.sessionActions.sendPrompt("first prompt");
+  await tick();
+  assert.equal(
+    harness.calls.some((call) => call.path === "/api/v1/sessions"),
+    false,
+    "session creation should wait behind the pending workspace switch",
+  );
+  releaseEnv();
+  await Promise.all([openingB, submitting]);
+  await tick();
+
+  assert.equal(harness.state.session, "session-new");
+  assert.equal(harness.state.cwd, "/workspace/A");
+  assert.equal(harness.state.activeEnvironmentId, "local");
+  assert.equal(harness.state.workspaceFiles.includes("B.md"), false);
+
+  await harness.sessionActions.sendPrompt("inspect @README.md");
+  const promptCalls = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(promptCalls.length, 2);
+  assert.match(promptCalls[1].body.text, /# workspace A readme/);
+  assert.equal(promptCalls[1].body.text.includes("workspace B"), false);
+  const badRequests = [
+    ...harness.calls.filter(
+      (call) =>
+        call.path.includes(`cwd=${encodeURIComponent("/workspace/A")}`) &&
+        call.path.includes("environment_id=ssh:b"),
+    ),
+    ...harness.getPaths.filter(
+      (path) =>
+        path.includes(`cwd=${encodeURIComponent("/workspace/A")}`) &&
+        path.includes("environment_id=ssh:b"),
+    ),
+    ...harness.calls.filter(
+      (call) => call.body?.cwd === "/workspace/A" && call.body?.environment_id === "ssh:b",
+    ),
+  ];
+  assert.deepEqual(badRequests, []);
+  assert.ok(
+    harness.calls.some(
+      (call) =>
+        call.path === "/api/v1/workspaces/authorize" &&
+        call.body.cwd === "/workspace/A" &&
+        call.body.environment_id === "local",
+    ),
+    "next mention request should use the committed local environment",
+  );
+});
+
+test("session selection commits while workspace file refresh is pending", async () => {
+  const harness = createIntegratedActionsHarness();
+  harness.state.session = null;
+  harness.state.cwd = "/workspace/A";
+  harness.state.activeEnvironmentId = "local";
+  let releaseFiles;
+  let markFilesStarted;
+  const filesStarted = new Promise((resolve) => {
+    markFilesStarted = resolve;
+  });
+  harness.setApiGet(async (path) => {
+    if (path.startsWith("/api/v1/files?")) {
+      markFilesStarted();
+      await new Promise((resolve) => {
+        releaseFiles = resolve;
+      });
+      return { files: ["late-b.txt"] };
+    }
+    if (path === "/api/v1/sessions/session-B") {
+      return {
+        summary: {
+          id: "session-B",
+          title: "B",
+          status: "idle",
+          cwd: "/workspace/A",
+        },
+      };
+    }
+    if (path.includes("/events")) return { events: [] };
+    return {};
+  });
+  harness.setApiPost(async () => ({}));
+
+  const opening = harness.workspaceActions.openWorkspace("/workspace/B");
+  const started = await Promise.race([
+    filesStarted.then(() => true),
+    new Promise((resolve) => setTimeout(() => resolve(false), 200)),
+  ]);
+  assert.equal(started, true, "workspace file refresh should start after the commit");
+  assert.ok(releaseFiles, "workspace file refresh should stay pending");
+  assert.equal(harness.state.cwd, "/workspace/B");
+  assert.equal(harness.state.session, null);
+
+  const switching = harness.sessionActions.switchSession("session-B");
+  for (let attempt = 0; attempt < 20 && harness.state.session !== "session-B"; attempt += 1) {
+    await tick();
+  }
+  assert.equal(harness.state.session, "session-B");
+  for (let attempt = 0; attempt < 20 && harness.state.cwd !== "/workspace/A"; attempt += 1) {
+    await tick();
+  }
+  releaseFiles();
+  await Promise.all([opening, switching]);
+  await tick();
+  assert.equal(harness.state.session, "session-B");
+  assert.equal(harness.state.workspaceFiles.includes("late-b.txt"), false);
+});
+
 test("busy-409 retry stays bound to its originating session after a switch", async () => {
   const harness = createActionsModule();
   harness.state.session = "session-A";

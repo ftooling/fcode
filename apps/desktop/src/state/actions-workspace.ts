@@ -94,6 +94,12 @@ async function reconcileUncommittedWorkspace(
   await pending.catch(() => undefined);
 }
 
+interface WorkspaceRefreshTarget {
+  cwd: string;
+  envId: string;
+  isSsh: boolean;
+}
+
 export async function openWorkspace(path: string, options: NewDraftOptions = {}): Promise<void> {
   const source = options.selectionSource ?? (options.preserveSelectionEpoch ? "startup" : "user");
   const taskOptions: SelectionTaskOptions = {
@@ -101,18 +107,29 @@ export async function openWorkspace(path: string, options: NewDraftOptions = {})
     guard: options.guard,
   };
   const task = (context: SelectionContext) => openWorkspaceTask(path, options, context);
-  if (source === "startup") {
-    await selectionQueue.runStartup(taskOptions, task);
-    return;
+  const target = source === "startup"
+    ? await selectionQueue.runStartup(taskOptions, task)
+    : await selectionQueue.runUser(taskOptions, task);
+  if (target) void refreshWorkspaceAfterCommit(target);
+}
+
+async function refreshWorkspaceAfterCommit(target: WorkspaceRefreshTarget): Promise<void> {
+  try {
+    await refreshCatalog();
+    await loadWorkspaceFiles({ cwd: target.cwd, envId: target.envId });
+    if (!target.isSsh) {
+      await fetchWorkspaceRepos(target.cwd, { onlyIfCurrent: true, envId: target.envId });
+    }
+  } catch {
+    // Refreshes are best effort and never block selection changes.
   }
-  await selectionQueue.runUser(taskOptions, task);
 }
 
 async function openWorkspaceTask(
   path: string,
   options: NewDraftOptions,
   context: SelectionContext,
-): Promise<void> {
+): Promise<WorkspaceRefreshTarget | null> {
   const epochAtStart = state.selectionEpoch;
   const workspaceBefore = state.cwd;
   let committed = false;
@@ -124,7 +141,7 @@ async function openWorkspaceTask(
       context.cancelled() || (!committed && state.selectionEpoch !== epochAtStart),
   };
   try {
-    if (scoped.cancelled()) return;
+    if (scoped.cancelled()) return null;
     let parsed = parseWorkspaceEnvironment(path);
     const activeRemote = activeRemoteEnvironment();
     if (!parsed.isRemote && path.startsWith("/") && activeRemote) {
@@ -156,7 +173,7 @@ async function openWorkspaceTask(
       nativeWriteToken = selection.token;
       if (scoped.cancelled() || !selection.info) {
         await reconcileUncommittedWorkspace(nativeWriteToken, workspaceBefore);
-        return;
+        return null;
       }
       info = selection.info;
     }
@@ -170,7 +187,7 @@ async function openWorkspaceTask(
     });
     if (scoped.cancelled()) {
       await reconcileUncommittedWorkspace(nativeWriteToken, workspaceBefore);
-      return;
+      return null;
     }
 
     state.cwd = String(info.cwd ?? resolvedPath);
@@ -188,16 +205,15 @@ async function openWorkspaceTask(
     committed = true;
     nativeWriteToken = null;
     newDraft({ ...options, fromSelectionTask: true });
-    const committedCwd = state.cwd;
-    const committedEnv = state.activeEnvironmentId || "local";
-    await refreshCatalog();
-    await loadWorkspaceFiles({ cwd: committedCwd, envId: committedEnv });
-    if (!isSsh) {
-      await fetchWorkspaceRepos(committedCwd, { onlyIfCurrent: true, envId: committedEnv });
-    }
+    return {
+      cwd: state.cwd,
+      envId: state.activeEnvironmentId || "local",
+      isSsh,
+    };
   } catch (error) {
     await reconcileUncommittedWorkspace(nativeWriteToken, workspaceBefore);
     if (!scoped.cancelled()) hooks.toast(`workspace failed: ${String(error)}`);
+    return null;
   }
 }
 

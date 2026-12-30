@@ -704,6 +704,10 @@ async function createSessionTask(
   if (!sessionId || sessionId === "undefined") {
     throw new Error("daemon returned no session id");
   }
+  // Activating the created session also commits the workspace snapshot it was
+  // created for, so later prompts never pair the captured cwd with another
+  // workspace's environment or file cache.
+  if (workspace) applyPromptWorkspaceContext(workspace);
   const epoch = ++state.selectionEpoch;
   state.session = sessionId;
   persistActiveSession(sessionId);
@@ -918,6 +922,17 @@ function capturePromptWorkspaceContext(): PromptWorkspaceContext {
     envId: (state.activeEnvironmentId || "local").trim() || "local",
     files: [...state.workspaceFiles],
   };
+}
+
+function applyPromptWorkspaceContext(workspace: PromptWorkspaceContext): void {
+  state.cwd = workspace.cwd;
+  state.activeEnvironmentId = workspace.envId;
+  state.workspaceFiles = [...workspace.files];
+  try {
+    localStorage.setItem("fcode-environment", workspace.envId);
+  } catch {
+    // Storage can be unavailable in hardened webviews.
+  }
 }
 
 function sameAttachments(left: Attachment[], right: Attachment[]): boolean {
