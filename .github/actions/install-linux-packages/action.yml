@@ -35,17 +35,32 @@ runs:
             ;;
         esac
 
-        install_packages="$(cat <<'SCRIPT'
-        set -euo pipefail
         apt_options=(
+          -o DPkg::Lock::Timeout=60
           -o Acquire::Retries=3
           -o Acquire::http::Timeout=20
           -o Acquire::https::Timeout=20
         )
-        sudo apt-get "${apt_options[@]}" update
-        sudo apt-get "${apt_options[@]}" install -y --no-install-recommends "$@"
-        SCRIPT
-        )"
 
-        timeout 240 bash -c "$install_packages" _ "${packages[@]}" ||
-          timeout 240 bash -c "$install_packages" _ "${packages[@]}"
+        install_killed=false
+        run_apt() {
+          local status=0
+          sudo timeout --kill-after=10 100 apt-get "${apt_options[@]}" update || status=$?
+          if (( status != 0 )); then
+            return "$status"
+          fi
+          sudo timeout --kill-after=10 240 apt-get "${apt_options[@]}" install -y --no-install-recommends "$@" || status=$?
+          if (( status == 124 || status == 137 )); then
+            install_killed=true
+          fi
+          return "$status"
+        }
+
+        status=0
+        run_apt "${packages[@]}" || status=$?
+        if (( status != 0 )); then
+          if [[ "$install_killed" == true ]]; then
+            sudo dpkg --configure -a || true
+          fi
+          run_apt "${packages[@]}"
+        fi
