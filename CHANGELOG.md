@@ -16,6 +16,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 - **Plugin checks match between CLI and daemon.** Both use the same manifest validation, so a broken plugin is reported the same way everywhere (#131).
 - **Desktop tray sends notices while the window is hidden.** Finished turns and approval requests notify from the background monitor even when the window is closed to the tray (#143).
 - **Desktop installer no longer bundles the export-bindings helper.** Developer-only tooling is built as a Cargo example, so release installers contain only the desktop app (#95, #109 by @HamedBahrami).
+- **Desktop list rows stay inside their lists.** Long provider catalog notes wrap instead of overlapping neighbouring rows, and provider, model, MCP, and extension lists contain their notes at desktop widths in English and Turkish (#166).
 
 ### New Features
 
@@ -27,6 +28,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 - **Help for every command group.** Every command group answers `--help`, and a mistyped command suggests the closest match (#113).
 - **Install from npm, Homebrew, or Scoop.** The released programs are packaged for npm with platform packages, Homebrew, and Scoop, and the install docs show each option (#146, #153).
 - **Pictures and previews across the site.** Pages now have their own descriptions and preview images, the home page is shorter, and product screenshots were recaptured (#132, #135, #141, #145).
+- **Clearer docs pictures.** Desktop screenshots are recropped without clipped text, and new screenshots and diagrams illustrate the English and Turkish guide pages where pictures help (#163).
 
 ## [1.0.10] - 2026-12-28
 

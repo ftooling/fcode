@@ -7,7 +7,7 @@ distinguishes shipped behavior from boundaries that intentionally fail closed.
 |---|---|---|---|
 | Model Context Protocol | `2026-07-28` | Server over stdio and in-process `DuplexStream`; external client over stdio, Streamable HTTP, and HTTP+SSE with SSRF guard and DNS pinning; SHA-256 schema lock and deferred tool search | `crates/fcode-mcp`, `rmcp 3.14` |
 | Agent Client Protocol | ACP v1 and v2 | Shipped over stdio with cancellation and session lifecycle | `crates/fcode-acp` |
-| OpenTelemetry GenAI | `gen_ai.*` semantic conventions | Local SQLite `TelemetryStore` with `/usage`; OTLP export is opt-in and off by default; secrets and all configured provider keys are redacted | `crates/fcode-core/src/telemetry.rs` |
+| OpenTelemetry GenAI | `gen_ai.*` semantic conventions | Local SQLite `TelemetryStore` with `/usage`; OTLP push is explicit and off by default; only structured counters are stored, with no prompts, completions, or keys | `crates/fcode-memory/src/telemetry_store.rs`, `crates/fcode-daemon/src/telemetry_api.rs`, `crates/fcode-core/src/telemetry.rs` |
 | Cordis plugin DI | Capability-manifest plugin container | Shipped; plugins receive only declared, granted capabilities behind the tool/network/path gates | `crates/fcode-plugin` |
 | Hermes Harness-Bench | 7-task harness suite | `7/7 (100.0%)` in the v1.0.6 benchmark run | `crates/fcode-bench`, `benchmarks/harness-bench-v1.0.6.json` |
 | Date and time | `jiff` 1.x | Shipped for all timestamps; `chrono` is banned by `deny.toml` | workspace `Cargo.lock` |
@@ -21,7 +21,7 @@ distinguishes shipped behavior from boundaries that intentionally fail closed.
 | macOS Seatbelt | SBPL profile via `/usr/bin/sandbox-exec` | Shipped for daemon shell commands with workspace write confinement, scoped temp, device allowlists, sensitive-read denies, and optional network denial; real escape test on macOS CI | `crates/fcode-tools/src/sandbox.rs` |
 | Windows AppContainer | Per-workspace profile + security capabilities + Job Object | Shipped for daemon shell commands with workspace/temp ACLs, optional internetClient capability, and kill-on-close teardown; relies on default AppContainer restrictions for other locations and has a real escape test on Windows CI | `crates/fcode-winjob/src/appcontainer.rs` |
 | JSON-RPC | 2.0 | Shipped for ACP and MCP transports | `fcode-acp`, `rmcp` |
-| OAuth | 2.1 PKCE with same-origin `resource_metadata` | Guarded and tested for validated remote MCP metadata | `crates/fcode-mcp/src/ssrf.rs` |
+| OAuth metadata guard | Same-origin `resource_metadata` plus SSRF and DNS checks | Guarded and tested for remote MCP metadata; no production OAuth flow is wired yet | `crates/fcode-mcp/src/ssrf.rs` |
 
 ## Security posture
 
@@ -29,7 +29,9 @@ distinguishes shipped behavior from boundaries that intentionally fail closed.
   permission mode.
 - `web_fetch` and `docs_lookup` require HTTPS, reject credentials, block
   metadata/private/loopback addresses, validate DNS answers, and pin the
-  validated address for the request. Redirects are disabled.
+  validated address for the request. Redirects are followed manually for up to
+  five hops, and every hop is rechecked for HTTPS, credentials, blocked
+  hosts and addresses, DNS pinning, and loops.
 - MCP tool schemas are SHA-256 locked; rug-pull changes fail the lock check.
 - The built-in provider allowlist is a request gate, not only a UI filter.
 

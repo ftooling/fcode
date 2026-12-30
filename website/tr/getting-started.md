@@ -16,7 +16,7 @@ kadar yol gösterir.
 
 ## Kurulum
 
-**Önerilen:** tek satırlık kurulum betiği. Başka bir şey kurmanız gerekmez ve kurmadan önce SHA-256 özetlerini denetler.
+**Önerilen:** tek satırlık kurulum betiği. curl, tar, awk ve genellikle hazır bulunan bir SHA-256 aracı (`sha256sum` ya da `shasum`) gerekir; kurmadan önce SHA-256 özetlerini denetler.
 
 **Linux ve macOS**
 

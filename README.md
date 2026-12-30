@@ -23,7 +23,7 @@ fcode is an open source, local-first coding agent written in Rust. Use it in the
 
 ## Install
 
-**Recommended:** the one-line install script. It needs nothing else and checks the SHA-256 sums before installing.
+**Recommended:** the one-line install script. It needs curl, tar, awk, and a SHA-256 tool (`sha256sum` or `shasum`; usually there), and checks the SHA-256 sums before installing.
 
 **Linux and macOS**
 
