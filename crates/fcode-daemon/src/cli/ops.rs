@@ -369,25 +369,29 @@ pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
 fn local_first_ready_route(backend: &ProviderBackend) -> Option<String> {
     let ready = backend.ready_providers();
     let routes = backend.custom_routes();
+    select_first_ready_route(&ready, &routes)
+}
+
+fn select_first_ready_route(ready: &[String], routes: &[String]) -> Option<String> {
     if let Ok(catalog) = ProviderCatalog::builtin() {
         for entry in catalog.entries() {
-            let provider = entry.provider.as_str();
-            if !ready.iter().any(|id| id == provider) {
+            if !ready.iter().any(|id| id == entry.provider.as_str()) {
                 continue;
             }
-            if let Some(route) = routes.iter().find(|route| {
-                route
-                    .split_once('/')
-                    .is_some_and(|(name, _)| name == provider)
-            }) {
-                return Some(route.clone());
+            if let Some(model) = entry
+                .models
+                .iter()
+                .find(|model| model.capability == fcode_provider::ModelCapability::Chat)
+            {
+                return Some(format!("{}/{}", entry.provider.as_str(), model.model));
             }
         }
     }
-    routes.into_iter().find(|route| {
+    routes.iter().find_map(|route| {
         route
             .split_once('/')
-            .is_some_and(|(name, _)| ready.iter().any(|id| id == name))
+            .filter(|(name, _)| ready.iter().any(|id| id == name))
+            .map(|_| route.clone())
     })
 }
 
@@ -423,8 +427,34 @@ mod tests {
             )
             .expect("local provider");
         assert_eq!(
-            local_first_ready_route(&backend).as_deref(),
+            select_first_ready_route(&["lmstudio".to_string()], &backend.custom_routes())
+                .as_deref(),
             Some("lmstudio/local-model")
+        );
+    }
+
+    #[test]
+    fn keyed_builtin_provider_is_selected_without_custom_routes() {
+        let catalog = ProviderCatalog::builtin().expect("builtin catalog");
+        let expected = catalog
+            .entries()
+            .iter()
+            .find(|entry| entry.provider.as_str() == "vultr")
+            .and_then(|entry| {
+                entry
+                    .models
+                    .iter()
+                    .find(|model| model.capability == fcode_provider::ModelCapability::Chat)
+            })
+            .map(|model| format!("vultr/{}", model.model))
+            .expect("builtin vultr chat model");
+        // A built-in provider whose env key counts as configured must select
+        // its catalog chat route even when no custom route exists.
+        let backend = ProviderBackend::new(std::sync::Arc::new(OfflineTransport))
+            .with_key("VULTR_INFERENCE_API_KEY", "test-key");
+        assert_eq!(
+            local_first_ready_route(&backend).as_deref(),
+            Some(expected.as_str())
         );
     }
 
