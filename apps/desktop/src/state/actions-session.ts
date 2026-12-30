@@ -679,6 +679,11 @@ async function createSessionTask(
   workspace?: PromptWorkspaceContext,
 ): Promise<string | null> {
   if (context.cancelled()) return null;
+  // A workspace switch committed after the prompt was queued owns the active
+  // UI, daemon environment, and native workspace. Cancel stale creation so all
+  // three layers stay on the committed workspace and the prompt can be
+  // recovered there instead of pulling them back to the old one.
+  if (workspace && promptWorkspaceChanged(workspace)) return null;
   const selectionBeforeCreate = state.selectionEpoch;
   // Create the session in the workspace captured when the prompt was submitted
   // so it matches the same snapshot used for mention resolution.
@@ -704,10 +709,6 @@ async function createSessionTask(
   if (!sessionId || sessionId === "undefined") {
     throw new Error("daemon returned no session id");
   }
-  // Activating the created session also commits the workspace snapshot it was
-  // created for, so later prompts never pair the captured cwd with another
-  // workspace's environment or file cache.
-  if (workspace) applyPromptWorkspaceContext(workspace);
   const epoch = ++state.selectionEpoch;
   state.session = sessionId;
   persistActiveSession(sessionId);
@@ -924,15 +925,15 @@ function capturePromptWorkspaceContext(): PromptWorkspaceContext {
   };
 }
 
-function applyPromptWorkspaceContext(workspace: PromptWorkspaceContext): void {
-  state.cwd = workspace.cwd;
-  state.activeEnvironmentId = workspace.envId;
-  state.workspaceFiles = [...workspace.files];
-  try {
-    localStorage.setItem("fcode-environment", workspace.envId);
-  } catch {
-    // Storage can be unavailable in hardened webviews.
-  }
+function normalizePromptEnvironmentId(id: string | null | undefined): string {
+  return `${id ?? ""}`.trim() || "local";
+}
+
+function promptWorkspaceChanged(workspace: PromptWorkspaceContext): boolean {
+  return (
+    state.cwd !== workspace.cwd ||
+    normalizePromptEnvironmentId(state.activeEnvironmentId) !== workspace.envId
+  );
 }
 
 function sameAttachments(left: Attachment[], right: Attachment[]): boolean {

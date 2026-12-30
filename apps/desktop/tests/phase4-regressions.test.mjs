@@ -327,6 +327,9 @@ function createIntegratedActionsHarness() {
   const calls = [];
   const getPaths = [];
   const history = [];
+  const nativeWorkspaceCalls = [];
+  let nativeWorkspace = state.cwd;
+  let daemonActiveEnvironmentId = state.activeEnvironmentId;
   const selectionQueue = createSelectionQueue();
   globalThis.localStorage = createStorage();
   const hooks = {
@@ -361,7 +364,11 @@ function createIntegratedActionsHarness() {
       },
       apiPost: async (path, body) => {
         calls.push({ path, body });
-        return apiPostImpl(path, body);
+        const result = await apiPostImpl(path, body);
+        if (path === "/api/v1/environments/active" && typeof body?.id === "string") {
+          daemonActiveEnvironmentId = body.id;
+        }
+        return result;
       },
       apiDelete: async () => ({}),
       describeError: (error) => ({
@@ -370,7 +377,12 @@ function createIntegratedActionsHarness() {
         code: String(error?.code ?? ""),
       }),
       isTauri: () => false,
-      selectWorkspace: (path) => selectWorkspaceImpl(path),
+      selectWorkspace: async (path) => {
+        nativeWorkspaceCalls.push(path);
+        const info = await selectWorkspaceImpl(path);
+        nativeWorkspace = String(info?.cwd ?? path);
+        return info;
+      },
       openSseStream: () => () => {},
     },
     "../components/chat": { parseDiff: () => [] },
@@ -474,6 +486,9 @@ function createIntegratedActionsHarness() {
     calls,
     getPaths,
     history,
+    nativeWorkspaceCalls,
+    nativeWorkspace: () => nativeWorkspace,
+    daemonActiveEnvironmentId: () => daemonActiveEnvironmentId,
     prompt: promptEl,
     sessionActions,
     workspaceActions,
@@ -877,7 +892,7 @@ test("first prompt resolves mentions against its originating workspace after a s
   }
 });
 
-test("pending openWorkspace keeps session creation and mentions on the originating workspace", async () => {
+test("pending openWorkspace cancels stale session creation and restores prompt on the committed remote workspace", async () => {
   const harness = createIntegratedActionsHarness();
   harness.state.cwd = "/workspace/A";
   harness.state.activeEnvironmentId = "local";
@@ -940,65 +955,38 @@ test("pending openWorkspace keeps session creation and mentions on the originati
   );
   releaseEnv();
   await Promise.all([openingB, submitting]);
+  await tick();
 
-  const sessionCall = harness.calls.find((call) => call.path === "/api/v1/sessions");
-  assert.ok(sessionCall, "session creation should complete");
-  assert.equal(sessionCall.body.cwd, "/workspace/A");
-  assert.equal(sessionCall.body.environment_id, "local");
-  const promptCalls = harness.calls.filter((call) => call.path.endsWith("/prompt"));
-  assert.equal(promptCalls.length, 1);
-  assert.equal(promptCalls[0].path, "/api/v1/sessions/session-new/prompt");
-  assert.match(promptCalls[0].body.text, /# workspace A readme/);
-  assert.equal(promptCalls[0].body.text.includes("workspace B"), false);
-  const authorize = harness.calls.find(
-    (call) =>
-      call.path === "/api/v1/workspaces/authorize" &&
-      call.body.cwd === "/workspace/A" &&
-      call.body.environment_id === "local",
+  assert.equal(harness.state.session, null);
+  assert.equal(harness.state.cwd, "ssh://b/srv/b");
+  assert.equal(harness.state.activeEnvironmentId, "ssh:b");
+  assert.equal(harness.daemonActiveEnvironmentId(), "ssh:b");
+  assert.equal(
+    harness.calls.some((call) => call.path === "/api/v1/sessions"),
+    false,
+    "stale session creation must not run against the old workspace",
   );
-  assert.ok(authorize, "mention resolution should authorize the captured workspace");
-  const contentPaths = harness.getPaths.filter((path) =>
-    path.startsWith("/api/v1/files/content?"),
+  assert.equal(
+    harness.calls.some((call) => call.path.endsWith("/prompt")),
+    false,
   );
-  assert.ok(contentPaths.length >= 1);
-  for (const path of contentPaths) {
-    assert.ok(path.includes(`cwd=${encodeURIComponent("/workspace/A")}`), path);
-    assert.ok(path.includes("environment_id=local"), path);
-  }
+  assert.equal(harness.prompt.value, "inspect @README.md");
+  assert.ok(harness.toasts.includes("composer.promptRestored"));
 });
 
-test("session activation commits its captured workspace environment and files", async () => {
+test("workspace switch committed before queued creation keeps native workspace and cancels creation", async () => {
   const harness = createIntegratedActionsHarness();
   harness.state.cwd = "/workspace/A";
   harness.state.activeEnvironmentId = "local";
   harness.state.workspaceFiles = [];
-  harness.setParseWorkspaceEnvironment((raw) => {
-    if (String(raw) === "/workspace/B") {
-      return {
-        kind: "ssh",
-        isRemote: true,
-        envId: "ssh:b",
-        name: "b",
-        posixPath: "/srv/b",
-        rawPath: "ssh:b:/srv/b",
-      };
-    }
-    return {
-      kind: "local",
-      isRemote: false,
-      envId: "local",
-      name: "",
-      posixPath: "",
-      rawPath: String(raw),
-    };
+  let releaseSelectWorkspace;
+  harness.setSelectWorkspace(async (path) => {
+    await new Promise((resolve) => {
+      releaseSelectWorkspace = resolve;
+    });
+    return { cwd: path, branch: "main" };
   });
-  let releaseEnv;
-  harness.setApiPost(async (path, body) => {
-    if (path === "/api/v1/environments/active" && body?.id === "ssh:b") {
-      await new Promise((resolve) => {
-        releaseEnv = resolve;
-      });
-    }
+  harness.setApiPost(async (path) => {
     if (path === "/api/v1/sessions") return { session: { id: "session-new" } };
     if (path.endsWith("/prompt")) return { stop: "completed" };
     return {};
@@ -1018,23 +1006,15 @@ test("session activation commits its captured workspace environment and files", 
           : "# workspace B readme",
       };
     }
-    if (path === "/api/v1/sessions/session-new") {
-      return {
-        summary: {
-          id: "session-new",
-          title: "new",
-          status: "idle",
-          cwd: "/workspace/A",
-        },
-      };
-    }
     if (path.includes("/events")) return { events: [] };
     return {};
   });
 
   const openingB = harness.workspaceActions.openWorkspace("/workspace/B");
-  for (let attempt = 0; attempt < 20 && !releaseEnv; attempt += 1) await tick();
-  assert.ok(releaseEnv, "workspace B environment sync should be pending");
+  for (let attempt = 0; attempt < 20 && !releaseSelectWorkspace; attempt += 1) await tick();
+  assert.ok(releaseSelectWorkspace, "workspace B native selection should be pending");
+  assert.equal(harness.state.cwd, "/workspace/A");
+
   const submitting = harness.sessionActions.sendPrompt("first prompt");
   await tick();
   assert.equal(
@@ -1042,45 +1022,28 @@ test("session activation commits its captured workspace environment and files", 
     false,
     "session creation should wait behind the pending workspace switch",
   );
-  releaseEnv();
+  releaseSelectWorkspace();
   await Promise.all([openingB, submitting]);
   await tick();
 
-  assert.equal(harness.state.session, "session-new");
-  assert.equal(harness.state.cwd, "/workspace/A");
+  assert.equal(harness.state.session, null);
+  assert.equal(harness.state.cwd, "/workspace/B");
   assert.equal(harness.state.activeEnvironmentId, "local");
-  assert.equal(harness.state.workspaceFiles.includes("B.md"), false);
-
-  await harness.sessionActions.sendPrompt("inspect @README.md");
-  const promptCalls = harness.calls.filter((call) => call.path.endsWith("/prompt"));
-  assert.equal(promptCalls.length, 2);
-  assert.match(promptCalls[1].body.text, /# workspace A readme/);
-  assert.equal(promptCalls[1].body.text.includes("workspace B"), false);
-  const badRequests = [
-    ...harness.calls.filter(
-      (call) =>
-        call.path.includes(`cwd=${encodeURIComponent("/workspace/A")}`) &&
-        call.path.includes("environment_id=ssh:b"),
-    ),
-    ...harness.getPaths.filter(
-      (path) =>
-        path.includes(`cwd=${encodeURIComponent("/workspace/A")}`) &&
-        path.includes("environment_id=ssh:b"),
-    ),
-    ...harness.calls.filter(
-      (call) => call.body?.cwd === "/workspace/A" && call.body?.environment_id === "ssh:b",
-    ),
-  ];
-  assert.deepEqual(badRequests, []);
-  assert.ok(
-    harness.calls.some(
-      (call) =>
-        call.path === "/api/v1/workspaces/authorize" &&
-        call.body.cwd === "/workspace/A" &&
-        call.body.environment_id === "local",
-    ),
-    "next mention request should use the committed local environment",
+  assert.equal(harness.state.workspaceFiles.includes("README.md"), false);
+  assert.deepEqual(harness.nativeWorkspaceCalls, ["/workspace/B"]);
+  assert.equal(harness.nativeWorkspace(), "/workspace/B");
+  assert.equal(harness.daemonActiveEnvironmentId(), "local");
+  assert.equal(
+    harness.calls.some((call) => call.path === "/api/v1/sessions"),
+    false,
+    "stale session creation must not run against the old workspace",
   );
+  assert.equal(
+    harness.calls.some((call) => call.path.endsWith("/prompt")),
+    false,
+  );
+  assert.equal(harness.prompt.value, "first prompt");
+  assert.ok(harness.toasts.includes("composer.promptRestored"));
 });
 
 test("session selection commits while workspace file refresh is pending", async () => {
