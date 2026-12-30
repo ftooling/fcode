@@ -121,6 +121,20 @@ fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Whole-file read bytes whose hash is published only after `post_tool`
+/// middleware lets the read result through to the model.
+enum PendingReadHash {
+    Local {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
+    Remote {
+        root: String,
+        path: String,
+        remote_bytes: Vec<u8>,
+    },
+}
+
 /// Session-scoped SHA-256 cache of file bytes last observed by `read_file` or
 /// produced by a successful mutation in the same session.
 ///
@@ -471,8 +485,7 @@ impl WorkspaceDispatcher {
         arguments: &Value,
         env_id: &str,
         cwd: &Path,
-        session_id: SessionId,
-    ) -> Result<String, CoreError> {
+    ) -> Result<(String, Option<PendingReadHash>), CoreError> {
         #[derive(Deserialize)]
         struct Args {
             path: String,
@@ -502,16 +515,12 @@ impl WorkspaceDispatcher {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let (output, truncated) = bounded_with_status(rendered);
-                if !truncated {
-                    self.record_remote_read_local_hash(
-                        policy,
-                        session_id,
-                        &root,
-                        &path,
-                        remote_output.as_bytes(),
-                    );
-                }
-                return Ok(output);
+                let pending = (!truncated).then(|| PendingReadHash::Remote {
+                    root: root.clone(),
+                    path: path.clone(),
+                    remote_bytes: remote_output.into_bytes(),
+                });
+                return Ok((output, pending));
             }
             let start = args.start_line.unwrap_or(1).max(1).min(total.max(1));
             let end = args.end_line.unwrap_or(total).max(start).min(total.max(1));
@@ -521,16 +530,14 @@ impl WorkspaceDispatcher {
                     out.push(format!("{line}#{}|{}", line_hash(text), text));
                 }
             }
-            return Ok(bounded(out.join("\n")));
+            return Ok((bounded(out.join("\n")), None));
         }
         let path = Self::authorize(policy, &args.path, Access::Read, "read_file")?;
         let (file, bytes) = read_anchored_with_bytes(&path).map_err(tools_error)?;
         if args.start_line.is_none() && args.end_line.is_none() {
             let (output, truncated) = bounded_with_status(file.render());
-            if !truncated {
-                self.file_hashes.record(session_id, &path, &bytes);
-            }
-            return Ok(output);
+            let pending = (!truncated).then_some(PendingReadHash::Local { path, bytes });
+            return Ok((output, pending));
         }
         let total = u32::try_from(file.len()).unwrap_or(u32::MAX);
         let start = args.start_line.unwrap_or(1).max(1).min(total.max(1));
@@ -541,7 +548,23 @@ impl WorkspaceDispatcher {
                 out.push(format!("{anchor}|{text}"));
             }
         }
-        Ok(bounded(out.join("\n")))
+        Ok((bounded(out.join("\n")), None))
+    }
+
+    /// Publish a deferred whole-file read hash after `post_tool` allows it.
+    fn commit_read_hash(&self, policy: &Policy, session_id: SessionId, pending: PendingReadHash) {
+        match pending {
+            PendingReadHash::Local { path, bytes } => {
+                self.file_hashes.record(session_id, &path, &bytes);
+            }
+            PendingReadHash::Remote {
+                root,
+                path,
+                remote_bytes,
+            } => {
+                self.record_remote_read_local_hash(policy, session_id, &root, &path, &remote_bytes);
+            }
+        }
     }
 
     /// Record a whole-file hash for a remote read only when the exact same
@@ -1639,16 +1662,19 @@ impl ToolDispatcher for WorkspaceDispatcher {
         };
         let approved = invocation.approved_by_user && mode == Some(PermissionMode::Ask);
         let mode_label = mode.map(|mode| mode.as_str());
+        let mut pending_read_hash: Option<PendingReadHash> = None;
         let result = match invocation.tool.as_str() {
             "read_file" => {
-                self.read_file(
-                    &policy,
-                    &invocation.arguments,
-                    &env_id,
-                    &effective_cwd,
-                    invocation.session_id,
-                )
-                .await
+                match self
+                    .read_file(&policy, &invocation.arguments, &env_id, &effective_cwd)
+                    .await
+                {
+                    Ok((output, pending)) => {
+                        pending_read_hash = pending;
+                        Ok(output)
+                    }
+                    Err(error) => Err(error),
+                }
             }
             "search" => {
                 self.search(&policy, &invocation.arguments, &env_id, &effective_cwd)
@@ -1782,6 +1808,11 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     post_note = Some(format!("[plugin:{plugin}] {note}"));
                 }
             }
+        }
+        if let Some(pending) = pending_read_hash
+            && result.is_ok()
+        {
+            self.commit_read_hash(&policy, invocation.session_id, pending);
         }
         let notes: Vec<String> = [plugin_note, post_note].into_iter().flatten().collect();
         match (result, notes.is_empty()) {
@@ -2810,7 +2841,7 @@ fn write_file_recovery(path: &Path, normal: &str) -> String {
         Err(error) => format!(
             "read_file cannot read it ({error}); delete it with delete_file, then call write_file to recreate it"
         ),
-        Ok((anchored, _)) if anchored.render().len() > MAX_TOOL_OUTPUT => format!(
+        Ok((anchored, _)) if anchored.rendered_len_exceeds(MAX_TOOL_OUTPUT) => format!(
             "full read_file would truncate {}; use ranged read_file with edit_file, or delete_file followed by write_file to recreate it",
             path.display()
         ),
@@ -4781,6 +4812,138 @@ mod stale_write_tests {
             "truncated read must advise edit_file or delete_file: {error}"
         );
         assert_eq!(std::fs::read_to_string(&large_path).expect("read"), large);
+    }
+
+    #[tokio::test]
+    async fn denied_post_tool_read_does_not_publish_hash_or_authorize_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file.txt");
+        std::fs::write(&path, "original\n").expect("seed");
+
+        let manifest = fcode_plugin::parse_manifest(
+            r#"
+name = "deny-read"
+version = "0.1.0"
+description = "Deny read_file results after execution"
+capabilities = ["middleware.tool"]
+
+[[middlewares]]
+hook = "post_tool"
+tool_pattern = "read_file"
+action = "deny"
+message = "blocked by policy"
+"#,
+        )
+        .expect("manifest");
+        let mut runtime = CordisRuntime::new();
+        runtime.register(manifest, dir.path().to_path_buf(), "test", true);
+        runtime.start_all().expect("start");
+        let plugins = Arc::new(RwLock::new(runtime));
+        let dispatcher = WorkspaceDispatcher::new().with_plugins(plugins);
+        let session = SessionId::new();
+
+        let error = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect_err("post_tool deny must block read result");
+        assert!(
+            error.to_string().contains("blocked by plugin `deny-read`"),
+            "{error}"
+        );
+        assert!(
+            !dispatcher.file_hashes().contains(session, &path),
+            "denied read must not publish a whole-file hash"
+        );
+
+        let error = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "overwrite\n"}),
+        )
+        .await
+        .expect_err("denied read must not authorize write_file");
+        assert!(error.to_string().contains("has not read it yet"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "original\n");
+
+        // A denied reread must preserve the prior baseline so write_file still
+        // detects the on-disk change instead of accepting a blind overwrite.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let path2 = dir2.path().join("file.txt");
+        std::fs::write(&path2, "alpha\n").expect("seed");
+        let dispatcher2 = WorkspaceDispatcher::new();
+        let session2 = SessionId::new();
+        call_tool(
+            &dispatcher2,
+            session2,
+            dir2.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect("initial read");
+        let baseline = dispatcher2.file_hashes().get(session2, &path2);
+        assert_eq!(baseline, Some(sha256(b"alpha\n")));
+
+        let manifest2 = fcode_plugin::parse_manifest(
+            r#"
+name = "deny-read"
+version = "0.1.0"
+description = "Deny read_file results after execution"
+capabilities = ["middleware.tool"]
+
+[[middlewares]]
+hook = "post_tool"
+tool_pattern = "read_file"
+action = "deny"
+message = "blocked by policy"
+"#,
+        )
+        .expect("manifest");
+        let mut runtime2 = CordisRuntime::new();
+        runtime2.register(manifest2, dir2.path().to_path_buf(), "test", true);
+        runtime2.start_all().expect("start");
+        let dispatcher2 = WorkspaceDispatcher::new()
+            .with_file_hashes(dispatcher2.file_hashes())
+            .with_plugins(Arc::new(RwLock::new(runtime2)));
+
+        std::fs::write(&path2, "CHANGED\n").expect("external change");
+        let error = call_tool(
+            &dispatcher2,
+            session2,
+            dir2.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect_err("denied reread");
+        assert!(
+            error.to_string().contains("blocked by plugin `deny-read`"),
+            "{error}"
+        );
+        assert_eq!(
+            dispatcher2.file_hashes().get(session2, &path2),
+            baseline,
+            "denied reread must not replace the prior baseline"
+        );
+
+        let error = call_tool(
+            &dispatcher2,
+            session2,
+            dir2.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "overwrite\n"}),
+        )
+        .await
+        .expect_err("stale baseline must still block overwrite");
+        assert!(error.to_string().contains("changed on disk"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path2).expect("read"), "CHANGED\n");
     }
 
     #[tokio::test]

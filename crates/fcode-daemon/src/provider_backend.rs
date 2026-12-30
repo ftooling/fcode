@@ -1484,7 +1484,7 @@ fn tool_definitions() -> Vec<ToolDefinition> {
                             "properties": {
                                 "op": {"type": "string", "enum": ["replace", "delete", "insert_after"]},
                                 "line": {"type": "integer", "minimum": 1},
-                                "hash": {"type": "string", "pattern": "^[0-9a-f]{4}$"},
+                                "hash": {"type": "string", "pattern": format!("^[0-9a-f]{{{}}}$", fcode_tools::HASH_CHARS)},
                                 "text": {"type": "string"}
                             },
                             "required": ["op", "line", "hash"],
@@ -2024,6 +2024,29 @@ mod tests {
             "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16}
         })
+    }
+
+    #[test]
+    fn edit_file_schema_hash_pattern_matches_hash_chars() {
+        let defs = tool_definitions();
+        let edit = defs
+            .iter()
+            .find(|tool| tool.function.name == "edit_file")
+            .expect("edit_file tool definition");
+        let pattern = edit.function.parameters["properties"]["edits"]["items"]["properties"]["hash"]["pattern"]
+            .as_str()
+            .expect("hash pattern string");
+        let expected = format!("^[0-9a-f]{{{}}}$", fcode_tools::HASH_CHARS);
+        assert_eq!(pattern, expected);
+        let prefix = "^[0-9a-f]{";
+        let suffix = "}$";
+        let n: usize = pattern
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(suffix))
+            .expect("pattern shape")
+            .parse()
+            .expect("numeric width");
+        assert_eq!(n, fcode_tools::HASH_CHARS);
     }
 
     #[tokio::test]

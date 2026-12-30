@@ -183,6 +183,28 @@ impl AnchoredFile {
             .join("\n")
     }
 
+    /// Whether `render()` would exceed `limit` bytes, without building it.
+    ///
+    /// Counts the exact `LINE#HASH|text` formatting (`{:>4}` padded line
+    /// number, `#`, `HASH_CHARS`, `|`, text) plus `"\n"` separators and stops
+    /// as soon as the running byte length exceeds `limit`.
+    #[must_use]
+    pub fn rendered_len_exceeds(&self, limit: usize) -> bool {
+        let mut total = 0_usize;
+        for (index, text) in self.lines.iter().enumerate() {
+            let digits = (index + 1).to_string().len().max(4);
+            let prefix = digits + 1 + HASH_CHARS + 1;
+            total = total
+                .saturating_add(usize::from(index > 0))
+                .saturating_add(prefix)
+                .saturating_add(text.len());
+            if total > limit {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Reconstruct the original text.
     #[must_use]
     pub fn content(&self) -> String {
@@ -438,6 +460,35 @@ mod tests {
         );
         assert!("0#abcd".parse::<HashAnchor>().is_err());
         assert!("1#zzzz".parse::<HashAnchor>().is_err());
+    }
+
+    #[test]
+    fn rendered_len_exceeds_matches_render_length_boundary() {
+        let empty = AnchoredFile::from_bytes("empty.txt", b"").expect("empty");
+        assert_eq!(empty.render().len(), 0);
+        assert!(!empty.rendered_len_exceeds(0));
+        assert!(!empty.rendered_len_exceeds(1));
+
+        // Includes 9999 -> 10000 transition so padding and separator widths match.
+        let body = (1..=10_050)
+            .map(|line| format!("line {line} some unicode \u{00e9}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let large = AnchoredFile::from_bytes("large.txt", body.as_bytes()).expect("large");
+        let exact = large.render().len();
+        assert!(large.rendered_len_exceeds(exact - 1));
+        assert!(!large.rendered_len_exceeds(exact));
+        assert!(!large.rendered_len_exceeds(exact + 1));
+        assert!(large.rendered_len_exceeds(0));
+
+        // Single- and two-line files exercise the separator and padding widths.
+        for bytes in [b"alpha\n".as_slice(), b"alpha\nbeta\n".as_slice()] {
+            let file = AnchoredFile::from_bytes("small.txt", bytes).expect("small");
+            let exact = file.render().len();
+            assert!(file.rendered_len_exceeds(exact - 1));
+            assert!(!file.rendered_len_exceeds(exact));
+            assert!(!file.rendered_len_exceeds(exact + 1));
+        }
     }
 
     #[test]
