@@ -261,3 +261,20 @@ test("native restore-state locale filter accepts en, tr, and fa", () => {
   const libRs = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
   assert.match(libRs, /matches!\(\*value,\s*"en"\s*\|\s*"tr"\s*\|\s*"fa"\)/);
 });
+
+test("tray keys have full parity across en, tr, and fa with matching indicators and placeholders", () => {
+  const trayKeys = enKeys.filter((key) => key.startsWith("tray."));
+  assert.ok(trayKeys.length >= 20, `expected at least 20 tray keys, got ${trayKeys.length}`);
+  for (const key of trayKeys) {
+    assert.ok(key in tr, `missing tr tray key: ${key}`);
+    assert.ok(key in fa, `missing fa tray key: ${key}`);
+    assert.deepEqual(placeholders(en[key]), placeholders(tr[key]), `tr placeholder mismatch for ${key}`);
+    assert.deepEqual(placeholders(en[key]), placeholders(fa[key]), `fa placeholder mismatch for ${key}`);
+    assert.ok(!/[\u064A\u0643]/.test(fa[key]), `fa.${key} should use Persian U+06CC/U+06A9 instead of Arabic U+064A/U+0643`);
+  }
+  for (const key of ["tray.status.running", "tray.status.awaitingApproval", "tray.status.idle"]) {
+    const indicator = en[key].slice(0, 1);
+    assert.ok(tr[key].startsWith(indicator), `tr.${key} must keep indicator`);
+    assert.ok(fa[key].startsWith(indicator), `fa.${key} must keep indicator`);
+  }
+});
