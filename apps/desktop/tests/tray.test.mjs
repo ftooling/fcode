@@ -629,7 +629,7 @@ test("a newer explicit selection discards a kept tray request", async () => {
   failSwitch = false;
   assert.equal(await coordinator.drain(), false);
   assert.deepEqual(switches, ["ses-a"]);
-  assert.deepEqual(acks, []);
+  assert.deepEqual(acks, ["ses-a"]);
   assert.equal(coordinator.hasPending(), false);
 
   // The same happens when the user creates a new draft.
@@ -641,8 +641,146 @@ test("a newer explicit selection discards a kept tray request", async () => {
   failSwitch = false;
   assert.equal(await coordinator.drain(), false);
   assert.deepEqual(switches, ["ses-a", "ses-c"]);
-  assert.deepEqual(acks, []);
+  assert.deepEqual(acks, ["ses-a", "ses-c"]);
   assert.equal(coordinator.hasPending(), false);
+});
+
+test("permanent session errors clear the tray request and surface the failure", async () => {
+  const tray = loadTsModule("src/lib/tray-session.ts");
+  assert.equal(tray.isPermanentSessionError({ status: 404 }), true);
+  assert.equal(tray.isPermanentSessionError({ status: 404, retryable: true }), false);
+  assert.equal(tray.isPermanentSessionError({ status: 503 }), false);
+  assert.equal(tray.isPermanentSessionError({ status: 408 }), false);
+  assert.equal(tray.isPermanentSessionError({ status: 429 }), false);
+  assert.equal(tray.isPermanentSessionError(new Error("daemon HTTP 404: missing")), true);
+  assert.equal(tray.isPermanentSessionError(new Error("daemon offline")), false);
+  assert.equal(
+    tray.isPermanentSessionError(Object.assign(new Error("session missing"), {
+      code: "SessionNotFound",
+      details: "daemon HTTP 404: missing",
+    })),
+    true,
+  );
+
+  const { createTraySessionCoordinator: create } = tray;
+  let online = true;
+  let current = null;
+  let epoch = 0;
+  let status = 404;
+  const switches = [];
+  const acks = [];
+  const reported = [];
+  const coordinator = create({
+    isDaemonOnline: () => online,
+    isWorkspaceRestored: () => true,
+    currentSession: () => current,
+    selectionEpoch: () => epoch,
+    switchSession: async (id) => {
+      switches.push(id);
+      epoch += 1;
+      if (status === 404) {
+        throw Object.assign(new Error("session not found"), { status: 404 });
+      }
+      if (status === 503) {
+        throw Object.assign(new Error("daemon unavailable"), { status: 503 });
+      }
+      current = id;
+    },
+    ack: async (id) => {
+      acks.push(id);
+    },
+    reportError: (error) => {
+      reported.push(String(error));
+    },
+  });
+
+  await coordinator.request("ses-deleted");
+  assert.equal(coordinator.hasPending(), false);
+  assert.deepEqual(switches, ["ses-deleted"]);
+  assert.deepEqual(acks, ["ses-deleted"]);
+  assert.equal(reported.length, 1);
+  assert.match(reported[0], /session not found/);
+  assert.equal(await coordinator.drain(), false);
+  assert.deepEqual(switches, ["ses-deleted"]);
+  assert.equal(reported.length, 1);
+
+  // Transient failures stay queued and retry on the next drain.
+  status = 503;
+  await coordinator.request("ses-kept");
+  assert.equal(coordinator.hasPending(), true);
+  assert.deepEqual(switches, ["ses-deleted", "ses-kept"]);
+  assert.deepEqual(acks, ["ses-deleted"]);
+  assert.equal(reported.length, 1);
+  status = 0;
+  assert.equal(await coordinator.drain(), true);
+  assert.equal(current, "ses-kept");
+  assert.deepEqual(switches, ["ses-deleted", "ses-kept", "ses-kept"]);
+  assert.deepEqual(acks, ["ses-deleted", "ses-kept"]);
+  assert.equal(coordinator.hasPending(), false);
+});
+
+test("a newer queued tray request acknowledges the id it replaces", async () => {
+  const { createTraySessionCoordinator: create } = loadTsModule("src/lib/tray-session.ts");
+  let online = false;
+  const acks = [];
+  const coordinator = create({
+    isDaemonOnline: () => online,
+    isWorkspaceRestored: () => true,
+    currentSession: () => null,
+    selectionEpoch: () => 0,
+    switchSession: async () => {
+      throw new Error("must not switch while offline");
+    },
+    ack: async (id) => {
+      acks.push(id);
+    },
+  });
+
+  await coordinator.request("ses-first");
+  await coordinator.request("ses-second");
+  await Promise.resolve();
+  assert.deepEqual(acks, ["ses-first"]);
+  assert.equal(coordinator.hasPending(), true);
+});
+
+test("a newer tray request is not stranded when the superseded attempt fails", async () => {
+  const { createTraySessionCoordinator: create } = loadTsModule("src/lib/tray-session.ts");
+  let online = true;
+  let current = "ses-old";
+  let epoch = 0;
+  let failFirst = null;
+  const switches = [];
+  const acks = [];
+  const coordinator = create({
+    isDaemonOnline: () => online,
+    isWorkspaceRestored: () => true,
+    currentSession: () => current,
+    selectionEpoch: () => epoch,
+    switchSession: (id) => {
+      switches.push(id);
+      if (id === "ses-a") {
+        return new Promise((_, reject) => {
+          failFirst = reject;
+        });
+      }
+      epoch += 1;
+      current = id;
+      return Promise.resolve();
+    },
+    ack: async (id) => {
+      acks.push(id);
+    },
+  });
+
+  const first = coordinator.request("ses-a");
+  await Promise.resolve();
+  const second = coordinator.request("ses-b");
+  failFirst(new Error("daemon offline"));
+  await Promise.all([first, second]);
+  assert.deepEqual(switches, ["ses-a", "ses-b"]);
+  assert.equal(current, "ses-b");
+  assert.equal(coordinator.hasPending(), false);
+  assert.deepEqual(acks, ["ses-a", "ses-b"]);
 });
 
 test("tray requests wait for startup workspace restoration on the immediate path", async () => {
@@ -696,6 +834,117 @@ test("startup gates tray coordinator until workspace restoration completes", () 
   assert.ok(openWorkspaceAt >= 0);
   assert.ok(restoredAt > openWorkspaceAt);
   assert.ok(drainAt > restoredAt);
+});
+
+test("startup restoration retries after daemon return and opens a queued tray session", async () => {
+  const { createTraySessionCoordinator: create } = loadTsModule("src/lib/tray-session.ts");
+  const { createStartupRestoreGate } = loadTsModule("src/lib/startup-restore.ts");
+  let daemonUp = false;
+  let online = false;
+  let current = null;
+  let epoch = 0;
+  const switches = [];
+  const acks = [];
+  const offline = [];
+  const failures = [];
+  let coordinator;
+  const gate = createStartupRestoreGate({
+    checkDaemon: async () => {
+      if (!daemonUp) throw new Error("daemon offline");
+    },
+    restore: async () => {
+      online = true;
+    },
+    onOffline: (_error, final) => {
+      offline.push(final);
+      online = false;
+    },
+    onFailure: (error) => {
+      failures.push(String(error));
+    },
+    onReady: async () => {
+      await coordinator.drain();
+    },
+  });
+  coordinator = create({
+    isDaemonOnline: () => online,
+    isWorkspaceRestored: () => gate.isRestored(),
+    currentSession: () => current,
+    selectionEpoch: () => epoch,
+    switchSession: async (id) => {
+      switches.push(id);
+      epoch += 1;
+      current = id;
+    },
+    ack: async (id) => {
+      acks.push(id);
+    },
+  });
+
+  await coordinator.request("ses-picked");
+  assert.equal(await gate.run(), false);
+  assert.equal(gate.isRestored(), false);
+  assert.equal(coordinator.hasPending(), true);
+  assert.deepEqual(switches, []);
+  assert.deepEqual(acks, []);
+  assert.deepEqual(offline, [false]);
+
+  daemonUp = true;
+  assert.equal(await gate.run(), true);
+  assert.equal(gate.isRestored(), true);
+  assert.deepEqual(switches, ["ses-picked"]);
+  assert.deepEqual(acks, ["ses-picked"]);
+  assert.deepEqual(failures, []);
+  assert.equal(coordinator.hasPending(), false);
+});
+
+test("startup restoration releases tray picks after a final failure", async () => {
+  const { createStartupRestoreGate } = loadTsModule("src/lib/startup-restore.ts");
+  let daemonUp = false;
+  let restoreFails = true;
+  const offline = [];
+  const failures = [];
+  const ready = [];
+  const gate = createStartupRestoreGate({
+    checkDaemon: async () => {
+      if (!daemonUp) throw new Error("daemon offline");
+    },
+    restore: async () => {
+      if (restoreFails) throw new Error("workspace unavailable");
+    },
+    onOffline: (_error, final) => {
+      offline.push(final);
+    },
+    onFailure: (error) => {
+      failures.push(String(error));
+    },
+    onReady: () => {
+      ready.push(true);
+    },
+  });
+
+  assert.equal(await gate.run(), false);
+  assert.equal(gate.isRestored(), false);
+  assert.deepEqual(offline, [false]);
+
+  daemonUp = true;
+  assert.equal(await gate.run(), true);
+  assert.equal(gate.isRestored(), true);
+  assert.deepEqual(failures, ["Error: workspace unavailable"]);
+  assert.deepEqual(ready, []);
+
+  // The tray unblocked, and a later recovery still finishes restoration.
+  restoreFails = false;
+  assert.equal(await gate.run(), true);
+  assert.deepEqual(failures, ["Error: workspace unavailable"]);
+  assert.deepEqual(ready, [true]);
+});
+
+test("desktop boot retries startup restoration on reconnect and ends the block", () => {
+  assert.ok(mainTs.includes("createStartupRestoreGate"));
+  assert.match(mainTs, /onDaemonConnectionChanged:[\s\S]*?void startupGate\.run\(\)/);
+  assert.match(mainTs, /if \(final\) workspaceRestored = true;/);
+  assert.match(mainTs, /onFailure:[\s\S]*?workspaceRestored = true;/);
 });
 
 test("deciding an approval disables every sibling control before the POST and restores on failure", () => {

@@ -11,6 +11,7 @@ import {
   apiGet,
   apiPost,
   daemonHealth,
+  describeError,
   fetchWorkspaceInfo,
   getRestoreState,
   getWindowContext,
@@ -59,6 +60,7 @@ import { initTerminal, toggleTerminal } from "./components/terminal";
 import { getLocale, setLocale, t } from "./i18n";
 import { displayWorkspacePath, sessionDisplayTitle, workspaceName } from "./lib/format";
 import { runSessionPollTick } from "./lib/tray-activity";
+import { createStartupRestoreGate } from "./lib/startup-restore";
 import { createTraySessionCoordinator } from "./lib/tray-session";
 import {
   POPOVER_BODY_STYLE,
@@ -368,6 +370,9 @@ async function boot(): Promise<void> {
     ack: async (sessionId) => {
       await commands.trayAckPendingSession(sessionId);
     },
+    reportError: (error) => {
+      toast(describeError(error).message);
+    },
   });
   void listen<string>("tray-open-session", (event) => {
     const sessionId = String(event.payload ?? "").trim();
@@ -470,6 +475,111 @@ async function boot(): Promise<void> {
   (window as unknown as { __fcodeShowShellView?: (v: ShellView) => void }).__fcodeShowShellView = showShellView;
   (window as unknown as { __fcodeRenderShellView?: () => void }).__fcodeRenderShellView = () => renderShellView((state.activeView as ShellView) || "chat");
 
+  const startupGate = createStartupRestoreGate({
+    checkDaemon: async () => {
+      await daemonHealth();
+    },
+    restore: async () => {
+      state.daemonOnline = true;
+      await syncSettingsFromDaemon();
+      await refreshCatalog();
+      await refreshSchedules();
+      await refreshMcp();
+      await loadExtensions();
+      await loadWorkspaceFiles();
+      syncWindowTitle();
+      if (state.cwd) await fetchWorkspaceRepos(state.cwd);
+      await fetchEnvironments();
+      await syncEnvironmentForWorkspace(state.cwd);
+      void fetchUpdateStatus(false);
+      const scenario = new URLSearchParams(location.search).get("scenario");
+      const onboardingDone = localStorage.getItem("fcode-onboarding-done") === "1";
+      if (scenario === "onboarding" || (!state.onboardingCompleted && !onboardingDone && !scenario)) {
+        renderOnboardingModal({
+          onThemeChange: (id) => {
+            state.theme = id;
+            applyTheme();
+          },
+          onOpenImporter: () => openImporterModal((msg) => toast(msg)),
+          onConnectProvider: () => {
+            void loadProviderCatalog().then(() => openWizardDialog());
+          },
+          onComplete: () => {
+            renderChat();
+          },
+        });
+      }
+      if (windowRoute.cwd && String(windowRoute.cwd) !== state.cwd) {
+        await openWorkspace(String(windowRoute.cwd));
+      }
+      workspaceRestored = true;
+    },
+    onReady: async () => {
+      let storedActiveSession = "";
+      try {
+        storedActiveSession = localStorage.getItem("fcode-active-session") ?? "";
+      } catch {
+        storedActiveSession = "";
+      }
+      await pendingTraySession;
+      await traySessions.drain();
+      const epochBeforeStartupSelection = state.selectionEpoch;
+      const startupCandidates = [
+        windowRoute.session_id,
+        new URLSearchParams(location.search).get("session"),
+        restoreState.active_session_id,
+        storedActiveSession,
+      ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "");
+      if (!traySessions.hasRequest() && state.selectionEpoch === epochBeforeStartupSelection) {
+        const linked = startupCandidates.find((candidate) =>
+          state.sessions.some((row) => row.id === candidate),
+        );
+        if (linked && linked !== state.session) {
+          await switchSession(linked);
+        } else if (!linked) {
+          newDraft();
+        }
+      }
+      // Initial main-view render.
+      renderShellView("chat");
+      await loadMemory();
+      renderSidePanel();
+      renderInspectorView(startSwarm);
+      const acknowledged = () => {
+        void acknowledgeUpdateLaunch();
+      };
+      if (whatsNewQuery === "force") {
+        openWhatsNew({
+          version: state.version,
+          remoteNotes: state.updateStatus?.notes ?? undefined,
+          onDismiss: acknowledged,
+        });
+      } else if (whatsNewQuery) {
+        maybeOpenWhatsNewAfterUpgrade(whatsNewQuery, acknowledged);
+      } else if (justUpdatedFrom) {
+        maybeOpenWhatsNewAfterUpgrade(justUpdatedFrom, acknowledged);
+      }
+    },
+    onOffline: (error, final) => {
+      if (final) workspaceRestored = true;
+      state.daemonOnline = false;
+      $("#daemon-dot").classList.remove("ready");
+      $("#environment").textContent = t("sidebar.daemonOffline");
+      renderChat();
+      renderSidePanel();
+      toast(`daemon offline: ${String(error)}`);
+    },
+    onFailure: (error) => {
+      workspaceRestored = true;
+      state.daemonOnline = false;
+      $("#daemon-dot").classList.remove("ready");
+      $("#environment").textContent = t("sidebar.daemonOffline");
+      renderChat();
+      renderSidePanel();
+      toast(`workspace restore failed: ${String(error)}`);
+    },
+  });
+
   registerActionHooks({
     renderChat,
     renderSidePanel,
@@ -493,7 +603,10 @@ async function boot(): Promise<void> {
     showShellView,
     onDaemonConnectionChanged: (online) => {
       invalidateActiveRepoConfirmations();
-      if (online) void traySessions.drain();
+      if (online) {
+        void startupGate.run();
+        void traySessions.drain();
+      }
     },
   });
   setStreamingRenderCallback(renderChat);
@@ -663,93 +776,7 @@ async function boot(): Promise<void> {
     }
   }, 1200);
 
-  try {
-    await daemonHealth();
-    state.daemonOnline = true;
-    await syncSettingsFromDaemon();
-    await refreshCatalog();
-    await refreshSchedules();
-    await refreshMcp();
-    await loadExtensions();
-    await loadWorkspaceFiles();
-    syncWindowTitle();
-    if (state.cwd) await fetchWorkspaceRepos(state.cwd);
-    await fetchEnvironments();
-    await syncEnvironmentForWorkspace(state.cwd);
-    void fetchUpdateStatus(false);
-    const scenario = new URLSearchParams(location.search).get("scenario");
-    const onboardingDone = localStorage.getItem("fcode-onboarding-done") === "1";
-    if (scenario === "onboarding" || (!state.onboardingCompleted && !onboardingDone && !scenario)) {
-      renderOnboardingModal({
-        onThemeChange: (id) => {
-          state.theme = id;
-          applyTheme();
-        },
-        onOpenImporter: () => openImporterModal((msg) => toast(msg)),
-        onConnectProvider: () => {
-          void loadProviderCatalog().then(() => openWizardDialog());
-        },
-        onComplete: () => {
-          renderChat();
-        },
-      });
-    }
-    if (windowRoute.cwd && String(windowRoute.cwd) !== state.cwd) {
-      await openWorkspace(String(windowRoute.cwd));
-    }
-    workspaceRestored = true;
-    let storedActiveSession = "";
-    try {
-      storedActiveSession = localStorage.getItem("fcode-active-session") ?? "";
-    } catch {
-      storedActiveSession = "";
-    }
-    await pendingTraySession;
-    await traySessions.drain();
-    const epochBeforeStartupSelection = state.selectionEpoch;
-    const startupCandidates = [
-      windowRoute.session_id,
-      new URLSearchParams(location.search).get("session"),
-      restoreState.active_session_id,
-      storedActiveSession,
-    ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "");
-    if (!traySessions.hasRequest() && state.selectionEpoch === epochBeforeStartupSelection) {
-      const linked = startupCandidates.find((candidate) =>
-        state.sessions.some((row) => row.id === candidate),
-      );
-      if (linked && linked !== state.session) {
-        await switchSession(linked);
-      } else if (!linked) {
-        newDraft();
-      }
-    }
-    // Initial main-view render.
-    renderShellView("chat");
-    await loadMemory();
-    renderSidePanel();
-    renderInspectorView(startSwarm);
-    const acknowledged = () => {
-      void acknowledgeUpdateLaunch();
-    };
-    if (whatsNewQuery === "force") {
-      openWhatsNew({
-        version: state.version,
-        remoteNotes: state.updateStatus?.notes ?? undefined,
-        onDismiss: acknowledged,
-      });
-    } else if (whatsNewQuery) {
-      maybeOpenWhatsNewAfterUpgrade(whatsNewQuery, acknowledged);
-    } else if (justUpdatedFrom) {
-      maybeOpenWhatsNewAfterUpgrade(justUpdatedFrom, acknowledged);
-    }
-  } catch (error) {
-    state.daemonOnline = false;
-    $("#daemon-dot").classList.remove("ready");
-    $("#environment").textContent = t("sidebar.daemonOffline");
-    renderChat();
-    renderSidePanel();
-    toast(`daemon offline: ${String(error)}`);
-  }
+  void startupGate.run();
 }
 
 if (new URLSearchParams(location.search).get("popover") === "1") {
