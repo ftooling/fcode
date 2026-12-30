@@ -35,9 +35,15 @@ Ham kanıt, her örnek dahil: `benchmarks/results.json` ve `benchmarks/harness-b
 `opencode`, `claude`, `codex`, `gemini` ve `aider` mevcut oldukları yerlerde aynı işte çalıştırıcıya kuruldu. Sıcak başlatma Ubuntu'da hyperfine (3 ısınma / 10 çalıştırma) ve Windows'ta .NET `Stopwatch` kullanır; soğuk başlatma ısınma olmadan 5 çalıştırma kullanır.
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/benchmarks-chart-dark-tr.svg" width="720" height="380" alt="Ubuntu üzerinde --version tepe RSS grafiği, v1.0.6 (MiB): fcode 4.1, claude 40.8, codex 49.7, aider 75.8, opencode 89.1 ve gemini 213.6; fcode kırmızıyla vurgulanmıştır." loading="lazy" decoding="async" />
-  <img class="light-only" src="/diagrams/benchmarks-chart-light-tr.svg" width="720" height="380" alt="Açık temada Ubuntu üzerinde --version tepe RSS grafiği, v1.0.6 (MiB): fcode 4.1, claude 40.8, codex 49.7, aider 75.8, opencode 89.1 ve gemini 213.6; fcode kırmızıyla vurgulanmıştır." loading="lazy" decoding="async" />
-  <figcaption>Ubuntu'da sıcak bir --version çalıştırmasının tepe RSS değeri, v1.0.6 CI (düşük olan daha iyi).</figcaption>
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/benchmarks-chart-dark-tr-phone.svg" width="360" height="456" />
+    <img src="/diagrams/benchmarks-chart-dark-tr.svg" width="720" height="380" alt="Ubuntu üzerinde --version tepe RSS grafiği, v1.0.6 (MiB): fcode 4.1, claude 40.8, codex 49.7, aider 75.8, opencode 89.1 ve gemini 213.6; fcode kırmızıyla vurgulanmıştır." loading="lazy" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/benchmarks-chart-light-tr-phone.svg" width="360" height="456" />
+    <img src="/diagrams/benchmarks-chart-light-tr.svg" width="720" height="380" alt="Açık temada Ubuntu üzerinde --version tepe RSS grafiği, v1.0.6 (MiB): fcode 4.1, claude 40.8, codex 49.7, aider 75.8, opencode 89.1 ve gemini 213.6; fcode kırmızıyla vurgulanmıştır." loading="lazy" decoding="async" />
+  </picture>
+  <figcaption>Ubuntu'da on sıcak --version çalıştırmasının medyan tepe RSS değeri, v1.0.6 CI (düşük olan daha iyi).</figcaption>
 </figure>
 
 | Araç | Ubuntu `--version` sıcak | Windows `--version` sıcak | Ubuntu tepe RSS | Soğuk `--version` (Ubuntu) | İkili dosya (Ubuntu / Windows) |

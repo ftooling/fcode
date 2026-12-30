@@ -12,8 +12,14 @@ Her çalışanın journal'a kaydedilmiş kendi oturumu vardır, her araç çağr
 ## Yaşam döngüsü
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/swarm-lifecycle-dark-tr.svg" width="720" height="446" alt="Swarm koşusu yaşam döngüsü diyagramı: RunStarted, PlanProposed, CriticReviewed, görev başına çalışanlar ve RunCompleted; veto veya geçersiz JSON koşuyu sıfır çalışanla başarısız yapar ve bildirilen yollar her çalışandan önce kilitlenir." loading="lazy" decoding="async" />
-  <img class="light-only" src="/diagrams/swarm-lifecycle-light-tr.svg" width="720" height="446" alt="Açık temada swarm koşusu yaşam döngüsü diyagramı: RunStarted, PlanProposed, CriticReviewed, görev başına çalışanlar ve RunCompleted; veto veya geçersiz JSON koşuyu sıfır çalışanla başarısız yapar ve bildirilen yollar her çalışandan önce kilitlenir." loading="lazy" decoding="async" />
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/swarm-lifecycle-dark-tr-phone.svg" width="360" height="791" />
+    <img src="/diagrams/swarm-lifecycle-dark-tr.svg" width="720" height="446" alt="Swarm koşusu yaşam döngüsü diyagramı: RunStarted, PlanProposed, CriticReviewed, görev başına çalışanlar ve RunCompleted; veto veya geçersiz JSON koşuyu sıfır çalışanla başarısız yapar ve bildirilen yollar her çalışandan önce kilitlenir." loading="lazy" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/swarm-lifecycle-light-tr-phone.svg" width="360" height="791" />
+    <img src="/diagrams/swarm-lifecycle-light-tr.svg" width="720" height="446" alt="Açık temada swarm koşusu yaşam döngüsü diyagramı: RunStarted, PlanProposed, CriticReviewed, görev başına çalışanlar ve RunCompleted; veto veya geçersiz JSON koşuyu sıfır çalışanla başarısız yapar ve bildirilen yollar her çalışandan önce kilitlenir." loading="lazy" decoding="async" />
+  </picture>
   <figcaption>Eleştirmen onayı çalışanları kapılar. Her çalışanın journal'a kayıtlı bir oturumu, etkinse bir worktree'si ve yol kilitleri vardır.</figcaption>
 </figure>
 

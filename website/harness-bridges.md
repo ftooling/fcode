@@ -88,8 +88,14 @@ fcode mcp install --manifest ./agy-bridge.json
 ## Delegation contract
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/bridge-delegation-dark.svg" width="720" height="330" alt="Flow diagram: fcode sends a bounded task through a harness bridge over stdio MCP, the bridge delegates it to an external coding harness, results return, and mutating actions wait for approval in the fcode journal." loading="lazy" decoding="async" />
-  <img class="light-only" src="/diagrams/bridge-delegation-light.svg" width="720" height="330" alt="Light-theme flow diagram: fcode sends a bounded task through a harness bridge over stdio MCP, the bridge delegates it to an external coding harness, results return, and mutating actions wait for approval in the fcode journal." loading="lazy" decoding="async" />
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/bridge-delegation-dark-phone.svg" width="360" height="640" />
+    <img src="/diagrams/bridge-delegation-dark.svg" width="720" height="330" alt="Flow diagram: fcode sends a bounded task through a harness bridge over stdio MCP, the bridge delegates it to an external coding harness, results return, and mutating actions wait for approval in the fcode journal." loading="lazy" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/bridge-delegation-light-phone.svg" width="360" height="640" />
+    <img src="/diagrams/bridge-delegation-light.svg" width="720" height="330" alt="Light-theme flow diagram: fcode sends a bounded task through a harness bridge over stdio MCP, the bridge delegates it to an external coding harness, results return, and mutating actions wait for approval in the fcode journal." loading="lazy" decoding="async" />
+  </picture>
   <figcaption>fcode keeps the journal and approval boundary; the bridge only forwards the task and progress.</figcaption>
 </figure>
 

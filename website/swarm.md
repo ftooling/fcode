@@ -17,8 +17,14 @@ replayable by the TUI and the desktop.
 ## Lifecycle
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/swarm-lifecycle-dark.svg" width="720" height="446" alt="Swarm run lifecycle diagram: RunStarted, PlanProposed, CriticReviewed, Workers per task and RunCompleted; a veto or invalid JSON fails the run with zero workers, and declared paths lock before each worker runs." loading="lazy" decoding="async" />
-  <img class="light-only" src="/diagrams/swarm-lifecycle-light.svg" width="720" height="446" alt="Light-theme swarm run lifecycle diagram: RunStarted, PlanProposed, CriticReviewed, Workers per task and RunCompleted; a veto or invalid JSON fails the run with zero workers, and declared paths lock before each worker runs." loading="lazy" decoding="async" />
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/swarm-lifecycle-dark-phone.svg" width="360" height="706" />
+    <img src="/diagrams/swarm-lifecycle-dark.svg" width="720" height="446" alt="Swarm run lifecycle diagram: RunStarted, PlanProposed, CriticReviewed, Workers per task and RunCompleted; a veto or invalid JSON fails the run with zero workers, and declared paths lock before each worker runs." loading="lazy" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/swarm-lifecycle-light-phone.svg" width="360" height="706" />
+    <img src="/diagrams/swarm-lifecycle-light.svg" width="720" height="446" alt="Light-theme swarm run lifecycle diagram: RunStarted, PlanProposed, CriticReviewed, Workers per task and RunCompleted; a veto or invalid JSON fails the run with zero workers, and declared paths lock before each worker runs." loading="lazy" decoding="async" />
+  </picture>
   <figcaption>Critic approval gates the workers. Each worker gets a journaled session, a worktree when enabled, and path locks.</figcaption>
 </figure>
 

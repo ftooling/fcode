@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Furkan Köykıran -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 706" width="360" height="706" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Swarm run lifecycle</title>
+  <desc id="diagram-desc">Five-stage vertical flow: RunStarted, PlanProposed, CriticReviewed, Workers per task, and RunCompleted. A veto or invalid plan ends in RunFailed with zero workers; a provider failure emits RouteChanged and reruns the fallback critic. Declared paths lock first and a conflict fails the challenger.</desc>
+  <style>
+    .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 18px; font-weight: 700; fill: #F4F5F7; }
+    .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 650; fill: #F4F5F7; }
+    .small { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13.5px; fill: #A3B0BE; }
+    .note { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; fill: #F4F5F7; }
+    .faint { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; fill: #7C8A99; }
+    .mono { font-family: ui-monospace, "IBM Plex Mono", Menlo, Consolas, monospace; font-size: 13px; fill: #A3B0BE; }
+    .accent { fill: #FF6B70; }
+  </style>
+  <defs>
+    <marker id="arrow-s" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#A3B0BE"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="358" height="704" rx="14" fill="#090D12" stroke="#1E2935"/>
+  <text class="title" x="18" y="32">Swarm run lifecycle</text>
+  <text class="small" x="18" y="54">Critic veto stops the run before any worker starts.</text>
+  <rect x="18" y="77" width="324" height="54" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="32" y="99">RunStarted</text>
+  <text class="small" x="32" y="119">run id, goal, cwd</text>
+  <line x1="180" y1="132" x2="180" y2="145" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="18" y="147" width="324" height="54" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="32" y="169">PlanProposed</text>
+  <text class="small" x="32" y="189">tasks + write paths</text>
+  <line x1="180" y1="202" x2="180" y2="215" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="18" y="217" width="324" height="54" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="32" y="239">CriticReviewed</text>
+  <text class="small" x="32" y="259">approve or veto</text>
+  <line x1="180" y1="272" x2="180" y2="285" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="18" y="287" width="324" height="54" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="32" y="309">Workers (per task)</text>
+  <text class="small" x="32" y="329">semaphore + worktree</text>
+  <line x1="180" y1="342" x2="180" y2="355" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="18" y="357" width="324" height="54" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="32" y="379">RunCompleted</text>
+  <text class="small" x="32" y="399">ok, summary, workers</text>
+  <rect x="18" y="429" width="324" height="112" rx="9" fill="#131B24" stroke="#1E2935"/>
+  <text class="note accent" x="32" y="455">Veto or invalid JSON -&gt; RunFailed,</text>
+  <text class="note accent" x="32" y="477">zero workers</text>
+  <text class="small" x="32" y="499">Provider failure -&gt; RouteChanged;</text>
+  <text class="small" x="32" y="521">fallback critic reruns before approval.</text>
+  <rect x="18" y="555" width="324" height="90" rx="9" fill="#131B24" stroke="#1E2935"/>
+  <text class="note" x="32" y="581">Declared paths lock before each worker runs.</text>
+  <text class="small" x="32" y="603">Tool calls and actual writes are journaled.</text>
+  <text class="small" x="32" y="625">A path conflict fails the challenger.</text>
+  <text class="faint" x="18" y="665">Malformed plan -&gt; InvalidPlan.</text>
+  <text class="faint" x="18" y="684">Every event is durable and replayable.</text>
+</svg>

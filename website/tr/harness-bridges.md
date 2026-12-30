@@ -81,8 +81,14 @@ fcode mcp install --manifest ./agy-bridge.json
 ## Delegasyon sözleşmesi
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/bridge-delegation-dark-tr.svg" width="720" height="330" alt="Akış diyagramı: fcode sınırlı bir görevi stdio MCP üzerinden düzenek köprüsüne gönderir, köprü bunu harici bir kodlama düzeneğine devreder, sonuç geri döner ve değişiklik yapan eylemler fcode journal'ında onay bekler." loading="lazy" decoding="async" />
-  <img class="light-only" src="/diagrams/bridge-delegation-light-tr.svg" width="720" height="330" alt="Açık temada akış diyagramı: fcode sınırlı bir görevi stdio MCP üzerinden düzenek köprüsüne gönderir, köprü bunu harici bir kodlama düzeneğine devreder, sonuç geri döner ve değişiklik yapan eylemler fcode journal'ında onay bekler." loading="lazy" decoding="async" />
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/bridge-delegation-dark-tr-phone.svg" width="360" height="640" />
+    <img src="/diagrams/bridge-delegation-dark-tr.svg" width="720" height="330" alt="Akış diyagramı: fcode sınırlı bir görevi stdio MCP üzerinden düzenek köprüsüne gönderir, köprü bunu harici bir kodlama düzeneğine devreder, sonuç geri döner ve değişiklik yapan eylemler fcode journal'ında onay bekler." loading="lazy" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/bridge-delegation-light-tr-phone.svg" width="360" height="640" />
+    <img src="/diagrams/bridge-delegation-light-tr.svg" width="720" height="330" alt="Açık temada akış diyagramı: fcode sınırlı bir görevi stdio MCP üzerinden düzenek köprüsüne gönderir, köprü bunu harici bir kodlama düzeneğine devreder, sonuç geri döner ve değişiklik yapan eylemler fcode journal'ında onay bekler." loading="lazy" decoding="async" />
+  </picture>
   <figcaption>Journal ve onay sınırı fcode'da kalır; köprü yalnızca görevi ve ilerlemeyi iletir.</figcaption>
 </figure>
 

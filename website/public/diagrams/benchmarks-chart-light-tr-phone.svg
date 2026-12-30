@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Furkan Köykıran -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 456" width="360" height="456" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Ubuntu'da --version tepe RSS, v1.0.6 (MiB)</title>
+  <desc id="diagram-desc">Altı aracın --version süreci tepe RSS değerleri: fcode 4.1 MiB, claude 40.8 MiB, codex 49.7 MiB, aider 75.8 MiB, opencode 89.1 MiB ve gemini 213.6 MiB. fcode kırmızı çubukla vurgulanır.</desc>
+  <style>
+    .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 18px; font-weight: 700; fill: #12151C; }
+    .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 650; fill: #12151C; }
+    .small { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13.5px; fill: #3F4A56; }
+    .note { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; fill: #12151C; }
+    .faint { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; fill: #56616D; }
+    .mono { font-family: ui-monospace, "IBM Plex Mono", Menlo, Consolas, monospace; font-size: 13px; fill: #3F4A56; }
+    .accent { fill: #C42B33; }
+  </style>
+  <rect x="1" y="1" width="358" height="454" rx="14" fill="#FFFFFF" stroke="#D5DBE2"/>
+  <text class="title" x="18" y="32">Ubuntu'da --version tepe RSS,</text>
+  <text class="title" x="18" y="55">v1.0.6 (MiB)</text>
+  <text class="small" x="18" y="76">2026-12-23 CI ölçümü; doğrusal ölçek.</text>
+  <text class="label accent" x="18" y="108">fcode</text>
+  <text class="note accent" x="342" y="108" text-anchor="end">4.1</text>
+  <rect x="18" y="116" width="7.0" height="10" rx="5" fill="#C42B33"/>
+  <text class="note" x="18" y="154">claude</text>
+  <text class="note" x="342" y="154" text-anchor="end">40.8</text>
+  <rect x="18" y="162" width="61.9" height="10" rx="5" fill="#B6C0CB"/>
+  <text class="note" x="18" y="200">codex</text>
+  <text class="note" x="342" y="200" text-anchor="end">49.7</text>
+  <rect x="18" y="208" width="75.4" height="10" rx="5" fill="#B6C0CB"/>
+  <text class="note" x="18" y="246">aider</text>
+  <text class="note" x="342" y="246" text-anchor="end">75.8</text>
+  <rect x="18" y="254" width="115.0" height="10" rx="5" fill="#B6C0CB"/>
+  <text class="note" x="18" y="292">opencode</text>
+  <text class="note" x="342" y="292" text-anchor="end">89.1</text>
+  <rect x="18" y="300" width="135.2" height="10" rx="5" fill="#B6C0CB"/>
+  <text class="note" x="18" y="338">gemini</text>
+  <text class="note" x="342" y="338" text-anchor="end">213.6</text>
+  <rect x="18" y="346" width="324.0" height="10" rx="5" fill="#B6C0CB"/>
+  <line x1="18" y1="390" x2="342" y2="390" stroke="#D5DBE2" stroke-width="1"/>
+  <text class="faint" x="18.0" y="410" text-anchor="start">0</text>
+  <text class="faint" x="93.8" y="410" text-anchor="middle">50</text>
+  <text class="faint" x="169.7" y="410" text-anchor="middle">100</text>
+  <text class="faint" x="245.5" y="410" text-anchor="middle">150</text>
+  <text class="faint" x="321.4" y="410" text-anchor="end">200 MiB</text>
+  <text class="faint" x="18" y="442">Kaynak: benchmarks/results.json (v1.0.6)</text>
+</svg>

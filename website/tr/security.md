@@ -27,8 +27,14 @@ trusted:      daemon process, journal, built-in allowlist, policy root
 Model, yolları, komutları veya modelleri serbestçe seçmek konusunda **güvenilir değildir**. Her yan etki daemon tarafındaki bir kapıdan geçer. Yol politikası, shell izin listesi ve sandbox, SSRF kontrolleri, eklenti yetenek kontrolleri ve otomasyon planlama hepsi güvenli tarafta kalıp reddeder (fail-closed): reddedilen bir çözümleme veya eksik bir yetenek, işlemi daha zayıf bir yola düşmek yerine durdurur.
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/tool-call-path-dark-tr.svg" alt="Her araç çağrısında olan beş adım diyagramı: solda beş adım: önce kayıt, onay (sorma modu), rol, mod ve eklentiler, kurallar ve sandbox, sonuç günlüğe; sağda plan ve ret, güvenli hata ve çökme sonrası notları. Model çıktısına güvenilmez; kontrol edilemeyen istek reddedilir." width="1120" height="760" loading="eager" decoding="async" />
-  <img class="light-only" src="/diagrams/tool-call-path-light-tr.svg" alt="Açık temada Her araç çağrısında olan beş adım diyagramı: solda beş adım: önce kayıt, onay (sorma modu), rol, mod ve eklentiler, kurallar ve sandbox, sonuç günlüğe; sağda plan ve ret, güvenli hata ve çökme sonrası notları. Model çıktısına güvenilmez; kontrol edilemeyen istek reddedilir." width="1120" height="760" loading="eager" decoding="async" />
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/tool-call-path-dark-tr-phone.svg" width="360" height="772" />
+    <img src="/diagrams/tool-call-path-dark-tr.svg" alt="Her araç çağrısında olan beş adım diyagramı: solda beş adım: önce kayıt, onay (sorma modu), rol, mod ve eklentiler, kurallar ve sandbox, sonuç günlüğe; sağda plan ve ret, güvenli hata ve çökme sonrası notları. Model çıktısına güvenilmez; kontrol edilemeyen istek reddedilir." width="1120" height="760" loading="eager" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/tool-call-path-light-tr-phone.svg" width="360" height="772" />
+    <img src="/diagrams/tool-call-path-light-tr.svg" alt="Açık temada Her araç çağrısında olan beş adım diyagramı: solda beş adım: önce kayıt, onay (sorma modu), rol, mod ve eklentiler, kurallar ve sandbox, sonuç günlüğe; sağda plan ve ret, güvenli hata ve çökme sonrası notları. Model çıktısına güvenilmez; kontrol edilemeyen istek reddedilir." width="1120" height="760" loading="eager" decoding="async" />
+  </picture>
   <figcaption>İstek ilk olarak günlüğe yazılır; kullanıcı retleri gönderimden önce durur, plan retlerini dağıtıcı verir, sandbox kurulamazsa komut çalışmaz (çıkış kodu 126) ve yarım kalan istekler belirsiz sayılıp yeniden çalıştırılmaz.</figcaption>
 </figure>
 

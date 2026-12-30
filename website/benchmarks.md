@@ -47,9 +47,15 @@ runner in the same job where available. Warm startup uses hyperfine on Ubuntu
 runs with no warmup.
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/benchmarks-chart-dark.svg" width="720" height="380" alt="Bar chart titled Peak RSS of --version on Ubuntu, v1.0.6 in MiB: fcode 4.1, claude 40.8, codex 49.7, aider 75.8, opencode 89.1 and gemini 213.6; fcode is highlighted in red." loading="lazy" decoding="async" />
-  <img class="light-only" src="/diagrams/benchmarks-chart-light.svg" width="720" height="380" alt="Light-theme bar chart titled Peak RSS of --version on Ubuntu, v1.0.6 in MiB: fcode 4.1, claude 40.8, codex 49.7, aider 75.8, opencode 89.1 and gemini 213.6; fcode is highlighted in red." loading="lazy" decoding="async" />
-  <figcaption>Peak RSS for a warm --version run on Ubuntu, v1.0.6 CI (lower is better).</figcaption>
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/benchmarks-chart-dark-phone.svg" width="360" height="456" />
+    <img src="/diagrams/benchmarks-chart-dark.svg" width="720" height="380" alt="Bar chart titled Peak RSS of --version on Ubuntu, v1.0.6 in MiB: fcode 4.1, claude 40.8, codex 49.7, aider 75.8, opencode 89.1 and gemini 213.6; fcode is highlighted in red." loading="lazy" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/benchmarks-chart-light-phone.svg" width="360" height="456" />
+    <img src="/diagrams/benchmarks-chart-light.svg" width="720" height="380" alt="Light-theme bar chart titled Peak RSS of --version on Ubuntu, v1.0.6 in MiB: fcode 4.1, claude 40.8, codex 49.7, aider 75.8, opencode 89.1 and gemini 213.6; fcode is highlighted in red." loading="lazy" decoding="async" />
+  </picture>
+  <figcaption>Median peak RSS over ten warm --version runs on Ubuntu, v1.0.6 CI (lower is better).</figcaption>
 </figure>
 
 | Tool | Ubuntu `--version` warm | Windows `--version` warm | Ubuntu peak RSS | Cold `--version` (Ubuntu) | Binary (Ubuntu / Windows) |

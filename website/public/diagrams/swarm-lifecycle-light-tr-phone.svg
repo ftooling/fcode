@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Furkan Köykıran -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 791" width="360" height="791" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Swarm koşusu yaşam döngüsü</title>
+  <desc id="diagram-desc">Beş aşamalı dikey akış: RunStarted, PlanProposed, CriticReviewed, her görev için Workers ve RunCompleted. Veto veya geçersiz plan RunFailed ile sıfır çalışan bırakır; sağlayıcı hatası RouteChanged ve yedek eleştirmen tetikler. Bildirilen yollar kilitlenir, çakışma meydan okuyanı başarısız kılar.</desc>
+  <style>
+    .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 18px; font-weight: 700; fill: #12151C; }
+    .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 650; fill: #12151C; }
+    .small { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13.5px; fill: #3F4A56; }
+    .note { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; fill: #12151C; }
+    .faint { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; fill: #56616D; }
+    .mono { font-family: ui-monospace, "IBM Plex Mono", Menlo, Consolas, monospace; font-size: 13px; fill: #3F4A56; }
+    .accent { fill: #C42B33; }
+  </style>
+  <defs>
+    <marker id="arrow-s" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#3F4A56"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="358" height="789" rx="14" fill="#FFFFFF" stroke="#D5DBE2"/>
+  <text class="title" x="18" y="32">Swarm koşusu yaşam döngüsü</text>
+  <text class="small" x="18" y="54">Eleştirmen vetosu, hiçbir çalışan</text>
+  <text class="small" x="18" y="73">başlamadan koşuyu durdurur.</text>
+  <rect x="18" y="96" width="324" height="54" rx="9" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="label" x="32" y="118">RunStarted</text>
+  <text class="small" x="32" y="138">koşu kimliği, hedef, cwd</text>
+  <line x1="180" y1="151" x2="180" y2="164" stroke="#3F4A56" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="18" y="166" width="324" height="54" rx="9" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="label" x="32" y="188">PlanProposed</text>
+  <text class="small" x="32" y="208">görevler + yazma yolları</text>
+  <line x1="180" y1="221" x2="180" y2="234" stroke="#3F4A56" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="18" y="236" width="324" height="54" rx="9" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="label" x="32" y="258">CriticReviewed</text>
+  <text class="small" x="32" y="278">onay veya veto</text>
+  <line x1="180" y1="291" x2="180" y2="304" stroke="#3F4A56" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="18" y="306" width="324" height="54" rx="9" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="label" x="32" y="328">Workers (per task)</text>
+  <text class="small" x="32" y="348">semafor + worktree</text>
+  <line x1="180" y1="361" x2="180" y2="374" stroke="#3F4A56" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="18" y="376" width="324" height="54" rx="9" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="label" x="32" y="398">RunCompleted</text>
+  <text class="small" x="32" y="418">ok, özet, çalışanlar</text>
+  <rect x="18" y="448" width="324" height="112" rx="9" fill="#ECEEF1" stroke="#D5DBE2"/>
+  <text class="note accent" x="32" y="474">Veto veya geçersiz JSON -&gt; RunFailed,</text>
+  <text class="note accent" x="32" y="496">sıfır çalışan</text>
+  <text class="small" x="32" y="518">Sağlayıcı hatası -&gt; RouteChanged;</text>
+  <text class="small" x="32" y="540">onaydan önce yedek eleştirmen çalışır.</text>
+  <rect x="18" y="574" width="324" height="156" rx="9" fill="#ECEEF1" stroke="#D5DBE2"/>
+  <text class="note" x="32" y="600">Bildirilen yollar her çalışandan</text>
+  <text class="note" x="32" y="622">önce kilitlenir.</text>
+  <text class="small" x="32" y="644">Araç çağrıları ve gerçek yazmalar</text>
+  <text class="small" x="32" y="666">journal'a yazılır.</text>
+  <text class="small" x="32" y="688">Yol çakışması meydan okuyanı</text>
+  <text class="small" x="32" y="710">başarısız kılar.</text>
+  <text class="faint" x="18" y="750">Bozuk plan -&gt; InvalidPlan.</text>
+  <text class="faint" x="18" y="769">Her olay kalıcıdır ve yeniden oynatılabilir.</text>
+</svg>
