@@ -227,7 +227,7 @@ test("renderAttachmentsMarkup never fabricates a thumbnail for a plain file path
 installGlobal("localStorage", createStorage());
 const store = loadTsModule("src/state/store.ts", {
   "../../package.json": JSON.parse(readSrc("package.json")),
-  "../i18n": { setLocale: () => {} },
+  "../i18n": { setLocale: () => {}, isLocale: (value) => value === "en" || value === "tr" || value === "fa" },
   "../lib/format": {
     workspaceName: (path) => String(path).split(/[\\/]/).filter(Boolean).pop() ?? "",
   },
