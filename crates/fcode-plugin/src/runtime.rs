@@ -485,30 +485,63 @@ impl CordisRuntime {
         Ok(())
     }
 
-    /// Enables a previously disabled plugin and re-runs the start sequence.
-    pub fn enable(&mut self, name: &str) -> Result<(), PluginError> {
+    /// Resolves the index and validates enabling `name` without mutating.
+    fn preflight_enable(&self, name: &str) -> Result<usize, PluginError> {
         let index = self
             .index_of(name)
             .ok_or_else(|| PluginError::NotFound(name.to_string()))?;
+        let candidate_enabled: Vec<usize> = self
+            .plugins
+            .iter()
+            .enumerate()
+            .filter(|(position, plugin)| plugin.enabled || *position == index)
+            .map(|(position, _)| position)
+            .collect();
+        self.detect_cycles(&candidate_enabled)?;
+        Ok(index)
+    }
+
+    /// Checks whether [`Self::enable`] would accept the transition without
+    /// mutating the runtime.
+    pub fn check_enable(&self, name: &str) -> Result<(), PluginError> {
+        self.preflight_enable(name).map(|_| ())
+    }
+
+    /// Enables a previously disabled plugin and re-runs the start sequence.
+    ///
+    /// A transition rejected by dependency cycle detection leaves the runtime
+    /// exactly as it was.
+    pub fn enable(&mut self, name: &str) -> Result<(), PluginError> {
+        let index = self.preflight_enable(name)?;
         self.plugins[index].enabled = true;
         self.plugins[index].lifecycle = PluginLifecycleState::Registered;
         self.start_all()
     }
 
     /// Replaces a plugin's manifest, cleanly unwinding the old effects first.
+    ///
+    /// A plugin that was off stays off; reloading never starts a disabled
+    /// plugin.
     pub fn reload(&mut self, name: &str, manifest: PluginManifest) -> Result<(), PluginError> {
         let index = self
             .index_of(name)
             .ok_or_else(|| PluginError::NotFound(name.to_string()))?;
+        let enabled = self.plugins[index].enabled;
 
         self.plugins[index].lifecycle = PluginLifecycleState::Disposing;
         self.plugins[index].effects.clear();
         self.services.withdraw_by_plugin(name);
         self.plugins[index].manifest = manifest;
-        self.plugins[index].enabled = true;
-        self.plugins[index].lifecycle = PluginLifecycleState::Registered;
-        self.reconcile();
-        self.start_all()
+        self.plugins[index].lifecycle = if enabled {
+            PluginLifecycleState::Registered
+        } else {
+            PluginLifecycleState::Disposed
+        };
+        if enabled {
+            self.reconcile();
+            self.start_all()?;
+        }
+        Ok(())
     }
 
     /// Evaluates all active `pre_tool` middlewares for a tool invocation.
@@ -1302,6 +1335,98 @@ mod tests {
             .collect();
         active_tools.sort();
         assert_eq!(active_tools, vec!["tool_a", "tool_b"]);
+    }
+
+    #[test]
+    fn rejected_enable_leaves_runtime_unchanged() {
+        let mut runtime = CordisRuntime::new();
+        runtime.register(
+            manifest("a", vec!["svc_b"], vec!["svc_a"], vec![], vec![], vec![]),
+            PathBuf::from("/plugins/a"),
+            "test",
+            false,
+        );
+        runtime.register(
+            manifest("b", vec!["svc_a"], vec!["svc_b"], vec![], vec![], vec![]),
+            PathBuf::from("/plugins/b"),
+            "test",
+            false,
+        );
+        runtime.enable("a").expect("a can wait for its dependency");
+        let before_b = runtime
+            .snapshot()
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.name == "b")
+            .expect("b registered");
+        assert!(!before_b.enabled);
+        assert!(matches!(
+            runtime.enable("b"),
+            Err(PluginError::CyclicDependency(_))
+        ));
+        let after = runtime.snapshot();
+        let b = after
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.name == "b")
+            .expect("b registered");
+        assert!(!b.enabled);
+        assert_eq!(b.lifecycle, PluginLifecycleState::Disposed);
+        assert_eq!(after.pending_count, 1);
+        assert!(
+            runtime
+                .service_registry()
+                .keys()
+                .iter()
+                .all(|key| !key.starts_with("svc_"))
+        );
+    }
+
+    #[test]
+    fn reload_preserves_disabled_and_enabled_state() {
+        let mut runtime = CordisRuntime::new();
+        runtime.register(
+            manifest("off", vec![], vec![], vec![], vec![], vec![]),
+            PathBuf::from("/plugins/off"),
+            "test",
+            false,
+        );
+        runtime.register(
+            manifest("on", vec![], vec![], vec![], vec![], vec![]),
+            PathBuf::from("/plugins/on"),
+            "test",
+            true,
+        );
+        runtime.start_all().expect("start enabled");
+
+        let mut off_manifest = manifest("off", vec![], vec![], vec![], vec![], vec![]);
+        off_manifest.version = "2.0.0".to_string();
+        runtime
+            .reload("off", off_manifest)
+            .expect("reload disabled plugin");
+        let mut on_manifest = manifest("on", vec![], vec![], vec![], vec![], vec![]);
+        on_manifest.version = "2.0.0".to_string();
+        runtime
+            .reload("on", on_manifest)
+            .expect("reload enabled plugin");
+
+        let snapshot = runtime.snapshot();
+        let off = snapshot
+            .plugins
+            .iter()
+            .find(|plugin| plugin.name == "off")
+            .expect("off");
+        assert!(!off.enabled);
+        assert_eq!(off.version, "2.0.0");
+        assert_eq!(off.lifecycle, PluginLifecycleState::Disposed);
+        let on = snapshot
+            .plugins
+            .iter()
+            .find(|plugin| plugin.name == "on")
+            .expect("on");
+        assert!(on.enabled);
+        assert_eq!(on.version, "2.0.0");
+        assert_eq!(on.lifecycle, PluginLifecycleState::Ready);
     }
 
     #[test]
