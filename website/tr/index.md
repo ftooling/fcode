@@ -14,13 +14,27 @@ Bilgisayarında yaşayan kodlama ajanı. Açık kaynak, Rust ile yazıldı. Term
 
 ## Kurulum
 
-| Sistem | Komut |
-|---|---|
-| Linux, macOS | `curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh \| bash` |
-| Windows | `irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 \| iex` |
-| macOS, Linux (Homebrew) | `brew install ftooling/tap/fcode` |
-| Windows (Scoop) | `scoop bucket add fcode https://github.com/ftooling/scoop-bucket` ardından `scoop install fcode` |
-| Linux x64/arm64, macOS x64/arm64, Windows x64 (npm) | `npm install -g @ftooling/fcode` ya da `npx @ftooling/fcode` |
+**Linux ve macOS**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
+```
+
+**Ya da paket yöneticisi**
+
+```bash
+npm install -g @ftooling/fcode      # Linux, macOS, Windows
+brew install ftooling/tap/fcode     # macOS, Linux
+scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode   # Windows
+```
+
+Kurulum yapmadan deneyin: `npx @ftooling/fcode`.
 
 ## Terminalde başla, masaüstünde bitir.
 

@@ -28,19 +28,7 @@ hardware.
 
 ## Can I install it today?
 
-Yes. Install with the command for your system:
-
-| System | Command |
-|---|---|
-| Linux, macOS | `curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh \| bash` |
-| Windows | `irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 \| iex` |
-| macOS, Linux (Homebrew) | `brew install ftooling/tap/fcode` |
-| Windows (Scoop) | `scoop bucket add fcode https://github.com/ftooling/scoop-bucket` then `scoop install fcode` |
-| Linux x64/arm64, macOS x64/arm64, Windows x64 (npm) | `npm install -g @ftooling/fcode` or `npx @ftooling/fcode` |
-
-Prebuilt binaries, `SHA256SUMS.txt`, and the Windows NSIS installer ship on the
-[latest release](https://github.com/ftooling/fcode/releases). For a source build,
-see [Getting Started](Getting-Started).
+Yes. See [Getting Started](Getting-Started) for Linux, macOS, and Windows install commands.
 
 ## Which models can it reach?
 

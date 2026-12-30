@@ -23,25 +23,27 @@ fcode is an open source, local-first coding agent written in Rust. Use it in the
 
 ## Install
 
-| System | Command |
-|---|---|
-| Linux, macOS | `curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh \| bash` |
-| Windows | `irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 \| iex` |
-| macOS, Linux (Homebrew) | `brew install ftooling/tap/fcode` |
-| Windows (Scoop) | `scoop bucket add fcode https://github.com/ftooling/scoop-bucket` then `scoop install fcode` |
-| Linux x64/arm64, macOS x64/arm64, Windows x64 (npm) | `npm install -g @ftooling/fcode` or `npx @ftooling/fcode` |
-
-**Desktop installer**
-
-Windows Desktop installer (bundling Desktop + `fcode` / `fcode-daemon` / `fcode-tui` / `fcode-mcp`) is published with `SHA256SUMS.txt` on the [latest release](https://github.com/ftooling/fcode/releases/latest).
-
-**From source**
+**Linux and macOS**
 
 ```bash
-cargo install --git https://github.com/ftooling/fcode.git fcode-cli
+curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
 ```
 
-More package channels are tracked in [#66](https://github.com/ftooling/fcode/issues/66) and [#67](https://github.com/ftooling/fcode/issues/67).
+**Windows (PowerShell)**
+
+```powershell
+irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
+```
+
+**Or use a package manager**
+
+```bash
+npm install -g @ftooling/fcode      # Linux, macOS, Windows
+brew install ftooling/tap/fcode     # macOS, Linux
+scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode   # Windows
+```
+
+Try it without installing: `npx @ftooling/fcode`.
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
