@@ -40,7 +40,7 @@ irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | 
 **Ya da paket yöneticisi**
 
 ```bash
-npm install -g @ftooling/fcode      # Linux (glibc) and macOS (x64, arm64), Windows (x64)
+npm install -g @ftooling/fcode      # Linux x64/arm64 (glibc), macOS x64/arm64, Windows x64
 brew install ftooling/tap/fcode     # macOS, Linux
 scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode   # Windows
 ```
