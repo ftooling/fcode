@@ -7,6 +7,7 @@
   "nav.settings": "Settings",
   "nav.plugins": "Plugins",
   "workspace.switcher.title": "Switch workspace",
+  "workspace.switcher.open": "Open a workspace",
   "workspace.switcher.current": "Current workspace",
   "workspace.switcher.new": "New workspace",
   "workspace.switcher.noResults": "No workspaces found",

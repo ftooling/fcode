@@ -7,6 +7,7 @@
   "nav.settings": "Ayarlar",
   "nav.plugins": "Eklentiler",
   "workspace.switcher.title": "Çalışma alanını değiştir",
+  "workspace.switcher.open": "Çalışma alanı aç",
   "workspace.switcher.current": "Mevcut çalışma alanı",
   "workspace.switcher.new": "Yeni çalışma alanı",
   "workspace.switcher.noResults": "Çalışma alanı bulunamadı",
