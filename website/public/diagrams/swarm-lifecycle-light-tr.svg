@@ -3,7 +3,7 @@
 <!-- Copyright (C) 2026 Furkan Köykıran -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 446" width="720" height="446" role="img" aria-labelledby="diagram-title diagram-desc">
   <title id="diagram-title">Swarm koşusu yaşam döngüsü</title>
-  <desc id="diagram-desc">Beş aşamalı dikey akış: RunStarted, PlanProposed, CriticReviewed, her görev için Workers ve RunCompleted. Veto veya geçersiz plan RunFailed ile sıfır çalışan bırakır; sağlayıcı hatası RouteChanged ve yedek eleştirmen tetikler. Bildirilen yollar kilitlenir, çakışma meydan okuyanı başarısız kılar.</desc>
+  <desc id="diagram-desc">Beş aşamalı dikey akış: RunStarted, PlanProposed, CriticReviewed, her görev için Workers ve RunCompleted. Veto veya geçersiz plan RunFailed ile sıfır çalışan bırakır. Eleştirmen sağlayıcı hatası, critic_fallback ayarlı değilse (varsayılan) RouteChanged yaymadan koşuyu bitirir; açık bir yedek ayarlıysa RouteChanged yayıp eleştirmeni onaydan önce yeniden çalıştırır. Bildirilen yollar kilitlenir, çakışma meydan okuyanı başarısız kılar.</desc>
   <style>
     .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 20px; font-weight: 700; fill: #12151C; }
     .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12.5px; fill: #3F4A56; }
@@ -44,9 +44,10 @@
   <text class="label" x="40" y="357">RunCompleted</text>
   <text class="small" x="40" y="375">ok, özet, çalışanlar</text>
   <rect x="300" y="190" width="396" height="88" rx="9" fill="#ECEEF1" stroke="#D5DBE2"/>
-  <text class="note" x="318" y="216" fill="#C42B33">Veto veya geçersiz JSON -&gt; RunFailed, sıfır çalışan</text>
-  <text class="small" x="318" y="240">Sağlayıcı hatası -&gt; RouteChanged;</text>
-  <text class="small" x="318" y="260">onaydan önce yedek eleştirmen çalışır.</text>
+  <text class="note" x="318" y="214" fill="#C42B33">Veto veya geçersiz JSON -&gt; RunFailed, sıfır çalışan</text>
+  <text class="small" x="318" y="235">Sağlayıcı hatası, critic_fallback=None (varsayılan):</text>
+  <text class="small" x="318" y="251">RunFailed, RouteChanged yok. Yedek varsa:</text>
+  <text class="small" x="318" y="267">RouteChanged, onaydan önce yeniden çalışır.</text>
   <rect x="300" y="290" width="396" height="104" rx="9" fill="#ECEEF1" stroke="#D5DBE2"/>
   <text class="note" x="318" y="316">Bildirilen yollar her çalışandan önce kilitlenir.</text>
   <text class="small" x="318" y="342">Araç çağrıları ve gerçek yazmalar journal'a yazılır.</text>

@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- Copyright (C) 2026 Furkan Köykıran -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 706" width="360" height="706" role="img" aria-labelledby="diagram-title diagram-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 728" width="360" height="728" role="img" aria-labelledby="diagram-title diagram-desc">
   <title id="diagram-title">Swarm run lifecycle</title>
-  <desc id="diagram-desc">Five-stage vertical flow: RunStarted, PlanProposed, CriticReviewed, Workers per task, and RunCompleted. A veto or invalid plan ends in RunFailed with zero workers; a provider failure emits RouteChanged and reruns the fallback critic. Declared paths lock first and a conflict fails the challenger.</desc>
+  <desc id="diagram-desc">Five-stage vertical flow: RunStarted, PlanProposed, CriticReviewed, Workers per task, and RunCompleted. A veto or invalid plan ends in RunFailed with zero workers. A critic provider failure ends the run with no RouteChanged when critic_fallback is unset (the default); an explicit fallback emits RouteChanged and reruns the critic before approval. Declared paths lock first and a conflict fails the challenger.</desc>
   <style>
     .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 18px; font-weight: 700; fill: #12151C; }
     .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 650; fill: #12151C; }
@@ -18,7 +18,7 @@
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#3F4A56"/>
     </marker>
   </defs>
-  <rect x="1" y="1" width="358" height="704" rx="14" fill="#FFFFFF" stroke="#D5DBE2"/>
+  <rect x="1" y="1" width="358" height="726" rx="14" fill="#FFFFFF" stroke="#D5DBE2"/>
   <text class="title" x="18" y="32">Swarm run lifecycle</text>
   <text class="small" x="18" y="54">Critic veto stops the run before any worker starts.</text>
   <rect x="18" y="77" width="324" height="54" rx="9" fill="#F4F5F7" stroke="#D5DBE2"/>
@@ -40,15 +40,17 @@
   <rect x="18" y="357" width="324" height="54" rx="9" fill="#F4F5F7" stroke="#D5DBE2"/>
   <text class="label" x="32" y="379">RunCompleted</text>
   <text class="small" x="32" y="399">ok, summary, workers</text>
-  <rect x="18" y="429" width="324" height="112" rx="9" fill="#ECEEF1" stroke="#D5DBE2"/>
-  <text class="note accent" x="32" y="455">Veto or invalid JSON -&gt; RunFailed,</text>
-  <text class="note accent" x="32" y="477">zero workers</text>
-  <text class="small" x="32" y="499">Provider failure -&gt; RouteChanged;</text>
-  <text class="small" x="32" y="521">fallback critic reruns before approval.</text>
-  <rect x="18" y="555" width="324" height="90" rx="9" fill="#ECEEF1" stroke="#D5DBE2"/>
-  <text class="note" x="32" y="581">Declared paths lock before each worker runs.</text>
-  <text class="small" x="32" y="603">Tool calls and actual writes are journaled.</text>
-  <text class="small" x="32" y="625">A path conflict fails the challenger.</text>
-  <text class="faint" x="18" y="665">Malformed plan -&gt; InvalidPlan.</text>
-  <text class="faint" x="18" y="684">Every event is durable and replayable.</text>
+  <rect x="18" y="429" width="324" height="134" rx="9" fill="#ECEEF1" stroke="#D5DBE2"/>
+  <text class="note accent" x="32" y="453">Veto or invalid JSON -&gt; RunFailed,</text>
+  <text class="note accent" x="32" y="474">zero workers</text>
+  <text class="small" x="32" y="496">Provider failure + critic_fallback=None</text>
+  <text class="small" x="32" y="514">(default): RunFailed, no RouteChanged.</text>
+  <text class="small" x="32" y="532">With fallback: RouteChanged,</text>
+  <text class="small" x="32" y="550">then rerun before approval.</text>
+  <rect x="18" y="577" width="324" height="90" rx="9" fill="#ECEEF1" stroke="#D5DBE2"/>
+  <text class="note" x="32" y="603">Declared paths lock before each worker runs.</text>
+  <text class="small" x="32" y="625">Tool calls and actual writes are journaled.</text>
+  <text class="small" x="32" y="647">A path conflict fails the challenger.</text>
+  <text class="faint" x="18" y="687">Malformed plan -&gt; InvalidPlan.</text>
+  <text class="faint" x="18" y="706">Every event is durable and replayable.</text>
 </svg>

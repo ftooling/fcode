@@ -3,7 +3,7 @@
 <!-- Copyright (C) 2026 Furkan Köykıran -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 446" width="720" height="446" role="img" aria-labelledby="diagram-title diagram-desc">
   <title id="diagram-title">Swarm run lifecycle</title>
-  <desc id="diagram-desc">Five-stage vertical flow: RunStarted, PlanProposed, CriticReviewed, Workers per task, and RunCompleted. A veto or invalid plan ends in RunFailed with zero workers; a provider failure emits RouteChanged and reruns the fallback critic. Declared paths lock first and a conflict fails the challenger.</desc>
+  <desc id="diagram-desc">Five-stage vertical flow: RunStarted, PlanProposed, CriticReviewed, Workers per task, and RunCompleted. A veto or invalid plan ends in RunFailed with zero workers. A critic provider failure ends the run with no RouteChanged when critic_fallback is unset (the default); an explicit fallback emits RouteChanged and reruns the critic before approval. Declared paths lock first and a conflict fails the challenger.</desc>
   <style>
     .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 20px; font-weight: 700; fill: #F4F5F7; }
     .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12.5px; fill: #A3B0BE; }
@@ -44,9 +44,10 @@
   <text class="label" x="40" y="357">RunCompleted</text>
   <text class="small" x="40" y="375">ok, summary, workers</text>
   <rect x="300" y="190" width="396" height="88" rx="9" fill="#131B24" stroke="#1E2935"/>
-  <text class="note" x="318" y="216" fill="#FF6B70">Veto or invalid JSON -&gt; RunFailed, zero workers</text>
-  <text class="small" x="318" y="240">Provider failure -&gt; RouteChanged;</text>
-  <text class="small" x="318" y="260">fallback critic reruns before approval.</text>
+  <text class="note" x="318" y="214" fill="#FF6B70">Veto or invalid JSON -&gt; RunFailed, zero workers</text>
+  <text class="small" x="318" y="235">Provider failure + critic_fallback=None (default):</text>
+  <text class="small" x="318" y="251">RunFailed, no RouteChanged. With a fallback,</text>
+  <text class="small" x="318" y="267">RouteChanged, then rerun before approval.</text>
   <rect x="300" y="290" width="396" height="104" rx="9" fill="#131B24" stroke="#1E2935"/>
   <text class="note" x="318" y="316">Declared paths lock before each worker runs.</text>
   <text class="small" x="318" y="342">Tool calls and actual writes are journaled.</text>

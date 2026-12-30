@@ -13,14 +13,14 @@ Her çalışanın journal'a kaydedilmiş kendi oturumu vardır, her araç çağr
 
 <figure class="shot">
   <picture class="dark-only">
-    <source media="(max-width: 640px)" srcset="/diagrams/swarm-lifecycle-dark-tr-phone.svg" width="360" height="791" />
-    <img src="/diagrams/swarm-lifecycle-dark-tr.svg" width="720" height="446" alt="Swarm koşusu yaşam döngüsü diyagramı: RunStarted, PlanProposed, CriticReviewed, görev başına çalışanlar ve RunCompleted; veto veya geçersiz JSON koşuyu sıfır çalışanla başarısız yapar ve bildirilen yollar her çalışandan önce kilitlenir." loading="lazy" decoding="async" />
+    <source media="(max-width: 640px)" srcset="/diagrams/swarm-lifecycle-dark-tr-phone.svg" width="360" height="813" />
+    <img src="/diagrams/swarm-lifecycle-dark-tr.svg" width="720" height="446" alt="Swarm koşusu yaşam döngüsü diyagramı: RunStarted, PlanProposed, CriticReviewed, görev başına çalışanlar ve RunCompleted; veto veya geçersiz JSON koşuyu sıfır çalışanla başarısız yapar, critic_fallback ayarlı değilse eleştirmen sağlayıcı hatası RouteChanged olmadan koşuyu bitirir ve açık bir yedek RouteChanged yayıp eleştirmeni yeniden çalıştırır, bildirilen yollar her çalışandan önce kilitlenir." loading="lazy" decoding="async" />
   </picture>
   <picture class="light-only">
-    <source media="(max-width: 640px)" srcset="/diagrams/swarm-lifecycle-light-tr-phone.svg" width="360" height="791" />
-    <img src="/diagrams/swarm-lifecycle-light-tr.svg" width="720" height="446" alt="Açık temada swarm koşusu yaşam döngüsü diyagramı: RunStarted, PlanProposed, CriticReviewed, görev başına çalışanlar ve RunCompleted; veto veya geçersiz JSON koşuyu sıfır çalışanla başarısız yapar ve bildirilen yollar her çalışandan önce kilitlenir." loading="lazy" decoding="async" />
+    <source media="(max-width: 640px)" srcset="/diagrams/swarm-lifecycle-light-tr-phone.svg" width="360" height="813" />
+    <img src="/diagrams/swarm-lifecycle-light-tr.svg" width="720" height="446" alt="Açık temada swarm koşusu yaşam döngüsü diyagramı: RunStarted, PlanProposed, CriticReviewed, görev başına çalışanlar ve RunCompleted; veto veya geçersiz JSON koşuyu sıfır çalışanla başarısız yapar, critic_fallback ayarlı değilse eleştirmen sağlayıcı hatası RouteChanged olmadan koşuyu bitirir ve açık bir yedek RouteChanged yayıp eleştirmeni yeniden çalıştırır, bildirilen yollar her çalışandan önce kilitlenir." loading="lazy" decoding="async" />
   </picture>
-  <figcaption>Eleştirmen onayı çalışanları kapılar. Her çalışanın journal'a kayıtlı bir oturumu, etkinse bir worktree'si ve yol kilitleri vardır.</figcaption>
+  <figcaption>Çalışanlar yalnızca eleştirmen onayından sonra başlar. Her çalışanın journal'a kayıtlı bir oturumu, etkinse bir worktree'si ve yol kilitleri vardır.</figcaption>
 </figure>
 
 Bozuk bir plan `InvalidPlan` ile başarısız olur; eleştirmen vetosu `Rejected` ile başarısız olur. Her ikisi de terminal ve görünürdür ve hiçbir çalışanı çalışır durumda bırakmaz.
@@ -65,7 +65,7 @@ Yalnızca birebir `approve` (büyük/küçük harf duyarsız) geçer. Eksik veya
 
 ### Yedek
 
-`SwarmConfig.critic_fallback` bir yedek eleştirmen rotası adlandırır. Birincil eleştirmen başarısız olduğunda orkestratör:
+`SwarmConfig.critic_fallback` isteğe bağlı bir yedek eleştirmen rotası adlandırır (varsayılan `None`). Birincil eleştirmen başarısız olduğunda ve yedek yapılandırılmadığında koşu `RouteChanged` olayı olmadan orada biter. Bir yedek yapılandırıldığında orkestratör:
 
 1. `RouteChanged { from, to, reason }` olayını yayar;
 2. eleştirmeni yedek rota üzerinde yeniden çalıştırır;
