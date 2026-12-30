@@ -9,6 +9,7 @@ on:
       - "crates/fcode-tui/**"
       - "scripts/visuals/**"
       - "assets/demo/**"
+      - ".github/actions/install-linux-packages/**"
       - ".github/workflows/visuals.yml"
   release:
     types: [published]
