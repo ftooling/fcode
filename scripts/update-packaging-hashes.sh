@@ -14,6 +14,10 @@ if [[ ! "$release_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
   echo "release date must be YYYY-MM-DD: $release_date" >&2
   exit 2
 fi
+if ! python3 -c 'import datetime, sys; datetime.date.fromisoformat(sys.argv[1])' "$release_date" 2>/dev/null; then
+  echo "release date is not a valid calendar date: $release_date" >&2
+  exit 2
+fi
 
 lookup() {
   local asset="$1"
