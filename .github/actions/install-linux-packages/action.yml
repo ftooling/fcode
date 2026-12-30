@@ -1,0 +1,51 @@
+name: Install Linux packages
+description: Install an Ubuntu package set with bounded apt network timeouts and retries.
+inputs:
+  package-set:
+    description: Package set to install (tauri, brand-assets, or visuals).
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install apt packages
+      shell: bash
+      env:
+        APT_PACKAGE_SET: ${{ inputs.package-set }}
+      run: |
+        set -euo pipefail
+        case "$APT_PACKAGE_SET" in
+          tauri)
+            packages=(
+              libwebkit2gtk-4.1-dev
+              libayatana-appindicator3-dev
+              librsvg2-dev
+              libxdo-dev
+              libssl-dev
+            )
+            ;;
+          brand-assets)
+            packages=(imagemagick librsvg2-bin)
+            ;;
+          visuals)
+            packages=(ffmpeg imagemagick)
+            ;;
+          *)
+            echo "Unknown package set: $APT_PACKAGE_SET" >&2
+            exit 2
+            ;;
+        esac
+
+        install_packages="$(cat <<'SCRIPT'
+        set -euo pipefail
+        apt_options=(
+          -o Acquire::Retries=3
+          -o Acquire::http::Timeout=20
+          -o Acquire::https::Timeout=20
+        )
+        sudo apt-get "${apt_options[@]}" update
+        sudo apt-get "${apt_options[@]}" install -y --no-install-recommends "$@"
+        SCRIPT
+        )"
+
+        timeout 240 bash -c "$install_packages" _ "${packages[@]}" ||
+          timeout 240 bash -c "$install_packages" _ "${packages[@]}"
