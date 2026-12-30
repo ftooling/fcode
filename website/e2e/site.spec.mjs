@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Furkan Köykıran
 
 // Real-browser Playwright E2E for the built VitePress documentation site.
-// Covers unified ftooling geometry, theme parity, the interactive showcase,
+// Covers unified ftooling geometry, theme parity, visual home blocks,
 // keyboard accessibility, reduced motion, search, links, images, freshness,
 // console errors, HTTP failures, third-party requests, and overflow.
 
@@ -255,7 +255,6 @@ async function expectUnifiedChrome(page, label, theme, locale = "en") {
       .find((el) => el.getBoundingClientRect().width > 0);
     const logoRect = logo?.getBoundingClientRect();
     const btn = document.querySelector(".hero .btn, .VPButton");
-    const showcase = document.querySelector("[data-showcase]");
     return {
       bodyBg: getComputedStyle(document.body).backgroundColor,
       bodyColor: getComputedStyle(document.body).color,
@@ -272,9 +271,6 @@ async function expectUnifiedChrome(page, label, theme, locale = "en") {
       cardShadow: shadow(".feature-card"),
       cardBorder: border(".feature-card"),
       verticalRadius: radius(".vertical-card"),
-      showcaseRadius: radius("[data-showcase]"),
-      showcaseBorder: showcase ? getComputedStyle(showcase).borderTopWidth : null,
-      showcaseShadow: shadow("[data-showcase]"),
       copyRadius: radius(".copy-control"),
       statusRadius: radius(".status-stamp"),
       statusBorder: border(".status-stamp"),
@@ -311,11 +307,6 @@ async function expectUnifiedChrome(page, label, theme, locale = "en") {
     expect(report.cardBorder, `${label}: card border`).toBe("1px");
   }
   if (report.verticalRadius) expect(report.verticalRadius, `${label}: vertical radius`).toBe("8px");
-  if (report.showcaseRadius) {
-    expect(report.showcaseRadius, `${label}: showcase radius`).toBe("6px");
-    expect(report.showcaseBorder, `${label}: showcase border`).toBe("1px");
-    expect(report.showcaseShadow, `${label}: showcase shadow`).toBe("none");
-  }
   if (report.statusRadius) {
     expect(report.statusRadius, `${label}: status stamp radius`).toBe("4px");
     expect(report.statusBorder, `${label}: status stamp border`).toBe("1px");
@@ -362,8 +353,9 @@ test("unified geometry, typography, links, and zero overflow across four viewpor
           return {
             body: style("body"),
             heroLead: style(".hero-lead"),
-            surfaceSummary: style(".surface-summary"),
-            ecosystemNote: style(".ecosystem-note"),
+            homeBlockBody: style(".home-block-body"),
+            homeSpeedCaption: style(".home-speed-caption"),
+            homeAddonBody: style(".home-addon-card p"),
           };
         });
         for (const [name, pair] of Object.entries(colors)) {
@@ -386,98 +378,122 @@ test("unified geometry, typography, links, and zero overflow across four viewpor
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
-test("showcase tabs support roving tabindex, keyboard navigation, copy, and replay without autoplay", async ({ page }) => {
+test("hero shows the terminal video inline and uses a still for reduced motion", async ({ page }) => {
   const tracker = trackPage(page);
-  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto(BASE, { waitUntil: "networkidle" });
-
-  const showcase = page.locator("[data-showcase]");
-  await expect(showcase).toBeVisible();
-  const tabs = showcase.locator("[role='tab']");
-  await expect(tabs).toHaveCount(4);
-  await expect(tabs.nth(0)).toContainText("fcode");
-  await expect(tabs.nth(1)).toContainText("fsecurity");
-  await expect(tabs.nth(2)).toContainText("fmath");
-  await expect(tabs.nth(3)).toContainText("freverse");
-  await expect(showcase).toHaveAttribute("data-product", "fcode");
-  const panel = showcase.locator("[role='tabpanel']");
-  await expect(panel).toHaveAttribute("id", "showcase-panel-fcode");
-  await expect(panel).toHaveAttribute("aria-labelledby", "showcase-tab-fcode");
-
-  const tabIndices = async () => tabs.evaluateAll((els) => els.map((el) => el.getAttribute("tabindex")));
-  expect(await tabIndices()).toEqual(["0", "-1", "-1", "-1"]);
-  await tabs.nth(0).focus();
-  await page.keyboard.press("ArrowRight");
-  await expect(tabs.nth(1)).toHaveAttribute("aria-selected", "true");
-  await expect(tabs.nth(1)).toHaveAttribute("tabindex", "0");
-  await expect(tabs.nth(0)).toHaveAttribute("tabindex", "-1");
-  await expect(panel).toHaveAttribute("id", "showcase-panel-fsecurity");
-  expect(await page.evaluate(() => document.activeElement?.getAttribute("data-showcase-tab"))).toBe("fsecurity");
-  await page.keyboard.press("End");
-  await expect(tabs.nth(3)).toHaveAttribute("aria-selected", "true");
-  await expect(showcase).toHaveAttribute("data-product", "freverse");
-  await expect(panel).toHaveAttribute("id", "showcase-panel-freverse");
-  await page.keyboard.press("Home");
-  await expect(tabs.nth(0)).toHaveAttribute("aria-selected", "true");
-  await expect(showcase).toHaveAttribute("data-product", "fcode");
-  await page.keyboard.press("ArrowLeft");
-  await expect(tabs.nth(3)).toHaveAttribute("aria-selected", "true");
-  expect(await tabIndices()).toEqual(["-1", "-1", "-1", "0"]);
-
-  // Copy the active command set and announce the state.
-  await tabs.nth(0).click();
-  await expect(panel).toHaveAttribute("id", "showcase-panel-fcode");
-  const copyButton = showcase.locator(".showcase-copy");
-  await copyButton.click();
-  await expect(copyButton).toContainText("Copied");
-  await expect(copyButton).toHaveClass(/is-copied/);
-  const copiedText = await page.evaluate(() => navigator.clipboard.readText());
-  expect(copiedText).toContain("fcode --version");
-  expect(copiedText).toContain("fcode doctor --redact");
-  await expect(showcase.locator("[role='status']")).toContainText("Copied");
-
-  // Step copy copies the single command.
-  const firstStepCopy = showcase.locator(".showcase-step-copy").first();
-  await firstStepCopy.click();
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("fcode --version");
-
-  // No autoplay on load: all steps stay visible without interaction.
-  await page.waitForTimeout(1100);
-  await expect(showcase.locator(".showcase-term-body")).toHaveAttribute("data-visible-steps", "3");
-
-  // Replay reveals steps one by one after explicit activation.
-  await showcase.locator(".showcase-replay").click();
-  await expect(showcase.locator(".showcase-term-body")).toHaveAttribute("data-visible-steps", "1");
-  await expect(showcase.locator(".showcase-step").first()).toBeVisible();
-  await expect.poll(async () => Number(await showcase.locator(".showcase-term-body").getAttribute("data-visible-steps")), { timeout: 4000 }).toBe(3);
-  await expect(showcase.locator(".showcase-replay")).toContainText("Replay");
-
+  const media = page.locator("[data-hero-media]");
+  await expect(media).toBeVisible();
+  const video = media.locator("video.hero-video");
+  await expect(video).toBeVisible();
+  await expect(video).toHaveAttribute("autoplay", "");
+  await expect(video).toHaveAttribute("muted", "");
+  await expect(video).toHaveAttribute("loop", "");
+  await expect(video).toHaveAttribute("playsinline", "");
+  await expect(video).toHaveAttribute("poster", "/fcode/demo/tui-welcome.png");
+  const sources = await video.locator("source").evaluateAll((els) =>
+    els.map((el) => ({ src: el.getAttribute("src"), type: el.getAttribute("type") })),
+  );
+  expect(sources).toEqual([
+    { src: "/fcode/demo/tui-welcome.webm", type: "video/webm" },
+    { src: "/fcode/demo/tui-welcome.mp4", type: "video/mp4" },
+  ]);
+  await expect(media.locator("img.hero-video-still")).toHaveCount(0);
+  await expect.poll(
+    () => page.evaluate(() => document.querySelector(".hero-video")?.readyState ?? 0),
+    { message: "hero video loads its metadata" },
+  ).toBeGreaterThanOrEqual(1);
+  const videoState = await page.evaluate(() => {
+    const node = document.querySelector(".hero-video");
+    return node ? { muted: node.muted, loop: node.loop } : null;
+  });
+  expect(videoState).toEqual({ muted: true, loop: true });
+  const toggle = media.locator("[data-hero-video-toggle]");
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-label", "Pause video");
+  await toggle.focus();
+  await page.keyboard.press("Space");
+  await expect.poll(() => page.evaluate(() => document.querySelector(".hero-video")?.paused)).toBe(true);
+  await expect(toggle).toHaveAttribute("aria-label", "Play video");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => page.evaluate(() => document.querySelector(".hero-video")?.paused)).toBe(false);
+  await expect(toggle).toHaveAttribute("aria-label", "Pause video");
+  await page.goto(`${BASE}tr/`, { waitUntil: "networkidle" });
+  const trToggle = page.locator("[data-hero-video-toggle]");
+  await expect(trToggle).toBeVisible();
+  await expect(trToggle).toHaveAttribute("aria-label", "Videoyu duraklat");
   expect(tracker.errors, "console errors").toEqual([]);
   expect(tracker.badResponses, "HTTP failures").toEqual([]);
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
-test("showcase honors prefers-reduced-motion with instant replay and no transitions", async ({ page }) => {
+test("hero copy announces the recorded command after switching install tabs", async ({ page }) => {
   const tracker = trackPage(page);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto(BASE, { waitUntil: "networkidle" });
+  const status = page.locator(".hero-release-row [role='status']");
+  await expect(status).toHaveText("");
+  await page.locator("[data-hero-copy]").click();
+  await expect(page.locator("[data-hero-copy]")).toHaveClass(/is-copied/);
+  await expect(status).toHaveText("Copied macOS / Linux");
+  await page.locator("[data-install-os='windows']").click();
+  await expect(page.locator("[data-hero-copy]")).not.toHaveClass(/is-copied/);
+  expect(await status.textContent(), "announcement keeps the copied tab").toBe("Copied macOS / Linux");
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
+});
+
+test("hero media sits right of copy on desktop, below install on phones, and honors reduced motion", async ({ page, request }) => {
+  const tracker = trackPage(page);
+  const serverHtml = await (await request.get(BASE)).text();
+  expect(serverHtml, "initial HTML shows the still before motion preference is known").toContain("hero-video-still");
+  expect(serverHtml, "initial HTML does not start the hero video").not.toMatch(/<video[^>]*class="hero-video"/);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(BASE, { waitUntil: "networkidle" });
+  const desktop = await page.evaluate(() => {
+    const copy = document.querySelector(".hero-copy").getBoundingClientRect();
+    const media = document.querySelector("[data-hero-media]").getBoundingClientRect();
+    return { copyRight: copy.right, mediaLeft: media.left };
+  });
+  expect(desktop.mediaLeft, "hero media to the right of hero copy").toBeGreaterThanOrEqual(desktop.copyRight - 1);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(BASE, { waitUntil: "networkidle" });
+  const phone = await page.evaluate(() => {
+    const media = document.querySelector("[data-hero-media]").getBoundingClientRect();
+    const install = document.querySelector("[data-hero-install]").getBoundingClientRect();
+    const copy = document.querySelector(".hero-copy").getBoundingClientRect();
+    return { mediaTop: media.top, installBottom: install.bottom, copyBottom: copy.bottom, mediaWidth: media.width };
+  });
+  expect(phone.mediaTop, "hero media below install box on phones").toBeGreaterThanOrEqual(phone.installBottom - 1);
+  expect(phone.mediaTop, "hero media below hero copy on phones").toBeGreaterThanOrEqual(phone.copyBottom - 1);
+  expect(phone.mediaWidth).toBeGreaterThan(0);
+  await expectNoOverflow(page, "hero media phone");
+
+  const videoRequests = [];
+  page.on("request", (videoRequest) => {
+    if (/\.(?:webm|mp4)(?:\?|$)/.test(videoRequest.url())) videoRequests.push(videoRequest.url());
+  });
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto(BASE, { waitUntil: "networkidle" });
-  const showcase = page.locator("[data-showcase]");
-  await expect(showcase.locator(".showcase-term-body")).toHaveAttribute("data-visible-steps", "3");
-  await showcase.locator(".showcase-replay").click();
-  await expect(showcase.locator(".showcase-term-body")).toHaveAttribute("data-visible-steps", "3");
-  await expect(showcase.locator(".showcase-step")).toHaveCount(3);
+  const media = page.locator("[data-hero-media]");
+  await expect(media.locator("video.hero-video")).toHaveCount(0);
+  await expect(media.locator("[data-hero-video-toggle]")).toHaveCount(0);
+  await expect(media.locator("img.hero-video-still")).toBeVisible();
+  await expect(media.locator("img.hero-video-still")).toHaveAttribute("src", "/fcode/demo/tui-welcome.png");
+  expect(videoRequests, "reduced motion never loads hero video").toEqual([]);
   const motion = await page.evaluate(() => {
-    const tab = document.querySelector(".showcase-tab");
     const wordmark = document.querySelector(".wordmark-face");
+    const button = document.querySelector(".hero-actions .btn");
     return {
       scroll: getComputedStyle(document.documentElement).scrollBehavior,
-      tabTransition: tab ? getComputedStyle(tab).transitionDuration : "",
       wordmarkTransition: wordmark ? getComputedStyle(wordmark).transitionDuration : "",
+      buttonTransition: button ? getComputedStyle(button).transitionDuration : "",
     };
   });
   expect(motion.scroll).toBe("auto");
-  expect(motion.tabTransition === "0s" || motion.tabTransition === "0s, 0s, 0s").toBeTruthy();
   expect(motion.wordmarkTransition === "0s" || motion.wordmarkTransition === "0s, 0s").toBeTruthy();
+  expect(motion.buttonTransition === "0s" || motion.buttonTransition === "0s, 0s, 0s, 0s").toBeTruthy();
   expect(tracker.errors, "console errors").toEqual([]);
   expect(tracker.badResponses, "HTTP failures").toEqual([]);
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
@@ -928,17 +944,15 @@ test("EN and TR locale switcher persists ftooling-locale, maps routes, and never
 
   await page.goto(`${BASE}tr/`, { waitUntil: "networkidle" });
   await expect(page.locator("html")).toHaveAttribute("lang", "tr-TR");
-  await expect(page.locator("#hero-title")).toContainText("Tek daemon.");
-  await expect(page.locator("#hero-title")).toContainText("Her yüzey.");
-  await expect(page.locator("[data-showcase] [role='tab']").nth(0)).toContainText("fcode");
-  await expect(page.locator("[data-showcase] [role='tab']").nth(3)).toContainText("freverse");
-  await expect(page.locator("[data-ecosystem] .ecosystem-label")).toHaveText("Altyapı ve uyumlu standartlar");
+  await expect(page.locator("#hero-title")).toHaveText("Bilgisayarında yaşayan kodlama ajanı.");
+  await expect(page.locator(".hero-lead")).toHaveText("Açık kaynak, Rust ile yazıldı. Terminalde ya da masaüstü uygulamasında kullan.");
+  await expect(page.locator("[data-home-block='session'] .home-block-title")).toHaveText("Terminalde başla, masaüstünde bitir.");
   await expectNoOverflow(page, "tr home desktop");
   await page.locator(".site-header .header-controls .lang-switch a[data-locale-switch='en']").click();
   await expect(page).toHaveURL(`${SITE_ORIGIN}/fcode/`);
   await expect(page.locator("html")).toHaveAttribute("lang", "en-US");
   await expect.poll(() => page.evaluate(() => localStorage.getItem("ftooling-locale"))).toBe("en");
-  await expect(page.locator("#hero-title")).toContainText("One daemon.");
+  await expect(page.locator("#hero-title")).toHaveText("The coding agent that lives on your computer.");
 
   // Explicit URLs are never redirected away by the stored locale preference.
   await page.evaluate(() => localStorage.setItem("ftooling-locale", "en"));
@@ -968,128 +982,209 @@ test("EN and TR locale switcher persists ftooling-locale, maps routes, and never
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
-test("hover surface cards preview real captures, keep video lazy, and honor reduced motion", async ({ page }) => {
+test("home visual blocks, hero copy, speed cards, and add-ons render without hover dependencies", async ({ page }) => {
   const tracker = trackPage(page);
-  const videoRequests = [];
-  page.on("request", (request) => {
-    if (/tui-welcome\.(webm|mp4)/.test(request.url())) videoRequests.push(request.url());
-  });
+  await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(BASE, { waitUntil: "networkidle" });
-  const surfaces = page.locator("[data-surfaces]");
-  await expect(surfaces).toBeVisible();
-  await expect(surfaces.locator("[data-surface-card]")).toHaveCount(4);
-  const desktop = surfaces.locator("[data-surface-card='desktop']");
-  const terminal = surfaces.locator("[data-surface-card='terminal']");
-  const swarm = surfaces.locator("[data-surface-card='swarm']");
-  const verticals = surfaces.locator("[data-surface-card='verticals']");
-  for (const card of [desktop, terminal, swarm, verticals]) {
-    await expect(card).toHaveAttribute("data-surface-active", "false");
-    await expect(card).toHaveAttribute("data-surface-frame", "0");
+  await expect(page.locator("#hero-title")).toHaveText("The coding agent that lives on your computer.");
+  await expect(page.locator(".hero-lead")).toHaveText("Open source, written in Rust. Use it in your terminal or as a desktop app.");
+  await expect(page.locator(".hero-actions .btn")).toHaveCount(2);
+  await expect(page.locator(".hero-actions .btn").nth(0)).toHaveText("Get started");
+  await expect(page.locator(".hero-actions .btn").nth(1)).toContainText("GitHub");
+  await expect(page.locator(".hero .kicker")).toHaveCount(0);
+  await expect(page.locator("[data-showcase]")).toHaveCount(0);
+
+  const blocks = page.locator("[data-home-block]");
+  await expect(blocks).toHaveCount(4);
+  const expectedTitles = {
+    session: "Start in the terminal. Finish on the desktop.",
+    edits: "It can't write over a line you just changed.",
+    sandbox: "Commands run in a sandbox.",
+    models: "Use the model you like.",
+  };
+  for (const id of ["session", "edits", "sandbox", "models"]) {
+    const block = page.locator(`[data-home-block="${id}"]`);
+    await expect(block).toBeVisible();
+    await expect(block.locator(".home-block-title")).toHaveText(expectedTitles[id]);
+    await expect(block.locator(".home-block-body")).not.toBeEmpty();
+    await expect(block.locator(".home-block-media")).toBeVisible();
+    await expect(block.locator(".text-link")).toHaveAttribute("href", /^\/fcode\/(desktop|cli-tui|security|providers)$/);
   }
-  await expect(desktop.locator(".surface-frame").first()).toHaveAttribute("width", "720");
-  await expect(desktop.locator(".surface-frame").first()).toHaveAttribute("height", "450");
-  await expect(desktop.locator(".surface-frame").first()).toHaveClass(/is-active/);
-  await expect(desktop.locator(".surface-frame").first()).not.toHaveAttribute("aria-hidden", "true");
-  await expect(desktop.locator(".surface-frame").nth(1)).toHaveAttribute("aria-hidden", "true");
-  const terminalVideo = terminal.locator("video");
-  await expect(terminalVideo).toHaveAttribute("preload", "metadata");
-  await expect(terminalVideo).toHaveAttribute("muted", "");
-  await expect(terminalVideo).toHaveAttribute("loop", "");
-  await expect(terminalVideo).toHaveAttribute("playsinline", "");
-  await expect(terminalVideo).not.toHaveAttribute("poster", /.*/);
 
-  const links = await surfaces.locator(".surface-link").evaluateAll((anchors) => anchors.map((a) => ({ href: a.getAttribute("href"), target: a.getAttribute("target") })));
-  expect(links).toEqual([
-    { href: "/fcode/desktop", target: "_self" },
-    { href: "/fcode/cli-tui", target: "_self" },
-    { href: "/fcode/swarm", target: "_self" },
-    { href: "/fcode/extensions", target: "_self" },
-  ]);
+  // Session: terminal capture and desktop capture side by side; desktop follows theme.
+  const session = page.locator("[data-home-block='session']");
+  await expect(session.locator(".home-session-pane")).toHaveCount(2);
+  await expect(session.locator(".home-session-pane img")).toHaveCount(3);
+  const sessionPanes = await session.locator(".home-session-pane").evaluateAll((panes) =>
+    panes.map((pane) => {
+      const box = pane.getBoundingClientRect();
+      return { y: box.y, width: box.width };
+    }),
+  );
+  expect(Math.abs(sessionPanes[0].y - sessionPanes[1].y), "session captures side by side").toBeLessThanOrEqual(2);
+  await setTheme(page, "dark");
+  await expect(session.locator("img.dark-only")).toBeVisible();
+  await expect(session.locator("img.light-only")).toBeHidden();
+  await setTheme(page, "light");
+  await expect(session.locator("img.dark-only")).toBeHidden();
+  await expect(session.locator("img.light-only")).toBeVisible();
+  await setTheme(page, "dark");
 
-  await desktop.hover();
-  await expect(desktop).toHaveAttribute("data-surface-active", "true");
-  await expect(desktop).toHaveAttribute("data-surface-frame", "1");
-  await expect.poll(async () => Number(await desktop.getAttribute("data-surface-frame")), { timeout: 4500 }).not.toBe(1);
-  await page.mouse.move(4, 4);
-  await expect(desktop).toHaveAttribute("data-surface-active", "false");
-  await expect(desktop).toHaveAttribute("data-surface-frame", "0");
+  // Edits: short terminal-style HTML with exact anchors, result, and /undo.
+  const editText = (await page.locator("[data-home-block='edits'] .home-edit").innerText()).replace(/\s+/g, " ");
+  expect(editText).toContain("agent saw");
+  expect(editText).toContain("12#173e4451| let retries = 3;");
+  expect(editText).toContain("file has");
+  expect(editText).toContain("12#a81c1972| let retries = 5;");
+  expect(editText).toContain("stale anchor");
+  expect(editText).toContain("/undo");
+  const editFontSize = await page
+    .locator("[data-home-block='edits'] .home-edit-row code")
+    .first()
+    .evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+  expect(editFontSize, "edit sample readable on desktop").toBeGreaterThanOrEqual(12.8);
 
-  await desktop.locator("button.surface-media").focus();
-  await expect(desktop).toHaveAttribute("data-surface-active", "true");
-  await page.evaluate(() => document.activeElement?.blur());
-  await expect(desktop).toHaveAttribute("data-surface-active", "false");
+  // Sandbox: simple SVG list with three large rows.
+  const sandboxRows = page.locator("[data-home-block='sandbox'] [data-sandbox-row]");
+  await expect(sandboxRows).toHaveCount(3);
+  const sandboxText = await sandboxRows.evaluateAll((rows) =>
+    rows.map((row) => row.innerText.replace(/\s+/g, " ").trim()),
+  );
+  expect(sandboxText).toEqual(["your project allowed", "~/.ssh blocked", "tools of the system allowed"]);
+  await expect(page.locator("[data-home-block='sandbox'] .home-sandbox-icon svg")).toHaveCount(3);
 
-  await terminal.hover();
-  await expect(terminal).toHaveAttribute("data-surface-active", "true");
-  await expect.poll(() => page.evaluate(() => document.querySelector("[data-surface-card='terminal'] video")?.paused), { timeout: 6000 }).toBe(false);
-  expect(videoRequests.length, "video bytes fetched only after hover").toBeGreaterThan(0);
-  const playing = await page.evaluate(() => {
-    const card = document.querySelector("[data-surface-card='terminal']");
-    const video = card.querySelector("video");
-    return { active: card.getAttribute("data-surface-active"), ready: video.classList.contains("is-ready") };
-  });
-  expect(playing.active).toBe("true");
-  await page.mouse.move(4, 4);
-  await expect(terminal).toHaveAttribute("data-surface-active", "false");
-  await expect.poll(() => page.evaluate(() => document.querySelector("[data-surface-card='terminal'] video")?.paused)).toBe(true);
-  expect(await page.evaluate(() => document.querySelector("[data-surface-card='terminal'] video")?.currentTime ?? 0)).toBe(0);
-  await expect(terminal.locator("video")).not.toHaveClass(/is-ready/);
-  await expect(terminal.locator(".surface-still")).not.toHaveClass(/is-hidden/);
+  // Models: text names only, no logos or images.
+  const modelNames = await page.locator("[data-home-block='models'] .home-model-name").allInnerTexts();
+  expect(modelNames).toEqual(["Ollama", "LM Studio", "llama.cpp", "vLLM", "Anthropic", "OpenAI", "Gemini"]);
+  await expect(page.locator("[data-home-block='models'] img")).toHaveCount(0);
 
-  const ecosystem = page.locator("[data-ecosystem]");
-  await expect(ecosystem).toBeVisible();
-  await expect(ecosystem.locator(".ecosystem-label")).toHaveText("Infrastructure and compatible standards");
-  await expect(ecosystem.locator(".ecosystem-micro")).toContainText("330+ model providers");
-  await expect(ecosystem.locator("[data-logo]")).toHaveCount(17);
-  await expect(ecosystem.locator("svg.logo-mark")).toHaveCount(17);
-  await expect(ecosystem.locator("img")).toHaveCount(0);
-  await expect(ecosystem.locator("a")).toHaveCount(0);
-  const ecosystemText = await ecosystem.innerText();
-  expect(ecosystemText).not.toMatch(/Trusted by|Sponsored by|Partners/i);
-  await expect(ecosystem.locator("[data-logo='rust'] .ecosystem-name")).toHaveText("Rust");
-  await expect(ecosystem.locator(".ecosystem-note").first()).toContainText("SignPath Foundation");
+  // Blocks alternate left and right on wide screens and stack on phones.
+  const order = await blocks.evaluateAll((nodes) =>
+    nodes.map((node) => {
+      const copy = node.querySelector(".home-block-copy").getBoundingClientRect();
+      const media = node.querySelector(".home-block-media").getBoundingClientRect();
+      return { copyLeft: copy.left, mediaLeft: media.left };
+    }),
+  );
+  expect(order[0].mediaLeft).toBeGreaterThan(order[0].copyLeft);
+  expect(order[1].mediaLeft).toBeLessThan(order[1].copyLeft);
+  expect(order[2].mediaLeft).toBeGreaterThan(order[2].copyLeft);
+  expect(order[3].mediaLeft).toBeLessThan(order[3].copyLeft);
 
-  // Reduced motion: stills stay still and the video never plays or loads.
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  const reducedRequests = [];
-  page.on("request", (request) => {
-    if (/tui-welcome\.(webm|mp4)/.test(request.url())) reducedRequests.push(request.url());
-  });
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(BASE, { waitUntil: "networkidle" });
-  const reducedDesktop = page.locator("[data-surface-card='desktop']");
-  await reducedDesktop.hover();
-  await expect(reducedDesktop).toHaveAttribute("data-surface-active", "true");
-  await page.waitForTimeout(350);
-  await expect(reducedDesktop).toHaveAttribute("data-surface-frame", "0");
-  const reducedTerminal = page.locator("[data-surface-card='terminal']");
-  await reducedTerminal.hover();
-  await expect(reducedTerminal).toHaveAttribute("data-surface-active", "true");
-  await page.waitForTimeout(350);
-  await expect.poll(() => page.evaluate(() => document.querySelector("[data-surface-card='terminal'] video")?.paused)).toBe(true);
-  expect(reducedRequests.length).toBeGreaterThanOrEqual(0);
-  const motion = await page.evaluate(() => {
-    const card = document.querySelector(".surface-card");
-    const frame = document.querySelector(".surface-frame");
-    return {
-      card: card ? getComputedStyle(card).transitionDuration : "",
-      frame: frame ? getComputedStyle(frame).transitionDuration : "",
-    };
-  });
-  expect(motion.card === "0s" || motion.card === "0s, 0s").toBeTruthy();
-  expect(motion.frame === "0s" || motion.frame === "0s, 0s").toBeTruthy();
+  const stacked = await page.locator("[data-home-block]").evaluateAll((nodes) =>
+    nodes.map((node) => {
+      const copy = node.querySelector(".home-block-copy").getBoundingClientRect();
+      const media = node.querySelector(".home-block-media").getBoundingClientRect();
+      const sessionPanesY = [...node.querySelectorAll(".home-session-pane")].map((pane) => pane.getBoundingClientRect().y);
+      return { copyBottom: copy.bottom, mediaTop: media.top, sessionPanesY };
+    }),
+  );
+  for (const item of stacked) expect(item.mediaTop).toBeGreaterThanOrEqual(item.copyBottom - 1);
+  expect(stacked[0].sessionPanesY.length).toBe(2);
+  expect(stacked[0].sessionPanesY[1], "session captures stack on phones").toBeGreaterThan(stacked[0].sessionPanesY[0]);
+  const phoneEditFont = await page
+    .locator("[data-home-block='edits'] .home-edit-row code")
+    .first()
+    .evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+  expect(phoneEditFont, "edit sample readable on phone").toBeGreaterThanOrEqual(12.8);
+  await expectNoOverflow(page, "home blocks phone");
 
-  // Turkish hover cards link to Turkish docs.
-  await page.emulateMedia({ reducedMotion: "no-preference" });
-  await page.goto(`${BASE}tr/`, { waitUntil: "networkidle" });
-  const trLinks = await page.locator("[data-surfaces] .surface-link").evaluateAll((anchors) => anchors.map((a) => ({ href: a.getAttribute("href"), target: a.getAttribute("target") })));
-  expect(trLinks).toEqual([
-    { href: "/fcode/tr/desktop", target: "_self" },
-    { href: "/fcode/tr/cli-tui", target: "_self" },
-    { href: "/fcode/tr/swarm", target: "_self" },
-    { href: "/fcode/tr/extensions", target: "_self" },
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(BASE, { waitUntil: "networkidle" });
+  const links = await page.locator(".home-block .text-link").evaluateAll((anchors) =>
+    anchors.map((a) => ({ href: a.getAttribute("href"), target: a.getAttribute("target") })),
+  );
+  expect(links).toEqual([
+    { href: "/fcode/desktop", target: null },
+    { href: "/fcode/cli-tui", target: null },
+    { href: "/fcode/security", target: null },
+    { href: "/fcode/providers", target: null },
   ]);
-  await expect(page.locator("[data-ecosystem] .ecosystem-label")).toHaveText("Altyapı ve uyumlu standartlar");
-  await expect(page.locator("[data-surfaces][data-locale='tr']")).toHaveCount(1);
+
+  // Speed: two large numbers with captions and source links.
+  await expect(page.locator(".home-speed-metric")).toHaveCount(2);
+  const metrics = await page.locator(".home-speed-metric").evaluateAll((items) =>
+    items.map((item) => {
+      const value = item.querySelector(".home-speed-value");
+      const caption = item.querySelector(".home-speed-caption");
+      return {
+        value: value?.textContent?.trim(),
+        caption: caption?.textContent?.trim(),
+        size: value ? parseFloat(getComputedStyle(value).fontSize) : 0,
+      };
+    }),
+  );
+  expect(metrics.map((metric) => metric.value)).toEqual(["1.27 ms", "15.1 MiB"]);
+  for (const metric of metrics) {
+    expect(metric.caption.length, "speed caption present").toBeGreaterThan(4);
+    expect(metric.size, "speed value is large").toBeGreaterThanOrEqual(30);
+  }
+  await expect(page.locator(".home-speed .text-link")).toHaveCount(2);
+  await expect(page.locator(".home-speed").getByRole("link", { name: "Benchmarks page" })).toHaveAttribute("href", "/fcode/benchmarks");
+  await expect(page.locator(".home-speed").getByRole("link", { name: /Source: results\.json/ })).toHaveAttribute(
+    "href",
+    "https://github.com/ftooling/fcode/blob/main/benchmarks/results.json",
+  );
+
+  // Add-ons are three small cards with one sentence each.
+  await expect(page.locator(".home-addon-card")).toHaveCount(3);
+  const addonCards = await page.locator(".home-addon-card").evaluateAll((cards) =>
+    cards.map((card) => ({
+      name: card.querySelector("h3")?.textContent?.trim(),
+      description: card.querySelector("p")?.textContent?.trim(),
+    })),
+  );
+  for (const card of addonCards) {
+    expect(card.name, "add-on name").toBeTruthy();
+    expect(card.description, "add-on sentence").toBeTruthy();
+    expect(card.description.endsWith("."), "add-on sentence ends with a period").toBe(true);
+  }
+  const addons = await page.locator(".home-addons a").evaluateAll((anchors) => anchors.map((a) => a.getAttribute("href")));
+  expect(addons).toEqual([
+    "https://github.com/ftooling/fsecurity",
+    "https://github.com/ftooling/fmath",
+    "https://github.com/ftooling/freverse",
+  ]);
+  const nextLinks = await page.locator(".home-next a").evaluateAll((anchors) => anchors.map((a) => a.getAttribute("href")));
+  expect(nextLinks).toEqual([
+    "/fcode/getting-started",
+    "https://github.com/ftooling/fcode",
+    "https://github.com/ftooling/fcode/releases",
+  ]);
+  const footerText = (await page.locator(".site-footer").innerText()).replace(/\s+/g, " ");
+  for (const banned of ["event-sourced", "harness", "Tauri", "Ratatui"]) {
+    expect(footerText, `EN footer excludes ${banned}`).not.toContain(banned);
+  }
+  expect(footerText).toContain("An open source coding agent in Rust for your terminal and desktop.");
+
+  // TR copy, sen forms, and localized links.
+  await page.goto(`${BASE}tr/`, { waitUntil: "networkidle" });
+  await expect(page.locator("#hero-title")).toHaveText("Bilgisayarında yaşayan kodlama ajanı.");
+  await expect(page.locator(".hero-lead")).toHaveText("Açık kaynak, Rust ile yazıldı. Terminalde ya da masaüstü uygulamasında kullan.");
+  await expect(page.locator(".hero-actions .btn").nth(0)).toHaveText("Başla");
+  await expect(page.locator("[data-home-block='edits'] .home-edit-row code").nth(0)).toContainText("12#173e4451| let retries = 3;");
+  await expect(page.locator("[data-home-block='sandbox'] [data-sandbox-row='project']")).toContainText("projen");
+  const trModelNames = await page.locator("[data-home-block='models'] .home-model-name").allInnerTexts();
+  expect(trModelNames).toEqual(["Ollama", "LM Studio", "llama.cpp", "vLLM", "Anthropic", "OpenAI", "Gemini"]);
+  const trBody = await page.locator("body").innerText();
+  expect(trBody, "TR home and footer use sen, not siz").not.toMatch(/\b(siz|sizin|sizi|sizinle)\b/i);
+  const trFooterText = (await page.locator(".site-footer").innerText()).replace(/\s+/g, " ");
+  for (const banned of ["event-sourced", "harness", "Tauri", "Ratatui"]) {
+    expect(trFooterText, `TR footer excludes ${banned}`).not.toContain(banned);
+  }
+  expect(trFooterText).toContain("Terminalin ve masaüstün için Rust ile yazılmış açık kaynak kodlama ajanı.");
+  const trLinks = await page.locator(".home-block .text-link").evaluateAll((anchors) => anchors.map((a) => a.getAttribute("href")));
+  expect(trLinks).toEqual([
+    "/fcode/tr/desktop",
+    "/fcode/tr/cli-tui",
+    "/fcode/tr/security",
+    "/fcode/tr/providers",
+  ]);
+  await expect(page.locator(".home-speed").getByRole("link", { name: "Kıyaslamalar sayfası" })).toHaveAttribute("href", "/fcode/tr/benchmarks");
+  await expect(page.locator(".home-next").getByRole("link", { name: "Başlangıç" })).toHaveAttribute("href", "/fcode/tr/getting-started");
+  await expect(page.locator(".home-next .mono-label")).toHaveText("Sonraki:");
 
   expect(tracker.errors, "console errors").toEqual([]);
   expect(tracker.badResponses, "HTTP failures").toEqual([]);
@@ -1104,7 +1199,7 @@ test("hero action buttons share rows on phones across four widths in EN and TR",
       const base = `${BASE}${locale.prefix}`;
       await page.goto(base, { waitUntil: "networkidle" });
       const label = `${locale.key} hero ${width}px`;
-      await expect(page.locator(".hero-actions .btn")).toHaveCount(3);
+      await expect(page.locator(".hero-actions .btn")).toHaveCount(2);
 
       // The page must never scroll sideways at any phone width. The body-level
       // check runs from 360px up: at 320px a pre-existing .header-controls
@@ -1167,15 +1262,12 @@ test("hero action buttons share rows on phones across four widths in EN and TR",
 
       if (width < 360) {
         // The narrowest phones keep the stacked layout.
-        expect(rows.length, `${label}: stacked actions stay within three rows`).toBeLessThanOrEqual(3);
+        expect(rows.length, `${label}: stacked actions stay within two rows`).toBeLessThanOrEqual(2);
         continue;
       }
 
-      expect(rows.length, `${label}: at most two rows from 360px`).toBeLessThanOrEqual(2);
-      expect(
-        rows[0].buttons.length,
-        `${label}: the two primary actions share the first row`,
-      ).toBeGreaterThanOrEqual(2);
+      expect(rows.length, `${label}: two actions share one row from 360px`).toBe(1);
+      expect(rows[0].buttons.length, `${label}: both actions share the first row`).toBe(2);
       for (const row of rows) {
         const heights = row.buttons.map((button) => button.height);
         expect(
@@ -1186,9 +1278,6 @@ test("hero action buttons share rows on phones across four widths in EN and TR",
         const last = row.buttons[row.buttons.length - 1];
         expect(Math.abs(first.x - metrics.columnLeft), `${label}: row starts at the column edge`).toBeLessThanOrEqual(1);
         expect(Math.abs(last.right - metrics.columnRight), `${label}: row reaches the column edge`).toBeLessThanOrEqual(1);
-      }
-      if (rows.length === 2) {
-        expect(rows[1].buttons.length, `${label}: the last action owns the second row`).toBe(1);
       }
     }
   }

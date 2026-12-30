@@ -18,7 +18,7 @@
   --ft-web-hero-pad-y: clamp(3.5rem, 7vw, 6.5rem);
   --ft-web-hero-pad-b: clamp(3.25rem, 6vw, 5.5rem);
 
-  /* Radii contract: chips 2px, controls 4px, terminal/showcase 6px, surfaces 8px */
+  /* Radii contract: chips 2px, controls 4px, terminal 6px, surfaces 8px */
   --ft-web-radius-chip: 2px;
   --ft-web-radius-control: 4px;
   --ft-web-radius-panel: 6px;
@@ -32,13 +32,6 @@
   --ft-web-btn-pad-x: 1.15rem;
   --ft-web-btn-font: 0.95rem;
   --ft-web-touch-target: 44px;
-
-  /* Showcase */
-  --ft-web-showcase-radius: 6px;
-  --ft-web-showcase-term-font: 0.8125rem;
-  --ft-web-showcase-term-leading: 1.75;
-  --ft-web-showcase-step-gap: 0.9rem;
-  --ft-web-showcase-replay-ms: 900;
 
   /* Motion */
   --ft-web-motion-duration: 160ms;

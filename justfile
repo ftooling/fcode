@@ -24,6 +24,11 @@ win-check-xwin:
     touch "$cache/.fcode-xwin-ready"
     echo "win-check-xwin: full MSVC CRT gate passed"
 
+desktop-rust:
+    cd apps/desktop/src-tauri && cargo fmt --all -- --check
+    cd apps/desktop/src-tauri && TAURI_CONFIG='{"bundle":{"externalBin":[]}}' cargo clippy --locked --all-targets -- -D warnings
+    cd apps/desktop/src-tauri && TAURI_CONFIG='{"bundle":{"externalBin":[]}}' cargo test --locked --all-targets
+
 desktop-check:
     pnpm --dir apps/desktop typecheck
     pnpm --dir apps/desktop test
@@ -71,7 +76,7 @@ website-e2e:
     pnpm --dir website build
     pnpm --dir website test:e2e
 
-ci: fmt-check lint test deny win-check desktop-check desktop-e2e docs-check brand-check hygiene-check language-check bindings-check npm-package-test release-fidelity-check website-check website-e2e ci-hardening
+ci: fmt-check lint test deny win-check desktop-rust desktop-check desktop-e2e docs-check brand-check hygiene-check language-check bindings-check npm-package-test release-fidelity-check website-check website-e2e ci-hardening
     @echo "ALL LOCAL CI GATES PASSED"
 
 verify-release-candidate: ci

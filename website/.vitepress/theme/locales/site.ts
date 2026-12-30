@@ -64,8 +64,8 @@ export function siteChrome(locale: Locale): SiteChromeCopy {
     releaseNote: isTr ? 'sürümü' : 'release',
     footer: {
       tagline: isTr
-        ? 'Yerel Rust kodlama ajanı. Ratatui TUI, Tauri v2 masaüstü uygulaması, CLI, MCP, ACP ve yerleşik /swarm tek olay kaynaklı daemon üzerinde çalışır.'
-        : 'Native coding-agent harness. One event-sourced Rust daemon behind a Ratatui terminal, a Tauri v2 desktop app, a CLI, MCP, ACP, and built-in /swarm.',
+        ? 'Terminalin ve masaüstün için Rust ile yazılmış açık kaynak kodlama ajanı.'
+        : 'An open source coding agent in Rust for your terminal and desktop.',
       headings: isTr
         ? { docs: 'Dokümanlar', ecosystem: 'Ekosistem', project: 'Proje' }
         : { docs: 'Docs', ecosystem: 'Ecosystem', project: 'Project' },
@@ -112,8 +112,8 @@ export function siteChrome(locale: Locale): SiteChromeCopy {
             { label: 'Contributing', path: 'contributing' },
           ],
       legal: isTr
-        ? 'Yerel Rust kodlama ajanı · AGPL-3.0-or-later'
-        : 'Native coding-agent harness · AGPL-3.0-or-later',
+        ? 'AGPL-3.0-or-later ile açık kaynak'
+        : 'Open source under AGPL-3.0-or-later',
       copyright: 'Copyright (C) 2026 Furkan Köykıran',
     },
   }
