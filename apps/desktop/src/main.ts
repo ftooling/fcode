@@ -326,7 +326,27 @@ async function bootPopover(): Promise<void> {
   await refresh();
 }
 
+const DAEMON_CONNECT_ATTEMPTS = 100;
+const DAEMON_CONNECT_POLL_MS = 150;
+
+async function waitForDaemonHealth(): Promise<void> {
+  let lastError: unknown = new Error("daemon did not become healthy");
+  for (let attempt = 0; attempt <= DAEMON_CONNECT_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) {
+      await new Promise((resolve) => window.setTimeout(resolve, DAEMON_CONNECT_POLL_MS));
+    }
+    try {
+      await daemonHealth();
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
 async function boot(): Promise<void> {
+  state.daemonConnecting = true;
   window.addEventListener("error", (event) => {
     surfaceReportableError({
       message: event.message || "Uncaught renderer error",
@@ -636,7 +656,8 @@ async function boot(): Promise<void> {
   }, 1200);
 
   try {
-    await daemonHealth();
+    await waitForDaemonHealth();
+    state.daemonConnecting = false;
     state.daemonOnline = true;
     await syncSettingsFromDaemon();
     await refreshCatalog();
@@ -714,6 +735,7 @@ async function boot(): Promise<void> {
       maybeOpenWhatsNewAfterUpgrade(justUpdatedFrom, acknowledged);
     }
   } catch (error) {
+    state.daemonConnecting = false;
     state.daemonOnline = false;
     $("#daemon-dot").classList.remove("ready");
     $("#environment").textContent = t("sidebar.daemonOffline");

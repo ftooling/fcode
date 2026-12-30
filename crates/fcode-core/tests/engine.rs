@@ -794,7 +794,14 @@ async fn symlinked_journal_alias_cannot_bypass_the_writer_lock() {
     let engine = SessionEngine::open(&db, ScriptedBackend::new(Vec::new())).expect("first");
     let alias = dir.path().join("alias.sqlite3");
     std::os::unix::fs::symlink(&db, &alias).expect("symlink");
-    assert!(SessionEngine::open(&alias, ScriptedBackend::new(Vec::new())).is_err());
+    assert!(
+        SessionEngine::open_with_writer_lock_wait(
+            &alias,
+            ScriptedBackend::new(Vec::new()),
+            Duration::from_millis(20),
+        )
+        .is_err()
+    );
     drop(engine);
     SessionEngine::open(&alias, ScriptedBackend::new(Vec::new())).expect("alias works after drop");
 }
@@ -2999,7 +3006,10 @@ fn open_still_refuses_a_journal_a_live_engine_holds() {
         "unexpected error: {error}"
     );
     assert!(
-        message.contains("fcode daemon") && message.contains("close the other app"),
+        message.contains("fcode daemon")
+            && message.contains("Ctrl+C")
+            && message.contains("close the other app")
+            && !message.contains("tray"),
         "error should say what holds the journal and how to stop it: {error}"
     );
     drop(holder);

@@ -296,6 +296,7 @@ export interface UiState {
   daemon: string;
   version: string;
   daemonOnline: boolean;
+  daemonConnecting: boolean;
   locale: Locale;
   session: string | null;
   sessionSummary: Json | null;

@@ -72,7 +72,7 @@ pub(super) fn acquire_writer_lock_with_wait(
     match file.try_lock_exclusive() {
         Ok(()) => Ok(file),
         Err(error) if is_lock_busy(&error) => Err(CoreError::Workspace(format!(
-            "journal {} is already owned by another engine (the fcode daemon or another fcode app); close the other app or stop its daemon (press Ctrl+C in the terminal running `fcode daemon`, or Quit fcode from the desktop tray), then try again",
+            "journal {} is already owned by another engine (the fcode daemon or another fcode app); press Ctrl+C in the terminal running `fcode daemon` to stop it, otherwise simply use the running daemon or close the other app, then try again",
             path.display()
         ))),
         Err(error) => Err(CoreError::Workspace(format!("journal lock: {error}"))),
