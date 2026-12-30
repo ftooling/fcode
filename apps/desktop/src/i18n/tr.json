@@ -1242,5 +1242,15 @@
   "tray.notification.turnFinished.body": "{title} arka planda tamamlandı.",
   "tray.notification.approval.title": "Onay gerekli",
   "tray.notification.approval.body": "{title} duraklatıldı ve onay bekliyor.",
-  "tray.notification.sessionFallback": "Oturum"
+  "tray.notification.sessionFallback": "Oturum",
+  "wizard.hintLocal": "Yerel",
+  "wizard.hintApiKey": "API anahtarı",
+  "wizard.hintSignIn": "Oturum açma",
+  "wizard.hintCloud": "Bulut IAM",
+  "wizard.available": "Kullanılabilir",
+  "wizard.reasonBedrock": "Bedrock uyumlu bir OpenAI geçidi gerekir.",
+  "wizard.reasonAzure": "Azure OpenAI uyumlu bir geçit gerekir.",
+  "wizard.reasonVertexAnthropic": "Vertex OAuth veya bir geçit gerekir.",
+  "wizard.reasonNoEndpoint": "Gelişmiş ayarlarda uç nokta URL'si belirtin.",
+  "wizard.reasonGeneric": "Bu sürüm tarafından desteklenmiyor."
 }

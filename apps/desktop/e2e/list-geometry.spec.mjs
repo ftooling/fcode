@@ -6,11 +6,18 @@
 // extension cards. Every row must stay inside its list and every pair of rows
 // must stay disjoint at desktop widths in both supported locales.
 
+import { readFileSync } from "node:fs";
 import { test, expect } from "playwright/test";
 import { mockDaemon } from "./mock-daemon.mjs";
 
 const WIDTHS = [900, 1280, 1680];
 const LOCALES = ["en", "tr"];
+const LOCALE_TABLES = Object.fromEntries(
+  LOCALES.map((locale) => [
+    locale,
+    JSON.parse(readFileSync(new URL(`../src/i18n/${locale}.json`, import.meta.url), "utf8")),
+  ]),
+);
 
 async function openDesktop(page, width, locale) {
   await page.setViewportSize({ width, height: 1000 });
@@ -102,8 +109,7 @@ for (const width of WIDTHS) {
       await settings.locator("[data-action='open-provider-wizard']").first().click();
       const wizard = page.locator("#modal-card .provider-wizard");
       await expect(wizard).toBeVisible();
-      const expectedTitle = locale === "tr" ? "Sağlayıcı bağla" : "Connect a provider";
-      await expect(wizard.locator("h2")).toHaveText(expectedTitle);
+      await expect(wizard.locator("h2")).toHaveText(LOCALE_TABLES[locale]["wizard.step1Title"]);
       await auditList(page, "provider catalog", ".provider-catalog-list", ".provider-catalog-item", "#modal-card");
       const catalogDetails = await page.evaluate(() => {
         const items = [...document.querySelectorAll(".provider-catalog-item")];
@@ -115,22 +121,80 @@ for (const width of WIDTHS) {
         const nameRect = name.getBoundingClientRect();
         const reasonRect = reason.getBoundingClientRect();
         const order = [...bedrock.children].map((child) => child.className);
+        const lists = [...document.querySelectorAll(".provider-catalog-list")];
+        const uniformWidths = lists.every((list) => {
+          const listWidth = list.getBoundingClientRect().width;
+          return [...list.querySelectorAll(".provider-catalog-item")].every((item) =>
+            Math.abs(item.getBoundingClientRect().width - listWidth) <= 1);
+        });
+        const unsupportedLast = lists.every((list) => {
+          const flags = [...list.querySelectorAll(".provider-catalog-item")]
+            .map((item) => item.dataset.providerSupported === "0");
+          const firstUnsupported = flags.indexOf(true);
+          const lastSupported = flags.lastIndexOf(false);
+          return firstUnsupported === -1 || lastSupported === -1 || lastSupported < firstUnsupported;
+        });
+        const names = [...document.querySelectorAll(".provider-catalog-name")].map((el) => el.textContent.trim());
         return {
           order,
+          hint: bedrock.querySelector(".provider-catalog-hint")?.textContent.trim(),
+          reason: reason.textContent.trim(),
           reasonBelowName: reasonRect.top >= nameRect.bottom - 1,
           reasonInsideRow: reasonRect.bottom <= bedrock.getBoundingClientRect().bottom + 1,
+          reasonLeftAligned: Math.abs(reasonRect.left - nameRect.left) <= 1,
+          reasonOneLine: reasonRect.height <= 20,
+          wireBadgesInRows: document.querySelectorAll(".provider-catalog-item .wire-badge").length,
+          missingHints: items.filter((item) => !item.querySelector(".provider-catalog-hint")).length,
+          missingStates: items.filter((item) => !item.querySelector(".provider-catalog-state")).length,
+          duplicateNames: names.length - new Set(names).size,
+          uniformWidths,
+          unsupportedLast,
           flexOrderPreserved: items.every((item) =>
             [...item.children].every((child) => getComputedStyle(child).order === "0")),
         };
       });
       expect(catalogDetails.error, "catalog details").toBeUndefined();
-      expect(catalogDetails.order.slice(0, 3).join(" ")).toContain("provider-catalog-name");
-      expect(catalogDetails.order[1]).toContain("wire-badge");
+      expect(catalogDetails.order[0]).toContain("provider-catalog-name");
+      expect(catalogDetails.order[1]).toContain("provider-catalog-hint");
+      expect(catalogDetails.order[2]).toContain("provider-catalog-state");
       expect(catalogDetails.order[2]).toContain("auth-unsupported");
       expect(catalogDetails.order.at(-1)).toBe("provider-catalog-reason");
-      expect(catalogDetails.reasonBelowName, "bedrock note wraps below its name").toBe(true);
-      expect(catalogDetails.reasonInsideRow, "bedrock note stays inside its row").toBe(true);
-      expect(catalogDetails.flexOrderPreserved, "chips keep DOM order").toBe(true);
+      expect(catalogDetails.reasonBelowName, "bedrock reason wraps below its name").toBe(true);
+      expect(catalogDetails.reasonInsideRow, "bedrock reason stays inside its row").toBe(true);
+      expect(catalogDetails.reasonLeftAligned, "bedrock reason aligns with the name").toBe(true);
+      expect(catalogDetails.reasonOneLine, "bedrock reason fits on one line").toBe(true);
+      expect(catalogDetails.wireBadgesInRows, "no wire badges in catalog rows").toBe(0);
+      expect(catalogDetails.missingHints, "every catalog row has a hint").toBe(0);
+      expect(catalogDetails.missingStates, "every catalog row has a state").toBe(0);
+      expect(catalogDetails.duplicateNames, "catalog names are distinct").toBe(0);
+      expect(catalogDetails.uniformWidths, "catalog rows fill their list width").toBe(true);
+      expect(catalogDetails.unsupportedLast, "unavailable providers sort last").toBe(true);
+      expect(catalogDetails.flexOrderPreserved, "row cells keep DOM order").toBe(true);
+      expect(catalogDetails.hint).toBe(LOCALE_TABLES[locale]["wizard.hintSignIn"]);
+
+      // A long localized reason must ellipsize on one clean line, never wrap.
+      const longReason = await page.evaluate(() => {
+        const bedrock = document.querySelector("[data-wizard-preset='amazon-bedrock']");
+        const reason = bedrock?.querySelector(".provider-catalog-reason");
+        if (!bedrock || !reason) return { error: "bedrock reason missing" };
+        reason.textContent = "A very long localized unavailable reason that must ellipsize ".repeat(8);
+        const style = getComputedStyle(reason);
+        return {
+          oneLine: reason.getBoundingClientRect().height <= 20,
+          nowrap: style.whiteSpace === "nowrap",
+          ellipsis: style.textOverflow === "ellipsis",
+          clipped: reason.scrollWidth > reason.clientWidth,
+          rowFits: bedrock.scrollWidth <= bedrock.clientWidth + 1,
+        };
+      });
+      expect(longReason.error, "long reason probe").toBeUndefined();
+      expect(longReason.oneLine, "long reason stays on one line").toBe(true);
+      expect(longReason.nowrap, "long reason never wraps").toBe(true);
+      expect(longReason.ellipsis, "long reason ellipsizes").toBe(true);
+      expect(longReason.clipped, "long reason is truncated").toBe(true);
+      expect(longReason.rowFits, "row keeps its width with a long reason").toBe(true);
+      await auditList(page, "provider catalog with long reason", ".provider-catalog-list", ".provider-catalog-item", "#modal-card");
+      expect(catalogDetails.reason).toBe(LOCALE_TABLES[locale]["wizard.reasonBedrock"]);
       await page.locator("#modal-card [data-wizard-close]").click();
       await expect(wizard).toBeHidden();
 
