@@ -46,6 +46,12 @@ runner in the same job where available. Warm startup uses hyperfine on Ubuntu
 (3 warmups / 10 runs) and .NET `Stopwatch` on Windows; cold startup uses 5
 runs with no warmup.
 
+<figure class="shot">
+  <img class="dark-only" src="/diagrams/benchmarks-chart-dark.svg" width="720" height="380" alt="Bar chart titled Peak RSS of --version on Ubuntu, v1.0.6 in MiB: fcode 4.1, claude 40.8, codex 49.7, aider 75.8, opencode 89.1 and gemini 213.6; fcode is highlighted in red." loading="lazy" decoding="async" />
+  <img class="light-only" src="/diagrams/benchmarks-chart-light.svg" width="720" height="380" alt="Light-theme bar chart titled Peak RSS of --version on Ubuntu, v1.0.6 in MiB: fcode 4.1, claude 40.8, codex 49.7, aider 75.8, opencode 89.1 and gemini 213.6; fcode is highlighted in red." loading="lazy" decoding="async" />
+  <figcaption>Peak RSS for a warm --version run on Ubuntu, v1.0.6 CI (lower is better).</figcaption>
+</figure>
+
 | Tool | Ubuntu `--version` warm | Windows `--version` warm | Ubuntu peak RSS | Cold `--version` (Ubuntu) | Binary (Ubuntu / Windows) |
 |---|---:|---:|---:|---:|---:|
 | `fcode` | 1.27 ms | 30.92 ms | 4.1 MiB | 1.33 ms | 26.6 MB / 19.8 MB |

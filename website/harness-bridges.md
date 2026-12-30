@@ -87,6 +87,12 @@ fcode mcp install --manifest ./agy-bridge.json
 
 ## Delegation contract
 
+<figure class="shot">
+  <img class="dark-only" src="/diagrams/bridge-delegation-dark.svg" width="720" height="330" alt="Flow diagram: fcode sends a bounded task through a harness bridge over stdio MCP, the bridge delegates it to an external coding harness, results return, and mutating actions wait for approval in the fcode journal." loading="lazy" decoding="async" />
+  <img class="light-only" src="/diagrams/bridge-delegation-light.svg" width="720" height="330" alt="Light-theme flow diagram: fcode sends a bounded task through a harness bridge over stdio MCP, the bridge delegates it to an external coding harness, results return, and mutating actions wait for approval in the fcode journal." loading="lazy" decoding="async" />
+  <figcaption>fcode keeps the journal and approval boundary; the bridge only forwards the task and progress.</figcaption>
+</figure>
+
 1. fcode sends a task with the canonical workspace, model route, prompt, and a
    bounded context.
 2. The bridge streams progress notifications with an fcode turn id.

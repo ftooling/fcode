@@ -9,7 +9,7 @@ export function mockDaemon() {
   const scenario = params.get("scenario") ?? "welcome";
   const isVisuals = scenario === "visuals" || scenario === "visuals-clean";
   const isCleanVisuals = scenario === "visuals-clean";
-  const releaseVersion = isVisuals && params.get("version") ? params.get("version") : "1.0.6";
+  const releaseVersion = params.get("version") ? params.get("version") : "1.0.6";
   const cleanModel = "demo/local-model";
   const cwd = isVisuals ? "/workspace/acme-api" : "/workspace/fcode";
   const rawWorkspaceCwd = scenario === "verbatim"
@@ -1282,7 +1282,17 @@ export function mockDaemon() {
       })();
       return JSON.stringify({ ok: true, restarted: true, mode: "mock", path: String(args.path ?? "") });
     }
-    if (command === "daemon_log_tail") return "";
+    if (command === "daemon_log_tail") {
+      if (scenario !== "visuals-clean") return "";
+      return [
+        "17:46:35 INFO daemon starting profile=stable",
+        "17:46:35 INFO listening on 127.0.0.1:8899",
+        "17:46:36 INFO mcp fcode-filesystem ready",
+        "17:46:36 INFO workspace /workspace/acme-api",
+        "17:46:37 INFO edit_file rateLimit.ts applied",
+        "17:46:38 INFO test run 14 passed 0 failed",
+      ].join("\n");
+    }
     if (command === "list_files") return JSON.stringify(["apps/desktop/src/main.ts", "crates/fcode-core/src/engine.rs", "docs/BENCHMARKS.md"]);
     if (command === "tray_take_pending_session") return null;
     if (command === "tray_ack_pending_session") return null;

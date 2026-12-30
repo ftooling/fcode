@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Furkan Köykıran -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 446" width="720" height="446" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Swarm run lifecycle</title>
+  <desc id="diagram-desc">Five-stage vertical flow: RunStarted, PlanProposed, CriticReviewed, Workers per task, and RunCompleted. A veto or invalid plan ends in RunFailed with zero workers; a provider failure emits RouteChanged and reruns the fallback critic. Declared paths lock first and a conflict fails the challenger.</desc>
+  <style>
+    .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 20px; font-weight: 700; fill: #12151C; }
+    .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12.5px; fill: #3F4A56; }
+    .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 650; fill: #12151C; }
+    .small { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12px; fill: #3F4A56; }
+    .note { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13.5px; fill: #12151C; }
+    .faint { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: #56616D; }
+    .mono { font-family: ui-monospace, "IBM Plex Mono", Menlo, Consolas, monospace; font-size: 11px; fill: #3F4A56; }
+  </style>
+  <defs>
+    <marker id="arrow-s" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#3F4A56"/>
+    </marker>
+    <marker id="arrow-s-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#C42B33"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="718" height="444" rx="14" fill="#FFFFFF" stroke="#D5DBE2"/>
+  <text class="title" x="24" y="36">Swarm run lifecycle</text>
+  <text class="sub" x="24" y="58">Critic veto stops the run before any worker starts.</text>
+  <rect x="24" y="80" width="252" height="48" rx="9" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="label" x="40" y="101">RunStarted</text>
+  <text class="small" x="40" y="119">run id, goal, cwd</text>
+  <line x1="150" y1="130" x2="150" y2="142" stroke="#3F4A56" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="24" y="144" width="252" height="48" rx="9" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="label" x="40" y="165">PlanProposed</text>
+  <text class="small" x="40" y="183">tasks + write paths</text>
+  <line x1="150" y1="194" x2="150" y2="206" stroke="#3F4A56" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="24" y="208" width="252" height="48" rx="9" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="label" x="40" y="229">CriticReviewed</text>
+  <text class="small" x="40" y="247">approve or veto</text>
+  <line x1="150" y1="258" x2="150" y2="270" stroke="#3F4A56" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="24" y="272" width="252" height="48" rx="9" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="label" x="40" y="293">Workers (per task)</text>
+  <text class="small" x="40" y="311">semaphore + worktree</text>
+  <line x1="150" y1="322" x2="150" y2="334" stroke="#3F4A56" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="24" y="336" width="252" height="48" rx="9" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="label" x="40" y="357">RunCompleted</text>
+  <text class="small" x="40" y="375">ok, summary, workers</text>
+  <rect x="300" y="190" width="396" height="88" rx="9" fill="#ECEEF1" stroke="#D5DBE2"/>
+  <text class="note" x="318" y="216" fill="#C42B33">Veto or invalid JSON -&gt; RunFailed, zero workers</text>
+  <text class="small" x="318" y="240">Provider failure -&gt; RouteChanged;</text>
+  <text class="small" x="318" y="260">fallback critic reruns before approval.</text>
+  <rect x="300" y="290" width="396" height="104" rx="9" fill="#ECEEF1" stroke="#D5DBE2"/>
+  <text class="note" x="318" y="316">Declared paths lock before each worker runs.</text>
+  <text class="small" x="318" y="342">Tool calls and actual writes are journaled.</text>
+  <text class="small" x="318" y="368">A path conflict fails the challenger.</text>
+  <text class="faint" x="24" y="424">Malformed plan -&gt; InvalidPlan. Every event is durable and replayable.</text>
+</svg>

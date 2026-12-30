@@ -30,6 +30,11 @@ record with an editable model list; nothing is registered until a credential
 exists (or the server is loopback). The CLI walks the same catalog with
 `fcode providers search <query>` and `fcode providers connect <id>`.
 
+<figure class="shot">
+  <img src="/demo/fcode-desktop-provider-wizard-dark.webp" width="440" height="680" alt="fcode desktop provider wizard titled Connect a provider, with a local servers group of five entries and a popular catalog group of twelve providers including Ollama, Anthropic, OpenAI, Google Gemini and OpenRouter." loading="lazy" decoding="async" />
+  <figcaption>The Desktop provider wizard, the same /connect catalog from the TUI, split into local servers and popular providers.</figcaption>
+</figure>
+
 ## Common routes
 
 | Provider | Route example | Credential |

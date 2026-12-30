@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Furkan Köykıran -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 330" width="720" height="330" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Optional bridge, same fcode boundary</title>
+  <desc id="diagram-desc">fcode sends a bounded task over stdio to an MCP bridge server, which delegates to another coding agent and streams back a bounded result. Mutating actions wait for ApprovalResolved in the fcode journal. A bridge crash is a tool failure and is never re-executed.</desc>
+  <style>
+    .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 20px; font-weight: 700; fill: #F4F5F7; }
+    .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12.5px; fill: #A3B0BE; }
+    .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 650; fill: #F4F5F7; }
+    .small { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12px; fill: #A3B0BE; }
+    .note { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13.5px; fill: #F4F5F7; }
+    .faint { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: #7C8A99; }
+    .mono { font-family: ui-monospace, "IBM Plex Mono", Menlo, Consolas, monospace; font-size: 11px; fill: #A3B0BE; }
+  </style>
+  <defs>
+    <marker id="arrow-b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#A3B0BE"/>
+    </marker>
+    <marker id="arrow-b-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#E5484D"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="718" height="328" rx="14" fill="#090D12" stroke="#1E2935"/>
+  <text class="title" x="24" y="36">Optional bridge, same fcode boundary</text>
+  <text class="sub" x="24" y="58">MCP stdio bridge installed from a reviewed manifest.</text>
+  <rect x="20" y="78" width="180" height="104" rx="10" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="110" y="112" text-anchor="middle">fcode</text>
+  <text class="small" x="110" y="136" text-anchor="middle">engine · journal</text>
+  <text class="small" x="110" y="156" text-anchor="middle">workspace scope</text>
+  <rect x="270" y="78" width="180" height="104" rx="10" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="360" y="112" text-anchor="middle">Harness bridge</text>
+  <text class="small" x="360" y="136" text-anchor="middle">MCP over stdio</text>
+  <text class="small" x="360" y="156" text-anchor="middle">streams progress</text>
+  <rect x="520" y="78" width="180" height="104" rx="10" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="610" y="112" text-anchor="middle">External harness</text>
+  <text class="small" x="610" y="136" text-anchor="middle">another coding agent</text>
+  <line x1="200" y1="102" x2="266" y2="102" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-b)"/>
+  <line x1="450" y1="102" x2="516" y2="102" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-b)"/>
+  <line x1="520" y1="160" x2="454" y2="160" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-b)"/>
+  <line x1="270" y1="160" x2="204" y2="160" stroke="#E5484D" stroke-width="1.6" marker-end="url(#arrow-b-accent)"/>
+  <text class="faint" x="235" y="94" text-anchor="middle">task</text>
+  <text class="faint" x="485" y="94" text-anchor="middle">delegate</text>
+  <text class="faint" x="485" y="178" text-anchor="middle">result</text>
+  <text class="faint" x="235" y="178" text-anchor="middle" fill="#FF6B70">approval</text>
+  <rect x="20" y="204" width="680" height="96" rx="10" fill="#131B24" stroke="#1E2935"/>
+  <text class="mono" x="40" y="230" letter-spacing="1.2" fill="#7C8A99">BOUNDARY</text>
+  <text class="note" x="40" y="258">Mutating actions wait for ApprovalResolved in the fcode journal.</text>
+  <text class="note" x="40" y="282">A bridge crash is a tool failure and is never re-executed.</text>
+</svg>

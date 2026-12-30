@@ -27,7 +27,7 @@ const { chromium } = desktopRequire("playwright");
 const sharp = websiteRequire("sharp");
 
 const SESSION_ID = "019b0000-0000-7000-8000-000000000001";
-const MAX_BYTES = 120 * 1024;
+const MAX_BYTES = 100 * 1024;
 const EXPECTED = {
   "fcode-desktop-session-dark.webp": [1680, 1050],
   "fcode-desktop-session-light.webp": [1680, 1050],
@@ -35,6 +35,12 @@ const EXPECTED = {
   "fcode-desktop-diff-panel-dark.webp": [742, 530],
   "fcode-desktop-notes-panel-dark.webp": [686, 510],
   "fcode-desktop-verticals-status-dark.webp": [686, 350],
+  "fcode-desktop-layout-dark.webp": [2360, 1520],
+  "fcode-desktop-settings-providers-dark.webp": [840, 1634],
+  "fcode-desktop-provider-wizard-dark.webp": [880, 1360],
+  "fcode-desktop-context-menu-dark.webp": [800, 720],
+  "fcode-desktop-approval-dark.webp": [860, 516],
+  "fcode-desktop-terminal-dark.webp": [760, 500],
 };
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -118,9 +124,9 @@ async function assertCleanSession(page, label, version) {
   }
 }
 
-async function writeWebp(png, name) {
+async function writeWebp(png, name, quality = 88) {
   const target = path.join(outDir, name);
-  const buffer = await sharp(png).webp({ quality: 88, effort: 6, smartSubsample: true }).toBuffer();
+  const buffer = await sharp(png).webp({ quality, effort: 6, smartSubsample: true }).toBuffer();
   writeFileSync(target, buffer);
   const size = statSync(target).size;
   if (size < 4096) throw new Error(`picture ${name} is suspiciously small (${size} bytes)`);
@@ -190,6 +196,15 @@ async function boxClip(page, selector) {
     y,
     width: Math.ceil(box.x + box.width) - x,
     height: Math.ceil(box.y + box.height) - y,
+  };
+}
+
+function padClip(clip, pad) {
+  return {
+    x: clip.x - pad,
+    y: clip.y - pad,
+    width: clip.width + pad * 2,
+    height: clip.height + pad * 2,
   };
 }
 
@@ -293,6 +308,160 @@ try {
       "fcode-desktop-verticals-status-dark.webp",
     ),
   );
+
+  // Docs pictures for the Desktop, Providers, and Bridge pages. Same clean
+  // fixture and 2x density; detail shots are cropped so they stay readable on
+  // phones instead of shrinking the whole window.
+
+  // Whole-app layout with terminal drawer and diff inspector open. Numbered
+  // markers 1-5 match the Layout list on desktop.md; the scrim is hidden only
+  // for this overview so every region stays legible.
+  const layoutPage = await stagePage(browser, { width: 1180, height: 760 });
+  await layoutPage.goto(cleanUrl, { waitUntil: "networkidle" });
+  await layoutPage.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
+  await layoutPage.locator(".tool-card").first().waitFor({ state: "visible", timeout: 15_000 });
+  await layoutPage.click("#terminal-button");
+  await layoutPage.waitForFunction(() => document.querySelector("#app")?.classList.contains("terminal-open"), null, { timeout: 5000 });
+  await layoutPage.evaluate(() => document.querySelector("#inspector-toggle")?.click());
+  await layoutPage.waitForFunction(() => document.querySelector("#app")?.classList.contains("inspector-open"), null, { timeout: 5000 });
+  await layoutPage.locator("#inspector-tabs [data-panel='diff']").click();
+  await layoutPage.locator("#inspector-body .diff-view").waitFor({ state: "visible", timeout: 10_000 });
+  await layoutPage.evaluate(() => {
+    const scrim = document.querySelector("#inspector-scrim");
+    if (scrim) scrim.hidden = true;
+  });
+  await layoutPage.locator("#terminal-tab-log").click();
+  await layoutPage.locator("#daemon-log").waitFor({ state: "visible", timeout: 5000 });
+  await layoutPage.waitForTimeout(600);
+  await assertCleanPage(layoutPage, "layout");
+  await layoutPage.evaluate(() => {
+    const markers = [
+      ["1", "#sidebar", 172, 8],
+      ["2", ".topbar", 452, 14],
+      ["3", ".composer-wrap", 532, 10],
+      ["4", "#inspector", 316, 10],
+      ["5", "#terminal-drawer", 502, 8],
+    ];
+    const layer = document.createElement("div");
+    layer.id = "fcode-shot-markers";
+    layer.style.cssText = "position:fixed;inset:0;z-index:99999;pointer-events:none";
+    for (const [label, selector, dx, dy] of markers) {
+      const target = document.querySelector(selector);
+      if (!target) continue;
+      const rect = target.getBoundingClientRect();
+      const marker = document.createElement("div");
+      marker.textContent = label;
+      marker.style.cssText = `position:fixed;left:${rect.left + dx}px;top:${rect.top + dy}px;width:56px;height:56px;border-radius:99px;background:#E5484D;color:#FFFFFF;font:700 30px/56px Archivo,sans-serif;text-align:center;box-shadow:0 0 0 3px #090D12,0 4px 16px rgba(0,0,0,0.45)`;
+      layer.appendChild(marker);
+    }
+    document.body.appendChild(layer);
+  });
+  await layoutPage.waitForTimeout(150);
+  results.push(await writeWebp(await layoutPage.screenshot({ type: "png" }), "fcode-desktop-layout-dark.webp", 72));
+  await layoutPage.evaluate(() => document.querySelector("#fcode-shot-markers")?.remove());
+  await layoutPage.close();
+
+  // Settings hub Providers pane, cropped to the provider list column.
+  const settingsPage = await stagePage(browser, { width: 900, height: 930 });
+  await settingsPage.goto(cleanUrl, { waitUntil: "networkidle" });
+  await settingsPage.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
+  await settingsPage.click("#side-tabs [data-tab='settings']");
+  await settingsPage.locator("[data-shell-view='settings'] .settings-hub-nav [data-settings='providers']").click();
+  await settingsPage.locator("[data-shell-view='settings'] .provider-list").waitFor({ state: "visible", timeout: 10_000 });
+  await settingsPage.waitForTimeout(400);
+  await assertCleanPage(settingsPage, "settings providers");
+  results.push(
+    await writeWebp(
+      await settingsPage.screenshot({ type: "png", clip: { x: 448, y: 88, width: 420, height: 817 } }),
+      "fcode-desktop-settings-providers-dark.webp",
+      80,
+    ),
+  );
+  await settingsPage.close();
+
+  // Two-step provider wizard catalog, as opened from Settings.
+  const wizardPage = await stagePage(browser, { width: 900, height: 900 });
+  await wizardPage.goto(cleanUrl, { waitUntil: "networkidle" });
+  await wizardPage.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
+  await wizardPage.click("#side-tabs [data-tab='settings']");
+  await wizardPage.locator("[data-shell-view='settings'] .settings-hub-nav [data-settings='providers']").click();
+  await wizardPage.locator("[data-shell-view='settings'] [data-action='open-provider-wizard']").first().click();
+  await wizardPage.locator("#modal-card .provider-wizard").waitFor({ state: "visible", timeout: 10_000 });
+  await wizardPage.waitForTimeout(400);
+  await assertCleanPage(wizardPage, "provider wizard");
+  results.push(
+    await writeWebp(
+      await wizardPage.screenshot({ type: "png", clip: { x: 40, y: 68, width: 440, height: 680 } }),
+      "fcode-desktop-provider-wizard-dark.webp",
+      80,
+    ),
+  );
+  await wizardPage.close();
+
+  // Project context menu on the clean sidebar, cropped with its project row.
+  const menuPage = await stagePage(browser, { width: 1120, height: 720 });
+  await menuPage.goto(cleanUrl, { waitUntil: "networkidle" });
+  await menuPage.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
+  const projectRow = menuPage.locator("#project-tree [data-tree-project]").first();
+  const projectBox = await projectRow.boundingBox();
+  if (!projectBox) throw new Error("missing project row");
+  await menuPage.mouse.click(projectBox.x + projectBox.width - 10, projectBox.y + 10, { button: "right" });
+  await menuPage.locator("#fcode-context-menu").waitFor({ state: "visible", timeout: 5000 });
+  await menuPage.waitForTimeout(300);
+  const menuBox = await menuPage.locator("#fcode-context-menu").boundingBox();
+  if (!menuBox || menuBox.x + menuBox.width > 400 || menuBox.y + menuBox.height > 720) {
+    throw new Error("context menu falls outside its crop");
+  }
+  await assertCleanPage(menuPage, "context menu");
+  results.push(
+    await writeWebp(
+      await menuPage.screenshot({ type: "png", clip: { x: 0, y: 360, width: 400, height: 360 } }),
+      "fcode-desktop-context-menu-dark.webp",
+      82,
+    ),
+  );
+  await menuPage.close();
+
+  // Approval card in ask mode with Inspect args open.
+  const approvalPage = await stagePage(browser, { width: 1000, height: 700 });
+  await approvalPage.goto(`${baseURL}/?scenario=approval&session=${SESSION_ID}&${versionQuery}`, { waitUntil: "networkidle" });
+  await approvalPage.locator(".approval-card").waitFor({ state: "visible", timeout: 15_000 });
+  await approvalPage.locator("[data-approval-inspect]").click();
+  await approvalPage.locator(".approval-args").waitFor({ state: "visible", timeout: 5000 });
+  await approvalPage.waitForTimeout(300);
+  await assertCleanPage(approvalPage, "approval");
+  const approvalClip = padClip(await boxClip(approvalPage, ".approval-card"), 14);
+  results.push(
+    await writeWebp(
+      await approvalPage.screenshot({ type: "png", clip: approvalClip }),
+      "fcode-desktop-approval-dark.webp",
+      82,
+    ),
+  );
+  await approvalPage.close();
+
+  // Terminal drawer with the daemon log tab active.
+  const terminalPage = await stagePage(browser, { width: 1120, height: 720 });
+  await terminalPage.goto(cleanUrl, { waitUntil: "networkidle" });
+  await terminalPage.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
+  await terminalPage.click("#terminal-button");
+  await terminalPage.waitForFunction(() => document.querySelector("#app")?.classList.contains("terminal-open"), null, { timeout: 5000 });
+  await terminalPage.locator("#terminal-tab-log").click();
+  await terminalPage.locator("#daemon-log").waitFor({ state: "visible", timeout: 5000 });
+  const daemonLog = await terminalPage.locator("#daemon-log").innerText();
+  if (!daemonLog.includes("daemon starting profile=stable")) {
+    throw new Error("daemon log fixture did not render");
+  }
+  await terminalPage.waitForTimeout(400);
+  await assertCleanPage(terminalPage, "terminal");
+  results.push(
+    await writeWebp(
+      await terminalPage.screenshot({ type: "png", clip: { x: 228, y: 470, width: 380, height: 250 } }),
+      "fcode-desktop-terminal-dark.webp",
+      80,
+    ),
+  );
+  await terminalPage.close();
 
   process.stdout.write(`${JSON.stringify({ ok: true, outDir, pictures: results }, null, 2)}\n`);
 } finally {

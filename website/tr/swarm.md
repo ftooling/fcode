@@ -11,24 +11,11 @@ Her çalışanın journal'a kaydedilmiş kendi oturumu vardır, her araç çağr
 
 ## Yaşam döngüsü
 
-```text
-RunStarted
-  AgentSpawned(orchestrator)
-  AgentSpawned(planner)
-  PlanProposed { tasks }
-  AgentSpawned(critic)
-  CriticReviewed { approved, notes }
-    approved = false -> RunFailed (zero workers)
-    provider failure -> RouteChanged -> critic fallback -> CriticReviewed
-  for each task (semaphore-capped):
-    AgentSpawned(worker, worktree?)
-    FileTouched(declared paths)
-    ToolStarted / ToolFinished (relayed from the worker session)
-    FileTouched(actual writes)
-    ConflictDetected (if another worker owns a path)
-    AgentCompleted { ok, summary }
-  RunCompleted { ok, summary, workers }
-```
+<figure class="shot">
+  <img class="dark-only" src="/diagrams/swarm-lifecycle-dark-tr.svg" width="720" height="446" alt="Swarm koşusu yaşam döngüsü diyagramı: RunStarted, PlanProposed, CriticReviewed, görev başına çalışanlar ve RunCompleted; veto veya geçersiz JSON koşuyu sıfır çalışanla başarısız yapar ve bildirilen yollar her çalışandan önce kilitlenir." loading="lazy" decoding="async" />
+  <img class="light-only" src="/diagrams/swarm-lifecycle-light-tr.svg" width="720" height="446" alt="Açık temada swarm koşusu yaşam döngüsü diyagramı: RunStarted, PlanProposed, CriticReviewed, görev başına çalışanlar ve RunCompleted; veto veya geçersiz JSON koşuyu sıfır çalışanla başarısız yapar ve bildirilen yollar her çalışandan önce kilitlenir." loading="lazy" decoding="async" />
+  <figcaption>Eleştirmen onayı çalışanları kapılar. Her çalışanın journal'a kayıtlı bir oturumu, etkinse bir worktree'si ve yol kilitleri vardır.</figcaption>
+</figure>
 
 Bozuk bir plan `InvalidPlan` ile başarısız olur; eleştirmen vetosu `Rejected` ile başarısız olur. Her ikisi de terminal ve görünürdür ve hiçbir çalışanı çalışır durumda bırakmaz.
 

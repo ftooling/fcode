@@ -11,27 +11,16 @@ AppShell kalıcıdır. Yerleşim, açık sekmeler, kenar çubuğu durumu, denet�
 
 ## Yerleşim
 
-Tek çalışma alanı üzerinde üç sütun:
+<figure class="shot">
+  <img src="/demo/fcode-desktop-layout-dark.webp" width="1180" height="760" alt="fcode masaüstü penceresi: kenar çubuğu, üst çubuk, Composer, denetçi ve terminal çekmecesini gösteren 1 ile 5 arası kırmızı numaralı işaretler." loading="lazy" decoding="async" />
+  <figcaption>Masaüstü kabuğu: 1 kenar çubuğu, 2 üst çubuk, 3 Composer, 4 denetçi, 5 terminal çekmecesi.</figcaption>
+</figure>
 
-```text
-┌──────────────┬──────────────────────────────┬──────────────┐
-│ Sidebar      │ Topbar: session, status,     │ Inspector    │
-│  workspace   │ permission, + Session        │  Mission     │
-│  Sessions    ├──────────────────────────────┤  Diff        │
-│  Swarm       │ Chat: reasoning, tool cards, │  Memory      │
-│  Schedules   │ markdown, usage              │  Snapshot    │
-│  MCP         ├──────────────────────────────┤              │
-│  Memory      │ Composer: full model route,  │              │
-│  Settings    │ effort, / menu, @ files      │              │
-└──────────────┴──────────────────────────────┴──────────────┘
-                     Terminal drawer: PTY · daemon log
-```
-
-- **Kenar çubuğu**: yerel klasör seçiciyle çalışma alanı değiştirici, son ve sabitlenmiş çalışma alanları, açık çalışma alanı sekmeleri, dal ve daemon durumu, on yan sekme ve alt bilgide tema açma/kapama.
-- **Üst çubuk**: oturum başlığı, kimliği ve durumu; swarm rozeti; izin rozeti; yeni oturum düğmesi. Başlığa tıklamak yeniden adlandırma iletişim kutusunu açar (her oturum satırından ve `/rename` ile de kullanılabilir). Yeni oturumlar nötr bir yer tutucuyla başlar, ilk mesajda istemden türetilmiş geçici bir başlık alır ve arka planda etkin model tarafından yanıtı engellemeden iyileştirilir. Model adları asla burada yer almaz.
-- **Composer alanı**: tam model rotası ve akıl yürütme eforu girdi alanında bulunur. Uzun sağlayıcı/model kimlikleri satır kaydırır; asla `...` ile kısaltılmaz. Seçici tam rota listesiyle yukarı doğru açılır.
-- **Denetçi**: Mission (dosya kilitleri ve çakışmalarla canlı swarm ajan ağacı), Diff (birleşik veya yan yana, filtre, kopyala, reddet), Bellek, Snapshot.
-- **Terminal çekmecesi**: gerçek bir `portable-pty` kabuğu ve daemon log takibi.
+1. **Kenar çubuğu**: yerel klasör seçiciyle çalışma alanı değiştirici, son ve sabitlenmiş çalışma alanları, açık sekmeler, dal ve daemon durumu, on yan sekme ve alt bilgide tema düğmesi.
+2. **Üst çubuk**: oturum başlığı, kimliği ve durumu, swarm rozeti, izin rozeti ve yeni oturum düğmesi. Başlığa tıklamak yeniden adlandırma iletişim kutusunu açar (her oturum satırında ve `/rename` ile de var). Yeni oturumlar nötr bir başlıkla başlar; etkin model bu başlığı yanıtı engellemeden arka planda iyileştirir. Model adları burada yer almaz.
+3. **Composer**: tam model rotası ve akıl yürütme eforu girdi alanında durur. Uzun sağlayıcı/model kimlikleri `...` ile kısaltılmaz, satır kaydırır. Seçici tam rota listesiyle yukarı doğru açılır.
+4. **Denetçi**: Mission dosya kilitleri ve çakışmalarla canlı swarm ajan ağacını gösterir. Diff birleşik veya yan yana görünüm, filtre, kopyalama ve reddetme sunar. Bellek ve Snapshot diğer sekmelerdir.
+5. **Terminal çekmecesi**: gerçek bir `portable-pty` kabuğu ve daemon log takibi.
 
 <figure class="shot">
   <img src="/demo/fcode-desktop-diff-panel-dark.webp" width="430" height="307" alt="fcode masaüstü Denetçi Diff paneli, src/middleware/rateLimit.ts dosyasında hız sınırlayıcı düzenlemesini ve Unified ile Side-by-side denetimlerini gösteriyor." loading="lazy" decoding="async" />
@@ -41,6 +30,12 @@ Tek çalışma alanı üzerinde üç sütun:
 ## Bağlam menüleri ve üzerine gelme eylemleri
 
 - Proje satırları üzerine gelme veya klavye odağında `+` (o projede yeni oturum) ve `⋯` simgelerini gösterir. Sağ tıklamak yerelleştirilmiş proje menüsünü açar: Yeni oturum, Klasörü dosya yöneticisinde aç, Terminali burada aç, Proje yolunu kopyala, Ortamı değiştir, Git depolarını incele, Projeyi yenile ve Çalışma alanı listesinden kaldır (yıkıcı değil, diskteki dosyaları asla silmez).
+
+<figure class="shot">
+  <img src="/demo/fcode-desktop-context-menu-dark.webp" width="400" height="360" alt="fcode masaüstü proje satırı ve sağ tık menüsü açık: New session, Open folder in file manager, Open terminal here, Copy project path, Switch environment, Inspect git repos, Refresh project ve Remove from workspace list." loading="lazy" decoding="async" />
+  <figcaption>Yerelleştirilmiş proje menüsü için proje satırına sağ tıkla.</figcaption>
+</figure>
+
 - Oturum satırları Yeniden adlandır ve `⋯` gösterir. Sağ tıklama şunları sunar: Oturumu yeniden adlandır, Oturumu çoğalt / çatalla, Oturum kimliğini kopyala, Sürdürme komutunu kopyala, Transkripti dışa aktar (Markdown) ve onayla oturumu sil. `F2` yeniden adlandırır.
 - Sohbet turları ve kod blokları şunları destekler: Mesajı kopyala (Markdown), Kodu kopyala, Düzenle ve yeniden gönder ve buradan çatalla; seçili metin Markdown olarak kopyalamayı sunar; metin alanları Kes, Kopyala, Yapıştır ve Tümünü seç işlemlerini korur.
 - WebView2 tarayıcı menüsü uygulama genelinde bastırılır. Menüler 8px görünüm alanı payı içinde kalır ve klavye gezinmesini destekler (ok tuşları, Home/End, Enter, Escape, Shift+F10).
@@ -108,6 +103,11 @@ Masaüstü son modu `localStorage` içinde yerel varsayılan olarak tutar (yeni 
 | `auto-edit` | izin verilir | izin verilir | izin verilir |
 | `swarm-auto` | izin verilir | izin verilir | izin verilir |
 
+<figure class="shot">
+  <img src="/demo/fcode-desktop-approval-dark.webp" width="430" height="258" alt="fcode masaüstü onay kartı: apps/desktop/src/main.ts üzerinde bir edit_file çağrısı, açılmış JSON argümanları ve Allow once, Allow session, Deny ile Hide args düğmeleri." loading="lazy" decoding="async" />
+  <figcaption>Argümanları açılmış bir ask modu onay kartı.</figcaption>
+</figure>
+
 `ask` modunda motor `ApprovalRequested` olayını journal'a yazar, masaüstü Bir kez izin ver / Oturumda izin ver / Reddet / Argümanları incele seçeneklerini gösterir ve gönderim yalnızca `ApprovalResolved` sonrasında gerçekleşir. Reddetme dağıtıcıyı asla çağırmaz. Tam sınır için bkz. [Güvenlik Modeli](./security.md).
 :::
 
@@ -116,6 +116,13 @@ Efor etiketi oturum rotasında `#variant` son eki olarak saklanır (`openai/gpt-
 :::
 
 ## Ayarlar merkezi
+
+Ayarlar; sağlayıcıları, modelleri, MCP sunucularını, eklentileri, becerileri ve zamanlamaları tek kenar çubuğunda toplar.
+
+<figure class="shot">
+  <img src="/demo/fcode-desktop-settings-providers-dark.webp" width="420" height="817" alt="fcode masaüstü Settings Providers paneli: Demo, OpenAI, Anthropic, Google Gemini ve OpenRouter satırları wire protokolü, Ready veya Offline durumu, anahtar sayısı ve Manage eylemleriyle listeleniyor." loading="lazy" decoding="async" />
+  <figcaption>Ayarlar, Sağlayıcılar: her kayıtlı sağlayıcı protokolünü, hazır durumunu, anahtar sayısını ve Yönet eylemini gösterir.</figcaption>
+</figure>
 
 - **Sağlayıcı kataloğu**: iki adımlı sağlayıcı sihirbazının (`/providers` veya **Connect Provider**) arkasındaki aranabilir 330 sağlayıcılık liste, ön ayarlar ve özel uç noktalar; aynı doğrulanmış `providers.toml` yolu üzerinden yazar.
 - **Özel sağlayıcı formu**: ad, temel URL, API anahtarı ortam değişkeni, wire protokolü (`openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_native`, `vertex`), sohbet modelleri ve görüntü modelleri. `~/.config/fcode/providers.toml` dosyasına dokunmadan önce adı, URL'yi, ortam değişkenini ve model listesini denetleyen doğrulanmış bir Tauri komutuyla yazılır. Değişiklikleri yüklemek için daemon'u yeniden başlatın.
@@ -140,7 +147,12 @@ Efor etiketi oturum rotasında `#variant` son eki olarak saklanır (`openai/gpt-
 
 ## Terminal ve daemon logu
 
-Terminal sabit bir program çalıştırır: Windows'ta `powershell.exe`, diğer yerlerde `bash`; seçili çalışma alanında. Çağıranlar bir program yolu enjekte edemez. **Daemon log** sekmesi `daemon.log` dosyasını takip eder; bir şey başarısız olduğunda `fcode doctor` da oraya işaret eder.
+<figure class="shot">
+  <img src="/demo/fcode-desktop-terminal-dark.webp" width="380" height="250" alt="fcode masaüstü terminal çekmecesi: Terminal ve Daemon log sekmeleri ile başlatma, loopback dinleme adresi, hazır MCP sunucusu, çalışma alanı, uygulanan düzenleme ve test sonuçlarını gösteren daemon log satırları." loading="lazy" decoding="async" />
+  <figcaption>Daemon log sekmesi açık terminal çekmecesi.</figcaption>
+</figure>
+
+Terminal seçili çalışma alanında sabit bir program çalıştırır: Windows'ta `powershell.exe`, diğer yerlerde `bash`. Çağıranlar bir program yolu enjekte edemez. **Daemon log** sekmesi `daemon.log` dosyasını takip eder; bir şey başarısız olduğunda `fcode doctor` da oraya işaret eder.
 
 ## Derleme
 

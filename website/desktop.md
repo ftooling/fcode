@@ -16,37 +16,16 @@ get the same window back, not a fresh one.
 
 ## Layout
 
-Three columns over one workspace:
+<figure class="shot">
+  <img src="/demo/fcode-desktop-layout-dark.webp" width="1180" height="760" alt="fcode desktop window with numbered red callouts 1 to 5 marking the sidebar, topbar, composer, inspector and terminal drawer." loading="lazy" decoding="async" />
+  <figcaption>The desktop shell: 1 sidebar, 2 topbar, 3 composer, 4 inspector, 5 terminal drawer.</figcaption>
+</figure>
 
-```text
-┌──────────────┬──────────────────────────────┬──────────────┐
-│ Sidebar      │ Topbar: session, status,     │ Inspector    │
-│  workspace   │ permission, + Session        │  Mission     │
-│  Sessions    ├──────────────────────────────┤  Diff        │
-│  Swarm       │ Chat: reasoning, tool cards, │  Memory      │
-│  Schedules   │ markdown, usage              │  Snapshot    │
-│  MCP         ├──────────────────────────────┤              │
-│  Memory      │ Composer: full model route,  │              │
-│  Settings    │ effort, / menu, @ files      │              │
-└──────────────┴──────────────────────────────┴──────────────┘
-                     Terminal drawer: PTY · daemon log
-```
-
-- **Sidebar**: workspace switcher with the native folder picker, recent and
-  pinned workspaces, open-workspace tabs, branch and daemon status, the ten side
-  tabs, and a theme toggle in the footer.
-- **Topbar**: session title, id and status; the swarm pill; the permission pill;
-  the new-session button. Clicking the title opens a rename dialog (also
-  available from each session row and `/rename`). New sessions start with a
-  neutral placeholder, get a prompt-derived provisional title on the first
-  message, and are refined in the background by the active model without
-  blocking the answer. Model names never live here.
-- **Composer deck**: the full model route and reasoning effort live in the
-  input area. Long provider/model IDs wrap; they are never truncated with `...`.
-  The picker opens upward with a full-route list.
-- **Inspector**: Mission (live swarm agent tree with file locks and conflicts),
-  Diff (unified or side-by-side, filter, copy, reject), Memory, Snapshot.
-- **Terminal drawer**: a real `portable-pty` shell plus a daemon log tail.
+1. **Sidebar**: workspace switcher with the native folder picker, recent and pinned workspaces, open tabs, branch and daemon status, ten side tabs, and the theme toggle in the footer.
+2. **Topbar**: session title, id and status, swarm pill, permission pill, and new-session button. Clicking the title opens the rename dialog (also on each session row and through `/rename`). New sessions start with a neutral placeholder title that the active model refines in the background. Model names never live here.
+3. **Composer**: the full model route and reasoning effort sit in the input area. Long provider/model IDs wrap and are never truncated with `...`. The picker opens upward with the full route list.
+4. **Inspector**: Mission shows the live swarm agent tree with file locks and conflicts. Diff offers unified or side-by-side, filter, copy, and reject. Memory and Snapshot complete the tabs.
+5. **Terminal drawer**: a real `portable-pty` shell plus a daemon log tail.
 
 <figure class="shot">
   <img src="/demo/fcode-desktop-diff-panel-dark.webp" width="430" height="307" alt="fcode desktop Inspector Diff panel showing a rate limiter edit to src/middleware/rateLimit.ts with Unified and Side-by-side controls." loading="lazy" decoding="async" />
@@ -60,6 +39,12 @@ Three columns over one workspace:
   Open folder in file manager, Open terminal here, Copy project path, Switch
   environment, Inspect git repos, Refresh project, and Remove from workspace
   list (non-destructive, never deletes files on disk).
+
+<figure class="shot">
+  <img src="/demo/fcode-desktop-context-menu-dark.webp" width="400" height="360" alt="fcode desktop project row with its right-click menu open, listing New session, Open folder in file manager, Open terminal here, Copy project path, Switch environment, Inspect git repos, Refresh project and Remove from workspace list." loading="lazy" decoding="async" />
+  <figcaption>Right-click a project row for the localized project menu.</figcaption>
+</figure>
+
 - Session rows reveal Rename and `⋯`. Right-clicking offers Rename session,
   Duplicate / fork session, Copy session ID, Copy resume command, Export
   transcript (Markdown), and Delete session with confirmation. `F2` renames.
@@ -144,6 +129,11 @@ enforces it inside the dispatcher, before any tool runs:
 | `auto-edit` | allowed | allowed | allowed |
 | `swarm-auto` | allowed | allowed | allowed |
 
+<figure class="shot">
+  <img src="/demo/fcode-desktop-approval-dark.webp" width="430" height="258" alt="fcode desktop approval card for an edit_file call on apps/desktop/src/main.ts, showing expanded JSON arguments and Allow once, Allow session, Deny and Hide args buttons." loading="lazy" decoding="async" />
+  <figcaption>An ask mode approval card with expanded arguments.</figcaption>
+</figure>
+
 In `ask` mode the engine journals `ApprovalRequested`, the desktop shows Allow
 once / Allow session / Deny / Inspect args, and dispatch happens only after
 `ApprovalResolved`. Deny never calls the dispatcher. See the
@@ -157,6 +147,13 @@ variant is a client hint, stripped before the HTTP call.
 :::
 
 ## Settings hub
+
+Settings groups providers, models, MCP servers, plugins, skills, and schedules in one sidebar.
+
+<figure class="shot">
+  <img src="/demo/fcode-desktop-settings-providers-dark.webp" width="420" height="817" alt="fcode desktop Settings Providers pane listing Demo, OpenAI, Anthropic, Google Gemini and OpenRouter rows with wire protocol, Ready or Offline status, key count and Manage actions." loading="lazy" decoding="async" />
+  <figcaption>Settings, Providers: each saved provider shows its protocol, readiness, keys, and a Manage action.</figcaption>
+</figure>
 
 - **Provider catalog**: the searchable 330 provider list behind the two-step
   provider wizard (`/providers` or **Connect Provider**), the presets, and
@@ -210,10 +207,14 @@ variant is a client hint, stripped before the HTTP call.
 
 ## Terminal and daemon log
 
-The terminal runs a fixed program: `powershell.exe` on Windows, `bash`
-elsewhere: in the selected workspace. Callers cannot inject a program path. The
-**Daemon log** tab tails `daemon.log`, which is where `fcode doctor` points when
-something fails.
+<figure class="shot">
+  <img src="/demo/fcode-desktop-terminal-dark.webp" width="380" height="250" alt="fcode desktop terminal drawer with Terminal and Daemon log tabs and daemon log lines showing startup, loopback listening address, MCP server ready, workspace, applied edit and test results." loading="lazy" decoding="async" />
+  <figcaption>The terminal drawer with its Daemon log tab open.</figcaption>
+</figure>
+
+The terminal runs a fixed program in the selected workspace: `powershell.exe` on
+Windows, `bash` elsewhere. Callers cannot inject a program path. The **Daemon
+log** tab tails `daemon.log`, where `fcode doctor` points when something fails.
 
 ## Build
 

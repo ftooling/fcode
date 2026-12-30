@@ -16,24 +16,11 @@ replayable by the TUI and the desktop.
 
 ## Lifecycle
 
-```text
-RunStarted
-  AgentSpawned(orchestrator)
-  AgentSpawned(planner)
-  PlanProposed { tasks }
-  AgentSpawned(critic)
-  CriticReviewed { approved, notes }
-    approved = false -> RunFailed (zero workers)
-    provider failure -> RouteChanged -> critic fallback -> CriticReviewed
-  for each task (semaphore-capped):
-    AgentSpawned(worker, worktree?)
-    FileTouched(declared paths)
-    ToolStarted / ToolFinished (relayed from the worker session)
-    FileTouched(actual writes)
-    ConflictDetected (if another worker owns a path)
-    AgentCompleted { ok, summary }
-  RunCompleted { ok, summary, workers }
-```
+<figure class="shot">
+  <img class="dark-only" src="/diagrams/swarm-lifecycle-dark.svg" width="720" height="446" alt="Swarm run lifecycle diagram: RunStarted, PlanProposed, CriticReviewed, Workers per task and RunCompleted; a veto or invalid JSON fails the run with zero workers, and declared paths lock before each worker runs." loading="lazy" decoding="async" />
+  <img class="light-only" src="/diagrams/swarm-lifecycle-light.svg" width="720" height="446" alt="Light-theme swarm run lifecycle diagram: RunStarted, PlanProposed, CriticReviewed, Workers per task and RunCompleted; a veto or invalid JSON fails the run with zero workers, and declared paths lock before each worker runs." loading="lazy" decoding="async" />
+  <figcaption>Critic approval gates the workers. Each worker gets a journaled session, a worktree when enabled, and path locks.</figcaption>
+</figure>
 
 A malformed plan fails with `InvalidPlan`; a critic veto fails with `Rejected`.
 Both are terminal and visible, and leave zero workers running.
