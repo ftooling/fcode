@@ -191,38 +191,45 @@ for (const width of WIDTHS) {
       for (const section of ["plugins", "skills"]) {
         await settings.locator(`.settings-hub-nav [data-settings='${section}']`).click();
         await expect(settings.locator(".hub-plugins .plugin-list")).toBeVisible();
-        await page.evaluate(() => {
-          document.querySelectorAll(".hub-plugins .plugin-list .plugin-card").forEach((card, index) => {
-            if (index === 0) {
-              const meta = card.querySelector(":scope > .meta:not(.plugin-path)");
-              if (meta) {
-                meta.textContent = "This is a very long extension note that should wrap cleanly inside its own card without extending past the list edge "
-                  + "abcdefghijklmnopqrstuvwxyz0123456789".repeat(2)
-                  + " unbreakable_token_without_spaces_abcdefghijklmnopqrstuvwxyz0123456789";
-              }
+        const missingTargets = await page.evaluate((sectionName) => {
+          const root = document.querySelector(`[data-plugins-section='${sectionName}']`);
+          if (!root) return ["section"];
+          const missing = [];
+          const note = root.querySelector(".plugin-card > .meta:not(.plugin-path)");
+          if (note) {
+            note.textContent = "This is a very long extension note that should wrap cleanly inside its own card without extending past the list edge "
+              + "abcdefghijklmnopqrstuvwxyz0123456789".repeat(2)
+              + " unbreakable_token_without_spaces_abcdefghijklmnopqrstuvwxyz0123456789";
+          } else {
+            missing.push("note");
+          }
+          const title = root.querySelector(".plugin-card-title strong");
+          if (title) {
+            title.textContent = "very-long-extension-name-without-any-spaces-abcdefghijklmnopqrstuvwxyz0123456789";
+          } else {
+            missing.push("name");
+          }
+          if (sectionName === "plugins") {
+            const meta = root.querySelector(".plugin-card-meta");
+            if (meta) {
+              const badge = document.createElement("span");
+              badge.className = "badge";
+              badge.textContent = "a-very-long-capability-without-spaces-abcdefghijklmnopqrstuvwxyz0123456789";
+              meta.appendChild(badge);
+            } else {
+              missing.push("capability badge");
             }
-            if (index === 1) {
-              const title = card.querySelector(".plugin-card-title strong");
-              if (title) title.textContent = "very-long-extension-name-without-any-spaces-abcdefghijklmnopqrstuvwxyz0123456789";
-            }
-            if (index === 2) {
-              const meta = card.querySelector(".plugin-card-meta");
-              if (meta) {
-                const badge = document.createElement("span");
-                badge.className = "badge";
-                badge.textContent = "a-very-long-capability-without-spaces-abcdefghijklmnopqrstuvwxyz0123456789";
-                meta.appendChild(badge);
-              }
-            }
-            if (index === 3) {
-              const path = card.querySelector(".plugin-path");
-              if (path) {
-                path.textContent = "/very/long/path/that/should/not/overflow/the/extension/card/abcdefghijklmnopqrstuvwxyz0123456789/"
-                  + "segment/".repeat(15);
-              }
-            }
-          });
-        });
+          }
+          const path = root.querySelector(".plugin-path");
+          if (path) {
+            path.textContent = "/very/long/path/that/should/not/overflow/the/extension/card/abcdefghijklmnopqrstuvwxyz0123456789/"
+              + "segment/".repeat(15);
+          } else {
+            missing.push("path");
+          }
+          return missing;
+        }, section);
+        expect(missingTargets, `${section} stress targets`).toEqual([]);
         await auditList(
           page,
           `${section} cards with long notes`,
