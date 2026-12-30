@@ -252,7 +252,7 @@ export function showHelpModal(): void {
       <code>/providers</code> · ${escapeHtml(t("modal.helpCmdProviders"))}<br/>
       <code>/plugins</code> · ${escapeHtml(t("modal.helpCmdPlugins"))}<br/>
       <code>/usage</code> · ${escapeHtml(t("modal.helpCmdUsage"))}<br/>
-      <code>/language en|tr</code> · ${escapeHtml(t("modal.helpCmdLanguage"))}<br/>
+      <code>/language en|tr|fa</code> · ${escapeHtml(t("modal.helpCmdLanguage"))}<br/>
       <code>/memory &lt;text&gt;</code> · ${escapeHtml(t("modal.helpCmdMemory"))}<br/>
       <code>/undo</code> · ${escapeHtml(t("modal.helpCmdUndo"))}
     </div></div>

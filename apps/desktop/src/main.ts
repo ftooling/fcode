@@ -57,7 +57,7 @@ import {
 } from "./components/shell";
 import { openRenameSessionDialog } from "./components/shell-events";
 import { initTerminal, toggleTerminal } from "./components/terminal";
-import { getLocale, setLocale, t } from "./i18n";
+import { getLocale, isLocale, setLocale, t } from "./i18n";
 import { displayWorkspacePath, sessionDisplayTitle, workspaceName } from "./lib/format";
 import { runSessionPollTick } from "./lib/tray-activity";
 import { createStartupRestoreGate, createStartupSelection, withDaemonReconnect } from "./lib/startup-restore";
@@ -334,7 +334,7 @@ async function bootPopover(): Promise<void> {
   }).catch(() => {});
   void listen<string>("tray-locale-changed", (event) => {
     const locale = String(event.payload ?? "").trim();
-    if (locale !== "en" && locale !== "tr") return;
+    if (!isLocale(locale)) return;
     setLocale(locale);
     heading.textContent = t("tray.popover.title");
     refreshButton.textContent = t("tray.popover.refresh");
@@ -418,7 +418,7 @@ async function boot(): Promise<void> {
     }
   })();
   const justUpdatedFrom = String(restoreState.just_updated_from ?? "") || storedUpdatedFrom;
-  if (typeof restoreState.locale === "string" && (restoreState.locale === "en" || restoreState.locale === "tr")) {
+  if (isLocale(restoreState.locale)) {
     persistLocale(restoreState.locale);
   }
   if (

@@ -43,7 +43,7 @@ export function mockDaemon() {
     telemetry_otlp_endpoint: "",
   };
   if (typeof persisted.theme === "string") settings.theme = persisted.theme;
-  if (persisted.locale === "en" || persisted.locale === "tr") settings.locale = persisted.locale;
+  if (persisted.locale === "en" || persisted.locale === "tr" || persisted.locale === "fa") settings.locale = persisted.locale;
   if (typeof persisted.diagnostics_enabled === "boolean") settings.diagnostics_enabled = persisted.diagnostics_enabled;
   if (typeof persisted.crash_reports_enabled === "boolean") settings.crash_reports_enabled = persisted.crash_reports_enabled;
   if (typeof persisted.update_check_enabled === "boolean") settings.update_check_enabled = persisted.update_check_enabled;

@@ -18,7 +18,7 @@ import { switchTerminalTab, toggleTerminal } from "./terminal";
 import { handleStarterPrompt } from "./welcome";
 import { openImporterModal } from "./importer-modal";
 import { bindSessionInfoEvents, toggleSessionInfo } from "./session-info";
-import { t } from "../i18n";
+import { isLocale, t } from "../i18n";
 import { cleanSessionTitle, displayWorkspacePath, escapeHtml, type Json } from "../lib/format";
 import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
 import { bindGlobalKeymap } from "../shortcuts/keymap";
@@ -920,7 +920,7 @@ function bindUtilityChrome(showShellView: (view: ShellView) => void): void {
     }
 
     const localeBtn = target.closest<HTMLElement>("[data-set-locale]")?.dataset.setLocale;
-    if (localeBtn === "en" || localeBtn === "tr") {
+    if (isLocale(localeBtn)) {
       await switchLocale(localeBtn);
       rerenderActive();
       renderChat();

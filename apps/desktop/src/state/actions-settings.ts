@@ -5,7 +5,7 @@
 //! update-management actions.
 
 import { apiGet, apiPatch, apiPost, applyUpdateAndRestart, isTauri } from "../api/client";
-import { t, type Locale } from "../i18n";
+import { isLocale, LOCALE_OPTIONS, t, type Locale } from "../i18n";
 import type { Json } from "../lib/format";
 import { THEME_OPTIONS } from "../lib/themes";
 import { pickReadyChatModel, persistLocale, setBaseModel, state } from "./store";
@@ -92,7 +92,7 @@ export async function loadProviderCatalog(query = ""): Promise<void> {
 export async function syncSettingsFromDaemon(): Promise<void> {
   try {
     const res = await apiGet<Json>(`/api/v1/settings?cwd=${encodeURIComponent(state.cwd)}`);
-    if (res.locale === "en" || res.locale === "tr") {
+    if (isLocale(res.locale)) {
       persistLocale(res.locale);
       hooks.applyLocaleToChrome();
     }
@@ -373,7 +373,10 @@ export async function restartToUpdate(): Promise<void> {
 /** Slash commands owned by the settings surface. */
 export async function handleSettingsSlash(command: string, arg: string): Promise<boolean> {
   if (command === "/language") {
-    const next = arg === "tr" ? "tr" : arg === "en" ? "en" : state.locale === "en" ? "tr" : "en";
+    const codes = LOCALE_OPTIONS.map((option) => option.code);
+    const next = isLocale(arg)
+      ? arg
+      : codes[(codes.indexOf(state.locale) + 1) % codes.length];
     await switchLocale(next);
     return true;
   }

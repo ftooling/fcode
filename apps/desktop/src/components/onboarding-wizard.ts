@@ -9,7 +9,7 @@
 
 import { apiGet, apiPatch, apiPost } from "../api/client";
 import { renderBrandMarkMarkup } from "./brand-lockup";
-import { t, type Locale } from "../i18n";
+import { isLocale, LOCALE_OPTIONS, t, type Locale } from "../i18n";
 import { escapeHtml, type Json } from "../lib/format";
 import { persistLocale, state } from "../state/store";
 import type { ThemeId } from "../state/types";
@@ -65,7 +65,7 @@ function swatchMarkup(
 
 export function renderOnboardingModal(opts: OnboardingOptions): HTMLElement {
   let step = 1;
-  let locale: Locale = state.locale === "tr" ? "tr" : "en";
+  let locale: Locale = isLocale(state.locale) ? state.locale : "en";
   let theme: ThemeId = state.theme;
   let diagnosticsEnabled = state.diagnosticsEnabled;
   let mcpServers: string[] = [];
@@ -115,8 +115,10 @@ export function renderOnboardingModal(opts: OnboardingOptions): HTMLElement {
     `<section class="onboarding-body">
       <h3>${escapeHtml(t("settings.language"))}</h3>
       <div class="onboarding-choice-row">
-        <button type="button" class="onboarding-choice${locale === "en" ? " active" : ""}" data-onboarding-locale="en">English</button>
-        <button type="button" class="onboarding-choice${locale === "tr" ? " active" : ""}" data-onboarding-locale="tr">Türkçe</button>
+        ${LOCALE_OPTIONS.map(
+          (option) =>
+            `<button type="button" class="onboarding-choice${locale === option.code ? " active" : ""}" data-onboarding-locale="${option.code}" lang="${option.code}">${escapeHtml(option.label)}</button>`,
+        ).join("\n        ")}
       </div>
       <h3>${escapeHtml(t("settings.theme"))}</h3>
       <div class="onboarding-swatches">${THEMES.map((swatch) => swatchMarkup(swatch, theme)).join("")}</div>
@@ -239,7 +241,9 @@ export function renderOnboardingModal(opts: OnboardingOptions): HTMLElement {
   const bind = () => {
     card.querySelectorAll<HTMLElement>("[data-onboarding-locale]").forEach((button) => {
       button.addEventListener("click", () => {
-        locale = button.dataset.onboardingLocale === "tr" ? "tr" : "en";
+        const nextLocale = button.dataset.onboardingLocale;
+        if (!isLocale(nextLocale)) return;
+        locale = nextLocale;
         persistLocale(locale);
         paint();
       });

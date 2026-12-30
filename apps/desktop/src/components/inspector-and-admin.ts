@@ -7,7 +7,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { apiDelete, apiGet, apiPatch, apiPost, isTauri, openExternalUrl } from "../api/client";
 import { applyMcpAuthVisibility, openConfigTarget, openRawConfigModal, selectMcpTab } from "./raw-config";
-import { t } from "../i18n";
+import { isLocale, t } from "../i18n";
 import { escapeHtml, formatId, workspaceName, type Json } from "../lib/format";
 import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
 import {
@@ -836,7 +836,7 @@ export function bindModalInteractions(ctx: {
       return;
     }
     const localeBtn = target.closest<HTMLElement>("[data-set-locale]")?.dataset.setLocale;
-    if (localeBtn === "en" || localeBtn === "tr") {
+    if (isLocale(localeBtn)) {
       await switchLocale(localeBtn);
       return;
     }
