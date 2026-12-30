@@ -762,6 +762,7 @@
   "composer.imageDimensions": "Image dimensions exceed the {size}px limit.",
   "composer.imageDuplicate": "That image is already attached.",
   "composer.imageUnreadable": "Could not read that image.",
+  "composer.promptRestored": "Session was not created. Your prompt was restored to the composer.",
   "brand.tagline": "native coding-agent harness",
   "composer.cancelQueued": "Cancel queued prompt",
   "composer.editQueued": "Edit queued prompt",

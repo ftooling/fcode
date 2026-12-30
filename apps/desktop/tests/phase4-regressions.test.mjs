@@ -72,6 +72,16 @@ function loadTsModule(rel, stubs = {}) {
 const { createSelectionQueue } = loadTsModule("src/lib/selection-queue.ts");
 
 function createActionsModule() {
+  const promptEl = {
+    value: "",
+    focused: false,
+    focus() {
+      this.focused = true;
+    },
+    dispatchEvent() {
+      return true;
+    },
+  };
   const state = {
     session: "session-1",
     sessionSummary: null,
@@ -130,6 +140,7 @@ function createActionsModule() {
   };
   let apiGetImpl = async (path) => (path.includes("/events") ? { events: [] } : {});
   let apiPostImpl = async () => ({});
+  let parseMentionPathsImpl = () => [];
   const stubs = {
     "../api/client": {
       apiGet: async (path) => apiGetImpl(path),
@@ -155,7 +166,9 @@ function createActionsModule() {
       statusClass: () => "",
       workspaceName: (path) => String(path).split("/").filter(Boolean).pop() ?? "",
     },
-    "../lib/mentions": { parseMentionPaths: () => [] },
+    "../lib/mentions": {
+      parseMentionPaths: (text, files) => parseMentionPathsImpl(text, files),
+    },
     "../lib/selection-queue": { selectionQueue: createSelectionQueue() },
     "../lib/session-transcript": { buildTranscriptMarkdown: () => "" },
     "./actions-vertical": {
@@ -200,7 +213,7 @@ function createActionsModule() {
       state,
     },
     "./actions-context": {
-      el: () => null,
+      el: (selector) => (selector === "#prompt" ? promptEl : null),
       hooks,
       pushSystemNote: () => {},
       syncWindowTitle: () => {},
@@ -218,11 +231,15 @@ function createActionsModule() {
     state,
     toasts,
     calls,
+    prompt: promptEl,
     setApiGet: (fn) => {
       apiGetImpl = fn;
     },
     setApiPost: (fn) => {
       apiPostImpl = fn;
+    },
+    setParseMentionPaths: (fn) => {
+      parseMentionPathsImpl = fn;
     },
   };
 }
@@ -482,6 +499,96 @@ test("sendPrompt keeps the captured session when a switch happens during repo sy
       (item) => item.text === "session A prompt" && item.sessionId === "session-A",
     ),
   );
+});
+
+test("cancelled session creation restores the submitted prompt to the composer", async () => {
+  const harness = createActionsModule();
+  harness.state.session = null;
+  harness.state.selectionEpoch = 1;
+  harness.state.attachments = [
+    { name: "diagram.png", kind: "image", dataBase64: "AAAA", mimeType: "image/png" },
+  ];
+  let releaseCreate;
+  harness.setApiPost(async (path) => {
+    if (path === "/api/v1/sessions") {
+      return new Promise((resolve) => {
+        releaseCreate = () => resolve({ session: { id: "session-cancelled" } });
+      });
+    }
+    return {};
+  });
+  const pending = harness.actions.sendPrompt("keep this prompt");
+  for (let attempt = 0; attempt < 20 && !releaseCreate; attempt += 1) await tick();
+  assert.ok(releaseCreate, "session creation should be in flight");
+  harness.actions.newDraft();
+  await pending;
+  assert.equal(harness.prompt.value, "keep this prompt");
+  assert.equal(harness.prompt.focused, true);
+  assert.equal(harness.state.attachments.length, 1);
+  assert.equal(harness.state.attachments[0].name, "diagram.png");
+  assert.ok(harness.toasts.includes("composer.promptRestored"));
+  assert.equal(harness.calls.filter((call) => call.path.endsWith("/prompt")).length, 0);
+  releaseCreate();
+  await tick();
+});
+
+test("first prompt resolves mentions against its originating workspace after a switch", async () => {
+  const harness = createActionsModule();
+  harness.state.session = null;
+  harness.state.selectionEpoch = 1;
+  harness.state.cwd = "/workspace/A";
+  harness.state.activeEnvironmentId = "local";
+  harness.state.workspaceFiles = [];
+  harness.setParseMentionPaths((text, files) =>
+    text.includes("@README.md") && files.includes("README.md") ? ["README.md"] : [],
+  );
+  const getPaths = [];
+  let releaseCreate;
+  harness.setApiGet(async (path) => {
+    getPaths.push(path);
+    if (path.startsWith("/api/v1/files?")) return { files: ["README.md"] };
+    if (path.startsWith("/api/v1/files/content?")) {
+      return {
+        content: path.includes(encodeURIComponent("/workspace/A"))
+          ? "# workspace A readme"
+          : "# workspace B readme",
+      };
+    }
+    if (path.includes("/events")) return { events: [] };
+    return {};
+  });
+  harness.setApiPost(async (path) => {
+    if (path === "/api/v1/sessions") {
+      return new Promise((resolve) => {
+        releaseCreate = () => resolve({ session: { id: "session-new" } });
+      });
+    }
+    if (path.endsWith("/prompt")) return { stop: "completed" };
+    return {};
+  });
+  const pending = harness.actions.sendPrompt("inspect @README.md");
+  for (let attempt = 0; attempt < 20 && !releaseCreate; attempt += 1) await tick();
+  assert.ok(releaseCreate, "session creation should be in flight");
+  const switching = harness.actions.switchSession("session-B");
+  harness.state.cwd = "/workspace/B";
+  harness.state.activeEnvironmentId = "ssh:b";
+  harness.state.workspaceFiles = [];
+  releaseCreate();
+  await Promise.all([pending, switching]);
+  const prompts = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].path, "/api/v1/sessions/session-new/prompt");
+  assert.match(prompts[0].body.text, /# workspace A readme/);
+  assert.equal(prompts[0].body.text.includes("workspace B"), false);
+  const authorize = harness.calls.find((call) => call.path === "/api/v1/workspaces/authorize");
+  assert.equal(authorize.body.cwd, "/workspace/A");
+  assert.equal(authorize.body.environment_id, "local");
+  const fileGets = getPaths.filter((path) => path.startsWith("/api/v1/files"));
+  assert.ok(fileGets.length >= 2);
+  for (const path of fileGets) {
+    assert.ok(path.includes(`cwd=${encodeURIComponent("/workspace/A")}`), path);
+    assert.ok(path.includes("environment_id=local"), path);
+  }
 });
 
 test("busy-409 retry stays bound to its originating session after a switch", async () => {

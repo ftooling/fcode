@@ -1595,6 +1595,83 @@ test("cancelled deferred environment sync reconciles completed daemon write", as
   assert.equal(daemonActive, "local");
 });
 
+test("cancelled environment intents reconcile to the current UI selection", async () => {
+  const holds = new Map();
+  const activePosts = [];
+  let daemonActive = "local";
+  const parseEnv = (raw) => {
+    if (raw === "/workspace/a") {
+      return {
+        kind: "ssh",
+        isRemote: true,
+        envId: "ssh:a",
+        name: "a",
+        posixPath: "/srv/a",
+        rawPath: "ssh:a:/srv/a",
+      };
+    }
+    if (raw === "/workspace/b") {
+      return {
+        kind: "ssh",
+        isRemote: true,
+        envId: "ssh:b",
+        name: "b",
+        posixPath: "/srv/b",
+        rawPath: "ssh:b:/srv/b",
+      };
+    }
+    return {
+      kind: "local",
+      isRemote: false,
+      envId: "local",
+      name: "",
+      posixPath: "",
+      rawPath: String(raw),
+    };
+  };
+  const harness = createWorkspaceActionsHarness({
+    parseWorkspaceEnvironment: parseEnv,
+    apiPost: async (path, body) => {
+      if (path === "/api/v1/environments/active") {
+        const id = String(body?.id ?? "");
+        activePosts.push(id);
+        daemonActive = id;
+        if (id === "ssh:a" || id === "ssh:b") {
+          await new Promise((resolve) => {
+            holds.set(id, resolve);
+          });
+        }
+      }
+      return {};
+    },
+  });
+  const restoringA = harness.actions.openWorkspace("/workspace/a", {
+    preserveSelectionEpoch: true,
+    selectionSource: "startup",
+  });
+  for (let attempt = 0; attempt < 20 && !holds.has("ssh:a"); attempt += 1) {
+    await nextWorkspaceTick();
+  }
+  assert.ok(holds.has("ssh:a"), "startup environment write should be pending");
+  const openingB = harness.actions.openWorkspace("/workspace/b");
+  for (let attempt = 0; attempt < 20 && !holds.has("ssh:b"); attempt += 1) {
+    await nextWorkspaceTick();
+  }
+  assert.ok(holds.has("ssh:b"), "second environment write should be pending");
+  assert.equal(harness.state.activeEnvironmentId, "local");
+
+  harness.newDraft();
+  holds.get("ssh:b")();
+  await openingB;
+  holds.get("ssh:a")();
+  await restoringA;
+  for (let attempt = 0; attempt < 5; attempt += 1) await nextWorkspaceTick();
+
+  assert.equal(daemonActive, "local");
+  assert.equal(harness.state.activeEnvironmentId, "local");
+  assert.equal(activePosts.at(-1), "local");
+});
+
 test("desktop boot retries startup restoration on reconnect and ends the block", async () => {
   const { createStartupRestoreGate, withDaemonReconnect } = loadTsModule("src/lib/startup-restore.ts");
   assert.ok(mainTs.includes("createStartupRestoreGate"));

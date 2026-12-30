@@ -42,7 +42,7 @@ import {
 import { el, hooks, pushSystemNote, syncWindowTitle } from "./actions-context";
 import { handleSettingsSlash, patchSettings, refreshCatalog } from "./actions-settings";
 import { handleWorkspaceSlash } from "./actions-workspace";
-import type { MessageImageView, PermissionMode, ToolView, UiState } from "./types";
+import type { Attachment, MessageImageView, PermissionMode, ToolView, UiState } from "./types";
 
 const ACTIVE_SESSION_STORAGE = "fcode-active-session";
 
@@ -894,6 +894,34 @@ function scheduleQueueDrain(sessionId: string | null, delay = 200): void {
   }, delay);
 }
 
+interface PromptWorkspaceContext {
+  cwd: string;
+  envId: string;
+  files: string[];
+}
+
+function capturePromptWorkspaceContext(): PromptWorkspaceContext {
+  return {
+    cwd: state.cwd,
+    envId: (state.activeEnvironmentId || "local").trim() || "local",
+    files: [...state.workspaceFiles],
+  };
+}
+
+/** Put a cancelled prompt back into the composer so the user keeps their text. */
+function restorePromptDraft(text: string, attachments: Attachment[] = []): void {
+  if (attachments.length > 0 && state.attachments.length === 0) {
+    state.attachments = attachments.map((attachment) => ({ ...attachment }));
+  }
+  const prompt = el<HTMLTextAreaElement>("#prompt");
+  if (prompt) {
+    prompt.value = text;
+    prompt.focus();
+    prompt.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  hooks.renderChat();
+}
+
 export async function sendPrompt(text: string): Promise<void> {
   const trimmed = text.trim();
   const hasImages = state.attachments.some((a) => a.kind === "image");
@@ -910,6 +938,10 @@ export async function sendPrompt(text: string): Promise<void> {
     queueFollowUp(trimmed, state.session);
     return;
   }
+  // Bind the prompt to the workspace/environment visible at submit time so a
+  // queued session or workspace switch cannot redirect mention resolution.
+  const workspaceContext = capturePromptWorkspaceContext();
+  const draftAttachments = state.attachments.map((attachment) => ({ ...attachment }));
   let targetSession = state.session;
   const createdForPrompt = !targetSession;
   if (!targetSession) {
@@ -917,11 +949,15 @@ export async function sendPrompt(text: string): Promise<void> {
       targetSession = await ensureSession();
     } catch (error) {
       hooks.toast(`session failed: ${String(error)}`);
+      restorePromptDraft(text, draftAttachments);
       return;
     }
-    if (!targetSession) return;
+    if (!targetSession) {
+      restorePromptDraft(text, draftAttachments);
+      hooks.toast(t("composer.promptRestored"));
+      return;
+    }
   }
-  if (!targetSession) return;
   clearQueueDrainForSession(targetSession);
   // Capture the target session before any synchronization await so a mid-await
   // session switch cannot redirect this prompt into another conversation.
@@ -936,32 +972,43 @@ export async function sendPrompt(text: string): Promise<void> {
       queueFollowUp(trimmed, targetSession);
       return;
     }
-    await submitPromptText(trimmed, targetSession);
+    await submitPromptText(trimmed, targetSession, workspaceContext);
   } finally {
     submitInFlight = false;
   }
 }
 
 /** Resolve `@path` mentions into a bounded attached-file context block. */
-async function buildMentionContext(text: string): Promise<string> {
+async function buildMentionContext(
+  text: string,
+  context: PromptWorkspaceContext = capturePromptWorkspaceContext(),
+): Promise<string> {
   if (!text.includes("@")) return "";
-  if (state.workspaceFiles.length === 0 && state.cwd) {
-    const envId = state.activeEnvironmentId || "local";
+  const { cwd, envId } = context;
+  let files = context.files;
+  if (files.length === 0 && cwd) {
     try {
-      await apiPost("/api/v1/workspaces/authorize", { cwd: state.cwd, environment_id: envId });
+      await apiPost("/api/v1/workspaces/authorize", { cwd, environment_id: envId });
     } catch {
       // Older daemons may not expose explicit authorization.
     }
     try {
-      const files = await apiGet<{ files?: string[] }>(
-        `/api/v1/files?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(envId)}&limit=5000`,
+      const res = await apiGet<{ files?: string[] }>(
+        `/api/v1/files?cwd=${encodeURIComponent(cwd)}&environment_id=${encodeURIComponent(envId)}&limit=5000`,
       );
-      if (Array.isArray(files.files)) state.workspaceFiles = files.files.map(String);
+      if (Array.isArray(res.files)) {
+        files = res.files.map(String);
+        context.files = files;
+        const currentEnv = (state.activeEnvironmentId || "local").trim() || "local";
+        if (state.cwd === cwd && currentEnv === envId) {
+          state.workspaceFiles = files;
+        }
+      }
     } catch {
       return "";
     }
   }
-  const paths = parseMentionPaths(text, state.workspaceFiles);
+  const paths = parseMentionPaths(text, files);
   if (paths.length === 0) return "";
   const blocks: string[] = [];
   let budget = 48 * 1024;
@@ -969,7 +1016,7 @@ async function buildMentionContext(text: string): Promise<string> {
     if (budget <= 0) break;
     try {
       const res = await apiGet<{ content?: string; truncated?: boolean }>(
-        `/api/v1/files/content?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(state.activeEnvironmentId || "local")}&path=${encodeURIComponent(mentioned)}`,
+        `/api/v1/files/content?cwd=${encodeURIComponent(cwd)}&environment_id=${encodeURIComponent(envId)}&path=${encodeURIComponent(mentioned)}`,
       );
       const raw = String(res.content ?? "");
       const slice = raw.slice(0, Math.min(budget, 16_000));
@@ -987,6 +1034,7 @@ async function buildMentionContext(text: string): Promise<string> {
 async function submitPromptText(
   trimmed: string,
   targetSession: string | null = state.session,
+  workspaceContext: PromptWorkspaceContext = capturePromptWorkspaceContext(),
 ): Promise<void> {
   const session = targetSession;
   if (!session) return;
@@ -1011,7 +1059,7 @@ async function submitPromptText(
   const attachmentContext = filePaths.length
     ? `\n\nAttached files (read them before acting):\n${filePaths.map((path) => `- ${path}`).join("\n")}`
     : "";
-  const mentionContext = await buildMentionContext(trimmed);
+  const mentionContext = await buildMentionContext(trimmed, workspaceContext);
   const promptText = `${trimmed}${attachmentContext}${mentionContext}`;
   pendingUserImages = imageViews;
   pendingUserPromptText = promptText;

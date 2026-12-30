@@ -254,10 +254,21 @@ function scopeContextToEpoch(context: SelectionContext, epoch: number): Selectio
 interface EnvironmentIntent {
   serial: number;
   id: string;
+  isCancelled: () => boolean;
 }
 
+const MAX_ENVIRONMENT_INTENTS = 32;
+const environmentIntents: EnvironmentIntent[] = [];
 let environmentIntentSerial = 0;
-let latestEnvironmentIntent: EnvironmentIntent | null = null;
+
+/** Return the newest environment intent whose selection was not cancelled. */
+function latestActiveEnvironmentIntent(): EnvironmentIntent | null {
+  for (let index = environmentIntents.length - 1; index >= 0; index -= 1) {
+    const candidate = environmentIntents[index];
+    if (candidate && !candidate.isCancelled()) return candidate;
+  }
+  return null;
+}
 
 /**
  * After a cancelled sync already wrote the daemon, restore the daemon to the
@@ -269,7 +280,7 @@ async function reconcileCancelledEnvironmentWrite(
 ): Promise<void> {
   let lastPostedId = intent.id;
   for (let attempt = 0; attempt < 8; attempt += 1) {
-    const latest = latestEnvironmentIntent;
+    const latest = latestActiveEnvironmentIntent();
     const winningId = latest && latest.serial > intent.serial
       ? latest.id
       : ((state.activeEnvironmentId || "local").trim() || "local");
@@ -297,8 +308,15 @@ async function syncActiveEnvironmentId(
   const cancelled = () => Boolean(context?.cancelled());
   if (cancelled()) return null;
   const sessionAtStart = state.session;
-  const intent: EnvironmentIntent = { serial: ++environmentIntentSerial, id: targetId };
-  latestEnvironmentIntent = intent;
+  const intent: EnvironmentIntent = {
+    serial: ++environmentIntentSerial,
+    id: targetId,
+    isCancelled: () => cancelled(),
+  };
+  environmentIntents.push(intent);
+  if (environmentIntents.length > MAX_ENVIRONMENT_INTENTS) {
+    environmentIntents.splice(0, environmentIntents.length - MAX_ENVIRONMENT_INTENTS);
+  }
   const applyState = () => {
     state.activeEnvironmentId = targetId;
     try {
