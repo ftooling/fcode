@@ -69,11 +69,25 @@ type SessionFileHashes = HashMap<(SessionId, PathBuf), [u8; 32]>;
 /// Normalize a path into a stable cache key for `ReadFileHashes`.
 ///
 /// `Policy::authorize_path` returns paths canonicalized by `std::fs::canonicalize`,
-/// which on Windows can include a `\\?\` verbatim prefix, while invalidation
-/// resolves paths with `dunce::canonicalize` (which strips that prefix). Stripping
-/// the prefix on both sides keeps the same file mapped to the same key.
+/// which on Windows can include a `\\?\` verbatim prefix and expands Windows 8.3
+/// short names (for example `RUNNER~1`) to their long form. Canonicalizing with
+/// `dunce::canonicalize` (falling back to canonicalizing the parent for files that
+/// do not exist yet, and to the lexical path for synthetic paths) plus stripping
+/// any remaining verbatim prefix keeps every spelling mapped to the same key.
 fn canonical_hash_key(path: &Path) -> PathBuf {
-    strip_windows_verbatim_prefix(dunce::simplified(path))
+    let resolved = match dunce::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => dunce::canonicalize(parent)
+                    .map(|canonical_parent| canonical_parent.join(name))
+                    .unwrap_or_else(|_| path.to_path_buf()),
+                _ => path.to_path_buf(),
+            }
+        }
+        Err(_) => path.to_path_buf(),
+    };
+    strip_windows_verbatim_prefix(dunce::simplified(&resolved))
 }
 
 /// Strip Windows verbatim path prefixes for stable hash-key comparison.
@@ -3048,6 +3062,49 @@ message = "post reviewed"
 
         hashes.invalidate_paths(session, [path.clone()]);
         assert!(!hashes.contains(session, &path));
+    }
+
+    #[test]
+    fn read_file_hashes_resolve_alias_paths_and_missing_leaves_consistently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canonical_dir = dunce::canonicalize(dir.path()).expect("canonical tempdir");
+        std::fs::create_dir(dir.path().join("sub")).expect("subdir");
+        std::fs::write(dir.path().join("file.txt"), b"hello").expect("seed file");
+
+        let raw_file = dir.path().join("file.txt");
+        let alias_file = dir.path().join("sub").join("..").join("file.txt");
+        let canonical_file = canonical_dir.join("file.txt");
+        assert_eq!(
+            canonical_hash_key(&alias_file),
+            canonical_hash_key(&canonical_file)
+        );
+
+        let hashes = ReadFileHashes::new();
+        let session = SessionId::new();
+        hashes.record(session, &canonical_file, b"hello");
+        assert!(hashes.contains(session, &raw_file));
+        assert!(hashes.contains(session, &alias_file));
+        assert_eq!(
+            hashes.get(session, &raw_file),
+            Some(sha256(b"hello")),
+            "lookup must match even when the caller path uses short names or aliases"
+        );
+        assert_eq!(hashes.get(session, &alias_file), Some(sha256(b"hello")));
+
+        let alias_new = dir.path().join("sub").join("..").join("new.txt");
+        let canonical_new = canonical_dir.join("new.txt");
+        assert_eq!(
+            canonical_hash_key(&alias_new),
+            canonical_hash_key(&canonical_new)
+        );
+
+        hashes.record(session, &alias_new, b"created");
+        assert_eq!(
+            hashes.get(session, &canonical_new),
+            Some(sha256(b"created"))
+        );
+        hashes.invalidate_paths(session, [canonical_new]);
+        assert!(!hashes.contains(session, &alias_new));
     }
 }
 
