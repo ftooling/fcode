@@ -327,6 +327,9 @@ export function mockDaemon() {
     acmeEvents.push({ seq: acmeSeq++, kind: { type: "tool_call_requested", data: { turn_id: "ta", call_id: callId, tool: "run_command", arguments: { program: program[0], args: program[1] } } } });
     acmeEvents.push({ seq: acmeSeq++, kind: { type: "tool_call_completed", data: { call_id: callId, ok: true, output: "passed" } } });
   }
+  const editCallId = `acme-edit-${acmeSeq}`;
+  acmeEvents.push({ seq: acmeSeq++, kind: { type: "tool_call_requested", data: { turn_id: "ta", call_id: editCallId, tool: "edit_file", arguments: { path: "src/middleware/rateLimit.ts" } } } });
+  acmeEvents.push({ seq: acmeSeq++, kind: { type: "tool_call_completed", data: { call_id: editCallId, ok: true, output: "applied 2 edit(s) to src/middleware/rateLimit.ts (18 -> 22 lines)\n- 14 |   const limit = 60;\n- 15 |   const windowMs = 60_000;\n+ 14 |   const capacity = 120;\n+ 15 |   const refillPerSecond = 2;\n+ 16 |   const headers = { \"Retry-After\": \"1\" };\n+ 17 |   return rateLimit({ capacity, refillPerSecond, headers });" } } });
   acmeEvents.push({ seq: acmeSeq++, kind: { type: "assistant_message", data: { text: acmeMarkdown, reasoning: "Wire the limiter into the app, add headers, then verify the checks.", model: "mock-provider/mock-model-fast", usage: { input_tokens: 1480, output_tokens: 420 } } } });
   const longChatEvents = [{ seq: 1, kind: { type: "session_started", data: { cwd, model: "mock-provider/mock-model-fast", title: "Long scroll transcript" } } }];
   let longSeq = 2;

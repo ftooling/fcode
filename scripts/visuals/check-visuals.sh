@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Furkan Köykıran
 #
-# Strict mathematical visual anomaly gate for PNG, WebP, GIF, WebM, and MP4.
+# Strict mathematical visual anomaly gate for WebP, GIF, WebM, and MP4.
 # Rejects blank/flat frames, verifies Signal Red mascot accents, proves
 # multi-frame motion in animations, and checks for local path leaks.
 
@@ -12,10 +12,10 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 if [ "$#" -gt 0 ]; then
   scan_root="$1"
 else
-  if [ -f "visuals/tui/tui-welcome.png" ]; then
+  if [ -f "visuals/tui/fcode-tui-welcome.webp" ]; then
     scan_root="visuals"
   else
-    scan_root="$repo_root/assets/demo"
+    scan_root="$repo_root/website/public/demo"
   fi
 fi
 [ -d "$scan_root" ] || { echo "VISUAL_MISSING: $scan_root" >&2; exit 1; }
@@ -296,8 +296,8 @@ def check_capture_script():
     show = text.find("\nShow\n")
     if not (0 <= hide < wait < show):
         fail("capture script must keep Hide active through Wait+Screen before Show")
-    if "Screenshot" not in text or "tui-demo.gif" not in text:
-        fail("capture script is missing the screenshot/GIF output contract")
+    if "Screenshot" not in text or "fcode-tui-welcome.webp" not in text:
+        fail("capture script is missing the screenshot/WebP output contract")
     if 'Env COLORTERM "truecolor"' not in text:
         fail("capture script must request truecolor for the mascot palette")
 
@@ -315,51 +315,49 @@ def check_tree_paths():
                     fail(f"local/personal path in generated file name: {rel}")
 
 
-# Desktop PNGs: either CI layout (visuals/desktop/*.png) or repo demo assets.
-desktop_names = [
-    "desktop-dark",
-    "desktop-light",
-    "desktop-swarm",
-    "desktop-automations",
-    "desktop-mcp",
-    "desktop-settings",
-    "desktop-verticals",
-    "desktop-notes",
+# Desktop WebP captures: either CI layout (visuals/desktop/*.webp) or repo demo assets.
+desktop_webps = [
+    ("fcode-desktop-session-dark", 1680, 1050),
+    ("fcode-desktop-session-light", 1680, 1050),
+    ("fcode-desktop-automations-dark", 1680, 1050),
+    ("fcode-desktop-mcp-dark", 1680, 1050),
+    ("fcode-desktop-swarm-dark", 1680, 1050),
+    ("fcode-desktop-verticals-dark", 1680, 1050),
+    ("fcode-desktop-notes-dark", 1680, 1050),
+    ("fcode-desktop-mission-panel-dark", 742, 1068),
+    ("fcode-desktop-diff-panel-dark", 742, 530),
+    ("fcode-desktop-notes-panel-dark", 686, 510),
+    ("fcode-desktop-verticals-status-dark", 686, 350),
+    ("fcode-desktop-transcript-dark", 1376, 330),
+    ("fcode-desktop-transcript-light", 1376, 330),
 ]
 desktop_dir = os.path.join(scan_root, "desktop")
 if not os.path.isdir(desktop_dir):
     desktop_dir = scan_root
-for name in desktop_names:
-    path = os.path.join(desktop_dir, f"{name}.png")
+for name, width, height in desktop_webps:
+    path = os.path.join(desktop_dir, f"{name}.webp")
     if os.path.isfile(path) or os.path.isdir(os.path.join(scan_root, "desktop")):
-        check_image(path, 1440, 900)
+        check_image(path, width, height)
         if os.path.isfile(path):
             check_leaks(path)
 
 tui_dir = os.path.join(scan_root, "tui")
 if not os.path.isdir(tui_dir):
     tui_dir = scan_root
-tui_png = os.path.join(tui_dir, "tui-welcome.png")
-tui_gif = os.path.join(tui_dir, "tui-welcome.gif")
-check_image(tui_png, 1200, 720, require_red=True)
-check_leaks(tui_png)
-check_animation(tui_gif, 1200, 720)
+tui_webp = os.path.join(tui_dir, "fcode-tui-welcome.webp")
+check_image(tui_webp, 1200, 720, require_red=True)
+check_leaks(tui_webp)
 
-# Committed website card still and hover videos.
+# Committed website TUI still and hover videos.
 web_demo = os.path.join(repo_root, "website/public/demo")
-webp = os.path.join(web_demo, "card/tui-welcome.webp")
-webm = os.path.join(web_demo, "tui-welcome.webm")
-mp4 = os.path.join(web_demo, "tui-welcome.mp4")
-check_image(webp, 900, 540)
-check_leaks(webp)
+webp = os.path.join(web_demo, "fcode-tui-welcome.webp")
+webm = os.path.join(web_demo, "fcode-tui-welcome.webm")
+mp4 = os.path.join(web_demo, "fcode-tui-welcome.mp4")
+if os.path.abspath(webp) != os.path.abspath(tui_webp):
+    check_image(webp, 1200, 720, require_red=True)
+    check_leaks(webp)
 check_animation(webm, 900, 540)
 check_animation(mp4, 900, 540)
-for extra in [
-    os.path.join(web_demo, "card/tui-welcome.webm"),
-    os.path.join(web_demo, "card/tui-welcome.mp4"),
-]:
-    if os.path.isfile(extra):
-        check_animation(extra, 900, 540)
 
 check_capture_script()
 check_tree_paths()

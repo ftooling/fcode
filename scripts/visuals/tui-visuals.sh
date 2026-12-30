@@ -4,20 +4,21 @@
 #
 # Deterministic TUI screenshot and concise interactive demo capture with Charm
 # VHS on a neutral `acme-api` fixture. Runs on GitHub Actions ubuntu runners;
-# writes tui-welcome.png and tui-welcome.gif into the requested output
-# directory. The recording stays hidden until the welcome screen is ready so
-# the GIF never opens on blank or shell frames.
+# writes fcode-tui-welcome.webp into the requested output directory. The
+# recording stays hidden until the welcome screen is ready so the still never
+# captures blank or shell frames.
 
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-out_dir="${1:-$root/assets/demo}"
+out_dir="${1:-$root/website/public/demo}"
 bin_dir="${FCODE_BIN_DIR:-$root/target/release}"
 out_dir="$(mkdir -p "$out_dir" && cd "$out_dir" && pwd)"
 bin_dir="$(cd "$bin_dir" 2>/dev/null && pwd)" || { echo "missing binary directory" >&2; exit 2; }
 
 command -v vhs >/dev/null || { echo "vhs is required" >&2; exit 2; }
 command -v ffmpeg >/dev/null || { echo "ffmpeg is required" >&2; exit 2; }
+command -v convert >/dev/null || { echo "imagemagick convert is required" >&2; exit 2; }
 command -v node >/dev/null || { echo "node is required" >&2; exit 2; }
 
 tui_bin="$bin_dir/fcode-tui"
@@ -104,7 +105,7 @@ Enter
 Wait+Screen /Conversation|Sohbet/
 Sleep 600ms
 Show
-Screenshot "$out_dir/tui-welcome.png"
+Screenshot "$work/tui-welcome.png"
 Sleep 350ms
 Type "/help"
 Enter
@@ -122,6 +123,7 @@ env -u NO_COLOR vhs "$tape" >"$work/vhs.out" 2>"$work/vhs.err" || {
   cat "$work/vhs.err" >&2
   exit 1
 }
-[ -s "$out_dir/tui-welcome.png" ] || { echo "missing tui-welcome.png" >&2; exit 1; }
-if [ -s "$work/tui-demo.gif" ]; then cp "$work/tui-demo.gif" "$out_dir/tui-welcome.gif"; fi
-printf 'TUI_VISUAL_OK: %s\n' "$out_dir/tui-welcome.png"
+[ -s "$work/tui-welcome.png" ] || { echo "missing tui-welcome.png" >&2; exit 1; }
+convert "$work/tui-welcome.png" -strip -define webp:method=6 -quality 88 "$out_dir/fcode-tui-welcome.webp"
+[ -s "$out_dir/fcode-tui-welcome.webp" ] || { echo "missing fcode-tui-welcome.webp" >&2; exit 1; }
+printf 'TUI_VISUAL_OK: %s\n' "$out_dir/fcode-tui-welcome.webp"

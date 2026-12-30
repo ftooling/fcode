@@ -90,6 +90,6 @@ Hepsi `http://127.0.0.1:8899` adresindeki loopback daemon üzerinde çalışır.
 Oturum başına notlar aynı SQLite veritabanında, yalnızca eklemeli journal'ın yanında yaşar (`session_notes`, şema v5, oturumla birlikte basamaklı silme). `fcode notes list|add|delete|export`, TUI `/note` ve `/notes` ya da Masaüstü Denetçi Notları panelini kullanın. Notlar normalize edilir (120 karakterlik tek satırlık başlık, 10,000 karakterlik gövde, terminal kaçış dizileri çıkarılır) ve Markdown transkript dışa aktarımlarına eklenir. CoALA bellek katmanları paylaşılan uzun vadeli bilgi deposu olarak kalır; notlar tek bir oturumla sınırlıdır.
 
 <figure class="shot">
-  <img src="/demo/card/desktop-notes.webp" alt="fcode masaüstü denetçisi kaydedilmiş oturum notlarıyla Notes panelini gösteriyor." width="720" height="450" />
+  <img src="/demo/fcode-desktop-notes-panel-dark.webp" width="343" height="255" alt="fcode masaüstü Denetçi Notları paneli, başlık, zaman damgası, gövde ve Sil düğmeleriyle kaydedilmiş iki hız sınırı notunu listeliyor." loading="eager" decoding="async" />
   <figcaption>Kaydedilmiş oturum notlarıyla Masaüstü Denetçi Notları paneli.</figcaption>
 </figure>

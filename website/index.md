@@ -30,10 +30,6 @@ irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | 
 
 Start in the terminal and continue in the desktop app. Both show the same session, so you can switch whenever you want.
 
-![fcode terminal app showing the welcome screen and a session prompt](/demo/tui-welcome.png)
-
-![fcode desktop app showing a session workspace and checks matrix](/demo/desktop-dark.png)
-
 [Desktop app](./desktop.md)
 
 ## It can't write over a line you just changed.

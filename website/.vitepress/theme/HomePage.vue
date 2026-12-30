@@ -136,7 +136,7 @@ onBeforeUnmount(() => {
               <video
                 v-if="!prefersReducedMotion"
                 class="hero-video"
-                :poster="withBase('/demo/tui-welcome.png')"
+                :poster="withBase('/demo/fcode-tui-welcome.webp')"
                 :aria-label="copy.hero.mediaAlt"
                 width="1200"
                 height="720"
@@ -146,13 +146,13 @@ onBeforeUnmount(() => {
                 playsinline
                 preload="metadata"
               >
-                <source :src="withBase('/demo/tui-welcome.webm')" type="video/webm" />
-                <source :src="withBase('/demo/tui-welcome.mp4')" type="video/mp4" />
+                <source :src="withBase('/demo/fcode-tui-welcome.webm')" type="video/webm" />
+                <source :src="withBase('/demo/fcode-tui-welcome.mp4')" type="video/mp4" />
               </video>
               <img
                 v-else
                 class="hero-video-still"
-                :src="withBase('/demo/tui-welcome.png')"
+                :src="withBase('/demo/fcode-tui-welcome.webp')"
                 :alt="copy.hero.mediaAlt"
                 width="1200"
                 height="720"
@@ -194,7 +194,7 @@ onBeforeUnmount(() => {
               <div v-if="block.id === 'session'" class="home-session-media">
                 <figure class="shot home-session-pane">
                   <img
-                    :src="withBase('/demo/tui-welcome.png')"
+                    :src="withBase('/demo/fcode-tui-welcome.webp')"
                     :alt="copy.session.terminalAlt"
                     width="1200"
                     height="720"
@@ -205,19 +205,19 @@ onBeforeUnmount(() => {
                 <figure class="shot home-session-pane">
                   <img
                     class="dark-only"
-                    :src="withBase('/demo/desktop-dark.png')"
+                    :src="withBase('/demo/fcode-desktop-session-dark.webp')"
                     :alt="copy.session.desktopDarkAlt"
-                    width="1440"
-                    height="900"
+                    width="1680"
+                    height="1050"
                     loading="lazy"
                     decoding="async"
                   />
                   <img
                     class="light-only"
-                    :src="withBase('/demo/desktop-light.png')"
+                    :src="withBase('/demo/fcode-desktop-session-light.webp')"
                     :alt="copy.session.desktopLightAlt"
-                    width="1440"
-                    height="900"
+                    width="1680"
+                    height="1050"
                     loading="lazy"
                     decoding="async"
                   />
