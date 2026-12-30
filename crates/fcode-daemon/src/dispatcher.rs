@@ -766,20 +766,18 @@ impl WorkspaceDispatcher {
                 let current_hash = sha256(&current);
                 match &recorded {
                     None => {
-                        let recovery = match read_anchored_with_bytes(&path) {
-                            Ok(_) => format!("call read_file on {} first", path.display()),
-                            Err(error) => format!(
-                                "read_file cannot read it ({error}); delete it with delete_file, then call write_file to recreate it"
-                            ),
-                        };
+                        let normal = format!("call read_file on {} first", path.display());
+                        let recovery = write_file_recovery(&path, &normal);
                         return Err(CoreError::Workspace(format!(
                             "write_file refuses to overwrite existing file {}: this session has not read it yet; {recovery}",
                             path.display()
                         )));
                     }
                     Some(known) if known != &current_hash => {
+                        let recovery =
+                            write_file_recovery(&path, "re-read it with read_file before writing");
                         return Err(CoreError::Workspace(format!(
-                            "write_file refuses to overwrite {}: file changed on disk since this session last read it; re-read it with read_file before writing",
+                            "write_file refuses to overwrite {}: file changed on disk since this session last read it; {recovery}",
                             path.display()
                         )));
                     }
@@ -2806,6 +2804,20 @@ fn bounded_with_status(mut text: String) -> (String, bool) {
     (text, truncated)
 }
 
+/// Recovery hint when `write_file` lacks a matching whole-file hash.
+fn write_file_recovery(path: &Path, normal: &str) -> String {
+    match read_anchored_with_bytes(path) {
+        Err(error) => format!(
+            "read_file cannot read it ({error}); delete it with delete_file, then call write_file to recreate it"
+        ),
+        Ok((anchored, _)) if anchored.render().len() > MAX_TOOL_OUTPUT => format!(
+            "full read_file would truncate {}; use ranged read_file with edit_file, or delete_file followed by write_file to recreate it",
+            path.display()
+        ),
+        Ok(_) => normal.to_string(),
+    }
+}
+
 fn append_bounded(output: &mut String, block: &str) {
     let addition = format!("\n{block}");
     if addition.len() >= MAX_TOOL_OUTPUT {
@@ -4763,8 +4775,10 @@ mod stale_write_tests {
         .await
         .expect_err("truncated read must not authorize write_file");
         assert!(
-            error.to_string().contains("has not read it yet"),
-            "unexpected error: {error}"
+            error.to_string().contains("has not read it yet")
+                && error.to_string().contains("edit_file")
+                && error.to_string().contains("delete_file"),
+            "truncated read must advise edit_file or delete_file: {error}"
         );
         assert_eq!(std::fs::read_to_string(&large_path).expect("read"), large);
     }
@@ -4852,8 +4866,10 @@ mod stale_write_tests {
         .await
         .expect_err("truncated reread must not mask the external change");
         assert!(
-            error.to_string().contains("changed on disk"),
-            "unexpected error: {error}"
+            error.to_string().contains("changed on disk")
+                && error.to_string().contains("edit_file")
+                && error.to_string().contains("delete_file"),
+            "stale truncated read must advise edit_file or delete_file: {error}"
         );
         assert_eq!(std::fs::read_to_string(&path).expect("read"), large);
     }
