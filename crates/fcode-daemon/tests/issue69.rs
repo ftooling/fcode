@@ -118,6 +118,17 @@ async fn switching_active_repo_during_approval_does_not_redirect_write() {
         .execute_tool(
             session,
             TurnId::new(),
+            "read_file".to_string(),
+            json!({"path": "target.txt"}),
+            Arc::clone(&dispatcher),
+        )
+        .await
+        .expect("approved read");
+
+    engine
+        .execute_tool(
+            session,
+            TurnId::new(),
             "write_file".to_string(),
             json!({"path": "target.txt", "content": "approved\n"}),
             dispatcher,

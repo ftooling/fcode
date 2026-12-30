@@ -11,6 +11,7 @@
 //! entry selects `wsl:<distro>` or `ssh:<host>`, the already-authorized argv is
 //! instead executed inside that environment.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -23,6 +24,7 @@ use fcode_tools::hash_edit::{EditOp, HashAnchor, line_hash};
 use fcode_tools::{Access, Policy, SearchEngine, apply_edits, read_anchored};
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 use crate::active_repo::ActiveRepoRegistry;
@@ -56,6 +58,17 @@ tokio::task_local! {
     static TEST_REMOTE_CANONICALIZER: TestRemoteCanonicalizer;
 }
 
+type FileHashCache = Arc<RwLock<HashMap<(SessionId, PathBuf), String>>>;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn read_file_bytes(path: &Path) -> Result<Vec<u8>, CoreError> {
+    std::fs::read(path)
+        .map_err(|error| CoreError::Workspace(format!("read {}: {error}", path.display())))
+}
+
 /// Real filesystem, search, and shell dispatcher.
 #[derive(Debug, Clone)]
 pub struct WorkspaceDispatcher {
@@ -69,6 +82,7 @@ pub struct WorkspaceDispatcher {
     workspace_locks: Option<Arc<WorkspaceLockRegistry>>,
     active_repos: Option<Arc<ActiveRepoRegistry>>,
     lsp: Option<Arc<LspManager>>,
+    file_hashes: FileHashCache,
 }
 
 impl Default for WorkspaceDispatcher {
@@ -100,6 +114,7 @@ impl WorkspaceDispatcher {
             workspace_locks: None,
             active_repos: None,
             lsp: LspManager::from_env().map(Arc::new),
+            file_hashes: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -290,6 +305,25 @@ impl WorkspaceDispatcher {
         Ok(PathBuf::from(canonical_selected))
     }
 
+    fn record_file_hash(&self, session: SessionId, path: &Path, bytes: &[u8]) {
+        self.file_hashes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((session, path.to_path_buf()), sha256_hex(bytes));
+    }
+
+    fn refresh_file_hash(&self, session: SessionId, path: &Path) {
+        match std::fs::read(path) {
+            Ok(bytes) => self.record_file_hash(session, path, &bytes),
+            Err(_) => {
+                self.file_hashes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(session, path.to_path_buf()));
+            }
+        }
+    }
+
     fn authorize(
         policy: &Policy,
         path: &str,
@@ -313,6 +347,7 @@ impl WorkspaceDispatcher {
         arguments: &Value,
         env_id: &str,
         cwd: &Path,
+        session_id: SessionId,
     ) -> Result<String, CoreError> {
         #[derive(Deserialize)]
         struct Args {
@@ -356,6 +391,8 @@ impl WorkspaceDispatcher {
         }
         let path = Self::authorize(policy, &args.path, Access::Read, "read_file")?;
         let file = read_anchored(&path).map_err(tools_error)?;
+        let bytes = read_file_bytes(&path)?;
+        self.record_file_hash(session_id, &path, &bytes);
         if args.start_line.is_none() && args.end_line.is_none() {
             return Ok(bounded(file.render()));
         }
@@ -504,6 +541,7 @@ impl WorkspaceDispatcher {
             ));
         }
         let receipt = apply_edits(&path, &ops).map_err(tools_error)?;
+        self.refresh_file_hash(invocation.session_id, &path);
         let mut out = format!(
             "applied {} edit(s) to {} ({} -> {} lines)\n{}",
             receipt.applied,
@@ -529,15 +567,50 @@ impl WorkspaceDispatcher {
         }
         let args: Args = parse(arguments)?;
         let path = Self::authorize(policy, &args.path, Access::Write, "write_file")?;
-        let previous = std::fs::read(&path).unwrap_or_default();
+        let recorded = self
+            .file_hashes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(invocation.session_id, path.clone()))
+            .cloned();
+        let (existed, previous) = match std::fs::read(&path) {
+            Ok(current) => {
+                let current_hash = sha256_hex(&current);
+                match &recorded {
+                    None => {
+                        return Err(CoreError::Workspace(format!(
+                            "write_file refuses to overwrite existing file {}: this session has not read it yet; call read_file on {} first",
+                            path.display(),
+                            path.display()
+                        )));
+                    }
+                    Some(known) if known != &current_hash => {
+                        return Err(CoreError::Workspace(format!(
+                            "write_file refuses to overwrite {}: file changed on disk since this session last read it; re-read it with read_file before writing",
+                            path.display()
+                        )));
+                    }
+                    Some(_) => {}
+                }
+                (true, current)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if recorded.is_some() {
+                    return Err(CoreError::Workspace(format!(
+                        "write_file refuses to write {}: the file was deleted since this session last read it; re-read or recreate it explicitly first",
+                        path.display()
+                    )));
+                }
+                (false, Vec::new())
+            }
+            Err(error) => {
+                return Err(CoreError::Workspace(format!(
+                    "write_file could not read {} before overwriting: {error}",
+                    path.display()
+                )));
+            }
+        };
         if let Some(store) = &self.checkpoints {
-            let existed = path.exists();
-            let old = if existed {
-                std::fs::read(&path)
-                    .map_err(|error| CoreError::Workspace(format!("checkpoint read: {error}")))?
-            } else {
-                Vec::new()
-            };
             store
                 .save(
                     invocation.session_id,
@@ -546,7 +619,7 @@ impl WorkspaceDispatcher {
                     policy.root(),
                     &path,
                     existed,
-                    &old,
+                    &previous,
                 )
                 .map_err(CoreError::Workspace)?;
         }
@@ -579,6 +652,7 @@ impl WorkspaceDispatcher {
                 path.display()
             )));
         }
+        self.refresh_file_hash(invocation.session_id, &path);
         let mut diff = Vec::new();
         for (index, line) in String::from_utf8_lossy(&previous).lines().enumerate() {
             diff.push(format!("- {} | {line}", index + 1));
@@ -748,6 +822,10 @@ impl WorkspaceDispatcher {
                 .map_err(CoreError::Workspace)?;
         }
         std::fs::remove_file(&path).map_err(|error| CoreError::Workspace(error.to_string()))?;
+        self.file_hashes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(invocation.session_id, path.clone()));
         Ok(format!("deleted {}", path.display()))
     }
 
@@ -1372,8 +1450,14 @@ impl ToolDispatcher for WorkspaceDispatcher {
         let mode_label = mode.map(|mode| mode.as_str());
         let result = match invocation.tool.as_str() {
             "read_file" => {
-                self.read_file(&policy, &invocation.arguments, &env_id, &effective_cwd)
-                    .await
+                self.read_file(
+                    &policy,
+                    &invocation.arguments,
+                    &env_id,
+                    &effective_cwd,
+                    invocation.session_id,
+                )
+                .await
             }
             "search" => {
                 self.search(&policy, &invocation.arguments, &env_id, &effective_cwd)
@@ -3870,5 +3954,368 @@ mod phase4_tests {
                 .expect_err("line breaks must be refused before remote execution");
             assert!(single.to_string().contains("newline"), "{single}");
         }
+    }
+}
+
+#[cfg(test)]
+mod stale_write_tests {
+    use super::*;
+    use fcode_protocol::TurnId;
+    use serde_json::json;
+
+    async fn call_tool(
+        dispatcher: &WorkspaceDispatcher,
+        session_id: SessionId,
+        cwd: &Path,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<String, CoreError> {
+        dispatcher
+            .dispatch(ToolInvocation {
+                session_id,
+                cwd: cwd.to_path_buf(),
+                bound_cwd: None,
+                turn_id: TurnId::new(),
+                call_id: fcode_protocol::ToolCallId::new(),
+                tool: tool.to_string(),
+                arguments,
+                approved_by_user: false,
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn write_file_new_file_without_prior_read_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "nested/new.txt", "content": "first\n"}),
+        )
+        .await
+        .expect("new file write succeeds without prior read");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("nested/new.txt")).expect("read"),
+            "first\n"
+        );
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "nested/new.txt", "content": "second\n"}),
+        )
+        .await
+        .expect("consecutive write to newly created file succeeds");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("nested/new.txt")).expect("read"),
+            "second\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_unchanged_after_read_and_consecutive_writes_succeed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("file.txt"), "alpha\nbeta\n").expect("seed");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt", "start_line": 1, "end_line": 1}),
+        )
+        .await
+        .expect("partial read records hash");
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "alpha\nchanged\n"}),
+        )
+        .await
+        .expect("write after unchanged read succeeds");
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "alpha\nsecond write\n"}),
+        )
+        .await
+        .expect("consecutive write without re-reading succeeds");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("file.txt")).expect("read"),
+            "alpha\nsecond write\n"
+        );
+
+        let anchor = line_hash("alpha");
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "edit_file",
+            json!({
+                "path": "file.txt",
+                "edits": [{"op": "replace", "line": 1, "hash": anchor, "text": "ALPHA"}]
+            }),
+        )
+        .await
+        .expect("edit after write succeeds");
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "after edit write\n"}),
+        )
+        .await
+        .expect("write after edit_file without re-reading succeeds");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("file.txt")).expect("read"),
+            "after edit write\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_refuses_when_changed_by_user_or_another_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file.txt");
+        std::fs::write(&path, "original\n").expect("seed");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session_a = SessionId::new();
+        let session_b = SessionId::new();
+
+        call_tool(
+            &dispatcher,
+            session_a,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect("session A reads file");
+
+        std::fs::write(&path, "user edit\n").expect("user edit");
+        let error = call_tool(
+            &dispatcher,
+            session_a,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "overwrite\n"}),
+        )
+        .await
+        .expect_err("external user edit must refuse write_file");
+        assert!(matches!(error, CoreError::Workspace(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("changed on disk"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "user edit\n",
+            "refused write must not clobber user edit"
+        );
+
+        call_tool(
+            &dispatcher,
+            session_b,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect("session B reads file");
+
+        call_tool(
+            &dispatcher,
+            session_a,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect("session A re-reads file");
+
+        call_tool(
+            &dispatcher,
+            session_b,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "from session B\n"}),
+        )
+        .await
+        .expect("session B write succeeds when unchanged");
+
+        let error = call_tool(
+            &dispatcher,
+            session_a,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "stale from session A\n"}),
+        )
+        .await
+        .expect_err("stale write after another session wrote must be refused");
+        assert!(
+            error.to_string().contains("changed on disk"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "from session B\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_refuses_when_never_read_by_this_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file.txt");
+        std::fs::write(&path, "original\n").expect("seed");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session_a = SessionId::new();
+        let session_b = SessionId::new();
+
+        call_tool(
+            &dispatcher,
+            session_a,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect("session A reads file");
+
+        let error = call_tool(
+            &dispatcher,
+            session_b,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "blind overwrite\n"}),
+        )
+        .await
+        .expect_err("write without session read must be refused");
+        assert!(matches!(error, CoreError::Workspace(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("read_file"),
+            "error must direct caller to read_file: {error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "original\n",
+            "refused write must not modify existing file"
+        );
+
+        call_tool(
+            &dispatcher,
+            session_b,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect("session B reads file");
+        call_tool(
+            &dispatcher,
+            session_b,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "informed overwrite\n"}),
+        )
+        .await
+        .expect("session B write succeeds after its own read");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "informed overwrite\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_refuses_when_previously_read_file_was_deleted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file.txt");
+        std::fs::write(&path, "original\n").expect("seed");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect("read file");
+
+        std::fs::remove_file(&path).expect("delete file");
+        let error = call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "resurrected\n"}),
+        )
+        .await
+        .expect_err("write after external deletion must be refused");
+        assert!(matches!(error, CoreError::Workspace(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("deleted"),
+            "error must explain file was deleted: {error}"
+        );
+        assert!(
+            !path.exists(),
+            "refused write must not recreate deleted file"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_after_session_deletes_its_own_file_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file.txt");
+        std::fs::write(&path, "original\n").expect("seed");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "read_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect("read file");
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "delete_file",
+            json!({"path": "file.txt"}),
+        )
+        .await
+        .expect("session deletes file");
+
+        call_tool(
+            &dispatcher,
+            session,
+            dir.path(),
+            "write_file",
+            json!({"path": "file.txt", "content": "recreated\n"}),
+        )
+        .await
+        .expect("session can recreate a file it deleted");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "recreated\n");
     }
 }
