@@ -24,7 +24,7 @@ All notable changes to fcode are documented here. Release entries are generated 
 - **Rich tray popover and live session rows.** The desktop tray lists up to five active or recent sessions with their status, opens or continues each in the terminal, and approves `ask` prompts from a quick panel (#91).
 - **Single-session `--worktree` isolation.** Run `fcode --worktree` to work in a managed git worktree, review the diff, and apply it only after approval (#65).
 - **Optional post-edit LSP diagnostics.** Set `FCODE_LSP=1` to show diagnostics after edits when a language server is available and the session may run shell commands (#92).
-- **ACP terminal sign-in.** `fcode acp` advertises a terminal sign-in method, `fcode acp --setup` connects a provider, and ACP v2 supports `auth/login` and `auth/logout` (#154).
+- **ACP terminal sign-in.** `fcode acp` advertises a terminal sign-in method, `fcode acp --setup` runs provider setup in a terminal outside the ACP connection, and ACP v2 rejects `auth/login` requests with an invalid-params error while `auth/logout` ends the connection's authenticated state (#154).
 - **Help for every command group.** Every command group answers `--help`, and a mistyped command suggests the closest match (#113).
 - **Install from npm, Homebrew, or Scoop.** The released programs are packaged for npm with platform packages, Homebrew, and Scoop, and the install docs show each option (#146, #153).
 - **Pictures and previews across the site.** Pages now have their own descriptions and preview images, the home page is shorter, and product screenshots were recaptured (#132, #135, #141, #145).

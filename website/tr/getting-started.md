@@ -22,7 +22,7 @@ kadar yol gösterir.
 
 ## Kurulum
 
-**Önerilen:** tek satırlık kurulum betiği. curl, tar, awk ve genellikle hazır bulunan bir SHA-256 aracı (`sha256sum` ya da `shasum`) gerekir; kurmadan önce SHA-256 özetlerini denetler.
+**Önerilen:** tek satırlık kurulum betiği. Linux ve macOS'ta `install.sh` betiği `curl`, `tar`, `awk` ile `sha256sum` ya da `shasum` gerektirir ve kurmadan önce SHA-256 özetlerini denetler. Windows'ta `install.ps1` betiği yerleşik `Get-FileHash` ve `Expand-Archive` komutlarını kullanır ve ek araç gerektirmez.
 
 **Linux ve macOS**
 

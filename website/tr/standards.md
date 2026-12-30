@@ -26,12 +26,13 @@ v1.0.6 çalıştırması `benchmarks/results.json` ve `benchmarks/harness-bench-
 | **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.9.0; `--protocol 1` ve `--protocol 2` | `fcode acp --protocol 1\|2` |
 | **HTTP + SSE** | loopback HTTP üzerinden JSON, yeniden oynatma ve canlı delta'lar için `text/event-stream` | `http://127.0.0.1:8899` |
 
-Asistan yanıtları OpenAI uyumlu ve Ollama sağlayıcılarında token token akar.
-Delta'lar istemcilere daemon SSE `event: delta` çerçeveleri, IPC
-`AssistantDelta` bildirimleri, ACP `AgentMessageChunk` güncellemeleri, TUI
+Asistan yanıtları, OpenAI uyumlu ya da Ollama sağlayıcısı SSE döndürdüğünde
+token token akar. Delta'lar istemcilere daemon SSE `event: delta` çerçeveleri,
+IPC `AssistantDelta` bildirimleri, ACP `AgentMessageChunk` güncellemeleri, TUI
 canlı baloncukları ve toplu işlenen Masaüstü çizimi olarak ulaşır. Akış
-desteklemeyen sağlayıcılar tek bir nihai mesaj gönderir ve her istemci akan
-metni journal yanıtıyla uzlaştırır.
+isteğine JSON yanıtı veren sağlayıcı delta üretmeden nihai yanıtı döndürür,
+akış desteklemeyen diğer sağlayıcılar tek bir nihai mesaj gönderir ve her
+istemci akan metni journal yanıtıyla uzlaştırır.
 
 ### MCP
 
@@ -64,7 +65,7 @@ fcode acp --protocol 1
 fcode acp --protocol 2
 ```
 
-`--protocol` yalnızca `1` veya `2` değerini ayrıştırır, aksi halde `--protocol requires 1 or 2` hatası verir. Ürün yolunda bir echo yürütücüsü yoktur: her ACP oturumu kendi journal'ına (`fcode-acp.sqlite3`) sahip gerçek bir fcode oturumuna eşlenir, aynı anda tek bir ön plan turu çalışır ve işbirlikçi iptal desteklenir. ACP initialize yanıtları `args` değeri `["--setup"]` olan bir `terminal` kimlik doğrulama yöntemini yalnızca istemci terminal kimlik doğrulamasını etkinleştirdiğinde duyurur; `AUTH_REQUIRED` söz konusu yöntemi aynı koşulla taşır. `fcode acp --setup` çalıştırmak, bir sağlayıcıyı terminalde yapılandırmak için var olan etkileşimli sağlayıcı bağlama akışını (`fcode providers connect`) yeniden kullanır; TTY yoksa daemon başlatmadan `fcode providers connect <id>` veya `--key-env <ENV>` komutlarını yazdırır. ACP v2 ayrıca `auth/login` ve `auth/logout` uygular; çıkış yapmak, kayıtlı sağlayıcı yapılandırmasını silmeden bağlantının kimlik doğrulamasını sona erdirir. Kullanılabilir model çözülemediğinde oturumlar ayakta kalır ve kurulum tamamlanıp ACP istemcisi sunucuyu yeniden başlatana kadar `AUTH_REQUIRED` (`-32000`) döndürür; API anahtarı gerektirmeyen erişilebilir bir yerel sağlayıcı ise kullanılabilir sayılır. Sağlayıcı kimlik bilgisi olmadan boş olmayan bir `FCODE_MODEL` motor yürütücüsünü seçer ve `AUTH_REQUIRED` yerine iç hatalar üretir.
+`--protocol` yalnızca `1` veya `2` değerini ayrıştırır, aksi halde `--protocol requires 1 or 2` hatası verir. Ürün yolunda bir echo yürütücüsü yoktur: her ACP oturumu kendi journal'ına (`fcode-acp.sqlite3`) sahip gerçek bir fcode oturumuna eşlenir, aynı anda tek bir ön plan turu çalışır ve işbirlikçi iptal desteklenir. ACP initialize yanıtları `args` değeri `["--setup"]` olan bir `terminal` kimlik doğrulama yöntemini yalnızca istemci terminal kimlik doğrulamasını etkinleştirdiğinde duyurur; `AUTH_REQUIRED` söz konusu yöntemi aynı koşulla taşır. `fcode acp --setup` çalıştırmak, bir sağlayıcıyı terminalde yapılandırmak için var olan etkileşimli sağlayıcı bağlama akışını (`fcode providers connect`) ACP bağlantısı dışında yürütür; TTY yoksa daemon başlatmadan `fcode providers connect <id>` veya `--key-env <ENV>` komutlarını yazdırır. ACP v2, terminal kurulumu bağlantı dışında çalıştığı için `auth/login` isteklerini geçersiz parametre hatasıyla reddeder; `auth/logout` ise kayıtlı sağlayıcı yapılandırmasını silmeden bağlantının kimlik doğrulama durumunu sona erdirir. Kullanılabilir model çözülemediğinde oturumlar ayakta kalır ve kurulum tamamlanıp ACP istemcisi sunucuyu yeniden başlatana kadar `AUTH_REQUIRED` (`-32000`) döndürür; API anahtarı gerektirmeyen erişilebilir bir yerel sağlayıcı ise kullanılabilir sayılır. Sağlayıcı kimlik bilgisi olmadan boş olmayan bir `FCODE_MODEL` motor yürütücüsünü seçer ve `AUTH_REQUIRED` yerine iç hatalar üretir.
 
 ## Sağlayıcı wire biçimleri
 

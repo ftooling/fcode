@@ -24,7 +24,7 @@ change.
 
 ## Install
 
-**Recommended:** the one-line install script. It needs curl, tar, awk, and a SHA-256 tool (`sha256sum` or `shasum`; usually there), and checks the SHA-256 sums before installing.
+**Recommended:** the one-line install script. On Linux and macOS, `install.sh` needs `curl`, `tar`, `awk`, and `sha256sum` or `shasum`, and checks the SHA-256 sums before installing. On Windows, `install.ps1` uses the built-in `Get-FileHash` and `Expand-Archive` and needs no extra tools.
 
 **Linux and macOS**
 
