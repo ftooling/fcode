@@ -2,6 +2,14 @@
   "schema_version": 1,
   "releases": [
     {
+      "tag": "v1.1.0",
+      "version": "1.1.0",
+      "name": "fcode v1.1.0",
+      "published_at": "2026-12-30T00:00:00Z",
+      "url": "https://github.com/ftooling/fcode/releases/tag/v1.1.0",
+      "notes": "### New Features\n\n* Token-level assistant streaming for OpenAI-compatible and Ollama providers, through daemon SSE, IPC, ACP, TUI, and Desktop.\n* Rich system tray popover with live session rows, one-click `ask` approvals, and notifications while the window is hidden.\n* Single-session `--worktree` isolation with reviewable diffs and approval before apply.\n* Repository-scoped policy rules and hard deny paths in `.fcode/policy.toml`.\n* Optional post-edit LSP diagnostics behind `FCODE_LSP=1` in the daemon environment; restart an already running daemon with it set, because setting it for a later CLI call does not reach the existing daemon.\n* ACP terminal sign-in with `fcode acp --setup`, which runs provider setup in a terminal outside the ACP connection; ACP v2 rejects `auth/login` requests with an invalid-params error and implements `auth/logout`.\n* Help for every command group and closest-command hints.\n* Install from npm, Homebrew, or Scoop.\n\n### Fixes & Security Hardening\n\n* Installed plugins stay off until you run `fcode plugins enable <name>`; workspace plugins are listed but not started.\n* All surfaces use one data folder and one config folder, with `fcode doctor` guidance when both exist.\n* Fast restarts wait for a dying journal owner.\n* Windows CLI commands that start the daemon no longer hang piped output.\n* Linux Landlock denies TCP bind/connect when network access is off; UDP remains open.\n* Desktop installer no longer bundles the export-bindings developer helper.\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.0.10...v1.1.0"
+    },
+    {
       "tag": "v1.0.10",
       "version": "1.0.10",
       "name": "fcode v1.0.10",

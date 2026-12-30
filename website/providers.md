@@ -5,7 +5,7 @@ tagline: "Connect model providers, manage keys and set explicit model lists."
 
 # Providers & Models
 
-Status: v1.0.10. Model routing in fcode stays explicit, and two rules hold
+Status: v1.1.0. Model routing in fcode stays explicit, and two rules hold
 everywhere:
 
 1. **Explicit model lists**: every provider carries its own list of model ids.
@@ -29,6 +29,11 @@ credential environment variable. Selecting an entry writes a `providers.toml`
 record with an editable model list; nothing is registered until a credential
 exists (or the server is loopback). The CLI walks the same catalog with
 `fcode providers search <query>` and `fcode providers connect <id>`.
+
+<figure class="shot">
+  <img src="/demo/fcode-desktop-provider-wizard-dark.webp" width="846" height="912" alt="fcode desktop provider wizard titled Connect a provider, with a local servers group of five entries and a popular catalog group of twelve providers including Ollama, Anthropic, OpenAI, Google Gemini, OpenRouter and Amazon Bedrock, which is marked Unavailable with a note explaining its wire dialect is not implemented in native Rust." loading="lazy" decoding="async" />
+  <figcaption>The Desktop provider wizard, the same /connect catalog from the TUI, split into local servers and popular providers.</figcaption>
+</figure>
 
 ## Common routes
 

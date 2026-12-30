@@ -4,7 +4,7 @@
 the journal and the agent loop; a Ratatui terminal, a Tauri v2 desktop app, and
 a headless CLI are clients of that daemon.
 
-Version: **v1.0.6** · License: **AGPL-3.0-or-later** · Documentation:
+Version: **v1.1.0** · License: **AGPL-3.0-or-later** · Documentation:
 **https://ftooling.dev/fcode/** · Repository: **public**
 
 ## What is in v1.0.6

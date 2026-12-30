@@ -5,7 +5,7 @@ tagline: "How /swarm splits larger tasks across parallel workers with a reviewer
 
 # Swarm Orchestration
 
-Status: v1.0.10. A single agent loop handles one thread of work well. Larger tasks
+Status: v1.1.0. A single agent loop handles one thread of work well. Larger tasks
 need decomposition, an independent critic, and parallel exploration, and fcode
 ships those as the built-in `/swarm`: first-class engine sessions, not prompt
 tricks.
@@ -16,24 +16,17 @@ replayable by the TUI and the desktop.
 
 ## Lifecycle
 
-```text
-RunStarted
-  AgentSpawned(orchestrator)
-  AgentSpawned(planner)
-  PlanProposed { tasks }
-  AgentSpawned(critic)
-  CriticReviewed { approved, notes }
-    approved = false -> RunFailed (zero workers)
-    provider failure -> RouteChanged -> critic fallback -> CriticReviewed
-  for each task (semaphore-capped):
-    AgentSpawned(worker, worktree?)
-    FileTouched(declared paths)
-    ToolStarted / ToolFinished (relayed from the worker session)
-    FileTouched(actual writes)
-    ConflictDetected (if another worker owns a path)
-    AgentCompleted { ok, summary }
-  RunCompleted { ok, summary, workers }
-```
+<figure class="shot">
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/swarm-lifecycle-dark-phone.svg" width="360" height="728" />
+    <img src="/diagrams/swarm-lifecycle-dark.svg" width="720" height="446" alt="Swarm run lifecycle diagram: RunStarted, PlanProposed, CriticReviewed, Workers per task and RunCompleted; a veto or invalid JSON fails the run with zero workers, a critic provider failure ends the run without RouteChanged when critic_fallback is unset (the default) and an explicit fallback emits RouteChanged and reruns the critic, and declared paths lock before each worker runs." loading="lazy" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/swarm-lifecycle-light-phone.svg" width="360" height="728" />
+    <img src="/diagrams/swarm-lifecycle-light.svg" width="720" height="446" alt="Light-theme swarm run lifecycle diagram: RunStarted, PlanProposed, CriticReviewed, Workers per task and RunCompleted; a veto or invalid JSON fails the run with zero workers, a critic provider failure ends the run without RouteChanged when critic_fallback is unset (the default) and an explicit fallback emits RouteChanged and reruns the critic, and declared paths lock before each worker runs." loading="lazy" decoding="async" />
+  </picture>
+  <figcaption>Critic approval gates the workers. A critic provider failure ends the run unless an explicit fallback is configured. Each worker gets a journaled session, a worktree when enabled, and path locks.</figcaption>
+</figure>
 
 A malformed plan fails with `InvalidPlan`; a critic veto fails with `Rejected`.
 Both are terminal and visible, and leave zero workers running.
@@ -82,8 +75,10 @@ fallback is configured.
 
 ### Fallback
 
-`SwarmConfig.critic_fallback` names a backup critic route. When the primary
-critic fails, the orchestrator:
+`SwarmConfig.critic_fallback` names an optional backup critic route (default
+`None`). When the primary critic fails and no fallback is configured, the run
+ends there with no `RouteChanged` event. With a fallback configured, the
+orchestrator:
 
 1. emits `RouteChanged { from, to, reason }`;
 2. reruns the critic on the fallback route;

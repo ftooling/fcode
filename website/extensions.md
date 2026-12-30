@@ -5,7 +5,7 @@ tagline: "Add abilities with skills, plugins, connectors and MCP servers."
 
 # Extensions: MCP, Plugins, Skills
 
-Status: v1.0.10. fcode's extension surfaces are small and declarative: skills are
+Status: v1.1.0. fcode's extension surfaces are small and declarative: skills are
 markdown, plugins are a TOML manifest plus a command list, connectors are
 one-click templates into the MCP registry. Every remote install is pinned to a
 full 40-character commit SHA, so a mutable upstream cannot change what runs on

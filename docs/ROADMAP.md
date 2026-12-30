@@ -1,33 +1,35 @@
 # fcode Roadmap
 
-Status: latest release is v1.0.10 ([Releases](https://github.com/ftooling/fcode/releases)). The milestones below are upcoming work.
+Status: latest release is v1.1.0 ([Releases](https://github.com/ftooling/fcode/releases)). The milestones below are upcoming work.
 
 ---
 
-## v1.1.0: in progress
+## v1.1.0: shipped
 
 Milestone: [v1.1.0](https://github.com/ftooling/fcode/milestone/3)
-
-Open:
-
-- First-class `--worktree` isolation for one session ([#65](https://github.com/ftooling/fcode/issues/65), [PR #89](https://github.com/ftooling/fcode/pull/89)).
-- Rich tray popover, live session rows, and ask notifications ([PR #91](https://github.com/ftooling/fcode/pull/91)).
-- Desktop and CLI/TUI use the same data folder and config folder ([#114](https://github.com/ftooling/fcode/issues/114)).
-- A CLI command that starts the daemon exits with piped output on Windows ([#112](https://github.com/ftooling/fcode/issues/112)).
-- `fcode plugins` sees the manifest v2 plugins that the daemon loads ([#111](https://github.com/ftooling/fcode/issues/111)).
-- Command groups answer `--help`, and a near miss names the closest command ([#113](https://github.com/ftooling/fcode/issues/113)).
-- Regression test for an environment change during remote repository validation ([#73](https://github.com/ftooling/fcode/issues/73)); the pinned environment dispatch fix shipped in v1.0.8.
-- CI formats, lints, and tests the desktop Rust crate ([#97](https://github.com/ftooling/fcode/issues/97)).
-- Website pages show the product with real pictures ([#128](https://github.com/ftooling/fcode/issues/128)).
-- Website pages have their own description and preview picture ([#127](https://github.com/ftooling/fcode/issues/127)).
 
 Done (merged):
 
 - Token-level assistant streaming for OpenAI-compatible and Ollama providers, through daemon SSE, IPC, ACP, TUI, and Desktop ([#86](https://github.com/ftooling/fcode/pull/86)).
-- Repository-scoped policy rules and hard deny paths ([#90](https://github.com/ftooling/fcode/pull/90)).
+- Repository-scoped policy rules and hard deny paths ([#90](https://github.com/ftooling/fcode/pull/90), closes [#60](https://github.com/ftooling/fcode/issues/60)).
 - Optional post-edit LSP diagnostics ([#92](https://github.com/ftooling/fcode/pull/92)).
+- `--worktree` single-session isolation and the SIGKILL/WAL lock test ([#89](https://github.com/ftooling/fcode/pull/89), [#65](https://github.com/ftooling/fcode/issues/65)).
+- Rich tray popover, live session rows, ask notifications, and tray notices while the window is hidden ([#91](https://github.com/ftooling/fcode/pull/91), [#144](https://github.com/ftooling/fcode/pull/144)).
+- One data folder and one config folder for every surface ([#136](https://github.com/ftooling/fcode/pull/136), [#114](https://github.com/ftooling/fcode/issues/114)).
+- Windows daemon start detached from caller pipes ([#134](https://github.com/ftooling/fcode/pull/134), [#112](https://github.com/ftooling/fcode/issues/112)).
+- Shared plugin manifest validation and explicit plugin enable state ([#131](https://github.com/ftooling/fcode/pull/131), [#111](https://github.com/ftooling/fcode/issues/111)).
+- `--help` in every command group and closest-command hints ([#133](https://github.com/ftooling/fcode/pull/133), [#113](https://github.com/ftooling/fcode/issues/113)).
+- Environment-swap regression test during remote repository validation ([#137](https://github.com/ftooling/fcode/pull/137), [#73](https://github.com/ftooling/fcode/issues/73)).
+- Desktop crate formatting, lint, and test CI ([#142](https://github.com/ftooling/fcode/pull/142), [#97](https://github.com/ftooling/fcode/issues/97)).
+- Real product pictures and per-page descriptions and preview images ([#135](https://github.com/ftooling/fcode/pull/135), [#132](https://github.com/ftooling/fcode/pull/132), [#155](https://github.com/ftooling/fcode/pull/155), [#128](https://github.com/ftooling/fcode/issues/128), [#127](https://github.com/ftooling/fcode/issues/127)).
+- ACP terminal sign-in ([#154](https://github.com/ftooling/fcode/pull/154)).
+- npm, Homebrew, and Scoop install paths ([#146](https://github.com/ftooling/fcode/pull/146), [#153](https://github.com/ftooling/fcode/pull/153)).
+- Fast restart waits for a dying journal owner ([#159](https://github.com/ftooling/fcode/pull/159), [#158](https://github.com/ftooling/fcode/issues/158)).
 
----
+Open:
+
+- Website pages show the product with real pictures ([#163](https://github.com/ftooling/fcode/issues/163), [PR #165](https://github.com/ftooling/fcode/pull/165)).
+- Amazon Bedrock row overlaps the Anthropic row in Connect a provider ([#166](https://github.com/ftooling/fcode/issues/166)).
 
 ## v1.2.0: next
 

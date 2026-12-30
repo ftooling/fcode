@@ -9,7 +9,7 @@ fcode, başka bir ajanın etrafındaki bir sarmalayıcı değil, yerel bir düze
 
 ## Durum
 
-Köprü manifest sözleşmesi ve kurulum yolu v1.0.10 içinde çalışır durumdadır. Üç eşlik eden köprü deposu planlanmıştır ve pakete dahil değildir; `fcode mcp bridges` güncel durumu yazdırır:
+Köprü manifest sözleşmesi ve kurulum yolu v1.1.0 içinde çalışır durumdadır. Üç eşlik eden köprü deposu planlanmıştır ve pakete dahil değildir; `fcode mcp bridges` güncel durumu yazdırır:
 
 | Köprü | Düzenek | Durum |
 |---|---|---|
@@ -79,6 +79,18 @@ fcode mcp install --manifest ./agy-bridge.json
 ```
 
 ## Delegasyon sözleşmesi
+
+<figure class="shot">
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/bridge-delegation-dark-tr-phone.svg" width="360" height="640" />
+    <img src="/diagrams/bridge-delegation-dark-tr.svg" width="720" height="330" alt="Akış diyagramı: fcode sınırlı bir görevi stdio MCP üzerinden düzenek köprüsüne gönderir, köprü bunu harici bir kodlama düzeneğine devreder, sonuç geri döner ve değişiklik yapan eylemler fcode journal'ında onay bekler." loading="lazy" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/bridge-delegation-light-tr-phone.svg" width="360" height="640" />
+    <img src="/diagrams/bridge-delegation-light-tr.svg" width="720" height="330" alt="Açık temada akış diyagramı: fcode sınırlı bir görevi stdio MCP üzerinden düzenek köprüsüne gönderir, köprü bunu harici bir kodlama düzeneğine devreder, sonuç geri döner ve değişiklik yapan eylemler fcode journal'ında onay bekler." loading="lazy" decoding="async" />
+  </picture>
+  <figcaption>Journal ve onay sınırı fcode'da kalır; köprü yalnızca görevi ve ilerlemeyi iletir.</figcaption>
+</figure>
 
 1. fcode kanonik çalışma alanı, model rotası, istem ve sınırlı bağlamla bir görev gönderir.
 2. Köprü, bir fcode tur kimliğiyle ilerleme bildirimleri akıtır.

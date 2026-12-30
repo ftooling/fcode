@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Furkan Köykıran -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 446" width="720" height="446" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Swarm koşusu yaşam döngüsü</title>
+  <desc id="diagram-desc">Beş aşamalı dikey akış: RunStarted, PlanProposed, CriticReviewed, her görev için Workers ve RunCompleted. Veto veya geçersiz plan RunFailed ile sıfır çalışan bırakır. Eleştirmen sağlayıcı hatası, critic_fallback ayarlı değilse (varsayılan) RouteChanged yaymadan koşuyu bitirir; açık bir yedek ayarlıysa RouteChanged yayıp eleştirmeni onaydan önce yeniden çalıştırır. Bildirilen yollar kilitlenir, çakışma meydan okuyanı başarısız kılar.</desc>
+  <style>
+    .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 20px; font-weight: 700; fill: #F4F5F7; }
+    .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12.5px; fill: #A3B0BE; }
+    .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 650; fill: #F4F5F7; }
+    .small { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12px; fill: #A3B0BE; }
+    .note { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13.5px; fill: #F4F5F7; }
+    .faint { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: #7C8A99; }
+    .mono { font-family: ui-monospace, "IBM Plex Mono", Menlo, Consolas, monospace; font-size: 11px; fill: #A3B0BE; }
+  </style>
+  <defs>
+    <marker id="arrow-s" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#A3B0BE"/>
+    </marker>
+    <marker id="arrow-s-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#E5484D"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="718" height="444" rx="14" fill="#090D12" stroke="#1E2935"/>
+  <text class="title" x="24" y="36">Swarm koşusu yaşam döngüsü</text>
+  <text class="sub" x="24" y="58">Eleştirmen vetosu, hiçbir çalışan başlamadan koşuyu durdurur.</text>
+  <rect x="24" y="80" width="252" height="48" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="40" y="101">RunStarted</text>
+  <text class="small" x="40" y="119">koşu kimliği, hedef, cwd</text>
+  <line x1="150" y1="130" x2="150" y2="142" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="24" y="144" width="252" height="48" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="40" y="165">PlanProposed</text>
+  <text class="small" x="40" y="183">görevler + yazma yolları</text>
+  <line x1="150" y1="194" x2="150" y2="206" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="24" y="208" width="252" height="48" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="40" y="229">CriticReviewed</text>
+  <text class="small" x="40" y="247">onay veya veto</text>
+  <line x1="150" y1="258" x2="150" y2="270" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="24" y="272" width="252" height="48" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="40" y="293">Workers (per task)</text>
+  <text class="small" x="40" y="311">semafor + worktree</text>
+  <line x1="150" y1="322" x2="150" y2="334" stroke="#A3B0BE" stroke-width="1.6" marker-end="url(#arrow-s)"/>
+  <rect x="24" y="336" width="252" height="48" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <text class="label" x="40" y="357">RunCompleted</text>
+  <text class="small" x="40" y="375">ok, özet, çalışanlar</text>
+  <rect x="300" y="190" width="396" height="88" rx="9" fill="#131B24" stroke="#1E2935"/>
+  <text class="note" x="318" y="214" fill="#FF6B70">Veto veya geçersiz JSON -&gt; RunFailed, sıfır çalışan</text>
+  <text class="small" x="318" y="235">Sağlayıcı hatası, critic_fallback=None (varsayılan):</text>
+  <text class="small" x="318" y="251">RunFailed, RouteChanged yok. Yedek varsa:</text>
+  <text class="small" x="318" y="267">RouteChanged, onaydan önce yeniden çalışır.</text>
+  <rect x="300" y="290" width="396" height="104" rx="9" fill="#131B24" stroke="#1E2935"/>
+  <text class="note" x="318" y="316">Bildirilen yollar her çalışandan önce kilitlenir.</text>
+  <text class="small" x="318" y="342">Araç çağrıları ve gerçek yazmalar journal'a yazılır.</text>
+  <text class="small" x="318" y="368">Yol çakışması meydan okuyanı başarısız kılar.</text>
+  <text class="faint" x="24" y="424">Bozuk plan -&gt; InvalidPlan. Her olay kalıcıdır ve yeniden oynatılabilir.</text>
+</svg>

@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Furkan Köykıran -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 562" width="360" height="562" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">One daemon, five ways to use it</title>
+  <desc id="diagram-desc">CLI, TUI, and Desktop connect to fcode-daemon over loopback HTTP and SSE. fcode-daemon is the sole writer of the fcode.sqlite3 SQLite WAL journal. MCP and ACP run as their own processes over stdio: MCP shares the fcode-tools policy engine and schema lock; ACP runs its own SessionEngine with the fcode-acp.sqlite3 journal.</desc>
+  <style>
+    .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 18px; font-weight: 700; fill: #12151C; }
+    .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 650; fill: #12151C; }
+    .small { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13.5px; fill: #3F4A56; }
+    .note { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; fill: #12151C; }
+    .faint { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; fill: #56616D; }
+    .mono { font-family: ui-monospace, "IBM Plex Mono", Menlo, Consolas, monospace; font-size: 13px; fill: #3F4A56; }
+    .accent { fill: #C42B33; }
+  </style>
+  <defs>
+    <marker id="arrow-a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#3F4A56"/>
+    </marker>
+    <marker id="arrow-a-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#C42B33"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="358" height="560" rx="14" fill="#F4F5F7" stroke="#D5DBE2"/>
+  <text class="title" x="18" y="34">One daemon, five ways to use it</text>
+  <rect x="18" y="56" width="100" height="44" rx="9" fill="#FFFFFF" stroke="#D5DBE2"/>
+  <text class="label" x="68.0" y="84" text-anchor="middle">CLI</text>
+  <rect x="130" y="56" width="100" height="44" rx="9" fill="#FFFFFF" stroke="#D5DBE2"/>
+  <text class="label" x="180.0" y="84" text-anchor="middle">TUI</text>
+  <rect x="242" y="56" width="100" height="44" rx="9" fill="#FFFFFF" stroke="#D5DBE2"/>
+  <text class="label" x="292.0" y="84" text-anchor="middle">Desktop</text>
+  <line x1="100" y1="102" x2="100" y2="120" stroke="#3F4A56" stroke-width="1.6" marker-end="url(#arrow-a)"/>
+  <line x1="260" y1="102" x2="260" y2="120" stroke="#3F4A56" stroke-width="1.6" marker-end="url(#arrow-a)"/>
+  <text class="small" x="180" y="116" text-anchor="middle">loopback HTTP + SSE</text>
+  <rect x="18" y="124" width="324" height="148" rx="10" fill="#FFFFFF" stroke="#B6C0CB"/>
+  <text class="label" x="34" y="153">fcode-daemon</text>
+  <text class="small" x="34" y="178">agent loop · journal</text>
+  <text class="small" x="34" y="200">sole writer of fcode.sqlite3</text>
+  <text class="note" x="34" y="222">SQLite WAL journal</text>
+  <text class="small" x="34" y="244">fcode-tools policy + schema lock</text>
+  <text class="mono" x="18" y="292" letter-spacing="0.8">SEPARATE STDIO PROCESSES</text>
+  <rect x="18" y="304" width="324" height="112" rx="10" fill="#FFFFFF" stroke="#D5DBE2"/>
+  <text class="label" x="34" y="332">MCP server</text>
+  <text class="small" x="34" y="356">own stdio process</text>
+  <text class="small" x="34" y="377">shares fcode-tools policy</text>
+  <text class="small" x="34" y="398">engine and schema lock</text>
+  <rect x="18" y="432" width="324" height="112" rx="10" fill="#FFFFFF" stroke="#D5DBE2"/>
+  <text class="label" x="34" y="460">ACP server</text>
+  <text class="small" x="34" y="484">own stdio process</text>
+  <text class="small" x="34" y="505">own SessionEngine</text>
+  <text class="small" x="34" y="526">fcode-acp.sqlite3 journal</text>
+</svg>

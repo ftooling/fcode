@@ -3,30 +3,28 @@ description: "Install fcode, start the local service, connect a model provider a
 tagline: "Install fcode and run your first verified coding task from the command line."
 ---
 
-# Getting Started (v1.0.10)
+# Getting Started
 
 fcode is a native Rust coding-agent harness. One daemon owns the journal and the
 agent loop; the terminal, the desktop app, and editor integrations are clients of
-that daemon. This page covers v1.0.10 and gets you from a clone to a verified
+that daemon. This page covers v1.1.0 and gets you from install to a verified
 change.
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/architecture-dark.svg" alt="Diagram titled One daemon, five ways to use it: CLI, TUI, and Desktop connect to fcode-daemon over loopback HTTP and SSE; the daemon is the sole writer of the fcode.sqlite3 SQLite WAL journal. MCP and ACP run as separate stdio processes: MCP shares the fcode-tools policy engine and schema lock, and ACP has its own SessionEngine and fcode-acp.sqlite3 journal." width="1120" height="780" loading="eager" decoding="async" />
-  <img class="light-only" src="/diagrams/architecture-light.svg" alt="Light-theme diagram titled One daemon, five ways to use it: CLI, TUI, and Desktop connect to fcode-daemon over loopback HTTP and SSE; the daemon is the sole writer of the fcode.sqlite3 SQLite WAL journal. MCP and ACP run as separate stdio processes: MCP shares the fcode-tools policy engine and schema lock, and ACP has its own SessionEngine and fcode-acp.sqlite3 journal." width="1120" height="780" loading="eager" decoding="async" />
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/architecture-dark-phone.svg" width="360" height="562" />
+    <img src="/diagrams/architecture-dark.svg" alt="Diagram titled One daemon, five ways to use it: CLI, TUI, and Desktop connect to fcode-daemon over loopback HTTP and SSE; the daemon is the sole writer of the fcode.sqlite3 SQLite WAL journal. MCP and ACP run as separate stdio processes: MCP shares the fcode-tools policy engine and schema lock, and ACP has its own SessionEngine and fcode-acp.sqlite3 journal." width="1120" height="780" loading="eager" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/architecture-light-phone.svg" width="360" height="562" />
+    <img src="/diagrams/architecture-light.svg" alt="Light-theme diagram titled One daemon, five ways to use it: CLI, TUI, and Desktop connect to fcode-daemon over loopback HTTP and SSE; the daemon is the sole writer of the fcode.sqlite3 SQLite WAL journal. MCP and ACP run as separate stdio processes: MCP shares the fcode-tools policy engine and schema lock, and ACP has its own SessionEngine and fcode-acp.sqlite3 journal." width="1120" height="780" loading="eager" decoding="async" />
+  </picture>
   <figcaption>One daemon and journal for CLI, TUI, and Desktop; MCP and ACP run as separate processes.</figcaption>
 </figure>
 
-## Requirements
-
-| Component | Version |
-|---|---|
-| Rust | 1.90+ (edition 2024) |
-| Node | 22+ with `pnpm` (desktop webview only) |
-| Windows desktop | WebView2 runtime |
-| Linux desktop build | WebKitGTK 4.1 and GTK 3 development packages |
-| Optional tools | `cargo-nextest`, `cargo-deny`, `cargo-xwin`, `just`, `lefthook` |
-
 ## Install
+
+**Recommended:** the one-line install script. On Linux and macOS, `install.sh` needs `curl`, `tar`, `awk`, and `sha256sum` or `shasum`, and checks the SHA-256 sums before installing. On Windows, `install.ps1` uses the built-in `Get-FileHash` and `Expand-Archive` and needs no extra tools.
 
 **Linux and macOS**
 
@@ -40,17 +38,56 @@ curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 ```
 
-**Or use a package manager**
+<details>
+<summary>Other ways to install</summary>
+
+**npm**
 
 ```bash
-npm install -g @ftooling/fcode      # Linux x64/arm64 (glibc), macOS x64/arm64, Windows x64
-brew install ftooling/tap/fcode     # macOS, Linux
-scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode   # Windows
+npm install -g @ftooling/fcode
 ```
 
-Try it without installing: `npx @ftooling/fcode`.
+Works on Linux x64/arm64 (glibc), macOS x64/arm64, and Windows x64.
+
+**Homebrew (macOS, Linux)**
+
+```bash
+brew install ftooling/tap/fcode
+```
+
+**Scoop (Windows)**
+
+```powershell
+scoop bucket add fcode https://github.com/ftooling/scoop-bucket
+scoop install fcode
+```
+
+**Try it once with npx**
+
+```bash
+npx @ftooling/fcode
+```
+
+**Desktop app for Windows**
+
+Download the installer from the [latest release](https://github.com/ftooling/fcode/releases/latest). It is not signed yet; verify the download with `SHA256SUMS.txt` from the same release.
+
+**From source**
+
+See [Install from source](#install-from-source) below.
+
+</details>
 
 ## Install from source
+
+| Component | Version |
+|---|---|
+| Rust | 1.90+ (edition 2024) |
+| Node | 22+ with `pnpm` (desktop webview only) |
+| Windows desktop | WebView2 runtime |
+| Linux desktop build | WebKitGTK 4.1 and GTK 3 development packages |
+| Optional tools | `cargo-nextest`, `cargo-deny`, `cargo-xwin`, `just`, `lefthook` |
+
 
 ```bash
 git clone https://github.com/ftooling/fcode.git
@@ -67,11 +104,11 @@ Binary outputs:
 
 | Binary | Purpose |
 |---|---|
-| `target/release/fcode` | unified CLI (v1.0.10) |
-| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime (v1.0.10) |
-| `target/release/fcode-tui` | Ratatui client (v1.0.10) |
-| `target/release/fcode-mcp` | MCP server over stdio (v1.0.10) |
-| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app (v1.0.10) |
+| `target/release/fcode` | unified CLI |
+| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm runtime |
+| `target/release/fcode-tui` | Ratatui client |
+| `target/release/fcode-mcp` | MCP server over stdio |
+| `apps/desktop/src-tauri/target/release/fcode-desktop` | desktop app |
 
 To install the CLI and the daemon onto your `PATH` instead:
 
