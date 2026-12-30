@@ -78,6 +78,39 @@ test("TUI, CLI and Desktop share daemon provider and command surfaces", () => {
   assert.match(composer, /pluginsRuntime\?\.commands/);
 });
 
+test("settings provider list keeps offline providers last", () => {
+  assert.match(settingsView, /\.sort\(\(a, b\) => Number\(Boolean\(b\?\.ready\)\) - Number\(Boolean\(a\?\.ready\)\)\)/);
+  assert.doesNotMatch(settingsView, /\.sort\(\(a, b\) => Number\(Boolean\(a\?\.ready\)\) - Number\(Boolean\(b\?\.ready\)\)\)/);
+});
+
+test("settings provider rows enrich names and hints from catalog metadata", () => {
+  // The daemon's managed payload has no name/local/auth_mode fields, so the
+  // row must resolve them from the shared catalog/preset metadata by id.
+  assert.match(settingsView, /providerDisplayMetaById\(state\)/);
+  assert.match(settingsView, /displayMeta\.get\(providerId\)/);
+  assert.match(wizard, /export function providerDisplayMetaById\(state: UiState\)/);
+  assert.match(actionsSettings, /await loadProviderCatalog\(\)/);
+});
+
+test("display name overrides are read from own properties only", () => {
+  assert.match(wizard, /Object\.prototype\.hasOwnProperty\.call\(DISPLAY_NAMES, id\)/);
+});
+
+test("wizard step two prefers catalog and preset names over the raw provider id", () => {
+  assert.match(wizard, /provider\.name \?\? catalogEntry\?\.name \?\? preset\?\.name \?\? provider\.id \?\? pid/);
+});
+
+test("mock daemon manage payload matches the real provider_entry shape", () => {
+  const mockDaemon = read("../e2e/mock-daemon.mjs");
+  assert.match(mockDaemon, /"\/api\/v1\/providers\/manage": \{ providers: providerManageList \}/);
+  assert.doesNotMatch(mockDaemon, /"\/api\/v1\/providers\/manage": \{ providers: providerCatalog \}/);
+  const manageFactory = /const providerManageEntry = \(id, source, overrides = \{\}\) => \(\{[\s\S]*?\}\);/;
+  const factory = mockDaemon.match(manageFactory)?.[0] ?? "";
+  for (const forbidden of ["name:", "auth_mode:", "auth:", "local:"]) {
+    assert.ok(!factory.includes(forbidden), `provider_entry must not fabricate ${forbidden}`);
+  }
+});
+
 test("wizard key toggle is wired to the daemon patch endpoint", () => {
   assert.match(wizard, /data-wizard-toggle-key/);
   assert.match(wizard, /data-key-enabled=/);

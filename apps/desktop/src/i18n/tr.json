@@ -763,6 +763,8 @@
   "composer.imageDimensions": "Görsel boyutları {size}px sınırını aşıyor.",
   "composer.imageDuplicate": "Bu görsel zaten ekli.",
   "composer.imageUnreadable": "Bu görsel okunamadı.",
+  "composer.promptRestored": "Oturum oluşturulamadı. İstem yazma alanına geri yüklendi.",
+  "composer.promptKept": "Oturum oluşturulamadı. Yeni taslak korundu; önceki istem komut geçmişinde.",
   "brand.tagline": "yerel otonom kodlama ajanı",
   "composer.cancelQueued": "Sıradaki istemi iptal et",
   "composer.editQueued": "Sıradaki istemi düzenle",
@@ -1241,5 +1243,15 @@
   "tray.notification.turnFinished.body": "{title} arka planda tamamlandı.",
   "tray.notification.approval.title": "Onay gerekli",
   "tray.notification.approval.body": "{title} duraklatıldı ve onay bekliyor.",
-  "tray.notification.sessionFallback": "Oturum"
+  "tray.notification.sessionFallback": "Oturum",
+  "wizard.hintLocal": "Yerel",
+  "wizard.hintApiKey": "API anahtarı",
+  "wizard.hintSignIn": "Oturum açma",
+  "wizard.hintCloud": "Bulut IAM",
+  "wizard.available": "Kullanılabilir",
+  "wizard.reasonBedrock": "Bedrock uyumlu bir OpenAI geçidi gerekir.",
+  "wizard.reasonAzure": "Azure OpenAI uyumlu bir geçit gerekir.",
+  "wizard.reasonVertexAnthropic": "Vertex OAuth veya bir geçit gerekir.",
+  "wizard.reasonNoEndpoint": "Gelişmiş ayarlarda uç nokta URL'si belirtin.",
+  "wizard.reasonGeneric": "Bu sürüm tarafından desteklenmiyor."
 }

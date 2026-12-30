@@ -8,8 +8,15 @@ import { apiDelete, apiGet, apiPost, describeError, openSseStream } from "../api
 import type { ApprovalDecision } from "../components/approval";
 import { parseDiff } from "../components/chat";
 import { t } from "../i18n";
+import { pushPromptHistory } from "../lib/composer-history";
 import { formatId, humanStatus, modelWithEffort, statusClass, workspaceName, type Json } from "../lib/format";
 import { parseMentionPaths } from "../lib/mentions";
+import {
+  selectionQueue,
+  type SelectionContext,
+  type SelectionScope,
+  type SelectionTaskOptions,
+} from "../lib/selection-queue";
 import { buildTranscriptMarkdown } from "../lib/session-transcript";
 import {
   activateVertical,
@@ -36,7 +43,7 @@ import {
 import { el, hooks, pushSystemNote, syncWindowTitle } from "./actions-context";
 import { handleSettingsSlash, patchSettings, refreshCatalog } from "./actions-settings";
 import { handleWorkspaceSlash } from "./actions-workspace";
-import type { MessageImageView, PermissionMode, ToolView, UiState } from "./types";
+import type { Attachment, MessageImageView, PermissionMode, ToolView, UiState } from "./types";
 
 const ACTIVE_SESSION_STORAGE = "fcode-active-session";
 
@@ -50,7 +57,7 @@ function persistActiveSession(id: string | null): void {
 }
 
 let closeSse: (() => void) | null = null;
-let createInFlight: Promise<void> | null = null;
+let createInFlight: Promise<string | null> | null = null;
 /** Serializes prompt submission so rapid double-submit cannot race the daemon. */
 let submitInFlight = false;
 let queueDrainTimer: ReturnType<typeof setTimeout> | null = null;
@@ -526,9 +533,40 @@ export async function refreshSessionMcp(sessionId?: string): Promise<void> {
 export interface NewDraftOptions {
   /** Keep the selection epoch unchanged for startup restoration. */
   preserveSelectionEpoch?: boolean;
+  /** Startup restoration work may be replaced by a newer user choice. */
+  selectionSource?: "user" | "startup";
+  /** External cancellation predicate; true means the step was superseded. */
+  guard?: () => boolean;
+  /** Internal marker for a draft reset already running inside a queue task. */
+  fromSelectionTask?: boolean;
+}
+
+export interface SwitchSessionOptions {
+  /** Startup restoration work may be replaced by a newer user choice. */
+  selectionSource?: "user" | "startup";
+  /** External cancellation predicate; true means the step was superseded. */
+  guard?: () => boolean;
+}
+
+function queueOptions(
+  scope: SelectionScope | readonly SelectionScope[],
+  options: { guard?: () => boolean } = {},
+): SelectionTaskOptions {
+  return { scope, guard: options.guard };
 }
 
 export function newDraft(options: NewDraftOptions = {}): void {
+  if (options.guard?.()) return;
+  const startup =
+    options.selectionSource === "startup" || Boolean(options.preserveSelectionEpoch);
+  if (!options.fromSelectionTask && startup && selectionQueue.hasUserTask()) return;
+  if (!options.fromSelectionTask && !startup) {
+    selectionQueue.noteUserChoice("session");
+  }
+  applyNewDraft(options);
+}
+
+function applyNewDraft(options: NewDraftOptions = {}): void {
   // Any draft action from a secondary page must return to the chat view and
   // resync the sidebar highlight before resetting the transcript.
   hooks.showShellView?.("chat");
@@ -628,9 +666,31 @@ export async function syncSelectedRepoToDaemon(sessionId = state.session): Promi
   }
 }
 
-export async function createSession(): Promise<void> {
+export async function createSession(
+  workspace?: PromptWorkspaceContext,
+): Promise<string | null> {
+  return await selectionQueue.runUser(queueOptions("session"), (context) =>
+    createSessionTask(context, workspace),
+  );
+}
+
+async function createSessionTask(
+  context: SelectionContext,
+  workspace?: PromptWorkspaceContext,
+): Promise<string | null> {
+  if (context.cancelled()) return null;
+  // A workspace switch committed after the prompt was queued owns the active
+  // UI, daemon environment, and native workspace. Cancel stale creation so all
+  // three layers stay on the committed workspace and the prompt can be
+  // recovered there instead of pulling them back to the old one.
+  if (workspace && promptWorkspaceChanged(workspace)) return null;
+  const selectionBeforeCreate = state.selectionEpoch;
+  // Create the session in the workspace captured when the prompt was submitted
+  // so it matches the same snapshot used for mention resolution.
+  const cwd = workspace?.cwd ?? state.cwd;
+  const environmentId = workspace?.envId ?? state.activeEnvironmentId;
   const created = await apiPost<Json>("/api/v1/sessions", {
-    cwd: state.cwd,
+    cwd,
     // `null` lets the daemon derive one clean human title from the first
     // prompt; the old `desktop · <workspace>` label only produced duplicate,
     // mechanical titles in the session list and window chrome.
@@ -638,10 +698,11 @@ export async function createSession(): Promise<void> {
     prompt: null,
     model: modelWithEffort(state.model, state.reasoning),
     permission: state.permissionMode,
-    environment_id: state.activeEnvironmentId,
+    environment_id: environmentId,
     surface: "desktop",
     ...sessionCreateOptions(state),
   });
+  if (context.cancelled() || state.selectionEpoch !== selectionBeforeCreate) return null;
   const sessionId = String(
     created.session?.id ?? created.session?.summary?.id ?? created.summary?.id ?? created.id ?? "",
   ).trim();
@@ -652,7 +713,7 @@ export async function createSession(): Promise<void> {
   state.session = sessionId;
   persistActiveSession(sessionId);
   await syncSelectedRepoToDaemon(sessionId);
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   clearStreamingDeltas();
   state.events = [];
   state.messages = [];
@@ -669,33 +730,40 @@ export async function createSession(): Promise<void> {
       // Daemon may validate lazily on prompt.
     }
   }
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   await refreshCatalog();
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   await loadEvents(true);
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   await loadSessionSummary();
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   await refreshSessionMcp(sessionId);
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   await loadSessionNotes(sessionId);
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   await loadSessionVertical(sessionId);
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return null;
   attachSessionStream(sessionId);
+  return sessionId;
 }
 
-export async function ensureSession(): Promise<void> {
-  if (state.session) return;
-  if (createInFlight) {
-    await createInFlight;
-    return;
+export async function ensureSession(
+  workspace?: PromptWorkspaceContext,
+): Promise<string | null> {
+  if (state.session) return state.session;
+  if (!createInFlight) {
+    state.creating = true;
+    createInFlight = createSession(workspace)
+      .catch((error) => {
+        hooks.toast(`session failed: ${String(error)}`);
+        return null;
+      })
+      .finally(() => {
+        state.creating = false;
+        createInFlight = null;
+      });
   }
-  state.creating = true;
-  createInFlight = createSession().finally(() => {
-    state.creating = false;
-    createInFlight = null;
-  });
-  await createInFlight;
+  return await createInFlight;
 }
 
 export function attachSessionStream(sessionId: string): void {
@@ -707,7 +775,32 @@ export function attachSessionStream(sessionId: string): void {
   });
 }
 
-export async function switchSession(id: string): Promise<void> {
+interface CommittedSessionSwitch {
+  id: string;
+  epoch: number;
+  guard?: () => boolean;
+}
+
+export async function switchSession(
+  id: string,
+  options: SwitchSessionOptions = {},
+): Promise<void> {
+  const taskOptions = queueOptions("session", { guard: options.guard });
+  const commit = (context: SelectionContext): CommittedSessionSwitch | null =>
+    commitSessionSwitch(id, context, options.guard);
+  const committed = (options.selectionSource ?? "user") === "startup"
+    ? await selectionQueue.runStartup(taskOptions, commit)
+    : await selectionQueue.runUser(taskOptions, commit);
+  if (!committed) return;
+  await hydrateSession(committed);
+}
+
+function commitSessionSwitch(
+  id: string,
+  context: SelectionContext,
+  guard?: () => boolean,
+): CommittedSessionSwitch | null {
+  if (context.cancelled()) return null;
   // Selecting a session from any page (including Automations/MCP/Settings)
   // immediately returns to the chat surface and keeps nav highlight in sync.
   hooks.showShellView?.("chat");
@@ -728,16 +821,28 @@ export async function switchSession(id: string): Promise<void> {
   pendingUserImages = [];
   pendingUserPromptText = "";
   hooks.renderChat();
+  return { id, epoch, guard };
+}
+
+async function hydrateSession(committed: CommittedSessionSwitch): Promise<void> {
+  const { id, epoch, guard } = committed;
+  // Hydration runs outside the serialized selection commit so a newer session
+  // selection can commit immediately and cancel the stale reads.
+  const cancelled = () =>
+    Boolean(guard?.()) || state.selectionEpoch !== epoch || state.session !== id;
+  if (cancelled()) return;
   await loadEvents(true);
-  if (state.selectionEpoch !== epoch || state.session !== id) return;
+  if (cancelled()) return;
   await loadSessionSummary();
-  if (state.selectionEpoch !== epoch || state.session !== id) return;
+  if (cancelled()) return;
   await syncSelectedRepoToDaemon(id);
+  if (cancelled()) return;
   await refreshSessionMcp(id);
-  if (state.selectionEpoch !== epoch || state.session !== id) return;
+  if (cancelled()) return;
   await loadSessionNotes(id);
+  if (cancelled()) return;
   await loadSessionVertical(id);
-  if (state.selectionEpoch !== epoch || state.session !== id) return;
+  if (cancelled()) return;
   syncWindowTitle();
   attachSessionStream(id);
   if (deferredBusyRetrySessions.has(id)) {
@@ -806,6 +911,75 @@ function scheduleQueueDrain(sessionId: string | null, delay = 200): void {
   }, delay);
 }
 
+interface PromptWorkspaceContext {
+  cwd: string;
+  envId: string;
+  files: string[];
+}
+
+function capturePromptWorkspaceContext(): PromptWorkspaceContext {
+  return {
+    cwd: state.cwd,
+    envId: (state.activeEnvironmentId || "local").trim() || "local",
+    files: [...state.workspaceFiles],
+  };
+}
+
+function normalizePromptEnvironmentId(id: string | null | undefined): string {
+  return `${id ?? ""}`.trim() || "local";
+}
+
+function promptWorkspaceChanged(workspace: PromptWorkspaceContext): boolean {
+  return (
+    state.cwd !== workspace.cwd ||
+    normalizePromptEnvironmentId(state.activeEnvironmentId) !== workspace.envId
+  );
+}
+
+function sameAttachments(left: Attachment[], right: Attachment[]): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((item, index) => {
+    const other = right[index];
+    return (
+      Boolean(other) &&
+      item.kind === other.kind &&
+      item.name === other.name &&
+      (item.path ?? "") === (other.path ?? "") &&
+      (item.dataBase64 ?? "") === (other.dataBase64 ?? "")
+    );
+  });
+}
+
+/**
+ * Put a cancelled prompt back into the composer so the user keeps their text.
+ * If the user already typed a newer draft or changed attachments while the
+ * call was pending, keep that newer draft and preserve the failed prompt in
+ * composer history instead of overwriting the composer.
+ */
+function restorePromptDraft(
+  text: string,
+  attachments: Attachment[] = [],
+): "restored" | "kept" {
+  const prompt = el<HTMLTextAreaElement>("#prompt");
+  const currentText = prompt?.value ?? "";
+  const attachmentsChanged = !sameAttachments(state.attachments, attachments);
+  if (currentText.trim().length > 0 || attachmentsChanged) {
+    pushPromptHistory(text);
+    hooks.renderChat();
+    return "kept";
+  }
+  if (attachments.length > 0 && state.attachments.length === 0) {
+    state.attachments = attachments.map((attachment) => ({ ...attachment }));
+  }
+  if (prompt) {
+    prompt.value = text;
+    prompt.focus();
+    prompt.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  hooks.renderChat();
+  return "restored";
+}
+
 export async function sendPrompt(text: string): Promise<void> {
   const trimmed = text.trim();
   const hasImages = state.attachments.some((a) => a.kind === "image");
@@ -822,53 +996,78 @@ export async function sendPrompt(text: string): Promise<void> {
     queueFollowUp(trimmed, state.session);
     return;
   }
-  if (!state.session) {
+  // Bind the prompt to the workspace/environment visible at submit time so a
+  // queued session or workspace switch cannot redirect mention resolution.
+  const workspaceContext = capturePromptWorkspaceContext();
+  const draftAttachments = state.attachments.map((attachment) => ({ ...attachment }));
+  let targetSession = state.session;
+  const createdForPrompt = !targetSession;
+  if (!targetSession) {
     try {
-      await ensureSession();
+      targetSession = await ensureSession(workspaceContext);
     } catch (error) {
       hooks.toast(`session failed: ${String(error)}`);
+      const recovery = restorePromptDraft(text, draftAttachments);
+      if (recovery === "kept") hooks.toast(t("composer.promptKept"));
+      return;
+    }
+    if (!targetSession) {
+      const recovery = restorePromptDraft(text, draftAttachments);
+      hooks.toast(t(recovery === "kept" ? "composer.promptKept" : "composer.promptRestored"));
       return;
     }
   }
-  if (!state.session) return;
-  clearQueueDrainForSession(state.session);
+  clearQueueDrainForSession(targetSession);
   // Capture the target session before any synchronization await so a mid-await
   // session switch cannot redirect this prompt into another conversation.
-  const targetSession = state.session;
   const selectionEpoch = state.selectionEpoch;
   submitInFlight = true;
   try {
     await syncSelectedRepoToDaemon(targetSession);
-    if (state.session !== targetSession || state.selectionEpoch !== selectionEpoch) {
+    if (
+      !createdForPrompt &&
+      (state.session !== targetSession || state.selectionEpoch !== selectionEpoch)
+    ) {
       queueFollowUp(trimmed, targetSession);
       return;
     }
-    await submitPromptText(trimmed, targetSession);
+    await submitPromptText(trimmed, targetSession, workspaceContext);
   } finally {
     submitInFlight = false;
   }
 }
 
 /** Resolve `@path` mentions into a bounded attached-file context block. */
-async function buildMentionContext(text: string): Promise<string> {
+async function buildMentionContext(
+  text: string,
+  context: PromptWorkspaceContext = capturePromptWorkspaceContext(),
+): Promise<string> {
   if (!text.includes("@")) return "";
-  if (state.workspaceFiles.length === 0 && state.cwd) {
-    const envId = state.activeEnvironmentId || "local";
+  const { cwd, envId } = context;
+  let files = context.files;
+  if (files.length === 0 && cwd) {
     try {
-      await apiPost("/api/v1/workspaces/authorize", { cwd: state.cwd, environment_id: envId });
+      await apiPost("/api/v1/workspaces/authorize", { cwd, environment_id: envId });
     } catch {
       // Older daemons may not expose explicit authorization.
     }
     try {
-      const files = await apiGet<{ files?: string[] }>(
-        `/api/v1/files?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(envId)}&limit=5000`,
+      const res = await apiGet<{ files?: string[] }>(
+        `/api/v1/files?cwd=${encodeURIComponent(cwd)}&environment_id=${encodeURIComponent(envId)}&limit=5000`,
       );
-      if (Array.isArray(files.files)) state.workspaceFiles = files.files.map(String);
+      if (Array.isArray(res.files)) {
+        files = res.files.map(String);
+        context.files = files;
+        const currentEnv = (state.activeEnvironmentId || "local").trim() || "local";
+        if (state.cwd === cwd && currentEnv === envId) {
+          state.workspaceFiles = files;
+        }
+      }
     } catch {
       return "";
     }
   }
-  const paths = parseMentionPaths(text, state.workspaceFiles);
+  const paths = parseMentionPaths(text, files);
   if (paths.length === 0) return "";
   const blocks: string[] = [];
   let budget = 48 * 1024;
@@ -876,7 +1075,7 @@ async function buildMentionContext(text: string): Promise<string> {
     if (budget <= 0) break;
     try {
       const res = await apiGet<{ content?: string; truncated?: boolean }>(
-        `/api/v1/files/content?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(state.activeEnvironmentId || "local")}&path=${encodeURIComponent(mentioned)}`,
+        `/api/v1/files/content?cwd=${encodeURIComponent(cwd)}&environment_id=${encodeURIComponent(envId)}&path=${encodeURIComponent(mentioned)}`,
       );
       const raw = String(res.content ?? "");
       const slice = raw.slice(0, Math.min(budget, 16_000));
@@ -894,6 +1093,7 @@ async function buildMentionContext(text: string): Promise<string> {
 async function submitPromptText(
   trimmed: string,
   targetSession: string | null = state.session,
+  workspaceContext: PromptWorkspaceContext = capturePromptWorkspaceContext(),
 ): Promise<void> {
   const session = targetSession;
   if (!session) return;
@@ -918,7 +1118,7 @@ async function submitPromptText(
   const attachmentContext = filePaths.length
     ? `\n\nAttached files (read them before acting):\n${filePaths.map((path) => `- ${path}`).join("\n")}`
     : "";
-  const mentionContext = await buildMentionContext(trimmed);
+  const mentionContext = await buildMentionContext(trimmed, workspaceContext);
   const promptText = `${trimmed}${attachmentContext}${mentionContext}`;
   pendingUserImages = imageViews;
   pendingUserPromptText = promptText;
