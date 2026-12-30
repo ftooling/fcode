@@ -16,6 +16,9 @@ import { mockDaemon } from "../../apps/desktop/e2e/mock-daemon.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const distDir = path.join(root, "apps/desktop/dist");
+const cargoToml = readFileSync(path.join(root, "Cargo.toml"), "utf8");
+const releaseVersion = /\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m.exec(cargoToml)?.[1];
+if (!releaseVersion) throw new Error("missing [workspace.package] version in Cargo.toml");
 const outDir = path.resolve(process.argv[2] ?? path.join(root, "website/public/demo"));
 mkdirSync(outDir, { recursive: true });
 const desktopRequire = createRequire(path.join(root, "apps/desktop/package.json"));
@@ -35,8 +38,6 @@ const EXPECTED = {
   "fcode-desktop-swarm-dark.webp": [1680, 1050],
   "fcode-desktop-verticals-dark.webp": [1680, 1050],
   "fcode-desktop-notes-dark.webp": [1680, 1050],
-  "fcode-desktop-transcript-dark.webp": [1376, 330],
-  "fcode-desktop-transcript-light.webp": [1376, 330],
   "fcode-desktop-mission-panel-dark.webp": [742, 1068],
   "fcode-desktop-diff-panel-dark.webp": [742, 530],
   "fcode-desktop-notes-panel-dark.webp": [686, 510],
@@ -79,8 +80,48 @@ async function assertCleanPage(page, label) {
   if (/\bAMD\b|EPYC|Ryzen|Radeon/i.test(body) || homeLeak.test(body)) {
     throw new Error(`personal/local leak detected in ${label}`);
   }
-  if (/\bv?1\.0\.5\b/.test(body)) {
-    throw new Error(`stale v1.0.5 version badge detected in ${label}`);
+  if (/\bv?1\.0\.(?:5|6)\b/.test(body)) {
+    throw new Error(`stale version badge detected in ${label}`);
+  }
+}
+
+async function assertCleanSession(page, label, version) {
+  const body = await page.locator("body").innerText();
+  for (const forbidden of ["ACME Release", "Checks Matrix", "Release Details", "Release Gate"]) {
+    if (body.includes(forbidden)) throw new Error(`${label} still shows vertical fixture: ${forbidden}`);
+  }
+  if (!body.includes("demo/local-model")) throw new Error(`${label} is missing demo/local-model`);
+  if (!body.includes(`v${version}`)) throw new Error(`${label} is missing v${version}`);
+  if (!body.includes("Retry-After")) throw new Error(`${label} is missing the edit diff`);
+  const layout = await page.evaluate(() => {
+    const chat = document.querySelector("#chat");
+    const messages = [...document.querySelectorAll("#chat .message")];
+    if (!chat || messages.length === 0) throw new Error("missing chat messages");
+    const chatRect = chat.getBoundingClientRect();
+    const lastRect = messages.at(-1).getBoundingClientRect();
+    const sidebarFooter = document.querySelector(".sidebar-footer")?.getBoundingClientRect();
+    const edit = [...document.querySelectorAll(".tool-card")].find((card) => card.textContent?.includes("edit_file"));
+    return {
+      chatScrollHeight: chat.scrollHeight,
+      chatClientHeight: chat.clientHeight,
+      chatTop: chatRect.top,
+      chatBottom: chatRect.bottom,
+      firstTop: messages[0].getBoundingClientRect().top,
+      lastBottom: lastRect.bottom,
+      editOpen: Boolean(edit?.open),
+      sidebarFooterBottom: sidebarFooter?.bottom ?? null,
+      viewportHeight: innerHeight,
+    };
+  });
+  if (layout.chatScrollHeight > layout.chatClientHeight + 1) {
+    throw new Error(`${label} conversation scrolls (${layout.chatScrollHeight} > ${layout.chatClientHeight})`);
+  }
+  if (layout.firstTop < layout.chatTop - 1 || layout.lastBottom > layout.chatBottom + 1) {
+    throw new Error(`${label} conversation is clipped by the chat viewport`);
+  }
+  if (!layout.editOpen) throw new Error(`${label} edit diff card is not open`);
+  if (layout.sidebarFooterBottom === null || layout.sidebarFooterBottom > layout.viewportHeight + 1) {
+    throw new Error(`${label} sidebar footer is clipped`);
   }
 }
 
@@ -163,79 +204,53 @@ async function boxClip(page, selector) {
   };
 }
 
-async function transcriptClip(page) {
-  return page.evaluate(() => {
-    const messages = document.querySelectorAll(".message.assistant");
-    const message = messages[messages.length - 1];
-    const body = message?.querySelector(".message-body");
-    if (!body) throw new Error("missing last assistant message body");
-    const blocks = [];
-    for (const el of body.children) {
-      const style = getComputedStyle(el);
-      if (style.display === "none" || style.visibility === "hidden") continue;
-      if (el.matches("details.reasoning")) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) continue;
-      blocks.push(el);
-      if (el.matches(".md-table-wrap")) break;
-    }
-    if (!blocks.some((el) => el.matches(".md-table-wrap"))) {
-      throw new Error("last assistant message has no plan table");
-    }
-    let left = Infinity;
-    let top = Infinity;
-    let right = -Infinity;
-    let bottom = -Infinity;
-    for (const el of blocks) {
-      const rect = el.getBoundingClientRect();
-      left = Math.min(left, rect.left);
-      top = Math.min(top, rect.top);
-      right = Math.max(right, rect.right);
-      bottom = Math.max(bottom, rect.bottom);
-    }
-    const x = Math.round(left);
-    const y = Math.floor(top);
-    return {
-      x,
-      y,
-      width: Math.ceil(right) - x,
-      height: Math.ceil(bottom) - y,
-    };
-  });
-}
-
 const server = startStaticServer();
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const baseURL = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ headless: true });
 try {
   const results = [];
-  const url = `${baseURL}/?scenario=visuals&session=${SESSION_ID}`;
+  const versionQuery = `version=${encodeURIComponent(releaseVersion)}`;
+  const cleanUrl = `${baseURL}/?scenario=visuals-clean&session=${SESSION_ID}&${versionQuery}`;
+  const url = `${baseURL}/?scenario=visuals&session=${SESSION_ID}&${versionQuery}`;
 
-  // Full-window captures at 1440x900 and 2x density (2880x1800 source),
+  // Session window at 840x525 and 2x density (1680x1050 output). Clean
+  // scenario: no vertical pack, demo/local-model, Cargo.toml version, and a
+  // short request -> read + edit diff -> passing-tests conversation that fits
+  // fully in the viewport without clipping.
+  const sessionPage = await stagePage(browser, { width: 840, height: 525 });
+  await sessionPage.goto(cleanUrl, { waitUntil: "networkidle" });
+  await sessionPage.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
+  await sessionPage.locator(".tool-card").first().waitFor({ state: "visible", timeout: 15_000 });
+  const editCard = sessionPage.locator(".tool-card").filter({ hasText: "edit_file" });
+  await editCard.locator("summary").click();
+  await editCard.locator(".tool-output").waitFor({ state: "visible", timeout: 5000 });
+  await sessionPage.waitForTimeout(700);
+  await assertCleanPage(sessionPage, "session dark");
+  await assertCleanSession(sessionPage, "session dark", releaseVersion);
+  results.push(await writeWebp(await sessionPage.screenshot({ type: "png" }), "fcode-desktop-session-dark.webp"));
+
+  await sessionPage.click("#theme-toggle");
+  await sessionPage.waitForFunction(() => document.body.classList.contains("light"), null, { timeout: 5000 });
+  await sessionPage.locator("#toast").waitFor({ state: "hidden", timeout: 8000 });
+  await sessionPage.waitForTimeout(300);
+  await assertCleanPage(sessionPage, "session light");
+  await assertCleanSession(sessionPage, "session light", releaseVersion);
+  results.push(await writeWebp(await sessionPage.screenshot({ type: "png" }), "fcode-desktop-session-light.webp"));
+  await sessionPage.close();
+
+  // Full-window docs captures at 1440x900 and 2x density (2880x1800 source),
   // published at 1680x1050.
   const page = await stagePage(browser);
   await page.goto(url, { waitUntil: "networkidle" });
   await page.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
   await page.locator(".tool-group").first().waitFor({ state: "visible", timeout: 15_000 });
   await page.waitForTimeout(800);
-  await assertCleanPage(page, "session dark");
-  results.push(await writeWebp(await page.screenshot({ type: "png" }), "fcode-desktop-session-dark.webp", { resize: true }));
-
-  await page.click("#theme-toggle");
-  await page.waitForFunction(() => document.body.classList.contains("light"), null, { timeout: 5000 });
-  await page.waitForTimeout(500);
-  await assertCleanPage(page, "session light");
-  results.push(await writeWebp(await page.screenshot({ type: "png" }), "fcode-desktop-session-light.webp", { resize: true }));
-
-  await page.evaluate(() => localStorage.setItem("fcode-theme", "dark"));
-  await page.reload({ waitUntil: "networkidle" });
-  await page.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
-  await page.waitForTimeout(600);
   await page.click("#side-tabs [data-tab='schedules']");
   await page.locator("[data-shell-view='automations']").waitFor({ state: "visible" });
   await page.locator(".automation-card").first().waitFor({ state: "visible", timeout: 10_000 });
   await page.waitForTimeout(400);
+  await assertCleanPage(page, "automations");
   results.push(
     await writeWebp(await page.screenshot({ type: "png" }), "fcode-desktop-automations-dark.webp", { resize: true }),
   );
@@ -243,6 +258,7 @@ try {
   await page.click("#side-tabs [data-tab='mcp']");
   await page.locator("[data-shell-view='mcp']").waitFor({ state: "visible" });
   await page.waitForTimeout(400);
+  await assertCleanPage(page, "mcp");
   results.push(await writeWebp(await page.screenshot({ type: "png" }), "fcode-desktop-mcp-dark.webp", { resize: true }));
 
   await page.goto(url, { waitUntil: "networkidle" });
@@ -286,7 +302,7 @@ try {
   );
   results.push(await writeWebp(await page.screenshot({ type: "png" }), "fcode-desktop-notes-dark.webp", { resize: true }));
 
-  // v1.0.6 vertical pack: declarative panels in topbar, sidebar, workbench,
+  // Vertical pack: declarative panels in topbar, sidebar, workbench,
   // and the inspector tab, all rendered from the neutral acme-release fixture.
   await page.goto(url, { waitUntil: "networkidle" });
   await page.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
@@ -311,35 +327,6 @@ try {
       "fcode-desktop-verticals-status-dark.webp",
     ),
   );
-
-  // Compact session transcript crop at a 1024px viewport: the message column
-  // is 687 CSS px, so showing it at 687 px keeps body text at 12.5 px and table
-  // text at 11.5 px. Same screen in dark and light themes for README.
-  const compact = await stagePage(browser, { width: 1024, height: 900 });
-  await compact.goto(url, { waitUntil: "networkidle" });
-  await compact.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
-  await compact.locator(".tool-group").first().waitFor({ state: "visible", timeout: 15_000 });
-  await compact.waitForTimeout(800);
-  await assertCleanPage(compact, "transcript dark");
-  const transcriptDarkClip = await transcriptClip(compact);
-  results.push(
-    await writeWebp(
-      await compact.screenshot({ type: "png", clip: transcriptDarkClip }),
-      "fcode-desktop-transcript-dark.webp",
-    ),
-  );
-  await compact.click("#theme-toggle");
-  await compact.waitForFunction(() => document.body.classList.contains("light"), null, { timeout: 5000 });
-  await compact.waitForTimeout(500);
-  await assertCleanPage(compact, "transcript light");
-  const transcriptLightClip = await transcriptClip(compact);
-  results.push(
-    await writeWebp(
-      await compact.screenshot({ type: "png", clip: transcriptLightClip }),
-      "fcode-desktop-transcript-light.webp",
-    ),
-  );
-  await compact.close();
 
   process.stdout.write(`${JSON.stringify({ ok: true, outDir, pictures: results }, null, 2)}\n`);
 } finally {

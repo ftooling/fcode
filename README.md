@@ -16,8 +16,8 @@ fcode is an open source, local-first coding agent written in Rust. Use it in the
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: light)" srcset="website/public/demo/fcode-desktop-transcript-light.webp" type="image/webp" />
-    <img src="website/public/demo/fcode-desktop-transcript-dark.webp" width="688" height="165" alt="fcode desktop transcript showing a plan for rate limiting in acme-api and a table of routes, limits, and windows." loading="eager" decoding="async" />
+    <source media="(prefers-color-scheme: light)" srcset="website/public/demo/fcode-desktop-session-light.webp" type="image/webp" />
+    <img src="website/public/demo/fcode-desktop-session-dark.webp" width="840" height="525" alt="fcode desktop session in acme-api adding a Retry-After header with a tool call, an expanded file edit diff, and passing tests." loading="eager" decoding="async" />
   </picture>
 </p>
 

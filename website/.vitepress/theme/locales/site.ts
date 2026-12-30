@@ -207,13 +207,13 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         summary:
-          'Sessions, checks matrix, per-session notes, MCP presets, and automations in one native window.',
+          'Sessions, tool calls with edit diffs, per-session notes, MCP presets, and automations in one native window.',
         kind: 'frames',
         frames: [
           {
             src: '/demo/fcode-desktop-session-dark.webp',
-            label: 'Sessions + checks matrix',
-            alt: 'fcode Tauri v2 desktop app in dark theme showing a session workspace and checks matrix.',
+            label: 'Sessions + edit diffs',
+            alt: 'fcode Tauri v2 desktop app in dark theme showing a session with a file edit diff and passing tests.',
           },
           {
             src: '/demo/fcode-desktop-notes-dark.webp',
@@ -328,13 +328,13 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
         accentName: 'Signal Red',
         accentHex: '#E5484D',
         summary:
-          'Oturumlar, denetim matrisi, oturum başına notlar, MCP ön ayarları ve otomasyonlar tek yerel pencerede.',
+          'Oturumlar, düzenleme farkları gösteren araç çağrıları, oturum başına notlar, MCP ön ayarları ve otomasyonlar tek yerel pencerede.',
         kind: 'frames',
         frames: [
           {
             src: '/demo/fcode-desktop-session-dark.webp',
-            label: 'Oturumlar + denetim matrisi',
-            alt: 'fcode Tauri v2 masaüstü uygulaması koyu temada bir oturum çalışma alanı ve denetim matrisi gösteriyor.',
+            label: 'Oturumlar + düzenleme farkları',
+            alt: 'fcode Tauri v2 masaüstü uygulaması koyu temada bir oturumda dosya düzenleme farkını ve geçen testleri gösteriyor.',
           },
           {
             src: '/demo/fcode-desktop-notes-dark.webp',

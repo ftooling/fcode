@@ -51,8 +51,6 @@ const DEMO_FILES = [
   "fcode-desktop-session-dark.webp",
   "fcode-desktop-session-light.webp",
   "fcode-desktop-swarm-dark.webp",
-  "fcode-desktop-transcript-dark.webp",
-  "fcode-desktop-transcript-light.webp",
   "fcode-desktop-verticals-dark.webp",
   "fcode-desktop-verticals-status-dark.webp",
   "fcode-install-tui.gif",

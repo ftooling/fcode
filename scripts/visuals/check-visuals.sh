@@ -328,8 +328,6 @@ desktop_webps = [
     ("fcode-desktop-diff-panel-dark", 742, 530),
     ("fcode-desktop-notes-panel-dark", 686, 510),
     ("fcode-desktop-verticals-status-dark", 686, 350),
-    ("fcode-desktop-transcript-dark", 1376, 330),
-    ("fcode-desktop-transcript-light", 1376, 330),
 ]
 desktop_dir = os.path.join(scan_root, "desktop")
 if not os.path.isdir(desktop_dir):
