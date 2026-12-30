@@ -743,6 +743,94 @@ test("theme toggle, code copy, nav/sidebar navigation, and mobile menus work", a
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
+test("docs hamburger stays centered and the open cross is clean at 390 and 820 px", async ({ page }) => {
+  const tracker = trackPage(page);
+  for (const width of [390, 820]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto(`${BASE}tr/desktop`, { waitUntil: "networkidle" });
+    const label = `tr desktop ${width}px`;
+    await expectNoOverflow(page, label);
+
+    const measure = () => page.evaluate(() => {
+      const bar = document.querySelector(".VPNavBar");
+      const button = document.querySelector(".VPNavBarHamburger");
+      const icon = button.querySelector(".container");
+      const barRect = bar.getBoundingClientRect();
+      const buttonRect = button.getBoundingClientRect();
+      const clip = icon.getBoundingClientRect();
+      const lines = [...icon.querySelectorAll(".top, .middle, .bottom")].map((line) => {
+        const rect = line.getBoundingClientRect();
+        const left = Math.max(rect.left, clip.left);
+        const right = Math.min(rect.right, clip.right);
+        const top = Math.max(rect.top, clip.top);
+        const bottom = Math.min(rect.bottom, clip.bottom);
+        return {
+          visibleWidth: Math.max(0, right - left),
+          visibleHeight: Math.max(0, bottom - top),
+          left, right, top, bottom,
+        };
+      });
+      const visible = lines.filter((line) => line.visibleWidth > 0 && line.visibleHeight > 0);
+      const top = Math.min(...visible.map((line) => line.top));
+      const bottom = Math.max(...visible.map((line) => line.bottom));
+      return {
+        barCenterY: barRect.top + barRect.height / 2,
+        buttonWidth: buttonRect.width,
+        buttonHeight: buttonRect.height,
+        iconCenterY: (top + bottom) / 2,
+        visibleCount: visible.length,
+        middleVisibleWidth: lines[1].visibleWidth,
+        menuLinkLefts: [...document.querySelectorAll(".VPNavScreenMenuLink")].map((el) => el.getBoundingClientRect().left),
+        langLinkLefts: [...document.querySelectorAll(".VPNavScreen .lang-switch a")].map((el) => el.getBoundingClientRect().left),
+      };
+    });
+
+    const closed = await measure();
+    expect(closed.buttonWidth, `${label} closed button width`).toBeGreaterThanOrEqual(44);
+    expect(closed.buttonHeight, `${label} closed button height`).toBeGreaterThanOrEqual(44);
+    expect(Math.abs(closed.iconCenterY - closed.barCenterY), `${label} closed icon centered`).toBeLessThanOrEqual(2);
+    expect(closed.visibleCount, `${label} closed lines`).toBe(3);
+
+    const hamburger = page.locator(".VPNavBarHamburger");
+    await hamburger.focus();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Shift+Tab");
+    const focus = await page.evaluate(() => {
+      const el = document.querySelector(".VPNavBarHamburger");
+      const style = getComputedStyle(el);
+      return {
+        isFocused: document.activeElement === el,
+        focusVisible: el.matches(":focus-visible"),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: Number.parseFloat(style.outlineWidth),
+        outlineColor: style.outlineColor,
+      };
+    });
+    expect(focus.isFocused, `${label} hamburger focused`).toBe(true);
+    expect(focus.focusVisible, `${label} hamburger focus visible`).toBe(true);
+    expect(focus.outlineStyle, `${label} hamburger focus outline style`).toBe("solid");
+    expect(focus.outlineWidth, `${label} hamburger focus outline width`).toBeGreaterThanOrEqual(2);
+    expect(focus.outlineColor, `${label} hamburger focus outline color`).not.toMatch(/rgba\(0, 0, 0, 0\)|transparent/);
+
+    await hamburger.click();
+    await expect(hamburger).toHaveAttribute("aria-expanded", "true");
+    await page.waitForTimeout(350);
+    const opened = await measure();
+    expect(Math.abs(opened.iconCenterY - opened.barCenterY), `${label} open icon centered`).toBeLessThanOrEqual(2);
+    expect(opened.visibleCount, `${label} open cross lines`).toBe(2);
+    expect(opened.middleVisibleWidth, `${label} open middle line clipped`).toBeLessThanOrEqual(0.5);
+    expect(opened.menuLinkLefts.length, `${label} menu rows present`).toBeGreaterThan(0);
+    expect(opened.langLinkLefts.length, `${label} language switch links present`).toBe(2);
+    expect(Math.abs(opened.langLinkLefts[0] - opened.menuLinkLefts[0]), `${label} language switch aligned`).toBeLessThanOrEqual(1);
+    await expectNoOverflow(page, `${label} open`);
+    await hamburger.click();
+    await expect(hamburger).toHaveAttribute("aria-expanded", "false");
+  }
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
+});
+
 test("all internal links, images, demo captures, and page resources resolve without errors", async ({ page, request }) => {
   const tracker = trackPage(page);
   const pages = DOC_PATHS;
