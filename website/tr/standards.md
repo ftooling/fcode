@@ -5,7 +5,7 @@ tagline: "fcode'un izlediği protokoller ve biçimler, denetleyebileceğiniz sab
 
 # Açık Standartlar
 
-Durum: v1.0.10. fcode, sahibi olmadığı protokolleri konuşur. Bu sayfa, ağaçta gerçekte neyin sabitlendiğini kaydeder: crate sürümleri `Cargo.lock` dosyasından, protokol sürümleri müzakere kodundan gelir; böylece iddiayı kaynağa karşı denetleyebilirsiniz.
+Durum: v1.1.0. fcode, sahibi olmadığı protokolleri konuşur. Bu sayfa, ağaçta gerçekte neyin sabitlendiğini kaydeder: crate sürümleri `Cargo.lock` dosyasından, protokol sürümleri müzakere kodundan gelir; böylece iddiayı kaynağa karşı denetleyebilirsiniz.
 
 ## Standartlara uygunluk
 
@@ -20,11 +20,19 @@ v1.0.6 çalıştırması `benchmarks/results.json` ve `benchmarks/harness-bench-
 
 ## Protokol yüzeyleri
 
-| Protokol | v1.0.6 içindeki sürüm | Giriş noktası |
+| Protokol | v1.1.0 içindeki sürüm | Giriş noktası |
 |---|---|---|
 | **MCP** (Model Context Protocol) | `rmcp` 3.14.0 ile müzakere edilir; `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28` destekler | `fcode mcp serve`, `fcode mcp <COMMAND>` |
 | **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.9.0; `--protocol 1` ve `--protocol 2` | `fcode acp --protocol 1\|2` |
-| **HTTP + SSE** | loopback HTTP üzerinden JSON, yeniden oynatma için `text/event-stream` | `http://127.0.0.1:8899` |
+| **HTTP + SSE** | loopback HTTP üzerinden JSON, yeniden oynatma ve canlı delta'lar için `text/event-stream` | `http://127.0.0.1:8899` |
+
+Asistan yanıtları, OpenAI uyumlu ya da Ollama sağlayıcısı SSE döndürdüğünde
+token token akar. Delta'lar istemcilere daemon SSE `event: delta` çerçeveleri,
+IPC `AssistantDelta` bildirimleri, ACP `AgentMessageChunk` güncellemeleri, TUI
+canlı baloncukları ve toplu işlenen Masaüstü çizimi olarak ulaşır. Akış
+isteğine JSON yanıtı veren sağlayıcı delta üretmeden nihai yanıtı döndürür,
+akış desteklemeyen diğer sağlayıcılar tek bir nihai mesaj gönderir ve her
+istemci akan metni journal yanıtıyla uzlaştırır.
 
 ### MCP
 
@@ -47,7 +55,7 @@ Sunucunun sundukları:
 - Stdio aktarımı yalnızca protokol çerçeveleri yazar: stdout'ta log gürültüsü yoktur.
 
 ::: warning Sunucu ve doğrulanmış istemci
-v1.0.6, stdio üzerinden MCP **sunucusunu** ve stdio, Streamable HTTP ve SSE aktarımlarına sahip gerçek bir harici MCP **istemcisini** sunar. Oturumlar statik `mcp.json` sunucularına artı host tarafından enjekte edilen oturum başına `mcp_servers` sunucularına bağlanır; araçlar `mcp__<server>__<tool>` ad alanındadır. Stdio sunucuları `approval-required` çalışma zamanı modunda `trust_mcp=true` veya `trusted=true` gerektirir. Uzak uç noktalar, aynı kaynak doğrulaması, DNS sabitleme ve özel ile IMDS adreslerinin reddiyle birlikte HTTPS kullanmalıdır (açık loopback HTTP/HTTPS sunucularına izin verilir). Statik `mcp.json` bağlantı hataları loglanır ve atlanır; host tarafından enjekte edilen geçici bağlantı hataları oturum oluşturmayı temiz biçimde başarısız yapar ve oturumlar bitince veya silinince tüm istemcileri kapatır. Crate ayrıca şema kilidini, SSRF korumasını ve yönetim komutlarını (`mcp add`, `toggle`, `inspect`, `remove`, `add-connector`) korur.
+fcode, stdio üzerinden MCP **sunucusunu** ve stdio, Streamable HTTP ve SSE aktarımlarına sahip gerçek bir harici MCP **istemcisini** sunar. Oturumlar statik `mcp.json` sunucularına artı host tarafından enjekte edilen oturum başına `mcp_servers` sunucularına bağlanır; araçlar `mcp__<server>__<tool>` ad alanındadır. Stdio sunucuları `approval-required` çalışma zamanı modunda `trust_mcp=true` veya `trusted=true` gerektirir. Uzak uç noktalar, aynı kaynak doğrulaması, DNS sabitleme ve özel ile IMDS adreslerinin reddiyle birlikte HTTPS kullanmalıdır (açık loopback HTTP/HTTPS sunucularına izin verilir). Statik `mcp.json` bağlantı hataları loglanır ve atlanır; host tarafından enjekte edilen geçici bağlantı hataları oturum oluşturmayı temiz biçimde başarısız yapar ve oturumlar bitince veya silinince tüm istemcileri kapatır. Crate ayrıca şema kilidini, SSRF korumasını ve yönetim komutlarını (`mcp add`, `toggle`, `inspect`, `remove`, `add-connector`) korur.
 :::
 
 ### ACP
@@ -57,7 +65,7 @@ fcode acp --protocol 1
 fcode acp --protocol 2
 ```
 
-`--protocol` yalnızca `1` veya `2` değerini ayrıştırır, aksi halde `--protocol requires 1 or 2` hatası verir. Ürün yolunda bir echo yürütücüsü yoktur: her ACP oturumu kendi journal'ına (`fcode-acp.sqlite3`) sahip gerçek bir fcode oturumuna eşlenir, aynı anda tek bir ön plan turu çalışır ve işbirlikçi iptal desteklenir. ACP initialize yanıtları `args` değeri `["--setup"]` olan bir `terminal` kimlik doğrulama yöntemini yalnızca istemci terminal kimlik doğrulamasını etkinleştirdiğinde duyurur; `AUTH_REQUIRED` söz konusu yöntemi aynı koşulla taşır. `fcode acp --setup` çalıştırmak, bir sağlayıcıyı terminalde yapılandırmak için var olan etkileşimli sağlayıcı bağlama akışını (`fcode providers connect`) yeniden kullanır; TTY yoksa daemon başlatmadan `fcode providers connect <id>` veya `--key-env <ENV>` komutlarını yazdırır. ACP v2 ayrıca `auth/login` ve `auth/logout` uygular; çıkış yapmak, kayıtlı sağlayıcı yapılandırmasını silmeden bağlantının kimlik doğrulamasını sona erdirir. Kullanılabilir model çözülemediğinde oturumlar ayakta kalır ve kurulum tamamlanıp ACP istemcisi sunucuyu yeniden başlatana kadar `AUTH_REQUIRED` (`-32000`) döndürür; API anahtarı gerektirmeyen erişilebilir bir yerel sağlayıcı ise kullanılabilir sayılır. Sağlayıcı kimlik bilgisi olmadan boş olmayan bir `FCODE_MODEL` motor yürütücüsünü seçer ve `AUTH_REQUIRED` yerine iç hatalar üretir.
+`--protocol` yalnızca `1` veya `2` değerini ayrıştırır, aksi halde `--protocol requires 1 or 2` hatası verir. Ürün yolunda bir echo yürütücüsü yoktur: her ACP oturumu kendi journal'ına (`fcode-acp.sqlite3`) sahip gerçek bir fcode oturumuna eşlenir, aynı anda tek bir ön plan turu çalışır ve işbirlikçi iptal desteklenir. ACP initialize yanıtları `args` değeri `["--setup"]` olan bir `terminal` kimlik doğrulama yöntemini yalnızca istemci terminal kimlik doğrulamasını etkinleştirdiğinde duyurur; `AUTH_REQUIRED` söz konusu yöntemi aynı koşulla taşır. `fcode acp --setup` çalıştırmak, bir sağlayıcıyı terminalde yapılandırmak için var olan etkileşimli sağlayıcı bağlama akışını (`fcode providers connect`) ACP bağlantısı dışında yürütür; TTY yoksa daemon başlatmadan `fcode providers connect <id>` veya `--key-env <ENV>` komutlarını yazdırır. ACP v2, terminal kurulumu bağlantı dışında çalıştığı için `auth/login` isteklerini geçersiz parametre hatasıyla reddeder; `auth/logout` ise kayıtlı sağlayıcı yapılandırmasını silmeden bağlantının kimlik doğrulama durumunu sona erdirir. Kullanılabilir model çözülemediğinde oturumlar ayakta kalır ve kurulum tamamlanıp ACP istemcisi sunucuyu yeniden başlatana kadar `AUTH_REQUIRED` (`-32000`) döndürür; API anahtarı gerektirmeyen erişilebilir bir yerel sağlayıcı ise kullanılabilir sayılır. Sağlayıcı kimlik bilgisi olmadan boş olmayan bir `FCODE_MODEL` motor yürütücüsünü seçer ve `AUTH_REQUIRED` yerine iç hatalar üretir.
 
 ## Sağlayıcı wire biçimleri
 
@@ -72,7 +80,7 @@ fcode acp --protocol 2
 | `vertex` | Google Vertex AI `generateContent` | saf Rust Google Cloud ADC/OAuth2 |
 | `ollama` | `openai_chat` için loopback takma adı | yerel loopback sunucuları tarafından kullanılır |
 
-Adaptörler `reasoning_content` alanını turlar arasında korur (boş ama mevcut olanlar dahil), araç kimliklerini ve argümanlarını saklar, böylece motor araç mesajlarını yeniden oynatabilir; adlandırılmış hata olaylarını ve kesilmiş akışları kısmi bir sonucu kaydetmek yerine reddeder.
+Adaptörler `reasoning_content` alanını turlar arasında korur (boş ama mevcut olanlar dahil), araç kimliklerini ve argümanlarını saklar, böylece motor araç mesajlarını yeniden oynatabilir; wire biçiminin desteklediği yerde metin ve muhakeme delta'larını akıtır ve adlandırılmış hata olaylarını kısmi bir sonuç kaydetmek yerine reddeder.
 
 ## Gözlemlenebilirlik
 
@@ -127,7 +135,6 @@ Araç zinciri tabanı: **Rust 1.90** (çalışma alanı `Cargo.toml` içindeki `
 
 - Çalışma zamanı bağımlılık ağacının hiçbir yerinde **Python yok ve LiteLLM yok**.
 - **Electron yok**; masaüstü, sistem webview'ı ile Tauri v2'dir.
-- **İstemcilere token düzeyinde akış yok.** Protokol asistan delta'larını taşır, ancak motor v1.0.6 içinde bunları yaymaz: istemciler tam adımları alır. Kısmi delta işlemeyi duyurmuyoruz.
 - **Varsayılan OTLP dışa aktarımı yok**: telemetri, isteğe bağlı OTLP dışa aktarımı açıkça yapılandırılmadıkça yerel SQLite'dır (yukarıya bakın).
 - Journal'ın **makineler arası eşitlemesi yok**.
 

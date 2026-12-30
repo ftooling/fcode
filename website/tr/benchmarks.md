@@ -8,7 +8,7 @@ tagline: "Ölçülen açılış süresi, bellek kullanımı, ikili boyut ve kodl
 Bu sayfadaki her sayı, bu depodaki kodun sürüm derlemesinden, GitHub tarafından barındırılan çalıştırıcılarda, yalıtılmış geçici bir `HOME` / `USERPROFILE` dizini içinde tek bir CI işinde ölçüldü. `fcode` ve kurulabilir her CLI rakibi birlikte ölçüldü; kullanılamayan araçlar `N/A (not installed)` veya `N/A (install failed)` olarak işaretlendi ve asla tahmin edilmedi.
 
 ::: info Ölçüm künyesi
-v1.0.10 üzerinde henüz bir kıyaslama çalıştırması kaydedilmedi. Aşağıdaki rakamlar v1.0.6 (`benchmarks/results.json`) üzerinde CI [çalıştırma 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809) içinde, aşağıdaki çalıştırıcılarda kaydedildi (commit `e1b15f2`, 2026-12-23T17:46:35Z). Bu sayfadaki hiçbir sayı projeksiyon değildir.
+v1.1.0 üzerinde henüz bir kıyaslama çalıştırması kaydedilmedi. Aşağıdaki rakamlar v1.0.6 (`benchmarks/results.json`) üzerinde CI [çalıştırma 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809) içinde, aşağıdaki çalıştırıcılarda kaydedildi (commit `e1b15f2`, 2026-12-23T17:46:35Z). Bu sayfadaki hiçbir sayı projeksiyon değildir.
 :::
 
 ## Ortam

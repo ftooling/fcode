@@ -5,7 +5,7 @@ tagline: "Protocols and formats fcode follows, with pinned versions you can chec
 
 # Open Standards
 
-Status: v1.0.10. fcode speaks protocols it does not own. This page records what
+Status: v1.1.0. fcode speaks protocols it does not own. This page records what
 is actually pinned in the tree: crate versions come from `Cargo.lock`, protocol
 versions from the negotiation code: so you can check the claim against the
 source.
@@ -25,11 +25,19 @@ The v1.0.6 run is recorded in `benchmarks/results.json` and
 
 ## Protocol surfaces
 
-| Protocol | Version in v1.0.10 | Entry point |
+| Protocol | Version in v1.1.0 | Entry point |
 |---|---|---|
 | **MCP** (Model Context Protocol) | negotiated by `rmcp` 3.14.0; supports `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28` | `fcode mcp serve`, `fcode mcp <COMMAND>` |
 | **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.9.0; `--protocol 1` and `--protocol 2` | `fcode acp --protocol 1\|2` |
-| **HTTP + SSE** | JSON over loopback HTTP, `text/event-stream` for replay | `http://127.0.0.1:8899` |
+| **HTTP + SSE** | JSON over loopback HTTP, `text/event-stream` for replay and live deltas | `http://127.0.0.1:8899` |
+
+Assistant replies stream token by token when an OpenAI-compatible or Ollama
+provider returns SSE. Deltas reach clients as daemon SSE `event: delta` frames,
+IPC `AssistantDelta` notifications, ACP `AgentMessageChunk` updates, TUI live
+bubbles, and batched Desktop rendering. A JSON response to a streaming request
+returns the final reply with no deltas, other providers without streaming send
+one final message, and every client reconciles the streamed text against the
+journal reply.
 
 ### MCP
 
@@ -86,16 +94,18 @@ each ACP session maps to a real fcode session with its own journal
 cancellation. ACP initialize responses advertise a `terminal` authentication
 method whose `args` are `["--setup"]` only when the client opts into terminal
 authentication; `AUTH_REQUIRED` carries the method under the same condition.
-Running `fcode acp --setup` reuses the interactive provider connect flow
-(`fcode providers connect`) in a terminal, and without a TTY it prints the
-non-interactive `fcode providers connect <id>` or `--key-env <ENV>` commands
-instead of starting the daemon. ACP v2 also implements `auth/login` and
-`auth/logout`; logout ends the connection's authenticated state without deleting
-stored provider configuration. When no usable model is resolved, sessions stay
-up and return `AUTH_REQUIRED` (`-32000`) until setup completes and the ACP client
-restarts the server, while a reachable local provider that needs no API key
-counts as usable. A non-empty `FCODE_MODEL` without provider credentials selects
-the engine executor and surfaces internal errors rather than `AUTH_REQUIRED`.
+Running `fcode acp --setup` starts the interactive provider connect flow
+(`fcode providers connect`) in a terminal outside the ACP connection, and
+without a TTY it prints the non-interactive `fcode providers connect <id>` or
+`--key-env <ENV>` commands instead of starting the daemon. ACP v2 rejects
+`auth/login` requests with an invalid-params error because terminal setup runs
+outside the connection, while `auth/logout` ends the connection's authenticated
+state without deleting stored provider configuration. When no usable model is
+resolved, sessions stay up and return `AUTH_REQUIRED` (`-32000`) until setup
+completes and the ACP client restarts the server, while a reachable local
+provider that needs no API key counts as usable. A non-empty `FCODE_MODEL`
+without provider credentials selects the engine executor and surfaces internal
+errors rather than `AUTH_REQUIRED`.
 
 ## Provider wire formats
 
@@ -113,8 +123,8 @@ kind maps to a real upstream specification:
 
 The adapters preserve `reasoning_content` across turns (including
 empty-but-present), keep tool ids and arguments so the engine can replay tool
-messages, and reject named error events and truncated streams rather than
-committing a partial result.
+messages, stream text and reasoning deltas where the wire format supports
+them, and reject named error events rather than committing a partial result.
 
 ## Observability
 
@@ -177,9 +187,6 @@ edition 2024).
 
 - **No Python and no LiteLLM** anywhere in the runtime dependency tree.
 - **No Electron**; the desktop is Tauri v2 with the system webview.
-- **No token-level streaming to clients.** The protocol carries assistant
-  deltas, but the engine does not emit them in v1.0.6: clients receive
-  complete steps. We do not advertise partial-delta rendering.
 - **No default OTLP export**: telemetry is local SQLite unless opt-in OTLP
   export is explicitly configured (see above).
 - **No cross-machine sync** of the journal.

@@ -502,7 +502,12 @@ async function boot(): Promise<void> {
     hasTrayRequest: () => traySessions.hasRequest(),
     routeWorkspace: windowRoute.cwd ? String(windowRoute.cwd) : null,
     currentWorkspace: () => state.cwd,
-    openWorkspace: (path) => openWorkspace(path, { preserveSelectionEpoch: true }),
+    openWorkspace: (path, options) =>
+      openWorkspace(path, {
+        preserveSelectionEpoch: true,
+        selectionSource: "startup",
+        guard: options?.guard,
+      }),
     startupCandidates: () => {
       let storedActiveSession = "";
       try {
@@ -519,8 +524,16 @@ async function boot(): Promise<void> {
     },
     hasSession: (sessionId) => state.sessions.some((row) => row.id === sessionId),
     currentSession: () => state.session,
-    switchSession: (sessionId) => switchSession(sessionId),
-    newDraft: () => newDraft(),
+    switchSession: (sessionId, options) =>
+      switchSession(sessionId, {
+        selectionSource: options?.selectionSource ?? "startup",
+        guard: options?.guard,
+      }),
+    newDraft: (options) =>
+      newDraft({
+        selectionSource: options?.selectionSource ?? "startup",
+        guard: options?.guard,
+      }),
   });
 
   const startupGate = createStartupRestoreGate({

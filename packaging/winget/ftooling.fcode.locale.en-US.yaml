@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Furkan Köykıran
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
 PackageIdentifier: ftooling.fcode
-PackageVersion: 1.0.10
+PackageVersion: 1.1.0
 PackageLocale: en-US
 Publisher: ftooling
 PublisherUrl: https://ftooling.dev
@@ -23,6 +23,6 @@ Tags:
   - acp
   - rust
   - tui
-ReleaseNotesUrl: https://github.com/ftooling/fcode/releases/tag/v1.0.10
+ReleaseNotesUrl: https://github.com/ftooling/fcode/releases/tag/v1.1.0
 ManifestType: defaultLocale
 ManifestVersion: 1.28.0
