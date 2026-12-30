@@ -96,14 +96,10 @@ function archiveNames(version) {
 }
 
 function requiredBinaries(platform) {
+  // fcode-sandbox.exe is optional: published Windows releases may not contain
+  // it, so it is packed when present but never required.
   if (platform.os === "win32") {
-    return [
-      "fcode.exe",
-      "fcode-daemon.exe",
-      "fcode-tui.exe",
-      "fcode-mcp.exe",
-      "fcode-sandbox.exe",
-    ];
+    return ["fcode.exe", "fcode-daemon.exe", "fcode-tui.exe", "fcode-mcp.exe"];
   }
   return ["fcode", "fcode-daemon", "fcode-tui", "fcode-mcp"];
 }
@@ -173,6 +169,92 @@ function verifyArchives(archivesDir, version) {
     verified.push({ platform, filename, archivePath });
   }
   return verified;
+}
+
+function listArchiveMembers(archivePath) {
+  if (archivePath.endsWith(".tar.gz")) {
+    const result = spawnSync("tar", ["-tzf", archivePath], {
+      encoding: "utf8",
+    });
+    if (result.error) {
+      throw new Error(
+        `cannot list ${path.basename(archivePath)}: ${result.error.message}`,
+      );
+    }
+    if (result.status !== 0) {
+      throw new Error(
+        `cannot list ${path.basename(archivePath)}: tar exited with ${result.status}`,
+      );
+    }
+    return result.stdout.split(/\r?\n/).filter((line) => line.length > 0);
+  }
+  const attempts = [
+    ["unzip", ["-Z1", archivePath], false],
+    ["7z", ["l", "-ba", "-slt", archivePath], true],
+    ["tar", ["-tf", archivePath], false],
+  ];
+  let lastError = "no listing tool available";
+  for (const [command, args, is7z] of attempts) {
+    const result = spawnSync(command, args, { encoding: "utf8" });
+    if (result.error) {
+      lastError = result.error.message;
+      continue;
+    }
+    if (result.status !== 0) {
+      lastError = `${command} exited with ${result.status}`;
+      continue;
+    }
+    if (is7z) {
+      const entries = [];
+      for (const line of result.stdout.split(/\r?\n/)) {
+        if (!line.startsWith("Path = ")) continue;
+        const member = line.slice("Path = ".length);
+        if (
+          entries.length === 0 &&
+          path.resolve(member) === path.resolve(archivePath)
+        ) {
+          continue;
+        }
+        entries.push(member);
+      }
+      return entries;
+    }
+    return result.stdout.split(/\r?\n/).filter((line) => line.length > 0);
+  }
+  throw new Error(
+    `cannot list ${path.basename(archivePath)}: ${lastError}`,
+  );
+}
+
+function validateArchiveMembers(archivePath, members, expectedTop) {
+  const filename = path.basename(archivePath);
+  if (members.length === 0) {
+    throw new Error(`archive ${filename} has no members`);
+  }
+  for (const raw of members) {
+    const normalized = raw.replace(/\\/g, "/");
+    if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+      throw new Error(`archive ${filename} has an absolute member path: ${raw}`);
+    }
+    let relative = normalized;
+    while (relative.startsWith("./")) relative = relative.slice(2);
+    const trimmed = relative.endsWith("/")
+      ? relative.slice(0, -1)
+      : relative;
+    const segments = trimmed.split("/");
+    if (
+      segments.some(
+        (segment) => segment === "" || segment === "." || segment === "..",
+      )
+    ) {
+      throw new Error(`archive ${filename} has an unsafe member path: ${raw}`);
+    }
+    if (segments[0] !== expectedTop) {
+      throw new Error(
+        `archive ${filename} has a member outside ${expectedTop}: ${raw}`,
+      );
+    }
+  }
 }
 
 function extractArchive(archivePath, destination) {
@@ -257,6 +339,10 @@ function copyMainPackage(outRoot, version) {
 }
 
 function buildPlatformPackage(platform, version, archivePath, workDir, outRoot) {
+  const expectedTop = `fcode-v${version}-${platform.triple}`;
+  const members = listArchiveMembers(archivePath);
+  validateArchiveMembers(archivePath, members, expectedTop);
+
   const extractDir = path.join(workDir, platform.id);
   mkdirSync(extractDir, { recursive: true });
   extractArchive(archivePath, extractDir);
@@ -264,7 +350,6 @@ function buildPlatformPackage(platform, version, archivePath, workDir, outRoot) 
   const topDirectories = readdirSync(extractDir, { withFileTypes: true }).filter(
     (entry) => entry.isDirectory(),
   );
-  const expectedTop = `fcode-v${version}-${platform.triple}`;
   if (
     topDirectories.length !== 1 ||
     topDirectories[0].name !== expectedTop
@@ -326,6 +411,7 @@ function buildPlatformPackage(platform, version, archivePath, workDir, outRoot) 
     cpu: [platform.cpu],
     main: "index.js",
     files: ["index.js", "bin", "LICENSE", "README.md"],
+    preferUnplugged: true,
     engines: { node: ">=18" },
     publishConfig: { access: "public" },
   };

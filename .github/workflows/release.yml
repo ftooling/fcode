@@ -398,7 +398,7 @@ jobs:
   npm-publish:
     name: Publish npm packages
     needs: [publish]
-    if: ${{ vars.NPM_PUBLISH_ENABLED == 'true' }}
+    if: ${{ vars.NPM_PUBLISH_ENABLED == 'true' && !contains(github.ref_name, '-rc.') && !contains(github.ref_name, '-beta.') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -428,13 +428,36 @@ jobs:
             --pattern 'SHA256SUMS'
       - name: Build npm packages
         run: node scripts/build-npm-packages.mjs --archives release-assets --out dist/npm
-      - name: Publish npm packages
+      - name: Verify npm credential
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          for package_dir in fcode-linux-x64 fcode-linux-arm64 fcode-darwin-x64 fcode-darwin-arm64 fcode-win32-x64; do
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "npm credential: repository NPM_TOKEN secret"
+          elif [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "npm credential: OIDC trusted publishing"
+          else
+            echo "::error::No npm credential is available. Set the NPM_TOKEN repository secret or configure npm Trusted Publishing (OIDC) for all six @ftooling/fcode packages." >&2
+            exit 1
+          fi
+      - name: Publish npm packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          for package_dir in fcode-linux-x64 fcode-linux-arm64 fcode-darwin-x64 fcode-darwin-arm64 fcode-win32-x64 main; do
+            manifest="dist/npm/${package_dir}/package.json"
+            name="$(node -p "require('./${manifest}').name")"
+            version="$(node -p "require('./${manifest}').version")"
+            published="$(npm view "${name}@${version}" version 2>/dev/null || true)"
+            published="$(printf '%s' "${published}" | tr -d '[:space:]')"
+            if [ "${published}" = "${version}" ]; then
+              echo "${name}@${version} is already published; skipping"
+              continue
+            fi
             (cd "dist/npm/${package_dir}" && npm publish --access public --provenance)
           done
-          (cd dist/npm/main && npm publish --access public --provenance)
 
   dispatch-benchmarks:
     name: Dispatch benchmarks

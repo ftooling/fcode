@@ -73,15 +73,19 @@ function workspaceVersion() {
 
 function requiredBinaries(platform) {
   if (platform.os === "win32") {
-    return [
-      "fcode.exe",
-      "fcode-daemon.exe",
-      "fcode-tui.exe",
-      "fcode-mcp.exe",
-      "fcode-sandbox.exe",
-    ];
+    return ["fcode.exe", "fcode-daemon.exe", "fcode-tui.exe", "fcode-mcp.exe"];
   }
   return ["fcode", "fcode-daemon", "fcode-tui", "fcode-mcp"];
+}
+
+function optionalBinaries(platform) {
+  return platform.os === "win32" ? ["fcode-sandbox.exe"] : [];
+}
+
+function platformPrograms(platform, { includeOptional = false } = {}) {
+  return includeOptional
+    ? [...requiredBinaries(platform), ...optionalBinaries(platform)]
+    : requiredBinaries(platform);
 }
 
 function sha256File(file) {
@@ -255,16 +259,26 @@ function writeFixtureFile(file, content, executable) {
   if (executable) chmodSync(file, 0o755);
 }
 
-function buildFixtureArchives(work, archivesDir, version, fcodeBin, hostId) {
+function buildFixtureArchives(
+  work,
+  archivesDir,
+  version,
+  fcodeBin,
+  hostId,
+  { includeOptional = false } = {},
+) {
   mkdirSync(archivesDir, { recursive: true });
-  const stagingRoot = path.join(work, "staging");
+  const stagingRoot = path.join(
+    work,
+    `staging-${path.basename(archivesDir)}`,
+  );
   for (const platform of PLATFORMS) {
     const topName = `fcode-v${version}-${platform.triple}`;
     const staging = path.join(stagingRoot, platform.id);
     const topDir = path.join(staging, topName);
     mkdirSync(topDir, { recursive: true });
     const isHost = platform.id === hostId;
-    for (const name of requiredBinaries(platform)) {
+    for (const name of platformPrograms(platform, { includeOptional })) {
       const destination = path.join(topDir, name);
       const isMainBinary =
         isHost && name === (platform.os === "win32" ? "fcode.exe" : "fcode");
@@ -384,6 +398,40 @@ async function main() {
     );
     assert.equal(existsSync(badOut), false);
 
+    const winName = `fcode-v${version}-x86_64-pc-windows-msvc.zip`;
+    const maliciousCases = [
+      [
+        "traversal",
+        `fcode-v${version}-x86_64-pc-windows-msvc/../escape.txt`,
+        /unsafe member path/i,
+      ],
+      ["absolute", "/tmp/escape.txt", /absolute member path/i],
+      ["foreign", "other-dir/escape.txt", /outside fcode-v/i],
+    ];
+    for (const [label, memberName, pattern] of maliciousCases) {
+      const maliciousDir = path.join(work, `archives-${label}`);
+      cpSync(archivesDir, maliciousDir, { recursive: true });
+      createZip(path.join(maliciousDir, winName), [
+        { name: memberName, data: "escape\n", mode: 0o644 },
+      ]);
+      writeChecksums(maliciousDir, version);
+      const maliciousOut = path.join(work, `out-${label}`);
+      const maliciousBuild = spawnSync(
+        process.execPath,
+        [buildScript, "--archives", maliciousDir, "--out", maliciousOut],
+        { encoding: "utf8" },
+      );
+      assert.notEqual(
+        maliciousBuild.status,
+        0,
+        `${label} archive member must be rejected`,
+      );
+      assert.match(
+        `${maliciousBuild.stdout}\n${maliciousBuild.stderr}`,
+        pattern,
+      );
+    }
+
     const outDir = path.join(work, "out");
     const build = spawnSync(
       process.execPath,
@@ -404,6 +452,7 @@ async function main() {
     assert.equal(mainManifest.version, version);
     assert.equal(mainManifest.license, "AGPL-3.0-or-later");
     assert.equal(mainManifest.bin.fcode, "bin/fcode.js");
+    assert.equal(mainManifest.main, "bin/fcode.js");
     assert.equal(mainManifest.scripts, undefined);
     assert.deepEqual(mainManifest.publishConfig, {
       access: "public",
@@ -436,6 +485,7 @@ async function main() {
       assert.deepEqual(manifest.cpu, [platform.cpu]);
       assert.equal(manifest.license, "AGPL-3.0-or-later");
       assert.equal(manifest.scripts, undefined);
+      assert.equal(manifest.preferUnplugged, true);
       assert.deepEqual(manifest.publishConfig, {
         access: "public",
       });
@@ -450,6 +500,70 @@ async function main() {
         }
       }
     }
+
+    const archivesWithOptional = path.join(work, "archives-with-optional");
+    buildFixtureArchives(
+      work,
+      archivesWithOptional,
+      version,
+      fcodeBin,
+      hostId,
+      { includeOptional: true },
+    );
+    writeChecksums(archivesWithOptional, version);
+    const outWithOptional = path.join(work, "out-with-optional");
+    const buildWithOptional = spawnSync(
+      process.execPath,
+      [
+        buildScript,
+        "--archives",
+        archivesWithOptional,
+        "--out",
+        outWithOptional,
+      ],
+      { encoding: "utf8" },
+    );
+    if (buildWithOptional.status !== 0) {
+      throw new Error(
+        `package build with optional program failed (${buildWithOptional.status}):\n${buildWithOptional.stdout}\n${buildWithOptional.stderr}`,
+      );
+    }
+    const winPlatform = PLATFORMS.find((platform) => platform.os === "win32");
+    const winDir = path.join(outWithOptional, "fcode-win32-x64");
+    assert.deepEqual(
+      readdirSync(path.join(winDir, "bin")).sort(),
+      platformPrograms(winPlatform, { includeOptional: true }).sort(),
+    );
+    const optionalTarballsDir = path.join(work, "tarballs-with-optional");
+    mkdirSync(optionalTarballsDir, { recursive: true });
+    const optionalPack = runNpm(
+      [
+        "pack",
+        "--json",
+        "--ignore-scripts",
+        "--pack-destination",
+        optionalTarballsDir,
+      ],
+      { cwd: winDir },
+    );
+    assert.equal(
+      optionalPack.status,
+      0,
+      `npm pack failed for optional win32 package:\n${optionalPack.stderr}`,
+    );
+    const optionalPacked = JSON.parse(optionalPack.stdout.trim());
+    assert.deepEqual(
+      optionalPacked[0].files.map((file) => file.path).sort(),
+      [
+        "LICENSE",
+        "README.md",
+        "index.js",
+        "package.json",
+        ...platformPrograms(winPlatform, { includeOptional: true }).map(
+          (name) => `bin/${name}`,
+        ),
+      ].sort(),
+    );
 
     const tarballsDir = path.join(work, "tarballs");
     mkdirSync(tarballsDir, { recursive: true });
@@ -475,6 +589,23 @@ async function main() {
       }
       const packed = JSON.parse(result.stdout.trim());
       assert.equal(packed.length, 1);
+      const expectedPackedFiles =
+        dirName === "main"
+          ? ["LICENSE", "README.md", "bin/fcode.js", "package.json"]
+          : [
+              "LICENSE",
+              "README.md",
+              "index.js",
+              "package.json",
+              ...requiredBinaries(
+                PLATFORMS.find((platform) => dirName === `fcode-${platform.id}`),
+              ).map((name) => `bin/${name}`),
+            ];
+      assert.deepEqual(
+        packed[0].files.map((file) => file.path).sort(),
+        expectedPackedFiles.sort(),
+        `unexpected packed files in ${dirName}`,
+      );
       tarballs.set(
         packed[0].name,
         path.join(tarballsDir, packed[0].filename),
@@ -607,6 +738,14 @@ async function main() {
     assert.equal(
       launcher.resolveTarget("win32", "x64", false).packageName,
       "@ftooling/fcode-win32-x64",
+    );
+
+    const cleanRequire = createRequire(path.join(cleanDir, "package.json"));
+    const installedPackage = cleanRequire("@ftooling/fcode");
+    assert.equal(typeof installedPackage.resolveTarget, "function");
+    assert.equal(
+      installedPackage.resolveTarget("linux", "x64", false).packageName,
+      "@ftooling/fcode-linux-x64",
     );
 
     const installedLauncher = path.join(
