@@ -13,7 +13,8 @@ function num(value: any): number {
 }
 
 function fmt(value: number): string {
-  return value.toLocaleString(getLocale() === "tr" ? "tr-TR" : "en-US");
+  const locale = getLocale();
+  return value.toLocaleString(locale === "tr" ? "tr-TR" : locale === "fa" ? "fa-IR" : "en-US");
 }
 
 function pairs(value: any): Array<[string, number]> {
