@@ -60,12 +60,7 @@ import { initTerminal, toggleTerminal } from "./components/terminal";
 import { getLocale, setLocale, t } from "./i18n";
 import { displayWorkspacePath, sessionDisplayTitle, workspaceName } from "./lib/format";
 import { runSessionPollTick } from "./lib/tray-activity";
-import {
-  createSelectionEpochGuard,
-  createStartupRestoreGate,
-  createStartupSelection,
-  withDaemonReconnect,
-} from "./lib/startup-restore";
+import { createStartupRestoreGate, createStartupSelection, withDaemonReconnect } from "./lib/startup-restore";
 import { createTraySessionCoordinator } from "./lib/tray-session";
 import {
   POPOVER_BODY_STYLE,
@@ -369,7 +364,6 @@ async function waitForDaemonHealth(): Promise<void> {
 
 async function boot(): Promise<void> {
   const startupEpoch = state.selectionEpoch;
-  const startupGuard = createSelectionEpochGuard(startupEpoch, () => state.selectionEpoch);
   state.daemonConnecting = true;
   window.addEventListener("error", (event) => {
     surfaceReportableError({
@@ -505,12 +499,10 @@ async function boot(): Promise<void> {
   const startupSelection = createStartupSelection({
     startupEpoch,
     selectionEpoch: () => state.selectionEpoch,
-    selectionGuard: startupGuard,
     hasTrayRequest: () => traySessions.hasRequest(),
     routeWorkspace: windowRoute.cwd ? String(windowRoute.cwd) : null,
     currentWorkspace: () => state.cwd,
-    openWorkspace: (path) =>
-      openWorkspace(path, { preserveSelectionEpoch: true, selectionGuard: startupGuard }),
+    openWorkspace: (path) => openWorkspace(path, { preserveSelectionEpoch: true }),
     startupCandidates: () => {
       let storedActiveSession = "";
       try {
@@ -528,7 +520,7 @@ async function boot(): Promise<void> {
     hasSession: (sessionId) => state.sessions.some((row) => row.id === sessionId),
     currentSession: () => state.session,
     switchSession: (sessionId) => switchSession(sessionId),
-    newDraft: () => newDraft({ selectionGuard: startupGuard }),
+    newDraft: () => newDraft(),
   });
 
   const startupGate = createStartupRestoreGate({

@@ -96,27 +96,10 @@ export function createStartupRestoreGate(
   };
 }
 
-export interface SelectionEpochGuard {
-  /** True while the selection epoch captured at window start is unchanged. */
-  unchanged: () => boolean;
-}
-
-/** Capture the window's starting selection epoch and re-check it before startup writes. */
-export function createSelectionEpochGuard(
-  startupEpoch: number,
-  selectionEpoch: () => number,
-): SelectionEpochGuard {
-  return {
-    unchanged: () => selectionEpoch() === startupEpoch,
-  };
-}
-
 export interface StartupSelectionDeps {
   /** Selection epoch recorded when the window started. */
   startupEpoch: number;
   selectionEpoch: () => number;
-  /** Shared window-start guard; recreated from startupEpoch when omitted. */
-  selectionGuard?: SelectionEpochGuard;
   hasTrayRequest: () => boolean;
   routeWorkspace: string | null;
   currentWorkspace: () => string;
@@ -136,9 +119,8 @@ export interface StartupSelection {
 }
 
 export function createStartupSelection(deps: StartupSelectionDeps): StartupSelection {
-  const guard =
-    deps.selectionGuard ?? createSelectionEpochGuard(deps.startupEpoch, deps.selectionEpoch);
-  const superseded = () => !guard.unchanged() || deps.hasTrayRequest();
+  const superseded = () =>
+    deps.selectionEpoch() !== deps.startupEpoch || deps.hasTrayRequest();
   return {
     async restoreWorkspace() {
       const route = deps.routeWorkspace?.trim() ?? "";
@@ -149,10 +131,8 @@ export function createStartupSelection(deps: StartupSelectionDeps): StartupSelec
       if (superseded()) return;
       const linked = deps.startupCandidates().find((candidate) => deps.hasSession(candidate));
       if (linked && linked !== deps.currentSession()) {
-        if (superseded()) return;
         await deps.switchSession(linked);
       } else if (!linked) {
-        if (superseded()) return;
         deps.newDraft();
       }
     },

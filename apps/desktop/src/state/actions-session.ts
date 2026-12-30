@@ -11,7 +11,6 @@ import { t } from "../i18n";
 import { formatId, humanStatus, modelWithEffort, statusClass, workspaceName, type Json } from "../lib/format";
 import { parseMentionPaths } from "../lib/mentions";
 import { buildTranscriptMarkdown } from "../lib/session-transcript";
-import type { SelectionEpochGuard } from "../lib/startup-restore";
 import {
   activateVertical,
   addSessionNote,
@@ -527,12 +526,9 @@ export async function refreshSessionMcp(sessionId?: string): Promise<void> {
 export interface NewDraftOptions {
   /** Keep the selection epoch unchanged for startup restoration. */
   preserveSelectionEpoch?: boolean;
-  /** Skip the draft when the selection changed since window start. */
-  selectionGuard?: SelectionEpochGuard;
 }
 
 export function newDraft(options: NewDraftOptions = {}): void {
-  if (options.selectionGuard && !options.selectionGuard.unchanged()) return;
   // Any draft action from a secondary page must return to the chat view and
   // resync the sidebar highlight before resetting the transcript.
   hooks.showShellView?.("chat");
