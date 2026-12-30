@@ -505,7 +505,7 @@ async fn branch_from_remote_session_preserves_remote_marker() {
     let parent = remote.summary.id;
 
     let branched = engine
-        .branch_session(parent, Some("remote branch".to_string()))
+        .branch_session(parent, Some("remote branch".to_string()), true)
         .expect("branch");
     assert!(engine.session_is_remote(branched.id));
     let preflight = engine
@@ -537,7 +537,7 @@ async fn branch_remote_marker_persists_across_restart() {
         .await
         .expect("start remote");
     let branched = engine
-        .branch_session(remote.summary.id, Some("branch".to_string()))
+        .branch_session(remote.summary.id, Some("branch".to_string()), true)
         .expect("branch");
     let branched_id = branched.id;
     drop(engine);

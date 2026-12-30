@@ -1268,22 +1268,16 @@ async fn branch_session(
     } else {
         state.environments.for_session(id)
     };
+    let is_remote = parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
     let summary = state
         .engine
-        .branch_session(id, body.title)
+        .branch_session(id, body.title, is_remote)
         .map_err(|e| api_error(&e))?;
     if parent_local_only {
         state.environments.restrict_local(summary.id);
     } else {
         state.environments.bind_session(summary.id, &parent_env_id);
     }
-    let is_remote = !parent_local_only
-        && (parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID
-            || state.engine.session_is_remote(id));
-    state
-        .engine
-        .set_remote_workspace(summary.id, is_remote)
-        .map_err(|e| api_error(&e))?;
     Ok(Json(json!({ "session": summary })))
 }
 
@@ -1391,9 +1385,7 @@ async fn handoff_session(
     } else {
         state.environments.for_session(parent_id)
     };
-    let parent_remote = !parent_local_only
-        && (state.engine.session_is_remote(parent_id)
-            || parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID);
+    let is_remote = parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
     let request = StartSessionRequest {
         cwd: snapshot.summary.cwd.clone(),
         model,
@@ -1404,7 +1396,7 @@ async fn handoff_session(
             ..base_options
         },
     };
-    let started = if parent_remote {
+    let started = if is_remote {
         state.engine.start_session_remote(request).await
     } else {
         state.engine.start_session(request).await
@@ -1420,15 +1412,11 @@ async fn handoff_session(
     } else {
         state.environments.bind_session(child_id, &parent_env_id);
     }
-    state
-        .engine
-        .set_remote_workspace(child_id, parent_remote && !parent_local_only)
-        .map_err(|error| api_error(&error))?;
     Ok(Json(json!({
         "parent_session_id": parent_id,
         "session": started.summary,
         "handoff_summary": summary,
-        "remote_workspace": parent_remote,
+        "remote_workspace": is_remote,
     })))
 }
 

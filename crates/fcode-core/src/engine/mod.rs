@@ -840,8 +840,32 @@ impl SessionEngine {
         Ok(())
     }
 
-    fn persist_remote_marker(&self, session_id: SessionId) -> Result<(), CoreError> {
-        self.set_remote_workspace(session_id, true)
+    fn set_remote_workspace_with_store(
+        &self,
+        store: &fcode_memory::MemoryStore,
+        session_id: SessionId,
+        is_remote: bool,
+    ) -> Result<(), CoreError> {
+        let mut record = match store.session_options_json(session_id)? {
+            Some(encoded) => {
+                serde_json::from_str::<SessionOptionsRecord>(&encoded).unwrap_or_default()
+            }
+            None => SessionOptionsRecord::default(),
+        };
+        record.remote_workspace = Some(is_remote);
+        let encoded = serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?;
+        store.set_session_options(session_id, &encoded)?;
+        let mut remote = self
+            .inner
+            .remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_remote {
+            remote.insert(session_id);
+        } else {
+            remote.remove(&session_id);
+        }
+        Ok(())
     }
 
     /// Mark a session as remote-backed (`true`) or local (`false`).
@@ -868,27 +892,7 @@ impl SessionEngine {
             .store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut record = match store.session_options_json(session_id)? {
-            Some(encoded) => {
-                serde_json::from_str::<SessionOptionsRecord>(&encoded).unwrap_or_default()
-            }
-            None => SessionOptionsRecord::default(),
-        };
-        record.remote_workspace = Some(is_remote);
-        let encoded = serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?;
-        store.set_session_options(session_id, &encoded)?;
-        drop(store);
-        let mut remote = self
-            .inner
-            .remote_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if is_remote {
-            remote.insert(session_id);
-        } else {
-            remote.remove(&session_id);
-        }
-        Ok(())
+        self.set_remote_workspace_with_store(&store, session_id, is_remote)
     }
 
     /// Returns `true` when the session workspace lives on a remote host.
@@ -949,7 +953,7 @@ impl SessionEngine {
         &self,
         request: StartSessionRequest,
         cwd_text: String,
-        remote: bool,
+        remote_workspace: bool,
     ) -> Result<StartedSession, CoreError> {
         // Never seed a session title with the workspace folder name. The first
         // user prompt replaces the placeholder immediately and a background
@@ -993,12 +997,14 @@ impl SessionEngine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             store.insert_session_and_event(&summary, &event)?;
+            if remote_workspace {
+                // Persist the marker before the first turn and before releasing
+                // the transition lock so a restarted daemon never checks the
+                // remote path against the local filesystem and no observer sees
+                // a remote session without its marker.
+                self.set_remote_workspace_with_store(&store, session_id, true)?;
+            }
             self.publish_event(JournalUpdate { event, summary })?;
-        }
-        if remote {
-            // Persist the marker before the first turn so a restarted daemon
-            // never checks the remote path against the local filesystem.
-            self.persist_remote_marker(session_id)?;
         }
         if request.options != SessionOptions::default() {
             let options = request.options.clone();
@@ -1878,6 +1884,10 @@ impl SessionEngine {
     /// Branch a session: create a new idle session with a copy of the source
     /// conversation and a visible parent link.
     ///
+    /// `remote_workspace` controls the persisted workspace marker for the new
+    /// child. Pass `true` only when the child session is actually bound to a
+    /// remote execution environment.
+    ///
     /// # Errors
     ///
     /// Returns a journal/session error.
@@ -1885,13 +1895,13 @@ impl SessionEngine {
         &self,
         source: SessionId,
         title: Option<String>,
+        remote_workspace: bool,
     ) -> Result<SessionSummary, CoreError> {
         let _transition = self
             .inner
             .transition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let source_remote = self.is_remote_session(source);
         let store = self
             .inner
             .store
@@ -1949,11 +1959,11 @@ impl SessionEngine {
                 summary: summary.clone(),
             })?;
         }
+        if remote_workspace {
+            self.set_remote_workspace_with_store(&store, summary.id, true)?;
+        }
         drop(store);
         drop(_transition);
-        if source_remote {
-            self.set_remote_workspace(summary.id, true)?;
-        }
         Ok(summary)
     }
 

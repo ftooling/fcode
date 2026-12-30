@@ -1065,6 +1065,24 @@ async fn set_active_environment(
     ))
 }
 
+fn core_error_response(error: fcode_core::CoreError) -> (StatusCode, Json<Value>) {
+    let (status, code) = match &error {
+        fcode_core::CoreError::Store(fcode_memory::MemoryError::SessionNotFound(_))
+        | fcode_core::CoreError::SessionNotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        fcode_core::CoreError::InvalidRequest(_) | fcode_core::CoreError::Workspace(_) => {
+            (StatusCode::BAD_REQUEST, "invalid_request")
+        }
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    (
+        status,
+        Json(json!({
+            "code": code,
+            "error": error.to_string(),
+        })),
+    )
+}
+
 async fn bind_session_environment(
     State(state): State<Arc<DaemonState>>,
     UrlPath(id): UrlPath<String>,
@@ -1084,20 +1102,23 @@ async fn bind_session_environment(
         ));
     }
     let environment = lookup_environment(&body.environment_id).await?;
+    let previous_env = state.environments.for_session(session);
+    let was_local_only = state.environments.is_local_only(session);
     if local_only {
         state.environments.restrict_local(session);
     }
     state.environments.bind_session(session, &environment.id);
     let effective_env = state.environments.for_session(session);
     let is_remote = effective_env != DEFAULT_ENVIRONMENT_ID;
-    match state.engine.set_remote_workspace(session, is_remote) {
-        Ok(()) => {}
-        Err(fcode_core::CoreError::Store(fcode_memory::MemoryError::SessionNotFound(_)))
-        | Err(fcode_core::CoreError::SessionNotFound(_)) => {
-            // Environment binding can be recorded before the engine session is
-            // fully materialized; there is no persisted marker to update yet.
+    if let Err(error) = state.engine.set_remote_workspace(session, is_remote) {
+        // Restore routing state so the in-memory binding and persisted marker
+        // cannot diverge when the marker update fails.
+        if was_local_only {
+            state.environments.restrict_local(session);
+        } else {
+            state.environments.bind_session(session, &previous_env);
         }
-        Err(error) => return Err(bad_request(format!("session: {error}"))),
+        return Err(core_error_response(error));
     }
     Ok(Json(json!({
         "session_id": id,
@@ -2019,7 +2040,21 @@ mod route_tests {
     #[tokio::test]
     async fn session_environment_binding_validates_and_binds() {
         let (app, state) = test_app();
-        let session = SessionId::new();
+        let started = state
+            .engine
+            .start_session(fcode_core::StartSessionRequest {
+                cwd: std::env::current_dir()
+                    .expect("cwd")
+                    .to_string_lossy()
+                    .to_string(),
+                model: "mock-provider/mock-model-fast".to_string(),
+                title: Some("env bind".to_string()),
+                prompt: None,
+                options: fcode_core::SessionOptions::default(),
+            })
+            .await
+            .expect("start");
+        let session = started.summary.id;
         let (status, value) = call(
             app.clone(),
             "POST",

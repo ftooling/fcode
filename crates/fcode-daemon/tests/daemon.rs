@@ -2307,6 +2307,33 @@ async fn http_session_stream_normalizes_a_cursor_beyond_the_tail() {
 }
 
 #[tokio::test]
+async fn bind_environment_endpoint_rejects_unknown_session_without_mutating_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(DaemonState::new(engine(dir.path())));
+    let app = http::router(state.clone());
+
+    let missing_id = "00000000-0000-0000-0000-000000000000";
+    let response = app
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{missing_id}/environment"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "environment_id": "local" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("bind");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let payload = body_json(response).await;
+    assert_eq!(payload["code"], "not_found");
+    assert_eq!(
+        state
+            .environments
+            .for_session(missing_id.parse().expect("id")),
+        "local"
+    );
+}
+
+#[tokio::test]
 async fn bind_environment_endpoint_syncs_remote_workspace_marker() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state = Arc::new(DaemonState::new(engine(dir.path())));
@@ -2415,6 +2442,7 @@ async fn branch_and_handoff_from_remote_session_preserve_remote_marker() {
         .parse()
         .expect("parse branch id");
     assert!(state.engine.session_is_remote(branch_id));
+    assert_eq!(state.environments.for_session(branch_id), "ssh:remote-test");
 
     let handoff = app
         .clone()
@@ -2435,6 +2463,7 @@ async fn branch_and_handoff_from_remote_session_preserve_remote_marker() {
         .expect("parse handoff id");
     assert!(state.engine.session_is_remote(child_id));
     assert_eq!(handoff_json["remote_workspace"], true);
+    assert_eq!(state.environments.for_session(child_id), "ssh:remote-test");
 
     // Turns on both children skip local workspace preflight.
     state
