@@ -115,22 +115,61 @@ for (const width of WIDTHS) {
         const nameRect = name.getBoundingClientRect();
         const reasonRect = reason.getBoundingClientRect();
         const order = [...bedrock.children].map((child) => child.className);
+        const lists = [...document.querySelectorAll(".provider-catalog-list")];
+        const uniformWidths = lists.every((list) => {
+          const listWidth = list.getBoundingClientRect().width;
+          return [...list.querySelectorAll(".provider-catalog-item")].every((item) =>
+            Math.abs(item.getBoundingClientRect().width - listWidth) <= 1);
+        });
+        const unsupportedLast = lists.every((list) => {
+          const flags = [...list.querySelectorAll(".provider-catalog-item")]
+            .map((item) => item.dataset.providerSupported === "0");
+          const firstUnsupported = flags.indexOf(true);
+          const lastSupported = flags.lastIndexOf(false);
+          return firstUnsupported === -1 || lastSupported === -1 || lastSupported < firstUnsupported;
+        });
+        const names = [...document.querySelectorAll(".provider-catalog-name")].map((el) => el.textContent.trim());
         return {
           order,
+          hint: bedrock.querySelector(".provider-catalog-hint")?.textContent.trim(),
+          reason: reason.textContent.trim(),
           reasonBelowName: reasonRect.top >= nameRect.bottom - 1,
           reasonInsideRow: reasonRect.bottom <= bedrock.getBoundingClientRect().bottom + 1,
+          reasonLeftAligned: Math.abs(reasonRect.left - nameRect.left) <= 1,
+          reasonOneLine: reasonRect.height <= 20,
+          wireBadgesInRows: document.querySelectorAll(".provider-catalog-item .wire-badge").length,
+          missingHints: items.filter((item) => !item.querySelector(".provider-catalog-hint")).length,
+          missingStates: items.filter((item) => !item.querySelector(".provider-catalog-state")).length,
+          duplicateNames: names.length - new Set(names).size,
+          uniformWidths,
+          unsupportedLast,
           flexOrderPreserved: items.every((item) =>
             [...item.children].every((child) => getComputedStyle(child).order === "0")),
         };
       });
       expect(catalogDetails.error, "catalog details").toBeUndefined();
-      expect(catalogDetails.order.slice(0, 3).join(" ")).toContain("provider-catalog-name");
-      expect(catalogDetails.order[1]).toContain("wire-badge");
+      expect(catalogDetails.order[0]).toContain("provider-catalog-name");
+      expect(catalogDetails.order[1]).toContain("provider-catalog-hint");
+      expect(catalogDetails.order[2]).toContain("provider-catalog-state");
       expect(catalogDetails.order[2]).toContain("auth-unsupported");
       expect(catalogDetails.order.at(-1)).toBe("provider-catalog-reason");
-      expect(catalogDetails.reasonBelowName, "bedrock note wraps below its name").toBe(true);
-      expect(catalogDetails.reasonInsideRow, "bedrock note stays inside its row").toBe(true);
-      expect(catalogDetails.flexOrderPreserved, "chips keep DOM order").toBe(true);
+      expect(catalogDetails.reasonBelowName, "bedrock reason wraps below its name").toBe(true);
+      expect(catalogDetails.reasonInsideRow, "bedrock reason stays inside its row").toBe(true);
+      expect(catalogDetails.reasonLeftAligned, "bedrock reason aligns with the name").toBe(true);
+      expect(catalogDetails.reasonOneLine, "bedrock reason fits on one line").toBe(true);
+      expect(catalogDetails.wireBadgesInRows, "no wire badges in catalog rows").toBe(0);
+      expect(catalogDetails.missingHints, "every catalog row has a hint").toBe(0);
+      expect(catalogDetails.missingStates, "every catalog row has a state").toBe(0);
+      expect(catalogDetails.duplicateNames, "catalog names are distinct").toBe(0);
+      expect(catalogDetails.uniformWidths, "catalog rows fill their list width").toBe(true);
+      expect(catalogDetails.unsupportedLast, "unavailable providers sort last").toBe(true);
+      expect(catalogDetails.flexOrderPreserved, "row cells keep DOM order").toBe(true);
+      const expectedHint = locale === "tr" ? "Oturum açma" : "Sign-in";
+      expect(catalogDetails.hint).toBe(expectedHint);
+      const expectedReason = locale === "tr"
+        ? "Bedrock uyumlu bir OpenAI geçidi gerekir."
+        : "Needs a Bedrock-compatible OpenAI gateway.";
+      expect(catalogDetails.reason).toBe(expectedReason);
       await page.locator("#modal-card [data-wizard-close]").click();
       await expect(wizard).toBeHidden();
 
