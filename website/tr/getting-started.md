@@ -23,6 +23,30 @@ fcode, Rust ile yazılmış yerel bir kodlama ajanı düzeneğidir. Journal'ın 
 | Linux masaüstü derlemesi | WebKitGTK 4.1 ve GTK 3 geliştirme paketleri |
 | İsteğe bağlı araçlar | `cargo-nextest`, `cargo-deny`, `cargo-xwin`, `just`, `lefthook` |
 
+## Kurulum
+
+**Linux ve macOS**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
+```
+
+**Ya da paket yöneticisi**
+
+```bash
+npm install -g @ftooling/fcode      # Linux and macOS (x64, arm64), Windows (x64)
+brew install ftooling/tap/fcode     # macOS, Linux
+scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode   # Windows
+```
+
+Kurulum yapmadan deneyin: `npx @ftooling/fcode`.
+
 ## Kaynaktan kurulum
 
 ```bash
@@ -55,7 +79,7 @@ cargo install --path crates/fcode-daemon --locked
 Bu, `fcode-cli` paketinin ikili dosyalarını kurar: hem `fcode` hem de `fcode-daemon`. `fcode`, kardeş ikili dosyalarını aynı dizinden başlatır; bu yüzden `fcode-tui` ve `fcode-mcp` dosyalarını onun yanında tutun (yukarıdaki sürüm derlemesi tam olarak bunu yapar).
 
 ::: tip Sürüm kanalı kurulumları
-Linux ve macOS için önceden derlenmiş arşivler, bir Windows yükleyicisi ve `SHA256SUMS.txt`, [GitHub releases sayfasında](https://github.com/ftooling/fcode/releases) yayımlanır; PowerShell ve curl kanalları [ana sayfada](./index.md) belgelenmiştir.
+Önceden derlenmiş arşivler, Windows yükleyicisi ve `SHA256SUMS.txt` [son sürümde](https://github.com/ftooling/fcode/releases/latest) yayımlanır.
 
 Ücretsiz kod imzalama [SignPath.io](https://signpath.io/) tarafından, sertifika ise [SignPath Foundation](https://signpath.org/) tarafından sağlanır.
 

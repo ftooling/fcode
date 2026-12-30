@@ -28,6 +28,34 @@ need_version() {
   fi
 }
 
+need_all_versions() {
+  local file="$1" pattern="$2" label="$3" expected="$4"
+  if [ ! -f "$file" ]; then
+    echo "RELEASE_FIDELITY_FAIL: missing $label at $file" >&2
+    fail=1
+    return
+  fi
+  local matches count=0 match found
+  matches="$(grep -oE "$pattern" "$file" || true)"
+  if [ -z "$matches" ]; then
+    echo "RELEASE_FIDELITY_FAIL: $label version missing in $file" >&2
+    fail=1
+    return
+  fi
+  while IFS= read -r match; do
+    count=$((count + 1))
+    found="$(printf '%s\n' "$match" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1 || true)"
+    if [ "$found" != "$version" ]; then
+      echo "RELEASE_FIDELITY_FAIL: $label version '$found' != workspace '$version' in $file" >&2
+      fail=1
+    fi
+  done <<< "$matches"
+  if [ "$count" -ne "$expected" ]; then
+    echo "RELEASE_FIDELITY_FAIL: $label expected $expected versioned URLs in $file, found $count" >&2
+    fail=1
+  fi
+}
+
 version="$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
 if [ -z "$version" ]; then
   echo "RELEASE_FIDELITY_FAIL: could not read workspace version from Cargo.toml" >&2
@@ -41,11 +69,21 @@ need_version apps/desktop/src-tauri/tauri.conf.json '"version"[[:space:]]*:[[:sp
 need_version apps/desktop/src-tauri/Cargo.toml 'version = "[0-9][^"]*"' "fcode-desktop Cargo.toml"
 need_version website/package.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "website package.json"
 need_version packaging/scoop/fcode.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "scoop manifest"
-need_version packaging/homebrew/fcode.rb 'version "[0-9][^"]*"' "homebrew formula"
+need_all_versions packaging/homebrew/fcode.rb 'releases/download/v[0-9][^/"]*' "homebrew formula" 4
 need_version packaging/winget/ftooling.fcode.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget manifest"
 need_version packaging/winget/ftooling.fcode.installer.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget installer"
 need_version packaging/winget/ftooling.fcode.locale.en-US.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget locale"
+need_version packaging/aur/PKGBUILD 'pkgver=[0-9][^[:space:]]*' "AUR PKGBUILD"
+need_version packaging/aur/.SRCINFO 'pkgver = [0-9][^[:space:]]*' "AUR .SRCINFO"
+need_version packaging/npm/main/package.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "npm package.json"
 need_version apps/desktop/src/brand/mascot-sprites.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "mascot sprites"
+
+for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
+  if ! grep -qE "\"@ftooling/fcode-${platform}\"[[:space:]]*:[[:space:]]*\"${version}\"" packaging/npm/main/package.json; then
+    echo "RELEASE_FIDELITY_FAIL: npm optional dependency fcode-${platform} != ${version} in packaging/npm/main/package.json" >&2
+    fail=1
+  fi
+done
 
 # Version-coupled build paths must derive from the same field.
 if grep -qE 'fcode_[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?_x64-setup\.exe' justfile; then
