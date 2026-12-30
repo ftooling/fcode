@@ -73,7 +73,7 @@
 }
 
 .VPNavScreen .lang-switch {
-  margin: 0.75rem var(--ft-web-gutter) 1rem;
+  margin: 0.75rem 0 1rem;
   padding-top: 0.75rem;
   border-top: 1px solid var(--ft-border);
 }
