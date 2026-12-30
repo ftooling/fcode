@@ -20,8 +20,10 @@ use async_trait::async_trait;
 use fcode_core::{CoreError, ToolDispatcher, ToolInvocation};
 use fcode_plugin::{CordisRuntime, MiddlewareDecision};
 use fcode_protocol::SessionId;
-use fcode_tools::hash_edit::{AnchoredFile, EditOp, HashAnchor, line_hash};
-use fcode_tools::{Access, Policy, SearchEngine, apply_edits_with_bytes, read_anchored};
+use fcode_tools::hash_edit::{EditOp, HashAnchor, line_hash};
+use fcode_tools::{
+    Access, Policy, SearchEngine, apply_edits_with_bytes, read_anchored, read_anchored_with_bytes,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -457,9 +459,7 @@ impl WorkspaceDispatcher {
             return Ok(bounded(out.join("\n")));
         }
         let path = Self::authorize(policy, &args.path, Access::Read, "read_file")?;
-        let bytes = std::fs::read(&path)
-            .map_err(|error| CoreError::Workspace(format!("read {}: {error}", path.display())))?;
-        let file = AnchoredFile::from_bytes(&path, &bytes).map_err(tools_error)?;
+        let (file, bytes) = read_anchored_with_bytes(&path).map_err(tools_error)?;
         self.file_hashes.record(session_id, &path, &bytes);
         if args.start_line.is_none() && args.end_line.is_none() {
             return Ok(bounded(file.render()));
@@ -2831,6 +2831,44 @@ message = "post reviewed"
             };
             dispatcher.dispatch(invocation).await.expect("allowed");
         }
+    }
+
+    #[tokio::test]
+    async fn read_file_rejects_oversized_sparse_file_without_recording_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canonical_dir = dunce::canonicalize(dir.path()).expect("canonical");
+        let path = canonical_dir.join("huge.txt");
+        let file = std::fs::File::create(&path).expect("create");
+        let size = fcode_tools::MAX_FILE_BYTES + 4096;
+        file.set_len(size).expect("sparse oversized file");
+        drop(file);
+
+        let session = SessionId::new();
+        let dispatcher = WorkspaceDispatcher::new();
+        let error = dispatcher
+            .dispatch(ToolInvocation {
+                session_id: session,
+                cwd: canonical_dir.clone(),
+                bound_cwd: None,
+                turn_id: TurnId::new(),
+                call_id: fcode_protocol::ToolCallId::new(),
+                tool: "read_file".to_string(),
+                arguments: serde_json::json!({"path": "huge.txt"}),
+                approved_by_user: false,
+            })
+            .await
+            .expect_err("oversized file rejected");
+        assert!(
+            error.to_string().contains(&format!(
+                "file is {size} bytes, limit is {}",
+                fcode_tools::MAX_FILE_BYTES
+            )),
+            "metadata preflight should report the full size without reading the file: {error}"
+        );
+        assert!(
+            !dispatcher.file_hashes().contains(session, &path),
+            "failed read must not record a hash entry"
+        );
     }
 }
 

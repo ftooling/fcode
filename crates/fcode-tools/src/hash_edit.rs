@@ -10,6 +10,7 @@
 
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -242,12 +243,19 @@ pub struct EditReceipt {
     pub applied: usize,
 }
 
-/// Read a file with anchors.
+/// Read a file with anchors, returning both the anchored view and exact bytes.
+///
+/// The size check runs against `fs::metadata` before opening the file, and the
+/// read uses `take(MAX_FILE_BYTES + 1)` from the single opened handle so sparse,
+/// growing, or racing files cannot trigger an unbounded allocation or split the
+/// anchors from the recorded bytes.
 ///
 /// # Errors
 ///
 /// Returns [`ToolsError::TooLarge`], [`ToolsError::NotUtf8`], or an I/O error.
-pub fn read_anchored(path: impl AsRef<Path>) -> Result<AnchoredFile, ToolsError> {
+pub fn read_anchored_with_bytes(
+    path: impl AsRef<Path>,
+) -> Result<(AnchoredFile, Vec<u8>), ToolsError> {
     let path = path.as_ref();
     let metadata = fs::metadata(path)?;
     if metadata.len() > MAX_FILE_BYTES {
@@ -256,8 +264,26 @@ pub fn read_anchored(path: impl AsRef<Path>) -> Result<AnchoredFile, ToolsError>
             limit: MAX_FILE_BYTES,
         });
     }
-    let bytes = fs::read(path)?;
-    AnchoredFile::from_bytes(path, &bytes)
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(ToolsError::TooLarge {
+            size: bytes.len() as u64,
+            limit: MAX_FILE_BYTES,
+        });
+    }
+    let anchored = AnchoredFile::from_bytes(path, &bytes)?;
+    Ok((anchored, bytes))
+}
+
+/// Read a file with anchors.
+///
+/// # Errors
+///
+/// Returns [`ToolsError::TooLarge`], [`ToolsError::NotUtf8`], or an I/O error.
+pub fn read_anchored(path: impl AsRef<Path>) -> Result<AnchoredFile, ToolsError> {
+    read_anchored_with_bytes(path).map(|(file, _)| file)
 }
 
 /// Apply a validated edit batch atomically, returning the exact bytes written.
@@ -521,6 +547,30 @@ mod tests {
         assert!(matches!(
             read_anchored(&path),
             Err(ToolsError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn read_anchored_with_bytes_returns_matching_bytes_and_rejects_oversized_files() {
+        let (_dir, path) = temp_file(b"alpha\nbeta\n");
+        let (file, bytes) = read_anchored_with_bytes(&path).expect("read");
+        assert_eq!(bytes, b"alpha\nbeta\n");
+        assert_eq!(file.content().as_bytes(), bytes);
+        assert_eq!(
+            file.render(),
+            read_anchored(&path).expect("anchored").render()
+        );
+
+        let (_dir, path) = temp_file(b"small");
+        let handle = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open");
+        let size = MAX_FILE_BYTES + 1;
+        handle.set_len(size).expect("set len");
+        assert!(matches!(
+            read_anchored_with_bytes(&path),
+            Err(ToolsError::TooLarge { size: actual, limit: MAX_FILE_BYTES }) if actual == size
         ));
     }
 

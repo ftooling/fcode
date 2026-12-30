@@ -434,7 +434,11 @@ async fn undo_invalidates_read_hashes_for_reverted_creation_and_existing_edit() 
         .await
         .expect_err("stale hash should be invalidated so normal read-first semantics apply");
     assert!(
-        err.to_string().contains("read_file") || err.to_string().contains("changed on disk"),
+        !read_file_hashes.contains(session, &canonical_workspace.join("keep.txt")),
+        "undo must invalidate the cached hash for keep.txt"
+    );
+    assert!(
+        err.to_string().contains("this session has not read it yet"),
         "unexpected error: {err}"
     );
 
