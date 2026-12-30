@@ -377,7 +377,11 @@ async fn ensure_daemon_running() {
             // health probe above and replays journal events. The daemon writes
             // its own pid once it holds the port and IPC listener.
             drop(child);
-            for _ in 0..40 {
+            // The daemon may itself wait up to five seconds for a dying
+            // journal owner before discovering providers and binding HTTP.
+            // Poll for about fifteen seconds in total with the same short
+            // interval so a slow restart still attaches to the new daemon.
+            for _ in 0..100 {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 if probe
                     .get(format!("{daemon}/healthz"))

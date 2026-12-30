@@ -35,6 +35,7 @@ export async function refreshCatalog(): Promise<void> {
     state.models = models.models ?? [];
     state.sessions = sessions.sessions ?? [];
     const reconnected = !state.daemonOnline;
+    state.daemonConnecting = false;
     state.daemonOnline = true;
     if (reconnected) hooks.onDaemonConnectionChanged?.(true);
     pickReadyChatModel();
@@ -47,7 +48,11 @@ export async function refreshCatalog(): Promise<void> {
     if (wasOnline) hooks.onDaemonConnectionChanged?.(false);
     el("#daemon-dot")?.classList.remove("ready");
     const envEl = el("#environment");
-    if (envEl) envEl.textContent = t("sidebar.daemonOffline");
+    if (envEl) {
+      envEl.textContent = state.daemonConnecting
+        ? t("status.connecting")
+        : t("sidebar.daemonOffline");
+    }
   }
 }
 
