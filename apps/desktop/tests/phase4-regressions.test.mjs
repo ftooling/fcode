@@ -69,6 +69,8 @@ function loadTsModule(rel, stubs = {}) {
   }
 }
 
+const { createSelectionQueue } = loadTsModule("src/lib/selection-queue.ts");
+
 function createActionsModule() {
   const state = {
     session: "session-1",
@@ -153,6 +155,7 @@ function createActionsModule() {
       workspaceName: (path) => String(path).split("/").filter(Boolean).pop() ?? "",
     },
     "../lib/mentions": { parseMentionPaths: () => [] },
+    "../lib/selection-queue": { selectionQueue: createSelectionQueue() },
     "../lib/session-transcript": { buildTranscriptMarkdown: () => "" },
     "./actions-vertical": {
       activateVertical: async () => false,

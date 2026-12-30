@@ -10,6 +10,12 @@ import { parseDiff } from "../components/chat";
 import { t } from "../i18n";
 import { formatId, humanStatus, modelWithEffort, statusClass, workspaceName, type Json } from "../lib/format";
 import { parseMentionPaths } from "../lib/mentions";
+import {
+  selectionQueue,
+  type SelectionContext,
+  type SelectionScope,
+  type SelectionTaskOptions,
+} from "../lib/selection-queue";
 import { buildTranscriptMarkdown } from "../lib/session-transcript";
 import {
   activateVertical,
@@ -526,9 +532,40 @@ export async function refreshSessionMcp(sessionId?: string): Promise<void> {
 export interface NewDraftOptions {
   /** Keep the selection epoch unchanged for startup restoration. */
   preserveSelectionEpoch?: boolean;
+  /** Startup restoration work may be replaced by a newer user choice. */
+  selectionSource?: "user" | "startup";
+  /** External cancellation predicate; true means the step was superseded. */
+  guard?: () => boolean;
+  /** Internal marker for a draft reset already running inside a queue task. */
+  fromSelectionTask?: boolean;
+}
+
+export interface SwitchSessionOptions {
+  /** Startup restoration work may be replaced by a newer user choice. */
+  selectionSource?: "user" | "startup";
+  /** External cancellation predicate; true means the step was superseded. */
+  guard?: () => boolean;
+}
+
+function queueOptions(
+  scope: SelectionScope | readonly SelectionScope[],
+  options: { guard?: () => boolean } = {},
+): SelectionTaskOptions {
+  return { scope, guard: options.guard };
 }
 
 export function newDraft(options: NewDraftOptions = {}): void {
+  if (options.guard?.()) return;
+  const startup =
+    options.selectionSource === "startup" || Boolean(options.preserveSelectionEpoch);
+  if (!options.fromSelectionTask && startup && selectionQueue.hasUserTask()) return;
+  if (!options.fromSelectionTask && !startup) {
+    selectionQueue.noteUserChoice("session");
+  }
+  applyNewDraft(options);
+}
+
+function applyNewDraft(options: NewDraftOptions = {}): void {
   // Any draft action from a secondary page must return to the chat view and
   // resync the sidebar highlight before resetting the transcript.
   hooks.showShellView?.("chat");
@@ -629,6 +666,14 @@ export async function syncSelectedRepoToDaemon(sessionId = state.session): Promi
 }
 
 export async function createSession(): Promise<void> {
+  await selectionQueue.runUser(queueOptions("session"), (context) =>
+    createSessionTask(context),
+  );
+}
+
+async function createSessionTask(context: SelectionContext): Promise<void> {
+  if (context.cancelled()) return;
+  const selectionBeforeCreate = state.selectionEpoch;
   const created = await apiPost<Json>("/api/v1/sessions", {
     cwd: state.cwd,
     // `null` lets the daemon derive one clean human title from the first
@@ -642,6 +687,7 @@ export async function createSession(): Promise<void> {
     surface: "desktop",
     ...sessionCreateOptions(state),
   });
+  if (context.cancelled() || state.selectionEpoch !== selectionBeforeCreate) return;
   const sessionId = String(
     created.session?.id ?? created.session?.summary?.id ?? created.summary?.id ?? created.id ?? "",
   ).trim();
@@ -652,7 +698,7 @@ export async function createSession(): Promise<void> {
   state.session = sessionId;
   persistActiveSession(sessionId);
   await syncSelectedRepoToDaemon(sessionId);
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
   clearStreamingDeltas();
   state.events = [];
   state.messages = [];
@@ -669,18 +715,19 @@ export async function createSession(): Promise<void> {
       // Daemon may validate lazily on prompt.
     }
   }
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
   await refreshCatalog();
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
   await loadEvents(true);
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
   await loadSessionSummary();
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
   await refreshSessionMcp(sessionId);
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
   await loadSessionNotes(sessionId);
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
   await loadSessionVertical(sessionId);
-  if (state.selectionEpoch !== epoch || state.session !== sessionId) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== sessionId) return;
   attachSessionStream(sessionId);
 }
 
@@ -707,7 +754,24 @@ export function attachSessionStream(sessionId: string): void {
   });
 }
 
-export async function switchSession(id: string): Promise<void> {
+export async function switchSession(
+  id: string,
+  options: SwitchSessionOptions = {},
+): Promise<void> {
+  const taskOptions = queueOptions("session", { guard: options.guard });
+  if ((options.selectionSource ?? "user") === "startup") {
+    await selectionQueue.runStartup(taskOptions, (context) =>
+      switchSessionTask(id, context),
+    );
+    return;
+  }
+  await selectionQueue.runUser(taskOptions, (context) =>
+    switchSessionTask(id, context),
+  );
+}
+
+async function switchSessionTask(id: string, context: SelectionContext): Promise<void> {
+  if (context.cancelled()) return;
   // Selecting a session from any page (including Automations/MCP/Settings)
   // immediately returns to the chat surface and keeps nav highlight in sync.
   hooks.showShellView?.("chat");
@@ -729,15 +793,17 @@ export async function switchSession(id: string): Promise<void> {
   pendingUserPromptText = "";
   hooks.renderChat();
   await loadEvents(true);
-  if (state.selectionEpoch !== epoch || state.session !== id) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== id) return;
   await loadSessionSummary();
-  if (state.selectionEpoch !== epoch || state.session !== id) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== id) return;
   await syncSelectedRepoToDaemon(id);
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== id) return;
   await refreshSessionMcp(id);
-  if (state.selectionEpoch !== epoch || state.session !== id) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== id) return;
   await loadSessionNotes(id);
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== id) return;
   await loadSessionVertical(id);
-  if (state.selectionEpoch !== epoch || state.session !== id) return;
+  if (context.cancelled() || state.selectionEpoch !== epoch || state.session !== id) return;
   syncWindowTitle();
   attachSessionStream(id);
   if (deferredBusyRetrySessions.has(id)) {
