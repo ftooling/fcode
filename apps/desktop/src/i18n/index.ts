@@ -3,10 +3,24 @@
 
 import brandCopy from "../../../../shared/brand-copy.json";
 import en from "./en.json";
+import fa from "./fa.json";
 import tr from "./tr.json";
 
-export type Locale = "en" | "tr";
+export type Locale = "en" | "tr" | "fa";
+export type LocaleDirection = "ltr" | "rtl";
 export type TranslationKey = keyof typeof en;
+
+export interface LocaleOption {
+  readonly code: Locale;
+  readonly label: string;
+  readonly dir: LocaleDirection;
+}
+
+export const LOCALE_OPTIONS: readonly LocaleOption[] = [
+  { code: "en", label: "English", dir: "ltr" },
+  { code: "tr", label: "Türkçe", dir: "ltr" },
+  { code: "fa", label: "فارسی", dir: "rtl" },
+];
 
 const STORAGE_KEY = "fcode-locale";
 
@@ -24,15 +38,26 @@ function mergeBrandCopy(base: Dictionary, locale: Locale): Dictionary {
   return { ...base, ...shared };
 }
 
-const dictionaries = {
+const dictionaries: Record<Locale, Dictionary> = {
   en: mergeBrandCopy(en as unknown as Dictionary, "en"),
   tr: mergeBrandCopy(tr as unknown as Dictionary, "tr"),
-} as const;
+  fa: mergeBrandCopy(fa as unknown as Dictionary, "fa"),
+};
 
 type Dictionary = Record<string, string>;
 
-function isLocale(value: string | null): value is Locale {
-  return value === "en" || value === "tr";
+export function isLocale(value: unknown): value is Locale {
+  return typeof value === "string" && Object.hasOwn(dictionaries, value);
+}
+
+export function getLocaleDirection(locale: Locale = currentLocale): LocaleDirection {
+  return LOCALE_OPTIONS.find((option) => option.code === locale)?.dir ?? "ltr";
+}
+
+function applyDocumentLocale(locale: Locale): void {
+  if (typeof document === "undefined") return;
+  document.documentElement.lang = locale;
+  document.documentElement.dir = getLocaleDirection(locale);
 }
 
 function readInitialLocale(): Locale {
@@ -43,9 +68,7 @@ function readInitialLocale(): Locale {
 
 let currentLocale: Locale = readInitialLocale();
 
-if (typeof document !== "undefined") {
-  document.documentElement.lang = currentLocale;
-}
+applyDocumentLocale(currentLocale);
 
 export function getLocale(): Locale {
   return currentLocale;
@@ -54,9 +77,7 @@ export function getLocale(): Locale {
 export function setLocale(locale: Locale, persist = true): void {
   currentLocale = locale;
 
-  if (typeof document !== "undefined") {
-    document.documentElement.lang = locale;
-  }
+  applyDocumentLocale(locale);
 
   if (persist && typeof localStorage !== "undefined") {
     localStorage.setItem(STORAGE_KEY, locale);

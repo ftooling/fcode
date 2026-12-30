@@ -152,6 +152,7 @@
   "settings.language": "Language",
   "settings.language.en": "English",
   "settings.language.tr": "Turkish",
+  "settings.language.fa": "Persian",
   "settings.fontSize": "Font size",
   "settings.fontSize.unit": "{size}px",
   "settings.telemetry": "Enable anonymous telemetry",
