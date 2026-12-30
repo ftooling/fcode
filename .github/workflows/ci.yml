@@ -183,6 +183,49 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c rustfmt -c clippy
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install Tauri system packages (Linux)
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev
+
+      - name: Format desktop Rust crate
+        if: matrix.os == 'ubuntu-24.04'
+        working-directory: apps/desktop/src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: Clippy desktop Rust crate
+        working-directory: apps/desktop/src-tauri
+        env:
+          # Sidecars are release artifacts; checks only need the config to parse.
+          TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test desktop Rust crate
+        working-directory: apps/desktop/src-tauri
+        env:
+          # Sidecars are release artifacts; checks only need the config to parse.
+          TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
+        run: cargo test --locked --all-targets
+
       - name: Enable pnpm
         shell: bash
         run: |

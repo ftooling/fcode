@@ -45,12 +45,12 @@ USAGE:
     fcode acp [--protocol 1|2]   Start the ACP server with the real engine
     fcode mcp <COMMAND>          Manage MCP servers, native presets and bridges
     fcode models                 Show the strict model allowlist
-    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, reload
+    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, delete, reload
     fcode sessions               List sessions
     fcode notes <COMMAND>        list, add, delete, export per-session notes
     fcode memory <COMMAND>       remember, search, list, inspect, prune
-    fcode automations <COMMAND>  list, plan, add, run, toggle, remove
-    fcode schedule <COMMAND>     Alias for automations (add, list, remove, enable, disable)
+    fcode automations <COMMAND>  list, plan, add, run, toggle, enable, disable, remove
+    fcode schedule <COMMAND>     Alias for automations
     fcode skills <COMMAND>       Discover or install pinned skills
     fcode plugins <COMMAND>      list, create, inspect, install, enable, disable, reload, run
     fcode commands <COMMAND>     list and run plugin slash commands
@@ -64,6 +64,7 @@ USAGE:
     fcode doctor [--redact]      Diagnose credentials, daemon, and data dir
     fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
     fcode update [--check|--yes] Check and verify GitHub Releases updates
+    fcode help [COMMAND]         Print this help, or the help of a command
     --profile <NAME>             Runtime profile: dev (8900), rc (8898), stable (8899)
     --version, -h, --help
 
@@ -92,6 +93,732 @@ WORKTREE OPTIONS:
     --json                Machine-readable JSON output
 ";
 
+/// Help text for the top-level commands, in the style of [`HELP`]. One shared
+/// table answers `--help`, `-h` and `help` (see [`group_help_preflight`]), so
+/// a new command is one row here instead of a per-command parser branch that
+/// can drift. Free-text groups still take `help` as input
+/// ([`FREE_TEXT_GROUPS`]); `daemon` and `serve` forward help to the sibling
+/// `fcode-daemon` binary, which owns their option text.
+const GROUP_HELP: &[(&str, &str)] = &[
+    (
+        "skills",
+        "\
+fcode skills: discover and install pinned skills
+
+USAGE:
+    fcode skills <COMMAND>           Without a command: list
+
+COMMANDS:
+    list [--json]                    Discovered skills with scope and path
+    paths                            Skill roots, most specific first
+    install <URL> --pin <SHA> [--version <SEMVER>] [--sha256 <HEX>] [--workspace]
+                                     Install from a pinned HTTPS Git source
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    // `plugins panel-demo` (see `extensions.rs`) prints fixed sample panel
+    // payloads for panel-contract checks; it is an internal demo and stays
+    // out of this user-facing command list on purpose.
+    (
+        "plugins",
+        "\
+fcode plugins: list, create, install, enable and run plugins
+
+USAGE:
+    fcode plugins <COMMAND>          Without a command: list
+
+COMMANDS:
+    list [--json]                    Name, scope, on/off, version, description;
+                                     broken manifests print path and reason
+    create <NAME> [--template tool|middleware|statusline]
+                                     Scaffold a plugin in the user plugins dir
+                                     (default template: statusline)
+    inspect <NAME>                   Parsed manifest and scope as JSON
+    install <URL> --pin <SHA> [--version <SEMVER>] [--sha256 <HEX>] [--workspace]
+                                     Install from a pinned HTTPS Git source
+    enable <NAME>                    Enable a plugin
+    disable <NAME>                   Disable a plugin
+    reload <NAME>                    Reload a running plugin via the daemon
+    run <PLUGIN> <COMMAND> [ARGS]    Execute a plugin command via the daemon
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "commands",
+        "\
+fcode commands: list and run plugin slash commands
+
+USAGE:
+    fcode commands <COMMAND>         Without a command: list
+
+COMMANDS:
+    list [--json]                    Commands registered by enabled plugins
+    run <COMMAND> [ARGS]             Run a slash command through the daemon
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "connectors",
+        "\
+fcode connectors: one-click connector templates
+
+USAGE:
+    fcode connectors <COMMAND>       Without a command: list
+
+COMMANDS:
+    list [--json]                    Templates with their credential variables
+    add <NAME> [--scope global|project] [--project <PATH>]
+                                     Register a connector template
+                                     (default scope: global)
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "workspaces",
+        "\
+fcode workspaces: recent, pinned, and remembered workspaces
+
+USAGE:
+    fcode workspaces <COMMAND>       Without a command: list
+
+COMMANDS:
+    list [--json]                    Remembered workspaces with index and pin
+    add <PATH> [--pin]               Remember a workspace
+    open <INDEX|PATH>                Open a workspace in the TUI
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "mcp",
+        "\
+fcode mcp: manage MCP servers, native presets and bridges
+
+USAGE:
+    fcode mcp <COMMAND>
+    fcode mcp --preset <NAME>        Run one native preset (forwarded to fcode-mcp)
+    fcode mcp --list-presets         List native presets (forwarded to fcode-mcp)
+
+COMMANDS:
+    list                             Configured servers and their state
+    add <NAME> --command <CMD> [--scope global|project] [--project <PATH>]
+                                     Register a stdio MCP server
+                                     (default scope: global; project scope
+                                     requires --project <PATH>)
+    remove <NAME>                    Forget a configured server
+    toggle <NAME>                    Enable or disable a server in place
+    inspect <NAME>                   Show one server's configuration
+    add-connector <NAME> [--scope global|project] [--project <PATH>]
+                                     Register a connector template as a server
+                                     (default scope: global)
+    presets                          Native presets shipped with fcode
+    bridges                          Planned companion repositories (not shipped)
+    install <PRESET>                 Install a native preset by name
+    install --manifest <PATH> [--version <SEMVER>] [--sha256 <HEX>]
+                                     Install a validated third-party manifest;
+                                     --version and --sha256 require --manifest
+    serve [OPTIONS]                  Run the MCP server (forwards fcode-mcp)
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "providers",
+        "\
+fcode providers: manage provider routes, keys and the model catalog
+
+USAGE:
+    fcode providers [COMMAND]        Without a command: list
+
+COMMANDS:
+    list                             Routes, readiness and key counts
+    search [QUERY] [--json]          Search the built-in provider catalog
+    connect <ID> [--key <KEY> | --key-env <ENV>] [--base-url <URL>]
+             [--wire <WIRE>] [--models <A,B>] [--test|--no-test] [--json]
+                                     Connect a provider (interactive without
+                                     flags; aliases: --api-key, --api-key-env)
+    local [--json]                   Probe loopback for OpenAI-compatible servers
+    probe                            Alias for local
+    keys <PROVIDER_ID>               Which credential sources are set
+    test <PROVIDER_ID> [KEY_ID]      Live-check credentials and models
+    add --id <ID> --base-url <URL> --models <A,B>
+        [--api-key <KEY> | --api-key-env <ENV>] [--wire <WIRE>]
+                                     Add a custom OpenAI-compatible route
+                                     (--wire default: openai_chat; key alias: --key)
+    delete <PROVIDER_ID>             Remove a provider (aliases: remove, disconnect)
+    reload                           Ask the daemon to reload provider state
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "memory",
+        "\
+fcode memory: long-term agent memory
+
+USAGE:
+    fcode memory <COMMAND>
+
+COMMANDS:
+    remember <CONTENT> [--layer <NAME>]
+                                     Store a memory (default layer: semantic)
+    search <QUERY>                   Search memories
+    list [LAYER]                     List stored memories
+                                     (default layer: semantic)
+    inspect <ID>                     Show one memory with its metadata
+    prune [--layer <NAME>] --yes     Delete a whole memory layer
+                                     (default layer: working; --yes is required)
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "notes",
+        "\
+fcode notes: per-session session notes
+
+USAGE:
+    fcode notes <COMMAND>            Without a command: list
+
+COMMANDS:
+    list [--session <ID>] [--json]   List notes, all sessions or one (alias: ls)
+    add <SESSION> <TITLE> [--body <TEXT>] [--json]
+                                     Add a note to a session
+    delete <SESSION> <NOTE_ID>       Delete one note (alias: rm)
+    export <SESSION> [--output|-o <PATH>] [--json]
+                                     Export a session's notes
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "automations",
+        "\
+fcode automations: cron-scheduled agent prompts
+
+USAGE:
+    fcode automations <COMMAND>      Without a command: list
+
+COMMANDS:
+    list                             Configured automations and their state
+    plan <DESCRIPTION...>            Draft an automation from a natural-language
+                                     description
+    add <CRON> <PROMPT...> [--cwd <PATH>] [--model <ROUTE>]
+                                     Add an automation (five-field cron)
+    run <ID>                         Trigger one automation now
+    toggle <ID>                      Flip the enabled state
+    enable <ID>                      Enable an automation
+    disable <ID>                     Disable an automation
+    remove <ID>                      Delete an automation (alias: delete)
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "schedule",
+        "\
+fcode schedule: alias for fcode automations
+
+USAGE:
+    fcode schedule <COMMAND>         Without a command: list
+
+COMMANDS:
+    list, plan <DESCRIPTION...>, add <CRON> <PROMPT...> [--cwd <PATH>]
+        [--model <ROUTE>], run <ID>, toggle <ID>, enable <ID>, disable <ID>,
+        remove <ID> (alias: delete)
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "run",
+        "\
+fcode run: run one real agent turn
+
+USAGE:
+    fcode run <PROMPT...> [OPTIONS]
+
+OPTIONS:
+    --cwd <PATH>                     Workspace (default: current directory)
+    --model <ROUTE>                  Provider/model (default: FCODE_MODEL or
+                                     first ready model)
+    --max-steps <N>                  Agent step budget per turn (4..512, default 64)
+    --runtime-mode <mode>            auto-accept-edits (default), auto, or
+                                     full-access (approval-required needs the TUI)
+    --worktree [NAME]                Isolate this turn in a git worktree (name optional)
+    --json                           Machine-readable final object
+    --output-format <fmt>            text, json, or stream-json (NDJSON events)
+    -h, --help                       Show this help (a bare help word is the prompt)
+",
+    ),
+    (
+        "swarm",
+        "\
+fcode swarm: orchestrate a plan/critic/worker swarm
+
+USAGE:
+    fcode swarm <GOAL...> [OPTIONS]
+
+OPTIONS:
+    --cwd <PATH>                     Workspace (default: current directory)
+    --plan-model <ROUTE>             --critic-model <ROUTE>  --worker-model <ROUTE>
+    --parallel <1-4>                 --no-worktrees
+    --json                           Machine-readable final object
+    -h, --help                       Show this help (a bare help word is the goal)
+",
+    ),
+    (
+        "attach",
+        "\
+fcode attach: attach the TUI live to a running daemon session
+
+USAGE:
+    fcode attach <SESSION_ID> [OPTIONS]
+
+OPTIONS:
+    --session <ID>                   Session id instead of a positional (alias: --resume)
+    --cwd <PATH>                     Workspace to attach in
+    --daemon <URL>                   Daemon URL instead of the auto-started one
+    --inline                         Compact inline viewport instead of the full TUI
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "sessions",
+        "\
+fcode sessions: list sessions from the daemon
+
+USAGE:
+    fcode sessions                   List sessions known to the daemon
+    (no options; daemon-backed)
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "models",
+        "\
+fcode models: show the strict model allowlist
+
+USAGE:
+    fcode models                     Show the strict model allowlist
+    (no options; daemon-backed)
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "usage",
+        "\
+fcode usage: local telemetry & usage summary
+
+USAGE:
+    fcode usage [OPTIONS]
+
+OPTIONS:
+    --json                           Machine-readable summary
+    --otlp                           Export collected OTLP spans instead
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "doctor",
+        "\
+fcode doctor: diagnose credentials, daemon, and data dir
+
+USAGE:
+    fcode doctor [OPTIONS]
+
+OPTIONS:
+    --redact                         Scrub paths and details from the report
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "bench",
+        "\
+fcode bench: run reproducible local micro-benchmarks
+
+USAGE:
+    fcode bench [OPTIONS]
+
+OPTIONS:
+    --json                           Machine-readable results
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "bug-report",
+        "\
+fcode bug-report: generate a PII-scrubbed GitHub issue draft
+
+USAGE:
+    fcode bug-report [OPTIONS]
+
+OPTIONS:
+    --title <TEXT>                   Issue title override
+    --notes <TEXT>                   Extra notes for the draft
+    --json                           Machine-readable draft
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "statusline",
+        "\
+fcode statusline: render the compact companion statusline
+
+USAGE:
+    fcode statusline [OPTIONS]
+
+OPTIONS:
+    --state <NAME>                   Mascot state (default: idle)
+    --tick <N>                       Animation tick (default: 0)
+    --label <TEXT>                   Status text (default: fcode ready)
+    --json                           Machine-readable payload
+    --ascii                          Monochrome rendering (also honours NO_COLOR)
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "tree",
+        "\
+fcode tree: list fcode git worktrees
+
+USAGE:
+    fcode tree                       List worktrees of this repository
+    (no options)
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "worktree",
+        "\
+fcode worktree: create, inspect and apply isolated git worktrees
+
+USAGE:
+    fcode worktree <COMMAND>         Create and review an isolated git worktree
+
+COMMANDS:
+    create [NAME] [--base <REV>]     New worktree and branch from a base (alias: add)
+    list                             Worktrees with branch and status (alias: ls)
+    inspect <NAME>                   Status, HEAD and changed files (alias: status)
+    diff <NAME>                      Review diff with its patch digest
+    patch <NAME> [--output <PATH>]   Write exact patch bytes (default: stdout)
+    apply <NAME> --digest <SHA256> --yes
+                                     Apply the reviewed patch to the repository (requires --yes)
+    remove <NAME> [--force]          Delete a worktree and its branch (aliases: rm, delete)
+
+OPTIONS:
+    --cwd <PATH>                     Repository (default: current directory)
+    --base <REV>                     Base revision for create (default: HEAD)
+    --output, -o <PATH>              Write the patch to a file (patch)
+    --digest <SHA256>                Reviewed patch digest (apply, required with --yes)
+    --yes, --approve                 Confirm applying the patch named by --digest (apply)
+    --force                          Remove a dirty, unreadable or unmerged worktree (remove)
+    --json                           Machine-readable JSON output
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "worktrees",
+        "\
+fcode worktrees: alias for fcode worktree
+
+USAGE:
+    fcode worktrees <COMMAND>        Same commands as fcode worktree
+
+COMMANDS:
+    create [NAME], list, inspect <NAME>, diff <NAME>,
+        patch <NAME> [--output <PATH>], apply <NAME> --digest <SHA256>
+        --yes, remove <NAME> [--force]
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "acp",
+        "\
+fcode acp: start the ACP server with the real engine
+
+USAGE:
+    fcode acp [OPTIONS]
+
+OPTIONS:
+    --protocol <1|2>                 ACP protocol version (default: 1)
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "tui",
+        "\
+fcode tui: start the interactive TUI
+
+USAGE:
+    fcode tui [OPTIONS]              Start the TUI in the current workspace
+
+OPTIONS:
+    --cwd <PATH>                     Workspace for a new session
+    --model <ROUTE>                  Model for a new session
+    --session <ID>                   Resume a session (alias: --resume)
+    --daemon <URL>                   Daemon URL instead of the auto-started one
+    --inline                         Compact inline viewport instead of the full screen
+    --worktree [NAME]                Isolate the session in a git worktree (name optional;
+                                     not with --session or --resume)
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "update",
+        "\
+fcode update: check and verify GitHub Releases updates
+
+USAGE:
+    fcode update [OPTIONS]           Alias: fcode upgrade
+
+OPTIONS:
+    --check                          Only check; never download
+    --yes                            Confirm the download when an update is available
+    --json                           Machine-readable check result
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "upgrade",
+        "\
+fcode upgrade: alias for fcode update
+
+USAGE:
+    fcode upgrade [OPTIONS]          Same options as fcode update
+
+OPTIONS:
+    --check, --yes, --json           See fcode update --help
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "help",
+        "\
+fcode help: print the general help, or the help of one command
+
+USAGE:
+    fcode help                       Same text as fcode --help
+    fcode help <COMMAND>             Help for that command
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+];
+
+/// Every top-level command the dispatcher accepts. Drives the typo hint in
+/// the unknown-command path, and the tests pin it to both the dispatch arms
+/// (`known_commands_match_the_dispatcher_arms`) and the help rows
+/// (`every_known_command_has_a_help_answer`), so no table can drift silently.
+const KNOWN_COMMANDS: &[&str] = &[
+    "acp",
+    "attach",
+    "automations",
+    "bench",
+    "bug-report",
+    "commands",
+    "connectors",
+    "daemon",
+    "doctor",
+    "help",
+    "mcp",
+    "memory",
+    "models",
+    "notes",
+    "plugins",
+    "providers",
+    "run",
+    "schedule",
+    "serve",
+    "sessions",
+    "skills",
+    "statusline",
+    "swarm",
+    "tree",
+    "tui",
+    "update",
+    "upgrade",
+    "usage",
+    "workspaces",
+    "worktree",
+    "worktrees",
+];
+
+/// Free-text command groups: their first positional argument is prose, so
+/// `fcode run help me` or `fcode swarm help with X` must stay a prompt or a
+/// goal. Only a leading `--help` or `-h` answers with help for these rows.
+const FREE_TEXT_GROUPS: &[&str] = &["run", "swarm"];
+
+/// Index from which a group forwards its arguments verbatim to another
+/// program, so their `--help` belongs to that program and not to fcode.
+/// `mcp serve`/`--preset`/`--list-presets` hand everything to fcode-mcp from
+/// the first token; `plugins run` and `commands run` forward the plugin
+/// command and its arguments after the routing name (the plugin,
+/// respectively the slash-command, token).
+fn forwarded_args_start(command: &str, args: &[String]) -> Option<usize> {
+    let first = args.first().map(String::as_str)?;
+    match command {
+        "mcp" if matches!(first, "serve" | "--preset" | "--list-presets") => Some(1),
+        "plugins" | "commands" if first == "run" => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether the arguments ask for help: `--help` or `-h` at any position of
+/// the group's own arguments, or the bare word `help` as the first argument
+/// (never for free-text groups). Scanning stops at a `--` separator and at
+/// arguments forwarded to another program ([`forwarded_args_start`], clamped
+/// to the arguments that are present, so a routing word alone scans
+/// nothing), so a `--help` behind `--`, or one the target program owns, is
+/// not intercepted here. Anywhere else a help flag is a help request, even
+/// in an option-value position: this preflight cannot consult the group's
+/// own parser, and a table of value-taking options drifts from it
+/// (`workspaces add . --pin` treats `--pin` as a boolean, so it was already
+/// wrong). The `--` separation is this scan's own rule; whether literal text
+/// behind it survives depends on the group's parser, and `statusline` and
+/// `notes` have no separator at all, so a literal `--help` as a statusline
+/// label or note text is given up on purpose. Free-text groups only look at
+/// the first argument.
+fn args_ask_for_help(command: &str, args: &[String]) -> bool {
+    let Some(first) = args.first().map(String::as_str) else {
+        return false;
+    };
+    if FREE_TEXT_GROUPS.contains(&command) {
+        return matches!(first, "--help" | "-h");
+    }
+    if first == "help" {
+        return true;
+    }
+    let limit = forwarded_args_start(command, args)
+        .unwrap_or(args.len())
+        .min(args.len());
+    args[..limit]
+        .iter()
+        .map(String::as_str)
+        .take_while(|arg| *arg != "--")
+        .any(|arg| matches!(arg, "--help" | "-h"))
+}
+
+/// Answer a command's help request centrally: when the arguments ask for
+/// help (see [`args_ask_for_help`]) and the command has a [`GROUP_HELP`]
+/// row, print that row and exit successfully, doing nothing else. Returns
+/// `None` for anything else, so subcommands keep receiving their own
+/// arguments and undispatched names keep the unknown-command path. `daemon`
+/// and `serve` answer from their own binary instead (see the dispatch arm).
+fn group_help_preflight(command: &str, args: &[String]) -> Option<std::process::ExitCode> {
+    let (_, text) = GROUP_HELP.iter().find(|(name, _)| *name == command)?;
+    if !args_ask_for_help(command, args) {
+        return None;
+    }
+    print!("{text}");
+    Some(std::process::ExitCode::SUCCESS)
+}
+
+/// What `fcode help [COMMAND]` answers with.
+#[derive(Debug, PartialEq)]
+enum HelpReply {
+    /// Text to print: [`HELP`] for the bare invocation, the [`GROUP_HELP`]
+    /// row of the named command otherwise.
+    Text(&'static str),
+    /// `daemon` and `serve` print their own help from the sibling binary.
+    DaemonSibling,
+    /// No command of that name; the string is the error, shared with the
+    /// dispatch fallback.
+    Unknown(String),
+}
+
+/// The `fcode help [COMMAND]` answer, decided without printing or spawning
+/// so tests can pin it: the bare invocation prints exactly the text of
+/// `fcode --help`, `fcode help <command>` prints that command's row,
+/// `daemon` and `serve` keep answering from their own binary, and an
+/// unknown topic fails like an unknown command.
+fn help_reply(topic: Option<&str>) -> HelpReply {
+    match topic {
+        None => HelpReply::Text(HELP),
+        Some("daemon" | "serve") => HelpReply::DaemonSibling,
+        Some(name) => GROUP_HELP.iter().find(|(row, _)| *row == name).map_or_else(
+            || HelpReply::Unknown(unknown_command_error(name)),
+            |(_, text)| HelpReply::Text(text),
+        ),
+    }
+}
+
+/// The unknown-command error, shared by the dispatch fallback and
+/// `fcode help <unknown topic>`; the caller prefixes it with `fcode: `.
+fn unknown_command_error(name: &str) -> String {
+    match closest_command(name) {
+        Some(suggestion) => {
+            format!("unknown command `{name}`; did you mean `{suggestion}`? try --help")
+        }
+        None => format!("unknown command `{name}`; try --help"),
+    }
+}
+
+/// Levenshtein edit distance, computed with two rows. Only runs on the
+/// unknown-command path against the tiny [`KNOWN_COMMANDS`] list.
+fn edit_distance(input: &str, candidate: &str) -> usize {
+    let input: Vec<char> = input.chars().collect();
+    let candidate: Vec<char> = candidate.chars().collect();
+    let mut previous: Vec<usize> = (0..=candidate.len()).collect();
+    let mut current = vec![0usize; candidate.len() + 1];
+    for (row, head) in input.iter().enumerate() {
+        current[0] = row + 1;
+        for (column, tail) in candidate.iter().enumerate() {
+            let substitution = previous[column] + usize::from(head != tail);
+            current[column + 1] = substitution
+                .min(current[column] + 1)
+                .min(previous[column + 1] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[candidate.len()]
+}
+
+/// The known command closest to a typo, when it is close enough to be the
+/// likely intent. Words of one or two letters are never guessed; three to
+/// five tolerate one edit and six or more two; and every candidate must
+/// share the first letter. That keeps `cp`, `ui`, `ap`, `fetch` and `start`
+/// from guessing, while `plugin` -> `plugins` and `skils` -> `skills` stay.
+fn closest_command(input: &str) -> Option<&'static str> {
+    let letters = input.chars().count();
+    if letters < 3 {
+        return None;
+    }
+    let budget = if letters >= 6 { 2 } else { 1 };
+    let head = input.chars().next();
+    KNOWN_COMMANDS
+        .iter()
+        .filter(|candidate| candidate.chars().next() == head)
+        .map(|candidate| (edit_distance(input, candidate), *candidate))
+        .filter(|(distance, _)| *distance <= budget)
+        .min()
+        .map(|(_, candidate)| candidate)
+}
+
 /// Entry point invoked by the `fcode` binary.
 pub fn main_entry() -> std::process::ExitCode {
     let mut raw = std::env::args().skip(1).collect::<Vec<_>>();
@@ -108,10 +835,22 @@ pub fn main_entry() -> std::process::ExitCode {
         return exit(run_tui(Vec::new()));
     };
     let args = args.collect::<Vec<_>>();
+    if let Some(code) = group_help_preflight(&command, &args) {
+        return code;
+    }
     match command.as_str() {
         "run" => run_async_run(session::cmd_run(args)),
         "swarm" => exit(run_async(session::cmd_swarm(args))),
-        "daemon" | "serve" => exit(exec_sibling("fcode-daemon", &args)),
+        "daemon" | "serve" => {
+            // The sibling daemon binary owns this command's help text, so
+            // `--help` and `-h` are forwarded untouched; a leading bare
+            // `help` becomes `--help` so it answers too, never starts a server.
+            let mut forwarded = args;
+            if forwarded.first().is_some_and(|arg| arg == "help") {
+                forwarded[0] = "--help".to_string();
+            }
+            exit(exec_sibling("fcode-daemon", &forwarded))
+        }
         "acp" => exit(ops::run_acp(args)),
         "mcp" => exit(extensions::cmd_mcp(args)),
         "models" => exit(run_async(providers::cmd_models(args))),
@@ -140,6 +879,15 @@ pub fn main_entry() -> std::process::ExitCode {
         "tui" => exit(run_tui(args)),
         "attach" => exit(cmd_attach(args)),
         "doctor" => exit(run_async(ops::cmd_doctor(args))),
+        "help" => match help_reply(args.first().map(String::as_str)) {
+            HelpReply::Text(text) => {
+                print!("{text}");
+                std::process::ExitCode::SUCCESS
+            }
+            // daemon and serve answer from their own binary (see their arm).
+            HelpReply::DaemonSibling => exit(exec_sibling("fcode-daemon", &["--help".to_string()])),
+            HelpReply::Unknown(error) => exit(Err(error)),
+        },
         "--version" | "-V" => {
             println!(
                 "fcode {} (commit {})",
@@ -157,10 +905,7 @@ pub fn main_entry() -> std::process::ExitCode {
             tui_args.extend(args);
             exit(run_tui(tui_args))
         }
-        other => {
-            eprintln!("fcode: unknown command `{other}`; try --help");
-            std::process::ExitCode::FAILURE
-        }
+        other => exit(Err(unknown_command_error(other))),
     }
 }
 
@@ -894,6 +1639,265 @@ mod tests {
         );
         assert!(parse_attach_args(vec![]).is_err());
         assert!(parse_attach_args(vec!["a".to_string(), "b".to_string()]).is_err());
+    }
+
+    /// `daemon` and `serve` answer `--help`, `-h` and (via a rewrite in the
+    /// dispatch arm) `help` by forwarding to the sibling `fcode-daemon`
+    /// binary, which prints its own help and exits without starting a
+    /// server; their option text lives in that binary, so they intentionally
+    /// have no GROUP_HELP row.
+    const HELP_FORWARDED_COMMANDS: &[&str] = &["daemon", "serve"];
+
+    #[test]
+    fn every_command_answers_help_in_every_spelling() {
+        for (group, text) in GROUP_HELP {
+            assert!(
+                text.starts_with(&format!("fcode {group}: ")),
+                "help for {group} must open with its own invocation"
+            );
+            assert!(
+                text.contains(&format!("USAGE:\n    fcode {group} ")),
+                "help for {group} must show usage in the top-level style"
+            );
+            assert!(
+                text.contains("-h, --help"),
+                "help for {group} must list the help option"
+            );
+            let free_text = FREE_TEXT_GROUPS.contains(group);
+            for spelling in ["--help", "-h", "help"] {
+                let code = group_help_preflight(group, &[spelling.to_string()]);
+                if free_text && spelling == "help" {
+                    assert!(
+                        code.is_none(),
+                        "fcode {group} help is free-text input, not a help request"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    code.unwrap_or_else(|| panic!(
+                        "fcode {group} {spelling} must answer with help"
+                    )),
+                    std::process::ExitCode::SUCCESS,
+                    "fcode {group} {spelling} must exit successfully"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn help_preflight_leaves_real_arguments_to_the_groups() {
+        // Subcommand arguments and free-text prompts must still reach the
+        // existing dispatch untouched; only help tokens intercept.
+        assert!(
+            group_help_preflight("plugins", &["list".to_string(), "--json".to_string()]).is_none()
+        );
+        assert!(
+            group_help_preflight("memory", &["prune".to_string(), "--yes".to_string()]).is_none()
+        );
+        assert!(group_help_preflight("notes", &["add".to_string(), "sess".to_string()]).is_none());
+        assert!(group_help_preflight("run", &["fix the flaky test".to_string()]).is_none());
+        assert!(group_help_preflight("run", &["help".to_string(), "me".to_string()]).is_none());
+        assert!(group_help_preflight("swarm", &["help".to_string(), "me".to_string()]).is_none());
+        assert!(group_help_preflight("notes", &["--session".to_string()]).is_none());
+        // Non-commands are untouched by the preflight.
+        assert!(group_help_preflight("zzz-nothing", &["--help".to_string()]).is_none());
+    }
+
+    #[test]
+    fn help_flags_answer_from_any_own_argument_position() {
+        // (command, arguments, must answer with group help)
+        let cases: &[(&str, &[&str], bool)] = &[
+            // The bug this pins: --help was passed on as a positional value.
+            ("providers", &["delete", "--help"], true),
+            ("memory", &["prune", "--yes", "-h"], true),
+            ("mcp", &["add", "srv", "--help"], true),
+            ("notes", &["delete", "sess", "note-1", "--help"], true),
+            // A destructive subcommand with --help answers help and never
+            // reaches the group parser, so it does nothing.
+            ("worktree", &["remove", "lane", "--help"], true),
+            ("worktrees", &["delete", "lane", "-h"], true),
+            // A `--` separator ends the group's own arguments; the help
+            // word behind it is data.
+            ("notes", &["list", "--", "--help"], false),
+            // Free text: only the first argument can ask for help.
+            ("run", &["--help"], true),
+            ("run", &["fix", "--help"], false),
+            ("swarm", &["-h"], true),
+            ("swarm", &["ship", "-h"], false),
+            // Forwarded to another program: help belongs to fcode-mcp or
+            // to the plugin, never to the fcode group table.
+            ("mcp", &["serve", "--help"], false),
+            ("mcp", &["--list-presets", "--help"], false),
+            ("plugins", &["run", "demo", "greet", "--help"], false),
+            // The routing word with nothing behind it: the forwarding index
+            // is clamped to the arguments present, so the scan is empty
+            // instead of slicing past the end, and the missing name stays
+            // the group parser's error.
+            ("plugins", &["run"], false),
+            ("commands", &["run"], false),
+            // A help flag answers even behind an option. This preflight
+            // cannot consult the group's own parser, and a table of
+            // value-taking options drifts from it: `workspaces add . --pin`
+            // treats `--pin` as a boolean, so the old table was already
+            // wrong. A literal `--help` as an option value is given up on
+            // purpose: only this scan stops at `--`, and `statusline` and
+            // `notes` have no separator their parsers honour.
+            ("mcp", &["add", "srv", "--command", "--help"], true),
+            ("notes", &["export", "sess", "--output", "--help"], true),
+            ("workspaces", &["add", ".", "--pin", "--help"], true),
+            // A bare help word answers only as the first argument.
+            ("providers", &["help"], true),
+            ("providers", &["delete", "help"], false),
+        ];
+        for (command, args, answers_help) in cases {
+            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            let code = group_help_preflight(command, &args);
+            if *answers_help {
+                assert_eq!(
+                    code,
+                    Some(std::process::ExitCode::SUCCESS),
+                    "fcode {command} {args:?} must answer with group help"
+                );
+            } else {
+                assert_eq!(
+                    code, None,
+                    "fcode {command} {args:?} must reach the group parser untouched"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn help_command_prints_general_help_or_the_named_command_row() {
+        // `fcode help` answers with exactly the text of `fcode --help`.
+        match help_reply(None) {
+            HelpReply::Text(text) => assert_eq!(text, HELP),
+            other => panic!("fcode help must answer with the top-level text, got {other:?}"),
+        }
+        // `fcode help <command>` answers with that command's row, every row.
+        for &(name, row) in GROUP_HELP {
+            match help_reply(Some(name)) {
+                HelpReply::Text(text) => assert_eq!(text, row, "fcode help {name}"),
+                other => panic!("fcode help {name} must answer with its row, got {other:?}"),
+            }
+        }
+        // The daemon-forwarded commands keep answering from their own binary.
+        assert_eq!(help_reply(Some("daemon")), HelpReply::DaemonSibling);
+        assert_eq!(help_reply(Some("serve")), HelpReply::DaemonSibling);
+        // An unknown topic fails like an unknown command, with the hint.
+        match help_reply(Some("plugns")) {
+            HelpReply::Unknown(error) => {
+                assert_eq!(
+                    error,
+                    "unknown command `plugns`; did you mean `plugins`? try --help"
+                )
+            }
+            other => panic!("fcode help plugns must be rejected, got {other:?}"),
+        }
+        match help_reply(Some("zzz-nothing")) {
+            HelpReply::Unknown(error) => {
+                assert_eq!(error, "unknown command `zzz-nothing`; try --help")
+            }
+            other => panic!("fcode help zzz-nothing must be rejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn typo_hint_points_at_the_closest_command() {
+        assert_eq!(closest_command("plugin"), Some("plugins"));
+        assert_eq!(closest_command("comands"), Some("commands"));
+        assert_eq!(closest_command("skils"), Some("skills"));
+        assert_eq!(closest_command("workspace"), Some("workspaces"));
+        assert_eq!(closest_command("zzz-nothing"), None);
+    }
+
+    #[test]
+    fn distant_typos_are_not_guesses() {
+        // One or two letters never guess, and five-letter words get only one
+        // edit, so these used-to-be false guesses stay silent.
+        assert_eq!(closest_command("cp"), None);
+        assert_eq!(closest_command("ui"), None);
+        assert_eq!(closest_command("ap"), None);
+        assert_eq!(closest_command("fetch"), None);
+        assert_eq!(closest_command("start"), None);
+    }
+
+    #[test]
+    fn known_commands_match_the_dispatcher_arms() {
+        // Every literal arm of the main dispatch match is either a known
+        // command or a top-level flag, in both directions: a new arm needs a
+        // KNOWN_COMMANDS row (which then needs a help row), and a row without
+        // an arm is dead weight. Parsed from this file's own source because a
+        // match statement is not introspectable at runtime.
+        let source = include_str!("mod.rs");
+        let mut arms: Vec<&str> = Vec::new();
+        let mut in_match = false;
+        for line in source.lines() {
+            if !in_match {
+                in_match = line.trim_start().starts_with("match command.as_str() {");
+                continue;
+            }
+            if line.trim_end() == "    }" {
+                break;
+            }
+            let trimmed = line.trim_start();
+            if let Some(pattern) = trimmed
+                .strip_prefix('"')
+                .and_then(|rest| rest.split_once("=>"))
+                .map(|(pattern, _)| pattern)
+            {
+                arms.extend(
+                    pattern
+                        .split('|')
+                        .map(|part| part.trim().trim_matches('"'))
+                        .filter(|part| !part.is_empty()),
+                );
+            }
+        }
+        assert!(
+            !arms.is_empty(),
+            "the dispatch match in main_entry was not found"
+        );
+        const TOP_LEVEL_FLAGS: &[&str] = &["--version", "-V", "-h", "--help"];
+        let dispatch: std::collections::BTreeSet<&str> = arms
+            .iter()
+            .filter(|arm| !TOP_LEVEL_FLAGS.contains(arm))
+            .copied()
+            .collect();
+        assert_eq!(
+            dispatch.len(),
+            arms.iter()
+                .filter(|arm| !TOP_LEVEL_FLAGS.contains(arm))
+                .count(),
+            "duplicate dispatcher arms for the same command"
+        );
+        let known: std::collections::BTreeSet<&str> = KNOWN_COMMANDS.iter().copied().collect();
+        assert_eq!(
+            known.len(),
+            KNOWN_COMMANDS.len(),
+            "KNOWN_COMMANDS contains a duplicate"
+        );
+        assert_eq!(
+            dispatch, known,
+            "the dispatch match and KNOWN_COMMANDS drifted"
+        );
+    }
+
+    #[test]
+    fn every_known_command_has_a_help_answer() {
+        for command in KNOWN_COMMANDS {
+            assert!(
+                GROUP_HELP.iter().any(|(name, _)| name == command)
+                    || HELP_FORWARDED_COMMANDS.contains(command),
+                "`{command}` is dispatched but no GROUP_HELP row answers `fcode {command} --help`"
+            );
+        }
+        for (group, _) in GROUP_HELP {
+            assert!(
+                KNOWN_COMMANDS.contains(group),
+                "GROUP_HELP row `{group}` names a command the dispatcher does not accept"
+            );
+        }
     }
 
     #[test]

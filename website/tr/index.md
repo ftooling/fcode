@@ -3,9 +3,9 @@ layout: home
 homeShowcase: true
 title: fcode
 previewTitle: "Rust ile yazılmış açık kaynak kodlama ajanı"
-titleTemplate: yerel kodlama ajanı
+titleTemplate: açık kaynak kodlama ajanı
 description: "fcode, Rust ile yazılmış açık kaynak, yerel öncelikli bir kodlama ajanı: terminal, masaüstü uygulaması, CLI ve MCP tek bir yerel servisi paylaşır."
-tagline: "Terminalinde ve masaüstünde aynı kodlama ajanı."
+tagline: "Terminalinde ve masaüstünde tek bir kodlama ajanı."
 ---
 
 # fcode
@@ -65,7 +65,7 @@ Ollama, LM Studio, llama.cpp, vLLM, Anthropic, OpenAI, Gemini.
 
 ## Küçük ve hızlı
 
-`fcode --version` Ubuntu'da 1.27 ms yanıt verir, boşta bekleyen daemon 15 MiB bellek kullanır. [Kıyaslamalar sayfasına](./benchmarks.md) ve [results.json](https://github.com/ftooling/fcode/blob/main/benchmarks/results.json) dosyasına bak.
+`fcode --version` Ubuntu'da 1.27 ms yanıt verir, boşta bekleyen daemon 15.1 MiB bellek kullanır. [Kıyaslamalar sayfasına](./benchmarks.md) ve [results.json](https://github.com/ftooling/fcode/blob/main/benchmarks/results.json) dosyasına bak.
 
 Ek paketler: [fsecurity](https://github.com/ftooling/fsecurity) (kapsamı sınırlı güvenlik denetimleri ve SARIF raporları), [fmath](https://github.com/ftooling/fmath) (kesin matematik ve Lean 4 kanıt kontrolleri), [freverse](https://github.com/ftooling/freverse) (ELF, PE ve Mach-O ikilileri için statik analiz).
 

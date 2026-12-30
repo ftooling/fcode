@@ -45,6 +45,12 @@ lefthook install
 pnpm --dir apps/desktop install
 ```
 
+On Linux the desktop crate also needs the system packages of Tauri (Ubuntu 24.04):
+
+```bash
+sudo apt-get install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
+```
+
 If npm reports `EACCES`, use a prefix you own, for example `npm config set prefix ~/.local` with `~/.local/bin` on your `PATH`, and do not use `sudo`.
 
 Unit and integration tests run offline against local mock HTTP transports. To run opt-in live provider smoke tests against any configured provider, set generic test variables in your shell or gitignored `~/.config/fcode/secrets.env`:
@@ -82,6 +88,7 @@ This runs:
 - `cargo nextest run --workspace`
 - `cargo deny check`
 - `cargo xwin check --workspace --target x86_64-pc-windows-msvc`
+- Desktop Rust crate checks (`just desktop-rust`): `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked --all-targets`
 - Desktop `tsc --noEmit`, unit tests, Vite build, and Playwright E2E checks
 - VitePress documentation site build and Playwright website E2E
 - Repository hygiene, brand/alpha, `zizmor`, and `actionlint` checks

@@ -407,11 +407,29 @@ test("hero shows the terminal video inline and uses a still for reduced motion",
     { src: "/fcode/demo/fcode-tui-welcome.mp4", type: "video/mp4" },
   ]);
   await expect(media.locator("img.hero-video-still")).toHaveCount(0);
+  await expect.poll(
+    () => page.evaluate(() => document.querySelector(".hero-video")?.readyState ?? 0),
+    { message: "hero video loads its metadata" },
+  ).toBeGreaterThanOrEqual(1);
   const videoState = await page.evaluate(() => {
     const node = document.querySelector(".hero-video");
     return node ? { muted: node.muted, loop: node.loop } : null;
   });
   expect(videoState).toEqual({ muted: true, loop: true });
+  const toggle = media.locator("[data-hero-video-toggle]");
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-label", "Pause video");
+  await toggle.focus();
+  await page.keyboard.press("Space");
+  await expect.poll(() => page.evaluate(() => document.querySelector(".hero-video")?.paused)).toBe(true);
+  await expect(toggle).toHaveAttribute("aria-label", "Play video");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => page.evaluate(() => document.querySelector(".hero-video")?.paused)).toBe(false);
+  await expect(toggle).toHaveAttribute("aria-label", "Pause video");
+  await page.goto(`${BASE}tr/`, { waitUntil: "networkidle" });
+  const trToggle = page.locator("[data-hero-video-toggle]");
+  await expect(trToggle).toBeVisible();
+  await expect(trToggle).toHaveAttribute("aria-label", "Videoyu duraklat");
   expect(tracker.errors, "console errors").toEqual([]);
   expect(tracker.badResponses, "HTTP failures").toEqual([]);
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
@@ -434,8 +452,11 @@ test("hero copy announces the recorded command after switching install tabs", as
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
-test("hero media sits right of copy on desktop, below install on phones, and honors reduced motion", async ({ page }) => {
+test("hero media sits right of copy on desktop, below install on phones, and honors reduced motion", async ({ page, request }) => {
   const tracker = trackPage(page);
+  const serverHtml = await (await request.get(BASE)).text();
+  expect(serverHtml, "initial HTML shows the still before motion preference is known").toContain("hero-video-still");
+  expect(serverHtml, "initial HTML does not start the hero video").not.toMatch(/<video[^>]*class="hero-video"/);
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(BASE, { waitUntil: "networkidle" });
   const desktop = await page.evaluate(() => {
@@ -458,12 +479,18 @@ test("hero media sits right of copy on desktop, below install on phones, and hon
   expect(phone.mediaWidth).toBeGreaterThan(0);
   await expectNoOverflow(page, "hero media phone");
 
+  const videoRequests = [];
+  page.on("request", (videoRequest) => {
+    if (/\.(?:webm|mp4)(?:\?|$)/.test(videoRequest.url())) videoRequests.push(videoRequest.url());
+  });
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto(BASE, { waitUntil: "networkidle" });
   const media = page.locator("[data-hero-media]");
   await expect(media.locator("video.hero-video")).toHaveCount(0);
+  await expect(media.locator("[data-hero-video-toggle]")).toHaveCount(0);
   await expect(media.locator("img.hero-video-still")).toBeVisible();
   await expect(media.locator("img.hero-video-still")).toHaveAttribute("src", "/fcode/demo/fcode-tui-welcome.webp");
+  expect(videoRequests, "reduced motion never loads hero video").toEqual([]);
   const motion = await page.evaluate(() => {
     const wordmark = document.querySelector(".wordmark-face");
     const button = document.querySelector(".hero-actions .btn");
@@ -1098,7 +1125,7 @@ test("home visual blocks, hero copy, speed cards, and add-ons render without hov
       };
     }),
   );
-  expect(metrics.map((metric) => metric.value)).toEqual(["1.27 ms", "15 MiB"]);
+  expect(metrics.map((metric) => metric.value)).toEqual(["1.27 ms", "15.1 MiB"]);
   for (const metric of metrics) {
     expect(metric.caption.length, "speed caption present").toBeGreaterThan(4);
     expect(metric.size, "speed value is large").toBeGreaterThanOrEqual(30);

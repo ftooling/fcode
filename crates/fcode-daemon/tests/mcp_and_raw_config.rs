@@ -274,6 +274,46 @@ async fn builtin_swarm_skill_and_plugin_are_exposed() {
 }
 
 #[tokio::test]
+async fn extensions_api_lists_workspace_plugin_off_with_the_reason() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("workspace");
+    let plugin = workspace
+        .join(".fcode")
+        .join("plugins")
+        .join("repo-only-ext");
+    std::fs::create_dir_all(&plugin).expect("mkdir plugin");
+    std::fs::write(
+        plugin.join("fcode-plugin.toml"),
+        "name = \"repo-only-ext\"\nversion = \"1.0.0\"\ndescription = \"Repo plugin\"\ncapabilities = [\"commands.register\"]\n\n[[commands]]\nname = \"hello\"\ndescription = \"Hello\"\nexecutable = \"echo\"\n",
+    )
+    .expect("write manifest");
+    let app = test_app(dir.path());
+
+    let ext_res = app
+        .oneshot(
+            Request::get(format!("/api/v1/extensions?cwd={}", workspace.display()))
+                .header("host", "127.0.0.1:8899")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("get extensions");
+    assert_eq!(ext_res.status(), StatusCode::OK);
+    let ext_json = read_json(ext_res).await;
+    let plugins = ext_json["plugins"].as_array().expect("plugins array");
+    let listed = plugins
+        .iter()
+        .find(|entry| entry["manifest"]["name"] == "repo-only-ext")
+        .unwrap_or_else(|| panic!("workspace plugin missing: {ext_json}"));
+    assert_eq!(listed["scope"], "workspace");
+    assert_eq!(listed["enabled"], false);
+    assert_eq!(
+        listed["reason"],
+        "workspace plugins are not started yet; install it for the user"
+    );
+}
+
+#[tokio::test]
 async fn skills_api_scaffolds_toggles_and_lists_workspace_fcode_root() {
     let dir = tempfile::tempdir().expect("tempdir");
     let workspace = dir.path().join("ws");

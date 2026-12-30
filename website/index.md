@@ -65,7 +65,7 @@ Ollama, LM Studio, llama.cpp, vLLM, Anthropic, OpenAI, Gemini.
 
 ## Small and fast
 
-`fcode --version` answers in 1.27 ms on Ubuntu, and the idle daemon uses 15 MiB. See the [benchmarks page](./benchmarks.md) and [results.json](https://github.com/ftooling/fcode/blob/main/benchmarks/results.json).
+`fcode --version` answers in 1.27 ms on Ubuntu, and the idle daemon uses 15.1 MiB. See the [benchmarks page](./benchmarks.md) and [results.json](https://github.com/ftooling/fcode/blob/main/benchmarks/results.json).
 
 Add-ons: [fsecurity](https://github.com/ftooling/fsecurity) (scope-bound security audits with SARIF reports), [fmath](https://github.com/ftooling/fmath) (exact math and Lean 4 proof checks), [freverse](https://github.com/ftooling/freverse) (static analysis for ELF, PE, and Mach-O binaries).
 

@@ -1219,6 +1219,7 @@ html:not(.dark) .btn-primary:hover {
 /* Short home: hero media, visual blocks, speed cards, add-ons and next links */
 
 .hero-window {
+  position: relative;
   border-color: var(--ft-border-strong);
 }
 
@@ -1230,6 +1231,32 @@ html:not(.dark) .btn-primary:hover {
   aspect-ratio: 5 / 3;
   background: var(--ft-code-bg);
   object-fit: contain;
+}
+
+.hero-media-toggle {
+  position: absolute;
+  right: 0.65rem;
+  bottom: 0.65rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--ft-border-strong);
+  border-radius: 4px;
+  background: var(--ft-bg);
+  color: var(--ft-text-1);
+  opacity: 0.86;
+  cursor: pointer;
+  transition: opacity var(--ft-duration) var(--ft-ease), border-color var(--ft-duration) var(--ft-ease), background-color var(--ft-duration) var(--ft-ease);
+}
+
+.hero-media-toggle:hover,
+.hero-media-toggle:focus-visible {
+  opacity: 1;
+  border-color: var(--ft-accent);
+  background: var(--ft-bg-alt);
 }
 
 .home-window {
@@ -1697,6 +1724,7 @@ html:not(.dark) .btn-primary:hover {
   .wordmark-face,
   .btn,
   .copy-control,
+  .hero-media-toggle,
   .icon-btn,
   .site-nav a,
   .text-link {
