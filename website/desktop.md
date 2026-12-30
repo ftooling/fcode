@@ -41,7 +41,7 @@ get the same window back, not a fresh one.
   list (non-destructive, never deletes files on disk).
 
 <figure class="shot">
-  <img src="/demo/fcode-desktop-context-menu-dark.webp" width="400" height="360" alt="fcode desktop project row with its right-click menu open, listing New session, Open folder in file manager, Open terminal here, Copy project path, Switch environment, Inspect git repos, Refresh project and Remove from workspace list." loading="lazy" decoding="async" />
+  <img src="/demo/fcode-desktop-context-menu-dark.webp" width="240" height="332" alt="fcode desktop sidebar with the acme-api project row and its right-click menu open, listing New session, Open folder in file manager, Open terminal here, Copy project path, Switch environment, Inspect git repos, Refresh project and Remove from workspace list." loading="lazy" decoding="async" />
   <figcaption>Right-click a project row for the localized project menu.</figcaption>
 </figure>
 
@@ -151,7 +151,7 @@ variant is a client hint, stripped before the HTTP call.
 Settings groups providers, models, MCP servers, plugins, skills, and schedules in one sidebar.
 
 <figure class="shot">
-  <img src="/demo/fcode-desktop-settings-providers-dark.webp" width="420" height="817" alt="fcode desktop Settings Providers pane listing Demo, OpenAI, Anthropic, Google Gemini and OpenRouter rows with wire protocol, Ready or Offline status, key count and Manage actions." loading="lazy" decoding="async" />
+  <img src="/demo/fcode-desktop-settings-providers-dark.webp" width="423" height="1024" alt="fcode desktop Settings Providers pane listing Demo, OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama (Local), Mock Provider, Vultr, Google Vertex AI and Amazon Bedrock rows with wire protocol, Ready or Offline status, key count and Manage actions." loading="lazy" decoding="async" />
   <figcaption>Settings, Providers: each saved provider shows its protocol, readiness, keys, and a Manage action.</figcaption>
 </figure>
 

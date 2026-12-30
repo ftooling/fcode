@@ -31,7 +31,7 @@ exists (or the server is loopback). The CLI walks the same catalog with
 `fcode providers search <query>` and `fcode providers connect <id>`.
 
 <figure class="shot">
-  <img src="/demo/fcode-desktop-provider-wizard-dark.webp" width="440" height="680" alt="fcode desktop provider wizard titled Connect a provider, with a local servers group of five entries and a popular catalog group of twelve providers including Ollama, Anthropic, OpenAI, Google Gemini and OpenRouter." loading="lazy" decoding="async" />
+  <img src="/demo/fcode-desktop-provider-wizard-dark.webp" width="846" height="912" alt="fcode desktop provider wizard titled Connect a provider, with a local servers group of five entries and a popular catalog group of twelve providers including Ollama, Anthropic, OpenAI, Google Gemini, OpenRouter and Amazon Bedrock, which is marked Unavailable with a note explaining its wire dialect is not implemented in native Rust." loading="lazy" decoding="async" />
   <figcaption>The Desktop provider wizard, the same /connect catalog from the TUI, split into local servers and popular providers.</figcaption>
 </figure>
 

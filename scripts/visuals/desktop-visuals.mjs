@@ -36,9 +36,9 @@ const EXPECTED = {
   "fcode-desktop-notes-panel-dark.webp": [686, 510],
   "fcode-desktop-verticals-status-dark.webp": [686, 350],
   "fcode-desktop-layout-dark.webp": [2360, 1520],
-  "fcode-desktop-settings-providers-dark.webp": [840, 1634],
-  "fcode-desktop-provider-wizard-dark.webp": [880, 1360],
-  "fcode-desktop-context-menu-dark.webp": [800, 720],
+  "fcode-desktop-settings-providers-dark.webp": [846, 2048],
+  "fcode-desktop-provider-wizard-dark.webp": [1692, 1824],
+  "fcode-desktop-context-menu-dark.webp": [480, 664],
   "fcode-desktop-approval-dark.webp": [860, 516],
   "fcode-desktop-terminal-dark.webp": [760, 500],
 };
@@ -361,8 +361,8 @@ try {
   await layoutPage.evaluate(() => document.querySelector("#fcode-shot-markers")?.remove());
   await layoutPage.close();
 
-  // Settings hub Providers pane, cropped to the provider list column.
-  const settingsPage = await stagePage(browser, { width: 900, height: 930 });
+  // Settings hub Providers pane, cropped to the full provider list column.
+  const settingsPage = await stagePage(browser, { width: 900, height: 1200 });
   await settingsPage.goto(cleanUrl, { waitUntil: "networkidle" });
   await settingsPage.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
   await settingsPage.click("#side-tabs [data-tab='settings']");
@@ -370,17 +370,22 @@ try {
   await settingsPage.locator("[data-shell-view='settings'] .provider-list").waitFor({ state: "visible", timeout: 10_000 });
   await settingsPage.waitForTimeout(400);
   await assertCleanPage(settingsPage, "settings providers");
+  const settingsPane = settingsPage.locator("[data-shell-view='settings'] .settings-hub-pane");
+  const paneOverflow = await settingsPane.evaluate((pane) => pane.scrollWidth - pane.clientWidth);
+  if (paneOverflow > 1) throw new Error(`settings providers pane overflows horizontally by ${paneOverflow}px`);
+  const settingsClip = padClip(await boxClip(settingsPage, "[data-shell-view='settings'] .settings-hub-pane"), 16);
   results.push(
     await writeWebp(
-      await settingsPage.screenshot({ type: "png", clip: { x: 448, y: 88, width: 420, height: 817 } }),
+      await settingsPage.screenshot({ type: "png", clip: settingsClip }),
       "fcode-desktop-settings-providers-dark.webp",
       80,
     ),
   );
   await settingsPage.close();
 
-  // Two-step provider wizard catalog, as opened from Settings.
-  const wizardPage = await stagePage(browser, { width: 900, height: 900 });
+  // Two-step provider wizard catalog, as opened from Settings. The taller
+  // viewport keeps the whole modal visible, and the clip includes every edge.
+  const wizardPage = await stagePage(browser, { width: 900, height: 1100 });
   await wizardPage.goto(cleanUrl, { waitUntil: "networkidle" });
   await wizardPage.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
   await wizardPage.click("#side-tabs [data-tab='settings']");
@@ -389,33 +394,45 @@ try {
   await wizardPage.locator("#modal-card .provider-wizard").waitFor({ state: "visible", timeout: 10_000 });
   await wizardPage.waitForTimeout(400);
   await assertCleanPage(wizardPage, "provider wizard");
+  const wizardOverflow = await wizardPage.locator("#modal-card").evaluate((modal) => modal.scrollHeight - modal.clientHeight);
+  if (wizardOverflow > 1) throw new Error(`provider wizard modal scrolls vertically by ${wizardOverflow}px`);
+  const wizardClip = await boxClip(wizardPage, "#modal-card");
   results.push(
     await writeWebp(
-      await wizardPage.screenshot({ type: "png", clip: { x: 40, y: 68, width: 440, height: 680 } }),
+      await wizardPage.screenshot({ type: "png", clip: wizardClip }),
       "fcode-desktop-provider-wizard-dark.webp",
       80,
     ),
   );
   await wizardPage.close();
 
-  // Project context menu on the clean sidebar, cropped with its project row.
+  // Project context menu on the clean sidebar. Open it near the start of the
+  // project row so the menu stays inside the sidebar, then crop to the sidebar
+  // with a narrow strip of empty workspace background. No chat text is cut.
   const menuPage = await stagePage(browser, { width: 1120, height: 720 });
   await menuPage.goto(cleanUrl, { waitUntil: "networkidle" });
   await menuPage.locator(".message.assistant").last().waitFor({ state: "visible", timeout: 15_000 });
   const projectRow = menuPage.locator("#project-tree [data-tree-project]").first();
   const projectBox = await projectRow.boundingBox();
   if (!projectBox) throw new Error("missing project row");
-  await menuPage.mouse.click(projectBox.x + projectBox.width - 10, projectBox.y + 10, { button: "right" });
+  await menuPage.mouse.click(projectBox.x + 2, projectBox.y + 10, { button: "right" });
   await menuPage.locator("#fcode-context-menu").waitFor({ state: "visible", timeout: 5000 });
   await menuPage.waitForTimeout(300);
   const menuBox = await menuPage.locator("#fcode-context-menu").boundingBox();
-  if (!menuBox || menuBox.x + menuBox.width > 400 || menuBox.y + menuBox.height > 720) {
+  const menuClip = { x: 0, y: 384, width: 240, height: 332 };
+  if (
+    !menuBox
+    || menuBox.x < menuClip.x
+    || menuBox.y < menuClip.y
+    || menuBox.x + menuBox.width > menuClip.x + menuClip.width - 8
+    || menuBox.y + menuBox.height > menuClip.y + menuClip.height - 8
+  ) {
     throw new Error("context menu falls outside its crop");
   }
   await assertCleanPage(menuPage, "context menu");
   results.push(
     await writeWebp(
-      await menuPage.screenshot({ type: "png", clip: { x: 0, y: 360, width: 400, height: 360 } }),
+      await menuPage.screenshot({ type: "png", clip: menuClip }),
       "fcode-desktop-context-menu-dark.webp",
       82,
     ),

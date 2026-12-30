@@ -32,7 +32,7 @@ AppShell kalıcıdır. Yerleşim, açık sekmeler, kenar çubuğu durumu, denet�
 - Proje satırları üzerine gelme veya klavye odağında `+` (o projede yeni oturum) ve `⋯` simgelerini gösterir. Sağ tıklamak yerelleştirilmiş proje menüsünü açar: Yeni oturum, Klasörü dosya yöneticisinde aç, Terminali burada aç, Proje yolunu kopyala, Ortamı değiştir, Git depolarını incele, Projeyi yenile ve Çalışma alanı listesinden kaldır (yıkıcı değil, diskteki dosyaları asla silmez).
 
 <figure class="shot">
-  <img src="/demo/fcode-desktop-context-menu-dark.webp" width="400" height="360" alt="fcode masaüstü proje satırı ve sağ tık menüsü açık: New session, Open folder in file manager, Open terminal here, Copy project path, Switch environment, Inspect git repos, Refresh project ve Remove from workspace list." loading="lazy" decoding="async" />
+  <img src="/demo/fcode-desktop-context-menu-dark.webp" width="240" height="332" alt="fcode masaüstü kenar çubuğu: acme-api proje satırı ve sağ tık menüsü açık; New session, Open folder in file manager, Open terminal here, Copy project path, Switch environment, Inspect git repos, Refresh project ve Remove from workspace list." loading="lazy" decoding="async" />
   <figcaption>Yerelleştirilmiş proje menüsü için proje satırına sağ tıkla.</figcaption>
 </figure>
 
@@ -120,7 +120,7 @@ Efor etiketi oturum rotasında `#variant` son eki olarak saklanır (`openai/gpt-
 Ayarlar; sağlayıcıları, modelleri, MCP sunucularını, eklentileri, becerileri ve zamanlamaları tek kenar çubuğunda toplar.
 
 <figure class="shot">
-  <img src="/demo/fcode-desktop-settings-providers-dark.webp" width="420" height="817" alt="fcode masaüstü Settings Providers paneli: Demo, OpenAI, Anthropic, Google Gemini ve OpenRouter satırları wire protokolü, Ready veya Offline durumu, anahtar sayısı ve Manage eylemleriyle listeleniyor." loading="lazy" decoding="async" />
+  <img src="/demo/fcode-desktop-settings-providers-dark.webp" width="423" height="1024" alt="fcode masaüstü Settings Providers paneli: Demo, OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama (Local), Mock Provider, Vultr, Google Vertex AI ve Amazon Bedrock satırları wire protokolü, Ready veya Offline durumu, anahtar sayısı ve Manage eylemleriyle listeleniyor." loading="lazy" decoding="async" />
   <figcaption>Ayarlar, Sağlayıcılar: her kayıtlı sağlayıcı protokolünü, hazır durumunu, anahtar sayısını ve Yönet eylemini gösterir.</figcaption>
 </figure>
 

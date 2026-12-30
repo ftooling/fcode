@@ -324,9 +324,9 @@ desktop_webps = [
     ("fcode-desktop-notes-panel-dark", 686, 510),
     ("fcode-desktop-verticals-status-dark", 686, 350),
     ("fcode-desktop-layout-dark", 2360, 1520),
-    ("fcode-desktop-settings-providers-dark", 840, 1634),
-    ("fcode-desktop-provider-wizard-dark", 880, 1360),
-    ("fcode-desktop-context-menu-dark", 800, 720),
+    ("fcode-desktop-settings-providers-dark", 846, 2048),
+    ("fcode-desktop-provider-wizard-dark", 1692, 1824),
+    ("fcode-desktop-context-menu-dark", 480, 664),
     ("fcode-desktop-approval-dark", 860, 516),
     ("fcode-desktop-terminal-dark", 760, 500),
 ]
