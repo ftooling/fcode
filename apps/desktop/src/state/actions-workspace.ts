@@ -255,17 +255,23 @@ interface EnvironmentIntent {
   serial: number;
   id: string;
   isCancelled: () => boolean;
+  /** True once this intent applied its selection to UI/state. */
+  committed: boolean;
 }
 
 const MAX_ENVIRONMENT_INTENTS = 32;
 const environmentIntents: EnvironmentIntent[] = [];
 let environmentIntentSerial = 0;
 
-/** Return the newest environment intent whose selection was not cancelled. */
+/**
+ * Return the newest environment intent whose selection was not cancelled
+ * before commit. A committed intent stays authoritative after a later epoch
+ * change invalidates its predicate.
+ */
 function latestActiveEnvironmentIntent(): EnvironmentIntent | null {
   for (let index = environmentIntents.length - 1; index >= 0; index -= 1) {
     const candidate = environmentIntents[index];
-    if (candidate && !candidate.isCancelled()) return candidate;
+    if (candidate && (candidate.committed || !candidate.isCancelled())) return candidate;
   }
   return null;
 }
@@ -312,6 +318,7 @@ async function syncActiveEnvironmentId(
     serial: ++environmentIntentSerial,
     id: targetId,
     isCancelled: () => cancelled(),
+    committed: false,
   };
   environmentIntents.push(intent);
   if (environmentIntents.length > MAX_ENVIRONMENT_INTENTS) {
@@ -327,6 +334,7 @@ async function syncActiveEnvironmentId(
     if (env && !state.discoveredEnvironments.some((item) => item.id === env.id)) {
       state.discoveredEnvironments = [...state.discoveredEnvironments, env];
     }
+    intent.committed = true;
     hooks.renderChat();
     hooks.renderSidePanel();
   };

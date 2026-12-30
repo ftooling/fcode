@@ -316,6 +316,7 @@ const sessionActions = loadTsModule("src/state/actions-session.ts", {
   },
   "../components/chat": { parseDiff: () => [] },
   "../i18n": { t },
+  "../lib/composer-history": { pushPromptHistory: () => {} },
   "../lib/selection-queue": { selectionQueue: createSelectionQueue() },
   "../lib/format": {
     formatId: (value) => String(value),

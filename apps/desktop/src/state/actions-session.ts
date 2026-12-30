@@ -8,6 +8,7 @@ import { apiDelete, apiGet, apiPost, describeError, openSseStream } from "../api
 import type { ApprovalDecision } from "../components/approval";
 import { parseDiff } from "../components/chat";
 import { t } from "../i18n";
+import { pushPromptHistory } from "../lib/composer-history";
 import { formatId, humanStatus, modelWithEffort, statusClass, workspaceName, type Json } from "../lib/format";
 import { parseMentionPaths } from "../lib/mentions";
 import {
@@ -665,17 +666,26 @@ export async function syncSelectedRepoToDaemon(sessionId = state.session): Promi
   }
 }
 
-export async function createSession(): Promise<string | null> {
+export async function createSession(
+  workspace?: PromptWorkspaceContext,
+): Promise<string | null> {
   return await selectionQueue.runUser(queueOptions("session"), (context) =>
-    createSessionTask(context),
+    createSessionTask(context, workspace),
   );
 }
 
-async function createSessionTask(context: SelectionContext): Promise<string | null> {
+async function createSessionTask(
+  context: SelectionContext,
+  workspace?: PromptWorkspaceContext,
+): Promise<string | null> {
   if (context.cancelled()) return null;
   const selectionBeforeCreate = state.selectionEpoch;
+  // Create the session in the workspace captured when the prompt was submitted
+  // so it matches the same snapshot used for mention resolution.
+  const cwd = workspace?.cwd ?? state.cwd;
+  const environmentId = workspace?.envId ?? state.activeEnvironmentId;
   const created = await apiPost<Json>("/api/v1/sessions", {
-    cwd: state.cwd,
+    cwd,
     // `null` lets the daemon derive one clean human title from the first
     // prompt; the old `desktop · <workspace>` label only produced duplicate,
     // mechanical titles in the session list and window chrome.
@@ -683,7 +693,7 @@ async function createSessionTask(context: SelectionContext): Promise<string | nu
     prompt: null,
     model: modelWithEffort(state.model, state.reasoning),
     permission: state.permissionMode,
-    environment_id: state.activeEnvironmentId,
+    environment_id: environmentId,
     surface: "desktop",
     ...sessionCreateOptions(state),
   });
@@ -732,11 +742,13 @@ async function createSessionTask(context: SelectionContext): Promise<string | nu
   return sessionId;
 }
 
-export async function ensureSession(): Promise<string | null> {
+export async function ensureSession(
+  workspace?: PromptWorkspaceContext,
+): Promise<string | null> {
   if (state.session) return state.session;
   if (!createInFlight) {
     state.creating = true;
-    createInFlight = createSession()
+    createInFlight = createSession(workspace)
       .catch((error) => {
         hooks.toast(`session failed: ${String(error)}`);
         return null;
@@ -908,18 +920,48 @@ function capturePromptWorkspaceContext(): PromptWorkspaceContext {
   };
 }
 
-/** Put a cancelled prompt back into the composer so the user keeps their text. */
-function restorePromptDraft(text: string, attachments: Attachment[] = []): void {
+function sameAttachments(left: Attachment[], right: Attachment[]): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((item, index) => {
+    const other = right[index];
+    return (
+      Boolean(other) &&
+      item.kind === other.kind &&
+      item.name === other.name &&
+      (item.path ?? "") === (other.path ?? "") &&
+      (item.dataBase64 ?? "") === (other.dataBase64 ?? "")
+    );
+  });
+}
+
+/**
+ * Put a cancelled prompt back into the composer so the user keeps their text.
+ * If the user already typed a newer draft or changed attachments while the
+ * call was pending, keep that newer draft and preserve the failed prompt in
+ * composer history instead of overwriting the composer.
+ */
+function restorePromptDraft(
+  text: string,
+  attachments: Attachment[] = [],
+): "restored" | "kept" {
+  const prompt = el<HTMLTextAreaElement>("#prompt");
+  const currentText = prompt?.value ?? "";
+  const attachmentsChanged = !sameAttachments(state.attachments, attachments);
+  if (currentText.trim().length > 0 || attachmentsChanged) {
+    pushPromptHistory(text);
+    hooks.renderChat();
+    return "kept";
+  }
   if (attachments.length > 0 && state.attachments.length === 0) {
     state.attachments = attachments.map((attachment) => ({ ...attachment }));
   }
-  const prompt = el<HTMLTextAreaElement>("#prompt");
   if (prompt) {
     prompt.value = text;
     prompt.focus();
     prompt.dispatchEvent(new Event("input", { bubbles: true }));
   }
   hooks.renderChat();
+  return "restored";
 }
 
 export async function sendPrompt(text: string): Promise<void> {
@@ -946,15 +988,16 @@ export async function sendPrompt(text: string): Promise<void> {
   const createdForPrompt = !targetSession;
   if (!targetSession) {
     try {
-      targetSession = await ensureSession();
+      targetSession = await ensureSession(workspaceContext);
     } catch (error) {
       hooks.toast(`session failed: ${String(error)}`);
-      restorePromptDraft(text, draftAttachments);
+      const recovery = restorePromptDraft(text, draftAttachments);
+      if (recovery === "kept") hooks.toast(t("composer.promptKept"));
       return;
     }
     if (!targetSession) {
-      restorePromptDraft(text, draftAttachments);
-      hooks.toast(t("composer.promptRestored"));
+      const recovery = restorePromptDraft(text, draftAttachments);
+      hooks.toast(t(recovery === "kept" ? "composer.promptKept" : "composer.promptRestored"));
       return;
     }
   }

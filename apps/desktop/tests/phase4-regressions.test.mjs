@@ -128,6 +128,8 @@ function createActionsModule() {
   };
   const toasts = [];
   const calls = [];
+  const history = [];
+  const selectionQueue = createSelectionQueue();
   globalThis.localStorage = createStorage();
   const hooks = {
     renderChat: () => {},
@@ -159,6 +161,9 @@ function createActionsModule() {
     },
     "../components/chat": { parseDiff: () => [] },
     "../i18n": { t: (key) => key },
+    "../lib/composer-history": {
+      pushPromptHistory: (text) => history.push(text),
+    },
     "../lib/format": {
       formatId: (value) => String(value),
       humanStatus: (value) => String(value),
@@ -169,7 +174,7 @@ function createActionsModule() {
     "../lib/mentions": {
       parseMentionPaths: (text, files) => parseMentionPathsImpl(text, files),
     },
-    "../lib/selection-queue": { selectionQueue: createSelectionQueue() },
+    "../lib/selection-queue": { selectionQueue },
     "../lib/session-transcript": { buildTranscriptMarkdown: () => "" },
     "./actions-vertical": {
       activateVertical: async () => false,
@@ -231,6 +236,8 @@ function createActionsModule() {
     state,
     toasts,
     calls,
+    history,
+    selectionQueue,
     prompt: promptEl,
     setApiGet: (fn) => {
       apiGetImpl = fn;
@@ -240,6 +247,247 @@ function createActionsModule() {
     },
     setParseMentionPaths: (fn) => {
       parseMentionPathsImpl = fn;
+    },
+  };
+}
+
+function createIntegratedActionsHarness() {
+  const promptEl = {
+    value: "",
+    focused: false,
+    placeholder: "",
+    textContent: "",
+    hidden: false,
+    focus() {
+      this.focused = true;
+    },
+    dispatchEvent() {
+      return true;
+    },
+  };
+  const makeEl = () => ({
+    textContent: "",
+    placeholder: "",
+    hidden: false,
+    focus() {},
+    dispatchEvent() {
+      return true;
+    },
+  });
+  const state = {
+    session: null,
+    sessionSummary: null,
+    sessionStatus: "idle",
+    selectionEpoch: 0,
+    pending: false,
+    creating: false,
+    attachments: [],
+    messages: [],
+    events: [],
+    lastSeq: 0,
+    title: "test",
+    branch: "main",
+    cwd: "/workspace/A",
+    activeEnvironmentId: "local",
+    discoveredEnvironments: [],
+    workspaceFiles: [],
+    discoveredRepos: [],
+    selectedRepoPath: null,
+    loadingMemory: false,
+    queuedPrompts: [],
+    queuedPrompt: null,
+    model: "mock/model",
+    reasoning: "high",
+    turnMaxSteps: null,
+    turnMaxTokens: null,
+    turnModel: "",
+    sessionRuntimeMode: "",
+    sessionSystemPromptAppend: "",
+    sessionMaxSteps: null,
+    sessionMaxTokens: null,
+    sessionTrustMcp: false,
+    sessionMcpServers: [],
+    diff: [],
+    diffCall: null,
+    diffPath: null,
+    approval: null,
+    approvalInspect: false,
+    swarm: null,
+    swarmRuns: [],
+    sessionMcp: null,
+    sessionSpend: null,
+    activeVertical: null,
+    verticalPanelData: {},
+    sessionNotes: [],
+    inspector: "swarm",
+    sideTab: "sessions",
+    pendingUserImages: [],
+  };
+  const toasts = [];
+  const calls = [];
+  const getPaths = [];
+  const history = [];
+  const selectionQueue = createSelectionQueue();
+  globalThis.localStorage = createStorage();
+  const hooks = {
+    renderChat: () => {},
+    renderInspector: () => {},
+    renderSidePanel: () => {},
+    renderWorkspaceTabs: () => {},
+    toast: (message) => toasts.push(message),
+    showShellView: () => {},
+    setInspector: () => {},
+  };
+  let apiGetImpl = async (path) => {
+    if (path.includes("/events")) return { events: [] };
+    return {};
+  };
+  let apiPostImpl = async () => ({});
+  let selectWorkspaceImpl = async (path) => ({ cwd: path, branch: "main" });
+  let parseWorkspaceEnvironmentImpl = (raw) => ({
+    kind: "local",
+    isRemote: false,
+    envId: "local",
+    name: "",
+    posixPath: "",
+    rawPath: String(raw),
+  });
+  const stubs = {
+    "@tauri-apps/plugin-dialog": { open: async () => null },
+    "../api/client": {
+      apiGet: async (path) => {
+        getPaths.push(path);
+        return apiGetImpl(path);
+      },
+      apiPost: async (path, body) => {
+        calls.push({ path, body });
+        return apiPostImpl(path, body);
+      },
+      apiDelete: async () => ({}),
+      describeError: (error) => ({
+        message: String(error?.message ?? error),
+        details: JSON.stringify(error ?? {}),
+        code: String(error?.code ?? ""),
+      }),
+      isTauri: () => false,
+      selectWorkspace: (path) => selectWorkspaceImpl(path),
+      openSseStream: () => () => {},
+    },
+    "../components/chat": { parseDiff: () => [] },
+    "../components/importer-modal": { openImporterModal: () => {} },
+    "../components/session-info": {
+      copyResumeCommand: () => {},
+      copySessionDetails: () => {},
+      copySessionId: () => {},
+      copySessionTranscript: () => {},
+      openSessionInfo: () => {},
+    },
+    "../i18n": { t: (key) => key },
+    "../lib/composer-history": {
+      pushPromptHistory: (text) => history.push(text),
+    },
+    "../lib/format": {
+      displayWorkspacePath: (value) => String(value),
+      formatId: (value) => String(value),
+      humanStatus: (value) => String(value),
+      modelWithEffort: (model) => model,
+      statusClass: () => "",
+      workspaceName: (path) => String(path).split("/").filter(Boolean).pop() ?? "",
+    },
+    "../lib/mentions": {
+      parseMentionPaths: (text, files) =>
+        text.includes("@README.md") && files.includes("README.md") ? ["README.md"] : [],
+    },
+    "../lib/selection-queue": { selectionQueue },
+    "../lib/session-transcript": { buildTranscriptMarkdown: () => "" },
+    "../ui/remote-browser": { openRemoteBrowserModal: () => {} },
+    "./actions-vertical": {
+      activateVertical: async () => false,
+      addSessionNote: async () => false,
+      applyVerticalAccent: () => {},
+      loadSessionNotes: async () => {},
+      loadSessionVertical: async () => {},
+      loadVerticalPanels: async () => {},
+      loadVerticals: async () => {},
+    },
+    "./store": {
+      state,
+      dismissWorkspace: () => {},
+      rememberWorkspace: () => {},
+      clearStreamingDeltas: () => {},
+      finalizeStreamTurn: () => {},
+      provisionalStreamingTurn: () => null,
+      streamingBufferTurn: () => null,
+      flushStreamingDeltas: () => {},
+      queueAssistantDelta: () => {},
+      dequeuePrompt: () => {
+        const next = state.queuedPrompts.shift() ?? null;
+        state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+        return next;
+      },
+      enqueuePrompt: (text, kind = "follow-up", sessionId) => {
+        const clean = String(text).trim();
+        if (!clean) return;
+        const origin = `${sessionId ?? ""}`.trim();
+        const entry = { id: `q-${state.queuedPrompts.length}`, text: clean, kind };
+        if (origin) entry.sessionId = origin;
+        if (kind === "steer") state.queuedPrompts.unshift(entry);
+        else state.queuedPrompts.push(entry);
+        state.queuedPrompt = state.queuedPrompts[0]?.text ?? null;
+      },
+      removeQueuedPrompt: (id) => {
+        state.queuedPrompts = state.queuedPrompts.filter((item) => item.id !== id);
+      },
+      setBaseModel: (model) => {
+        state.model = model;
+      },
+    },
+    "./actions-context": {
+      el: (selector) => (selector === "#prompt" ? promptEl : makeEl()),
+      hooks,
+      pushSystemNote: () => {},
+      syncWindowTitle: () => {},
+    },
+    "./actions-settings": {
+      handleSettingsSlash: async () => false,
+      patchSettings: async () => {},
+      refreshCatalog: async () => {},
+    },
+    "./environments": {
+      parseWorkspaceEnvironment: (raw) => parseWorkspaceEnvironmentImpl(raw),
+      remoteWorkspacePath: (_id, _name, path) => path,
+      wslUncPath: (_name, path) => String(path),
+    },
+  };
+  const sessionStubs = {
+    ...stubs,
+    "./actions-workspace": { handleWorkspaceSlash: async () => false },
+  };
+  const sessionActions = loadTsModule("src/state/actions-session.ts", sessionStubs);
+  const workspaceActions = loadTsModule("src/state/actions-workspace.ts", {
+    ...stubs,
+    "./actions-session": sessionActions,
+  });
+  return {
+    state,
+    toasts,
+    calls,
+    getPaths,
+    history,
+    prompt: promptEl,
+    sessionActions,
+    workspaceActions,
+    setApiGet: (fn) => {
+      apiGetImpl = fn;
+    },
+    setApiPost: (fn) => {
+      apiPostImpl = fn;
+    },
+    setSelectWorkspace: (fn) => {
+      selectWorkspaceImpl = fn;
+    },
+    setParseWorkspaceEnvironment: (fn) => {
+      parseWorkspaceEnvironmentImpl = fn;
     },
   };
 }
@@ -532,6 +780,44 @@ test("cancelled session creation restores the submitted prompt to the composer",
   await tick();
 });
 
+test("newer composer draft survives cancelled session creation and keeps failed prompt in history", async () => {
+  const harness = createActionsModule();
+  harness.state.session = null;
+  harness.state.selectionEpoch = 1;
+  harness.state.attachments = [
+    { name: "diagram.png", kind: "image", dataBase64: "AAAA", mimeType: "image/png" },
+  ];
+  let releaseCreate;
+  harness.setApiPost(async (path) => {
+    if (path === "/api/v1/sessions") {
+      return new Promise((resolve) => {
+        releaseCreate = () => resolve({ session: { id: "session-cancelled" } });
+      });
+    }
+    return {};
+  });
+  const pending = harness.actions.sendPrompt("earlier failed prompt");
+  for (let attempt = 0; attempt < 20 && !releaseCreate; attempt += 1) await tick();
+  assert.ok(releaseCreate, "session creation should be in flight");
+  harness.prompt.value = "newer draft while waiting";
+  harness.state.attachments = [
+    { name: "fresh.txt", kind: "file", path: "/tmp/fresh.txt" },
+  ];
+  harness.actions.newDraft();
+  await pending;
+  assert.equal(harness.prompt.value, "newer draft while waiting");
+  assert.deepEqual(
+    harness.state.attachments.map((item) => item.name),
+    ["fresh.txt"],
+  );
+  assert.deepEqual(harness.history, ["earlier failed prompt"]);
+  assert.ok(harness.toasts.includes("composer.promptKept"));
+  assert.equal(harness.toasts.includes("composer.promptRestored"), false);
+  assert.equal(harness.calls.filter((call) => call.path.endsWith("/prompt")).length, 0);
+  releaseCreate();
+  await tick();
+});
+
 test("first prompt resolves mentions against its originating workspace after a switch", async () => {
   const harness = createActionsModule();
   harness.state.session = null;
@@ -586,6 +872,96 @@ test("first prompt resolves mentions against its originating workspace after a s
   const fileGets = getPaths.filter((path) => path.startsWith("/api/v1/files"));
   assert.ok(fileGets.length >= 2);
   for (const path of fileGets) {
+    assert.ok(path.includes(`cwd=${encodeURIComponent("/workspace/A")}`), path);
+    assert.ok(path.includes("environment_id=local"), path);
+  }
+});
+
+test("pending openWorkspace keeps session creation and mentions on the originating workspace", async () => {
+  const harness = createIntegratedActionsHarness();
+  harness.state.cwd = "/workspace/A";
+  harness.state.activeEnvironmentId = "local";
+  harness.state.workspaceFiles = [];
+  harness.setParseWorkspaceEnvironment((raw) => {
+    if (String(raw) === "/workspace/B") {
+      return {
+        kind: "ssh",
+        isRemote: true,
+        envId: "ssh:b",
+        name: "b",
+        posixPath: "/srv/b",
+        rawPath: "ssh:b:/srv/b",
+      };
+    }
+    return {
+      kind: "local",
+      isRemote: false,
+      envId: "local",
+      name: "",
+      posixPath: "",
+      rawPath: String(raw),
+    };
+  });
+  let releaseEnv;
+  harness.setApiPost(async (path, body) => {
+    if (path === "/api/v1/environments/active" && body?.id === "ssh:b") {
+      await new Promise((resolve) => {
+        releaseEnv = resolve;
+      });
+    }
+    if (path === "/api/v1/sessions") return { session: { id: "session-new" } };
+    if (path.endsWith("/prompt")) return { stop: "completed" };
+    return {};
+  });
+  harness.setApiGet(async (path) => {
+    if (path.startsWith("/api/v1/files?")) return { files: ["README.md"] };
+    if (path.startsWith("/api/v1/files/content?")) {
+      return {
+        content: path.includes(encodeURIComponent("/workspace/A"))
+          ? "# workspace A readme"
+          : "# workspace B readme",
+      };
+    }
+    if (path.includes("/events")) return { events: [] };
+    return {};
+  });
+
+  const openingB = harness.workspaceActions.openWorkspace("/workspace/B");
+  for (let attempt = 0; attempt < 20 && !releaseEnv; attempt += 1) await tick();
+  assert.ok(releaseEnv, "workspace B environment sync should be pending");
+  assert.equal(harness.state.cwd, "/workspace/A");
+
+  const submitting = harness.sessionActions.sendPrompt("inspect @README.md");
+  await tick();
+  assert.equal(
+    harness.calls.some((call) => call.path === "/api/v1/sessions"),
+    false,
+    "session creation should wait behind the pending workspace switch",
+  );
+  releaseEnv();
+  await Promise.all([openingB, submitting]);
+
+  const sessionCall = harness.calls.find((call) => call.path === "/api/v1/sessions");
+  assert.ok(sessionCall, "session creation should complete");
+  assert.equal(sessionCall.body.cwd, "/workspace/A");
+  assert.equal(sessionCall.body.environment_id, "local");
+  const promptCalls = harness.calls.filter((call) => call.path.endsWith("/prompt"));
+  assert.equal(promptCalls.length, 1);
+  assert.equal(promptCalls[0].path, "/api/v1/sessions/session-new/prompt");
+  assert.match(promptCalls[0].body.text, /# workspace A readme/);
+  assert.equal(promptCalls[0].body.text.includes("workspace B"), false);
+  const authorize = harness.calls.find(
+    (call) =>
+      call.path === "/api/v1/workspaces/authorize" &&
+      call.body.cwd === "/workspace/A" &&
+      call.body.environment_id === "local",
+  );
+  assert.ok(authorize, "mention resolution should authorize the captured workspace");
+  const contentPaths = harness.getPaths.filter((path) =>
+    path.startsWith("/api/v1/files/content?"),
+  );
+  assert.ok(contentPaths.length >= 1);
+  for (const path of contentPaths) {
     assert.ok(path.includes(`cwd=${encodeURIComponent("/workspace/A")}`), path);
     assert.ok(path.includes("environment_id=local"), path);
   }

@@ -763,6 +763,7 @@
   "composer.imageDuplicate": "Bu görsel zaten ekli.",
   "composer.imageUnreadable": "Bu görsel okunamadı.",
   "composer.promptRestored": "Oturum oluşturulamadı. İstem yazma alanına geri yüklendi.",
+  "composer.promptKept": "Oturum oluşturulamadı. Yeni taslak korundu; önceki istem komut geçmişinde.",
   "brand.tagline": "yerel otonom kodlama ajanı",
   "composer.cancelQueued": "Sıradaki istemi iptal et",
   "composer.editQueued": "Sıradaki istemi düzenle",

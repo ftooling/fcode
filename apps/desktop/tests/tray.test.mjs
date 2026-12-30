@@ -1672,6 +1672,80 @@ test("cancelled environment intents reconcile to the current UI selection", asyn
   assert.equal(activePosts.at(-1), "local");
 });
 
+test("committed startup environment intent stays authoritative after an epoch bump", async () => {
+  let releaseS1;
+  let localPostCount = 0;
+  let daemonActive = "local";
+  const activePosts = [];
+  const parseEnv = (raw) => {
+    if (String(raw) === "/workspace/b") {
+      return {
+        kind: "ssh",
+        isRemote: true,
+        envId: "ssh:b",
+        name: "b",
+        posixPath: "/srv/b",
+        rawPath: "ssh:b:/srv/b",
+      };
+    }
+    return {
+      kind: "local",
+      isRemote: false,
+      envId: "local",
+      name: "",
+      posixPath: "",
+      rawPath: String(raw),
+    };
+  };
+  const harness = createWorkspaceActionsHarness({
+    parseWorkspaceEnvironment: parseEnv,
+    apiPost: async (path, body) => {
+      if (path === "/api/v1/environments/active") {
+        const id = String(body?.id ?? "");
+        activePosts.push(id);
+        daemonActive = id;
+        if (id === "local") {
+          localPostCount += 1;
+          if (localPostCount === 1) {
+            await new Promise((resolve) => {
+              releaseS1 = resolve;
+            });
+          }
+        }
+      }
+      return {};
+    },
+  });
+
+  // S1: boot startup sync for local pauses at its daemon write.
+  const restoringS1 = harness.actions.syncEnvironmentForWorkspace("/workspace/local");
+  for (let attempt = 0; attempt < 20 && !releaseS1; attempt += 1) {
+    await nextWorkspaceTick();
+  }
+  assert.ok(releaseS1, "S1 should be pending on its daemon write");
+
+  // S2: user selects ssh:b and completes.
+  await harness.actions.selectEnvironment("ssh:b");
+  assert.equal(harness.state.activeEnvironmentId, "ssh:b");
+  assert.equal(daemonActive, "ssh:b");
+
+  // S3: boot startup sync for local completes and commits UI + daemon state.
+  await harness.actions.syncEnvironmentForWorkspace("/workspace/local");
+  assert.equal(harness.state.activeEnvironmentId, "local");
+  assert.equal(daemonActive, "local");
+
+  // A later New session bumps the epoch, invalidating S3's epoch predicate.
+  harness.newDraft();
+
+  // S1 resumes and reconciles; it must not revert daemon to older ssh:b.
+  releaseS1();
+  await restoringS1;
+  for (let attempt = 0; attempt < 10; attempt += 1) await nextWorkspaceTick();
+  assert.equal(harness.state.activeEnvironmentId, "local");
+  assert.equal(daemonActive, "local");
+  assert.equal(activePosts.at(-1), "local");
+});
+
 test("desktop boot retries startup restoration on reconnect and ends the block", async () => {
   const { createStartupRestoreGate, withDaemonReconnect } = loadTsModule("src/lib/startup-restore.ts");
   assert.ok(mainTs.includes("createStartupRestoreGate"));

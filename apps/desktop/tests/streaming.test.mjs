@@ -296,6 +296,7 @@ function createActionsHarness(apiPost = async () => ({})) {
       workspaceName: (path) => String(path).split("/").filter(Boolean).pop() ?? "",
     },
     "../lib/mentions": { parseMentionPaths: () => [] },
+    "../lib/composer-history": { pushPromptHistory: () => {} },
     "../lib/selection-queue": { selectionQueue: createSelectionQueue() },
     "../lib/session-transcript": { buildTranscriptMarkdown: () => "" },
     "./actions-vertical": {
