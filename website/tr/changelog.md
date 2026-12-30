@@ -66,7 +66,8 @@ sayfasında yaşar. Bu sayfa fcode v1.1.0 sürümünü yansıtır.
 - **Depo politikası kuralları ve katı ret yolları.** `.fcode/policy.toml`
   çalışma alanına göreli yazma izin listeleri ve `hard_deny` yolları ekleyebilir;
   `.env*`, `.git`, `.fcode` ve `~/Library/Keychains` için yerleşik retler
-  geçersiz kılınamaz.
+  geçersiz kılınamaz; şablon dosyalarına (`.env.example`, `.env.sample`,
+  `.env.template`) izin verilmeye devam edilir.
 - **Linux sandbox'ı ağ kapalıyken TCP'yi reddeder.** Landlock,
   `allow_network` false olduğunda TCP bağlama ve bağlanmayı reddeder; UDP ve
   diğer soket aileleri açık kalır.

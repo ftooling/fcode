@@ -61,7 +61,8 @@ fcode v1.1.0.
 - **Repository policy rules and hard deny paths.** `.fcode/policy.toml` can add
   workspace-relative write allowlists and `hard_deny` paths, while built-in
   denies for `.env*`, `.git`, `.fcode`, and `~/Library/Keychains` cannot be
-  overridden.
+  overridden; template files (`.env.example`, `.env.sample`, `.env.template`)
+  remain allowed.
 - **Linux sandbox denies TCP when network is off.** Landlock refuses TCP bind
   and connect when `allow_network` is false, while UDP and other socket families
   stay open.

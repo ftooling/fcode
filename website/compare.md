@@ -104,11 +104,12 @@ declarative JSON panels rendered as escaped text by the host; no plugin HTML,
 CSS, or JavaScript executes.
 
 Harness bridges are an optional MCP delegation contract for handing a bounded
-task to another harness. fcode validates `workspace_scope` in the bridge
-manifest, keeps the journal, and forwards the workspace scope and approvals;
-the bridge process itself is responsible for enforcing them inside its own
-runtime. The three companion bridge repositories (`agy-bridge`, `codex-bridge`,
-and `claude-bridge`) are planned and not bundled in v1.1.0; the manifest and
+task to another harness. fcode validates `workspace_scope` and capabilities in
+the bridge manifest at install time and stores a standard stdio MCP server
+entry; tool calls forward the tool name and JSON arguments, and runtime
+enforcement belongs to the bridge process. The three companion bridge
+repositories (`agy-bridge`, `codex-bridge`, and `claude-bridge`) are planned and
+not bundled in v1.1.0; the manifest and
 install path exist, and the six native MCP presets work today. See
 [Harness Bridges](./harness-bridges.md) and [Extensions](./extensions.md).
 

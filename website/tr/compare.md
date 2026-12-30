@@ -111,11 +111,12 @@ kaçışlı metin olarak çizilen bildirimsel JSON panelleri ekler; hiçbir ekle
 HTML, CSS veya JavaScript'i çalıştırılmaz.
 
 Harness köprüleri, sınırlı bir görevi başka bir düzeneğe devretmek için isteğe
-bağlı bir MCP devir sözleşmesidir. fcode köprü manifestindeki `workspace_scope`
-alanını doğrular, journal'ı tutar ve çalışma alanı kapsamı ile onayları
-iletir; kapsamı ve onay sınırını kendi çalışma zamanı içinde uygulamak köprü
-sürecinin sorumluluğundadır. Üç eşlik eden köprü deposu (`agy-bridge`,
-`codex-bridge` ve `claude-bridge`) planlanmıştır ve v1.1.0'da pakete dahil
+bağlı bir MCP devir sözleşmesidir. fcode, köprü manifestindeki `workspace_scope`
+ve yetenekleri kurulum sırasında doğrular ve standart bir stdio MCP sunucu
+girdisi saklar; araç çağrıları araç adını ve JSON bağımsız değişkenlerini
+iletir, çalışma zamanı uygulaması ise köprü sürecine aittir. Üç eşlik eden
+köprü deposu (`agy-bridge`, `codex-bridge` ve `claude-bridge`) planlanmıştır ve
+v1.1.0'da pakete dahil
 değildir; manifest ve kurulum yolu vardır ve altı yerel MCP ön ayarı bugün
 çalışır. Bkz. [Harness Köprüleri](./harness-bridges.md) ve
 [Uzantılar](./extensions.md).
