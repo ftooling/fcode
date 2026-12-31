@@ -467,7 +467,7 @@ pub fn load_skill(workspace: &Path, plugins_json: &Path, name: &str) -> Result<S
     };
     if !skill.enabled {
         return Err(format!(
-            "skill `{name}` is disabled; enable it on the desktop Skills page, in the TUI `/skills` view, or via `POST /api/v1/skills/{name}/toggle`"
+            "skill `{name}` is disabled; enable it on the desktop Skills page or via `POST /api/v1/skills/{name}/toggle`"
         ));
     }
     if skill.builtin {
