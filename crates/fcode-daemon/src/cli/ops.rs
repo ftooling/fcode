@@ -409,15 +409,39 @@ impl StaleFileState {
             #[cfg(unix)]
             Self::Socket { .. } => {
                 use std::os::unix::fs::FileTypeExt;
-                use std::os::unix::net::UnixStream;
-                metadata.file_type().is_socket()
-                    && matches!(
-                        UnixStream::connect(path),
-                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
-                    )
+                metadata.file_type().is_socket() && socket_has_no_listener(path)
             }
         }
     }
+}
+
+/// Probe a Unix socket without blocking on a full accept backlog: only a
+/// non-blocking `connect` that returns `ECONNREFUSED` proves no listener is
+/// bound. `EAGAIN`/`EINPROGRESS` and every other error leave the socket alone.
+#[cfg(unix)]
+fn socket_has_no_listener(path: &Path) -> bool {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+
+    let Ok(fd) = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None) else {
+        return false;
+    };
+    if rustix::io::ioctl_fionbio(&fd, true).is_err() {
+        return false;
+    }
+    let Ok(address) = SocketAddrUnix::new(path) else {
+        return false;
+    };
+    matches!(
+        rustix::net::connect(&fd, &address),
+        Err(errno) if errno == rustix::io::Errno::CONNREFUSED
+    )
+}
+
+/// Result of applying one planned repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepairOutcome {
+    Applied,
+    Skipped,
 }
 
 /// One safe, deterministic repair proposed by `fcode doctor --fix`.
@@ -477,7 +501,7 @@ impl DoctorRepair {
         }
     }
 
-    fn apply(&self, redact: bool) -> Result<(), String> {
+    fn apply(&self, redact: bool) -> Result<RepairOutcome, String> {
         match self {
             Self::CreateDir(path) => {
                 let mut builder = std::fs::DirBuilder::new();
@@ -501,7 +525,7 @@ impl DoctorRepair {
                             )
                         })?;
                 }
-                Ok(())
+                Ok(RepairOutcome::Applied)
             }
             #[cfg(unix)]
             Self::SetDirMode0700(path) => {
@@ -513,15 +537,18 @@ impl DoctorRepair {
                             doctor_path_text(path, redact)
                         )
                     },
-                )
+                )?;
+                Ok(RepairOutcome::Applied)
             }
             Self::RemoveStaleFile { path, state, .. } => {
                 if !state.still_stale_at(path) {
-                    return Ok(());
+                    return Ok(RepairOutcome::Skipped);
                 }
                 match std::fs::remove_file(path) {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Ok(()) => Ok(RepairOutcome::Applied),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(RepairOutcome::Skipped)
+                    }
                     Err(error) => Err(format!(
                         "cannot remove {}: {error}",
                         doctor_path_text(path, redact)
@@ -569,7 +596,6 @@ fn plan_private_dir(path: &Path, repairs: &mut Vec<DoctorRepair>) {
 #[cfg(unix)]
 fn plan_stale_socket(path: &Path, repairs: &mut Vec<DoctorRepair>) {
     use std::os::unix::fs::FileTypeExt;
-    use std::os::unix::net::UnixStream;
 
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return;
@@ -577,18 +603,14 @@ fn plan_stale_socket(path: &Path, repairs: &mut Vec<DoctorRepair>) {
     if !metadata.file_type().is_socket() {
         return;
     }
-    match UnixStream::connect(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-            repairs.push(DoctorRepair::RemoveStaleFile {
-                path: path.to_path_buf(),
-                reason: "socket has no listener".to_string(),
-                state: StaleFileState::Socket {
-                    metadata: StaleFileMetadata::from_metadata(&metadata),
-                },
-            });
-        }
-        Err(_) => {}
+    if socket_has_no_listener(path) {
+        repairs.push(DoctorRepair::RemoveStaleFile {
+            path: path.to_path_buf(),
+            reason: "socket has no listener".to_string(),
+            state: StaleFileState::Socket {
+                metadata: StaleFileMetadata::from_metadata(&metadata),
+            },
+        });
     }
 }
 
@@ -752,6 +774,7 @@ fn execute_doctor_fix(
                 "nothing_to_fix": true,
                 "repairs": [],
                 "applied": [],
+                "skipped": [],
                 "failed": [],
                 "notes": &plan.notes,
             });
@@ -801,10 +824,12 @@ fn execute_doctor_fix(
     confirm_doctor_fix(options, input, if options.json { prompt_out } else { out })?;
 
     let mut applied: Vec<&DoctorRepair> = Vec::new();
+    let mut skipped: Vec<&DoctorRepair> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for repair in &plan.repairs {
         match repair.apply(options.redact) {
-            Ok(()) => applied.push(repair),
+            Ok(RepairOutcome::Applied) => applied.push(repair),
+            Ok(RepairOutcome::Skipped) => skipped.push(repair),
             Err(error) => {
                 let error = if options.redact {
                     redact_text_with_home(&error, fcode_protocol::paths::home_dir_env().as_deref())
@@ -823,6 +848,7 @@ fn execute_doctor_fix(
             "nothing_to_fix": false,
             "repairs": plan.repairs.iter().map(|repair| repair.json(options.redact)).collect::<Vec<_>>(),
             "applied": applied.iter().map(|repair| repair.json(options.redact)).collect::<Vec<_>>(),
+            "skipped": skipped.iter().map(|repair| repair.json(options.redact)).collect::<Vec<_>>(),
             "failed": &failed,
             "notes": &plan.notes,
         });
@@ -833,12 +859,26 @@ fn execute_doctor_fix(
         )
         .map_err(|error| error.to_string())?;
     } else {
+        for repair in &skipped {
+            writeln!(out, "  = skipped {}", describe(repair).trim_start())
+                .map_err(|error| error.to_string())?;
+        }
         for failure in &failed {
             writeln!(out, "  x {failure}").map_err(|error| error.to_string())?;
         }
         if failed.is_empty() {
-            writeln!(out, "doctor: fixed {} item(s)", applied.len())
+            if skipped.is_empty() {
+                writeln!(out, "doctor: fixed {} item(s)", applied.len())
+                    .map_err(|error| error.to_string())?;
+            } else {
+                writeln!(
+                    out,
+                    "doctor: fixed {} item(s), skipped {} item(s)",
+                    applied.len(),
+                    skipped.len()
+                )
                 .map_err(|error| error.to_string())?;
+            }
         }
     }
     if failed.is_empty() {
@@ -1407,15 +1447,37 @@ mod tests {
         let options = DoctorFixOptions {
             redact: false,
             yes: true,
-            json: false,
+            json: true,
             interactive: false,
         };
-        let (result, _, _) = doctor_test_run_fix(&plan, options, "");
+        let (result, stdout, _) = doctor_test_run_fix(&plan, options, "");
         result.expect("replacement daemon state must not fail the run");
         assert_eq!(
             std::fs::read_to_string(&pid_path).expect("replacement pid survives"),
             "555555"
         );
+        let payload: Value = serde_json::from_str(&stdout).expect("json payload");
+        assert_eq!(payload["ok"], json!(true));
+        assert_eq!(payload["changed"], json!(false));
+        assert!(payload["applied"].as_array().is_some_and(Vec::is_empty));
+        let skipped = payload["skipped"].as_array().expect("skipped array");
+        assert_eq!(skipped.len(), 1, "{payload}");
+        assert_eq!(
+            skipped[0]["path"],
+            json!(doctor_path_text(&pid_path, false))
+        );
+
+        let (result, stdout, _) = doctor_test_run_fix(
+            &plan,
+            DoctorFixOptions {
+                json: false,
+                ..options
+            },
+            "",
+        );
+        result.expect("skipped text run succeeds");
+        assert!(stdout.contains("skipped 1 item(s)"), "{stdout}");
+        assert!(stdout.contains("fixed 0 item(s)"), "{stdout}");
     }
 
     #[test]
@@ -1436,14 +1498,24 @@ mod tests {
         let options = DoctorFixOptions {
             redact: false,
             yes: true,
-            json: false,
+            json: true,
             interactive: false,
         };
-        let (result, _, _) = doctor_test_run_fix(&plan, options, "");
+        let (result, stdout, _) = doctor_test_run_fix(&plan, options, "");
         result.expect("overwritten pid file must not fail the run");
         assert_eq!(
             std::fs::read_to_string(&pid_path).expect("replacement pid survives"),
             "31337"
+        );
+        let payload: Value = serde_json::from_str(&stdout).expect("json payload");
+        assert_eq!(payload["ok"], json!(true));
+        assert_eq!(payload["changed"], json!(false));
+        assert!(payload["applied"].as_array().is_some_and(Vec::is_empty));
+        let skipped = payload["skipped"].as_array().expect("skipped array");
+        assert_eq!(skipped.len(), 1, "{payload}");
+        assert_eq!(
+            skipped[0]["path"],
+            json!(doctor_path_text(&pid_path, false))
         );
     }
 
@@ -1503,14 +1575,75 @@ mod tests {
         let options = DoctorFixOptions {
             redact: false,
             yes: true,
-            json: false,
+            json: true,
             interactive: false,
         };
-        let (result, _, _) = doctor_test_run_fix(&plan, options, "");
+        let (result, stdout, _) = doctor_test_run_fix(&plan, options, "");
         result.expect("replacement socket must not fail the run");
         assert!(socket.exists(), "replacement socket must survive");
         UnixStream::connect(&socket).expect("replacement socket is still live");
+        let payload: Value = serde_json::from_str(&stdout).expect("json payload");
+        assert_eq!(payload["ok"], json!(true));
+        assert_eq!(payload["changed"], json!(false));
+        assert!(payload["applied"].as_array().is_some_and(Vec::is_empty));
+        let skipped = payload["skipped"].as_array().expect("skipped array");
+        assert_eq!(skipped.len(), 1, "{payload}");
+        assert_eq!(skipped[0]["path"], json!(doctor_path_text(&socket, false)));
         drop(live_listener);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_fix_does_not_hang_or_delete_socket_with_full_accept_backlog() {
+        use rustix::io::Errno;
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let socket = root.join("data").join("ipc").join("fcode.sock");
+        std::fs::create_dir_all(socket.parent().expect("ipc parent")).expect("ipc dir");
+        let listener = UnixListener::bind(&socket).expect("bind live socket");
+        let address = SocketAddrUnix::new(&socket).expect("socket address");
+
+        // Fill the listener's accept backlog without accepting any connection.
+        let mut queued = Vec::new();
+        let mut backlog_full = false;
+        for _ in 0..8192 {
+            let fd = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)
+                .expect("client socket");
+            rustix::io::ioctl_fionbio(&fd, true).expect("nonblocking client");
+            match rustix::net::connect(&fd, &address) {
+                Ok(()) => queued.push(fd),
+                Err(errno)
+                    if errno == Errno::AGAIN
+                        || errno == Errno::WOULDBLOCK
+                        || errno == Errno::INPROGRESS =>
+                {
+                    backlog_full = true;
+                    break;
+                }
+                Err(errno) => panic!("unexpected connect error: {errno:?}"),
+            }
+        }
+        assert!(backlog_full, "listener backlog did not fill");
+
+        let paths = doctor_test_paths(root, vec![socket.clone()]);
+        doctor_test_private_dir(&paths.data);
+        doctor_test_private_dir(&paths.config);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let plan = plan_doctor_fixes(&paths, &|_| false);
+            let _ = tx.send(plan.repairs.len());
+        });
+        let repairs = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("planning must not block on a full accept backlog");
+        assert_eq!(repairs, 0, "live socket must not be marked for removal");
+        assert!(socket.exists(), "live socket must survive");
+        drop(queued);
+        drop(listener);
     }
 
     #[cfg(unix)]
