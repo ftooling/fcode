@@ -352,6 +352,25 @@ impl TurnRuntime {
             let Some(item) = next else {
                 return;
             };
+            if let Some(device_id) = item.initiator.as_deref()
+                && let Err(error) = crate::remote_api::recheck_active_device(state, device_id)
+            {
+                tracing::warn!(
+                    ?error,
+                    device_id,
+                    %session_id,
+                    "dropping queued prompt from inactive remote device"
+                );
+                let _ = crate::remote_api::audit_event(
+                    state,
+                    &fcode_remote::RemoteAuditEvent::QueuedPromptDropped {
+                        device_id: device_id.to_string(),
+                        session_id: session_id.to_string(),
+                        at_ms: crate::remote_api::now_unix_ms(),
+                    },
+                );
+                continue;
+            }
             let retry = item.clone();
             match self.spawn_turn(
                 state,
@@ -744,6 +763,107 @@ pub async fn run_or_accept(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BlockingBackend;
+
+    #[async_trait::async_trait]
+    impl fcode_core::ModelBackend for BlockingBackend {
+        async fn complete(
+            &self,
+            _request: fcode_core::ModelRequest,
+        ) -> Result<fcode_core::ModelReply, CoreError> {
+            std::future::pending().await
+        }
+
+        async fn step(
+            &self,
+            _request: fcode_core::ModelRequest,
+        ) -> Result<fcode_core::ModelStep, CoreError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_queue_drops_prompt_from_revoked_remote_device() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = fcode_core::SessionEngine::open(
+            dir.path().join("engine.sqlite3"),
+            Arc::new(BlockingBackend),
+        )
+        .expect("engine");
+        let started = engine
+            .start_session(fcode_core::StartSessionRequest {
+                cwd: workspace.path().to_string_lossy().to_string(),
+                model: "mock/model".to_string(),
+                title: None,
+                prompt: None,
+                options: fcode_core::SessionOptions::default(),
+            })
+            .await
+            .expect("start session");
+        let session_id = started.summary.id;
+
+        let devices_path = dir.path().join("remote-devices.json");
+        let keypair = fcode_remote::generate_device_keypair().expect("keypair");
+        let mut registry = fcode_remote::DeviceRegistry::load(&devices_path).expect("registry");
+        registry
+            .register_device(
+                "dev-revoked",
+                "phone",
+                &keypair.public_key_hex(),
+                fcode_remote::RemoteScope::Prompt,
+                1_000,
+            )
+            .expect("register");
+        registry.revoke_device("dev-revoked").expect("revoke");
+        let audit_path = dir.path().join("remote-audit.jsonl");
+        let state = Arc::new(
+            DaemonState::new(engine)
+                .with_remote_devices(registry)
+                .with_remote_audit(fcode_remote::RemoteAuditLog::new(audit_path.clone())),
+        );
+
+        let position = state.turns.queue_prompt(
+            session_id,
+            "queued from revoked device".to_string(),
+            Vec::new(),
+            PromptOptions::default(),
+            SessionPolicy::default(),
+            PermissionMode::Ask,
+            None,
+            Some("dev-revoked".to_string()),
+        );
+        assert_eq!(position, 1);
+        state.turns.drain_queue(&state, session_id);
+        assert_eq!(state.turns.queued_len(session_id), 0);
+        assert!(
+            !state.turns.is_running(session_id),
+            "revoked device queued prompt must not start a turn"
+        );
+        let events = state.engine.events(session_id, 0, 100).expect("events");
+        assert!(
+            !events.iter().any(|event| matches!(
+                event.kind,
+                fcode_protocol::SessionEventKind::UserMessage { .. }
+            )),
+            "revoked device queued prompt must not be journaled: {events:?}"
+        );
+        let audit = fcode_remote::RemoteAuditLog::new(audit_path)
+            .events()
+            .expect("audit events");
+        assert!(
+            audit.iter().any(|event| matches!(
+                event,
+                fcode_remote::RemoteAuditEvent::QueuedPromptDropped {
+                    device_id,
+                    session_id: audited_session,
+                    ..
+                } if device_id == "dev-revoked" && audited_session == &session_id.to_string()
+            )),
+            "dropped queued prompt audit event missing: {audit:?}"
+        );
+    }
 
     #[test]
     fn completion_cache_evicts_only_the_oldest_entry() {

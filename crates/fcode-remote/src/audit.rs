@@ -50,6 +50,11 @@ pub enum RemoteAuditEvent {
         device_id: String,
         at_ms: u64,
     },
+    QueuedPromptDropped {
+        device_id: String,
+        session_id: String,
+        at_ms: u64,
+    },
     PairingFailed {
         pairing_id: String,
         reason: String,
@@ -66,6 +71,7 @@ impl RemoteAuditEvent {
             Self::Authenticated { .. } => "authenticated",
             Self::ScopeDenied { .. } => "scope_denied",
             Self::Revoked { .. } => "revoked",
+            Self::QueuedPromptDropped { .. } => "queued_prompt_dropped",
             Self::PairingFailed { .. } => "pairing_failed",
         }
     }
@@ -78,6 +84,7 @@ impl RemoteAuditEvent {
             | Self::Authenticated { at_ms, .. }
             | Self::ScopeDenied { at_ms, .. }
             | Self::Revoked { at_ms, .. }
+            | Self::QueuedPromptDropped { at_ms, .. }
             | Self::PairingFailed { at_ms, .. } => *at_ms,
         }
     }
@@ -331,6 +338,11 @@ mod tests {
                 device_id: "dev-1".to_string(),
                 at_ms: 40,
             },
+            RemoteAuditEvent::QueuedPromptDropped {
+                device_id: "dev-1".to_string(),
+                session_id: "session-1".to_string(),
+                at_ms: 45,
+            },
             RemoteAuditEvent::PairingFailed {
                 pairing_id: "pair-1".to_string(),
                 reason: "wrong code".to_string(),
@@ -350,6 +362,7 @@ mod tests {
                 "authenticated",
                 "scope_denied",
                 "revoked",
+                "queued_prompt_dropped",
                 "pairing_failed"
             ]
         );

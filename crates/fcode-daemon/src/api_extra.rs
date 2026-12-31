@@ -1606,6 +1606,9 @@ async fn session_stream(
     // drop every durable event and make lag recovery re-read the same page
     // forever, because no sequence can exceed it.
     let after = requested_after.min(summary.last_seq);
+    let remote_device_id = device
+        .as_ref()
+        .map(|Extension(device)| device.device_id.clone());
     let remote_stream = if let Some(Extension(device)) = device {
         let guard = state.register_remote_device_stream(&device.device_id);
         // Re-check the latest on-disk registry after subscribing so a revoke
@@ -1622,11 +1625,17 @@ async fn session_stream(
     } else {
         None
     };
+    let stream_state = Arc::clone(&state);
     let stream = async_stream::stream! {
         // Lazy, page-by-page replay through the captured watermark. No fixed
         // event cap and no gap between replay and the live subscription.
         let mut last = after;
         let mut cursor = after;
+        // Check on-disk revocation periodically so a CLI revoke closes an idle
+        // device stream even when the daemon is not notified directly.
+        let mut revocation_check = tokio::time::interval(Duration::from_millis(500));
+        revocation_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        revocation_check.tick().await;
         // Turns whose durable terminal event already reached this client. A live
         // delta for such a turn is stale: its text is already on the wire inside
         // the authoritative message, and forwarding it would duplicate text.
@@ -1638,6 +1647,9 @@ async fn session_stream(
             let page = match engine.events(session_id, cursor, 500) {
                 Ok(page) => page,
                 Err(error) => {
+                    if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                        return;
+                    }
                     yield Ok(Event::default()
                         .event("error")
                         .data(json!({"code": "replay_failed", "message": error.to_string()}).to_string()));
@@ -1645,6 +1657,9 @@ async fn session_stream(
                 }
             };
             if page.is_empty() {
+                if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                    return;
+                }
                 yield Ok(Event::default()
                     .event("error")
                     .data(json!({"code": "replay_gap", "message": "journal page is empty before the watermark"}).to_string()));
@@ -1658,6 +1673,9 @@ async fn session_stream(
                 if event.seq > last {
                     last = event.seq;
                     settled_turns.note(&event);
+                    if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                        return;
+                    }
                     yield Ok(session_sse(&event));
                 }
             }
@@ -1668,12 +1686,19 @@ async fn session_stream(
                 return;
             }
             let received = match remote_stream.as_ref() {
-                Some(guard) => {
+                Some(guard) => loop {
                     tokio::select! {
                         () = guard.cancelled() => return,
-                        received = receiver.recv() => received,
+                        _ = revocation_check.tick() => {
+                            if let Some(device_id) = remote_device_id.as_deref()
+                                && crate::remote_api::recheck_active_device(&stream_state, device_id).is_err()
+                            {
+                                return;
+                            }
+                        }
+                        received = receiver.recv() => break received,
                     }
-                }
+                },
                 None => receiver.recv().await,
             };
             match received {
@@ -1681,6 +1706,9 @@ async fn session_stream(
                     if update.event.session_id == session_id && update.event.seq > last {
                         last = update.event.seq;
                         settled_turns.note(&update.event);
+                        if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                            return;
+                        }
                         yield Ok(session_sse(&update.event));
                     }
                 }
@@ -1689,6 +1717,9 @@ async fn session_stream(
                         if event.session_id == session_id && event.seq > last {
                             last = event.seq;
                             settled_turns.note(&event);
+                            if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                                return;
+                            }
                             yield Ok(session_sse(&event));
                         }
                     }
@@ -1703,6 +1734,9 @@ async fn session_stream(
                     // reached this stream as a durable message is stale, and
                     // forwarding it would append text the client already has.
                     if delta_session == session_id && !settled_turns.contains(turn_id) {
+                        if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                            return;
+                        }
                         yield Ok(Event::default().event("delta").data(
                             json!({
                                 "session_id": delta_session,
@@ -1716,14 +1750,23 @@ async fn session_stream(
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                        return;
+                    }
                     yield Ok(Event::default()
                         .event("lag")
                         .data(json!({"skipped": skipped}).to_string()));
                     // Catch up to the actual journal tail, not one page.
                     loop {
+                        if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                            return;
+                        }
                         let page = match engine.events(session_id, last, 500) {
                             Ok(page) => page,
                             Err(error) => {
+                                if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                                    return;
+                                }
                                 yield Ok(Event::default()
                                     .event("error")
                                     .data(json!({"code": "lag_replay_failed", "message": error.to_string()}).to_string()));
@@ -1739,6 +1782,9 @@ async fn session_stream(
                                 last = event.seq;
                                 advanced = true;
                                 settled_turns.note(&event);
+                                if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                                    return;
+                                }
                                 yield Ok(session_sse(&event));
                             }
                         }

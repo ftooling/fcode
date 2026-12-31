@@ -321,7 +321,10 @@ fn record_replay(
     let mut guard = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.retain(|_, expires_at_ms| *expires_at_ms > now_ms);
+    // Retain the entry through its last accepted millisecond; at the boundary
+    // `expires_at_ms == now_ms` the original signed request is still within
+    // MAX_REQUEST_SKEW_MS and must remain blocked as a replay.
+    guard.retain(|_, expires_at_ms| *expires_at_ms >= now_ms);
     if guard.contains_key(&key) {
         return Err(DeviceAuthError::Replay);
     }
@@ -335,7 +338,10 @@ fn record_replay(
     Ok(())
 }
 
-fn audit_event(state: &DaemonState, event: &RemoteAuditEvent) -> Result<(), RemoteError> {
+pub(crate) fn audit_event(
+    state: &DaemonState,
+    event: &RemoteAuditEvent,
+) -> Result<(), RemoteError> {
     let audit = state
         .remote_audit
         .lock()
@@ -814,12 +820,22 @@ pub async fn revoke_device(
 ) -> Result<Json<Value>, (StatusCode, Json<ApiError>)> {
     let now_ms = now_unix_ms();
     let mut registry = device_registry(&state)?;
-    let record = registry
+    let revocation = registry
         .as_mut()
         .expect("checked above")
-        .revoke_device(&device_id)
-        .map_err(|error| remote_error_response(&error))?;
+        .revoke_device_classified(&device_id);
     drop(registry);
+    let record = match revocation {
+        Ok(record) => record,
+        Err(error) => {
+            if error.replaced_file() {
+                // The registry file was already replaced, so revocation is
+                // persisted even though the directory sync failed afterward.
+                state.terminate_remote_device_streams(&device_id);
+            }
+            return Err(remote_error_response(&error.into_error()));
+        }
+    };
     state.terminate_remote_device_streams(&device_id);
     if let Err(error) = audit_event(
         &state,
@@ -1932,6 +1948,22 @@ mod tests {
         assert_eq!(body["code"], json!("invalid_device_auth"));
     }
 
+    #[test]
+    fn replay_cache_retains_nonce_through_last_accepted_millisecond() {
+        let cache = Mutex::new(BTreeMap::new());
+        let accepted_at = 1_000_000;
+        let boundary = accepted_at + MAX_REQUEST_SKEW_MS.saturating_mul(2);
+        record_replay(&cache, "dev-1:nonce-1".to_string(), accepted_at)
+            .expect("first use must be accepted");
+        assert_eq!(
+            record_replay(&cache, "dev-1:nonce-1".to_string(), boundary),
+            Err(DeviceAuthError::Replay),
+            "replay at the last accepted millisecond must still be rejected"
+        );
+        record_replay(&cache, "dev-1:nonce-1".to_string(), boundary + 1)
+            .expect("nonce expires after its last accepted millisecond");
+    }
+
     #[tokio::test]
     async fn replay_nonce_is_reserved_only_after_full_device_auth() {
         let (dir, state, app) = test_app();
@@ -2051,6 +2083,7 @@ mod tests {
             .expect("stream response");
         assert_eq!(response.status(), StatusCode::OK);
         let mut body = response.into_body();
+        let mut started = false;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while let Some(frame) = body.frame().await {
                 let frame = frame.expect("frame");
@@ -2058,12 +2091,20 @@ mod tests {
                     .data_ref()
                     .is_some_and(|data| String::from_utf8_lossy(data).contains("session_started"))
                 {
+                    started = true;
                     break;
                 }
             }
         })
         .await
         .expect("initial stream frame");
+        assert!(started, "stream ended before session_started was received");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), body.frame())
+                .await
+                .is_err(),
+            "stream must stay open before revocation"
+        );
 
         let revoke_uri = format!("/api/v1/remote/devices/{}/revoke", paired.device_id);
         let (status, response) =

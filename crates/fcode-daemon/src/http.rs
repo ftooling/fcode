@@ -1413,14 +1413,18 @@ async fn cancel_turn(
             })
         })
         .transpose()?;
+    let mut checked_turn = None;
     if let Some(axum::extract::Extension(device)) = device {
         let active = state.turns.active_turn_initiator(id);
-        let owns_turn = match (requested_turn, active) {
-            (Some(requested), Some((active_turn, Some(initiator)))) => {
-                active_turn == requested && initiator == device.device_id
+        let (owns_turn, turn) = match (requested_turn, active) {
+            (Some(requested), Some((active_turn, Some(initiator)))) => (
+                active_turn == requested && initiator == device.device_id,
+                Some(requested),
+            ),
+            (None, Some((active_turn, Some(initiator)))) => {
+                (initiator == device.device_id, Some(active_turn))
             }
-            (None, Some((_, Some(initiator)))) => initiator == device.device_id,
-            _ => false,
+            _ => (false, None),
         };
         if !owns_turn {
             return Err((
@@ -1433,10 +1437,11 @@ async fn cancel_turn(
                 }),
             ));
         }
+        checked_turn = turn;
     }
     // Cancellation deliberately leaves any queued prompts paused: the cancelled
     // turn finishes as Cancelled and the finish guard does not auto-drain.
-    if let Some(turn) = requested_turn {
+    if let Some(turn) = requested_turn.or(checked_turn) {
         return Ok(Json(
             json!({ "cancelled": state.engine.cancel_turn(id, turn), "turnId": turn }),
         ));
