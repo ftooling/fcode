@@ -466,12 +466,32 @@ fn reject_symlinks(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn staging_destination(root: &Path, name: &str) -> PathBuf {
-    let nonce = std::time::SystemTime::now()
+fn staging_nonce() -> u128 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn staging_destination(root: &Path, name: &str) -> PathBuf {
+    let nonce = staging_nonce();
     root.join(format!(".{name}.staging-{}-{nonce}", std::process::id()))
+}
+
+fn pack_staging_destination(root: &Path, name: &str) -> PathBuf {
+    let nonce = staging_nonce();
+    root.join(format!(".pack-stage-{name}-{}-{nonce}", std::process::id()))
+}
+
+fn remove_staging_directory(path: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cannot remove staging directory {}: {error}",
+            path.display()
+        )),
+    }
 }
 
 fn clone_pinned(url: &str, pin: &str, destination: &Path, allow_local: bool) -> Result<(), String> {
@@ -1100,6 +1120,20 @@ pub fn install_plugin(url: &str, pin: &str, workspace: Option<&Path>) -> Result<
     install_plugin_verified(url, pin, workspace, None, None)
 }
 
+fn populate_plugin_staging(
+    url: &str,
+    pin: &str,
+    staging: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+    allow_local: bool,
+) -> Result<(), String> {
+    clone_pinned(url, pin, staging, allow_local)?;
+    reject_symlinks(staging)?;
+    validate_staged_plugin(staging)?;
+    verify_plugin_pin(staging, expected_version, expected_sha256)
+}
+
 fn install_plugin_verified_into(
     url: &str,
     pin: &str,
@@ -1118,19 +1152,14 @@ fn install_plugin_verified_into(
         return Err(format!("{} already exists", destination.display()));
     }
     let staging = staging_destination(root, &name);
-    if let Err(error) = clone_pinned(url, pin, &staging, allow_local) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(error);
-    }
-    if let Err(error) = reject_symlinks(&staging) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(error);
-    }
-    if let Err(error) = validate_staged_plugin(&staging) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(error);
-    }
-    if let Err(error) = verify_plugin_pin(&staging, expected_version, expected_sha256) {
+    if let Err(error) = populate_plugin_staging(
+        url,
+        pin,
+        &staging,
+        expected_version,
+        expected_sha256,
+        allow_local,
+    ) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
@@ -1139,6 +1168,82 @@ fn install_plugin_verified_into(
         return Err(format!("install finalization failed: {error}"));
     }
     Ok(destination)
+}
+
+/// A plugin cloned and verified in a hidden staging directory before it is
+/// swapped into the plugin root.
+pub(crate) struct StagedPlugin {
+    /// Hidden staging directory holding the verified plugin.
+    pub staging: PathBuf,
+    /// Final plugin directory inside the plugin root.
+    pub destination: PathBuf,
+}
+
+fn stage_plugin_verified_in(
+    url: &str,
+    pin: &str,
+    root: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+    allow_local: bool,
+) -> Result<StagedPlugin, String> {
+    let name = repository_name(url)?;
+    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    let destination = root.join(&name);
+    if !destination.starts_with(root) {
+        return Err("plugin destination escapes the plugins root".to_string());
+    }
+    let staging = pack_staging_destination(root, &name);
+    if let Err(error) = populate_plugin_staging(
+        url,
+        pin,
+        &staging,
+        expected_version,
+        expected_sha256,
+        allow_local,
+    ) {
+        return Err(match remove_staging_directory(&staging) {
+            Ok(()) => error,
+            Err(cleanup_error) => {
+                format!("{error}; additionally failed to clean staging: {cleanup_error}")
+            }
+        });
+    }
+    Ok(StagedPlugin {
+        staging,
+        destination,
+    })
+}
+
+/// Clone and verify a plugin into a hidden staging directory under `root`.
+///
+/// Used by the signed pack catalog update flow so the live plugin directory
+/// stays untouched until the replacement is fully verified.
+///
+/// # Errors
+///
+/// Returns a validation, pin, or Git error.
+pub(crate) fn stage_plugin_verified_at(
+    url: &str,
+    pin: &str,
+    root: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<StagedPlugin, String> {
+    stage_plugin_verified_in(url, pin, root, expected_version, expected_sha256, false)
+}
+
+/// Local-filesystem variant of [`stage_plugin_verified_at`] used only by
+/// unit-test fixtures. Production builds never accept `file://` or local paths.
+#[cfg(test)]
+pub(crate) fn stage_plugin_verified_local_at(
+    url: &str,
+    pin: &str,
+    root: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<StagedPlugin, String> {
+    stage_plugin_verified_in(url, pin, root, expected_version, expected_sha256, true)
 }
 
 /// Install a plugin with optional version and SHA-256 pin verification.

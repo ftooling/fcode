@@ -647,26 +647,38 @@ fn parse_installed_manifest_name(path: &Path) -> Result<String, String> {
     Ok(manifest.name)
 }
 
-fn ensure_manifest_name_available(
+fn ensure_manifest_name_available_for(
     workspace: &Path,
     paths: &PackPaths,
     manifest_name: &str,
-    allowed_path: &Path,
+    allowed_paths: &[&Path],
 ) -> Result<(), String> {
     let discovery = extensions::discover_plugins_in(workspace, &paths.user_root, &paths.state_path);
-    let allowed = dunce::canonicalize(allowed_path).ok();
+    let allowed: Vec<PathBuf> = allowed_paths
+        .iter()
+        .filter_map(|path| dunce::canonicalize(path).ok())
+        .collect();
     for plugin in &discovery.plugins {
         if plugin.scope != "user" || plugin.manifest.name != manifest_name {
             continue;
         }
         let root = dunce::canonicalize(&plugin.root).ok();
-        if root != allowed {
+        if !root.is_some_and(|root| allowed.contains(&root)) {
             return Err(format!(
                 "another user plugin already declares manifest name `{manifest_name}`; refusing to change its enabled state"
             ));
         }
     }
     Ok(())
+}
+
+fn ensure_manifest_name_available(
+    workspace: &Path,
+    paths: &PackPaths,
+    manifest_name: &str,
+    allowed_path: &Path,
+) -> Result<(), String> {
+    ensure_manifest_name_available_for(workspace, paths, manifest_name, &[allowed_path])
 }
 
 fn install_catalog_entry(
@@ -692,6 +704,37 @@ fn install_catalog_entry(
         }
     }
     extensions::install_plugin_verified_at(
+        &entry.git_url,
+        &entry.commit,
+        root,
+        Some(&entry.version),
+        Some(&entry.sha256),
+    )
+}
+
+fn stage_catalog_entry(
+    entry: &PackCatalogEntry,
+    root: &Path,
+    allow_local: bool,
+) -> Result<extensions::StagedPlugin, String> {
+    if allow_local {
+        #[cfg(test)]
+        {
+            return extensions::stage_plugin_verified_local_at(
+                &entry.git_url,
+                &entry.commit,
+                root,
+                Some(&entry.version),
+                Some(&entry.sha256),
+            );
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (entry, root);
+            return Err("local pack sources are only available in tests".to_string());
+        }
+    }
+    extensions::stage_plugin_verified_at(
         &entry.git_url,
         &entry.commit,
         root,
@@ -923,16 +966,121 @@ pub struct UpdateOutcome {
     pub path: PathBuf,
 }
 
-fn backup_destination(root: &Path, name: &Path) -> PathBuf {
-    let nonce = jiff::Timestamp::now().as_nanosecond();
-    let leaf = name
+fn backup_destination(root: &Path, old_root: &Path) -> PathBuf {
+    let leaf = old_root
         .file_name()
         .map(|value| value.to_string_lossy().to_string())
         .unwrap_or_else(|| "pack".to_string());
-    root.join(format!(
-        ".{leaf}.update-backup-{}-{nonce}",
-        std::process::id()
-    ))
+    root.join(format!(".pack-backup-{leaf}"))
+}
+
+fn remove_directory_if_present(path: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
+    }
+}
+
+fn combine_failures(primary: String, failures: Vec<String>) -> String {
+    if failures.is_empty() {
+        primary
+    } else {
+        format!("{primary}; rollback failed: {}", failures.join("; "))
+    }
+}
+
+fn restore_pack_backup(backup: &Path, old_root: &Path) -> Result<(), String> {
+    std::fs::rename(backup, old_root).map_err(|error| {
+        format!(
+            "cannot restore previous pack from {} to {}: {error}",
+            backup.display(),
+            old_root.display()
+        )
+    })
+}
+
+fn cleanup_staging_failure(staging: &Path, error: String) -> String {
+    match remove_directory_if_present(staging) {
+        Ok(()) => error,
+        Err(cleanup_error) => {
+            format!("{error}; additionally failed to remove staging directory: {cleanup_error}")
+        }
+    }
+}
+
+fn recover_interrupted_update(paths: &PackPaths, old_root: &Path) -> Result<(), String> {
+    let backup = backup_destination(&paths.user_root, old_root);
+    let backup_meta = match std::fs::symlink_metadata(&backup) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect pack update backup {}: {error}",
+                backup.display()
+            ));
+        }
+    };
+    if backup_meta.file_type().is_symlink() || !backup_meta.is_dir() {
+        return Err(format!(
+            "pack update backup {} is not a safe directory",
+            backup.display()
+        ));
+    }
+    match std::fs::symlink_metadata(old_root) {
+        Ok(_) => remove_directory_if_present(&backup).map_err(|error| {
+            format!(
+                "cannot clean stale pack update backup {}: {error}",
+                backup.display()
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = old_root
+                .parent()
+                .ok_or_else(|| "installed plugin root is not a safe directory".to_string())?;
+            let canonical_parent = dunce::canonicalize(parent)
+                .map_err(|error| format!("invalid installed plugin parent: {error}"))?;
+            let canonical_user = dunce::canonicalize(&paths.user_root)
+                .map_err(|error| format!("invalid plugins root: {error}"))?;
+            if canonical_parent != canonical_user {
+                return Err("installed plugin root escapes the plugins root".to_string());
+            }
+            restore_pack_backup(&backup, old_root)
+        }
+        Err(error) => Err(format!("cannot inspect installed plugin: {error}")),
+    }
+}
+
+fn cleanup_stale_pack_staging(user_root: &Path) -> Result<(), String> {
+    let entries = match std::fs::read_dir(user_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot read plugins root: {error}")),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot read plugins root: {error}"))?;
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".pack-stage-")
+        {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|error| format!("cannot inspect stale staging {}: {error}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            remove_directory_if_present(&path)?;
+        } else {
+            std::fs::remove_file(&path).map_err(|error| {
+                format!("cannot remove stale staging {}: {error}", path.display())
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn apply_pack_update_impl(
@@ -944,7 +1092,10 @@ fn apply_pack_update_impl(
 ) -> Result<UpdateOutcome, String> {
     plan.entry.validate_inner(allow_local)?;
     if !plan.changed {
+        let _metadata_lock = lock_installed_map(&paths.metadata_path)?;
         let path = PathBuf::from(&plan.record.installed_path);
+        recover_interrupted_update(paths, &path)?;
+        cleanup_stale_pack_staging(&paths.user_root)?;
         return Ok(UpdateOutcome {
             name: plan.name.clone(),
             manifest_name: plan.record.manifest_name.clone(),
@@ -978,6 +1129,8 @@ fn apply_pack_update_impl(
         ));
     }
     let old_root = PathBuf::from(&current.installed_path);
+    recover_interrupted_update(paths, &old_root)?;
+    cleanup_stale_pack_staging(&paths.user_root)?;
     let metadata = std::fs::symlink_metadata(&old_root)
         .map_err(|error| format!("cannot inspect installed plugin: {error}"))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -990,52 +1143,108 @@ fn apply_pack_update_impl(
     if canonical_old == canonical_user || !canonical_old.starts_with(&canonical_user) {
         return Err("installed plugin root escapes the plugins root".to_string());
     }
-    let backup = backup_destination(&paths.user_root, &old_root);
-    std::fs::rename(&old_root, &backup)
-        .map_err(|error| format!("cannot move installed plugin aside for update: {error}"))?;
     let was_enabled = extensions::load_plugin_enable_state(&paths.state_path)
         .enables("user", &plan.record.manifest_name);
-    let new_path = match install_catalog_entry(&plan.entry, &paths.user_root, allow_local) {
-        Ok(path) => path,
-        Err(error) => {
-            let _ = std::fs::rename(&backup, &old_root);
-            return Err(error);
-        }
-    };
-    let new_manifest_name = match parse_installed_manifest_name(&new_path) {
+    let staged = stage_catalog_entry(&plan.entry, &paths.user_root, allow_local)?;
+    let new_manifest_name = match parse_installed_manifest_name(&staged.staging) {
         Ok(name) => name,
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&new_path);
-            let _ = std::fs::rename(&backup, &old_root);
-            return Err(error);
-        }
+        Err(error) => return Err(cleanup_staging_failure(&staged.staging, error)),
     };
-    if new_manifest_name != plan.record.manifest_name {
-        if let Err(error) =
-            ensure_manifest_name_available(workspace, paths, &new_manifest_name, &new_path)
-        {
-            let _ = std::fs::remove_dir_all(&new_path);
-            let _ = std::fs::rename(&backup, &old_root);
-            return Err(error);
+    if let Err(error) = ensure_manifest_name_available_for(
+        workspace,
+        paths,
+        &new_manifest_name,
+        &[staged.staging.as_path(), old_root.as_path()],
+    ) {
+        return Err(cleanup_staging_failure(&staged.staging, error));
+    }
+    let destination_matches_old = staged
+        .destination
+        .file_name()
+        .is_some_and(|name| canonical_old == canonical_user.join(name));
+    if !destination_matches_old {
+        match std::fs::symlink_metadata(&staged.destination) {
+            Ok(_) => {
+                return Err(cleanup_staging_failure(
+                    &staged.staging,
+                    format!(
+                        "plugin destination {} already exists",
+                        staged.destination.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(cleanup_staging_failure(
+                    &staged.staging,
+                    format!(
+                        "cannot inspect plugin destination {}: {error}",
+                        staged.destination.display()
+                    ),
+                ));
+            }
         }
+    }
+    let backup = backup_destination(&paths.user_root, &old_root);
+    if let Err(error) = std::fs::rename(&old_root, &backup) {
+        let mut failures = Vec::new();
+        if let Err(cleanup_error) = remove_directory_if_present(&staged.staging) {
+            failures.push(cleanup_error);
+        }
+        return Err(combine_failures(
+            format!("cannot move installed plugin aside for update: {error}"),
+            failures,
+        ));
+    }
+    let new_path = staged.destination;
+    if let Err(error) = std::fs::rename(&staged.staging, &new_path) {
+        let mut failures = Vec::new();
+        if let Err(cleanup_error) = remove_directory_if_present(&staged.staging) {
+            failures.push(cleanup_error);
+        }
+        if let Err(restore_error) = restore_pack_backup(&backup, &old_root) {
+            failures.push(restore_error);
+        }
+        return Err(combine_failures(
+            format!("cannot move staged plugin into place: {error}"),
+            failures,
+        ));
+    }
+    let manifest_name_changed = new_manifest_name != plan.record.manifest_name;
+    if manifest_name_changed {
         if let Err(error) =
             extensions::persist_plugin_enabled(&paths.state_path, &plan.record.manifest_name, false)
         {
-            let _ = std::fs::remove_dir_all(&new_path);
-            let _ = std::fs::rename(&backup, &old_root);
-            return Err(error);
+            let mut failures = Vec::new();
+            if let Err(cleanup_error) = remove_directory_if_present(&new_path) {
+                failures.push(cleanup_error);
+            }
+            if let Err(restore_error) = restore_pack_backup(&backup, &old_root) {
+                failures.push(restore_error);
+            }
+            return Err(combine_failures(error, failures));
         }
         if let Err(error) =
             extensions::persist_plugin_enabled(&paths.state_path, &new_manifest_name, was_enabled)
         {
-            let _ = std::fs::remove_dir_all(&new_path);
-            let _ = std::fs::rename(&backup, &old_root);
-            let _ = extensions::persist_plugin_enabled(
+            let mut failures = Vec::new();
+            if let Err(cleanup_error) = remove_directory_if_present(&new_path) {
+                failures.push(cleanup_error);
+            }
+            if let Err(restore_error) = restore_pack_backup(&backup, &old_root) {
+                failures.push(restore_error);
+            }
+            if let Err(restore_error) = extensions::persist_plugin_enabled(
                 &paths.state_path,
                 &plan.record.manifest_name,
                 was_enabled,
-            );
-            return Err(error);
+            ) {
+                failures.push(format!(
+                    "cannot restore enabled state for `{}`: {restore_error}",
+                    plan.record.manifest_name
+                ));
+            }
+            return Err(combine_failures(error, failures));
         }
     }
     let new_record = InstalledPack {
@@ -1045,20 +1254,40 @@ fn apply_pack_update_impl(
     };
     installed.insert(plan.name.clone(), new_record);
     if let Err(error) = save_installed_map(&paths.metadata_path, &installed) {
-        let _ = std::fs::remove_dir_all(&new_path);
-        let _ = std::fs::rename(&backup, &old_root);
-        if new_manifest_name != plan.record.manifest_name {
-            let _ =
-                extensions::persist_plugin_enabled(&paths.state_path, &new_manifest_name, false);
-            let _ = extensions::persist_plugin_enabled(
+        let mut failures = Vec::new();
+        if let Err(cleanup_error) = remove_directory_if_present(&new_path) {
+            failures.push(cleanup_error);
+        }
+        if let Err(restore_error) = restore_pack_backup(&backup, &old_root) {
+            failures.push(restore_error);
+        }
+        if manifest_name_changed {
+            if let Err(restore_error) =
+                extensions::persist_plugin_enabled(&paths.state_path, &new_manifest_name, false)
+            {
+                failures.push(format!(
+                    "cannot restore enabled state for `{new_manifest_name}`: {restore_error}"
+                ));
+            }
+            if let Err(restore_error) = extensions::persist_plugin_enabled(
                 &paths.state_path,
                 &plan.record.manifest_name,
                 was_enabled,
-            );
+            ) {
+                failures.push(format!(
+                    "cannot restore enabled state for `{}`: {restore_error}",
+                    plan.record.manifest_name
+                ));
+            }
         }
-        return Err(error);
+        return Err(combine_failures(error, failures));
     }
-    let _ = std::fs::remove_dir_all(&backup);
+    remove_directory_if_present(&backup).map_err(|error| {
+        format!(
+            "pack `{}` was updated but its previous backup could not be removed: {error}",
+            plan.name
+        )
+    })?;
     Ok(UpdateOutcome {
         name: plan.name.clone(),
         manifest_name: new_manifest_name,
@@ -1719,6 +1948,129 @@ mod tests {
         assert!(discovery.plugins.is_empty());
         let state = extensions::load_plugin_enable_state(&paths.state_path);
         assert!(!state.enables("user", "demo-pack"));
+    }
+
+    #[test]
+    fn update_failure_keeps_existing_pack_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let paths = PackPaths::from_config_dir(&config);
+        let repo = FixtureRepo::new(dir.path());
+
+        let (commit_one, sha_one) = repo.publish("0.1.0");
+        let catalog_one = strict_catalog(vec![fixture_entry(&repo, &commit_one, &sha_one)]);
+        let installed = install_pack_local(&catalog_one, &paths, &workspace, "demo-pack", true)
+            .expect("install fixture pack");
+        assert_eq!(installed.commit, commit_one);
+
+        let (commit_two, _sha_two) = repo.publish("0.2.0");
+        let bad_sha = "0".repeat(64);
+        let bad_entry = fixture_entry(&repo, &commit_two, &bad_sha);
+        assert_eq!(bad_entry.version, "0.2.0");
+        let catalog_bad = strict_catalog(vec![bad_entry]);
+        let error = update_pack_local(&catalog_bad, &paths, &workspace, "demo-pack", true)
+            .expect_err("sha256 mismatch must fail the update");
+        assert!(error.contains("sha256 mismatch"), "{error}");
+
+        let old_root = paths.user_root.join("demo-pack");
+        let manifest = std::fs::read_to_string(old_root.join("fcode-plugin.toml"))
+            .expect("old manifest remains");
+        assert!(manifest.contains("version = \"0.1.0\""));
+        let record = load_installed_pack(&paths, "demo-pack")
+            .expect("metadata")
+            .expect("record");
+        assert_eq!(record.entry.commit, commit_one);
+        assert_eq!(record.entry.sha256, sha_one);
+        assert_eq!(record.manifest_name, "demo-pack");
+        assert!(
+            extensions::load_plugin_enable_state(&paths.state_path).enables("user", "demo-pack"),
+            "failed update must keep enabled state"
+        );
+        let discovery =
+            extensions::discover_plugins_in(&workspace, &paths.user_root, &paths.state_path);
+        let plugin = discovery
+            .plugins
+            .iter()
+            .find(|plugin| plugin.manifest.name == "demo-pack")
+            .expect("old plugin remains discoverable");
+        assert_eq!(plugin.manifest.version, "0.1.0");
+        assert!(plugin.enabled);
+        let leftovers: Vec<String> = std::fs::read_dir(&paths.user_root)
+            .expect("read user root")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(".pack-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected pack remnants: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn interrupted_update_backup_recovers_on_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let paths = PackPaths::from_config_dir(&config);
+        let repo = FixtureRepo::new(dir.path());
+
+        let (commit_one, sha_one) = repo.publish("0.1.0");
+        let catalog_one = strict_catalog(vec![fixture_entry(&repo, &commit_one, &sha_one)]);
+        install_pack_local(&catalog_one, &paths, &workspace, "demo-pack", false)
+            .expect("install fixture pack");
+
+        let old_root = paths.user_root.join("demo-pack");
+        let backup = backup_destination(&paths.user_root, &old_root);
+        std::fs::rename(&old_root, &backup).expect("simulate interrupted swap");
+        let stale_stage = paths.user_root.join(".pack-stage-stale");
+        std::fs::create_dir_all(&stale_stage).expect("stale staging dir");
+        std::fs::write(stale_stage.join("partial"), "partial clone").expect("stale staging file");
+
+        let recovered = update_pack_local(&catalog_one, &paths, &workspace, "demo-pack", false)
+            .expect("unchanged update recovers interrupted swap");
+        assert!(!recovered.changed);
+        assert!(old_root.join("fcode-plugin.toml").is_file());
+        assert!(!backup.exists(), "recovered backup must be moved back");
+        assert!(!stale_stage.exists(), "stale staging must be cleaned");
+        let manifest =
+            std::fs::read_to_string(old_root.join("fcode-plugin.toml")).expect("restored manifest");
+        assert!(manifest.contains("version = \"0.1.0\""));
+        let discovery =
+            extensions::discover_plugins_in(&workspace, &paths.user_root, &paths.state_path);
+        let plugin = discovery
+            .plugins
+            .iter()
+            .find(|plugin| plugin.manifest.name == "demo-pack")
+            .expect("restored plugin discoverable");
+        assert_eq!(plugin.manifest.version, "0.1.0");
+
+        let (commit_two, sha_two) = repo.publish("0.2.0");
+        let catalog_two = strict_catalog(vec![fixture_entry(&repo, &commit_two, &sha_two)]);
+        let updated = update_pack_local(&catalog_two, &paths, &workspace, "demo-pack", true)
+            .expect("retried update after recovery succeeds");
+        assert!(updated.changed);
+        assert_eq!(updated.new_commit, commit_two);
+        let record = load_installed_pack(&paths, "demo-pack")
+            .expect("metadata")
+            .expect("record");
+        assert_eq!(record.entry.commit, commit_two);
+        let manifest =
+            std::fs::read_to_string(old_root.join("fcode-plugin.toml")).expect("updated manifest");
+        assert!(manifest.contains("version = \"0.2.0\""));
+        let leftovers: Vec<String> = std::fs::read_dir(&paths.user_root)
+            .expect("read user root")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(".pack-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected pack remnants: {leftovers:?}"
+        );
     }
 
     #[test]
