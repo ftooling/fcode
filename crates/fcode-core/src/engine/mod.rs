@@ -33,8 +33,8 @@ use tokio::sync::{Notify, broadcast};
 use tracing::Instrument;
 
 use crate::backend::{
-    DeltaSink, ModelDelta, ModelRequest, ModelTurn, PromptImage, RetryNotice, RetrySink,
-    SharedBackend, validate_images,
+    DeltaSink, ModelDelta, ModelRequest, ModelTurn, PromptImage, RetryEvent, RetryNotice,
+    RetrySink, SharedBackend, validate_images,
 };
 use crate::error::CoreError;
 use crate::telemetry;

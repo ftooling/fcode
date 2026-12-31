@@ -267,6 +267,18 @@ pub struct RetryNotice {
     pub reason: String,
 }
 
+/// Retry lifecycle update reported by a backend for one inference call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryEvent {
+    /// The backend will wait before starting the announced attempt.
+    Wait(RetryNotice),
+    /// The given attempt was actually admitted and dispatched to the provider.
+    AttemptStarted {
+        /// One-based attempt number that started.
+        attempt: u32,
+    },
+}
+
 /// One provider inference step.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ModelStep {
@@ -315,8 +327,8 @@ pub struct ModelDelta {
 /// Callback receiving incremental model output before the final step.
 pub type DeltaSink = Arc<dyn Fn(ModelDelta) + Send + Sync>;
 
-/// Callback receiving retry progress notices before the next provider attempt.
-pub type RetrySink = Arc<dyn Fn(RetryNotice) + Send + Sync>;
+/// Callback receiving retry lifecycle updates for one provider call.
+pub type RetrySink = Arc<dyn Fn(RetryEvent) + Send + Sync>;
 
 /// Async model backend.
 #[async_trait]
@@ -380,7 +392,7 @@ pub trait ModelBackend: Send + Sync + 'static {
         self.step(request).await
     }
 
-    /// Perform one inference step while forwarding deltas and retry notices.
+    /// Perform one inference step while forwarding deltas and retry events.
     ///
     /// Backends that do not report retry progress keep the default behavior
     /// and ignore the retry sink.
@@ -398,7 +410,7 @@ pub trait ModelBackend: Send + Sync + 'static {
         self.step_streaming(request, delta).await
     }
 
-    /// Complete one prompt while forwarding deltas and retry notices.
+    /// Complete one prompt while forwarding deltas and retry events.
     ///
     /// Backends that do not report retry progress keep the default behavior
     /// and ignore the retry sink.

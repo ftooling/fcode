@@ -7,9 +7,9 @@ use super::*;
 
 /// Per-call attempt accounting that survives failures and cancellation.
 ///
-/// Retry notices announce the upcoming attempt before its wait starts, so the
-/// announced attempt only counts once its wait elapses or the backend returns
-/// an outcome after failing it.
+/// Retry notices only announce an upcoming attempt before its wait starts. An
+/// attempt counts once the backend reports that it actually started, so a
+/// governor rejection after the announcement is never counted.
 #[derive(Debug, Default)]
 struct AttemptTracker {
     state: std::sync::Mutex<AttemptState>,
@@ -18,13 +18,6 @@ struct AttemptTracker {
 #[derive(Debug, Default)]
 struct AttemptState {
     known: u32,
-    upcoming: Option<UpcomingAttempt>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct UpcomingAttempt {
-    attempt: u32,
-    ready_at: Instant,
 }
 
 impl AttemptTracker {
@@ -33,23 +26,15 @@ impl AttemptTracker {
     }
 
     fn mark_started(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.known = state.known.max(1);
+        self.record_started(1);
     }
 
-    fn record_notice(&self, notice: &RetryNotice) {
+    fn record_started(&self, attempt: u32) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.known = state.known.max(notice.attempt.saturating_sub(1));
-        state.upcoming = Some(UpcomingAttempt {
-            attempt: notice.attempt,
-            ready_at: Instant::now() + Duration::from_millis(notice.delay_ms),
-        });
+        state.known = state.known.max(attempt.max(1));
     }
 
     fn finish_success(&self, reported: u32) -> u32 {
@@ -65,8 +50,7 @@ impl AttemptTracker {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let announced = state.upcoming.map_or(0, |upcoming| upcoming.attempt);
-        state.known.max(announced).max(1)
+        state.known.max(1)
     }
 
     fn finish_cancelled(&self) -> u32 {
@@ -74,22 +58,18 @@ impl AttemptTracker {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut total = state.known;
-        if let Some(upcoming) = state.upcoming
-            && Instant::now() >= upcoming.ready_at
-        {
-            total = total.max(upcoming.attempt);
-        }
-        total
+        state.known
     }
 }
 
-fn tracked_retry_sink(tracker: &Arc<AttemptTracker>, journal: &RetrySink) -> RetrySink {
+type RetryJournalSink = Arc<dyn Fn(RetryNotice) + Send + Sync>;
+
+fn tracked_retry_sink(tracker: &Arc<AttemptTracker>, journal: &RetryJournalSink) -> RetrySink {
     let tracker = Arc::clone(tracker);
     let journal = Arc::clone(journal);
-    Arc::new(move |notice: RetryNotice| {
-        tracker.record_notice(&notice);
-        journal(notice);
+    Arc::new(move |event: RetryEvent| match event {
+        RetryEvent::Wait(notice) => journal(notice),
+        RetryEvent::AttemptStarted { attempt } => tracker.record_started(attempt),
     })
 }
 
@@ -425,7 +405,7 @@ impl SessionEngine {
         let mut step_count: u32 = 0;
         let mut attempts_total: u32 = 0;
         let mut usage_total: Option<TokenUsage> = None;
-        let retry_sink: RetrySink = {
+        let retry_sink: RetryJournalSink = {
             let engine = self.clone();
             Arc::new(move |notice: RetryNotice| {
                 if let Err(error) = engine.record_provider_retry(session_id, turn_id, notice) {
@@ -1239,11 +1219,29 @@ mod attempt_tracker_tests {
         }
     }
 
+    fn journal() -> RetryJournalSink {
+        Arc::new(|_notice: RetryNotice| {})
+    }
+
+    #[test]
+    fn governor_rejection_after_retry_announcement_does_not_count_attempt() {
+        let tracker = AttemptTracker::new();
+        tracker.mark_started();
+        let sink = tracked_retry_sink(&tracker, &journal());
+        sink(RetryEvent::Wait(notice(2, 0)));
+        assert_eq!(
+            tracker.finish_error(),
+            1,
+            "an announced retry rejected before dispatch must not count"
+        );
+    }
+
     #[test]
     fn cancelled_call_keeps_started_attempt_but_not_unstarted_retry() {
         let tracker = AttemptTracker::new();
         tracker.mark_started();
-        tracker.record_notice(&notice(2, 60_000));
+        let sink = tracked_retry_sink(&tracker, &journal());
+        sink(RetryEvent::Wait(notice(2, 60_000)));
         assert_eq!(
             tracker.finish_cancelled(),
             1,
@@ -1252,27 +1250,33 @@ mod attempt_tracker_tests {
     }
 
     #[test]
-    fn cancelled_call_counts_retry_after_its_wait_elapsed() {
+    fn cancelled_call_counts_a_retry_only_after_the_attempt_starts() {
         let tracker = AttemptTracker::new();
         tracker.mark_started();
-        tracker.record_notice(&notice(2, 0));
+        let sink = tracked_retry_sink(&tracker, &journal());
+        sink(RetryEvent::Wait(notice(2, 0)));
+        sink(RetryEvent::AttemptStarted { attempt: 2 });
         assert_eq!(
             tracker.finish_cancelled(),
             2,
-            "a retry whose wait elapsed counts as an attempt"
+            "a retry counts once the backend reports it started"
         );
     }
 
     #[test]
-    fn failed_wrap_up_counts_announced_attempt_and_success_never_undercounts() {
+    fn failed_call_counts_started_attempts_and_success_never_undercounts() {
         let tracker = AttemptTracker::new();
         tracker.mark_started();
-        tracker.record_notice(&notice(2, 500));
+        let sink = tracked_retry_sink(&tracker, &journal());
+        sink(RetryEvent::Wait(notice(2, 500)));
+        sink(RetryEvent::AttemptStarted { attempt: 2 });
         assert_eq!(tracker.finish_error(), 2);
 
         let tracker = AttemptTracker::new();
         tracker.mark_started();
-        tracker.record_notice(&notice(3, 0));
+        let sink = tracked_retry_sink(&tracker, &journal());
+        sink(RetryEvent::Wait(notice(3, 0)));
+        sink(RetryEvent::AttemptStarted { attempt: 2 });
         assert_eq!(
             tracker.finish_success(1),
             2,

@@ -7,9 +7,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
+import { createRequire } from "node:module";
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+const desktopRoot = new URL("..", import.meta.url);
+const require = createRequire(new URL("package.json", desktopRoot).href);
+const ts = require("typescript");
 const tree = read("../src/components/project-tree.ts");
 const shellEvents = read("../src/components/shell-events.ts");
 const modals = read("../src/components/modals.ts");
@@ -49,9 +52,14 @@ test("session control keys exist in both locales", () => {
 });
 
 function loadTsModule(rel, stubs = {}) {
-  const desktopRoot = new URL("..", import.meta.url);
   const source = readFileSync(new URL(rel, desktopRoot), "utf8");
-  const outputText = stripTypeScriptTypes(source, { mode: "transform" });
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+    },
+    fileName: rel,
+  });
   const exportNames = new Set();
   for (const match of outputText.matchAll(/export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g)) {
     exportNames.add(match[1]);

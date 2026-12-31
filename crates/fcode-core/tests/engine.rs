@@ -113,12 +113,12 @@ impl ModelBackend for RetryingBackend {
         retry: Option<fcode_core::RetrySink>,
     ) -> Result<ModelStep, CoreError> {
         if let Some(sink) = retry {
-            sink(fcode_core::RetryNotice {
+            sink(fcode_core::RetryEvent::Wait(fcode_core::RetryNotice {
                 attempt: 2,
                 max_attempts: 3,
                 delay_ms: 250,
                 reason: "rate limited (HTTP 429)".to_string(),
-            });
+            }));
         }
         Ok(ModelStep {
             text: "recovered".to_string(),
@@ -809,12 +809,12 @@ impl ModelBackend for RetryWaitBackend {
         retry: Option<fcode_core::RetrySink>,
     ) -> Result<ModelStep, CoreError> {
         if let Some(sink) = retry {
-            sink(fcode_core::RetryNotice {
+            sink(fcode_core::RetryEvent::Wait(fcode_core::RetryNotice {
                 attempt: 2,
                 max_attempts: 3,
                 delay_ms: 60_000,
                 reason: "rate limited (HTTP 429)".to_string(),
-            });
+            }));
         }
         self.started.notify_waiters();
         std::future::pending::<()>().await;
