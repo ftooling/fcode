@@ -269,10 +269,26 @@ fn open_repo(cwd: &Path) -> Result<Option<OpenRepo>, CoreError> {
         }
     }
 
-    let discovered = gix::discover(cwd);
-    let repo = match discovered {
+    let repo = match gix::discover(cwd) {
         Ok(repo) => repo,
-        Err(_) => return Ok(None),
+        Err(error) => {
+            use gix::discover::upwards::Error as DiscoverError;
+            if matches!(
+                error.downcast_any_ref::<DiscoverError>(),
+                Some(
+                    DiscoverError::NoGitRepository { .. }
+                        | DiscoverError::NoGitRepositoryWithinCeiling { .. }
+                        | DiscoverError::NoGitRepositoryWithinFs { .. }
+                )
+            ) {
+                return Ok(None);
+            }
+            return Err(workspace_error(
+                cwd,
+                "cannot discover git repository at",
+                error,
+            ));
+        }
     };
     let workdir = repo.workdir().ok_or_else(|| {
         workspace_error(
@@ -901,12 +917,50 @@ mod tests {
     }
 
     #[test]
+    fn corrupted_parent_repo_config_is_reported_not_treated_as_missing_repo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("nested")).expect("nested");
+        init_repo(&repo);
+        fs::write(repo.join(".git/config"), "[core\n\tbroken = true\n").expect("corrupt config");
+
+        let err = capture_baseline(&repo.join("nested"))
+            .expect_err("corrupted parent repo must not look like no-repo");
+        match &err {
+            CoreError::Workspace(msg) => {
+                assert!(
+                    msg.contains("cannot discover git repository")
+                        || msg.contains("cannot open git repository"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected workspace error, got: {other}"),
+        }
+
+        let baseline = WorkspaceBaseline {
+            git: true,
+            ..WorkspaceBaseline::default()
+        };
+        let err = check_workspace(&repo.join("nested"), &baseline)
+            .expect_err("corrupted parent repo must fail preflight");
+        match &err {
+            CoreError::Workspace(msg) => {
+                assert!(
+                    !msg.contains("is not a git repository"),
+                    "must not degrade to missing-repo classification: {msg}"
+                );
+            }
+            other => panic!("expected workspace error, got: {other}"),
+        }
+    }
+
+    #[test]
     fn linked_worktree_git_removal_rejects_outer_repo_fallback() {
         let dir = tempfile::tempdir().expect("tempdir");
         let main = dir.path().join("main");
         init_repo(&main);
 
-        let worktree = dir.path().join("nested/worktree");
+        let worktree = main.join("nested/worktree");
         fs::create_dir_all(worktree.parent().expect("parent")).expect("parent");
         let output = Command::new("git")
             .current_dir(&main)
@@ -941,8 +995,12 @@ mod tests {
         let err = check_workspace(&worktree, &baseline).expect_err("must reject outer fallback");
         let msg = err.to_string();
         assert!(
-            msg.contains("identity changed") || msg.contains("missing"),
-            "{msg}"
+            msg.contains("identity changed"),
+            "expected worktree identity mismatch, got: {msg}"
+        );
+        assert!(
+            !msg.contains("workspace is missing"),
+            "must not degrade to missing workspace: {msg}"
         );
     }
 }

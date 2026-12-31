@@ -1303,11 +1303,24 @@ async fn branch_session(
         .map_err(|e| api_error(&e))?;
     {
         let _bind_guard = state.environments.lock_bind_sync();
-        if parent_local_only {
-            state.environments.restrict_local(summary.id);
-        } else {
-            state.environments.bind_session(summary.id, &parent_env_id);
+        // A concurrent rebind may have happened after creation; preserve it.
+        if state
+            .environments
+            .explicit_for_session(summary.id)
+            .is_none()
+        {
+            if parent_local_only {
+                state.environments.restrict_local(summary.id);
+            } else {
+                state.environments.bind_session(summary.id, &parent_env_id);
+            }
         }
+        let effective_env = state.environments.for_session(summary.id);
+        let want_remote = effective_env != crate::environments::DEFAULT_ENVIRONMENT_ID;
+        state
+            .engine
+            .set_remote_workspace(summary.id, want_remote)
+            .map_err(|e| api_error(&e))?;
     }
     Ok(Json(json!({ "session": summary })))
 }
@@ -1327,6 +1340,29 @@ pub struct HandoffBody {
     #[serde(default)]
     #[schema(nullable)]
     pub model: Option<String>,
+}
+
+fn normalize_handoff_cwd_for_environment(env_id: &str, cwd: &str) -> String {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Preserve already-normal remote POSIX paths; only translate Windows/URI forms.
+    let looks_windows_drive = {
+        let bytes = trimmed.as_bytes();
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    };
+    let looks_windows_unc = trimmed.starts_with("\\");
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_wsl_uri = lower.starts_with("wsl://") || lower.starts_with("wsl:");
+    let looks_ssh_uri = lower.starts_with("ssh://") || lower.starts_with("ssh:");
+    if looks_windows_drive || looks_windows_unc || looks_wsl_uri || looks_ssh_uri {
+        return crate::environments::normalize_remote_posix_path(env_id, trimmed);
+    }
+    if trimmed.starts_with('/') {
+        return crate::environments::normalize_remote_posix_path(env_id, trimmed);
+    }
+    crate::environments::normalize_remote_posix_path(env_id, trimmed)
 }
 
 fn build_handoff_summary(snapshot: &fcode_protocol::SessionSnapshot) -> String {
@@ -1435,8 +1471,13 @@ async fn handoff_session(
         let is_remote = parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
         (parent_env_id, is_remote, parent_local_only)
     };
+    let inherited_cwd = if is_remote {
+        normalize_handoff_cwd_for_environment(&parent_env_id, &snapshot.summary.cwd)
+    } else {
+        snapshot.summary.cwd.clone()
+    };
     let request = StartSessionRequest {
-        cwd: snapshot.summary.cwd.clone(),
+        cwd: inherited_cwd,
         model,
         title: Some(child_title),
         prompt: None,
@@ -1458,17 +1499,28 @@ async fn handoff_session(
     state.policies.set(child_id, policy);
     {
         let _bind_guard = state.environments.lock_bind_sync();
-        if parent_local_only {
-            state.environments.restrict_local(child_id);
-        } else {
-            state.environments.bind_session(child_id, &parent_env_id);
+        // A concurrent rebind may have happened after creation; preserve it.
+        if state.environments.explicit_for_session(child_id).is_none() {
+            if parent_local_only {
+                state.environments.restrict_local(child_id);
+            } else {
+                state.environments.bind_session(child_id, &parent_env_id);
+            }
         }
+        let effective_env = state.environments.for_session(child_id);
+        let want_remote = effective_env != crate::environments::DEFAULT_ENVIRONMENT_ID;
+        state
+            .engine
+            .set_remote_workspace(child_id, want_remote)
+            .map_err(|error| api_error(&error))?;
     }
+    let effective_env = state.environments.for_session(child_id);
+    let remote_workspace = effective_env != crate::environments::DEFAULT_ENVIRONMENT_ID;
     Ok(Json(json!({
         "parent_session_id": parent_id,
         "session": started.summary,
         "handoff_summary": summary,
-        "remote_workspace": is_remote,
+        "remote_workspace": remote_workspace,
     })))
 }
 
@@ -1797,6 +1849,166 @@ mod tests {
         assert_eq!(with.environment_id.as_deref(), Some("wsl-ubuntu"));
     }
 
+    #[test]
+    fn normalize_handoff_cwd_translates_windows_and_wsl_forms_for_remote_envs() {
+        assert_eq!(
+            normalize_handoff_cwd_for_environment("wsl:Ubuntu-24.04", r"C:\Users\user\work\repo"),
+            "/mnt/c/Users/user/work/repo"
+        );
+        assert_eq!(
+            normalize_handoff_cwd_for_environment(
+                "wsl:Ubuntu-24.04",
+                r"\\wsl.localhost\Ubuntu-24.04\home\user\work\repo"
+            ),
+            "/home/user/work/repo"
+        );
+        assert_eq!(
+            normalize_handoff_cwd_for_environment(
+                "wsl:Ubuntu-24.04",
+                "wsl://Ubuntu-24.04/home/user/work/repo"
+            ),
+            "/home/user/work/repo"
+        );
+        // Already-normal POSIX paths stay stable (no accidental mangling).
+        assert_eq!(
+            normalize_handoff_cwd_for_environment("ssh:devbox", "/srv/app"),
+            "/srv/app"
+        );
+        assert_eq!(
+            normalize_handoff_cwd_for_environment("wsl:Ubuntu-24.04", "  /home/user  "),
+            "/home/user"
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_and_handoff_preserve_local_only_parent_binding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        let app = router(state.clone());
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "parent",
+                "environment_id": "local",
+            })),
+        )
+        .await;
+        let parent = created["session"]["id"]
+            .as_str()
+            .expect("parent id")
+            .to_string();
+        let parent_id: fcode_protocol::SessionId = parent.parse().expect("uuid");
+        state.environments.restrict_local(parent_id);
+
+        let branched = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{parent}/branch"),
+            Some(json!({ "title": "child-branch" })),
+        )
+        .await;
+        let branch_id: fcode_protocol::SessionId = branched["session"]["id"]
+            .as_str()
+            .expect("branch id")
+            .parse()
+            .expect("uuid");
+        assert!(state.environments.is_local_only(branch_id));
+        assert_eq!(
+            state.environments.for_session(branch_id),
+            crate::environments::DEFAULT_ENVIRONMENT_ID
+        );
+        assert!(!state.engine.session_is_remote(branch_id));
+
+        let handoff = call_json(
+            app,
+            "POST",
+            &format!("/api/v1/sessions/{parent}/handoff"),
+            Some(json!({ "title": "child-handoff" })),
+        )
+        .await;
+        let handoff_id: fcode_protocol::SessionId = handoff["session"]["id"]
+            .as_str()
+            .expect("handoff id")
+            .parse()
+            .expect("uuid");
+        assert!(state.environments.is_local_only(handoff_id));
+        assert_eq!(
+            state.environments.for_session(handoff_id),
+            crate::environments::DEFAULT_ENVIRONMENT_ID
+        );
+        assert_eq!(handoff["remote_workspace"], json!(false));
+        assert!(!state.engine.session_is_remote(handoff_id));
+    }
+
+    #[tokio::test]
+    async fn branch_preserves_post_creation_child_rebind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+
+        let created = call_json(
+            router(state.clone()),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "parent",
+            })),
+        )
+        .await;
+        let parent_id: fcode_protocol::SessionId = created["session"]["id"]
+            .as_str()
+            .expect("parent id")
+            .parse()
+            .expect("uuid");
+
+        // Create child directly, then simulate a concurrent rebind + stale marker.
+        let child = state
+            .engine
+            .branch_session(parent_id, Some("child".into()), false)
+            .expect("branch");
+        state.environments.bind_session(child.id, "ssh:devbox");
+        state
+            .engine
+            .set_remote_workspace(child.id, false)
+            .expect("marker");
+
+        // Apply the same post-create reconciliation the handlers use.
+        {
+            let _bind_guard = state.environments.lock_bind_sync();
+            if state.environments.explicit_for_session(child.id).is_none() {
+                state.environments.bind_session(child.id, "local");
+            }
+            let effective_env = state.environments.for_session(child.id);
+            let want_remote = effective_env != crate::environments::DEFAULT_ENVIRONMENT_ID;
+            state
+                .engine
+                .set_remote_workspace(child.id, want_remote)
+                .expect("reconcile");
+        }
+
+        assert_eq!(
+            state.environments.explicit_for_session(child.id).as_deref(),
+            Some("ssh:devbox")
+        );
+        assert_eq!(state.environments.for_session(child.id), "ssh:devbox");
+        assert!(
+            state.engine.session_is_remote(child.id),
+            "marker must follow the preserved binding"
+        );
+    }
+
     #[async_trait]
     impl ModelBackend for DummyBackend {
         async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
@@ -2031,10 +2243,10 @@ mod tests {
             .expect("bytes");
         let body: Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(body["code"], json!("Workspace"));
+        let msg = body["message"].as_str().unwrap_or("<null>").to_string();
         assert!(
-            body["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("git directory"))
+            msg.contains("git directory"),
+            "unexpected message: {msg:?} full body: {body}"
         );
     }
 

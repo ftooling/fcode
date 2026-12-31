@@ -1134,32 +1134,33 @@ async fn bind_session_environment(
     let environment = lookup_environment(&body.environment_id).await?;
     let result = {
         let _bind_guard = state.environments.lock_bind_sync();
-        let previous_binding = state.environments.explicit_for_session(session);
         let was_local_only = state.environments.is_local_only(session);
-        if local_only {
+        let effective_env = if local_only {
+            DEFAULT_ENVIRONMENT_ID.to_string()
+        } else {
+            environment.id.clone()
+        };
+        let is_remote = effective_env != DEFAULT_ENVIRONMENT_ID;
+        // Update the persisted/in-memory remote marker before publishing the
+        // in-memory binding. `bind_session` is infallible after validation and
+        // the marker update, so in-flight tool calls cannot observe a binding
+        // that the engine has already rejected.
+        state
+            .engine
+            .set_remote_workspace(session, is_remote)
+            .map_err(core_error_response)?;
+        if local_only || was_local_only {
             state.environments.restrict_local(session);
+        } else {
+            state.environments.bind_session(session, &environment.id);
         }
-        state.environments.bind_session(session, &environment.id);
         let effective_env = state.environments.for_session(session);
         let is_remote = effective_env != DEFAULT_ENVIRONMENT_ID;
-        if let Err(error) = state.engine.set_remote_workspace(session, is_remote) {
-            // Restore routing state so the in-memory binding and persisted marker
-            // cannot diverge when the marker update fails.
-            if was_local_only {
-                state.environments.restrict_local(session);
-            } else if let Some(previous) = previous_binding {
-                state.environments.bind_session(session, &previous);
-            } else {
-                state.environments.unbind_session(session);
-            }
-            Err(core_error_response(error))
-        } else {
-            Ok(json!({
-                "session_id": id,
-                "environment_id": effective_env,
-                "remote_workspace": is_remote,
-            }))
-        }
+        Ok(json!({
+            "session_id": id,
+            "environment_id": effective_env,
+            "remote_workspace": is_remote,
+        }))
     };
     result.map(Json)
 }
