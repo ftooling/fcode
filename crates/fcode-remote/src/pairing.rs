@@ -546,14 +546,24 @@ impl PairingStore {
             .map(|(pairing_id, record)| (pairing_id, record.into()))
             .collect();
         for (pairing_id, local) in std::mem::take(&mut self.records) {
-            if let Some(disk) = records.get_mut(&pairing_id) {
-                let preserve = matches!(
-                    &local.status,
-                    PairingStatus::HostStarted { .. } | PairingStatus::VerifiedPending { .. }
-                );
-                if preserve && !disk.locked_out && !matches!(disk.status, PairingStatus::Verified) {
-                    disk.status = local.status;
-                }
+            let Some(disk) = records.get_mut(&pairing_id) else {
+                continue;
+            };
+            disk.attempts = disk.attempts.max(local.attempts);
+            disk.backoff_until_ms = disk.backoff_until_ms.max(local.backoff_until_ms);
+            if local.locked_out {
+                disk.locked_out = true;
+            }
+            if disk.locked_out {
+                disk.code.clear();
+                disk.backoff_until_ms = u64::MAX;
+            }
+            let preserve = matches!(
+                &local.status,
+                PairingStatus::HostStarted { .. } | PairingStatus::VerifiedPending { .. }
+            );
+            if preserve && !disk.locked_out && !matches!(disk.status, PairingStatus::Verified) {
+                disk.status = local.status;
             }
         }
         self.records = records;
@@ -887,14 +897,23 @@ impl PairingStore {
             self.records.insert(pairing_id.to_string(), consumed);
             return Err(error.into_error());
         }
-        match registry.register_device(&device_id, &label, &public_key_hex, scope, now_ms) {
+        match registry.register_device_classified(
+            &device_id,
+            &label,
+            &public_key_hex,
+            scope,
+            now_ms,
+        ) {
             Ok(registered) => Ok(registered),
             Err(error) => {
-                self.records.insert(pairing_id.to_string(), consumed);
-                // Best effort restore: registration failed, so keep the verified
-                // pairing recoverable for a retry instead of dropping it.
-                let _ = self.persist();
-                Err(error)
+                if !error.replaced_file() {
+                    self.records.insert(pairing_id.to_string(), consumed);
+                    // Best effort restore: registration failed before the
+                    // registry file was replaced, so keep the verified pairing
+                    // recoverable for a retry instead of dropping it.
+                    let _ = self.persist();
+                }
+                Err(error.into_error())
             }
         }
     }
@@ -1368,9 +1387,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn confirm_pairing_is_one_time_after_persist_failure_and_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let pairing_path = dir.path().join("remote-pairings.json");
-        let registry_path = dir.path().join("remote-devices.json");
+        let pairing_dir = tempfile::tempdir().expect("pairing tempdir");
+        let registry_dir = tempfile::tempdir().expect("registry tempdir");
+        let pairing_path = pairing_dir.path().join("remote-pairings.json");
+        let registry_path = registry_dir.path().join("remote-devices.json");
         let mut store = PairingStore::open(&pairing_path).expect("open store");
         let offer = store
             .create_pairing(
@@ -1386,7 +1406,7 @@ mod tests {
         let first_key = generate_device_keypair().expect("keypair").public_key_hex();
         let first = DeviceEnrollment::new("device-1", "laptop", first_key);
         let mut registry = DeviceRegistry::load(&registry_path).expect("registry");
-        let permissions = PermissionGuard::set(dir.path(), 0o500);
+        let permissions = PermissionGuard::set(pairing_dir.path(), 0o500);
         let error = store
             .confirm_pairing(&offer.pairing_id, true, first.clone(), &mut registry, 3_000)
             .expect_err("pairing persist must fail before enrollment");
@@ -1423,6 +1443,270 @@ mod tests {
             .expect_err("reused pairing must fail");
         assert!(matches!(error, RemoteError::PairingNotFound));
         assert_eq!(reopened_registry.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_host_failure_metadata_survives_persist_failure_and_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-pairings.json");
+        let mut store = PairingStore::open(&path).expect("open store");
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Read,
+                None,
+                DEFAULT_PAIRING_TTL,
+                1_000,
+            )
+            .expect("offer");
+        let wrong_code = if offer.code == "00000000" {
+            "00000001"
+        } else {
+            "00000000"
+        };
+        let (remote, remote_message) =
+            start_remote(&offer.pairing_id, wrong_code).expect("start remote");
+        let host_message = store
+            .start_host(&offer.pairing_id, 2_000)
+            .expect("start host");
+        let remote_done = remote.finish(&host_message).expect("remote finish");
+
+        let permissions = PermissionGuard::set(dir.path(), 0o500);
+        let error = store
+            .finish_host(
+                &offer.pairing_id,
+                &remote_message,
+                &remote_done.confirm_tag,
+                2_000,
+            )
+            .expect_err("persist after failure must fail");
+        assert!(
+            matches!(&error, RemoteError::Io(_)),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            store
+                .challenge(&offer.pairing_id)
+                .expect("challenge")
+                .attempts(),
+            1
+        );
+        drop(permissions);
+
+        let throttled = store
+            .start_host(&offer.pairing_id, 2_001)
+            .expect_err("backoff must survive reload");
+        assert!(
+            matches!(throttled, RemoteError::PairingThrottled { .. }),
+            "unexpected error: {throttled:?}"
+        );
+        assert_eq!(
+            store
+                .challenge(&offer.pairing_id)
+                .expect("challenge")
+                .attempts(),
+            1
+        );
+
+        let second_now = 2_000 + BACKOFF_MAX_MS;
+        let (remote, remote_message) =
+            start_remote(&offer.pairing_id, wrong_code).expect("start second remote");
+        let host_message = store
+            .start_host(&offer.pairing_id, second_now)
+            .expect("start host after backoff");
+        let remote_done = remote.finish(&host_message).expect("remote finish");
+        let error = store
+            .finish_host(
+                &offer.pairing_id,
+                &remote_message,
+                &remote_done.confirm_tag,
+                second_now,
+            )
+            .expect_err("wrong code must still fail");
+        assert!(matches!(error, RemoteError::PairingConfirmationFailed));
+        let reopened = PairingStore::open(&path).expect("reopen store");
+        assert_eq!(
+            reopened
+                .challenge(&offer.pairing_id)
+                .expect("reopened challenge")
+                .attempts(),
+            2
+        );
+        assert!(
+            !reopened
+                .challenge(&offer.pairing_id)
+                .expect("reopened challenge")
+                .is_locked_out()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confirm_pairing_restores_pairing_on_registry_failure_before_rename() {
+        let pairing_dir = tempfile::tempdir().expect("pairing tempdir");
+        let registry_dir = tempfile::tempdir().expect("registry tempdir");
+        let pairing_path = pairing_dir.path().join("remote-pairings.json");
+        let registry_path = registry_dir.path().join("remote-devices.json");
+        let mut registry = DeviceRegistry::load(&registry_path).expect("registry");
+        let existing_key = generate_device_keypair().expect("existing keypair");
+        registry
+            .register_device(
+                "device-0",
+                "existing",
+                &existing_key.public_key_hex(),
+                RemoteScope::Read,
+                500,
+            )
+            .expect("register existing device");
+        let mut store = PairingStore::open(&pairing_path).expect("open store");
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Prompt,
+                Some("laptop"),
+                DEFAULT_PAIRING_TTL,
+                1_000,
+            )
+            .expect("offer");
+        let (_, _) = complete_successful_exchange(&mut store, &offer, 2_000);
+        let enrollment = DeviceEnrollment::new(
+            "device-1",
+            "laptop",
+            generate_device_keypair().expect("keypair").public_key_hex(),
+        );
+
+        let permissions = PermissionGuard::set(registry_dir.path(), 0o500);
+        let error = store
+            .confirm_pairing(
+                &offer.pairing_id,
+                true,
+                enrollment.clone(),
+                &mut registry,
+                3_000,
+            )
+            .expect_err("registry write before rename must fail");
+        assert!(
+            matches!(&error, RemoteError::Io(_)),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(registry.len(), 1);
+        assert!(store.contains(&offer.pairing_id));
+        let reopened = PairingStore::open(&pairing_path).expect("reopen pairing store");
+        assert!(reopened.contains(&offer.pairing_id));
+        drop(permissions);
+
+        let registered = store
+            .confirm_pairing(&offer.pairing_id, true, enrollment, &mut registry, 3_000)
+            .expect("retry confirm after registry recovers");
+        assert_eq!(registered.device_id, "device-1");
+        assert_eq!(registry.len(), 2);
+        assert!(!store.contains(&offer.pairing_id));
+    }
+
+    #[test]
+    fn confirm_pairing_restores_pairing_on_duplicate_registration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pairing_path = dir.path().join("remote-pairings.json");
+        let registry_path = dir.path().join("remote-devices.json");
+        let mut registry = DeviceRegistry::load(&registry_path).expect("registry");
+        let existing_key = generate_device_keypair().expect("existing keypair");
+        registry
+            .register_device(
+                "device-1",
+                "existing",
+                &existing_key.public_key_hex(),
+                RemoteScope::Read,
+                500,
+            )
+            .expect("register existing device");
+        let mut store = PairingStore::open(&pairing_path).expect("open store");
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Prompt,
+                Some("laptop"),
+                DEFAULT_PAIRING_TTL,
+                1_000,
+            )
+            .expect("offer");
+        let (_, _) = complete_successful_exchange(&mut store, &offer, 2_000);
+
+        let duplicate_id = DeviceEnrollment::new(
+            "device-1",
+            "laptop",
+            generate_device_keypair().expect("keypair").public_key_hex(),
+        );
+        let error = store
+            .confirm_pairing(&offer.pairing_id, true, duplicate_id, &mut registry, 3_000)
+            .expect_err("duplicate device id must fail");
+        assert!(matches!(error, RemoteError::DeviceAlreadyRegistered(_)));
+        assert!(store.contains(&offer.pairing_id));
+        assert_eq!(registry.len(), 1);
+
+        let duplicate_key =
+            DeviceEnrollment::new("device-2", "laptop", existing_key.public_key_hex());
+        let error = store
+            .confirm_pairing(&offer.pairing_id, true, duplicate_key, &mut registry, 3_000)
+            .expect_err("duplicate public key must fail");
+        assert!(matches!(error, RemoteError::PublicKeyAlreadyRegistered(_)));
+        assert!(store.contains(&offer.pairing_id));
+        assert_eq!(registry.len(), 1);
+
+        let fresh = DeviceEnrollment::new(
+            "device-2",
+            "laptop",
+            generate_device_keypair().expect("keypair").public_key_hex(),
+        );
+        let registered = store
+            .confirm_pairing(&offer.pairing_id, true, fresh, &mut registry, 3_000)
+            .expect("confirm fresh enrollment");
+        assert_eq!(registered.device_id, "device-2");
+        assert_eq!(registry.len(), 2);
+        assert!(!store.contains(&offer.pairing_id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confirm_pairing_keeps_pairing_consumed_after_registry_rename_before_sync_failure() {
+        let pairing_dir = tempfile::tempdir().expect("pairing tempdir");
+        let registry_dir = tempfile::tempdir().expect("registry tempdir");
+        let pairing_path = pairing_dir.path().join("remote-pairings.json");
+        let registry_path = registry_dir.path().join("remote-devices.json");
+        let mut store = PairingStore::open(&pairing_path).expect("open store");
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Prompt,
+                Some("laptop"),
+                DEFAULT_PAIRING_TTL,
+                1_000,
+            )
+            .expect("offer");
+        let (_, _) = complete_successful_exchange(&mut store, &offer, 2_000);
+        let enrollment = DeviceEnrollment::new(
+            "device-1",
+            "laptop",
+            generate_device_keypair().expect("keypair").public_key_hex(),
+        );
+        let mut registry = DeviceRegistry::load(&registry_path).expect("registry");
+
+        let permissions = PermissionGuard::set(registry_dir.path(), 0o300);
+        let error = store
+            .confirm_pairing(&offer.pairing_id, true, enrollment, &mut registry, 3_000)
+            .expect_err("directory sync failure must surface");
+        assert!(
+            matches!(&error, RemoteError::Io(_)),
+            "unexpected error: {error:?}"
+        );
+        assert!(!store.contains(&offer.pairing_id));
+        let reopened = PairingStore::open(&pairing_path).expect("reopen pairing store");
+        assert!(!reopened.contains(&offer.pairing_id));
+        drop(permissions);
+
+        let persisted = DeviceRegistry::load(&registry_path).expect("reload registry");
+        assert_eq!(persisted.len(), 1);
+        assert!(persisted.get("device-1").is_some());
     }
 
     #[test]

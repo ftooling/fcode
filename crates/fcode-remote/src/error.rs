@@ -65,4 +65,6 @@ pub enum RemoteError {
     Io(#[from] std::io::Error),
     #[error("registry json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("audit log has a corrupt record at byte offset {offset}")]
+    AuditLogCorrupt { offset: usize },
 }

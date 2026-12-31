@@ -127,14 +127,26 @@ impl RemoteAuditLog {
         let mut file = options.open(&self.path)?;
         let mut existing = Vec::new();
         file.read_to_end(&mut existing)?;
-        let analysis = analyze_existing(&existing);
-        if let Some(corrupt_start) = analysis.corrupt_start {
-            quarantine_corrupt_tail(&self.path, &existing[corrupt_start..])?;
-            file.set_len(analysis.clean_len as u64)?;
-        }
-        file.seek(SeekFrom::Start(analysis.clean_len as u64))?;
+        let (clean_len, needs_newline) = match analyze_existing(&existing) {
+            ExistingAnalysis::Clean {
+                clean_len,
+                needs_newline,
+            } => (clean_len, needs_newline),
+            ExistingAnalysis::CorruptTail {
+                clean_len,
+                corrupt_start,
+            } => {
+                quarantine_corrupt_tail(&self.path, &existing[corrupt_start..])?;
+                file.set_len(clean_len as u64)?;
+                (clean_len, false)
+            }
+            ExistingAnalysis::CorruptMiddle { offset } => {
+                return Err(RemoteError::AuditLogCorrupt { offset });
+            }
+        };
+        file.seek(SeekFrom::Start(clean_len as u64))?;
         let mut record = Vec::with_capacity(line.len() + 1);
-        if analysis.needs_newline {
+        if needs_newline {
             record.push(b'\n');
         }
         record.extend_from_slice(&line);
@@ -152,35 +164,44 @@ impl RemoteAuditLog {
         let mut events = Vec::new();
         for line in BufReader::new(file).lines() {
             let line = line?;
-            if line.trim().is_empty() {
+            let trimmed = trim_audit_whitespace(line.as_bytes());
+            if trimmed.is_empty() {
                 continue;
             }
-            events.push(serde_json::from_str(&line)?);
+            events.push(serde_json::from_slice(trimmed)?);
         }
         Ok(events)
     }
 }
 
-struct ExistingAnalysis {
-    clean_len: usize,
-    needs_newline: bool,
-    corrupt_start: Option<usize>,
+enum ExistingAnalysis {
+    Clean {
+        clean_len: usize,
+        needs_newline: bool,
+    },
+    CorruptTail {
+        clean_len: usize,
+        corrupt_start: usize,
+    },
+    CorruptMiddle {
+        offset: usize,
+    },
 }
 
 fn is_valid_audit_line(line: &[u8]) -> bool {
-    let trimmed = trim_ascii_whitespace(line);
+    let trimmed = trim_audit_whitespace(line);
     trimmed.is_empty() || serde_json::from_slice::<RemoteAuditEvent>(trimmed).is_ok()
 }
 
-fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+fn trim_audit_whitespace(mut bytes: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = bytes.split_first() {
-        if !first.is_ascii_whitespace() {
+        if !matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
             break;
         }
         bytes = rest;
     }
     while let Some((&last, rest)) = bytes.split_last() {
-        if !last.is_ascii_whitespace() {
+        if !matches!(last, b' ' | b'\t' | b'\r' | b'\n') {
             break;
         }
         bytes = rest;
@@ -197,30 +218,29 @@ fn analyze_existing(existing: &[u8]) -> ExistingAnalysis {
                 offset = line_end + 1;
                 continue;
             }
-            return ExistingAnalysis {
+            if line_end + 1 < existing.len() {
+                return ExistingAnalysis::CorruptMiddle { offset };
+            }
+            return ExistingAnalysis::CorruptTail {
                 clean_len: offset,
-                needs_newline: false,
-                corrupt_start: Some(offset),
+                corrupt_start: offset,
             };
         }
         let tail = &existing[offset..];
         if is_valid_audit_line(tail) {
-            return ExistingAnalysis {
+            return ExistingAnalysis::Clean {
                 clean_len: existing.len(),
                 needs_newline: true,
-                corrupt_start: None,
             };
         }
-        return ExistingAnalysis {
+        return ExistingAnalysis::CorruptTail {
             clean_len: offset,
-            needs_newline: false,
-            corrupt_start: Some(offset),
+            corrupt_start: offset,
         };
     }
-    ExistingAnalysis {
+    ExistingAnalysis::Clean {
         clean_len: existing.len(),
         needs_newline: false,
-        corrupt_start: None,
     }
 }
 
@@ -424,5 +444,67 @@ mod tests {
         corrupt_path.push(".corrupt-1");
         let preserved = std::fs::read(PathBuf::from(corrupt_path)).expect("corrupt tail preserved");
         assert_eq!(preserved, truncated);
+    }
+
+    #[test]
+    fn audit_validation_and_reader_agree_on_whitespace() {
+        let event = RemoteAuditEvent::Authenticated {
+            device_id: "dev-1".to_string(),
+            at_ms: 10,
+        };
+        let json = serde_json::to_string(&event).expect("serialize event");
+        let padded = format!(" \t\r{json}\t ");
+        assert!(is_valid_audit_line(padded.as_bytes()));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-audit.jsonl");
+        std::fs::write(&path, format!("{padded}\n")).expect("seed padded line");
+        let log = RemoteAuditLog::new(&path);
+        assert_eq!(log.events().expect("read padded line"), vec![event]);
+
+        let form_feed = format!("\u{000c}{json}");
+        assert!(!is_valid_audit_line(form_feed.as_bytes()));
+        let form_feed_path = dir.path().join("remote-audit-form-feed.jsonl");
+        std::fs::write(&form_feed_path, format!("{form_feed}\n")).expect("seed form feed line");
+        let form_feed_log = RemoteAuditLog::new(&form_feed_path);
+        assert!(form_feed_log.events().is_err());
+    }
+
+    #[test]
+    fn audit_log_rejects_middle_corruption_without_truncating_later_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-audit.jsonl");
+        let first = RemoteAuditEvent::Revoked {
+            device_id: "dev-1".to_string(),
+            at_ms: 10,
+        };
+        let last = RemoteAuditEvent::Authenticated {
+            device_id: "dev-2".to_string(),
+            at_ms: 30,
+        };
+        let mut seeded = serde_json::to_vec(&first).expect("serialize first event");
+        seeded.push(b'\n');
+        seeded.extend_from_slice(b"{\"event\":\"authenticated\",\"truncated\":\n");
+        seeded.extend_from_slice(&serde_json::to_vec(&last).expect("serialize last event"));
+        seeded.push(b'\n');
+        std::fs::write(&path, &seeded).expect("seed log with middle corruption");
+
+        let log = RemoteAuditLog::new(&path);
+        let next = RemoteAuditEvent::Authenticated {
+            device_id: "dev-3".to_string(),
+            at_ms: 40,
+        };
+        let error = log
+            .append(&next)
+            .expect_err("middle corruption must be rejected");
+        assert!(
+            matches!(error, RemoteError::AuditLogCorrupt { .. }),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(std::fs::read(&path).expect("read unchanged log"), seeded);
+
+        let mut corrupt_path = path.as_os_str().to_os_string();
+        corrupt_path.push(".corrupt-1");
+        assert!(!PathBuf::from(corrupt_path).exists());
     }
 }

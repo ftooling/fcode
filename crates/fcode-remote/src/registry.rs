@@ -52,6 +52,40 @@ impl SaveFailure {
             Self::AfterRename(error) => error,
         }
     }
+
+    fn into_register_failure(self) -> RegisterFailure {
+        match self {
+            Self::BeforeRename(error) => RegisterFailure::BeforeRename(error),
+            #[cfg(unix)]
+            Self::AfterRename(error) => RegisterFailure::AfterRename(error),
+        }
+    }
+}
+
+/// Registration failure together with whether the registry file was already
+/// replaced before the error occurred.
+pub(crate) enum RegisterFailure {
+    BeforeRename(RemoteError),
+    #[cfg(unix)]
+    AfterRename(RemoteError),
+}
+
+impl RegisterFailure {
+    pub(crate) fn replaced_file(&self) -> bool {
+        match self {
+            Self::BeforeRename(_) => false,
+            #[cfg(unix)]
+            Self::AfterRename(_) => true,
+        }
+    }
+
+    pub(crate) fn into_error(self) -> RemoteError {
+        match self {
+            Self::BeforeRename(error) => error,
+            #[cfg(unix)]
+            Self::AfterRename(error) => error,
+        }
+    }
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -279,21 +313,6 @@ impl DeviceRegistry {
         Ok(())
     }
 
-    fn persist_or_rollback(
-        &mut self,
-        previous: BTreeMap<String, RemoteDeviceRecord>,
-    ) -> Result<(), RemoteError> {
-        match self.save_classified() {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                if !error.replaced_file() {
-                    self.devices = previous;
-                }
-                Err(error.into_error())
-            }
-        }
-    }
-
     /// Register a newly paired device. Existing device ids and existing public
     /// keys are rejected so key rotation always requires a fresh pairing with a
     /// new device identity instead of a silent key replacement.
@@ -305,24 +324,40 @@ impl DeviceRegistry {
         scope: RemoteScope,
         now_ms: u64,
     ) -> Result<RemoteDeviceRecord, RemoteError> {
-        let device_id = validate_device_id(device_id)?;
-        let public_key_hex = normalize_public_key_hex(public_key_hex)?;
-        let label = normalize_label(label)?;
+        self.register_device_classified(device_id, label, public_key_hex, scope, now_ms)
+            .map_err(RegisterFailure::into_error)
+    }
+
+    pub(crate) fn register_device_classified(
+        &mut self,
+        device_id: &str,
+        label: &str,
+        public_key_hex: &str,
+        scope: RemoteScope,
+        now_ms: u64,
+    ) -> Result<RemoteDeviceRecord, RegisterFailure> {
+        let device_id = validate_device_id(device_id).map_err(RegisterFailure::BeforeRename)?;
+        let public_key_hex =
+            normalize_public_key_hex(public_key_hex).map_err(RegisterFailure::BeforeRename)?;
+        let label = normalize_label(label).map_err(RegisterFailure::BeforeRename)?;
         let _process_guard = REGISTRY_WRITE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _lock = acquire_registry_lock(&self.path)?;
-        self.reload_from_disk()?;
+        let _lock = acquire_registry_lock(&self.path).map_err(RegisterFailure::BeforeRename)?;
+        self.reload_from_disk()
+            .map_err(RegisterFailure::BeforeRename)?;
         if self.devices.contains_key(&device_id) {
-            return Err(RemoteError::DeviceAlreadyRegistered(device_id));
+            return Err(RegisterFailure::BeforeRename(
+                RemoteError::DeviceAlreadyRegistered(device_id),
+            ));
         }
         if let Some(existing) = self
             .devices
             .values()
             .find(|record| record.public_key_hex == public_key_hex)
         {
-            return Err(RemoteError::PublicKeyAlreadyRegistered(
-                existing.device_id.clone(),
+            return Err(RegisterFailure::BeforeRename(
+                RemoteError::PublicKeyAlreadyRegistered(existing.device_id.clone()),
             ));
         }
         let record = RemoteDeviceRecord {
@@ -336,8 +371,15 @@ impl DeviceRegistry {
         };
         let previous = self.devices.clone();
         self.devices.insert(device_id, record.clone());
-        self.persist_or_rollback(previous)?;
-        Ok(record)
+        match self.save_classified() {
+            Ok(()) => Ok(record),
+            Err(error) => {
+                if !error.replaced_file() {
+                    self.devices = previous;
+                }
+                Err(error.into_register_failure())
+            }
+        }
     }
 
     /// Revoke a device immediately. Revocation is persisted and blocks every
