@@ -316,6 +316,7 @@ pub(super) fn dispatch_slash(
             let cwd = state.workspace.clone();
             let packs = state.vertical_packs.clone();
             let active_vertical = state.active_vertical_id.clone();
+            let display_vertical = active_vertical.clone();
             let scope = SelectionScope::new(state.session.clone(), state.selection_generation);
             runtime.spawn(async move {
                 let rows = match active_vertical {
@@ -324,9 +325,11 @@ pub(super) fn dispatch_slash(
                             .iter()
                             .find(|pack| pack["id"].as_str() == Some(vertical_id.as_str()))
                         else {
-                            let _ = tx.send(UiEvent::Panels(vec![format!(
-                                "vertical `{vertical_id}` is not loaded"
-                            )]));
+                            let _ = tx.send(UiEvent::Panels {
+                                rows: vec![format!("vertical `{vertical_id}` is not loaded")],
+                                scope,
+                                vertical: Some(vertical_id),
+                            });
                             return;
                         };
                         let mut rows = Vec::new();
@@ -376,7 +379,7 @@ pub(super) fn dispatch_slash(
                                     }
                                 };
                                 let _ = tx.send(UiEvent::PackSettings {
-                                    scope,
+                                    scope: scope.clone(),
                                     vertical: vertical_id.clone(),
                                     value,
                                 });
@@ -419,7 +422,11 @@ pub(super) fn dispatch_slash(
                         rows
                     }
                 };
-                let _ = tx.send(UiEvent::Panels(rows));
+                let _ = tx.send(UiEvent::Panels {
+                    rows,
+                    scope,
+                    vertical: display_vertical,
+                });
             });
         }
         "/vertical" => {
@@ -517,11 +524,15 @@ pub(super) fn dispatch_slash(
                                     }
                                 }
                                 let _ = tx.send(UiEvent::PackSettings {
-                                    scope,
-                                    vertical: vertical_id,
+                                    scope: scope.clone(),
+                                    vertical: vertical_id.clone(),
                                     value,
                                 });
-                                let _ = tx.send(UiEvent::Panels(rows));
+                                let _ = tx.send(UiEvent::Panels {
+                                    rows,
+                                    scope,
+                                    vertical: Some(vertical_id),
+                                });
                             }
                             Err(error) => {
                                 let _ = tx.send(UiEvent::Error(format!(

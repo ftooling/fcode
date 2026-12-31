@@ -628,10 +628,18 @@ pub(super) fn apply_ui_event(
             state.plugins_rows = rows;
             state.open_mode(Mode::Plugins);
         }
-        UiEvent::Panels(rows) => {
-            state.panels_rows = rows;
-            state.open_mode(Mode::Panels);
-            state.set_status("panels · Esc closes · Up/Down scroll");
+        UiEvent::Panels {
+            rows,
+            scope,
+            vertical,
+        } => {
+            if scope.matches(state.session.as_deref(), state.selection_generation)
+                && state.active_vertical_id == vertical
+            {
+                state.panels_rows = rows;
+                state.open_mode(Mode::Panels);
+                state.set_status("panels · Esc closes · Up/Down scroll");
+            }
         }
         UiEvent::Notes(value) => {
             state.notes = value["notes"].as_array().cloned().unwrap_or_default();
@@ -1307,6 +1315,62 @@ mod tests {
         );
         assert_eq!(state.pack_settings.len(), 1);
         assert_eq!(state.pack_settings[0].value, "https://new.test");
+    }
+
+    #[test]
+    fn stale_panels_display_is_discarded_after_session_or_vertical_change() {
+        let mut state = AppState {
+            session: Some("session-a".to_string()),
+            selection_generation: 1,
+            active_vertical_id: Some("pack-a".to_string()),
+            panels_rows: vec!["previous rows".to_string()],
+            ..Default::default()
+        };
+        let stale_scope = SelectionScope::new(Some("session-a".to_string()), 1);
+        let active = Arc::new(Mutex::new(Some("session-b".to_string())));
+        state.switch_session("session-b".to_string());
+        apply_ui_event(
+            &mut state,
+            UiEvent::Panels {
+                rows: vec!["session A pack settings".to_string()],
+                scope: stale_scope,
+                vertical: Some("pack-a".to_string()),
+            },
+            &active,
+        );
+        assert_eq!(state.panels_rows, vec!["previous rows".to_string()]);
+        assert_eq!(
+            state.mode,
+            Mode::Chat,
+            "a stale settings response must not open the Panels overlay"
+        );
+
+        state.active_vertical_id = Some("pack-b".to_string());
+        let current_scope =
+            SelectionScope::new(Some("session-b".to_string()), state.selection_generation);
+        apply_ui_event(
+            &mut state,
+            UiEvent::Panels {
+                rows: vec!["pack A settings".to_string()],
+                scope: current_scope.clone(),
+                vertical: Some("pack-a".to_string()),
+            },
+            &active,
+        );
+        assert_eq!(state.panels_rows, vec!["previous rows".to_string()]);
+        assert_eq!(state.mode, Mode::Chat);
+
+        apply_ui_event(
+            &mut state,
+            UiEvent::Panels {
+                rows: vec!["pack B settings".to_string()],
+                scope: current_scope,
+                vertical: Some("pack-b".to_string()),
+            },
+            &active,
+        );
+        assert_eq!(state.panels_rows, vec!["pack B settings".to_string()]);
+        assert_eq!(state.mode, Mode::Panels);
     }
 
     #[test]

@@ -843,8 +843,15 @@ pub enum UiEvent {
     ProvidersManage(Vec<String>),
     /// Cordis plugins overlay rows.
     Plugins(Vec<String>),
-    /// Declarative vertical panel rows.
-    Panels(Vec<String>),
+    /// Declarative vertical panel rows bound to their originating selection.
+    Panels {
+        /// Rows to display.
+        rows: Vec<String>,
+        /// Selection that requested this display.
+        scope: SelectionScope,
+        /// Active vertical id captured when the display was requested.
+        vertical: Option<String>,
+    },
     /// Per-session notes object.
     Notes(Value),
     /// Session vertical activation object bound to its originating selection.
