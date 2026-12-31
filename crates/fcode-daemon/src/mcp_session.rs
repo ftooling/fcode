@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fcode_mcp::{ExternalMcpTool, McpClient, McpClientError, McpServerConfig};
 use fcode_protocol::SessionId;
@@ -33,6 +33,11 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 const MANIFEST_CACHE_TTL_SECONDS: i64 = 30 * 24 * 60 * 60;
 /// Maximum tolerated clock skew for cached manifest timestamps.
 const MANIFEST_CACHE_FUTURE_SKEW_SECONDS: i64 = 5 * 60;
+/// Bound on waiting for pending background discovery before retrying a
+/// namespaced tool lookup.
+const PENDING_DISCOVERY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Poll interval while waiting for pending background MCP discovery.
+const PENDING_DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Serializes read-modify-write cycles for the shared manifest cache file.
 static MANIFEST_CACHE_WRITE_LOCK: StdMutex<()> = StdMutex::new(());
 
@@ -47,12 +52,18 @@ pub struct McpToolDescriptor {
     pub parameters: Value,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct NamespacedTool {
     namespaced: String,
     original: String,
     description: String,
     parameters: Value,
+}
+
+#[derive(Debug, Clone)]
+struct AdvertisedTool {
+    server: String,
+    schema_sha256: String,
 }
 
 struct ServerEntry {
@@ -307,62 +318,20 @@ pub fn load_manifest_cache(cache_path: &Path) -> BTreeMap<String, CachedMcpManif
         .collect()
 }
 
-#[derive(Default)]
-struct ConnectCleanup {
-    entries: Vec<Arc<ServerEntry>>,
-    armed: bool,
-}
-
-impl ConnectCleanup {
-    fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-        self.entries.clear();
-    }
-
-    async fn close_all(&mut self) {
-        self.armed = false;
-        for entry in std::mem::take(&mut self.entries) {
-            entry.cancel.cancel();
-            let mut guard = entry.client.lock().await;
-            if let Some(mut client) = guard.take() {
-                client.close().await;
-            }
-        }
-    }
-}
-
-impl Drop for ConnectCleanup {
-    fn drop(&mut self) {
-        if !self.armed || self.entries.is_empty() {
-            return;
-        }
-        let entries = std::mem::take(&mut self.entries);
-        self.armed = false;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                for entry in entries {
-                    entry.cancel.cancel();
-                    let mut guard = entry.client.lock().await;
-                    if let Some(mut client) = guard.take() {
-                        client.close().await;
-                    }
-                }
-            });
-        }
-    }
-}
-
-#[derive(Default)]
 struct SessionEntry {
     servers: Vec<Arc<ServerEntry>>,
     failed_servers: BTreeMap<String, String>,
+    advertised_tools: StdMutex<HashMap<String, AdvertisedTool>>,
+}
+
+impl Default for SessionEntry {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            failed_servers: BTreeMap::new(),
+            advertised_tools: StdMutex::new(HashMap::new()),
+        }
+    }
 }
 
 /// Snapshot of one session's connected MCP servers and tools.
@@ -379,6 +348,7 @@ pub struct McpSessionRegistry {
     sessions: Arc<RwLock<HashMap<SessionId, SessionEntry>>>,
     manifest_cache_path: RwLock<Option<PathBuf>>,
     connect_limiter: Arc<Semaphore>,
+    publish_lock: Arc<StdMutex<()>>,
 }
 
 impl Default for McpSessionRegistry {
@@ -387,6 +357,7 @@ impl Default for McpSessionRegistry {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             manifest_cache_path: RwLock::new(None),
             connect_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+            publish_lock: Arc::new(StdMutex::new(())),
         }
     }
 }
@@ -464,53 +435,68 @@ impl McpSessionRegistry {
             .map(load_manifest_cache)
             .unwrap_or_default();
         let mut newly_connected: Vec<Arc<ServerEntry>> = Vec::new();
-        for config in configs {
-            if !config.enabled {
-                continue;
+        let replaced = {
+            let _publish = self
+                .publish_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for config in configs {
+                if !config.enabled {
+                    continue;
+                }
+                let trusted = config.trusted.unwrap_or(default_trusted);
+                let expected_fingerprint = server_fingerprint(config);
+                let cached_tools: Vec<ExternalMcpTool> = cached
+                    .get(&config.name)
+                    .filter(|manifest| manifest.server_fingerprint == expected_fingerprint)
+                    .map(|manifest| {
+                        manifest
+                            .tools
+                            .iter()
+                            .map(|tool| ExternalMcpTool {
+                                name: tool.name.clone(),
+                                description: tool.description.clone(),
+                                input_schema: tool.input_schema.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let tools = namespace_tools(
+                    &config.name,
+                    &cached_tools,
+                    &self.existing_tool_names(session_id, &newly_connected),
+                );
+                let entry = Arc::new(ServerEntry {
+                    config: config.clone(),
+                    trusted: AtomicBool::new(trusted),
+                    ephemeral: false,
+                    client: Mutex::new(None),
+                    connect_gate: Mutex::new(()),
+                    connected: AtomicBool::new(false),
+                    tools: std::sync::RwLock::new(tools),
+                    reconnect_error: std::sync::RwLock::new(None),
+                    cancel: CancellationToken::new(),
+                });
+                newly_connected.push(entry);
             }
-            let trusted = config.trusted.unwrap_or(default_trusted);
-            let expected_fingerprint = server_fingerprint(config);
-            let cached_tools: Vec<ExternalMcpTool> = cached
-                .get(&config.name)
-                .filter(|manifest| manifest.server_fingerprint == expected_fingerprint)
-                .map(|manifest| {
-                    manifest
-                        .tools
-                        .iter()
-                        .map(|tool| ExternalMcpTool {
-                            name: tool.name.clone(),
-                            description: tool.description.clone(),
-                            input_schema: tool.input_schema.clone(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let tools = namespace_tools(
-                &config.name,
-                &cached_tools,
-                &self.existing_tool_names(session_id, &newly_connected),
-            );
-            let entry = Arc::new(ServerEntry {
-                config: config.clone(),
-                trusted: AtomicBool::new(trusted),
-                ephemeral: false,
-                client: Mutex::new(None),
-                connect_gate: Mutex::new(()),
-                connected: AtomicBool::new(false),
-                tools: std::sync::RwLock::new(tools),
-                reconnect_error: std::sync::RwLock::new(None),
-                cancel: CancellationToken::new(),
-            });
-            newly_connected.push(entry);
-        }
-        let replaced = self.insert_entries(session_id, &newly_connected);
+            self.insert_entries(session_id, &newly_connected)
+        };
         self.dispose_entries(replaced).await;
         for entry in newly_connected {
             let sessions = Arc::clone(&self.sessions);
             let cache_path = cache_path.clone();
             let limiter = Arc::clone(&self.connect_limiter);
+            let publish_lock = Arc::clone(&self.publish_lock);
             tokio::spawn(async move {
-                run_background_connect(sessions, cache_path, limiter, session_id, entry).await;
+                run_background_connect(
+                    sessions,
+                    cache_path,
+                    limiter,
+                    publish_lock,
+                    session_id,
+                    entry,
+                )
+                .await;
             });
         }
         Ok(self.session_view(session_id).unwrap_or(SessionMcpView {
@@ -526,61 +512,68 @@ impl McpSessionRegistry {
         default_trusted: bool,
         cache_path: Option<&Path>,
     ) -> Result<SessionMcpView, String> {
-        let mut newly_connected: Vec<Arc<ServerEntry>> = Vec::new();
-        let mut cleanup = ConnectCleanup::new();
+        let mut connected: Vec<(McpServerConfig, McpClient)> = Vec::new();
         for config in configs {
             if !config.enabled {
                 continue;
             }
-            let cancel = CancellationToken::new();
-            let client = match connect_with_retries(config, &cancel).await {
+            let client = match McpClient::connect(config.clone()).await {
                 Ok(client) => client,
                 Err(error) => {
-                    cleanup.close_all().await;
+                    for (_, mut client) in connected {
+                        client.close().await;
+                    }
                     return Err(format!(
                         "MCP server `{}` failed to connect: {error}",
                         config.name
                     ));
                 }
             };
-            let trusted = config.trusted.unwrap_or(default_trusted);
-            let tools = namespace_tools(
-                &config.name,
-                client.tools(),
-                &self.existing_tool_names(session_id, &newly_connected),
-            );
-            if let Some(path) = cache_path
-                && let Err(error) = persist_namespaced_manifest_cache(path, config, &tools)
-            {
-                tracing::warn!(
-                    server = config.name.as_str(),
-                    %error,
-                    "failed to persist MCP manifest cache"
-                );
-            }
-            let entry = Arc::new(ServerEntry {
-                config: config.clone(),
-                trusted: AtomicBool::new(trusted),
-                ephemeral: true,
-                client: Mutex::new(Some(client)),
-                connect_gate: Mutex::new(()),
-                connected: AtomicBool::new(true),
-                tools: std::sync::RwLock::new(tools),
-                reconnect_error: std::sync::RwLock::new(None),
-                cancel: CancellationToken::new(),
-            });
-            cleanup.entries.push(Arc::clone(&entry));
-            newly_connected.push(entry);
+            connected.push((config.clone(), client));
         }
-        if newly_connected.is_empty() {
-            cleanup.disarm();
+        if connected.is_empty() {
             return Ok(self.session_view(session_id).unwrap_or(SessionMcpView {
                 servers: Vec::new(),
                 tool_count: 0,
             }));
         }
-        let replaced = self.insert_entries(session_id, &newly_connected);
-        cleanup.disarm();
+        let mut newly_connected: Vec<Arc<ServerEntry>> = Vec::new();
+        let replaced = {
+            let _publish = self
+                .publish_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (config, client) in connected {
+                let trusted = config.trusted.unwrap_or(default_trusted);
+                let tools = namespace_tools(
+                    &config.name,
+                    client.tools(),
+                    &self.existing_tool_names(session_id, &newly_connected),
+                );
+                if let Some(path) = cache_path
+                    && let Err(error) = persist_namespaced_manifest_cache(path, &config, &tools)
+                {
+                    tracing::warn!(
+                        server = config.name.as_str(),
+                        %error,
+                        "failed to persist MCP manifest cache"
+                    );
+                }
+                let entry = Arc::new(ServerEntry {
+                    config: config.clone(),
+                    trusted: AtomicBool::new(trusted),
+                    ephemeral: true,
+                    client: Mutex::new(Some(client)),
+                    connect_gate: Mutex::new(()),
+                    connected: AtomicBool::new(true),
+                    tools: std::sync::RwLock::new(tools),
+                    reconnect_error: std::sync::RwLock::new(None),
+                    cancel: CancellationToken::new(),
+                });
+                newly_connected.push(entry);
+            }
+            self.insert_entries(session_id, &newly_connected)
+        };
         self.dispose_entries(replaced).await;
         Ok(self.session_view(session_id).unwrap_or(SessionMcpView {
             servers: Vec::new(),
@@ -678,6 +671,12 @@ impl McpSessionRegistry {
             for name in names {
                 entry.failed_servers.remove(name);
             }
+            let mut advertised = entry
+                .advertised_tools
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            advertised.retain(|_, tool| !names.iter().any(|name| name == &tool.server));
+            drop(advertised);
             if entry.servers.is_empty() && entry.failed_servers.is_empty() {
                 sessions.remove(&session_id);
             }
@@ -723,12 +722,20 @@ impl McpSessionRegistry {
             return Vec::new();
         };
         let mut tools = Vec::new();
+        let mut advertised = HashMap::new();
         for server in &entry.servers {
             let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
             for tool in guard.iter() {
                 if is_tool_disabled(&server.config, tool) {
                     continue;
                 }
+                advertised.insert(
+                    tool.namespaced.clone(),
+                    AdvertisedTool {
+                        server: server.config.name.clone(),
+                        schema_sha256: schema_digest(&tool.parameters),
+                    },
+                );
                 tools.push(McpToolDescriptor {
                     name: tool.namespaced.clone(),
                     description: format!("[mcp:{}] {}", server.config.name, tool.description),
@@ -736,6 +743,10 @@ impl McpSessionRegistry {
                 });
             }
         }
+        *entry
+            .advertised_tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = advertised;
         tools
     }
 
@@ -747,20 +758,18 @@ impl McpSessionRegistry {
             .sessions
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sessions.get(&session_id).is_some_and(|entry| {
-            entry.servers.iter().any(|server| {
-                server.trusted.load(Ordering::SeqCst)
-                    && server
-                        .tools
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .iter()
-                        .any(|tool| {
-                            !is_tool_disabled(&server.config, tool)
-                                && tool.namespaced == namespaced_tool
-                        })
-            })
-        })
+        let Some(entry) = sessions.get(&session_id) else {
+            return false;
+        };
+        for server in &entry.servers {
+            let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
+            if guard.iter().any(|tool| {
+                !is_tool_disabled(&server.config, tool) && tool.namespaced == namespaced_tool
+            }) {
+                return server.trusted.load(Ordering::SeqCst);
+            }
+        }
+        false
     }
 
     /// Update the default trust policy for ephemeral host-injected servers
@@ -793,64 +802,70 @@ impl McpSessionRegistry {
         namespaced: &str,
         arguments: Value,
     ) -> Result<String, String> {
-        let target = {
-            let sessions = self
-                .sessions
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(entry) = sessions.get(&session_id) else {
-                return Err("no external MCP servers connected for the session".to_string());
-            };
-            let mut found = None;
-            for server in &entry.servers {
-                let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
-                if let Some(tool) = guard.iter().find(|tool| tool.namespaced == namespaced) {
-                    if is_tool_disabled(&server.config, tool) {
-                        return Err(format!(
-                            "MCP tool `{namespaced}` is disabled for server `{}`",
-                            server.config.name
-                        ));
-                    }
-                    found = Some((
-                        Arc::clone(server),
-                        tool.original.clone(),
-                        schema_digest(&tool.parameters),
-                    ));
-                    break;
-                }
-            }
-            found
-        };
-        let Some((server, original, expected_schema)) = target else {
+        let mut target = self.lookup_tool_target(session_id, namespaced)?;
+        if target.is_none()
+            && self
+                .wait_for_pending_discovery(session_id, namespaced)
+                .await
+        {
+            target = self.lookup_tool_target(session_id, namespaced)?;
+        }
+        let Some((server, original, lookup_schema)) = target else {
             return Err(format!("unknown external MCP tool `{namespaced}`"));
         };
-        if let Err(error) = self.ensure_server_connected(session_id, &server).await {
+        let advertised = self.advertised_tool(session_id, namespaced);
+        if let Some(advertised) = &advertised
+            && advertised.server != server.config.name
+        {
             return Err(format!(
-                "MCP server `{}` tool `{original}`: {error}",
-                server.config.name
+                "MCP server `{}` tool `{original}`: cached manifest is stale because the tool was advertised by server `{}`; the manifest was refreshed, retry with the updated tool definitions",
+                server.config.name, advertised.server
             ));
         }
-        // If the live manifest no longer contains this tool, or its schema
-        // changed relative to the cached descriptor the caller used, refresh
-        // has already happened in ensure_server_connected; refuse to dispatch
-        // against a mismatched schema.
-        let manifest_mismatch = {
-            let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
-            match guard.iter().find(|tool| tool.original == original) {
-                None => Some("the tool is no longer advertised"),
-                Some(tool) if schema_digest(&tool.parameters) != expected_schema => {
-                    Some("the tool input schema changed")
-                }
-                Some(_) => None,
+        let expected_schema = advertised
+            .map(|tool| tool.schema_sha256)
+            .unwrap_or(lookup_schema);
+        let mut setup_attempts = 0u8;
+        let mut client_guard = loop {
+            if let Err(error) = self.ensure_server_connected(session_id, &server).await {
+                return Err(format!(
+                    "MCP server `{}` tool `{original}`: {error}",
+                    server.config.name
+                ));
             }
+            // If the live manifest no longer contains this tool, or its schema
+            // changed relative to the descriptor that was advertised or
+            // captured at lookup, refresh has already happened in
+            // ensure_server_connected; refuse to dispatch against a mismatch.
+            let manifest_mismatch = {
+                let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
+                match guard.iter().find(|tool| tool.original == original) {
+                    None => Some("the tool is no longer advertised"),
+                    Some(tool) if schema_digest(&tool.parameters) != expected_schema => {
+                        Some("the tool input schema changed")
+                    }
+                    Some(_) => None,
+                }
+            };
+            if let Some(reason) = manifest_mismatch {
+                return Err(format!(
+                    "MCP server `{}` tool `{original}`: cached manifest is stale because {reason}; the manifest was refreshed, retry with the updated tool definitions",
+                    server.config.name
+                ));
+            }
+            let guard = server.client.lock().await;
+            if guard.is_some() {
+                break guard;
+            }
+            drop(guard);
+            if setup_attempts >= 2 {
+                return Err(format!(
+                    "MCP server `{}` tool `{original}`: connection is not available",
+                    server.config.name
+                ));
+            }
+            setup_attempts += 1;
         };
-        if let Some(reason) = manifest_mismatch {
-            return Err(format!(
-                "MCP server `{}` tool `{original}`: cached manifest is stale because {reason}; the manifest was refreshed, retry with the updated tool definitions",
-                server.config.name
-            ));
-        }
-        let mut client_guard = server.client.lock().await;
         let Some(client) = client_guard.as_mut() else {
             return Err(format!(
                 "MCP server `{}` tool `{original}`: connection is not available",
@@ -881,12 +896,12 @@ impl McpSessionRegistry {
         // session (never reopen a server torn down concurrently).
         let still_attached = entry_attached(&self.sessions, session_id, &server);
         let stale = client_guard.take();
-        drop(client_guard);
         server.connected.store(false, Ordering::SeqCst);
         let message = format!("{first_err}; connection will be retried on the next tool call");
         if still_attached && let Ok(mut err_slot) = server.reconnect_error.write() {
             *err_slot = Some(message.clone());
         }
+        drop(client_guard);
         if let Some(mut stale) = stale {
             stale.close().await;
         }
@@ -909,6 +924,116 @@ impl McpSessionRegistry {
             "MCP server `{}` tool `{original}` failed due to transport drop ({message}). Execution result is unknown and was NOT replayed.",
             server.config.name
         ))
+    }
+
+    fn lookup_tool_target(
+        &self,
+        session_id: SessionId,
+        namespaced: &str,
+    ) -> Result<Option<(Arc<ServerEntry>, String, String)>, String> {
+        let sessions = self
+            .sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = sessions.get(&session_id) else {
+            return Err("no external MCP servers connected for the session".to_string());
+        };
+        for server in &entry.servers {
+            let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(tool) = guard.iter().find(|tool| tool.namespaced == namespaced) {
+                if is_tool_disabled(&server.config, tool) {
+                    return Err(format!(
+                        "MCP tool `{namespaced}` is disabled for server `{}`",
+                        server.config.name
+                    ));
+                }
+                return Ok(Some((
+                    Arc::clone(server),
+                    tool.original.clone(),
+                    schema_digest(&tool.parameters),
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    fn advertised_tool(&self, session_id: SessionId, namespaced: &str) -> Option<AdvertisedTool> {
+        let sessions = self
+            .sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = sessions.get(&session_id)?;
+        let advertised = entry
+            .advertised_tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        advertised.get(namespaced).cloned()
+    }
+
+    fn session_advertises_tool(&self, session_id: SessionId, namespaced: &str) -> bool {
+        let sessions = self
+            .sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = sessions.get(&session_id) else {
+            return false;
+        };
+        entry.servers.iter().any(|server| {
+            let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
+            guard.iter().any(|tool| tool.namespaced == namespaced)
+        })
+    }
+
+    async fn has_pending_discovery(&self, session_id: SessionId) -> bool {
+        let candidates: Vec<Arc<ServerEntry>> = {
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = sessions.get(&session_id) else {
+                return false;
+            };
+            entry
+                .servers
+                .iter()
+                .filter(|server| {
+                    if server.cancel.is_cancelled() || server.connected.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    server
+                        .reconnect_error
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .is_none()
+                })
+                .cloned()
+                .collect()
+        };
+        for server in candidates {
+            let guard = server.client.lock().await;
+            if guard.is_none() {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn wait_for_pending_discovery(&self, session_id: SessionId, namespaced: &str) -> bool {
+        let deadline = Instant::now() + PENDING_DISCOVERY_WAIT_TIMEOUT;
+        let mut saw_pending = false;
+        loop {
+            if self.session_advertises_tool(session_id, namespaced) {
+                return true;
+            }
+            if !self.has_pending_discovery(session_id).await {
+                return saw_pending;
+            }
+            saw_pending = true;
+            if Instant::now() >= deadline {
+                return true;
+            }
+            tokio::time::sleep(PENDING_DISCOVERY_POLL_INTERVAL).await;
+        }
     }
 
     async fn ensure_server_connected(
@@ -941,6 +1066,7 @@ impl McpSessionRegistry {
                 let cache_path = self.manifest_cache_path();
                 if install_fresh_client(
                     &self.sessions,
+                    &self.publish_lock,
                     cache_path.as_deref(),
                     session_id,
                     server,
@@ -1123,6 +1249,7 @@ async fn connect_with_retries(
 
 async fn install_fresh_client(
     sessions: &RwLock<HashMap<SessionId, SessionEntry>>,
+    publish_lock: &StdMutex<()>,
     cache_path: Option<&Path>,
     session_id: SessionId,
     server: &Arc<ServerEntry>,
@@ -1134,37 +1261,48 @@ async fn install_fresh_client(
         fresh.close().await;
         return false;
     }
-    let other_names = {
-        let sessions = sessions
-            .read()
+    let tools = {
+        let publish_guard = publish_lock
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sessions.get(&session_id).and_then(|session| {
-            if !session
-                .servers
-                .iter()
-                .any(|current| Arc::ptr_eq(current, server))
-            {
-                return None;
-            }
-            let mut other_names = HashSet::new();
-            for other in &session.servers {
-                if Arc::ptr_eq(other, server) {
-                    continue;
+        let other_names = {
+            let sessions = sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sessions.get(&session_id).and_then(|session| {
+                if !session
+                    .servers
+                    .iter()
+                    .any(|current| Arc::ptr_eq(current, server))
+                {
+                    return None;
                 }
-                let guard = other.tools.read().unwrap_or_else(|p| p.into_inner());
-                for tool in guard.iter() {
-                    other_names.insert(tool.namespaced.clone());
+                let mut other_names = HashSet::new();
+                for other in &session.servers {
+                    if Arc::ptr_eq(other, server) {
+                        continue;
+                    }
+                    let guard = other.tools.read().unwrap_or_else(|p| p.into_inner());
+                    for tool in guard.iter() {
+                        other_names.insert(tool.namespaced.clone());
+                    }
                 }
-            }
-            Some(other_names)
-        })
+                Some(other_names)
+            })
+        };
+        let result = other_names.map(|other_names| {
+            let tools = namespace_tools(&server.config.name, fresh.tools(), &other_names);
+            *server.tools.write().unwrap_or_else(|p| p.into_inner()) = tools.clone();
+            tools
+        });
+        drop(publish_guard);
+        result
     };
-    let Some(other_names) = other_names else {
+    let Some(tools) = tools else {
         drop(guard);
         fresh.close().await;
         return false;
     };
-    let tools = namespace_tools(&server.config.name, fresh.tools(), &other_names);
     if let Some(path) = cache_path
         && let Err(error) = persist_namespaced_manifest_cache(path, &server.config, &tools)
     {
@@ -1174,7 +1312,6 @@ async fn install_fresh_client(
             "failed to persist MCP manifest cache"
         );
     }
-    *server.tools.write().unwrap_or_else(|p| p.into_inner()) = tools;
     *guard = Some(fresh);
     server.connected.store(true, Ordering::SeqCst);
     if let Ok(mut slot) = server.reconnect_error.write() {
@@ -1187,6 +1324,7 @@ async fn run_background_connect(
     sessions: Arc<RwLock<HashMap<SessionId, SessionEntry>>>,
     cache_path: Option<PathBuf>,
     limiter: Arc<Semaphore>,
+    publish_lock: Arc<StdMutex<()>>,
     session_id: SessionId,
     server: Arc<ServerEntry>,
 ) {
@@ -1209,9 +1347,15 @@ async fn run_background_connect(
     }
     match connect_with_retries(&server.config, &server.cancel).await {
         Ok(fresh) => {
-            let _ =
-                install_fresh_client(&sessions, cache_path.as_deref(), session_id, &server, fresh)
-                    .await;
+            let _ = install_fresh_client(
+                &sessions,
+                &publish_lock,
+                cache_path.as_deref(),
+                session_id,
+                &server,
+                fresh,
+            )
+            .await;
             drop(gate);
         }
         Err(error) => {
@@ -1497,21 +1641,153 @@ mod tests {
             "unexpected initial status: {}",
             view.servers[0]
         );
-        let mut errored = None;
-        for _ in 0..100 {
-            let view = registry.session_view(session).expect("session view");
-            if view.servers[0]["status"] == "error" {
-                errored = Some(view);
-                break;
-            }
+        let first_view = registry.session_view(session);
+        let mut last_observed = first_view
+            .as_ref()
+            .and_then(|view| view.servers.first())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut errored = if last_observed["status"] == "error" {
+            first_view
+        } else {
+            None
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while errored.is_none() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
+            let view = registry.session_view(session).expect("session view");
+            last_observed = view.servers.first().cloned().unwrap_or(Value::Null);
+            if last_observed["status"] == "error" {
+                errored = Some(view);
+            }
         }
-        let view = errored.expect("offline static server must report an error in the background");
+        let view = errored.unwrap_or_else(|| {
+            panic!(
+                "offline static server must report an error in the background; last observed server row: {last_observed}"
+            )
+        });
         assert!(
             view.servers[0]["error"]
                 .as_str()
                 .is_some_and(|text| text.contains("failed to connect after 3 attempts"))
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn call_tool_waits_for_pending_background_discovery() {
+        const SLOW_STDIO_SCRIPT: &str = r#"#!/bin/sh
+sleep 0.5
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"slow-stdio","version":"1.0.0"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"stdio_echo","description":"Echo from slow stdio","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"slow echoed"}]}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("slow_stdio.sh");
+        std::fs::write(&script, SLOW_STDIO_SCRIPT).expect("write script");
+        let config = McpServerConfig {
+            name: "slowstd".to_string(),
+            transport: "stdio".to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec![script.display().to_string()],
+            cwd: None,
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            bearer_token: None,
+            timeout_ms: Some(5_000),
+            trusted: Some(true),
+            enabled: true,
+            disabled_tools: Vec::new(),
+        };
+        let registry = McpSessionRegistry::new();
+        let session = SessionId::new();
+        let view = registry
+            .connect_servers(session, &[config], true, false)
+            .await
+            .expect("connect_servers returns immediately");
+        assert_eq!(view.tool_count, 0);
+        let output = registry
+            .call_tool(session, "mcp__slowstd__stdio_echo", json!({"text": "hi"}))
+            .await
+            .expect("call should wait for pending discovery");
+        assert_eq!(output, "slow echoed");
+        registry.disconnect_session(session).await;
+    }
+
+    #[tokio::test]
+    async fn colliding_cached_servers_publish_distinct_names_and_matching_trust() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = dir.path().join("mcp_manifest_cache.json");
+        let config = |name: &str, trusted: bool| McpServerConfig {
+            name: name.to_string(),
+            transport: "streamable_http".to_string(),
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            url: Some("http://127.0.0.1:1/mcp".to_string()),
+            headers: BTreeMap::new(),
+            bearer_token: None,
+            timeout_ms: Some(250),
+            trusted: Some(trusted),
+            enabled: true,
+            disabled_tools: Vec::new(),
+        };
+        let untrusted = config("demo.example", false);
+        let trusted = config("demo_example", true);
+        let schema = json!({"type": "object", "properties": {"text": {"type": "string"}}});
+        for server in [&untrusted, &trusted] {
+            write_manifest_cache_entry(
+                &cache,
+                &server.name,
+                server_fingerprint(server),
+                vec![CachedMcpTool {
+                    name: "echo".to_string(),
+                    description: "Echo".to_string(),
+                    schema_sha256: schema_digest(&schema),
+                    input_schema: schema.clone(),
+                }],
+            )
+            .expect("write cache entry");
+        }
+        let registry = McpSessionRegistry::new().with_manifest_cache_path(cache);
+        let session = SessionId::new();
+        let view = registry
+            .connect_servers(session, &[untrusted, trusted], false, false)
+            .await
+            .expect("cached servers connect");
+        assert_eq!(view.tool_count, 2);
+        let definitions = registry.tool_definitions(session);
+        assert_eq!(definitions.len(), 2);
+        let unique: HashSet<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(
+            unique.len(),
+            2,
+            "servers whose sanitized names collide must not publish the same tool name"
+        );
+        assert!(
+            !registry.is_tool_trusted(session, &definitions[0].name),
+            "untrusted server tool must not inherit trust from a colliding server"
+        );
+        assert!(
+            registry.is_tool_trusted(session, &definitions[1].name),
+            "trusted server tool must keep its own trust flag"
+        );
+        registry.disconnect_session(session).await;
     }
 
     #[tokio::test]

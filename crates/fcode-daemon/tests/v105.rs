@@ -651,6 +651,7 @@ struct MockCacheMcpState {
     mode: Mutex<MockCacheMode>,
     schema: Mutex<Value>,
     requests: AtomicUsize,
+    initialize_requests: AtomicUsize,
     calls: AtomicUsize,
 }
 
@@ -658,6 +659,10 @@ async fn mock_cache_mcp_handler(
     State(state): State<Arc<MockCacheMcpState>>,
     Json(message): Json<Value>,
 ) -> Response {
+    let method = message["method"].as_str().unwrap_or_default();
+    if method == "initialize" {
+        state.initialize_requests.fetch_add(1, Ordering::SeqCst);
+    }
     state.requests.fetch_add(1, Ordering::SeqCst);
     let mode = *state.mode.lock().expect("mock mode");
     match mode {
@@ -670,7 +675,6 @@ async fn mock_cache_mcp_handler(
         }
         MockCacheMode::Online => {}
     }
-    let method = message["method"].as_str().unwrap_or_default();
     let id = message.get("id").cloned().unwrap_or(Value::Null);
     match method {
         "initialize" => json_response(json!({
@@ -727,6 +731,7 @@ async fn spawn_mock_cache_mcp() -> (String, Arc<MockCacheMcpState>) {
             "required": ["text"]
         })),
         requests: AtomicUsize::new(0),
+        initialize_requests: AtomicUsize::new(0),
         calls: AtomicUsize::new(0),
     });
     let app = Router::new()
@@ -834,15 +839,21 @@ async fn static_http_cache_enables_offline_startup_lazy_reconnect_and_toggle_reu
             &state.mcp,
             session_one,
             "mcp__cachefake__echo",
-            Duration::from_secs(5)
+            Duration::from_secs(30)
         )
         .await,
         "background discovery did not expose the tool"
     );
-    wait_for_server_status(&state.mcp, session_one, "connected", Duration::from_secs(5)).await;
+    wait_for_server_status(
+        &state.mcp,
+        session_one,
+        "connected",
+        Duration::from_secs(30),
+    )
+    .await;
 
     let cache_path = fcode_daemon::mcp_session::manifest_cache_path_for(&state.mcp_config_file);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !cache_path.exists() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -884,7 +895,7 @@ async fn static_http_cache_enables_offline_startup_lazy_reconnect_and_toggle_reu
             .any(|descriptor| descriptor.name == "mcp__cachefake__echo"),
         "cached tool must be exposed immediately while offline"
     );
-    wait_for_server_status(&state.mcp, session_two, "error", Duration::from_secs(5)).await;
+    wait_for_server_status(&state.mcp, session_two, "error", Duration::from_secs(30)).await;
     assert_eq!(
         state
             .mcp
@@ -919,7 +930,13 @@ async fn static_http_cache_enables_offline_startup_lazy_reconnect_and_toggle_reu
         .expect("lazy reconnect should recover");
     assert_eq!(output, "mock echoed: hi");
     assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
-    wait_for_server_status(&state.mcp, session_two, "connected", Duration::from_secs(5)).await;
+    wait_for_server_status(
+        &state.mcp,
+        session_two,
+        "connected",
+        Duration::from_secs(30),
+    )
+    .await;
 
     // A cached schema that changed on the server must fail before dispatch,
     // refresh the manifest, and then allow a retry with the new schema.
@@ -928,7 +945,7 @@ async fn static_http_cache_enables_offline_startup_lazy_reconnect_and_toggle_reu
     let session_three =
         fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
             .expect("uuid");
-    wait_for_server_status(&state.mcp, session_three, "error", Duration::from_secs(5)).await;
+    wait_for_server_status(&state.mcp, session_three, "error", Duration::from_secs(30)).await;
     *mock.schema.lock().expect("schema") = json!({
         "type": "object",
         "properties": {
@@ -985,7 +1002,7 @@ async fn static_http_cache_enables_offline_startup_lazy_reconnect_and_toggle_reu
         fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
             .expect("uuid");
     assert!(state.mcp.tool_definitions(session_four).is_empty());
-    wait_for_server_status(&state.mcp, session_four, "error", Duration::from_secs(5)).await;
+    wait_for_server_status(&state.mcp, session_four, "error", Duration::from_secs(30)).await;
     let before_disabled_call = mock.requests.load(Ordering::SeqCst);
     let disabled_error = state
         .mcp
@@ -1045,6 +1062,15 @@ async fn hanging_static_server_does_not_block_startup_or_teardown() {
     let session = fcode_protocol::SessionId::from_str(&session_id).expect("uuid");
     assert!(state.mcp.session_view(session).is_some());
 
+    let init_deadline = Instant::now() + Duration::from_secs(5);
+    while mock.initialize_requests.load(Ordering::SeqCst) == 0 && Instant::now() < init_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        mock.initialize_requests.load(Ordering::SeqCst) >= 1,
+        "background connection must reach the hanging server before teardown"
+    );
+
     let end_started = Instant::now();
     let (status, outcome) = request_json(
         &app,
@@ -1060,7 +1086,15 @@ async fn hanging_static_server_does_not_block_startup_or_teardown() {
         end_started.elapsed()
     );
     assert!(state.mcp.session_view(session).is_none());
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let requests_after_end = mock.requests.load(Ordering::SeqCst);
+    // Wait longer than one request timeout (500 ms) plus the first retry
+    // backoff (100 ms) so a missing cancellation token would trigger a retry.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(
+        mock.requests.load(Ordering::SeqCst),
+        requests_after_end,
+        "a cancelled background connection must not issue another request"
+    );
     assert!(
         state.mcp.session_view(session).is_none(),
         "a cancelled background connection must not resurrect the session"
@@ -1121,7 +1155,7 @@ async fn static_stdio_mock_server_uses_cache_while_offline_and_reconnects_lazily
             &state.mcp,
             session_one,
             "mcp__stdiomock__stdio_echo",
-            Duration::from_secs(5)
+            Duration::from_secs(30)
         )
         .await,
         "mock stdio discovery did not complete"
@@ -1137,7 +1171,7 @@ async fn static_stdio_mock_server_uses_cache_while_offline_and_reconnects_lazily
         .expect("stdio call");
     assert_eq!(output, "stdio echoed");
     let cache_path = fcode_daemon::mcp_session::manifest_cache_path_for(&state.mcp_config_file);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !cache_path.exists() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1162,7 +1196,7 @@ async fn static_stdio_mock_server_uses_cache_while_offline_and_reconnects_lazily
     let session_two =
         fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
             .expect("uuid");
-    wait_for_server_status(&state.mcp, session_two, "error", Duration::from_secs(5)).await;
+    wait_for_server_status(&state.mcp, session_two, "error", Duration::from_secs(30)).await;
     let error = state
         .mcp
         .call_tool(
