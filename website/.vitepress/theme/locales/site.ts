@@ -197,7 +197,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
   en: {
     kicker: '01 / REAL SURFACES',
     title: 'One daemon. Four surfaces. Real captures.',
-    lead: 'Four surfaces of the same fcode daemon, captured from real builds. Hover or focus a card to preview. The TUI capture comes from the v1.0.7-rc.2 prerelease.',
+    lead: 'Four surfaces of the same fcode daemon, captured from real builds. Hover or focus a card to preview. The TUI capture is from the v1.0.7-rc.2 prerelease (historical capture).',
     hint: '',
     previewAria: 'Preview the {{name}} surface',
     cards: [
@@ -246,8 +246,8 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
           webm: '/demo/fcode-tui-welcome.webm',
           mp4: '/demo/fcode-tui-welcome.mp4',
           still: '/demo/fcode-tui-welcome.webp',
-          label: 'fcode Ratatui TUI welcome capture (v1.0.7-rc.2)',
-          alt: 'Recorded fcode Ratatui terminal UI welcome screen from v1.0.7-rc.2.',
+          label: 'fcode Ratatui TUI welcome capture (v1.0.7-rc.2, historical capture)',
+          alt: 'Historical fcode Ratatui terminal UI welcome screen from v1.0.7-rc.2.',
         },
         linkLabel: 'Open fcode docs',
         linkPath: 'cli-tui',
@@ -301,7 +301,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
   tr: {
     kicker: '01 / GERÇEK YÜZEYLER',
     title: 'Tek daemon. Dört yüzey. Gerçek kayıtlar.',
-    lead: 'Aynı fcode daemon’ının dört yüzeyi, gerçek derlemelerden alınmıştır. Canlı kayıtları görmek için kartın üzerine gelin. TUI kaydı v1.0.7-rc.2 ön sürümündendir.',
+    lead: 'Aynı fcode daemon’ının dört yüzeyi, gerçek derlemelerden alınmıştır. Canlı kayıtları görmek için kartın üzerine gelin. TUI kaydı v1.0.7-rc.2 ön sürümünden alınmış tarihsel bir kayıttır.',
     hint: '',
     previewAria: '{{name}} yüzeyini önizle',
     cards: [
@@ -350,8 +350,8 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
           webm: '/demo/fcode-tui-welcome.webm',
           mp4: '/demo/fcode-tui-welcome.mp4',
           still: '/demo/fcode-tui-welcome.webp',
-          label: 'Ratatui TUI (v1.0.7-rc.2)',
-          alt: 'fcode Ratatui terminal arayüzü karşılama ekranının v1.0.7-rc.2 kaydı.',
+          label: 'Ratatui TUI (v1.0.7-rc.2, tarihsel kayıt)',
+          alt: 'fcode Ratatui terminal arayüzü karşılama ekranının v1.0.7-rc.2 tarihsel kaydı.',
         },
         linkLabel: 'fcode dokümanları',
         linkPath: 'cli-tui',

@@ -144,6 +144,12 @@ if git grep -n 'f\*ccode' -- README.md docs/ website/*.md website/.vitepress web
   fail=1
 fi
 
+echo "Checking current-release version parity..."
+if ! bash "$root/scripts/check-version-parity.sh"; then
+  echo "HYGIENE_FAIL: version parity check failed" >&2
+  fail=1
+fi
+
 if command -v cargo-machete >/dev/null 2>&1; then
   echo "Checking Rust dependencies with cargo-machete..."
   if ! cargo machete >/dev/null; then
