@@ -670,11 +670,13 @@ vulnerability. Use GitHub Private Vulnerability Reporting.
   mode is enabled, a valid signed device request is an authenticated alternative
   to the static `Authorization: Bearer <token>` header; device headers are
   rejected with `remote_disabled` when remote mode is off even on loopback with
-  a `Host: 127.0.0.1` header. Nonces are reserved in the replay cache keyed by
-  `device_id:nonce` (never by the raw signature hex, so an uppercase spelling of
-  a used signature is still rejected as replay) only after valid device, scope,
-  and signature authentication, so unknown devices, invalid signatures, and
-  scope-denied requests do not pollute the cache; the cache is capped.
+  a `Host: 127.0.0.1` header. Nonces are reserved in per-device replay cache
+  maps keyed by `device_id` and `nonce` (never by the raw signature hex, so an
+  uppercase spelling of a used signature is still rejected as replay) only
+  after valid device, scope, and signature authentication, so unknown devices,
+  invalid signatures, and scope-denied requests do not pollute the cache. Each
+  device has an independent 4,096-entry capacity so one device cannot exhaust
+  replay capacity for other paired devices.
 - **Scope ceilings, host-only isolation, and revocation:** paired devices are
   limited to the strict `RemoteScope` ceiling `read` < `prompt` < `approval`
   for the explicit session route allowlist. Prompt-scope devices may cancel only

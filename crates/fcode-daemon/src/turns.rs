@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fcode_core::{CoreError, PromptImage, PromptOptions, PromptTicket, TurnOutcome, TurnStop};
 use fcode_protocol::{SessionId, TurnId};
@@ -46,6 +46,8 @@ struct ActiveTurnHandle {
 
 /// Per-session registry of daemon-owned background turns.
 const MAX_COMPLETED_TURNS: usize = 256;
+const MAX_QUEUE_DEVICE_RECHECK_RETRIES: u32 = 5;
+const QUEUE_DEVICE_RECHECK_RETRY_BASE_MS: u64 = 50;
 
 #[derive(Clone)]
 struct QueuedPrompt {
@@ -64,6 +66,12 @@ struct QueueGate {
     paused: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct QueueRetryState {
+    attempts: u32,
+    scheduled: bool,
+}
+
 #[derive(Default)]
 pub struct TurnRuntime {
     active: Mutex<HashMap<SessionId, ActiveTurnHandle>>,
@@ -72,6 +80,7 @@ pub struct TurnRuntime {
     queued: Mutex<HashMap<SessionId, VecDeque<QueuedPrompt>>>,
     drain_lock: Mutex<()>,
     queue_gates: Mutex<HashMap<SessionId, QueueGate>>,
+    queue_retries: Mutex<HashMap<SessionId, QueueRetryState>>,
 }
 
 impl std::fmt::Debug for TurnRuntime {
@@ -227,21 +236,25 @@ impl TurnRuntime {
         provider: Option<String>,
         initiator: Option<String>,
     ) -> usize {
-        let mut queued = self
-            .queued
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let queue = queued.entry(session_id).or_default();
-        queue.push_back(QueuedPrompt {
-            text,
-            images,
-            options,
-            policy,
-            permission,
-            provider,
-            initiator,
-        });
-        queue.len()
+        let position = {
+            let mut queued = self
+                .queued
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let queue = queued.entry(session_id).or_default();
+            queue.push_back(QueuedPrompt {
+                text,
+                images,
+                options,
+                policy,
+                permission,
+                provider,
+                initiator,
+            });
+            queue.len()
+        };
+        self.clear_queue_retry(session_id);
+        position
     }
 
     /// Number of queued prompts for a session.
@@ -273,7 +286,61 @@ impl TurnRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&session_id);
+        self.clear_queue_retry(session_id);
         count
+    }
+
+    fn clear_queue_retry(&self, session_id: SessionId) {
+        self.queue_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&session_id);
+    }
+
+    fn schedule_queue_retry(self: &Arc<Self>, state: &Arc<DaemonState>, session_id: SessionId) {
+        let attempt = {
+            let mut retries = self
+                .queue_retries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = retries.entry(session_id).or_default();
+            if entry.scheduled {
+                return;
+            }
+            if entry.attempts >= MAX_QUEUE_DEVICE_RECHECK_RETRIES {
+                tracing::warn!(
+                    %session_id,
+                    "queued prompt remains paused after bounded device registry retry attempts"
+                );
+                return;
+            }
+            entry.attempts += 1;
+            entry.scheduled = true;
+            entry.attempts
+        };
+        let turns = Arc::clone(self);
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            let shift = attempt.saturating_sub(1).min(3);
+            let delay_ms = QUEUE_DEVICE_RECHECK_RETRY_BASE_MS.saturating_mul(1u64 << shift);
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let still_scheduled = {
+                let mut retries = turns
+                    .queue_retries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match retries.get_mut(&session_id) {
+                    Some(entry) if entry.attempts == attempt => {
+                        entry.scheduled = false;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if still_scheduled {
+                turns.drain_queue(&state, session_id);
+            }
+        });
     }
 
     fn begin_turn_generation(&self, session_id: SessionId) -> u64 {
@@ -350,26 +417,46 @@ impl TurnRuntime {
                 item
             };
             let Some(item) = next else {
+                self.clear_queue_retry(session_id);
                 return;
             };
-            if let Some(device_id) = item.initiator.as_deref()
-                && let Err(error) = crate::remote_api::recheck_active_device(state, device_id)
-            {
-                tracing::warn!(
-                    ?error,
-                    device_id,
-                    %session_id,
-                    "dropping queued prompt from inactive remote device"
-                );
-                let _ = crate::remote_api::audit_event(
-                    state,
-                    &fcode_remote::RemoteAuditEvent::QueuedPromptDropped {
-                        device_id: device_id.to_string(),
-                        session_id: session_id.to_string(),
-                        at_ms: crate::remote_api::now_unix_ms(),
-                    },
-                );
-                continue;
+            if let Some(device_id) = item.initiator.as_deref() {
+                match crate::remote_api::recheck_active_device(state, device_id) {
+                    Ok(()) => {}
+                    Err(crate::remote_api::DeviceAuthError::TransientIo) => {
+                        tracing::warn!(
+                            device_id,
+                            %session_id,
+                            "device registry unavailable; requeuing queued prompt for retry"
+                        );
+                        {
+                            let mut queued = self
+                                .queued
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            queued.entry(session_id).or_default().push_front(item);
+                        }
+                        self.schedule_queue_retry(state, session_id);
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            ?error,
+                            device_id,
+                            %session_id,
+                            "dropping queued prompt from inactive remote device"
+                        );
+                        let _ = crate::remote_api::audit_event(
+                            state,
+                            &fcode_remote::RemoteAuditEvent::QueuedPromptDropped {
+                                device_id: device_id.to_string(),
+                                session_id: session_id.to_string(),
+                                at_ms: crate::remote_api::now_unix_ms(),
+                            },
+                        );
+                        continue;
+                    }
+                }
             }
             let retry = item.clone();
             match self.spawn_turn(
@@ -384,7 +471,10 @@ impl TurnRuntime {
                 item.provider,
                 item.initiator,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    self.clear_queue_retry(session_id);
+                    return;
+                }
                 Err(CoreError::SessionBusy(_)) => {
                     let mut queued = self
                         .queued
@@ -862,6 +952,107 @@ mod tests {
                 } if device_id == "dev-revoked" && audited_session == &session_id.to_string()
             )),
             "dropped queued prompt audit event missing: {audit:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_queue_requeues_prompt_on_registry_io_error_and_retries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = fcode_core::SessionEngine::open(
+            dir.path().join("engine.sqlite3"),
+            Arc::new(BlockingBackend),
+        )
+        .expect("engine");
+        let started = engine
+            .start_session(fcode_core::StartSessionRequest {
+                cwd: workspace.path().to_string_lossy().to_string(),
+                model: "mock/model".to_string(),
+                title: None,
+                prompt: None,
+                options: fcode_core::SessionOptions::default(),
+            })
+            .await
+            .expect("start session");
+        let session_id = started.summary.id;
+
+        let devices_path = dir.path().join("remote-devices.json");
+        let keypair = fcode_remote::generate_device_keypair().expect("keypair");
+        let mut registry = fcode_remote::DeviceRegistry::load(&devices_path).expect("registry");
+        registry
+            .register_device(
+                "dev-retry",
+                "phone",
+                &keypair.public_key_hex(),
+                fcode_remote::RemoteScope::Prompt,
+                1_000,
+            )
+            .expect("register");
+        let audit_path = dir.path().join("remote-audit.jsonl");
+        let state = Arc::new(
+            DaemonState::new(engine)
+                .with_remote_devices(registry)
+                .with_remote_audit(fcode_remote::RemoteAuditLog::new(audit_path.clone())),
+        );
+
+        let lock_dir = dir.path().join("remote-devices.json.lock");
+        let _ = std::fs::remove_file(&lock_dir);
+        std::fs::create_dir(&lock_dir).expect("lock dir");
+        let position = state.turns.queue_prompt(
+            session_id,
+            "queued during registry outage".to_string(),
+            Vec::new(),
+            PromptOptions::default(),
+            SessionPolicy::default(),
+            PermissionMode::Ask,
+            None,
+            Some("dev-retry".to_string()),
+        );
+        assert_eq!(position, 1);
+        state.turns.drain_queue(&state, session_id);
+        assert_eq!(
+            state.turns.queued_len(session_id),
+            1,
+            "transient registry error must requeue the popped prompt"
+        );
+        assert!(
+            !state.turns.is_running(session_id),
+            "prompt must not start while the registry cannot be read"
+        );
+        if audit_path.exists() {
+            let audit = fcode_remote::RemoteAuditLog::new(audit_path.clone())
+                .events()
+                .expect("audit events");
+            assert!(
+                !audit.iter().any(|event| matches!(
+                    event,
+                    fcode_remote::RemoteAuditEvent::QueuedPromptDropped { .. }
+                )),
+                "transient registry error must not drop the prompt: {audit:?}"
+            );
+        }
+
+        std::fs::remove_dir(&lock_dir).expect("remove lock dir");
+        let mut retried = false;
+        for _ in 0..300 {
+            if state.turns.is_running(session_id) {
+                retried = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            retried,
+            "bounded retry must start the prompt after recovery"
+        );
+        assert_eq!(state.turns.queued_len(session_id), 0);
+        let events = state.engine.events(session_id, 0, 100).expect("events");
+        assert!(
+            events.iter().any(|event| matches!(
+                event.kind,
+                fcode_protocol::SessionEventKind::UserMessage { .. }
+            )),
+            "retried remote prompt must be journaled: {events:?}"
         );
     }
 

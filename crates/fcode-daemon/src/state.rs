@@ -30,6 +30,10 @@ use crate::turns::TurnRuntime;
 use crate::verticals::VerticalRegistry;
 use crate::workspace_lock::WorkspaceLockRegistry;
 
+/// Per-device signed-request replay cache: device id to nonce expiry in Unix
+/// milliseconds. Capacity is bounded independently for each device.
+pub type ReplayCache = BTreeMap<String, BTreeMap<String, u64>>;
+
 /// Daemon state shared by HTTP and IPC handlers.
 #[derive(Clone)]
 pub struct DaemonState {
@@ -92,9 +96,9 @@ pub struct DaemonState {
     pub remote_devices: Arc<Mutex<Option<DeviceRegistry>>>,
     /// Append-only remote access audit log.
     pub remote_audit: Arc<Mutex<Option<RemoteAuditLog>>>,
-    /// Replay cache for signed device requests: `device_id:nonce` to expiry
-    /// in Unix milliseconds.
-    pub remote_device_nonces: Arc<Mutex<BTreeMap<String, u64>>>,
+    /// Replay cache for signed device requests, isolated and bounded per
+    /// device so one device cannot exhaust capacity for its peers.
+    pub remote_device_nonces: Arc<Mutex<ReplayCache>>,
     /// SAS confirmation fingerprints from verified host exchanges, memory only.
     pub remote_pairing_sas: Arc<Mutex<BTreeMap<String, String>>>,
     /// Active SSE streams opened by paired devices, keyed by device id and

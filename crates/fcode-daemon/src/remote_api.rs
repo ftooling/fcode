@@ -8,7 +8,6 @@
 //! canonical HTTP request transcript and can reach only the session routes
 //! enumerated in `action_required_scope`.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, State};
@@ -24,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::http::ApiError;
-use crate::state::DaemonState;
+use crate::state::{DaemonState, ReplayCache};
 
 /// Device identity header.
 pub const DEVICE_ID_HEADER: &str = "x-fcode-device-id";
@@ -43,7 +42,7 @@ pub const MAX_REQUEST_SKEW_MS: u64 = 60_000;
 pub const MAX_REMOTE_SIGNED_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MIN_NONCE_LEN: usize = 7;
 const MAX_NONCE_LEN: usize = 128;
-const MAX_REPLAY_ENTRIES: usize = 4096;
+const MAX_REPLAY_ENTRIES_PER_DEVICE: usize = 4096;
 
 /// Current Unix time in milliseconds via `jiff`.
 #[must_use]
@@ -251,6 +250,8 @@ pub enum DeviceAuthError {
     Replay,
     InvalidSignature,
     DeviceRevoked,
+    UnknownDevice,
+    TransientIo,
     HostOnlyRoute,
     ScopeDenied,
 }
@@ -262,11 +263,13 @@ impl DeviceAuthError {
         match self {
             Self::Disabled | Self::HostOnlyRoute | Self::ScopeDenied => StatusCode::FORBIDDEN,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::TransientIo => StatusCode::SERVICE_UNAVAILABLE,
             Self::InvalidHeaders
             | Self::ExpiredTimestamp
             | Self::Replay
             | Self::InvalidSignature
-            | Self::DeviceRevoked => StatusCode::UNAUTHORIZED,
+            | Self::DeviceRevoked
+            | Self::UnknownDevice => StatusCode::UNAUTHORIZED,
         }
     }
 
@@ -280,6 +283,8 @@ impl DeviceAuthError {
             Self::ExpiredTimestamp => "device_auth_expired",
             Self::Replay => "device_auth_replay",
             Self::DeviceRevoked => "device_revoked",
+            Self::UnknownDevice => "unknown_device",
+            Self::TransientIo => "device_registry_unavailable",
             Self::HostOnlyRoute => "host_only_route",
             Self::ScopeDenied => "remote_scope_denied",
         }
@@ -296,6 +301,8 @@ impl DeviceAuthError {
             Self::Replay => "device request nonce was already used",
             Self::InvalidSignature => "device request signature verification failed",
             Self::DeviceRevoked => "paired device has been revoked",
+            Self::UnknownDevice => "device is not present in the registry",
+            Self::TransientIo => "device registry is temporarily unavailable",
             Self::HostOnlyRoute => "paired devices cannot call local-owner routes",
             Self::ScopeDenied => "device scope does not permit this action",
         }
@@ -314,25 +321,27 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn record_replay(
-    cache: &Mutex<BTreeMap<String, u64>>,
-    key: String,
+    cache: &Mutex<ReplayCache>,
+    device_id: &str,
+    nonce: &str,
     now_ms: u64,
 ) -> Result<(), DeviceAuthError> {
     let mut guard = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entries = guard.entry(device_id.to_string()).or_default();
     // Retain the entry through its last accepted millisecond; at the boundary
     // `expires_at_ms == now_ms` the original signed request is still within
     // MAX_REQUEST_SKEW_MS and must remain blocked as a replay.
-    guard.retain(|_, expires_at_ms| *expires_at_ms >= now_ms);
-    if guard.contains_key(&key) {
+    entries.retain(|_, expires_at_ms| *expires_at_ms >= now_ms);
+    if entries.contains_key(nonce) {
         return Err(DeviceAuthError::Replay);
     }
-    if guard.len() >= MAX_REPLAY_ENTRIES {
+    if entries.len() >= MAX_REPLAY_ENTRIES_PER_DEVICE {
         return Err(DeviceAuthError::InvalidHeaders);
     }
-    guard.insert(
-        key,
+    entries.insert(
+        nonce.to_string(),
         now_ms.saturating_add(MAX_REQUEST_SKEW_MS.saturating_mul(2)),
     );
     Ok(())
@@ -457,9 +466,8 @@ pub fn authenticate_device_request(
     // Reserve the nonce only after full authentication and authorization so
     // unknown devices, invalid signatures, and denied scopes cannot pollute
     // the replay cache. The key is device and nonce only, never the raw
-    // signature hex representation.
-    let replay_key = format!("{device_id}:{nonce}");
-    record_replay(&state.remote_device_nonces, replay_key, now_ms)?;
+    // signature hex representation, and capacity is isolated per device.
+    record_replay(&state.remote_device_nonces, device_id, nonce, now_ms)?;
     let _ = audit_event(
         state,
         &RemoteAuditEvent::Authenticated {
@@ -488,6 +496,8 @@ pub fn recheck_active_device(state: &DaemonState, device_id: &str) -> Result<(),
     match registry.authorize_scope(device_id, RemoteScope::Read) {
         Ok(_) => Ok(()),
         Err(RemoteError::DeviceRevoked(_)) => Err(DeviceAuthError::DeviceRevoked),
+        Err(RemoteError::DeviceNotFound(_)) => Err(DeviceAuthError::UnknownDevice),
+        Err(RemoteError::Io(_) | RemoteError::Json(_)) => Err(DeviceAuthError::TransientIo),
         Err(_) => Err(DeviceAuthError::InvalidSignature),
     }
 }
@@ -808,8 +818,11 @@ pub async fn confirm_pairing(
 pub async fn list_devices(
     State(state): State<Arc<DaemonState>>,
 ) -> Result<Json<Value>, (StatusCode, Json<ApiError>)> {
-    let registry = device_registry(&state)?;
-    let registry = registry.as_ref().expect("checked above");
+    let mut registry = device_registry(&state)?;
+    let registry = registry.as_mut().expect("checked above");
+    registry
+        .refresh_from_disk()
+        .map_err(|error| remote_error_response(&error))?;
     Ok(Json(json!({ "devices": registry.devices() })))
 }
 
@@ -1950,18 +1963,172 @@ mod tests {
 
     #[test]
     fn replay_cache_retains_nonce_through_last_accepted_millisecond() {
-        let cache = Mutex::new(BTreeMap::new());
+        let cache = Mutex::new(ReplayCache::new());
         let accepted_at = 1_000_000;
         let boundary = accepted_at + MAX_REQUEST_SKEW_MS.saturating_mul(2);
-        record_replay(&cache, "dev-1:nonce-1".to_string(), accepted_at)
-            .expect("first use must be accepted");
+        record_replay(&cache, "dev-1", "nonce-1", accepted_at).expect("first use must be accepted");
         assert_eq!(
-            record_replay(&cache, "dev-1:nonce-1".to_string(), boundary),
+            record_replay(&cache, "dev-1", "nonce-1", boundary),
             Err(DeviceAuthError::Replay),
             "replay at the last accepted millisecond must still be rejected"
         );
-        record_replay(&cache, "dev-1:nonce-1".to_string(), boundary + 1)
+        record_replay(&cache, "dev-1", "nonce-1", boundary + 1)
             .expect("nonce expires after its last accepted millisecond");
+    }
+
+    #[tokio::test]
+    async fn replay_cache_cap_is_isolated_per_device() {
+        let (dir, state, app) = test_app();
+        let device_a = pair_device(&app, dir.path(), "dev-flood", RemoteScope::Read, "phone").await;
+        let device_b =
+            pair_device(&app, dir.path(), "dev-healthy", RemoteScope::Read, "tablet").await;
+        let now_ms = now_unix_ms();
+        for index in 0..MAX_REPLAY_ENTRIES_PER_DEVICE {
+            record_replay(
+                &state.remote_device_nonces,
+                &device_a.device_id,
+                &format!("flood-{index:05}"),
+                now_ms,
+            )
+            .expect("device A within its own cap");
+        }
+        assert_eq!(
+            record_replay(
+                &state.remote_device_nonces,
+                &device_a.device_id,
+                "flood-overflow",
+                now_ms
+            ),
+            Err(DeviceAuthError::InvalidHeaders)
+        );
+        let uri = "/api/v1/sessions";
+        let headers_a = device_headers(
+            &device_a.keypair,
+            &device_a.device_id,
+            "GET",
+            uri,
+            None,
+            "flood-after-cap",
+        );
+        let (status, body) = call(&app, "GET", uri, "127.0.0.1:8899", None, &headers_a).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["code"], json!("invalid_device_auth"));
+
+        let headers_b = device_headers(
+            &device_b.keypair,
+            &device_b.device_id,
+            "GET",
+            uri,
+            None,
+            "healthy-list",
+        );
+        let (status, body) = call(&app, "GET", uri, "127.0.0.1:8899", None, &headers_b).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "device A at capacity must not block device B: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_devices_refreshes_latest_registry_from_disk() {
+        let (dir, _state, app) = test_app();
+        let paired = pair_device(
+            &app,
+            dir.path(),
+            "dev-list-refresh",
+            RemoteScope::Read,
+            "phone",
+        )
+        .await;
+        let headers = device_headers(
+            &paired.keypair,
+            &paired.device_id,
+            "GET",
+            "/api/v1/sessions",
+            None,
+            "refresh-list",
+        );
+        let (status, body) = call(
+            &app,
+            "GET",
+            "/api/v1/sessions",
+            "127.0.0.1:8899",
+            None,
+            &headers,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, devices) = call(
+            &app,
+            "GET",
+            "/api/v1/remote/devices",
+            "127.0.0.1:8899",
+            None,
+            &bearer(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{devices}");
+        assert!(
+            devices["devices"][0]["last_seen_at_ms"]
+                .as_u64()
+                .is_some_and(|value| value > 0),
+            "authentication timestamp must be reflected: {devices}"
+        );
+        assert_eq!(devices["devices"][0]["revoked"], json!(false));
+
+        let registry_path = dir.path().join("remote-devices.json");
+        let mut cli_registry = DeviceRegistry::load(&registry_path).expect("cli registry");
+        cli_registry
+            .revoke_device(&paired.device_id)
+            .expect("cli revoke");
+        let (status, devices) = call(
+            &app,
+            "GET",
+            "/api/v1/remote/devices",
+            "127.0.0.1:8899",
+            None,
+            &bearer(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{devices}");
+        assert_eq!(
+            devices["devices"][0]["revoked"],
+            json!(true),
+            "external CLI revocation must be reflected: {devices}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recheck_active_device_preserves_registry_error_classification() {
+        let (dir, state, app) = test_app();
+        let paired =
+            pair_device(&app, dir.path(), "dev-classify", RemoteScope::Read, "phone").await;
+        assert_eq!(recheck_active_device(&state, &paired.device_id), Ok(()));
+        assert_eq!(
+            recheck_active_device(&state, "missing-device"),
+            Err(DeviceAuthError::UnknownDevice)
+        );
+
+        let registry_path = dir.path().join("remote-devices.json");
+        let mut cli_registry = DeviceRegistry::load(&registry_path).expect("cli registry");
+        cli_registry
+            .revoke_device(&paired.device_id)
+            .expect("cli revoke");
+        assert_eq!(
+            recheck_active_device(&state, &paired.device_id),
+            Err(DeviceAuthError::DeviceRevoked)
+        );
+
+        let lock_dir = dir.path().join("remote-devices.json.lock");
+        let _ = std::fs::remove_file(&lock_dir);
+        std::fs::create_dir(&lock_dir).expect("lock dir");
+        assert_eq!(
+            recheck_active_device(&state, "missing-device"),
+            Err(DeviceAuthError::TransientIo)
+        );
+        std::fs::remove_dir(&lock_dir).expect("remove lock dir");
     }
 
     #[tokio::test]
@@ -2017,7 +2184,9 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             assert!(
-                !nonces.contains_key(&format!("{}:{scope_nonce}", paired.device_id)),
+                !nonces
+                    .get(&paired.device_id)
+                    .is_some_and(|entries| entries.contains_key(scope_nonce)),
                 "scope-denied request must not reserve a nonce: {nonces:?}"
             );
         }
@@ -2037,7 +2206,11 @@ mod tests {
                 .remote_device_nonces
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            assert!(nonces.contains_key(&format!("{}:{scope_nonce}", paired.device_id)));
+            assert!(
+                nonces
+                    .get(&paired.device_id)
+                    .is_some_and(|entries| entries.contains_key(scope_nonce))
+            );
         }
 
         let mut uppercase_headers = headers.clone();

@@ -601,6 +601,14 @@ impl DeviceRegistry {
         Self::load(&self.path)
     }
 
+    /// Reload device records from disk under the registry file lock, replacing
+    /// the in-memory snapshot with the latest persisted state.
+    pub fn refresh_from_disk(&mut self) -> Result<(), RemoteError> {
+        let latest = self.load_latest_under_lock()?;
+        self.devices = latest.devices;
+        Ok(())
+    }
+
     /// Authorize a required scope for an active device.
     pub fn authorize_scope(
         &self,
