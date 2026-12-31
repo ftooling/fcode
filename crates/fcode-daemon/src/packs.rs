@@ -2439,6 +2439,30 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_nested_promotion_scratch_is_cleaned_as_stale_pack_staging() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_root = dir.path().join("plugins");
+        std::fs::create_dir_all(&user_root).expect("plugins root");
+        let staging = user_root.join(format!(".pack-stage-demo-pack-{}-1", std::process::id()));
+        let scratch = extensions::promotion_scratch_path(&staging).expect("scratch path");
+        let scratch_name = scratch
+            .file_name()
+            .expect("scratch name")
+            .to_string_lossy()
+            .to_string();
+        assert!(scratch_name.starts_with(".pack-stage-"), "{scratch_name}");
+        std::fs::create_dir_all(&scratch).expect("simulate interrupted promotion scratch");
+        std::fs::write(scratch.join("fcode-plugin.toml"), "name = \"demo-pack\"\n")
+            .expect("write scratch manifest");
+
+        cleanup_stale_pack_staging(&user_root).expect("clean stale pack staging");
+        assert!(
+            !scratch.exists(),
+            "interrupted promotion scratch must be cleaned"
+        );
+    }
+
+    #[test]
     fn inline_public_key_is_parsed_before_filesystem_lookup() {
         let dir = tempfile::tempdir().expect("tempdir");
         let attacker = key_pair(99);
