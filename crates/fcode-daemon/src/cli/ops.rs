@@ -327,15 +327,21 @@ impl DoctorFixPaths {
     fn current() -> Self {
         let data = data_dir();
         let config = fcode_protocol::paths::config_dir();
-        let mut sockets = Vec::new();
-        #[cfg(unix)]
-        {
-            sockets.push(data.join("ipc").join("fcode.sock"));
-            let runtime = crate::ipc::default_socket_path();
-            if !sockets.contains(&runtime) {
-                sockets.push(runtime);
+        let sockets = {
+            #[cfg(unix)]
+            {
+                let mut sockets = vec![data.join("ipc").join("fcode.sock")];
+                let runtime = crate::ipc::default_socket_path();
+                if !sockets.contains(&runtime) {
+                    sockets.push(runtime);
+                }
+                sockets
             }
-        }
+            #[cfg(not(unix))]
+            {
+                Vec::new()
+            }
+        };
         Self {
             data,
             config,
