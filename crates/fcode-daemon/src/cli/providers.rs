@@ -6,7 +6,7 @@ use super::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use fcode_provider::{FullCatalog, FullCatalogModel, FullCatalogProvider};
+use fcode_provider::{FullCatalog, FullCatalogModel, FullCatalogProvider, preset};
 use url::{Host, Url};
 
 const CATALOG_SYNC_URL: &str = "https://models.dev/api.json";
@@ -537,6 +537,8 @@ fn infer_catalog_wire(id: &str, provider: &Value) -> String {
         "anthropic_messages".to_string()
     } else if npm.contains("google") || npm.contains("gemini") {
         "gemini_native".to_string()
+    } else if npm == "@ai-sdk/openai" {
+        "openai_responses".to_string()
     } else {
         "openai_chat".to_string()
     }
@@ -594,6 +596,9 @@ fn collect_raw_models(provider: &Value) -> Vec<FullCatalogModel> {
     match models {
         Value::Array(items) => {
             for item in items {
+                if !item.is_object() {
+                    continue;
+                }
                 let id = item.get("id").and_then(Value::as_str).unwrap_or("");
                 if let Some(model) = normalize_raw_model(id, item) {
                     out.push(model);
@@ -602,6 +607,9 @@ fn collect_raw_models(provider: &Value) -> Vec<FullCatalogModel> {
         }
         Value::Object(map) => {
             for (key, item) in map {
+                if !item.is_object() {
+                    continue;
+                }
                 let id = item.get("id").and_then(Value::as_str).unwrap_or(key);
                 if let Some(model) = normalize_raw_model(id, item) {
                     out.push(model);
@@ -654,6 +662,11 @@ fn normalize_raw_provider(id: &str, value: &Value) -> Option<FullCatalogProvider
         .unwrap_or_else(|| {
             json_str(value, "api")
                 .or_else(|| json_str(value, "base_url"))
+                .or_else(|| {
+                    preset(id)
+                        .map(|preset| preset.base_url)
+                        .filter(|url| !url.is_empty())
+                })
                 .unwrap_or("")
                 .to_string()
         });
@@ -1939,6 +1952,114 @@ mod tests {
             .expect("canonical together");
         assert_eq!(together.models.len(), 1);
         assert_eq!(together.models[0].id, "canonical-tg");
+    }
+
+    #[test]
+    fn raw_catalog_normalizer_maps_openai_sdk_npm_to_responses_wire() {
+        let raw = json!({
+            "responses-sdk": {
+                "id": "responses-sdk",
+                "npm": "@ai-sdk/openai",
+                "api": "https://responses.example/v1",
+                "models": {"responses-model": {"id": "responses-model", "name": "Responses Model"}}
+            },
+            "chat-compatible": {
+                "id": "chat-compatible",
+                "npm": "@ai-sdk/openai-compatible",
+                "api": "https://compatible.example/v1",
+                "models": {"compatible-model": {"id": "compatible-model", "name": "Compatible Model"}}
+            },
+            "explicit-chat": {
+                "id": "explicit-chat",
+                "npm": "@ai-sdk/openai",
+                "wire": "anthropic_messages",
+                "api": "https://explicit.example/v1",
+                "models": {"explicit-model": {"id": "explicit-model", "name": "Explicit Model"}}
+            }
+        });
+        let catalog = normalize_raw_catalog(&raw).expect("wire catalog");
+        let wire_for = |id: &str| {
+            catalog
+                .providers
+                .iter()
+                .find(|provider| provider.id == id)
+                .unwrap_or_else(|| panic!("missing provider `{id}`"))
+                .wire
+                .as_str()
+        };
+        assert_eq!(wire_for("responses-sdk"), "openai_responses");
+        assert_eq!(wire_for("chat-compatible"), "openai_chat");
+        assert_eq!(wire_for("explicit-chat"), "anthropic_messages");
+    }
+
+    #[test]
+    fn raw_catalog_normalizer_skips_non_object_model_records() {
+        let raw = json!({
+            "acme": {
+                "id": "acme",
+                "api": "https://acme.example/v1",
+                "models": {
+                    "valid": {
+                        "id": "valid",
+                        "name": "Valid Model",
+                        "limit": {"context": 4096, "output": 512}
+                    },
+                    "broken": null
+                }
+            }
+        });
+        let catalog = normalize_raw_catalog(&raw).expect("mixed model catalog");
+        let acme = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.id == "acme")
+            .expect("acme provider");
+        assert_eq!(acme.models.len(), 1);
+        assert_eq!(acme.models[0].id, "valid");
+        assert_eq!(acme.models[0].context, 4096);
+    }
+
+    #[test]
+    fn raw_catalog_normalizer_preserves_preset_endpoints_when_upstream_omits_api() {
+        let raw = json!({
+            "cerebras": {
+                "id": "cerebras",
+                "name": "Cerebras",
+                "npm": "@ai-sdk/cerebras",
+                "models": {"llama": {"id": "llama", "name": "Llama"}}
+            },
+            "cohere": {
+                "id": "cohere",
+                "name": "Cohere",
+                "npm": "@ai-sdk/cohere",
+                "models": {"command": {"id": "command", "name": "Command"}}
+            },
+            "perplexity": {
+                "id": "perplexity",
+                "name": "Perplexity",
+                "api": "https://upstream.perplexity.example/v1",
+                "models": {"sonar": {"id": "sonar", "name": "Sonar"}}
+            }
+        });
+        let catalog = normalize_raw_catalog(&raw).expect("endpoint catalog");
+        let base_url_for = |id: &str| {
+            catalog
+                .providers
+                .iter()
+                .find(|provider| provider.id == id)
+                .unwrap_or_else(|| panic!("missing provider `{id}`"))
+                .base_url
+                .as_str()
+        };
+        assert_eq!(base_url_for("cerebras"), "https://api.cerebras.ai/v1");
+        assert_eq!(
+            base_url_for("cohere"),
+            "https://api.cohere.com/compatibility/v1"
+        );
+        assert_eq!(
+            base_url_for("perplexity"),
+            "https://upstream.perplexity.example/v1"
+        );
     }
 
     #[test]

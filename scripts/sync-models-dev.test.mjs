@@ -43,6 +43,11 @@ function rawProvider(id, modelId, api = "https://example.test/v1") {
   };
 }
 
+function rawProviderWithoutEndpoint(id, modelId) {
+  const { api: _api, ...provider } = rawProvider(id, modelId);
+  return provider;
+}
+
 test("--help prints usage and exits successfully", () => {
   const result = runSync(["--help"]);
   assert.equal(result.status, 0);
@@ -256,6 +261,76 @@ test("unsupported full-catalog tiers are rejected before replacing the output", 
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /unsupported tier/);
     assert.equal(readFileSync(output, "utf8"), "existing catalog");
+  });
+});
+
+test("openai sdk npm packages map to the expected wire", () => {
+  withTempDir((dir) => {
+    const input = join(dir, "input.json");
+    const output = join(dir, "catalog.json");
+    writeFileSync(
+      input,
+      JSON.stringify({
+        "responses-sdk": {
+          ...rawProvider("responses-sdk", "responses-model"),
+          npm: "@ai-sdk/openai",
+        },
+        "chat-compatible": {
+          ...rawProvider("chat-compatible", "compatible-model"),
+          npm: "@ai-sdk/openai-compatible",
+        },
+        "explicit-wire": {
+          ...rawProvider("explicit-wire", "explicit-model"),
+          npm: "@ai-sdk/openai",
+          wire: "anthropic_messages",
+        },
+      }),
+    );
+    const result = runSync(["--input", input, "--output", output]);
+    assert.equal(result.status, 0, result.stderr);
+    const catalog = JSON.parse(readFileSync(output, "utf8"));
+    const byId = new Map(catalog.providers.map((entry) => [entry.id, entry]));
+    assert.equal(byId.get("responses-sdk").wire, "openai_responses");
+    assert.equal(byId.get("chat-compatible").wire, "openai_chat");
+    assert.equal(byId.get("explicit-wire").wire, "anthropic_messages");
+  });
+});
+
+test("preset endpoints survive missing upstream api and base_url", () => {
+  withTempDir((dir) => {
+    const input = join(dir, "input.json");
+    const output = join(dir, "catalog.json");
+    writeFileSync(
+      input,
+      JSON.stringify({
+        cerebras: {
+          ...rawProviderWithoutEndpoint("cerebras", "llama"),
+          npm: "@ai-sdk/cerebras",
+        },
+        cohere: {
+          ...rawProviderWithoutEndpoint("cohere", "command"),
+          npm: "@ai-sdk/cohere",
+        },
+        perplexity: rawProvider(
+          "perplexity",
+          "sonar",
+          "https://upstream.perplexity.example/v1",
+        ),
+      }),
+    );
+    const result = runSync(["--input", input, "--output", output]);
+    assert.equal(result.status, 0, result.stderr);
+    const catalog = JSON.parse(readFileSync(output, "utf8"));
+    const byId = new Map(catalog.providers.map((entry) => [entry.id, entry]));
+    assert.equal(byId.get("cerebras").base_url, "https://api.cerebras.ai/v1");
+    assert.equal(
+      byId.get("cohere").base_url,
+      "https://api.cohere.com/compatibility/v1",
+    );
+    assert.equal(
+      byId.get("perplexity").base_url,
+      "https://upstream.perplexity.example/v1",
+    );
   });
 });
 

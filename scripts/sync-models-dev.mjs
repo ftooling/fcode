@@ -277,6 +277,16 @@ const LOCAL_PRESETS = [
   },
 ];
 
+// Known endpoints from crates/fcode-provider/src/presets.rs for providers
+// that do not have an entry in POPULAR_SPECS.
+const PRESET_ENDPOINTS = {
+  cerebras: "https://api.cerebras.ai/v1",
+  cohere: "https://api.cohere.com/compatibility/v1",
+  "github-models": "https://models.inference.ai.azure.com",
+  huggingface: "https://router.huggingface.co/v1",
+  perplexity: "https://api.perplexity.ai",
+};
+
 const CUSTOM_PRESET = {
   id: "custom",
   name: "Custom Endpoint",
@@ -407,6 +417,9 @@ function inferWire(id, raw) {
   if (npm.includes("google") || npm.includes("gemini")) {
     return "gemini_native";
   }
+  if (npm === "@ai-sdk/openai") {
+    return "openai_responses";
+  }
   return "openai_chat";
 }
 
@@ -521,7 +534,10 @@ function normalizeRawProvider(rawId, raw, limitModels) {
     wire: spec ? spec.wire : inferWire(id, raw),
     base_url: spec
       ? spec.base_url
-      : String(raw.api ?? raw.base_url ?? "").trim(),
+      : String(raw.api ?? "").trim() ||
+        String(raw.base_url ?? "").trim() ||
+        PRESET_ENDPOINTS[id] ||
+        "",
     api_key_env: spec
       ? spec.api_key_env
       : Array.isArray(raw.env) && typeof raw.env[0] === "string" && raw.env[0].trim()
