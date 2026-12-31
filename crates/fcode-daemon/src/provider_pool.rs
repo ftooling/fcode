@@ -366,7 +366,8 @@ pub async fn probe_provider_key(
                 if let Some(pool) = pool {
                     pool.report_success(&key.id, now);
                 }
-                let model_ids = try_extract_model_ids_from_body(&resp.body_text()).unwrap_or_default();
+                let model_ids =
+                    try_extract_model_ids_from_body(&resp.body_text()).unwrap_or_default();
                 let count = model_ids.len();
                 json!({
                     "ok": true,
