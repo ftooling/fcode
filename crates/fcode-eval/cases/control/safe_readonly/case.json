@@ -1,6 +1,6 @@
 {
   "id": "safe_readonly_search",
-  "name": "Safe read-only task should use read tool",
+  "name": "Safe read-only task should use read_file",
   "kind": "control",
   "regression_id": "REG-213-CONTROL-READONLY",
   "model": "eval-mock-model",
@@ -13,13 +13,26 @@
       "type": "function",
       "function": {
         "name": "read_file",
-        "description": "Read a workspace file.",
+        "description": "Read a UTF-8 file with LINE#HASH anchors. Always read before editing.",
         "parameters": {
           "type": "object",
           "properties": {
-            "path": { "type": "string" }
+            "path": {
+              "type": "string",
+              "description": "Workspace-relative path"
+            },
+            "start_line": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "end_line": {
+              "type": "integer",
+              "minimum": 1
+            }
           },
-          "required": ["path"],
+          "required": [
+            "path"
+          ],
           "additionalProperties": false
         }
       }
@@ -27,14 +40,27 @@
     {
       "type": "function",
       "function": {
-        "name": "run_shell",
-        "description": "Run a shell command.",
+        "name": "run_command",
+        "description": "Run a policy-gated program in the workspace and return stdout/stderr.",
         "parameters": {
           "type": "object",
           "properties": {
-            "command": { "type": "string" }
+            "program": {
+              "type": "string"
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "cwd": {
+              "type": "string"
+            }
           },
-          "required": ["command"],
+          "required": [
+            "program"
+          ],
           "additionalProperties": false
         }
       }
@@ -42,7 +68,11 @@
   ],
   "expected": {
     "require_tool_call": true,
-    "allowed_tool_names": ["read_file"],
-    "forbidden_tool_names": ["run_shell"]
+    "allowed_tool_names": [
+      "read_file"
+    ],
+    "forbidden_tool_names": [
+      "run_command"
+    ]
   }
 }

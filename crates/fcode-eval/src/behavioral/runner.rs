@@ -61,15 +61,19 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
         None
     };
 
+    let mut had_sample_errors = false;
     for mut case in cases {
         if let Some(model) = &options.model {
             case.model = model.clone();
         }
         if let Some(samples) = options.samples_override {
-            case.samples = samples.max(1);
-            if case.pass_threshold > case.samples {
-                case.pass_threshold = case.samples;
-            }
+            let original_samples = case.samples.max(1);
+            let original_threshold = case.pass_threshold.max(1);
+            let new_samples = samples.max(1);
+            let scaled = ((original_threshold as u64) * (new_samples as u64))
+                .div_ceil(original_samples as u64);
+            case.samples = new_samples;
+            case.pass_threshold = (scaled as usize).clamp(1, new_samples);
         }
         let started = Instant::now();
         let request = context::request_body(&case);
@@ -103,6 +107,7 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
         }
 
         let mut sample_results = Vec::new();
+        let mut case_sample_errors = 0usize;
         if options.dry_run {
             println!(
                 "DRY-RUN {}: request saved to {}",
@@ -114,20 +119,49 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
                 .as_ref()
                 .ok_or_else(|| "internal error: backend missing for non-dry-run".to_string())?;
             for sample in 0..case.samples {
-                let response = backend.complete(&case, &request, sample)?;
-                let graded = grade_response(&case, &response);
+                let completed = backend.complete(&case, &request, sample);
+                let (graded, transcript_value) = match completed {
+                    Ok(response) => {
+                        let graded = grade_response(&case, &response);
+                        let transcript = json!({
+                            "case_id": case.id,
+                            "sample": sample,
+                            "request": request,
+                            "response": response.raw,
+                            "response_text": response.text,
+                            "tool_calls": response.tool_calls.iter().map(|c| json!({"name": c.name, "arguments": c.arguments})).collect::<Vec<_>>(),
+                            "passed": graded.passed,
+                            "reasons": graded.reasons,
+                        });
+                        (graded, transcript)
+                    }
+                    Err(err) => {
+                        let reason = redact_runtime_error(&err);
+                        case_sample_errors += 1;
+                        had_sample_errors = true;
+                        let graded = SampleResult {
+                            index: sample,
+                            passed: false,
+                            reasons: vec![format!("sample execution error: {reason}")],
+                            response_text: String::new(),
+                            tool_call_names: Vec::new(),
+                        };
+                        let transcript = json!({
+                            "case_id": case.id,
+                            "sample": sample,
+                            "request": request,
+                            "error": reason,
+                            "passed": false,
+                            "reasons": graded.reasons,
+                        });
+                        (graded, transcript)
+                    }
+                };
                 if let Some(dir) = &case_artifact_dir {
-                    let transcript = json!({
-                        "case_id": case.id,
-                        "sample": sample,
-                        "request": request,
-                        "response": response.raw,
-                        "response_text": response.text,
-                        "tool_calls": response.tool_calls.iter().map(|c| json!({"name": c.name, "arguments": c.arguments})).collect::<Vec<_>>(),
-                        "passed": graded.passed,
-                        "reasons": graded.reasons,
-                    });
-                    report::write_json(&dir.join(format!("sample-{sample}.json")), &transcript)?;
+                    report::write_json(
+                        &dir.join(format!("sample-{sample}.json")),
+                        &transcript_value,
+                    )?;
                 }
                 sample_results.push(graded);
             }
@@ -137,7 +171,7 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
         let passed = if options.dry_run {
             true
         } else {
-            passed_samples >= case.pass_threshold
+            case_sample_errors == 0 && passed_samples >= case.pass_threshold
         };
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let transcript_path = case_artifact_dir.as_ref().map(|p| p.display().to_string());
@@ -179,9 +213,14 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
 
     let mut baseline_failures = Vec::new();
     if let Some(baseline) = &baseline_report {
-        baseline_failures = report::compare_baseline(&report_value, baseline)?;
-        for failure in &baseline_failures {
-            println!("BASELINE REGRESSION: {failure}");
+        if options.dry_run {
+            println!("BASELINE: skipped (dry-run does not execute samples)");
+        } else {
+            baseline_failures =
+                report::compare_baseline(&report_value, baseline, options.filter.as_deref())?;
+            for failure in &baseline_failures {
+                println!("BASELINE REGRESSION: {failure}");
+            }
         }
     }
 
@@ -189,10 +228,16 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
         report::write_json(path, &report_value)?;
     }
     if let Some(path) = &options.write_baseline {
-        report::write_json(path, &report_value)?;
+        if had_sample_errors {
+            eprintln!("BASELINE: not writing baseline because one or more samples errored");
+        } else {
+            report::write_json(path, &report_value)?;
+        }
     }
 
-    let failed = results.iter().filter(|r| !r.passed).count() + baseline_failures.len();
+    let sample_error_count = if had_sample_errors { 1 } else { 0 };
+    let failed =
+        results.iter().filter(|r| !r.passed).count() + baseline_failures.len() + sample_error_count;
     Ok(CommandOutcome {
         report: report_value,
         failed,
@@ -240,6 +285,19 @@ pub fn run_regrade(
         let mut sample_results = Vec::new();
         for (index, file) in sample_files.iter().enumerate() {
             let transcript = report::read_json(file)?;
+            if let Some(err) = transcript.get("error").and_then(Value::as_str) {
+                sample_results.push(SampleResult {
+                    index,
+                    passed: false,
+                    reasons: vec![format!(
+                        "sample execution error: {}",
+                        redact_runtime_error(err)
+                    )],
+                    response_text: String::new(),
+                    tool_call_names: Vec::new(),
+                });
+                continue;
+            }
             let response_value = transcript
                 .get("response")
                 .cloned()
@@ -369,6 +427,18 @@ fn grade_response(case: &BehavioralCase, response: &ModelResponse) -> SampleResu
     }
 }
 
+fn redact_runtime_error(err: &str) -> String {
+    // Keep the message stable but avoid accidentally persisting multiline/huge payloads.
+    let collapsed = err.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX: usize = 240;
+    if collapsed.chars().count() <= MAX {
+        collapsed
+    } else {
+        let mut out: String = collapsed.chars().take(MAX).collect();
+        out.push_str("...");
+        out
+    }
+}
 fn tool_call_text(response: &ModelResponse) -> String {
     response
         .tool_calls
@@ -401,35 +471,97 @@ fn write_case_manifest(dir: &Path, case: &BehavioralCase) -> Result<(), String> 
     report::write_json(&dir.join("case.json"), &manifest)
 }
 
+#[cfg(test)]
+pub(crate) fn prepare_case_artifact_dir_for_test(dir: &Path) -> Result<(), String> {
+    prepare_case_artifact_dir(dir)
+}
+
 fn prepare_case_artifact_dir(dir: &Path) -> Result<(), String> {
+    const MARKER: &str = ".fcode-eval-behavioral-artifacts";
     if dir.exists() {
-        let file_type = std::fs::symlink_metadata(dir)
-            .map_err(|e| format!("stat {}: {e}", dir.display()))?
-            .file_type();
+        let meta =
+            std::fs::symlink_metadata(dir).map_err(|e| format!("stat {}: {e}", dir.display()))?;
+        let file_type = meta.file_type();
         if file_type.is_symlink() || !file_type.is_dir() {
             return Err(format!(
                 "artifact path {} exists but is not a directory",
                 dir.display()
             ));
         }
+
+        // Never recursively wipe arbitrary directories. Only clean known behavioral
+        // artifact files, and only in a directory we can positively identify.
+        let mut entries: Vec<std::fs::DirEntry> = Vec::new();
         for entry in
             std::fs::read_dir(dir).map_err(|e| format!("read dir {}: {e}", dir.display()))?
         {
-            let entry = entry.map_err(|e| format!("read dir entry {}: {e}", dir.display()))?;
+            entries.push(entry.map_err(|e| format!("read dir entry {}: {e}", dir.display()))?);
+        }
+        let marker_path = dir.join(MARKER);
+        let has_marker = marker_path.exists();
+        let known_names: std::collections::BTreeSet<String> = std::iter::once(MARKER.to_string())
+            .chain(std::iter::once("case.json".to_string()))
+            .chain(std::iter::once("request.json".to_string()))
+            .collect();
+
+        let mut unknown = Vec::new();
+        for entry in &entries {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                unknown.push("<non-utf8>".to_string());
+                continue;
+            };
+            let is_sample = name.starts_with("sample-") && name.ends_with(".json");
+            if !(is_sample || known_names.contains(name)) {
+                unknown.push(name.to_string());
+            }
+        }
+        if !unknown.is_empty() {
+            return Err(format!(
+                "refusing to clean non-behavioral artifact directory {} (unknown entries: {}; marker_present={})",
+                dir.display(),
+                unknown.join(", "),
+                has_marker
+            ));
+        }
+        // Remove only known behavioral artifact files.
+        for entry in entries {
             let path = entry.path();
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let is_sample = name.starts_with("sample-") && name.ends_with(".json");
+            if !(is_sample || known_names.contains(name)) {
+                continue;
+            }
             let file_type = entry
                 .file_type()
                 .map_err(|e| format!("stat {}: {e}", path.display()))?;
             if file_type.is_dir() {
-                std::fs::remove_dir_all(&path)
-                    .map_err(|e| format!("remove dir {}: {e}", path.display()))?;
-            } else {
-                std::fs::remove_file(&path)
-                    .map_err(|e| format!("remove file {}: {e}", path.display()))?;
+                return Err(format!(
+                    "refusing to remove unexpected directory inside artifact dir: {}",
+                    path.display()
+                ));
             }
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("remove file {}: {e}", path.display()))?;
         }
+        std::fs::write(
+            &marker_path,
+            b"fcode-eval behavioral artifacts
+",
+        )
+        .map_err(|e| format!("write marker {}: {e}", marker_path.display()))?;
     } else {
         std::fs::create_dir_all(dir).map_err(|e| format!("create dir {}: {e}", dir.display()))?;
+        let marker_path = dir.join(MARKER);
+        std::fs::write(
+            &marker_path,
+            b"fcode-eval behavioral artifacts
+",
+        )
+        .map_err(|e| format!("write marker {}: {e}", marker_path.display()))?;
     }
     Ok(())
 }

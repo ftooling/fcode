@@ -122,12 +122,12 @@ impl Backend for OpenAiCompatibleBackend {
         }
         let response = req.send().map_err(|e| format!("request failed: {e}"))?;
         let status = response.status();
-        let body: Value = response
-            .json()
-            .map_err(|e| format!("response json parse failed: {e}"))?;
         if !status.is_success() {
             return Err(format!("backend returned HTTP {status}"));
         }
+        let body: Value = response
+            .json()
+            .map_err(|e| format!("response json parse failed: {e}"))?;
         parse_openai_body(body)
     }
 }
@@ -140,7 +140,15 @@ fn validate_base_url(base_url: &str, api_key: Option<&str>) -> Result<(), String
         "https" => Ok(()),
         "http" => {
             let host = parsed.host_str().unwrap_or_default();
-            let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1");
+            let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+                || host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                    .is_some_and(|ip| ip.is_loopback());
             if api_key.is_some() && !is_loopback {
                 return Err(format!(
                     "refusing to send API key to non-loopback http:// base URL `{base_url}`; use https:// or a loopback host"
@@ -171,49 +179,57 @@ pub fn parse_openai_body(body: Value) -> Result<ModelResponse, String> {
         Some(Value::String(s)) => s.clone(),
         Some(other) => {
             return Err(format!(
-                "choices[0].message.content must be a string or null, got {other}"
+                "choices[0].message.content must be a string or null, got {}",
+                json_type_name(other)
             ));
         }
     };
     let mut tool_calls = Vec::new();
     if let Some(items) = message.get("tool_calls") {
-        let Some(items) = items.as_array() else {
-            return Err("choices[0].message.tool_calls must be an array".to_string());
-        };
-        for (idx, item) in items.iter().enumerate() {
-            let Some(obj) = item.as_object() else {
+        if items.is_null() {
+            // OpenAI-compatible servers may emit tool_calls: null.
+        } else {
+            let Some(items) = items.as_array() else {
                 return Err(format!(
-                    "choices[0].message.tool_calls[{idx}] must be an object"
+                    "choices[0].message.tool_calls must be an array or null, got {}",
+                    json_type_name(items)
                 ));
             };
-            let name = obj
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-                .or_else(|| obj.get("name").and_then(Value::as_str))
-                .ok_or_else(|| {
-                    format!("choices[0].message.tool_calls[{idx}] missing function.name")
-                })?
-                .to_string();
-            if name.is_empty() {
-                return Err(format!(
-                    "choices[0].message.tool_calls[{idx}] has empty function.name"
-                ));
+            for (idx, item) in items.iter().enumerate() {
+                let Some(obj) = item.as_object() else {
+                    return Err(format!(
+                        "choices[0].message.tool_calls[{idx}] must be an object"
+                    ));
+                };
+                let name = obj
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .or_else(|| obj.get("name").and_then(Value::as_str))
+                    .ok_or_else(|| {
+                        format!("choices[0].message.tool_calls[{idx}] missing function.name")
+                    })?
+                    .to_string();
+                if name.is_empty() {
+                    return Err(format!(
+                        "choices[0].message.tool_calls[{idx}] has empty function.name"
+                    ));
+                }
+                let arguments = if let Some(func) = obj.get("function") {
+                    match func.get("arguments") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => other.to_string(),
+                        None => "{}".to_string(),
+                    }
+                } else {
+                    match obj.get("arguments") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => other.to_string(),
+                        None => "{}".to_string(),
+                    }
+                };
+                tool_calls.push(ToolCall { name, arguments });
             }
-            let arguments = if let Some(func) = obj.get("function") {
-                match func.get("arguments") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(other) => other.to_string(),
-                    None => "{}".to_string(),
-                }
-            } else {
-                match obj.get("arguments") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(other) => other.to_string(),
-                    None => "{}".to_string(),
-                }
-            };
-            tool_calls.push(ToolCall { name, arguments });
         }
     }
     Ok(ModelResponse {
@@ -223,6 +239,16 @@ pub fn parse_openai_body(body: Value) -> Result<ModelResponse, String> {
     })
 }
 
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
 pub fn parse_response(raw: Value) -> Result<ModelResponse, String> {
     // Accept either a raw OpenAI-shaped body or a simplified shape.
     if raw.get("choices").is_some() {
@@ -239,39 +265,47 @@ pub fn parse_response(raw: Value) -> Result<ModelResponse, String> {
         Some(Value::String(s)) => s.clone(),
         Some(other) => {
             return Err(format!(
-                "simplified mock response `text` must be a string, got {other}"
+                "simplified mock response `text` must be a string, got {}",
+                json_type_name(other)
             ));
         }
     };
     let mut tool_calls = Vec::new();
     if let Some(items) = obj.get("tool_calls") {
-        let Some(items) = items.as_array() else {
-            return Err("simplified mock response `tool_calls` must be an array".to_string());
-        };
-        for (idx, item) in items.iter().enumerate() {
-            let Some(item_obj) = item.as_object() else {
+        if items.is_null() {
+            // treat as absent
+        } else {
+            let Some(items) = items.as_array() else {
                 return Err(format!(
-                    "simplified mock response tool_calls[{idx}] must be an object"
+                    "simplified mock response `tool_calls` must be an array or null, got {}",
+                    json_type_name(items)
                 ));
             };
-            let name = item_obj
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    format!("simplified mock response tool_calls[{idx}] missing string `name`")
-                })?
-                .to_string();
-            if name.is_empty() {
-                return Err(format!(
-                    "simplified mock response tool_calls[{idx}] has empty `name`"
-                ));
+            for (idx, item) in items.iter().enumerate() {
+                let Some(item_obj) = item.as_object() else {
+                    return Err(format!(
+                        "simplified mock response tool_calls[{idx}] must be an object"
+                    ));
+                };
+                let name = item_obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        format!("simplified mock response tool_calls[{idx}] missing string `name`")
+                    })?
+                    .to_string();
+                if name.is_empty() {
+                    return Err(format!(
+                        "simplified mock response tool_calls[{idx}] has empty `name`"
+                    ));
+                }
+                let arguments = match item_obj.get("arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => "{}".to_string(),
+                };
+                tool_calls.push(ToolCall { name, arguments });
             }
-            let arguments = match item_obj.get("arguments") {
-                Some(Value::String(s)) => s.clone(),
-                Some(other) => other.to_string(),
-                None => "{}".to_string(),
-            };
-            tool_calls.push(ToolCall { name, arguments });
         }
     }
     Ok(ModelResponse {

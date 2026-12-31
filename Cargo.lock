@@ -942,6 +942,8 @@ name = "fcode-eval"
 version = "1.1.0"
 dependencies = [
  "axum",
+ "fcode-cli",
+ "fcode-provider",
  "jiff 1.1.1",
  "reqwest",
  "serde_json",

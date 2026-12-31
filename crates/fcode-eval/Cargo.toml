@@ -24,5 +24,9 @@ sha2.workspace = true
 tempfile.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "net"] }
 
+[dev-dependencies]
+fcode-cli = { path = "../fcode-daemon" }
+fcode-provider.workspace = true
+
 [lints.rust]
 unsafe_code = "forbid"

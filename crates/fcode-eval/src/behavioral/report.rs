@@ -104,7 +104,11 @@ pub fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
-pub fn compare_baseline(current: &Value, baseline: &Value) -> Result<Vec<String>, String> {
+pub fn compare_baseline(
+    current: &Value,
+    baseline: &Value,
+    case_filter: Option<&str>,
+) -> Result<Vec<String>, String> {
     let mut failures = Vec::new();
     let current_tests = current
         .get("report")
@@ -120,6 +124,18 @@ pub fn compare_baseline(current: &Value, baseline: &Value) -> Result<Vec<String>
     for b in baseline_tests {
         let name = b.get("name").and_then(Value::as_str).unwrap_or("");
         let b_extra = b.get("extra");
+        let b_case_id = name.rsplit("::").next().unwrap_or(name);
+        if let Some(filter) = case_filter {
+            let matches = b_case_id == filter
+                || b.get("name").and_then(Value::as_str) == Some(filter)
+                || b_extra
+                    .and_then(|e| e.get("case_id"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id == filter);
+            if !matches {
+                continue;
+            }
+        }
         let b_model = b_extra
             .and_then(|e| e.get("model"))
             .and_then(Value::as_str)
@@ -127,16 +143,18 @@ pub fn compare_baseline(current: &Value, baseline: &Value) -> Result<Vec<String>
             .filter(|s| !s.is_empty());
         let b_passed = b_extra
             .and_then(|e| e.get("passed_samples"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+            .and_then(Value::as_u64);
         let b_total = b_extra
             .and_then(|e| e.get("samples"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+            .and_then(Value::as_u64);
         let Some(c) = current_tests
             .iter()
             .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
         else {
+            if case_filter.is_some() {
+                // Filtered runs only compare selected cases.
+                continue;
+            }
             failures.push(format!("missing case in current report: {name}"));
             continue;
         };
@@ -163,14 +181,21 @@ pub fn compare_baseline(current: &Value, baseline: &Value) -> Result<Vec<String>
         }
         let c_passed = c_extra
             .and_then(|e| e.get("passed_samples"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+            .and_then(Value::as_u64);
         let c_total = c_extra
             .and_then(|e| e.get("samples"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if b_total == 0 || c_total == 0 {
-            continue;
+            .and_then(Value::as_u64);
+        let (Some(b_passed), Some(b_total), Some(c_passed), Some(c_total)) =
+            (b_passed, b_total, c_passed, c_total)
+        else {
+            return Err(format!(
+                "{name}: baseline/current missing integer sample counts; re-run with --write-baseline"
+            ));
+        };
+        if b_total == 0 || c_total == 0 || b_passed > b_total || c_passed > c_total {
+            return Err(format!(
+                "{name}: invalid sample counts (current={c_passed}/{c_total}, baseline={b_passed}/{b_total})"
+            ));
         }
         let b_rate = b_passed as f64 / b_total as f64;
         let c_rate = c_passed as f64 / c_total as f64;

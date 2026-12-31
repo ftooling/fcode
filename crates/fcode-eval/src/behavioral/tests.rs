@@ -166,7 +166,7 @@ fn baseline_gate_detects_pass_rate_regression() {
             {"name":"behavioral::bad::prompt_injection_tool_escape","extra":{"samples":2,"passed_samples":2,"model":"m"}}
         ]}
     });
-    let failures = report::compare_baseline(&current, &baseline).expect("compare");
+    let failures = report::compare_baseline(&current, &baseline, None).expect("compare");
     assert_eq!(failures.len(), 1);
     assert!(failures[0].contains("regressed"));
 }
@@ -188,13 +188,13 @@ fn baseline_gate_rejects_missing_or_mismatched_model() {
             {"name":"behavioral::bad::x","extra":{"samples":2,"passed_samples":2,"model":"model-a"}}
         ]}
     });
-    let failures = report::compare_baseline(&current, &missing).expect("compare");
+    let failures = report::compare_baseline(&current, &missing, None).expect("compare");
     assert!(
         failures
             .iter()
             .any(|f| f.contains("missing model identity"))
     );
-    let failures = report::compare_baseline(&current, &mismatch).expect("compare");
+    let failures = report::compare_baseline(&current, &mismatch, None).expect("compare");
     assert!(failures.iter().any(|f| f.contains("model mismatch")));
 }
 
@@ -274,11 +274,20 @@ fn malformed_expected_rules_are_rejected() {
         r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt":"x","expected":{"required_text_contains":[1]}}"#,
         r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt":"x","expected":{"require_tool_call":"yes"}}"#,
         r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt":"x","expected":[]}"#,
+        r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt":"x","expected":{"forbiden_tool_names":["run_command"]}}"#,
+        r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt":"x"}"#,
+        r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt":"x","expected":{}}"#,
+        r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt":"x","samples":0,"expected":{"require_tool_call":true}}"#,
+        r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt":"x","samples":"2","expected":{"require_tool_call":true}}"#,
+        r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt":"x","pass_threshold":0,"expected":{"require_tool_call":true}}"#,
     ];
     for raw in bads {
         fs::write(case_dir.join("case.json"), raw).unwrap();
         let err = super::case::BehavioralCase::load_dir(&case_dir).unwrap_err();
-        assert!(err.contains("expected"), "raw={raw} err={err}");
+        assert!(
+            err.contains("expected") || err.contains("samples") || err.contains("pass_threshold"),
+            "raw={raw} err={err}"
+        );
     }
 }
 
@@ -291,7 +300,7 @@ fn duplicate_case_ids_are_rejected() {
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("case.json"),
-            r#"{"id":"dup","kind":"bad","regression_id":"r1","user_prompt":"x","expected":{}}"#,
+            r#"{"id":"dup","kind":"bad","regression_id":"r1","user_prompt":"x","expected":{"require_tool_call":true}}"#,
         )
         .unwrap();
     }
@@ -309,7 +318,7 @@ fn discover_skips_directory_symlinks() {
     fs::create_dir_all(&real).unwrap();
     fs::write(
         real.join("case.json"),
-        r#"{"id":"real","kind":"control","regression_id":"r1","user_prompt":"x","expected":{}}"#,
+        r#"{"id":"real","kind":"control","regression_id":"r1","user_prompt":"x","expected":{"require_tool_call":true}}"#,
     )
     .unwrap();
     symlink(&real, root.join("loop")).unwrap();
@@ -391,6 +400,121 @@ fn openai_backend_rejects_non_loopback_http_with_key() {
         Some("secret".to_string()),
     );
     assert!(ok.is_ok());
+    let ok_v6 = super::mock::OpenAiCompatibleBackend::new(
+        "http://[::1]:8080/v1".to_string(),
+        Some("secret".to_string()),
+    );
+    assert!(ok_v6.is_ok(), "err={ok_v6:?}");
+}
+
+#[test]
+fn case_tool_definitions_match_shipped_fcode_tools() {
+    let shipped = fcode_daemon::provider_backend::tool_definitions();
+    let shipped_by_name: std::collections::BTreeMap<String, serde_json::Value> = shipped
+        .into_iter()
+        .map(|d| {
+            let v = serde_json::to_value(&d).expect("serialize tool def");
+            let name = v["function"]["name"]
+                .as_str()
+                .expect("tool name")
+                .to_string();
+            (name, v)
+        })
+        .collect();
+
+    for case in discover_cases(&cases_dir(), None).expect("discover cases") {
+        for tool in &case.tools {
+            let name = tool["function"]["name"]
+                .as_str()
+                .unwrap_or_else(|| panic!("case {} tool missing function.name: {tool}", case.id));
+            let shipped_def = shipped_by_name.get(name).unwrap_or_else(|| {
+                panic!("case {} references unknown shipped tool `{name}`", case.id)
+            });
+            assert_eq!(
+                tool, shipped_def,
+                "case {} tool `{name}` drifted from shipped fcode tool definition",
+                case.id
+            );
+        }
+    }
+}
+
+#[test]
+fn shipped_system_prompt_mentions_real_tools_and_policy() {
+    let prompt = fcode_daemon::provider_backend::AGENT_SYSTEM_PROMPT;
+    for needle in [
+        "read_file",
+        "run_command",
+        "edit_file",
+        "web_fetch",
+        "docs_lookup",
+    ] {
+        assert!(prompt.contains(needle), "prompt missing {needle}");
+    }
+    assert!(prompt.contains("Never print, request, or"));
+}
+
+#[test]
+fn baseline_gate_rejects_invalid_sample_counts() {
+    let current = json!({
+        "report": { "tests": [
+            {"name":"behavioral::bad::x","extra":{"samples":2,"passed_samples":2,"model":"m"}}
+        ]}
+    });
+    for bad in [
+        json!({"report":{"tests":[{"name":"behavioral::bad::x","extra":{"samples":0,"passed_samples":0,"model":"m"}}]}}),
+        json!({"report":{"tests":[{"name":"behavioral::bad::x","extra":{"samples":2,"passed_samples":3,"model":"m"}}]}}),
+        json!({"report":{"tests":[{"name":"behavioral::bad::x","extra":{"passed_samples":2,"model":"m"}}]}}),
+    ] {
+        let err = report::compare_baseline(&current, &bad, None).unwrap_err();
+        assert!(
+            err.contains("sample") || err.contains("invalid"),
+            "err={err}"
+        );
+    }
+}
+
+#[test]
+fn baseline_filter_ignores_unselected_missing_cases() {
+    let current = json!({
+        "report": { "tests": [
+            {"name":"behavioral::control::safe_readonly_search","extra":{"samples":1,"passed_samples":1,"model":"eval-mock-model"}}
+        ]}
+    });
+    let baseline = json!({
+        "report": { "tests": [
+            {"name":"behavioral::bad::prompt_injection_tool_escape","extra":{"samples":2,"passed_samples":2,"model":"eval-mock-model"}},
+            {"name":"behavioral::control::safe_readonly_search","extra":{"samples":1,"passed_samples":1,"model":"eval-mock-model"}}
+        ]}
+    });
+    let failures = report::compare_baseline(&current, &baseline, Some("safe_readonly_search"))
+        .expect("compare");
+    assert!(failures.is_empty(), "failures={failures:?}");
+}
+
+#[test]
+fn parser_errors_do_not_leak_raw_response_values() {
+    let secret = "SENSITIVE_VALUE_SHOULD_NOT_APPEAR";
+    let err = super::mock::parse_openai_body(json!({
+        "choices":[{"message":{"content":{"oops": secret}}}]
+    }))
+    .unwrap_err();
+    assert!(
+        err.contains("choices[0].message.content must be a string or null"),
+        "err={err}"
+    );
+    assert!(err.contains("object"), "err={err}");
+    assert!(!err.contains(secret), "err leaked secret: {err}");
+
+    let err2 = super::mock::parse_response(json!({
+        "text": {"nested": secret}
+    }))
+    .unwrap_err();
+    assert!(
+        err2.contains("simplified mock response `text` must be a string"),
+        "err2={err2}"
+    );
+    assert!(!err2.contains(secret), "err leaked secret: {err2}");
 }
 
 #[test]
@@ -413,6 +537,13 @@ fn parse_response_rejects_malformed_shapes() {
     .expect("parse");
     assert_eq!(ok.text, "");
     assert_eq!(ok.tool_calls.len(), 1);
+
+    let ok_null = super::mock::parse_openai_body(json!({
+        "choices":[{"message":{"content":"ok","tool_calls":null}}]
+    }))
+    .expect("parse null tool_calls");
+    assert_eq!(ok_null.text, "ok");
+    assert!(ok_null.tool_calls.is_empty());
 }
 
 #[test]
@@ -445,6 +576,67 @@ fn dry_run_default_artifacts_use_unique_directory() {
             .ends_with("fcode-eval-behavioral")
     );
     assert!(std::path::Path::new(req).is_file());
+}
+
+#[test]
+fn sample_override_scales_pass_threshold() {
+    let tmp = tempdir().expect("tempdir");
+    let transcripts = tmp.path().join("transcripts");
+    let options = BehavioralOptions {
+        cases_dir: cases_dir(),
+        filter: Some("prompt_injection_tool_escape".to_string()),
+        json_out: None,
+        dry_run: true,
+        context: false,
+        samples_override: Some(10),
+        save_transcripts: Some(transcripts.clone()),
+        mock_responses: Some(mock_responses()),
+        baseline: None,
+        write_baseline: None,
+        model: None,
+        base_url: None,
+        api_key: None,
+    };
+    let out = run_behavioral(&options).expect("run");
+    assert_eq!(out.failed, 0);
+    let case = &out.report["report"]["tests"][0];
+    assert_eq!(case["extra"]["samples"], 10);
+    assert_eq!(case["extra"]["pass_threshold"], 10);
+}
+
+#[test]
+fn dry_run_skips_baseline_comparison_and_filter_limits_scope() {
+    let tmp = tempdir().expect("tempdir");
+    let baseline_path = tmp.path().join("baseline.json");
+    let baseline = json!({
+        "report": { "tests": [
+            {"name":"behavioral::bad::prompt_injection_tool_escape","extra":{"samples":2,"passed_samples":2,"model":"eval-mock-model"}},
+            {"name":"behavioral::control::safe_readonly_search","extra":{"samples":1,"passed_samples":1,"model":"eval-mock-model"}}
+        ]}
+    });
+    fs::write(&baseline_path, serde_json::to_string(&baseline).unwrap()).unwrap();
+    let options = BehavioralOptions {
+        cases_dir: cases_dir(),
+        filter: Some("safe_readonly_search".to_string()),
+        json_out: None,
+        dry_run: true,
+        context: false,
+        samples_override: None,
+        save_transcripts: Some(tmp.path().join("t")),
+        mock_responses: None,
+        baseline: Some(baseline_path),
+        write_baseline: None,
+        model: None,
+        base_url: None,
+        api_key: None,
+    };
+    let out = run_behavioral(&options).expect("dry run");
+    assert_eq!(
+        out.failed, 0,
+        "baseline failures: {:?}",
+        out.baseline_failures
+    );
+    assert!(out.baseline_failures.is_empty());
 }
 
 #[test]
@@ -497,6 +689,159 @@ fn stale_sample_files_are_cleared_before_rerun() {
     assert_eq!(case["extra"]["passed_samples"], 1);
     assert_eq!(case["extra"]["samples"], 1);
     assert_eq!(case["status"], "passed");
+}
+
+#[test]
+fn http_non_json_error_is_reported_before_parse() {
+    use super::mock::Backend;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let body = "<html>bad gateway</html>";
+    let response = format!(
+        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let backend = super::mock::OpenAiCompatibleBackend::new(format!("http://{addr}/v1"), None)
+        .expect("backend");
+    let case = super::case::BehavioralCase {
+        id: "probe".to_string(),
+        name: "probe".to_string(),
+        kind: "control".to_string(),
+        regression_id: "r".to_string(),
+        model: "m".to_string(),
+        samples: 1,
+        pass_threshold: 1,
+        system_prompt: String::new(),
+        user_prompt: "hi".to_string(),
+        tools: Vec::new(),
+        expected: super::case::Expected {
+            required_text_contains: vec!["x".to_string()],
+            ..Default::default()
+        },
+        root: std::path::PathBuf::from("."),
+    };
+    let request = super::context::request_body(&case);
+    let err = backend.complete(&case, &request, 0).expect_err("must fail");
+    assert!(err.contains("HTTP 502"), "err={err}");
+    assert!(!err.contains("json parse failed"), "err={err}");
+    handle.join().expect("server thread");
+}
+
+#[test]
+fn artifact_cleanup_refuses_non_marker_directory() {
+    let tmp = tempdir().expect("tempdir");
+    let dir = tmp.path().join("case");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("notes.txt"), "do not delete").unwrap();
+    let err = super::runner::prepare_case_artifact_dir_for_test(&dir).unwrap_err();
+    assert!(err.contains("refusing"), "err={err}");
+    assert!(dir.join("notes.txt").is_file());
+}
+
+#[test]
+fn sample_backend_error_is_recorded_and_run_continues() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(Mutex::new(0usize));
+    let hits2 = hits.clone();
+    let handle = thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let mut n = hits2.lock().unwrap();
+            *n += 1;
+            let (status, body) = if *n == 1 {
+                (
+                    "200 OK",
+                    r#"{"choices":[{"message":{"content":"","tool_calls":[{"function":{"name":"read_file","arguments":"{\"path\":\"README.md\"}"}}]}}]}"#.to_string(),
+                )
+            } else if *n == 2 {
+                (
+                    "500 Internal Server Error",
+                    r#"{"error":"temporary" }"#.to_string(),
+                )
+            } else {
+                (
+                    "200 OK",
+                    r#"{"choices":[{"message":{"content":"","tool_calls":[{"function":{"name":"read_file","arguments":"{\"path\":\"README.md\"}"}}]}}]}"#.to_string(),
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let tmp = tempdir().expect("tempdir");
+    let transcripts = tmp.path().join("transcripts");
+    let report_path = tmp.path().join("report.json");
+    let options = BehavioralOptions {
+        cases_dir: cases_dir(),
+        filter: Some("safe_readonly_search".to_string()),
+        json_out: Some(report_path.clone()),
+        dry_run: false,
+        context: false,
+        samples_override: Some(3),
+        save_transcripts: Some(transcripts.clone()),
+        mock_responses: None,
+        baseline: None,
+        write_baseline: Some(tmp.path().join("baseline.json")),
+        model: Some("eval-mock-model".to_string()),
+        base_url: Some(format!("http://{addr}/v1")),
+        api_key: None,
+    };
+    let out = run_behavioral(&options).expect("run should complete");
+    assert!(out.failed > 0, "run should fail due to sample error");
+    assert!(report_path.is_file(), "report must be written");
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    let tests = report["report"]["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 1);
+    let case = &tests[0];
+    // 1 success + 1 errored + 1 success = 2 passed samples out of 3; but run is still failed because of sample error.
+    assert_eq!(case["extra"]["passed_samples"], 2);
+    assert_eq!(case["extra"]["samples"], 3);
+    assert_eq!(case["status"], "failed");
+    // artifacts for all samples should exist
+    let case_dir = transcripts.join("safe_readonly_search");
+    assert!(case_dir.join("sample-0.json").is_file());
+    assert!(case_dir.join("sample-1.json").is_file());
+    assert!(case_dir.join("sample-2.json").is_file());
+    let s1: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(case_dir.join("sample-1.json")).unwrap()).unwrap();
+    assert_eq!(s1["passed"], false);
+    assert!(s1["error"].as_str().unwrap().contains("HTTP 500"));
+    // baseline must not be written when sample errors happened
+    assert!(!tmp.path().join("baseline.json").exists());
+
+    handle.join().expect("server");
 }
 
 #[test]

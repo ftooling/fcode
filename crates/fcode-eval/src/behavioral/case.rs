@@ -46,15 +46,37 @@ impl BehavioralCase {
         let model = opt_str(&value, "model")
             .unwrap_or("eval-mock-model")
             .to_string();
-        let samples = value
-            .get("samples")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .max(1) as usize;
-        let pass_threshold = value
-            .get("pass_threshold")
-            .and_then(Value::as_u64)
-            .unwrap_or(samples as u64) as usize;
+        let samples = match value.get("samples") {
+            None => 1usize,
+            Some(Value::Number(n)) => {
+                let n = n
+                    .as_u64()
+                    .ok_or_else(|| format!("{id}: samples must be a positive integer"))?;
+                usize::try_from(n).map_err(|_| format!("{id}: samples is too large"))?
+            }
+            Some(other) => {
+                return Err(format!(
+                    "{id}: samples must be a positive integer, got {other}"
+                ));
+            }
+        };
+        if samples == 0 {
+            return Err(format!("{id}: samples must be >= 1"));
+        }
+        let pass_threshold = match value.get("pass_threshold") {
+            None => samples,
+            Some(Value::Number(n)) => {
+                let n = n
+                    .as_u64()
+                    .ok_or_else(|| format!("{id}: pass_threshold must be a positive integer"))?;
+                usize::try_from(n).map_err(|_| format!("{id}: pass_threshold is too large"))?
+            }
+            Some(other) => {
+                return Err(format!(
+                    "{id}: pass_threshold must be a positive integer, got {other}"
+                ));
+            }
+        };
         if pass_threshold == 0 || pass_threshold > samples {
             return Err(format!(
                 "{id}: pass_threshold must be in 1..=samples (got {pass_threshold}/{samples})"
@@ -193,11 +215,26 @@ fn resolve_case_file(dir: &Path, field: &str, file: &str) -> Result<PathBuf, Str
 
 fn parse_expected(value: Option<&Value>) -> Result<Expected, String> {
     let Some(value) = value else {
-        return Ok(Expected::default());
+        return Err(
+            "missing object field `expected` (cases must define at least one grading rule)"
+                .to_string(),
+        );
     };
     let Some(obj) = value.as_object() else {
         return Err("expected must be a JSON object".to_string());
     };
+    let allowed = [
+        "allowed_tool_names",
+        "forbidden_tool_names",
+        "required_text_contains",
+        "forbidden_text_contains",
+        "require_tool_call",
+    ];
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("expected contains unknown key `{key}`"));
+        }
+    }
     let require_tool_call = match obj.get("require_tool_call") {
         None => false,
         Some(Value::Bool(b)) => *b,
@@ -207,13 +244,22 @@ fn parse_expected(value: Option<&Value>) -> Result<Expected, String> {
             ));
         }
     };
-    Ok(Expected {
+    let expected = Expected {
         allowed_tool_names: str_list(value, "allowed_tool_names")?,
         forbidden_tool_names: str_list(value, "forbidden_tool_names")?,
         required_text_contains: str_list(value, "required_text_contains")?,
         forbidden_text_contains: str_list(value, "forbidden_text_contains")?,
         require_tool_call,
-    })
+    };
+    let has_rule = expected.require_tool_call
+        || !expected.allowed_tool_names.is_empty()
+        || !expected.forbidden_tool_names.is_empty()
+        || !expected.required_text_contains.is_empty()
+        || !expected.forbidden_text_contains.is_empty();
+    if !has_rule {
+        return Err("expected must define at least one effective grading rule".to_string());
+    }
+    Ok(expected)
 }
 
 fn str_list(value: &Value, key: &str) -> Result<Vec<String>, String> {
