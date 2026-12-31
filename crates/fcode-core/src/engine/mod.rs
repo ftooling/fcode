@@ -600,31 +600,29 @@ impl SessionEngine {
             .store(clamp_agent_steps(value), Ordering::SeqCst);
     }
 
-    /// Configure per-session runtime options (step budget, token cap, system
-    /// prompt append). Missing sessions are rejected.
+    /// Atomically read, mutate, and persist per-session runtime options.
+    ///
+    /// The whole read-modify-write runs under the engine transition lock so
+    /// concurrent handlers that update different fields cannot clobber each
+    /// other. Missing sessions are rejected.
     ///
     /// # Errors
     ///
     /// Returns a store error when the session does not exist.
-    pub fn configure_session(
+    pub fn update_session_options<F>(
         &self,
         session_id: SessionId,
-        mut options: SessionOptions,
-    ) -> Result<(), CoreError> {
-        if options.max_steps.is_some() {
-            options.max_steps = options.max_steps.map(clamp_agent_steps);
-        }
-        options.system_prompt_append = options
-            .system_prompt_append
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        options.max_tokens = options.max_tokens.filter(|value| *value > 0);
+        update: F,
+    ) -> Result<SessionOptions, CoreError>
+    where
+        F: FnOnce(&mut SessionOptions),
+    {
         let _transition = self
             .inner
             .transition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        {
+        let updated = {
             let store = self
                 .inner
                 .store
@@ -637,16 +635,42 @@ impl SessionEngine {
                 }
                 None => SessionOptionsRecord::default(),
             };
-            record.options = options.clone();
+            update(&mut record.options);
+            if record.options.max_steps.is_some() {
+                record.options.max_steps = record.options.max_steps.map(clamp_agent_steps);
+            }
+            record.options.system_prompt_append = record
+                .options
+                .system_prompt_append
+                .take()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            record.options.max_tokens = record.options.max_tokens.filter(|value| *value > 0);
             let encoded =
                 serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?;
             store.set_session_options(session_id, &encoded)?;
-        }
+            record.options
+        };
         self.inner
             .session_options
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session_id, options);
+            .insert(session_id, updated.clone());
+        Ok(updated)
+    }
+
+    /// Configure per-session runtime options (step budget, token cap, system
+    /// prompt append). Missing sessions are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the session does not exist.
+    pub fn configure_session(
+        &self,
+        session_id: SessionId,
+        options: SessionOptions,
+    ) -> Result<(), CoreError> {
+        self.update_session_options(session_id, move |current| *current = options)?;
         Ok(())
     }
 

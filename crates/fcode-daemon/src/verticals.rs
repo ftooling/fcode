@@ -15,7 +15,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use fcode_core::SessionOptions;
 use fcode_mcp::McpServerConfig;
 use fcode_plugin::{PluginModeDef, VerticalPackView, validate_panel_payload};
 use fcode_protocol::SessionId;
@@ -620,11 +619,11 @@ pub async fn activate_vertical_for_session(
             .mcp
             .disconnect_server_names(session_id, &previous_bridges)
             .await;
-        let mut options = state.engine.session_options(session_id);
-        options.system_prompt_append = base.clone();
         state
             .engine
-            .configure_session(session_id, options)
+            .update_session_options(session_id, |options| {
+                options.system_prompt_append = base.clone();
+            })
             .map_err(|error| VerticalApiError::not_found("session_not_found", error.to_string()))?;
         if let Some(previous) = previous_permission
             && let Ok(mode) = previous.parse::<PermissionMode>()
@@ -775,11 +774,11 @@ pub async fn activate_vertical_for_session(
         ));
     }
 
-    let mut options: SessionOptions = state.engine.session_options(session_id);
-    options.system_prompt_append = combined.clone();
     state
         .engine
-        .configure_session(session_id, options)
+        .update_session_options(session_id, |options| {
+            options.system_prompt_append = combined.clone();
+        })
         .map_err(|error| VerticalApiError::not_found("session_not_found", error.to_string()))?;
 
     let previous_permission = existing

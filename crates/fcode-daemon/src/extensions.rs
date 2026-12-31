@@ -126,6 +126,13 @@ pub fn workspace_instructions_enabled(plugins_json: &Path) -> bool {
     builtin_feature_enabled(plugins_json, WORKSPACE_INSTRUCTIONS_PLUGIN)
 }
 
+/// Default session option derived from the global `plugins.workspace_instructions`
+/// toggle: `Some(false)` when disabled, `None` (enabled by default) otherwise.
+#[must_use]
+pub fn default_workspace_instructions(plugins_json: &Path) -> Option<bool> {
+    (!workspace_instructions_enabled(plugins_json)).then_some(false)
+}
+
 /// The built-in repository-instructions entry for the plugins overview.
 #[must_use]
 pub fn builtin_workspace_instructions_plugin(plugins_json: &Path) -> Value {

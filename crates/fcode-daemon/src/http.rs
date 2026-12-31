@@ -7,7 +7,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::{OpenApi, ToSchema};
 
+use crate::config_raw::ConfigRoots;
 use crate::state::DaemonState;
 
 /// Health response.
@@ -786,6 +787,7 @@ async fn list_sessions(State(state): State<Arc<DaemonState>>) -> ApiResult<Value
 #[utoipa::path(post, path = "/api/v1/sessions", request_body = CreateSessionBody, responses((status = 200, description = "Started")))]
 async fn create_session(
     State(state): State<Arc<DaemonState>>,
+    roots: Option<Extension<ConfigRoots>>,
     Json(body): Json<CreateSessionBody>,
 ) -> ApiResult<Value> {
     let runtime_mode = body
@@ -844,13 +846,10 @@ async fn create_session(
             }),
         ));
     }
-    let global_instructions_enabled =
-        crate::extensions::workspace_instructions_enabled(&crate::extensions::plugins_json_path());
-    let workspace_instructions = match body.workspace_instructions {
-        Some(enabled) => Some(enabled),
-        None if !global_instructions_enabled => Some(false),
-        None => None,
-    };
+    let config_roots = roots.map_or_else(|| state.config_roots().clone(), |Extension(roots)| roots);
+    let workspace_instructions = body
+        .workspace_instructions
+        .or_else(|| crate::extensions::default_workspace_instructions(&config_roots.plugins_file));
     let session_options = SessionOptions {
         max_steps: body.max_steps.map(|value| value as usize),
         max_tokens: body.max_tokens,
@@ -1171,8 +1170,9 @@ async fn snapshot_session(
     let baseline = state.engine.session_baseline(id);
     let instructions_enabled =
         state.engine.session_options(id).workspace_instructions != Some(false);
+    let remote = state.session_uses_remote_workspace(id);
     let instructions =
-        crate::api_extra::instructions_payload(&snapshot.summary.cwd, instructions_enabled);
+        crate::api_extra::instructions_payload(&snapshot.summary.cwd, instructions_enabled, remote);
     Ok(Json(json!({
         "summary": snapshot.summary,
         "events": snapshot.events,

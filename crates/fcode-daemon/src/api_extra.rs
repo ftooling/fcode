@@ -251,7 +251,8 @@ async fn extensions_list(
     };
     let workspace_instructions_enabled =
         crate::extensions::workspace_instructions_enabled(&roots_for_paths.plugins_file);
-    let instructions = instructions_payload(&cwd_text, workspace_instructions_enabled);
+    let remote = env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
+    let instructions = instructions_payload(&cwd_text, workspace_instructions_enabled, remote);
     let connectors = crate::extensions::CONNECTORS
         .iter()
         .map(|connector| {
@@ -282,8 +283,31 @@ async fn extensions_list(
 }
 
 /// Serialize the repository instruction files in use for one workspace.
-pub(crate) fn instructions_payload(cwd: &str, enabled: bool) -> Value {
+///
+/// Remote sessions and non-local environments never read daemon-host
+/// instruction files, so their payload is empty even if the same absolute
+/// path exists on the host.
+pub(crate) fn instructions_payload(cwd: &str, enabled: bool, remote: bool) -> Value {
+    let limits = json!({
+        "per_file_bytes": fcode_core::MAX_INSTRUCTION_FILE_BYTES,
+        "total_bytes": fcode_core::MAX_INSTRUCTION_TOTAL_BYTES,
+    });
+    if remote {
+        return json!({
+            "enabled": enabled,
+            "root": "",
+            "files": [],
+            "in_use": false,
+            "warnings": [],
+            "notices": [],
+            "truncated": false,
+            "skipped": false,
+            "total_bytes": 0,
+            "limits": limits,
+        });
+    }
     let discovered = fcode_core::discover_workspace_instructions(std::path::Path::new(cwd));
+    let in_use = enabled && discovered.files.iter().any(|file| !file.skipped);
     let files = discovered
         .files
         .iter()
@@ -302,15 +326,13 @@ pub(crate) fn instructions_payload(cwd: &str, enabled: bool) -> Value {
         "enabled": enabled,
         "root": discovered.root,
         "files": files,
+        "in_use": in_use,
         "warnings": discovered.warnings,
         "notices": discovered.user_notices(),
         "truncated": discovered.truncated,
         "skipped": discovered.skipped,
         "total_bytes": discovered.total_bytes,
-        "limits": {
-            "per_file_bytes": fcode_core::MAX_INSTRUCTION_FILE_BYTES,
-            "total_bytes": fcode_core::MAX_INSTRUCTION_TOTAL_BYTES,
-        },
+        "limits": limits,
     })
 }
 
@@ -343,9 +365,14 @@ async fn session_instructions(
         .session_options(session_id)
         .workspace_instructions
         != Some(false);
+    let remote = state.session_uses_remote_workspace(session_id);
     Ok(Json(json!({
         "session_id": session_id.to_string(),
-        "workspace_instructions": instructions_payload(&snapshot.summary.cwd, enabled),
+        "workspace_instructions": instructions_payload(
+            &snapshot.summary.cwd,
+            enabled,
+            remote,
+        ),
     })))
 }
 
@@ -368,16 +395,21 @@ async fn set_session_instructions(
             error.to_string(),
         )
     })?;
-    let mut options = state.engine.session_options(session_id);
-    options.workspace_instructions = Some(body.enabled);
     state
         .engine
-        .configure_session(session_id, options)
+        .update_session_options(session_id, |options| {
+            options.workspace_instructions = Some(body.enabled);
+        })
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, "session", error.to_string()))?;
+    let remote = state.session_uses_remote_workspace(session_id);
     Ok(Json(json!({
         "ok": true,
         "session_id": session_id.to_string(),
-        "workspace_instructions": instructions_payload(&snapshot.summary.cwd, body.enabled),
+        "workspace_instructions": instructions_payload(
+            &snapshot.summary.cwd,
+            body.enabled,
+            remote,
+        ),
     })))
 }
 

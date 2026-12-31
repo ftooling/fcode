@@ -52,7 +52,10 @@ async fn handle_request(
                 model,
                 title,
                 prompt,
-                options: fcode_core::SessionOptions::default(),
+                options: fcode_core::SessionOptions {
+                    workspace_instructions: state.default_workspace_instructions(),
+                    ..fcode_core::SessionOptions::default()
+                },
             })
             .await
         {
