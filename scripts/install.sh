@@ -8,24 +8,71 @@
 #
 # Environment:
 #   FCODE_VERSION       release tag without the leading v (default: latest)
+#   FCODE_CHANNEL       stable (default) or preview for pre-release builds
 #   FCODE_PREFIX        install prefix (default: $HOME/.local)
 #   FCODE_RELEASE_BASE  asset base URL override (default: GitHub Releases)
+#   FCODE_API_BASE      GitHub API base URL override (default: api.github.com)
 #   GITHUB_TOKEN        optional token for the private repository
 #   FCODE_NO_PATH       set to 1 to skip shell rc updates
+#
+# Flags:
+#   --preview           Resolve the newest rc/beta/alpha pre-release
+#   --stable            Resolve the latest stable release (default)
+#   --channel <NAME>    stable or preview
+#   --version <TAG>     Release version without the leading v
 
 set -euo pipefail
 
 repo="ftooling/fcode"
 version="${FCODE_VERSION:-latest}"
+channel="${FCODE_CHANNEL:-stable}"
 prefix="${FCODE_PREFIX:-$HOME/.local}"
 base="${FCODE_RELEASE_BASE:-https://github.com/${repo}/releases/download}"
-case "$base" in
-  https://*) ;;
-  *) printf 'fcode: error: FCODE_RELEASE_BASE must be an https:// URL\n' >&2; exit 1 ;;
-esac
+api_base="${FCODE_API_BASE:-https://api.github.com}"
 
 say() { printf 'fcode: %s\n' "$*"; }
 fail() { printf 'fcode: error: %s\n' "$*" >&2; exit 1; }
+
+case "$base" in
+  https://*) ;;
+  *) fail "FCODE_RELEASE_BASE must be an https:// URL" ;;
+esac
+case "$api_base" in
+  https://*) ;;
+  *) fail "FCODE_API_BASE must be an https:// URL" ;;
+esac
+api_base="${api_base%/}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --preview) channel="preview"; shift ;;
+    --stable) channel="stable"; shift ;;
+    --channel)
+      [ "$#" -ge 2 ] || fail "--channel requires stable or preview"
+      channel="$2"
+      shift 2
+      ;;
+    --channel=*) channel="${1#--channel=}"; shift ;;
+    --version)
+      [ "$#" -ge 2 ] || fail "--version requires a release tag"
+      version="$2"
+      shift 2
+      ;;
+    --version=*) version="${1#--version=}"; shift ;;
+    -h | --help)
+      printf 'usage: install.sh [--preview|--stable] [--channel stable|preview] [--version TAG]\n'
+      exit 0
+      ;;
+    *) fail "unknown option: $1" ;;
+  esac
+done
+
+channel="$(printf '%s' "$channel" | tr '[:upper:]' '[:lower:]')"
+case "$channel" in
+  stable) channel="stable" ;;
+  preview | rc) channel="preview" ;;
+  *) fail "FCODE_CHANNEL must be stable or preview (got: $channel)" ;;
+esac
 
 need() { command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"; }
 need curl
@@ -87,18 +134,76 @@ case "$arch" in
   *) fail "unsupported architecture: $arch" ;;
 esac
 
+resolve_preview_version() {
+  curl -fsSL --proto '=https' --tlsv1.2 ${headers[@]+"${headers[@]}"} "${api_base}/repos/${repo}/releases?per_page=30" | awk '
+    function newer(a, b,   aa, bb, ac, bc, ap, bp, an, bn, n, i, x, y) {
+      split(a, aa, "-")
+      split(b, bb, "-")
+      split(aa[1], ac, ".")
+      split(bb[1], bc, ".")
+      for (i = 1; i <= 3; i++) {
+        if ((ac[i] + 0) != (bc[i] + 0)) return (ac[i] + 0) > (bc[i] + 0)
+      }
+      if (aa[2] == "" && bb[2] != "") return 1
+      if (aa[2] != "" && bb[2] == "") return 0
+      if (aa[2] == bb[2]) return 0
+      an = split(aa[2], ap, ".")
+      bn = split(bb[2], bp, ".")
+      n = an > bn ? an : bn
+      for (i = 1; i <= n; i++) {
+        if (i > an) return 0
+        if (i > bn) return 1
+        x = ap[i]
+        y = bp[i]
+        if (x ~ /^[0-9]+$/ && y ~ /^[0-9]+$/) {
+          if ((x + 0) != (y + 0)) return (x + 0) > (y + 0)
+        } else if (x != y) {
+          return x > y
+        }
+      }
+      return 0
+    }
+    function consider(tag) {
+      if (tag == "" || draft) return
+      if (tag !~ /^[0-9]+\.[0-9]+\.[0-9]+-(rc|beta|alpha)(\.|$)/) return
+      if (best == "" || newer(tag, best)) best = tag
+    }
+    /"tag_name"[[:space:]]*:/ {
+      if (current != "") consider(current)
+      line = $0
+      sub(/.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", line)
+      sub(/".*/, "", line)
+      sub(/^v/, "", line)
+      current = line
+      draft = 0
+      next
+    }
+    /"draft"[[:space:]]*:[[:space:]]*true/ { draft = 1 }
+    END {
+      if (current != "") consider(current)
+      if (best != "") print best
+    }
+  '
+}
+
 if [ "$version" = "latest" ]; then
-  api="https://api.github.com/repos/${repo}/releases/latest"
   headers=(-H "Accept: application/vnd.github+json")
-  case "$base" in
-    https://github.com/* | https://api.github.com/*)
+  case "$api_base" in
+    https://api.github.com | https://api.github.com/*)
       if [ -n "${GITHUB_TOKEN:-}" ]; then
         headers+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
       fi
       ;;
   esac
-  version="$(curl -fsSL --proto '=https' --tlsv1.2 ${headers[@]+"${headers[@]}"} "$api" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1)"
-  [ -n "$version" ] || fail "cannot resolve the latest release; set FCODE_VERSION"
+  if [ "$channel" = "preview" ]; then
+    version="$(resolve_preview_version || true)"
+    [ -n "$version" ] || fail "cannot resolve the latest preview release; set FCODE_VERSION or --version"
+    say "resolved preview ${version}"
+  else
+    api="${api_base}/repos/${repo}/releases/latest"
+    version="$(curl -fsSL --proto '=https' --tlsv1.2 ${headers[@]+"${headers[@]}"} "$api" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1)"
+    [ -n "$version" ] || fail "cannot resolve the latest release; set FCODE_VERSION"
+  fi
 fi
 
 asset="fcode-v${version}-${arch}-${os}.tar.gz"

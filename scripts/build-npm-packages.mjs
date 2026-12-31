@@ -316,13 +316,27 @@ function extractArchive(archivePath, destination) {
   throw new Error(`cannot extract ${archiveName}: ${lastError}`);
 }
 
+function isPrereleaseVersion(version) {
+  return /^\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/.test(version);
+}
+
+function isStableVersion(version) {
+  return /^\d+\.\d+\.\d+$/.test(version);
+}
+
 function copyMainPackage(outRoot, version) {
   const templateDir = path.join(root, "packaging", "npm", "main");
   const templatePath = path.join(templateDir, "package.json");
   const manifest = JSON.parse(readFileSync(templatePath, "utf8"));
-  if (manifest.version !== version) {
+  const templateVersion = manifest.version;
+  if (!isStableVersion(templateVersion)) {
     throw new Error(
-      `packaging/npm/main/package.json version ${manifest.version} does not match workspace version ${version}`,
+      `packaging/npm/main/package.json must stay pinned to a stable version (found ${templateVersion})`,
+    );
+  }
+  if (templateVersion !== version && !isPrereleaseVersion(version)) {
+    throw new Error(
+      `packaging/npm/main/package.json version ${templateVersion} does not match workspace version ${version}`,
     );
   }
   const optional = manifest.optionalDependencies || {};
@@ -338,16 +352,29 @@ function copyMainPackage(outRoot, version) {
     );
   }
   for (const name of expectedNames) {
-    if (optional[name] !== version) {
+    if (optional[name] !== templateVersion) {
       throw new Error(
-        `packaging/npm/main/package.json optional dependency ${name} must be ${version}`,
+        `packaging/npm/main/package.json optional dependency ${name} must be ${templateVersion}`,
       );
     }
   }
 
   const mainDir = path.join(outRoot, "main");
   mkdirSync(path.join(mainDir, "bin"), { recursive: true });
-  copyFileSync(templatePath, path.join(mainDir, "package.json"));
+  const outputManifest =
+    templateVersion === version
+      ? manifest
+      : {
+          ...manifest,
+          version,
+          optionalDependencies: Object.fromEntries(
+            Object.keys(optional).map((name) => [name, version]),
+          ),
+        };
+  writeFileSync(
+    path.join(mainDir, "package.json"),
+    `${JSON.stringify(outputManifest, null, 2)}\n`,
+  );
   copyFileSync(
     path.join(templateDir, "bin", "fcode.js"),
     path.join(mainDir, "bin", "fcode.js"),

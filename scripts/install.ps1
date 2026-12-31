@@ -8,12 +8,24 @@
 # Parameters:
 #   -Version 0.0.0        release tag without the leading v (default: latest)
 #   -InstallDir <path>    default: %LOCALAPPDATA%\fcode\bin
+#   -Channel stable|preview
+#   -Preview              resolve the newest rc/beta/alpha pre-release
+#   -Stable               resolve the latest stable release (default)
 #   -NoPath               skip the User PATH update
+#
+# Environment:
+#   FCODE_VERSION         release tag without the leading v (default: latest)
+#   FCODE_CHANNEL         stable (default) or preview for pre-release builds
+#   FCODE_RELEASE_BASE    asset base URL override
+#   FCODE_API_BASE        GitHub API base URL override
 
 [CmdletBinding()]
 param(
   [string]$Version = "latest",
   [string]$InstallDir = "",
+  [string]$Channel = "",
+  [switch]$Preview,
+  [switch]$Stable,
   [switch]$NoPath
 )
 
@@ -21,9 +33,85 @@ $ErrorActionPreference = "Stop"
 $repo = "ftooling/fcode"
 $base = if ($env:FCODE_RELEASE_BASE) { $env:FCODE_RELEASE_BASE } else { "https://github.com/$repo/releases/download" }
 if ($base -notmatch "^https://") { Write-Error "fcode: FCODE_RELEASE_BASE must be https"; exit 1 }
+$apiBase = if ($env:FCODE_API_BASE) { $env:FCODE_API_BASE } else { "https://api.github.com" }
+if ($apiBase -notmatch "^https://") { Write-Error "fcode: FCODE_API_BASE must be https"; exit 1 }
+$apiBase = $apiBase.TrimEnd("/")
 
 function Fail([string]$Message) {
   Write-Error -Message "fcode: $Message" -ErrorAction Stop
+}
+
+function Resolve-Channel([string]$Value) {
+  $trimmed = if ($Value) { $Value.Trim().ToLowerInvariant() } else { "" }
+  switch ($trimmed) {
+    "" { return "stable" }
+    "stable" { return "stable" }
+    "preview" { return "preview" }
+    "rc" { return "preview" }
+    default { Fail "FCODE_CHANNEL must be stable or preview (got: $Value)" }
+  }
+}
+
+function ConvertTo-SemVerParts([string]$Tag) {
+  $value = $Tag.Trim()
+  if ($value.StartsWith("v") -or $value.StartsWith("V")) { $value = $value.Substring(1) }
+  if ($value -notmatch '^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?$') {
+    return $null
+  }
+  $prerelease = if ($Matches[4]) { @($Matches[4].Split(".")) } else { @() }
+  return [pscustomobject]@{
+    Core = @([int64]$Matches[1], [int64]$Matches[2], [int64]$Matches[3])
+    Prerelease = $prerelease
+  }
+}
+
+function Compare-SemVer([string]$Left, [string]$Right) {
+  $leftParts = ConvertTo-SemVerParts $Left
+  $rightParts = ConvertTo-SemVerParts $Right
+  if (-not $leftParts -or -not $rightParts) { return 0 }
+  for ($i = 0; $i -lt 3; $i++) {
+    if ($leftParts.Core[$i] -ne $rightParts.Core[$i]) {
+      return [Math]::Sign($leftParts.Core[$i] - $rightParts.Core[$i])
+    }
+  }
+  $leftPre = @($leftParts.Prerelease)
+  $rightPre = @($rightParts.Prerelease)
+  if ($leftPre.Count -eq 0 -and $rightPre.Count -eq 0) { return 0 }
+  if ($leftPre.Count -eq 0) { return 1 }
+  if ($rightPre.Count -eq 0) { return -1 }
+  $count = [Math]::Max($leftPre.Count, $rightPre.Count)
+  for ($i = 0; $i -lt $count; $i++) {
+    if ($i -ge $leftPre.Count) { return -1 }
+    if ($i -ge $rightPre.Count) { return 1 }
+    $x = [string]$leftPre[$i]
+    $y = [string]$rightPre[$i]
+    $xNumeric = $x -match '^[0-9]+$'
+    $yNumeric = $y -match '^[0-9]+$'
+    if ($xNumeric -and $yNumeric) {
+      if ([int64]$x -ne [int64]$y) { return [Math]::Sign([int64]$x - [int64]$y) }
+    } elseif ($xNumeric) {
+      return -1
+    } elseif ($yNumeric) {
+      return 1
+    } elseif ($x -ne $y) {
+      return [string]::CompareOrdinal($x, $y)
+    }
+  }
+  return 0
+}
+
+function Select-PreviewVersion($Releases) {
+  $best = ""
+  foreach ($release in @($Releases)) {
+    if (-not $release) { continue }
+    if ($release.draft -eq $true) { continue }
+    $tag = [string]$release.tag_name
+    if (-not $tag) { continue }
+    $trimmed = if ($tag.StartsWith("v") -or $tag.StartsWith("V")) { $tag.Substring(1) } else { $tag }
+    if ($trimmed -notmatch '^[0-9]+\.[0-9]+\.[0-9]+-(rc|beta|alpha)(\.|$)') { continue }
+    if (-not $best -or (Compare-SemVer $trimmed $best) -gt 0) { $best = $trimmed }
+  }
+  return $best
 }
 
 function Get-ChecksumAssetName([string]$Value) {
@@ -67,6 +155,10 @@ function Assert-Checksum([string]$SumsPath, [string]$Asset, [string]$ArchivePath
 
 if ($env:FCODE_INSTALL_PS1_LIBRARY_ONLY -eq "1") { return }
 
+if ($Preview -and $Stable) { Fail "choose either -Preview or -Stable" }
+$channelValue = if ($Channel) { $Channel } else { $env:FCODE_CHANNEL }
+$effectiveChannel = if ($Preview) { "preview" } elseif ($Stable) { "stable" } else { Resolve-Channel $channelValue }
+
 if (-not $InstallDir) {
   $localRoot = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath("LocalApplicationData") }
   if (-not $localRoot -and $env:USERPROFILE) { $localRoot = Join-Path $env:USERPROFILE "AppData\Local" }
@@ -74,15 +166,27 @@ if (-not $InstallDir) {
   $InstallDir = Join-Path $localRoot "fcode\bin"
 }
 
+$apiHeaders = @{}
+if ($env:GITHUB_TOKEN -and ($apiBase -match "^https://api\.github\.com(/|$)")) {
+  $apiHeaders["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
+}
 $headers = @{}
-if ($env:GITHUB_TOKEN -and ($base -match "^https://(api\.)?github\.com/")) {
+if ($env:GITHUB_TOKEN -and ($base -match "^https://(api\.)?github\.com(/|$)")) {
   $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
 }
 
+if ($Version -eq "latest" -and $env:FCODE_VERSION) { $Version = $env:FCODE_VERSION }
 if ($Version -eq "latest") {
-  $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers $headers
-  $Version = $release.tag_name.TrimStart("v")
-  if (-not $Version) { Fail "cannot resolve the latest release; pass -Version" }
+  if ($effectiveChannel -eq "preview") {
+    $releases = Invoke-RestMethod -Uri "$apiBase/repos/$repo/releases?per_page=30" -Headers $apiHeaders
+    $Version = Select-PreviewVersion $releases
+    if (-not $Version) { Fail "cannot resolve the latest preview release; pass -Version or FCODE_VERSION" }
+    Write-Host "fcode: resolved preview $Version"
+  } else {
+    $release = Invoke-RestMethod -Uri "$apiBase/repos/$repo/releases/latest" -Headers $apiHeaders
+    $Version = $release.tag_name -replace '^[vV]', ''
+    if (-not $Version) { Fail "cannot resolve the latest release; pass -Version" }
+  }
 }
 
 $asset = "fcode-v$Version-x86_64-pc-windows-msvc.zip"

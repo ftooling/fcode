@@ -629,6 +629,9 @@ OPTIONS:
     --check                          Only check; never download
     --yes                            Confirm the download when an update is available
     --json                           Machine-readable check result
+    --channel <stable|preview>       Update channel (default: stable, or FCODE_CHANNEL)
+    --preview                        Shorthand for --channel preview
+    --stable                         Shorthand for --channel stable
     -h, --help                       Show this help
 ",
     ),
@@ -642,6 +645,8 @@ USAGE:
 
 OPTIONS:
     --check, --yes, --json           See fcode update --help
+    --channel <stable|preview>       See fcode update --help
+    --preview, --stable              See fcode update --help
     -h, --help                       Show this help
 ",
     ),

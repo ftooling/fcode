@@ -11,7 +11,7 @@ cd "$root"
 
 fail=0
 need_version() {
-  local file="$1" pattern="$2" label="$3"
+  local file="$1" pattern="$2" label="$3" expected="${4:-$version}"
   if [ ! -f "$file" ]; then
     echo "RELEASE_FIDELITY_FAIL: missing $label at $file" >&2
     fail=1
@@ -22,14 +22,14 @@ need_version() {
   fi
   local found
   found="$(grep -oE "$pattern" "$file" | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1 || true)"
-  if [ "$found" != "$version" ]; then
-    echo "RELEASE_FIDELITY_FAIL: $label version '$found' != workspace '$version' in $file" >&2
+  if [ "$found" != "$expected" ]; then
+    echo "RELEASE_FIDELITY_FAIL: $label version '$found' != expected '$expected' in $file" >&2
     fail=1
   fi
 }
 
 need_all_versions() {
-  local file="$1" pattern="$2" label="$3" expected="$4"
+  local file="$1" pattern="$2" label="$3" expected_count="$4" expected_version="${5:-$version}"
   if [ ! -f "$file" ]; then
     echo "RELEASE_FIDELITY_FAIL: missing $label at $file" >&2
     fail=1
@@ -45,15 +45,23 @@ need_all_versions() {
   while IFS= read -r match; do
     count=$((count + 1))
     found="$(printf '%s\n' "$match" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1 || true)"
-    if [ "$found" != "$version" ]; then
-      echo "RELEASE_FIDELITY_FAIL: $label version '$found' != workspace '$version' in $file" >&2
+    if [ "$found" != "$expected_version" ]; then
+      echo "RELEASE_FIDELITY_FAIL: $label version '$found' != expected '$expected_version' in $file" >&2
       fail=1
     fi
   done <<< "$matches"
-  if [ "$count" -ne "$expected" ]; then
-    echo "RELEASE_FIDELITY_FAIL: $label expected $expected versioned URLs in $file, found $count" >&2
+  if [ "$count" -ne "$expected_count" ]; then
+    echo "RELEASE_FIDELITY_FAIL: $label expected $expected_count versioned URLs in $file, found $count" >&2
     fail=1
   fi
+}
+
+is_prerelease_version() {
+  printf '%s\n' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+-(rc|beta|alpha)(\.[0-9A-Za-z.-]+)?$'
+}
+
+is_stable_version() {
+  printf '%s\n' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'
 }
 
 version="$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
@@ -61,34 +69,50 @@ if [ -z "$version" ]; then
   echo "RELEASE_FIDELITY_FAIL: could not read workspace version from Cargo.toml" >&2
   exit 1
 fi
-echo "release version: $version"
+prerelease=false
+if is_prerelease_version "$version"; then
+  prerelease=true
+fi
+echo "release version: $version ($([ "$prerelease" = true ] && echo "prerelease" || echo "stable"))"
 
 need_version crates/fcode-protocol/Cargo.toml 'version = "[0-9][^"]*"' "fcode-protocol"
 need_version apps/desktop/package.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "desktop package.json"
 need_version apps/desktop/src-tauri/tauri.conf.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "tauri.conf.json"
 need_version apps/desktop/src-tauri/Cargo.toml 'version = "[0-9][^"]*"' "fcode-desktop Cargo.toml"
 need_version website/package.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "website package.json"
-need_version packaging/scoop/fcode.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "scoop manifest"
-need_all_versions packaging/homebrew/fcode.rb 'releases/download/v[0-9][^/"]*' "homebrew formula" 4
-need_version packaging/winget/ftooling.fcode.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget manifest"
-need_version packaging/winget/ftooling.fcode.installer.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget installer"
-need_version packaging/winget/ftooling.fcode.locale.en-US.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget locale"
-need_version packaging/aur/PKGBUILD 'pkgver=[0-9][^[:space:]]*' "AUR PKGBUILD"
-need_version packaging/aur/.SRCINFO 'pkgver = [0-9][^[:space:]]*' "AUR .SRCINFO"
-need_version packaging/npm/main/package.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "npm package.json"
 need_version apps/desktop/src/brand/mascot-sprites.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "mascot sprites"
 
+# Distribution manifests must stay pinned to stable releases. On a stable
+# release they must equal the workspace version; on a prerelease they must
+# remain internally consistent on a stable version.
+packaging_version="$version"
+if [ "$prerelease" = true ]; then
+  packaging_version="$(grep -oE '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' packaging/scoop/fcode.json 2>/dev/null | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1 || true)"
+  if ! is_stable_version "$packaging_version"; then
+    echo "RELEASE_FIDELITY_FAIL: packaging manifests must stay pinned to a stable version (found '$packaging_version')" >&2
+    fail=1
+  fi
+fi
+need_version packaging/scoop/fcode.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "scoop manifest" "$packaging_version"
+need_all_versions packaging/homebrew/fcode.rb 'releases/download/v[0-9][^/"]*' "homebrew formula" 4 "$packaging_version"
+need_version packaging/winget/ftooling.fcode.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget manifest" "$packaging_version"
+need_version packaging/winget/ftooling.fcode.installer.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget installer" "$packaging_version"
+need_version packaging/winget/ftooling.fcode.locale.en-US.yaml 'PackageVersion:[[:space:]]*[0-9][^[:space:]]*' "winget locale" "$packaging_version"
+need_version packaging/aur/PKGBUILD 'pkgver=[0-9][^[:space:]]*' "AUR PKGBUILD" "$packaging_version"
+need_version packaging/aur/.SRCINFO 'pkgver = [0-9][^[:space:]]*' "AUR .SRCINFO" "$packaging_version"
+need_version packaging/npm/main/package.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "npm package.json" "$packaging_version"
+
 for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
-  if ! grep -qE "\"@ftooling/fcode-${platform}\"[[:space:]]*:[[:space:]]*\"${version}\"" packaging/npm/main/package.json; then
-    echo "RELEASE_FIDELITY_FAIL: npm optional dependency fcode-${platform} != ${version} in packaging/npm/main/package.json" >&2
+  if ! grep -qE "\"@ftooling/fcode-${platform}\"[[:space:]]*:[[:space:]]*\"${packaging_version}\"" packaging/npm/main/package.json; then
+    echo "RELEASE_FIDELITY_FAIL: npm optional dependency fcode-${platform} != ${packaging_version} in packaging/npm/main/package.json" >&2
     fail=1
   fi
 done
 
-# Version-coupled build paths must derive from the same field.
+# Version-coupled build paths must derive from the same field on stable tags.
 if grep -qE 'fcode_[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?_x64-setup\.exe' justfile; then
   coupled="$(grep -oE 'fcode_[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?_x64-setup\.exe' justfile | head -n 1)"
-  if [ "$coupled" != "fcode_${version}_x64-setup.exe" ]; then
+  if [ "$prerelease" != true ] && [ "$coupled" != "fcode_${version}_x64-setup.exe" ]; then
     echo "RELEASE_FIDELITY_FAIL: justfile installer path '$coupled' != fcode_${version}_x64-setup.exe" >&2
     fail=1
   fi
@@ -222,4 +246,8 @@ fi
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi
-echo "RELEASE_FIDELITY_OK: manifests agree on $version"
+if [ "$prerelease" = true ]; then
+  echo "RELEASE_FIDELITY_OK: prerelease manifests agree on $version; packaging remains pinned to $packaging_version"
+else
+  echo "RELEASE_FIDELITY_OK: manifests agree on $version"
+fi
