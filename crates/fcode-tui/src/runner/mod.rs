@@ -70,8 +70,7 @@ pub fn main_entry() -> std::process::ExitCode {
     }
 }
 
-fn parse_options() -> Result<Option<Options>, String> {
-    let mut raw_args = std::env::args().skip(1).collect::<Vec<_>>();
+fn parse_options(mut raw_args: Vec<String>) -> Result<Option<Options>, String> {
     if let Some(profile) = fcode_protocol::profile::take_profile_flag(&mut raw_args)? {
         fcode_protocol::profile::set_active_profile(profile);
     }
@@ -115,7 +114,7 @@ fn parse_options() -> Result<Option<Options>, String> {
 }
 
 fn run() -> Result<(), String> {
-    let Some(options) = parse_options()? else {
+    let Some(options) = parse_options(std::env::args().skip(1).collect())? else {
         return Ok(());
     };
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
@@ -1217,5 +1216,57 @@ mod tests {
                 .any(|message| message.text == "foreign answer continues"),
             "the running turn's stream survives the rejection of an unrelated prompt"
         );
+    }
+
+    /// Parse `args`, poll the way `run` does, and return what two full passes ask.
+    fn poll_requests(args: &[&str]) -> std::collections::BTreeSet<String> {
+        let options = parse_options(args.iter().map(ToString::to_string).collect())
+            .expect("valid arguments")
+            .expect("options");
+        let (client, requests) = slash::tests::attach_daemon();
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (tx, _rx) = mpsc::sync_channel::<UiEvent>(64);
+        runtime.spawn(client::poll_loop(
+            client,
+            Arc::new(Mutex::new(options.session)),
+            Arc::new(AtomicU64::new(0)),
+            tx,
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let sent = requests.lock().expect("request log").clone();
+            // The swarm list is the last request of a pass.
+            let passes = sent
+                .iter()
+                .filter(|request| request.starts_with("GET /api/v1/swarms "))
+                .count();
+            if passes >= 2 {
+                return sent.into_iter().collect();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "poller stalled: {sent:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn session_argument_stays_in_its_own_path_segment() {
+        let without_session = poll_requests(&[]);
+        for flag in ["--session", "--resume"] {
+            let sent = poll_requests(&[flag, "../providers/a?b#c"]);
+            let session_requests = sent.difference(&without_session).collect::<Vec<_>>();
+            assert!(!session_requests.is_empty(), "{flag} polls its session");
+            for request in session_requests {
+                let path = "GET /api/v1/sessions/..%2Fproviders%2Fa%3Fb%23c";
+                assert!(request.starts_with(path), "{flag} sent {request}");
+            }
+        }
+    }
+
+    #[test]
+    fn dot_session_argument_asks_nothing_about_a_session() {
+        assert_eq!(poll_requests(&["--session", ".."]), poll_requests(&[]));
     }
 }

@@ -47,15 +47,8 @@ pub(super) fn dispatch_slash(
         }
         "/handoff" => {
             if let Some(session) = state.session.clone() {
-                let title = if rest.is_empty() {
-                    None
-                } else {
-                    Some(rest.to_string())
-                };
-                let body = json!({ "title": title });
-                match runtime.block_on(
-                    client.post(&format!("/api/v1/sessions/{session}/handoff"), body),
-                ) {
+                let title = (!rest.is_empty()).then_some(rest);
+                match runtime.block_on(client.handoff_session(&session, title)) {
                     Ok(resp) => {
                         if let Some(child_id) = resp["session"]["id"].as_str() {
                             let child = child_id.to_string();
@@ -2261,7 +2254,7 @@ fn format_panel_rows(kind: &str, data: &Value) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -2622,7 +2615,7 @@ mod tests {
 
     /// Loopback daemon that knows only `OTHER_SESSION`, including its `/events`
     /// sub-route, and answers 404 for every other path like the real one.
-    fn attach_daemon() -> (DaemonClient, Arc<Mutex<Vec<String>>>) {
+    pub(in crate::runner) fn attach_daemon() -> (DaemonClient, Arc<Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock daemon");
@@ -2666,7 +2659,7 @@ mod tests {
         (client, requests)
     }
 
-    /// Run one `/attach` line from a session that already has a transcript.
+    /// Run one slash command line from a session that already has a transcript.
     fn attach_from_current_session(
         line: &str,
         locale: fcode_tui::Locale,
@@ -2763,14 +2756,60 @@ mod tests {
                 .0
                 .status
         };
-        assert_eq!(status("/attach"), "kullanım: /attach <session_id>");
+        let tr = fcode_tui::i18n::strings(fcode_tui::Locale::Tr);
+        assert_eq!(status("/attach"), tr.attach_usage);
         assert_eq!(
             status(&format!("/attach {OTHER_SESSION}")),
-            format!("bağlandı · {OTHER_SESSION}")
+            tr.attach_done.replace("{session}", OTHER_SESSION)
         );
         assert_eq!(
             status(&format!("/attach {UNKNOWN_SESSION}")),
-            "bağlanılamadı: daemon HTTP 404: session does not exist"
+            tr.attach_failed
+                .replace("{error}", "daemon HTTP 404: session does not exist")
         );
+    }
+
+    #[test]
+    fn disconnect_id_cannot_reach_another_daemon_route() {
+        // Pasted as is, this id turns "remove a provider" into "delete a session".
+        let (_, _, requests) = attach_from_current_session(
+            &format!("/disconnect ../sessions/{OTHER_SESSION}"),
+            fcode_tui::Locale::En,
+        );
+        assert_eq!(
+            requests,
+            [format!(
+                "DELETE /api/v1/providers/..%2Fsessions%2F{OTHER_SESSION} HTTP/1.1"
+            )]
+        );
+    }
+
+    #[test]
+    fn handoff_keeps_the_session_id_in_its_own_path_segment() {
+        let (runtime, _, tx, active) = fixture();
+        let (client, requests) = attach_daemon();
+        let mut state = AppState {
+            session: Some("a/b?c#d".to_string()),
+            ..AppState::default()
+        };
+        dispatch_slash("/handoff next", &mut state, &runtime, &client, &tx, &active)
+            .expect("handoff");
+        assert_eq!(
+            *requests.lock().expect("request log"),
+            ["POST /api/v1/sessions/a%2Fb%3Fc%23d/handoff HTTP/1.1"]
+        );
+    }
+
+    #[test]
+    fn disconnect_refuses_dot_ids() {
+        for id in [".", ".."] {
+            let (state, _, requests) =
+                attach_from_current_session(&format!("/disconnect {id}"), fcode_tui::Locale::En);
+            assert_eq!(
+                state.status,
+                format!("disconnect failed: invalid id `{id}`")
+            );
+            assert!(requests.is_empty(), "id `{id}` sent {requests:?}");
+        }
     }
 }
