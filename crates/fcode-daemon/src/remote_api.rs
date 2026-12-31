@@ -35,9 +35,12 @@ pub const DEVICE_NONCE_HEADER: &str = "x-fcode-device-nonce";
 /// Hex-encoded Ed25519 signature header.
 pub const DEVICE_SIGNATURE_HEADER: &str = "x-fcode-device-signature";
 
-const REQUEST_DOMAIN: &[u8] = b"fcode-remote-http-request-v1";
+const REQUEST_DOMAIN: &[u8] = b"fcode-remote-http-request-v2";
 /// Maximum accepted clock skew in either direction, in milliseconds.
 pub const MAX_REQUEST_SKEW_MS: u64 = 60_000;
+/// Maximum request body size buffered for signed device authentication,
+/// matching the daemon JSON body limit.
+pub const MAX_REMOTE_SIGNED_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MIN_NONCE_LEN: usize = 7;
 const MAX_NONCE_LEN: usize = 128;
 const MAX_REPLAY_ENTRIES: usize = 4096;
@@ -149,20 +152,35 @@ fn resolved_remote_route(method: &Method, path: &str) -> RemoteRoute {
     RemoteRoute::HostOnly
 }
 
+/// Lowercase hex SHA-256 digest of a request body.
+#[must_use]
+pub fn body_sha256_hex(body: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    hex_encode(&Sha256::digest(body))
+}
+
 /// Build the canonical, length-prefixed transcript signed by a paired device.
 #[must_use]
 pub fn device_request_transcript(
     method: &str,
     path_and_query: &str,
+    body_sha256_hex: &str,
     timestamp_ms: u64,
     nonce: &str,
 ) -> Vec<u8> {
     let mut transcript = Vec::with_capacity(
-        REQUEST_DOMAIN.len() + 4 * 8 + method.len() + path_and_query.len() + 24 + nonce.len(),
+        REQUEST_DOMAIN.len()
+            + 5 * 8
+            + method.len()
+            + path_and_query.len()
+            + body_sha256_hex.len()
+            + 24
+            + nonce.len(),
     );
     transcript.extend_from_slice(REQUEST_DOMAIN);
     append_length_prefixed(&mut transcript, method.to_ascii_uppercase().as_bytes());
     append_length_prefixed(&mut transcript, path_and_query.as_bytes());
+    append_length_prefixed(&mut transcript, body_sha256_hex.as_bytes());
     append_length_prefixed(&mut transcript, timestamp_ms.to_string().as_bytes());
     append_length_prefixed(&mut transcript, nonce.as_bytes());
     transcript
@@ -180,10 +198,12 @@ pub fn sign_device_request(
     keypair: &DeviceKeyPair,
     method: &str,
     path_and_query: &str,
+    body_sha256_hex: &str,
     timestamp_ms: u64,
     nonce: &str,
 ) -> String {
-    let transcript = device_request_transcript(method, path_and_query, timestamp_ms, nonce);
+    let transcript =
+        device_request_transcript(method, path_and_query, body_sha256_hex, timestamp_ms, nonce);
     let signature = sign_reconnect_challenge(keypair, &transcript);
     hex_encode(&signature)
 }
@@ -226,6 +246,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 pub enum DeviceAuthError {
     Disabled,
     InvalidHeaders,
+    BodyTooLarge,
     ExpiredTimestamp,
     Replay,
     InvalidSignature,
@@ -240,6 +261,7 @@ impl DeviceAuthError {
     pub fn status(self) -> StatusCode {
         match self {
             Self::Disabled | Self::HostOnlyRoute | Self::ScopeDenied => StatusCode::FORBIDDEN,
+            Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::InvalidHeaders
             | Self::ExpiredTimestamp
             | Self::Replay
@@ -254,6 +276,7 @@ impl DeviceAuthError {
         match self {
             Self::Disabled => "remote_disabled",
             Self::InvalidHeaders | Self::InvalidSignature => "invalid_device_auth",
+            Self::BodyTooLarge => "device_auth_body_too_large",
             Self::ExpiredTimestamp => "device_auth_expired",
             Self::Replay => "device_auth_replay",
             Self::DeviceRevoked => "device_revoked",
@@ -268,6 +291,7 @@ impl DeviceAuthError {
         match self {
             Self::Disabled => "remote device access is not initialized on this daemon",
             Self::InvalidHeaders => "malformed device authentication headers",
+            Self::BodyTooLarge => "device request body exceeds the signed request body limit",
             Self::ExpiredTimestamp => "device request timestamp outside the accepted window",
             Self::Replay => "device request nonce was already used",
             Self::InvalidSignature => "device request signature verification failed",
@@ -330,6 +354,7 @@ pub fn authenticate_device_request(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
+    body_sha256_hex: &str,
     now_ms: u64,
 ) -> Result<AuthenticatedDevice, DeviceAuthError> {
     let registry_slot = state
@@ -375,13 +400,13 @@ pub fn authenticate_device_request(
         .path_and_query()
         .map(|value| value.as_str())
         .unwrap_or("/");
-    let transcript =
-        device_request_transcript(method.as_str(), path_and_query, timestamp_ms, nonce);
-
-    // Reserve the nonce before signature verification so two concurrent copies
-    // of one signed request cannot both pass the replay check.
-    let replay_key = format!("{device_id}:{nonce}:{signature_hex}");
-    record_replay(&state.remote_device_nonces, replay_key, now_ms)?;
+    let transcript = device_request_transcript(
+        method.as_str(),
+        path_and_query,
+        body_sha256_hex,
+        timestamp_ms,
+        nonce,
+    );
 
     let registry_slot = state
         .remote_devices
@@ -423,6 +448,12 @@ pub fn authenticate_device_request(
             Err(_) => return Err(DeviceAuthError::InvalidSignature),
         }
     }
+    // Reserve the nonce only after full authentication and authorization so
+    // unknown devices, invalid signatures, and denied scopes cannot pollute
+    // the replay cache. The key is device and nonce only, never the raw
+    // signature hex representation.
+    let replay_key = format!("{device_id}:{nonce}");
+    record_replay(&state.remote_device_nonces, replay_key, now_ms)?;
     let _ = audit_event(
         state,
         &RemoteAuditEvent::Authenticated {
@@ -434,6 +465,25 @@ pub fn authenticate_device_request(
         device_id: device_id.to_string(),
         scope: record.scope,
     })
+}
+
+/// Re-check that a paired device is still present and active on disk.
+pub fn recheck_active_device(state: &DaemonState, device_id: &str) -> Result<(), DeviceAuthError> {
+    let registry = {
+        let slot = state
+            .remote_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match slot.as_ref() {
+            Some(registry) => registry.clone(),
+            None => return Err(DeviceAuthError::Disabled),
+        }
+    };
+    match registry.authorize_scope(device_id, RemoteScope::Read) {
+        Ok(_) => Ok(()),
+        Err(RemoteError::DeviceRevoked(_)) => Err(DeviceAuthError::DeviceRevoked),
+        Err(_) => Err(DeviceAuthError::InvalidSignature),
+    }
 }
 
 fn required_action_name(path: &str) -> &str {
@@ -550,11 +600,13 @@ pub async fn create_pairing(
     State(state): State<Arc<DaemonState>>,
     Json(body): Json<CreatePairingBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<ApiError>)> {
+    let ttl =
+        std::time::Duration::from_secs(body.ttl_secs.unwrap_or(DEFAULT_PAIRING_TTL.as_secs()));
+    PairingStore::validate_offer_inputs(&body.endpoint, body.label.as_deref(), ttl)
+        .map_err(|error| remote_error_response(&error))?;
     state
         .ensure_remote_enabled()
         .map_err(|error| remote_error_response(&error))?;
-    let ttl =
-        std::time::Duration::from_secs(body.ttl_secs.unwrap_or(DEFAULT_PAIRING_TTL.as_secs()));
     let mut store = pairing_store(&state)?;
     let store = store.as_mut().expect("checked above");
     let offer = store
@@ -767,6 +819,8 @@ pub async fn revoke_device(
         .expect("checked above")
         .revoke_device(&device_id)
         .map_err(|error| remote_error_response(&error))?;
+    drop(registry);
+    state.terminate_remote_device_streams(&device_id);
     if let Err(error) = audit_event(
         &state,
         &RemoteAuditEvent::Revoked {
@@ -859,14 +913,66 @@ mod tests {
         }
     }
 
+    struct BlockingBackend;
+
+    #[async_trait]
+    impl ModelBackend for BlockingBackend {
+        async fn complete(
+            &self,
+            _request: ModelRequest,
+        ) -> Result<ModelReply, fcode_core::CoreError> {
+            std::future::pending().await
+        }
+
+        async fn step(&self, _request: ModelRequest) -> Result<ModelStep, fcode_core::CoreError> {
+            std::future::pending().await
+        }
+    }
+
     fn test_app() -> (tempfile::TempDir, Arc<DaemonState>, axum::Router) {
+        test_app_with_backend(Arc::new(DummyBackend))
+    }
+
+    fn test_app_with_backend(
+        backend: Arc<dyn ModelBackend>,
+    ) -> (tempfile::TempDir, Arc<DaemonState>, axum::Router) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
-            .expect("engine");
+        let engine =
+            SessionEngine::open(dir.path().join("engine.sqlite3"), backend).expect("engine");
         let state =
             Arc::new(DaemonState::new(engine).with_remote_config_dir(dir.path().to_path_buf()));
         let app = router_with_settings(Arc::clone(&state), true, Some("host-token".to_string()));
         (dir, state, app)
+    }
+
+    async fn create_session(app: &axum::Router, cwd: &std::path::Path) -> String {
+        let created = call(
+            app,
+            "POST",
+            "/api/v1/sessions",
+            "127.0.0.1:8899",
+            Some(json!({
+                "cwd": cwd.to_string_lossy(),
+                "model": "mock-provider/model",
+            })),
+            &bearer(),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::OK, "{:?}", created.1);
+        created.1["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string()
+    }
+
+    async fn wait_for_no_active_turn(state: &DaemonState, session: fcode_protocol::SessionId) {
+        for _ in 0..500 {
+            if state.turns.active_turn_initiator(session).is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        panic!("turn did not finish");
     }
 
     async fn call(
@@ -907,15 +1013,22 @@ mod tests {
         vec![("authorization", "Bearer host-token".to_string())]
     }
 
+    fn request_body_bytes(body: Option<&Value>) -> Vec<u8> {
+        body.map(|value| serde_json::to_vec(value).expect("serialize body"))
+            .unwrap_or_default()
+    }
+
     fn device_headers(
         keypair: &DeviceKeyPair,
         device_id: &str,
         method: &str,
         uri: &str,
+        body: Option<&Value>,
         nonce: &str,
     ) -> Vec<(&'static str, String)> {
         let timestamp = now_unix_ms();
-        let signature = sign_device_request(keypair, method, uri, timestamp, nonce);
+        let digest = body_sha256_hex(&request_body_bytes(body));
+        let signature = sign_device_request(keypair, method, uri, &digest, timestamp, nonce);
         vec![
             (DEVICE_ID_HEADER, device_id.to_string()),
             (DEVICE_TIMESTAMP_HEADER, timestamp.to_string()),
@@ -1055,6 +1168,7 @@ mod tests {
             "dev-unknown",
             "GET",
             "/api/v1/sessions",
+            None,
             "nonce-01",
         );
         let (status, body) = call(
@@ -1069,6 +1183,8 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body["code"], json!("remote_disabled"));
 
+        // Remote-disabled mode rejects device headers before the host guard,
+        // so a remote Host header also reports remote_disabled.
         let (status, body) = call(
             &app,
             "GET",
@@ -1079,7 +1195,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["code"], json!("loopback_only"));
+        assert_eq!(body["code"], json!("remote_disabled"));
 
         let (status, body) = call(
             &app,
@@ -1139,7 +1255,14 @@ mod tests {
         .await;
 
         let uri = "/api/v1/sessions";
-        let headers = device_headers(&paired.keypair, &paired.device_id, "GET", uri, "list-01");
+        let headers = device_headers(
+            &paired.keypair,
+            &paired.device_id,
+            "GET",
+            uri,
+            None,
+            "list-01",
+        );
         let (status, body) = call(
             &app,
             "GET",
@@ -1171,6 +1294,7 @@ mod tests {
             &paired.device_id,
             "GET",
             &snapshot_uri,
+            None,
             "snap-01",
         );
         let (status, body) =
@@ -1193,11 +1317,16 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         let approval_uri = format!("/api/v1/sessions/{session_id}/approvals");
+        let approval_body = json!({
+            "approval_id": approval_id.to_string(),
+            "decision": "deny",
+        });
         let headers = device_headers(
             &paired.keypair,
             &paired.device_id,
             "POST",
             &approval_uri,
+            Some(&approval_body),
             "approve-01",
         );
         let (status, body) = call(
@@ -1205,10 +1334,7 @@ mod tests {
             "POST",
             &approval_uri,
             "my-box.tailnet.ts.net:8899",
-            Some(json!({
-                "approval_id": approval_id.to_string(),
-                "decision": "deny",
-            })),
+            Some(approval_body),
             &headers,
         )
         .await;
@@ -1283,16 +1409,25 @@ mod tests {
         .await;
 
         let uri = "/api/v1/sessions";
-        let headers = device_headers(&read.keypair, &read.device_id, "GET", uri, "read-list");
+        let headers = device_headers(
+            &read.keypair,
+            &read.device_id,
+            "GET",
+            uri,
+            None,
+            "read-list",
+        );
         let (status, _) = call(&app, "GET", uri, "127.0.0.1:8899", None, &headers).await;
         assert_eq!(status, StatusCode::OK);
 
         let prompt_uri = format!("/api/v1/sessions/{session_id}/prompt");
+        let prompt_body = json!({ "text": "hello" });
         let headers = device_headers(
             &read.keypair,
             &read.device_id,
             "POST",
             &prompt_uri,
+            Some(&prompt_body),
             "read-prompt",
         );
         let (status, body) = call(
@@ -1308,11 +1443,13 @@ mod tests {
         assert_eq!(body["code"], json!("remote_scope_denied"));
 
         let approval_uri = format!("/api/v1/sessions/{session_id}/approvals");
+        let approval_body = json!({ "approval_id": "appr-1", "decision": "deny" });
         let headers = device_headers(
             &read.keypair,
             &read.device_id,
             "POST",
             &approval_uri,
+            Some(&approval_body),
             "read-approval",
         );
         let (status, body) = call(
@@ -1320,7 +1457,7 @@ mod tests {
             "POST",
             &approval_uri,
             "127.0.0.1:8899",
-            Some(json!({ "approval_id": "appr-1", "decision": "deny" })),
+            Some(approval_body.clone()),
             &headers,
         )
         .await;
@@ -1332,6 +1469,7 @@ mod tests {
             &prompt.device_id,
             "POST",
             &prompt_uri,
+            Some(&prompt_body),
             "prompt-submit",
         );
         let (status, body) = call(
@@ -1339,7 +1477,7 @@ mod tests {
             "POST",
             &prompt_uri,
             "127.0.0.1:8899",
-            Some(json!({ "text": "hello" })),
+            Some(prompt_body.clone()),
             &headers,
         )
         .await;
@@ -1351,6 +1489,7 @@ mod tests {
             &prompt.device_id,
             "POST",
             &approval_uri,
+            Some(&approval_body),
             "prompt-approval",
         );
         let (status, body) = call(
@@ -1358,7 +1497,7 @@ mod tests {
             "POST",
             &approval_uri,
             "127.0.0.1:8899",
-            Some(json!({ "approval_id": "appr-1", "decision": "deny" })),
+            Some(approval_body),
             &headers,
         )
         .await;
@@ -1390,8 +1529,14 @@ mod tests {
         let combined = bearer();
         for (index, (method, uri, body)) in host_only.iter().enumerate() {
             let nonce = format!("host-only-{index:02}");
-            let mut headers =
-                device_headers(&prompt.keypair, &prompt.device_id, method, uri, &nonce);
+            let mut headers = device_headers(
+                &prompt.keypair,
+                &prompt.device_id,
+                method,
+                uri,
+                body.as_ref(),
+                &nonce,
+            );
             headers.append(&mut combined.clone());
             let (status, response) =
                 call(&app, method, uri, "127.0.0.1:8899", body.clone(), &headers).await;
@@ -1428,6 +1573,7 @@ mod tests {
             &paired.device_id,
             "GET",
             uri,
+            None,
             "before-revoke",
         );
         let (status, body) = call(
@@ -1452,6 +1598,7 @@ mod tests {
             &paired.device_id,
             "GET",
             uri,
+            None,
             "after-revoke",
         );
         let (status, body) = call(
@@ -1565,11 +1712,22 @@ mod tests {
 
     #[test]
     fn transcript_is_domain_separated_and_length_prefixed() {
-        let a = device_request_transcript("GET", "/api/v1/sessions?x=1", 42, "ab");
-        let b = device_request_transcript("GET", "/api/v1/sessions", 42, "?x=1ab");
+        let empty = body_sha256_hex(b"");
+        let body = body_sha256_hex(b"{}");
+        let a = device_request_transcript("GET", "/api/v1/sessions?x=1", &empty, 42, "ab");
+        let b = device_request_transcript("GET", "/api/v1/sessions", &empty, 42, "?x=1ab");
         assert_ne!(a, b);
-        let c = device_request_transcript("POST", "/api/v1/sessions?x=1", 42, "ab");
+        let c = device_request_transcript("POST", "/api/v1/sessions?x=1", &empty, 42, "ab");
         assert_ne!(a, c);
+        let d = device_request_transcript("GET", "/api/v1/sessions?x=1", &body, 42, "ab");
+        assert_ne!(a, d);
+        assert_eq!(empty.len(), 64);
+        assert_eq!(body.len(), 64);
+        assert!(
+            empty
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+        );
         assert_eq!(
             resolved_remote_route(&Method::GET, "/api/v1/sessions/abc"),
             RemoteRoute::Action("sessions.read")
@@ -1586,5 +1744,399 @@ mod tests {
             resolved_remote_route(&Method::GET, "/api/v1/remote/devices"),
             RemoteRoute::HostOnly
         );
+    }
+
+    #[tokio::test]
+    async fn signed_device_requests_require_remote_mode_even_with_initialized_state() {
+        let (dir, state, app) = test_app();
+        let paired = pair_device(&app, dir.path(), "dev-mode", RemoteScope::Read, "phone").await;
+        assert!(state.remote_enabled());
+
+        let uri = "/api/v1/sessions";
+        let headers = device_headers(
+            &paired.keypair,
+            &paired.device_id,
+            "GET",
+            uri,
+            None,
+            "mode-off",
+        );
+
+        let remote_off =
+            router_with_settings(Arc::clone(&state), false, Some("host-token".to_string()));
+        let (status, body) = call(&remote_off, "GET", uri, "127.0.0.1:8899", None, &headers).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], json!("remote_disabled"));
+
+        let missing_token = router_with_settings(Arc::clone(&state), true, None);
+        let (status, body) =
+            call(&missing_token, "GET", uri, "127.0.0.1:8899", None, &headers).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], json!("remote_disabled"));
+    }
+
+    #[tokio::test]
+    async fn prompt_devices_can_only_cancel_their_own_active_turn() {
+        let (dir, state, app) = test_app_with_backend(Arc::new(BlockingBackend));
+        let workspace = tempfile::tempdir().expect("workspace");
+        let session_id = create_session(&app, workspace.path()).await;
+        let session = session_id
+            .parse::<fcode_protocol::SessionId>()
+            .expect("session uuid");
+        let device_a =
+            pair_device(&app, dir.path(), "dev-cancel-a", RemoteScope::Prompt, "a").await;
+        let device_b =
+            pair_device(&app, dir.path(), "dev-cancel-b", RemoteScope::Prompt, "b").await;
+        let prompt_uri = format!("/api/v1/sessions/{session_id}/prompt");
+        let cancel_uri = format!("/api/v1/sessions/{session_id}/cancel");
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            &prompt_uri,
+            "127.0.0.1:8899",
+            Some(json!({ "text": "owner turn", "async": true })),
+            &bearer(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let owner_turn = body["turnId"].as_str().expect("owner turn id").to_string();
+        assert!(state.turns.active_turn_initiator(session).is_some());
+
+        let cancel_owner = json!({});
+        let headers = device_headers(
+            &device_a.keypair,
+            &device_a.device_id,
+            "POST",
+            &cancel_uri,
+            Some(&cancel_owner),
+            "cancel-owner",
+        );
+        let (status, body) = call(
+            &app,
+            "POST",
+            &cancel_uri,
+            "127.0.0.1:8899",
+            Some(cancel_owner),
+            &headers,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], json!("turn_cancel_forbidden"));
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            &cancel_uri,
+            "127.0.0.1:8899",
+            Some(json!({ "turn_id": owner_turn })),
+            &bearer(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["cancelled"], json!(true));
+        wait_for_no_active_turn(&state, session).await;
+
+        let device_prompt = json!({ "text": "device turn", "async": true });
+        let headers = device_headers(
+            &device_b.keypair,
+            &device_b.device_id,
+            "POST",
+            &prompt_uri,
+            Some(&device_prompt),
+            "prompt-b",
+        );
+        let (status, body) = call(
+            &app,
+            "POST",
+            &prompt_uri,
+            "127.0.0.1:8899",
+            Some(device_prompt),
+            &headers,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let device_turn = body["turnId"].as_str().expect("device turn id").to_string();
+
+        let cancel_other = json!({ "turn_id": device_turn });
+        let headers = device_headers(
+            &device_a.keypair,
+            &device_a.device_id,
+            "POST",
+            &cancel_uri,
+            Some(&cancel_other),
+            "cancel-b",
+        );
+        let (status, body) = call(
+            &app,
+            "POST",
+            &cancel_uri,
+            "127.0.0.1:8899",
+            Some(cancel_other),
+            &headers,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], json!("turn_cancel_forbidden"));
+
+        let cancel_own = json!({ "turn_id": device_turn });
+        let headers = device_headers(
+            &device_b.keypair,
+            &device_b.device_id,
+            "POST",
+            &cancel_uri,
+            Some(&cancel_own),
+            "cancel-own",
+        );
+        let (status, body) = call(
+            &app,
+            "POST",
+            &cancel_uri,
+            "127.0.0.1:8899",
+            Some(cancel_own),
+            &headers,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["cancelled"], json!(true));
+        wait_for_no_active_turn(&state, session).await;
+    }
+
+    #[tokio::test]
+    async fn tampered_signed_request_body_is_rejected() {
+        let (dir, _state, app) = test_app();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let session_id = create_session(&app, workspace.path()).await;
+        let paired =
+            pair_device(&app, dir.path(), "dev-tamper", RemoteScope::Prompt, "phone").await;
+        let prompt_uri = format!("/api/v1/sessions/{session_id}/prompt");
+        let signed_body = json!({ "text": "original" });
+        let headers = device_headers(
+            &paired.keypair,
+            &paired.device_id,
+            "POST",
+            &prompt_uri,
+            Some(&signed_body),
+            "tamper-body",
+        );
+        let (status, body) = call(
+            &app,
+            "POST",
+            &prompt_uri,
+            "127.0.0.1:8899",
+            Some(json!({ "text": "tampered" })),
+            &headers,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["code"], json!("invalid_device_auth"));
+    }
+
+    #[tokio::test]
+    async fn replay_nonce_is_reserved_only_after_full_device_auth() {
+        let (dir, state, app) = test_app();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let session_id = create_session(&app, workspace.path()).await;
+        let paired = pair_device(&app, dir.path(), "dev-replay", RemoteScope::Read, "phone").await;
+        let uri = "/api/v1/sessions";
+
+        let ghost_key = generate_device_keypair().expect("ghost keypair");
+        let ghost_nonce = "ghost-nonce";
+        let headers = device_headers(&ghost_key, "dev-ghost", "GET", uri, None, ghost_nonce);
+        let (status, body) = call(&app, "GET", uri, "127.0.0.1:8899", None, &headers).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["code"], json!("invalid_device_auth"));
+        {
+            let nonces = state
+                .remote_device_nonces
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(
+                nonces.is_empty(),
+                "unknown device must not reserve a nonce: {nonces:?}"
+            );
+        }
+
+        let prompt_uri = format!("/api/v1/sessions/{session_id}/prompt");
+        let prompt_body = json!({ "text": "denied" });
+        let scope_nonce = "scope-nonce";
+        let headers = device_headers(
+            &paired.keypair,
+            &paired.device_id,
+            "POST",
+            &prompt_uri,
+            Some(&prompt_body),
+            scope_nonce,
+        );
+        let (status, body) = call(
+            &app,
+            "POST",
+            &prompt_uri,
+            "127.0.0.1:8899",
+            Some(prompt_body),
+            &headers,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], json!("remote_scope_denied"));
+        {
+            let nonces = state
+                .remote_device_nonces
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(
+                !nonces.contains_key(&format!("{}:{scope_nonce}", paired.device_id)),
+                "scope-denied request must not reserve a nonce: {nonces:?}"
+            );
+        }
+
+        let headers = device_headers(
+            &paired.keypair,
+            &paired.device_id,
+            "GET",
+            uri,
+            None,
+            scope_nonce,
+        );
+        let (status, body) = call(&app, "GET", uri, "127.0.0.1:8899", None, &headers).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        {
+            let nonces = state
+                .remote_device_nonces
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(nonces.contains_key(&format!("{}:{scope_nonce}", paired.device_id)));
+        }
+
+        let mut uppercase_headers = headers.clone();
+        for (name, value) in &mut uppercase_headers {
+            if *name == DEVICE_SIGNATURE_HEADER {
+                *value = value.to_ascii_uppercase();
+            }
+        }
+        let (status, body) =
+            call(&app, "GET", uri, "127.0.0.1:8899", None, &uppercase_headers).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["code"], json!("device_auth_replay"));
+    }
+
+    #[tokio::test]
+    async fn revoking_a_device_terminates_open_sse_stream() {
+        use http_body_util::BodyExt;
+
+        let (dir, _state, app) = test_app();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let session_id = create_session(&app, workspace.path()).await;
+        let paired = pair_device(&app, dir.path(), "dev-stream", RemoteScope::Read, "phone").await;
+        let stream_uri = format!("/api/v1/sessions/{session_id}/stream");
+        let headers = device_headers(
+            &paired.keypair,
+            &paired.device_id,
+            "GET",
+            &stream_uri,
+            None,
+            "open-stream",
+        );
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri(&stream_uri)
+            .header("host", "my-box.tailnet.ts.net:8899");
+        for (name, value) in &headers {
+            builder = builder.header(*name, value.as_str());
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::empty()).expect("stream request"))
+            .await
+            .expect("stream response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(frame) = body.frame().await {
+                let frame = frame.expect("frame");
+                if frame
+                    .data_ref()
+                    .is_some_and(|data| String::from_utf8_lossy(data).contains("session_started"))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("initial stream frame");
+
+        let revoke_uri = format!("/api/v1/remote/devices/{}/revoke", paired.device_id);
+        let (status, response) =
+            call(&app, "POST", &revoke_uri, "127.0.0.1:8899", None, &bearer()).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["revoked"], json!(true));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(frame) = body.frame().await {
+                frame.expect("frame");
+            }
+        })
+        .await
+        .expect("revocation must terminate an open SSE stream");
+    }
+
+    #[tokio::test]
+    async fn startup_load_restores_persisted_devices_without_new_pairing() {
+        let (dir, state, app) = test_app();
+        let paired =
+            pair_device(&app, dir.path(), "dev-restart", RemoteScope::Read, "laptop").await;
+        drop(app);
+        drop(state);
+
+        let engine =
+            SessionEngine::open(dir.path().join("reopened.sqlite3"), Arc::new(DummyBackend))
+                .expect("reopened engine");
+        let reopened =
+            Arc::new(DaemonState::new(engine).with_remote_config_dir(dir.path().to_path_buf()));
+        assert!(!reopened.remote_enabled());
+        reopened
+            .load_remote_persistent_state()
+            .expect("load persisted remote state");
+        assert!(reopened.remote_enabled());
+        assert!(
+            reopened
+                .remote_pairing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none(),
+            "startup loading must not initialize the in-memory pairing store"
+        );
+
+        let app = router_with_settings(Arc::clone(&reopened), true, Some("host-token".to_string()));
+        let uri = "/api/v1/sessions";
+        let headers = device_headers(
+            &paired.keypair,
+            &paired.device_id,
+            "GET",
+            uri,
+            None,
+            "after-restart",
+        );
+        let (status, body) = call(
+            &app,
+            "GET",
+            uri,
+            "my-box.tailnet.ts.net:8899",
+            None,
+            &headers,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let devices = call(
+            &app,
+            "GET",
+            "/api/v1/remote/devices",
+            "127.0.0.1:8899",
+            None,
+            &bearer(),
+        )
+        .await;
+        assert_eq!(devices.0, StatusCode::OK, "{:?}", devices.1);
+        assert_eq!(devices.1["devices"][0]["device_id"], json!("dev-restart"));
     }
 }

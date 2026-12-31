@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::config_raw::ConfigRoots;
+use crate::remote_api::AuthenticatedDevice;
 use crate::schedule;
 use crate::state::DaemonState;
 use crate::swarm_runtime;
@@ -1582,6 +1583,7 @@ async fn session_stream(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
     Query(query): Query<SwarmEventsQuery>,
+    device: Option<Extension<AuthenticatedDevice>>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
     let session_id = fcode_protocol::SessionId::from_str(&id).map_err(|error| {
         api_error(
@@ -1604,6 +1606,22 @@ async fn session_stream(
     // drop every durable event and make lag recovery re-read the same page
     // forever, because no sequence can exceed it.
     let after = requested_after.min(summary.last_seq);
+    let remote_stream = if let Some(Extension(device)) = device {
+        let guard = state.register_remote_device_stream(&device.device_id);
+        // Re-check the latest on-disk registry after subscribing so a revoke
+        // racing with stream setup terminates immediately instead of serving
+        // the revoked device.
+        if let Err(error) = crate::remote_api::recheck_active_device(&state, &device.device_id) {
+            drop(guard);
+            return Err((
+                error.status(),
+                Json(json!({"code": error.code(), "message": error.message()})),
+            ));
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let stream = async_stream::stream! {
         // Lazy, page-by-page replay through the captured watermark. No fixed
         // event cap and no gap between replay and the live subscription.
@@ -1614,6 +1632,9 @@ async fn session_stream(
         // the authoritative message, and forwarding it would duplicate text.
         let mut settled_turns = SettledTurns::default();
         while cursor < summary.last_seq {
+            if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                return;
+            }
             let page = match engine.events(session_id, cursor, 500) {
                 Ok(page) => page,
                 Err(error) => {
@@ -1630,6 +1651,9 @@ async fn session_stream(
                 return;
             }
             for event in page {
+                if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                    return;
+                }
                 cursor = event.seq;
                 if event.seq > last {
                     last = event.seq;
@@ -1640,7 +1664,19 @@ async fn session_stream(
         }
         let mut receiver = receiver;
         loop {
-            match receiver.recv().await {
+            if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                return;
+            }
+            let received = match remote_stream.as_ref() {
+                Some(guard) => {
+                    tokio::select! {
+                        () = guard.cancelled() => return,
+                        received = receiver.recv() => received,
+                    }
+                }
+                None => receiver.recv().await,
+            };
+            match received {
                 Ok(EngineNotification::Event(update)) => {
                     if update.event.session_id == session_id && update.event.seq > last {
                         last = update.event.seq;

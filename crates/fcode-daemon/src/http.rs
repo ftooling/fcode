@@ -412,6 +412,14 @@ pub(crate) fn router_with_settings(
 
 /// Reject browser/DNS-rebinding requests that do not target an allowed host,
 /// and authenticate paired device requests when device headers are present.
+fn device_auth_rejection(error: crate::remote_api::DeviceAuthError) -> Response {
+    (
+        error.status(),
+        Json(json!({"code": error.code(), "message": error.message()})),
+    )
+        .into_response()
+}
+
 async fn loopback_guard_with_settings(
     request: Request,
     next: Next,
@@ -423,25 +431,37 @@ async fn loopback_guard_with_settings(
         let expected_token = expected_token
             .map(str::trim)
             .filter(|token| !token.is_empty());
-        let remote_mode = allow_remote && expected_token.is_some() && state.remote_enabled();
-        if let Err(rejection) = evaluate_host_and_browser_guard(request.headers(), remote_mode) {
+        let settings_enabled = allow_remote && expected_token.is_some();
+        if !settings_enabled || !state.remote_enabled() {
+            return device_auth_rejection(crate::remote_api::DeviceAuthError::Disabled);
+        }
+        if let Err(rejection) = evaluate_host_and_browser_guard(request.headers(), true) {
             return rejection.into_response();
         }
+        let (parts, body) = request.into_parts();
+        let body_bytes =
+            match axum::body::to_bytes(body, crate::remote_api::MAX_REMOTE_SIGNED_BODY_BYTES).await
+            {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return device_auth_rejection(crate::remote_api::DeviceAuthError::BodyTooLarge);
+                }
+            };
+        let body_digest = crate::remote_api::body_sha256_hex(&body_bytes);
         match crate::remote_api::authenticate_device_request(
             state,
-            request.method(),
-            request.uri(),
-            request.headers(),
+            &parts.method,
+            &parts.uri,
+            &parts.headers,
+            &body_digest,
             crate::remote_api::now_unix_ms(),
         ) {
-            Ok(_) => return next.run(request).await,
-            Err(error) => {
-                return (
-                    error.status(),
-                    Json(json!({"code": error.code(), "message": error.message()})),
-                )
-                    .into_response();
+            Ok(device) => {
+                let mut request = Request::from_parts(parts, axum::body::Body::from(body_bytes));
+                request.extensions_mut().insert(device);
+                return next.run(request).await;
             }
+            Err(error) => return device_auth_rejection(error),
         }
     }
     match evaluate_http_guard(request.headers(), allow_remote, expected_token) {
@@ -1143,6 +1163,7 @@ async fn create_session(
             },
             body.r#async.unwrap_or(false),
             false,
+            None,
         )
         .await
         {
@@ -1288,9 +1309,11 @@ async fn session_spend(
 async fn submit_prompt(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
+    device: Option<axum::extract::Extension<crate::remote_api::AuthenticatedDevice>>,
     Json(body): Json<PromptBody>,
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
+    let initiator = device.map(|axum::extract::Extension(device)| device.device_id);
     let images = body
         .images
         .into_iter()
@@ -1310,6 +1333,7 @@ async fn submit_prompt(
         },
         body.r#async.unwrap_or(false),
         body.enqueue.unwrap_or(false),
+        initiator,
     )
     .await
     .map_err(|error| api_error(&error))?;
@@ -1365,23 +1389,50 @@ pub struct TurnStatusQuery {
 async fn cancel_turn(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
+    device: Option<axum::extract::Extension<crate::remote_api::AuthenticatedDevice>>,
     Json(body): Json<CancelBody>,
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
-    // Cancellation deliberately leaves any queued prompts paused: the cancelled
-    // turn finishes as Cancelled and the finish guard does not auto-drain.
-    if let Some(turn) = body.turn_id {
-        let turn = TurnId::from_str(&turn).map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
+    let requested_turn = body
+        .turn_id
+        .map(|turn| {
+            TurnId::from_str(&turn).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiError {
+                        code: "invalid_turn_id".into(),
+                        message: error.to_string(),
+                        retryable: false,
+                        details: None,
+                    }),
+                )
+            })
+        })
+        .transpose()?;
+    if let Some(axum::extract::Extension(device)) = device {
+        let active = state.turns.active_turn_initiator(id);
+        let owns_turn = match (requested_turn, active) {
+            (Some(requested), Some((active_turn, Some(initiator)))) => {
+                active_turn == requested && initiator == device.device_id
+            }
+            (None, Some((_, Some(initiator)))) => initiator == device.device_id,
+            _ => false,
+        };
+        if !owns_turn {
+            return Err((
+                StatusCode::FORBIDDEN,
                 Json(ApiError {
-                    code: "invalid_turn_id".into(),
-                    message: error.to_string(),
+                    code: "turn_cancel_forbidden".into(),
+                    message: "remote devices may only cancel turns they initiated".into(),
                     retryable: false,
                     details: None,
                 }),
-            )
-        })?;
+            ));
+        }
+    }
+    // Cancellation deliberately leaves any queued prompts paused: the cancelled
+    // turn finishes as Cancelled and the finish guard does not auto-drain.
+    if let Some(turn) = requested_turn {
         return Ok(Json(
             json!({ "cancelled": state.engine.cancel_turn(id, turn), "turnId": turn }),
         ));

@@ -41,6 +41,7 @@ struct ActiveTurnHandle {
     turn_id: TurnId,
     abort: Option<AbortHandle>,
     started_at: Instant,
+    initiator: Option<String>,
 }
 
 /// Per-session registry of daemon-owned background turns.
@@ -54,6 +55,7 @@ struct QueuedPrompt {
     policy: SessionPolicy,
     permission: PermissionMode,
     provider: Option<String>,
+    initiator: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -159,6 +161,18 @@ impl TurnRuntime {
             .map(|handle| handle.turn_id)
     }
 
+    /// Active turn id and initiating paired-device id for a session, when
+    /// present. The inner `None` means the turn was started by a local-owner
+    /// or static-token caller.
+    #[must_use]
+    pub fn active_turn_initiator(&self, session_id: SessionId) -> Option<(TurnId, Option<String>)> {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&session_id)
+            .map(|handle| (handle.turn_id, handle.initiator.clone()))
+    }
+
     /// Completed outcome for a recent turn, when retained.
     #[must_use]
     pub fn completed(&self, session_id: SessionId, turn_id: TurnId) -> Option<TurnCompletion> {
@@ -211,6 +225,7 @@ impl TurnRuntime {
         policy: SessionPolicy,
         permission: PermissionMode,
         provider: Option<String>,
+        initiator: Option<String>,
     ) -> usize {
         let mut queued = self
             .queued
@@ -224,6 +239,7 @@ impl TurnRuntime {
             policy,
             permission,
             provider,
+            initiator,
         });
         queue.len()
     }
@@ -347,6 +363,7 @@ impl TurnRuntime {
                 item.policy,
                 item.permission,
                 item.provider,
+                item.initiator,
             ) {
                 Ok(_) => return,
                 Err(CoreError::SessionBusy(_)) => {
@@ -428,6 +445,7 @@ impl TurnRuntime {
         policy: SessionPolicy,
         permission: PermissionMode,
         provider: Option<String>,
+        initiator: Option<String>,
     ) -> Result<TurnWaiter, CoreError> {
         state.ensure_prompt_environment_ready(session_id)?;
         fcode_core::validate_images(&images)?;
@@ -450,6 +468,7 @@ impl TurnRuntime {
                     turn_id,
                     abort: None,
                     started_at,
+                    initiator,
                 },
             );
         }
@@ -661,6 +680,7 @@ pub async fn run_or_accept(
     options: PromptOptions,
     async_requested: bool,
     enqueue: bool,
+    initiator: Option<String>,
 ) -> Result<Value, Arc<CoreError>> {
     let turn_id = TurnId::new();
     let policy = state.policies.get(session_id);
@@ -680,12 +700,13 @@ pub async fn run_or_accept(
         policy.clone(),
         permission,
         provider.clone(),
+        initiator.clone(),
     ) {
         Ok(waiter) => waiter,
         Err(CoreError::SessionBusy(session)) if enqueue => {
-            let position = state
-                .turns
-                .queue_prompt(session, text, images, options, policy, permission, provider);
+            let position = state.turns.queue_prompt(
+                session, text, images, options, policy, permission, provider, initiator,
+            );
             state.turns.drain_queue(state, session);
             return Ok(json!({
                 "accepted": true,
@@ -783,6 +804,7 @@ mod tests {
                     turn_id,
                     abort: None,
                     started_at: Instant::now(),
+                    initiator: None,
                 },
             );
         }
