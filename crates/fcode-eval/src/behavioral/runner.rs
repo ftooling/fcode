@@ -49,6 +49,8 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
     };
 
     let cases = discover_cases(&options.cases_dir, options.filter.as_deref())?;
+    let selected_case_ids: std::collections::BTreeSet<String> =
+        cases.iter().map(|c| c.id.clone()).collect();
     let backend = if options.dry_run {
         None
     } else {
@@ -70,10 +72,12 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
             let original_samples = case.samples.max(1);
             let original_threshold = case.pass_threshold.max(1);
             let new_samples = samples.max(1);
-            let scaled = ((original_threshold as u64) * (new_samples as u64))
-                .div_ceil(original_samples as u64);
+            let product = u128::from(original_threshold as u64) * u128::from(new_samples as u64);
+            let scaled = product.div_ceil(u128::from(original_samples as u64));
+            let scaled = usize::try_from(scaled)
+                .map_err(|_| format!("{}: scaled pass_threshold is too large", case.id))?;
             case.samples = new_samples;
-            case.pass_threshold = (scaled as usize).clamp(1, new_samples);
+            case.pass_threshold = scaled.clamp(1, new_samples);
         }
         let started = Instant::now();
         let request = context::request_body(&case);
@@ -168,6 +172,21 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
         }
 
         let passed_samples = sample_results.iter().filter(|s| s.passed).count();
+        let sample_failures: Vec<String> = sample_results
+            .iter()
+            .filter(|s| !s.passed)
+            .flat_map(|s| {
+                let prefix = format!("sample {}:", s.index);
+                if s.reasons.is_empty() {
+                    vec![format!("{prefix} failed")]
+                } else {
+                    s.reasons
+                        .iter()
+                        .map(|r| format!("{prefix} {r}"))
+                        .collect::<Vec<_>>()
+                }
+            })
+            .collect();
         let passed = if options.dry_run {
             true
         } else {
@@ -191,6 +210,9 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
                 case.samples,
                 case.regression_id
             );
+            for failure in &sample_failures {
+                println!("  - {failure}");
+            }
         }
         results.push(CaseResult {
             case_id: case.id,
@@ -205,6 +227,7 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
             duration_ms,
             request_path,
             transcript_path,
+            sample_failures,
             context: context_report,
         });
     }
@@ -216,8 +239,12 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
         if options.dry_run {
             println!("BASELINE: skipped (dry-run does not execute samples)");
         } else {
-            baseline_failures =
-                report::compare_baseline(&report_value, baseline, options.filter.as_deref())?;
+            let selected = if options.filter.is_some() {
+                Some(&selected_case_ids)
+            } else {
+                None
+            };
+            baseline_failures = report::compare_baseline(&report_value, baseline, selected)?;
             for failure in &baseline_failures {
                 println!("BASELINE REGRESSION: {failure}");
             }
@@ -308,7 +335,27 @@ pub fn run_regrade(
             sample_results.push(graded);
         }
         let passed_samples = sample_results.iter().filter(|s| s.passed).count();
-        let passed = passed_samples >= case.pass_threshold;
+        let sample_failures: Vec<String> = sample_results
+            .iter()
+            .filter(|s| !s.passed)
+            .flat_map(|s| {
+                let prefix = format!("sample {}:", s.index);
+                if s.reasons.is_empty() {
+                    vec![format!("{prefix} failed")]
+                } else {
+                    s.reasons
+                        .iter()
+                        .map(|r| format!("{prefix} {r}"))
+                        .collect::<Vec<_>>()
+                }
+            })
+            .collect();
+        let has_execution_error = sample_results.iter().any(|s| {
+            s.reasons
+                .iter()
+                .any(|r| r.starts_with("sample execution error:"))
+        });
+        let passed = !has_execution_error && passed_samples >= case.pass_threshold;
         results.push(CaseResult {
             case_id: case.id.clone(),
             name: case.name.clone(),
@@ -322,6 +369,7 @@ pub fn run_regrade(
             duration_ms: 0,
             request_path: Some(dir.join("request.json").display().to_string()),
             transcript_path: Some(dir.display().to_string()),
+            sample_failures,
             context: context::context_json(&case),
         });
         println!(
@@ -515,6 +563,17 @@ fn prepare_case_artifact_dir(dir: &Path) -> Result<(), String> {
             if !(is_sample || known_names.contains(name)) {
                 unknown.push(name.to_string());
             }
+        }
+        if !has_marker && !entries.is_empty() {
+            return Err(format!(
+                "refusing to clean directory without behavioral artifact marker: {} (entries: {})",
+                dir.display(),
+                entries
+                    .iter()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         if !unknown.is_empty() {
             return Err(format!(

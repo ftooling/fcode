@@ -29,6 +29,7 @@ pub struct CaseResult {
     pub duration_ms: u64,
     pub request_path: Option<String>,
     pub transcript_path: Option<String>,
+    pub sample_failures: Vec<String>,
     pub context: Value,
 }
 
@@ -36,14 +37,19 @@ pub fn render_report(results: &[CaseResult], mode: &str) -> Value {
     let tests: Vec<Value> = results
         .iter()
         .map(|r| {
+            let mut message = format!(
+                "passed {}/{} samples (threshold {}/{}) regression={} model={}",
+                r.passed_samples, r.samples, r.pass_threshold, r.samples, r.regression_id, r.model
+            );
+            if !r.sample_failures.is_empty() {
+                message.push_str("; sample_failures=");
+                message.push_str(&r.sample_failures.join(" | "));
+            }
             json!({
                 "name": format!("behavioral::{}::{}", r.kind, r.case_id),
                 "status": if r.passed { "passed" } else { "failed" },
                 "duration": r.duration_ms,
-                "message": format!(
-                    "passed {}/{} samples (threshold {}/{}) regression={} model={}",
-                    r.passed_samples, r.samples, r.pass_threshold, r.samples, r.regression_id, r.model
-                ),
+                "message": message,
                 "extra": {
                     "regression_id": r.regression_id,
                     "kind": r.kind,
@@ -53,6 +59,7 @@ pub fn render_report(results: &[CaseResult], mode: &str) -> Value {
                     "samples": r.samples,
                     "request_path": r.request_path,
                     "transcript_path": r.transcript_path,
+                    "sample_failures": r.sample_failures,
                     "context": r.context,
                 }
             })
@@ -107,7 +114,7 @@ pub fn read_json(path: &Path) -> Result<Value, String> {
 pub fn compare_baseline(
     current: &Value,
     baseline: &Value,
-    case_filter: Option<&str>,
+    selected_case_ids: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Vec<String>, String> {
     let mut failures = Vec::new();
     let current_tests = current
@@ -124,17 +131,14 @@ pub fn compare_baseline(
     for b in baseline_tests {
         let name = b.get("name").and_then(Value::as_str).unwrap_or("");
         let b_extra = b.get("extra");
-        let b_case_id = name.rsplit("::").next().unwrap_or(name);
-        if let Some(filter) = case_filter {
-            let matches = b_case_id == filter
-                || b.get("name").and_then(Value::as_str) == Some(filter)
-                || b_extra
-                    .and_then(|e| e.get("case_id"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id == filter);
-            if !matches {
-                continue;
-            }
+        let b_case_id = b_extra
+            .and_then(|e| e.get("case_id"))
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| name.rsplit("::").next().unwrap_or(name));
+        if let Some(selected) = selected_case_ids
+            && !selected.contains(b_case_id)
+        {
+            continue;
         }
         let b_model = b_extra
             .and_then(|e| e.get("model"))
@@ -151,10 +155,7 @@ pub fn compare_baseline(
             .iter()
             .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
         else {
-            if case_filter.is_some() {
-                // Filtered runs only compare selected cases.
-                continue;
-            }
+            // Missing counterpart for the selected scope is a regression/mismatch.
             failures.push(format!("missing case in current report: {name}"));
             continue;
         };
