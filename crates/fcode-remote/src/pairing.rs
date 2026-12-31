@@ -237,8 +237,12 @@ impl PairingChallenge {
         self.locked_out
     }
 
+    fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.expires_at_ms
+    }
+
     fn check_usable(&self, now_ms: u64) -> Result<(), RemoteError> {
-        if now_ms >= self.expires_at_ms {
+        if self.is_expired(now_ms) {
             return Err(RemoteError::PairingExpired);
         }
         if self.locked_out {
@@ -649,6 +653,7 @@ impl PairingStore {
             }
             let code = random_pairing_code()?;
             let link = pairing_link(&endpoint, &pairing_id)?;
+            let pruned = self.prune_expired(now_ms);
             let challenge = PairingChallenge {
                 pairing_id: pairing_id.clone(),
                 code: code.clone(),
@@ -666,6 +671,7 @@ impl PairingStore {
             if let Err(error) = self.persist() {
                 if !error.replaced_file() {
                     self.records.remove(&pairing_id);
+                    self.restore_records(pruned);
                 }
                 return Err(error.into_error());
             }
@@ -703,31 +709,58 @@ impl PairingStore {
         self.records.get(pairing_id)
     }
 
-    fn prepare(&mut self, pairing_id: &str, now_ms: u64) -> Result<(), RemoteError> {
+    fn prune_expired(&mut self, now_ms: u64) -> Vec<(String, PairingChallenge)> {
+        let expired_ids: Vec<String> = self
+            .records
+            .iter()
+            .filter(|(_, record)| record.is_expired(now_ms))
+            .map(|(pairing_id, _)| pairing_id.clone())
+            .collect();
+        expired_ids
+            .into_iter()
+            .filter_map(|pairing_id| {
+                self.records
+                    .remove(&pairing_id)
+                    .map(|record| (pairing_id, record))
+            })
+            .collect()
+    }
+
+    fn restore_records(&mut self, records: Vec<(String, PairingChallenge)>) {
+        for (pairing_id, record) in records {
+            self.records.insert(pairing_id, record);
+        }
+    }
+
+    fn remove_if_expired(&mut self, pairing_id: &str, now_ms: u64) -> Result<bool, RemoteError> {
         let expired = match self.records.get(pairing_id) {
             None => return Err(RemoteError::PairingNotFound),
-            Some(record) => {
-                if now_ms >= record.expires_at_ms {
-                    true
-                } else {
-                    record.check_usable(now_ms)?;
-                    false
-                }
-            }
+            Some(record) => record.is_expired(now_ms),
         };
-        if expired {
-            let removed = self.records.remove(pairing_id);
-            if let Err(error) = self.persist() {
-                if !error.replaced_file()
-                    && let Some(record) = removed
-                {
-                    self.records.insert(pairing_id.to_string(), record);
-                }
-                return Err(error.into_error());
+        if !expired {
+            return Ok(false);
+        }
+        let removed = self.records.remove(pairing_id);
+        if let Err(error) = self.persist() {
+            if !error.replaced_file()
+                && let Some(record) = removed
+            {
+                self.records.insert(pairing_id.to_string(), record);
             }
+            return Err(error.into_error());
+        }
+        Ok(true)
+    }
+
+    fn prepare(&mut self, pairing_id: &str, now_ms: u64) -> Result<(), RemoteError> {
+        if self.remove_if_expired(pairing_id, now_ms)? {
             return Err(RemoteError::PairingExpired);
         }
-        Ok(())
+        let record = self
+            .records
+            .get(pairing_id)
+            .ok_or(RemoteError::PairingNotFound)?;
+        record.check_usable(now_ms)
     }
 
     /// Start the host side of the SPAKE2 exchange for a pending pairing.
@@ -749,6 +782,28 @@ impl PairingStore {
             host_message: outbound.clone(),
         };
         Ok(outbound)
+    }
+
+    /// Cancel an abandoned host SPAKE2 exchange so the pairing can be started
+    /// again. Attempts, backoff, and expiry are left untouched. Verified,
+    /// pending, locked-out, and expired records are never reset.
+    pub fn cancel_host(&mut self, pairing_id: &str, now_ms: u64) -> Result<(), RemoteError> {
+        let _guard = self.lock_and_reload()?;
+        if self.remove_if_expired(pairing_id, now_ms)? {
+            return Err(RemoteError::PairingExpired);
+        }
+        let record = self
+            .records
+            .get_mut(pairing_id)
+            .ok_or(RemoteError::PairingNotFound)?;
+        if record.locked_out {
+            return Err(RemoteError::PairingLockedOut);
+        }
+        if !matches!(record.status, PairingStatus::HostStarted { .. }) {
+            return Err(RemoteError::PairingInvalidState);
+        }
+        record.status = PairingStatus::AwaitingRemote;
+        Ok(())
     }
 
     /// Verify the remote SPAKE2 message and confirmation tag. A wrong code or
@@ -1115,6 +1170,184 @@ mod tests {
             store.start_host(&offer.pairing_id, 61_001),
             Err(RemoteError::PairingNotFound)
         ));
+    }
+
+    #[test]
+    fn create_pairing_prunes_expired_offers_from_memory_and_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-pairings.json");
+        let mut store = PairingStore::open(&path).expect("open store");
+        let first = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Read,
+                None,
+                Duration::from_secs(60),
+                1_000,
+            )
+            .expect("first offer");
+        assert_eq!(first.expires_at_ms, 61_000);
+
+        let second = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Prompt,
+                None,
+                Duration::from_secs(60),
+                60_999,
+            )
+            .expect("second offer");
+        assert!(store.contains(&first.pairing_id));
+        assert!(store.contains(&second.pairing_id));
+        assert_eq!(store.pending_count(), 2);
+
+        let third = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Approval,
+                None,
+                Duration::from_secs(60),
+                61_000,
+            )
+            .expect("third offer");
+        assert!(!store.contains(&first.pairing_id));
+        assert!(store.contains(&second.pairing_id));
+        assert!(store.contains(&third.pairing_id));
+        assert_eq!(store.pending_count(), 2);
+
+        let reopened = PairingStore::open(&path).expect("reopen store");
+        assert!(!reopened.contains(&first.pairing_id));
+        assert!(reopened.contains(&second.pairing_id));
+        assert!(reopened.contains(&third.pairing_id));
+        assert_eq!(reopened.pending_count(), 2);
+        let document = load_pairing_document(&path).expect("load document");
+        assert_eq!(document.records.len(), 2);
+        assert!(!document.records.contains_key(&first.pairing_id));
+    }
+
+    #[test]
+    fn abandoned_host_exchange_can_be_cancelled_and_restarted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-pairings.json");
+        let mut store = PairingStore::open(&path).expect("open store");
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Prompt,
+                Some("laptop"),
+                DEFAULT_PAIRING_TTL,
+                1_000,
+            )
+            .expect("offer");
+        let wrong_code = if offer.code == "00000000" {
+            "00000001"
+        } else {
+            "00000000"
+        };
+        let (remote, remote_message) =
+            start_remote(&offer.pairing_id, wrong_code).expect("start wrong remote");
+        let host_message = store
+            .start_host(&offer.pairing_id, 2_000)
+            .expect("start host");
+        let remote_done = remote.finish(&host_message).expect("remote finish");
+        assert!(matches!(
+            store.finish_host(
+                &offer.pairing_id,
+                &remote_message,
+                &remote_done.confirm_tag,
+                2_000,
+            ),
+            Err(RemoteError::PairingConfirmationFailed)
+        ));
+        let failed = store.challenge(&offer.pairing_id).expect("challenge");
+        assert_eq!(failed.attempts(), 1);
+        let backoff_until_ms = failed.backoff_until_ms;
+        assert!(backoff_until_ms > 2_000);
+
+        let host_message = store
+            .start_host(&offer.pairing_id, backoff_until_ms)
+            .expect("start host after backoff");
+        assert!(!host_message.is_empty());
+        store
+            .cancel_host(&offer.pairing_id, backoff_until_ms + 1)
+            .expect("cancel abandoned host exchange");
+
+        let cancelled = store.challenge(&offer.pairing_id).expect("challenge");
+        assert!(matches!(cancelled.status, PairingStatus::AwaitingRemote));
+        assert_eq!(cancelled.attempts(), 1);
+        assert_eq!(cancelled.backoff_until_ms, backoff_until_ms);
+        assert_eq!(cancelled.expires_at_ms(), offer.expires_at_ms);
+        assert_eq!(cancelled.created_at_ms(), offer.created_at_ms);
+
+        let reopened = PairingStore::open(&path).expect("reopen store");
+        let persisted = reopened
+            .challenge(&offer.pairing_id)
+            .expect("persisted challenge");
+        assert_eq!(persisted.attempts(), 1);
+        assert_eq!(persisted.backoff_until_ms, backoff_until_ms);
+        assert_eq!(persisted.expires_at_ms(), offer.expires_at_ms);
+
+        let restarted = backoff_until_ms + 2;
+        let host_message = store
+            .start_host(&offer.pairing_id, restarted)
+            .expect("restart host exchange");
+        let (remote, remote_message) =
+            start_remote(&offer.pairing_id, &offer.code).expect("start correct remote");
+        let remote_done = remote.finish(&host_message).expect("remote finish");
+        let host_done = store
+            .finish_host(
+                &offer.pairing_id,
+                &remote_message,
+                &remote_done.confirm_tag,
+                restarted,
+            )
+            .expect("finish restarted host exchange");
+        assert_eq!(host_done.sas, remote_done.sas);
+        assert_eq!(host_done.pairing_key, remote_done.pairing_key);
+    }
+
+    #[test]
+    fn cancel_host_refuses_verified_and_expired_records() {
+        let mut store = PairingStore::new();
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Read,
+                None,
+                DEFAULT_PAIRING_TTL,
+                1_000,
+            )
+            .expect("offer");
+        let _ = complete_successful_exchange(&mut store, &offer, 2_000);
+        assert!(matches!(
+            store.cancel_host(&offer.pairing_id, 2_001),
+            Err(RemoteError::PairingInvalidState)
+        ));
+        assert!(matches!(
+            store
+                .challenge(&offer.pairing_id)
+                .expect("challenge")
+                .status,
+            PairingStatus::Verified
+        ));
+
+        let expiring = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Read,
+                None,
+                Duration::from_secs(60),
+                100_000,
+            )
+            .expect("expiring offer");
+        store
+            .start_host(&expiring.pairing_id, 100_001)
+            .expect("start host");
+        assert!(matches!(
+            store.cancel_host(&expiring.pairing_id, 160_000),
+            Err(RemoteError::PairingExpired)
+        ));
+        assert!(!store.contains(&expiring.pairing_id));
     }
 
     #[test]
@@ -1707,6 +1940,72 @@ mod tests {
         let persisted = DeviceRegistry::load(&registry_path).expect("reload registry");
         assert_eq!(persisted.len(), 1);
         assert!(persisted.get("device-1").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_host_refuses_verified_pending_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-pairings.json");
+        let mut store = PairingStore::open(&path).expect("open store");
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Read,
+                None,
+                DEFAULT_PAIRING_TTL,
+                1_000,
+            )
+            .expect("offer");
+        let (remote, remote_message) =
+            start_remote(&offer.pairing_id, &offer.code).expect("start remote");
+        let host_message = store
+            .start_host(&offer.pairing_id, 2_000)
+            .expect("start host");
+        let remote_done = remote.finish(&host_message).expect("remote finish");
+
+        let permissions = PermissionGuard::set(dir.path(), 0o500);
+        let error = store
+            .finish_host(
+                &offer.pairing_id,
+                &remote_message,
+                &remote_done.confirm_tag,
+                2_000,
+            )
+            .expect_err("persist must fail");
+        assert!(
+            matches!(&error, RemoteError::Io(_)),
+            "unexpected error: {error:?}"
+        );
+        assert!(matches!(
+            store
+                .challenge(&offer.pairing_id)
+                .expect("challenge")
+                .status,
+            PairingStatus::VerifiedPending { .. }
+        ));
+        assert!(matches!(
+            store.cancel_host(&offer.pairing_id, 2_000),
+            Err(RemoteError::PairingInvalidState)
+        ));
+        assert!(matches!(
+            store
+                .challenge(&offer.pairing_id)
+                .expect("challenge")
+                .status,
+            PairingStatus::VerifiedPending { .. }
+        ));
+        drop(permissions);
+
+        let retried = store
+            .finish_host(
+                &offer.pairing_id,
+                &remote_message,
+                &remote_done.confirm_tag,
+                2_000,
+            )
+            .expect("retry finish host");
+        assert_eq!(retried.sas, remote_done.sas);
     }
 
     #[test]
