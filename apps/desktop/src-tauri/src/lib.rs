@@ -575,6 +575,20 @@ async fn daemon_post(path: String, body: String) -> Result<String, String> {
 
 #[tauri::command]
 #[specta::specta]
+async fn daemon_put(path: String, body: String) -> Result<String, String> {
+    validate_path(&path)?;
+    let body: Value = serde_json::from_str(&body).map_err(|error| error.to_string())?;
+    let response = client()?
+        .put(format!("{}{path}", daemon_url()))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    response_text(response).await
+}
+
+#[tauri::command]
+#[specta::specta]
 async fn daemon_patch(path: String, body: String) -> Result<String, String> {
     validate_path(&path)?;
     let body: Value = serde_json::from_str(&body).map_err(|error| error.to_string())?;
@@ -2473,6 +2487,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
             daemon_health,
             daemon_get,
             daemon_post,
+            daemon_put,
             daemon_patch,
             daemon_delete,
             daemon_stream,
@@ -2740,7 +2755,7 @@ mod tests {
     }
 
     #[test]
-    fn specta_bindings_export_with_daemon_patch() {
+    fn specta_bindings_export_with_daemon_put_and_patch() {
         export_bindings("../src/bindings.ts").expect("export bindings");
     }
 

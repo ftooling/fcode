@@ -38,7 +38,12 @@ import {
 import { state } from "../state/store";
 import { renderAutomationsStudioModal } from "./automations";
 import { renderDiffPanel } from "./diff";
-import { activeVerticalPanels, renderPanelSlot } from "./vertical-panels";
+import {
+  activeVerticalPanels,
+  renderPanelSlot,
+  renderSettingsFormMarkup,
+  renderStatusPillsMarkup,
+} from "./vertical-panels";
 import { attachImagePath, isImagePath } from "./image-attachments";
 import { openImporterModal } from "./importer-modal";
 import {
@@ -496,13 +501,14 @@ function renderNotesInspector(): string {
   </div>`;
 }
 
-function syncVerticalInspectorTabs(): void {
+export function syncVerticalInspectorTabs(): void {
   const tabs = document.querySelector<HTMLElement>("#inspector-tabs");
   if (!tabs) return;
   const existing = tabs.querySelector<HTMLButtonElement>("[data-vertical-inspector-tab]");
   const pack = state.activeVertical as any;
   const panels = activeVerticalPanels("inspector");
-  if (!pack?.display_name || panels.length === 0) {
+  const hasSettings = state.verticalSettings.length > 0 || Boolean(state.verticalSettingsError);
+  if (!pack?.display_name || (panels.length === 0 && !hasSettings)) {
     existing?.remove();
     return;
   }
@@ -524,6 +530,17 @@ function syncVerticalInspectorTabs(): void {
 }
 
 function renderVerticalInspector(): string {
+  const pack = state.activeVertical as any;
+  const activePack = Boolean(pack && (pack.id || pack.plugin));
+  const statusPills = activePack
+    ? renderStatusPillsMarkup(state.verticalStatusPills, state.verticalStatusPillsError)
+    : "";
+  const pillsBlock = statusPills
+    ? `<div class="vertical-inspector-status-pills vertical-status-pills">${statusPills}</div>`
+    : "";
+  const settingsForm = activePack
+    ? renderSettingsFormMarkup(pack, state.verticalSettings, state.verticalSettingsError)
+    : "";
   const panels = activeVerticalPanels("inspector");
   if (panels.length === 0) {
     const packs = Array.isArray(state.verticalPacks) ? state.verticalPacks : [];
@@ -531,16 +548,16 @@ function renderVerticalInspector(): string {
       return `<div class="inspector-section"><div class="empty">${escapeHtml(t("vertical.noPacks"))}</div></div>`;
     }
     const list = (packs as any[])
-      .map((pack) => {
-        const modes = (Array.isArray(pack?.modes) ? pack.modes : [])
+      .map((verticalPack) => {
+        const modes = (Array.isArray(verticalPack?.modes) ? verticalPack.modes : [])
           .map((mode: any) => escapeHtml(String(mode?.slash_command ?? "")))
           .join(" ");
-        return `<div class="vertical-pack-row"><strong>${escapeHtml(String(pack?.display_name ?? ""))}</strong><span class="meta">${escapeHtml(String(pack?.id ?? ""))}</span><span class="meta">${modes}</span></div>`;
+        return `<div class="vertical-pack-row"><strong>${escapeHtml(String(verticalPack?.display_name ?? ""))}</strong><span class="meta">${escapeHtml(String(verticalPack?.id ?? ""))}</span><span class="meta">${modes}</span></div>`;
       })
       .join("");
-    return `<div class="inspector-section vertical-inspector" data-panel-slot="inspector"><p class="hint">${escapeHtml(t("vertical.choosePack"))}</p>${list}</div>`;
+    return `<div class="inspector-section vertical-inspector" data-panel-slot="inspector">${pillsBlock}<p class="hint">${escapeHtml(t("vertical.choosePack"))}</p>${list}${settingsForm}</div>`;
   }
-  return `<div class="inspector-section vertical-inspector" data-panel-slot="inspector">${renderPanelSlot("inspector")}</div>`;
+  return `<div class="inspector-section vertical-inspector" data-panel-slot="inspector">${pillsBlock}${renderPanelSlot("inspector")}${settingsForm}</div>`;
 }
 
 export function renderInspectorView(startSwarmFn: (goal: string) => Promise<void>): void {
