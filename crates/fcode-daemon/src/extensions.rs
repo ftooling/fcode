@@ -826,7 +826,7 @@ pub struct BrokenPlugin {
 
 /// Best-effort read of the declared top-level `name` from manifest text that
 /// failed full parsing or validation.
-fn declared_manifest_name(text: &str) -> Option<String> {
+pub(crate) fn declared_manifest_name(text: &str) -> Option<String> {
     let toml::Value::Table(table) = toml::from_str::<toml::Value>(text).ok()? else {
         return None;
     };

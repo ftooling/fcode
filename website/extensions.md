@@ -129,15 +129,18 @@ reason.
 | workspace | `<workspace>/.fcode/plugins/<name>/fcode-plugin.toml` |
 | user | `~/.config/fcode/plugins/<name>/fcode-plugin.toml` |
 
-Enabled state lives in `~/.config/fcode/plugins-enabled.json`: one file that
-`fcode plugins enable|disable` and the daemon's enable/disable API write, which
-the daemon reads when it starts. `fcode plugins list` reads enabled state from
-the running daemon when one is reachable at the same daemon URL that
-`enable` and `disable` use; when no daemon runs it reads the file. A user
+User plugin enable and disable state lives in
+`~/.config/fcode/plugins-enabled.json`. `fcode plugins enable|disable` and the
+daemon's enable/disable API write that file, and the daemon reads it when it
+starts. Built-in plugin toggles live in `~/.config/fcode/plugins.json`; a
+missing entry means enabled. `fcode plugins list` reads enabled state from the
+running daemon when one is reachable at the same daemon URL that
+`enable` and `disable` use; when no daemon runs it reads the files. A user
 plugin that is discovered but not enabled is listed as `off` and never runs
 until you enable it with `fcode plugins enable <name>`; the CLI listing and
 `GET /api/v1/plugins` both name that command while a user plugin is off. A
-plugin name in the file enables the **user** plugin of that name only.
+plugin name in `plugins-enabled.json` enables the **user** plugin of that name
+only.
 
 Workspace plugins under `<workspace>/.fcode/plugins/` are listed but not
 started yet. `fcode plugins list` and `GET /api/v1/extensions` show such a

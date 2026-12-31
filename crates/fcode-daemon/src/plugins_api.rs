@@ -457,6 +457,33 @@ async fn enable_plugin(
     Ok(Json(json!({ "ok": true, "snapshot": snapshot })))
 }
 
+/// Whether the user plugin root still holds a directory or manifest for
+/// `name`, including a broken manifest or a repository-named directory whose
+/// manifest declares `name`.
+fn user_plugin_entry_present(root: &FsPath, name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let file_name = entry.file_name();
+        if file_name.to_string_lossy().starts_with('.') {
+            return false;
+        }
+        let dir = entry.path();
+        if !dir.is_dir() {
+            return false;
+        }
+        if file_name.to_string_lossy().as_ref() == name {
+            return true;
+        }
+        let manifest_path = dir.join("fcode-plugin.toml");
+        fcode_plugin::read_plugin_manifest(&manifest_path)
+            .ok()
+            .and_then(|text| crate::extensions::declared_manifest_name(&text))
+            .is_some_and(|declared| declared == name)
+    })
+}
+
 async fn disable_plugin(
     State(state): State<Arc<DaemonState>>,
     Path(name): Path<String>,
@@ -502,9 +529,9 @@ async fn disable_plugin(
             // Older enable handlers stored built-in names in
             // plugins-enabled.json. Clear any stored user name, but only treat
             // it as a stale user-plugin request when a same-named user plugin
-            // directory is still present; otherwise the built-in itself must
-            // still be disabled.
-            let stale_user_entry = stored_user_name && root.join(&name).is_dir();
+            // is still present in the user root; otherwise the built-in itself
+            // must still be disabled.
+            let stale_user_entry = stored_user_name && user_plugin_entry_present(&root, &name);
             if stored_user_name {
                 crate::extensions::persist_plugin_enabled(&state_path, &name, false)
                     .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -2008,6 +2035,62 @@ source_command = "status_json"
         let plugins_json = tmp.path().join("plugins.json");
         std::fs::write(&state_path, r#"{"enabled":["custom-statusline-plugin"]}"#).unwrap();
         std::fs::write(shadow_dir.join("fcode-plugin.toml"), "not = [valid").unwrap();
+
+        let engine = test_state(tmp.path());
+        let runtime = discover_and_load_runtime_in(&user_root, &state_path);
+        assert!(
+            snapshot_plugin(&runtime, "custom-statusline-plugin")
+                .expect("bundled fallback discovered")
+                .enabled
+        );
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(user_root).with_state(Arc::clone(&state));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/custom-statusline-plugin/disable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(
+            crate::extensions::load_plugin_state_from(&state_path).is_empty(),
+            "the stale user name must be cleared"
+        );
+        assert!(
+            snapshot_plugin(&state.plugins.read().unwrap(), "custom-statusline-plugin")
+                .expect("builtin registered")
+                .enabled,
+            "clearing a stale user entry must not disable the same-named built-in"
+        );
+        assert!(
+            !plugins_json.exists(),
+            "clearing a stale user entry must not write built-in state"
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_of_stale_user_entry_in_repo_named_dir_does_not_toggle_builtin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_root = tmp.path().join("plugins");
+        let shadow_dir = user_root.join("statusline-pack");
+        std::fs::create_dir_all(&shadow_dir).unwrap();
+        let state_path = tmp.path().join("plugins-enabled.json");
+        let plugins_json = tmp.path().join("plugins.json");
+        std::fs::write(&state_path, r#"{"enabled":["custom-statusline-plugin"]}"#).unwrap();
+        std::fs::write(
+            shadow_dir.join("fcode-plugin.toml"),
+            "name = \"custom-statusline-plugin\"\nversion = \"1.0.0\"\ndescription = \"Broken user plugin\"\ncapabilities = [\"unknown.capability\"]\n",
+        )
+        .unwrap();
 
         let engine = test_state(tmp.path());
         let runtime = discover_and_load_runtime_in(&user_root, &state_path);
