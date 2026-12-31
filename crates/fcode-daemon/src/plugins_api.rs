@@ -25,6 +25,7 @@ use crate::state::DaemonState;
 
 type ApiResult = Result<Json<Value>, ApiError>;
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -302,15 +303,17 @@ fn persisted_settings_map(document: &Value, plugin: &str) -> Map<String, Value> 
         .unwrap_or_default()
 }
 
-fn write_pack_settings(
+fn update_pack_settings(
     path: &FsPath,
     plugin: &str,
-    values: &Map<String, Value>,
-) -> Result<(), String> {
+    definitions: &[PluginSettingDef],
+    submitted: &Map<String, Value>,
+    merge: bool,
+) -> Result<Map<String, Value>, ApiError> {
     use fs2::FileExt;
 
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(parent).map_err(|error| ApiError::internal(error.to_string()))?;
     }
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -318,22 +321,55 @@ fn write_pack_settings(
         .read(true)
         .write(true)
         .open(settings_lock_path(path))
-        .map_err(|error| format!("cannot open plugin settings lock: {error}"))?;
+        .map_err(|error| {
+            ApiError::internal(format!("cannot open plugin settings lock: {error}"))
+        })?;
     lock.lock_exclusive()
-        .map_err(|error| format!("cannot lock plugin settings: {error}"))?;
-    let result = (|| {
-        let mut document = read_settings_document(path)?;
+        .map_err(|error| ApiError::internal(format!("cannot lock plugin settings: {error}")))?;
+    let result = (|| -> Result<Map<String, Value>, ApiError> {
+        validate_setting_values(definitions, submitted).map_err(ApiError::bad_request)?;
+        let mut document = read_settings_document(path).map_err(ApiError::internal)?;
+        let mut final_values = Map::new();
+        if merge {
+            let persisted = persisted_settings_map(&document, plugin);
+            for definition in definitions {
+                if let Some(value) = persisted.get(&definition.key)
+                    && validate_typed_value(
+                        &definition.kind,
+                        &definition.options,
+                        definition.min,
+                        definition.max,
+                        definition.min_length,
+                        definition.max_length,
+                        value,
+                    )
+                    .is_ok()
+                {
+                    final_values.insert(definition.key.clone(), value.clone());
+                }
+            }
+        }
+        for (key, value) in submitted {
+            final_values.insert(key.clone(), value.clone());
+        }
         let settings = document
             .get_mut("settings")
             .and_then(Value::as_object_mut)
-            .ok_or_else(|| format!("{} field `settings` must be an object", path.display()))?;
-        if values.is_empty() {
+            .ok_or_else(|| {
+                ApiError::internal(format!(
+                    "{} field `settings` must be an object",
+                    path.display()
+                ))
+            })?;
+        if final_values.is_empty() {
             settings.remove(plugin);
         } else {
-            settings.insert(plugin.to_string(), Value::Object(values.clone()));
+            settings.insert(plugin.to_string(), Value::Object(final_values.clone()));
         }
-        let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
-        crate::config_raw::atomic_write(path, &text)
+        let text = serde_json::to_string_pretty(&document)
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        crate::config_raw::atomic_write(path, &text).map_err(ApiError::internal)?;
+        Ok(final_values)
     })();
     let _ = FileExt::unlock(&lock);
     result
@@ -482,12 +518,9 @@ fn parse_settings_submission(body: &Value) -> Result<Map<String, Value>, ApiErro
         .as_object()
         .ok_or_else(|| ApiError::bad_request("settings body must be a JSON object"))?;
     if object.len() == 1
-        && let Some(values) = object.get("values")
+        && let Some(values) = object.get("values").and_then(Value::as_object)
     {
-        return values
-            .as_object()
-            .cloned()
-            .ok_or_else(|| ApiError::bad_request("`values` must be a JSON object"));
+        return Ok(values.clone());
     }
     Ok(object.clone())
 }
@@ -576,15 +609,7 @@ fn resolve_pill_command(
     plugin: &str,
     source: &str,
 ) -> Result<fcode_plugin::PluginCommand, String> {
-    let needle = source.trim().trim_start_matches('/');
-    let declared_name = runtime
-        .declared_command_names_for_plugin(plugin)
-        .into_iter()
-        .find(|name| name.trim().trim_start_matches('/') == needle)
-        .ok_or_else(|| format!("declared command `{source}` not found"))?;
-    runtime
-        .declared_command(plugin, &declared_name)
-        .map_err(|error| error.to_string())
+    resolve_declared_command(runtime, plugin, source)
 }
 
 fn collect_pill_jobs(
@@ -734,14 +759,15 @@ async fn list_plugins(
     State(state): State<Arc<DaemonState>>,
     roots: Option<Extension<ConfigRoots>>,
     Extension(root): Extension<PathBuf>,
-) -> Json<Value> {
+) -> ApiResult {
     let roots = ConfigRoots::resolve(roots);
     let settings_path = plugin_settings_path_for(&root);
     let settings_document = read_settings_document(&settings_path).unwrap_or_else(|error| {
         tracing::warn!(%error, path = %settings_path.display(), "cannot read plugin settings; using defaults");
         json!({ "version": 1, "settings": {} })
     });
-    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let raw_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let workspace = validate_command_workspace(raw_cwd)?;
     let (mut body, packs, jobs, off) = {
         let runtime = lock_plugins_read(&state);
         let packs = runtime.vertical_packs();
@@ -775,7 +801,7 @@ async fn list_plugins(
             "hint": "run `fcode plugins enable <name>` or POST /api/v1/plugins/<name>/enable",
         });
     }
-    Json(body)
+    Ok(Json(body))
 }
 
 fn pack_for_target(
@@ -816,33 +842,14 @@ fn save_pack_settings(
 ) -> Result<Json<Value>, ApiError> {
     let pack = pack_for_target(state, target)?;
     let submitted = parse_settings_submission(body)?;
-    validate_setting_values(&pack.settings, &submitted).map_err(ApiError::bad_request)?;
     let settings_path = plugin_settings_path_for(root);
-    let mut final_values = Map::new();
-    if merge {
-        let document = read_settings_document(&settings_path).map_err(ApiError::internal)?;
-        let persisted = persisted_settings_map(&document, &pack.plugin);
-        for definition in &pack.settings {
-            if let Some(value) = persisted.get(&definition.key)
-                && validate_typed_value(
-                    &definition.kind,
-                    &definition.options,
-                    definition.min,
-                    definition.max,
-                    definition.min_length,
-                    definition.max_length,
-                    value,
-                )
-                .is_ok()
-            {
-                final_values.insert(definition.key.clone(), value.clone());
-            }
-        }
-    }
-    for (key, value) in submitted {
-        final_values.insert(key, value);
-    }
-    write_pack_settings(&settings_path, &pack.plugin, &final_values).map_err(ApiError::internal)?;
+    let final_values = update_pack_settings(
+        &settings_path,
+        &pack.plugin,
+        &pack.settings,
+        &submitted,
+        merge,
+    )?;
     let (settings, values) = enriched_settings(&pack.settings, &final_values);
     Ok(Json(json!({
         "ok": true,
@@ -882,10 +889,11 @@ async fn get_pack_status_pills(
     Path(target): Path<String>,
     Query(query): Query<StatusPillsQuery>,
 ) -> ApiResult {
-    let workspace = match query.cwd {
-        Some(cwd) => validate_command_workspace(PathBuf::from(cwd))?,
-        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-    };
+    let raw_cwd = query
+        .cwd
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let workspace = validate_command_workspace(raw_cwd)?;
     let (pack, jobs) = {
         let runtime = lock_plugins_read(&state);
         let pack = runtime
@@ -1189,7 +1197,28 @@ pub(crate) async fn run_plugin_command_bounded(
         command.env("HOME", home);
     }
     #[cfg(windows)]
-    for key in ["SYSTEMROOT", "PATHEXT", "COMSPEC"] {
+    for key in [
+        "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "PATHEXT",
+        "COMSPEC",
+        "PSMODULEPATH",
+        "TEMP",
+        "TMP",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "OS",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "USERNAME",
+        "COMPUTERNAME",
+    ] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
@@ -1270,12 +1299,21 @@ pub(crate) async fn run_plugin_command_bounded(
 }
 
 fn validate_command_workspace(raw_cwd: PathBuf) -> Result<PathBuf, ApiError> {
+    let config_root = fcode_provider::config_store::config_dir();
+    let data_root = crate::schedule::data_dir();
+    validate_command_workspace_against(raw_cwd, &config_root, &data_root)
+}
+
+fn validate_command_workspace_against(
+    raw_cwd: PathBuf,
+    config_root: &FsPath,
+    data_root: &FsPath,
+) -> Result<PathBuf, ApiError> {
     let workspace = dunce::canonicalize(&raw_cwd)
         .map_err(|err| ApiError::bad_request(format!("invalid workspace cwd: {err}")))?;
     if !workspace.is_dir() {
         return Err(ApiError::bad_request("workspace cwd is not a directory"));
     }
-    let config_root = fcode_provider::config_store::config_dir();
     if let Ok(config_root) = dunce::canonicalize(config_root)
         && workspace.starts_with(config_root)
     {
@@ -1283,7 +1321,6 @@ fn validate_command_workspace(raw_cwd: PathBuf) -> Result<PathBuf, ApiError> {
             "workspace_not_allowed: plugin commands cannot run inside the fcode config directory",
         ));
     }
-    let data_root = crate::schedule::data_dir();
     if let Ok(data_root) = dunce::canonicalize(data_root)
         && workspace.starts_with(data_root)
     {
@@ -1296,6 +1333,22 @@ fn validate_command_workspace(raw_cwd: PathBuf) -> Result<PathBuf, ApiError> {
 
 fn normalize_command_name(value: &str) -> String {
     value.trim().trim_start_matches('/').to_ascii_lowercase()
+}
+
+fn resolve_declared_command(
+    runtime: &fcode_plugin::CordisRuntime,
+    plugin: &str,
+    reference: &str,
+) -> Result<fcode_plugin::PluginCommand, String> {
+    let normalized = normalize_command_name(reference);
+    let declared_name = runtime
+        .declared_command_names_for_plugin(plugin)
+        .into_iter()
+        .find(|name| normalize_command_name(name) == normalized)
+        .ok_or_else(|| format!("declared command `{reference}` not found"))?;
+    runtime
+        .declared_command(plugin, &declared_name)
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -1494,20 +1547,21 @@ async fn execute_command(
         } else {
             body.command.clone()
         };
-        let command = if command.trim().is_empty() {
-            runtime
+        let command = command.trim();
+        let definition = if command.is_empty() {
+            let first = runtime
                 .snapshot()
                 .plugins
                 .into_iter()
                 .find(|p| p.name == name)
                 .and_then(|p| p.commands.into_iter().next())
-                .unwrap_or_else(|| name.clone())
+                .ok_or_else(|| {
+                    ApiError::internal(format!("plugin `{name}` declares no commands"))
+                })?;
+            resolve_declared_command(&runtime, &name, &first).map_err(ApiError::internal)?
         } else {
-            command
+            resolve_declared_command(&runtime, &name, command).map_err(ApiError::internal)?
         };
-        let definition = runtime
-            .declared_command(&name, &command)
-            .map_err(|err| ApiError::internal(err.to_string()))?;
         let guided_args = match &resolved {
             Some(action) => validate_action_fields(&action.action, &body.fields)
                 .map_err(ApiError::bad_request)?,
@@ -2594,7 +2648,7 @@ args = ["not-json"]
 name = "status_json"
 description = "Status"
 executable = "powershell"
-args = ["-NoProfile", "-NonInteractive", "-Command", "$j = @{ text = 'healthy' } | ConvertTo-Json -Compress; Write-Output $j"]
+args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", "WwBDAG8AbgBzAG8AbABlAF0AOgA6AFcAcgBpAHQAZQBMAGkAbgBlACgAJwB7ACIAdABlAHgAdAAiADoAIgBoAGUAYQBsAHQAaAB5ACIAfQAnACkA"]
 
 [[commands]]
 name = "run"
@@ -2675,13 +2729,19 @@ kind = "enum"
 options = ["fast", "safe"]
 default = "safe"
 
+[[settings]]
+key = "values"
+label = "Values"
+kind = "string"
+default = "safe"
+
 [[ui_panels]]
 id = "actions"
 title = "Actions"
 slot = "inspector"
 kind = "action_bar"
 actions = [
-  { id = "run", label = "Run", command = "run", args = [], fields = [
+  { id = "run", label = "Run", command = "/run", args = [], fields = [
     { key = "target", label = "Target", kind = "string", required = true, min_length = 1, max_length = 32 },
     { key = "mode", label = "Mode", kind = "enum", options = ["fast", "safe"], default = "safe" },
     { key = "count", label = "Count", kind = "number", default = 2, min = 0, max = 5 }
@@ -2945,7 +3005,7 @@ actions = [
         }
 
         let (status, executed) = send_json(
-            app,
+            app.clone(),
             "POST",
             "/api/v1/plugins/demo/execute",
             Some(json!({
@@ -2965,6 +3025,119 @@ actions = [
         assert_eq!(executed["guided_action"]["id"], json!("run"));
         assert_eq!(executed["guided_action"]["panel"], json!("actions"));
         assert_eq!(executed["guided_action"]["vertical"], json!("demo"));
+
+        // The action's declared command is `/run`; callers may omit the
+        // command or pass a differently cased/unprefixed reference.
+        for body in [
+            json!({"action": "run", "fields": {"target": "abc"}, "cwd": cwd}),
+            json!({"command": "RUN", "action": "run", "fields": {"target": "abc"}, "cwd": cwd}),
+        ] {
+            let (status, executed) = send_json(
+                app.clone(),
+                "POST",
+                "/api/v1/plugins/demo/execute",
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "body: {executed}");
+            let output = executed["output"].as_str().unwrap_or_default();
+            assert!(output.contains("--target=abc"), "output: {output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pack_settings_values_key_accepts_direct_and_wrapped_submissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = pack_app(tmp.path(), &pack_manifest());
+
+        let (status, direct) = send_json(
+            app.clone(),
+            "PUT",
+            "/api/v1/verticals/demo/settings",
+            Some(json!({"values": "direct"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {direct}");
+        assert_eq!(direct["values"]["values"], json!("direct"));
+
+        let (status, wrapped) = send_json(
+            app.clone(),
+            "PUT",
+            "/api/v1/verticals/demo/settings",
+            Some(json!({"values": {"values": "wrapped"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {wrapped}");
+        assert_eq!(wrapped["values"]["values"], json!("wrapped"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_patches_merge_under_the_settings_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = pack_app(tmp.path(), &pack_manifest());
+        let updates = [
+            ("endpoint", json!("https://concurrent.test")),
+            ("retries", json!(5)),
+            ("enabled", json!(true)),
+            ("mode", json!("fast")),
+            ("values", json!("lock-safe")),
+        ];
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(updates.len()));
+        let mut tasks = Vec::new();
+        for (key, value) in updates {
+            let app = app.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                send_json(
+                    app,
+                    "PATCH",
+                    "/api/v1/verticals/demo/settings",
+                    Some(json!({ key: value })),
+                )
+                .await
+            }));
+        }
+        for task in tasks {
+            let (status, body) = task.await.expect("patch task");
+            assert_eq!(status, StatusCode::OK, "body: {body}");
+        }
+        let (status, final_settings) =
+            send_json(app.clone(), "GET", "/api/v1/verticals/demo/settings", None).await;
+        assert_eq!(status, StatusCode::OK, "body: {final_settings}");
+        assert_eq!(
+            final_settings["values"]["endpoint"],
+            json!("https://concurrent.test")
+        );
+        assert_eq!(final_settings["values"]["retries"], json!(5));
+        assert_eq!(final_settings["values"]["enabled"], json!(true));
+        assert_eq!(final_settings["values"]["mode"], json!("fast"));
+        assert_eq!(final_settings["values"]["values"], json!("lock-safe"));
+    }
+
+    #[test]
+    fn workspace_validation_rejects_config_and_data_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_root = tmp.path().join("config");
+        let data_root = tmp.path().join("data");
+        let workspace = tmp.path().join("workspace");
+        let config_child = config_root.join("nested");
+        let data_child = data_root.join("nested");
+        for dir in [&config_child, &data_child, &workspace] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        assert!(
+            validate_command_workspace_against(config_child.clone(), &config_root, &data_root)
+                .is_err()
+        );
+        assert!(
+            validate_command_workspace_against(data_child.clone(), &config_root, &data_root)
+                .is_err()
+        );
+        assert_eq!(
+            validate_command_workspace_against(workspace.clone(), &config_root, &data_root).ok(),
+            Some(dunce::canonicalize(workspace).expect("canonical workspace"))
+        );
     }
 
     #[cfg(unix)]

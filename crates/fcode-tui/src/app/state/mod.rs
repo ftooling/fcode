@@ -543,6 +543,16 @@ impl AppState {
         self.pack_settings_error = None;
     }
 
+    /// Drop vertical ownership and extension state when the selected session
+    /// changes so stale pack commands/settings can never target another session.
+    pub fn clear_active_vertical(&mut self) {
+        self.active_vertical = None;
+        self.active_vertical_id = None;
+        self.active_vertical_accent = None;
+        self.active_mode = None;
+        self.clear_vertical_extensions();
+    }
+
     /// Commands matching the current slash prefix.
     #[must_use]
     pub fn slash_matches(&self) -> Vec<Command> {

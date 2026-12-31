@@ -765,6 +765,8 @@ pub struct PollSnapshot {
     pub permission: Option<String>,
     /// Live connected MCP servers and tools for the selected session.
     pub session_mcp: Option<Value>,
+    /// Active vertical ownership and mode for the selected session.
+    pub session_vertical: Option<Value>,
 }
 
 /// Messages from background tasks to the UI.
@@ -943,6 +945,9 @@ pub async fn poll_loop(
             }
             if let Ok(view) = client.session_mcp(&session).await {
                 snapshot.session_mcp = Some(view);
+            }
+            if let Ok(view) = client.session_vertical(&session).await {
+                snapshot.session_vertical = Some(view);
             }
             while let Ok(page) = client.events(&session, last_seq, 200).await {
                 let events = page["events"].as_array().cloned().unwrap_or_default();
@@ -1670,6 +1675,9 @@ mod v105_tests {
         let stream_queries: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let queries = std::sync::Arc::clone(&stream_queries);
+        let vertical_queries: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let vertical_requests = std::sync::Arc::clone(&vertical_queries);
         let _server = std::thread::spawn(move || {
             use std::io::{Read, Write};
             for connection in listener.incoming().take(200) {
@@ -1703,6 +1711,13 @@ mod v105_tests {
                     } else {
                         r#"{"events":[]}"#.to_string()
                     }
+                } else if path.ends_with("/vertical") {
+                    vertical_requests
+                        .lock()
+                        .expect("vertical queries")
+                        .push(path.clone());
+                    r#"{"vertical":{"id":"pack-a","display_name":"Pack A"},"mode":null}"#
+                        .to_string()
                 } else {
                     "{}".to_string()
                 };
@@ -1740,5 +1755,12 @@ mod v105_tests {
                 "the stream must start at the durable journal tail, never a sentinel"
             );
         }
+        let verticals = vertical_queries.lock().expect("vertical queries").clone();
+        assert!(
+            verticals
+                .iter()
+                .any(|path| path == "/api/v1/sessions/s1/vertical"),
+            "the poller must load the selected session's vertical: {verticals:?}"
+        );
     }
 }

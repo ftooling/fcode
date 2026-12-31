@@ -664,7 +664,13 @@ async function submitVerticalForm(form: HTMLFormElement): Promise<boolean> {
   return false;
 }
 
-function bindVerticalContainer(node: HTMLElement | null): void {
+function verticalActionButton(target: HTMLElement | null): HTMLElement | null {
+  const button = target?.closest<HTMLElement>("button[data-vertical-command]");
+  if (!button || button.closest("[data-vertical-action-form]")) return null;
+  return button;
+}
+
+export function bindVerticalContainer(node: HTMLElement | null): void {
   if (!node) return;
   node.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
@@ -673,7 +679,7 @@ function bindVerticalContainer(node: HTMLElement | null): void {
       void Promise.all([loadVerticalPanels(), loadVerticalStatusPills()]);
       return;
     }
-    const actionEl = target.closest<HTMLElement>("[data-vertical-command]");
+    const actionEl = verticalActionButton(target);
     if (actionEl) {
       const command = actionEl.dataset.verticalCommand ?? "";
       let args: string[] = [];
@@ -748,7 +754,7 @@ function bindInspectorChrome(): void {
       void Promise.all([loadVerticalPanels(), loadVerticalStatusPills()]);
       return;
     }
-    const actionEl = target.closest<HTMLElement>("[data-vertical-command]");
+    const actionEl = verticalActionButton(target);
     if (actionEl) {
       const command = actionEl.dataset.verticalCommand ?? "";
       let args: string[] = [];

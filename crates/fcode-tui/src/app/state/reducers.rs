@@ -595,6 +595,7 @@ impl AppState {
         self.messages.clear();
         self.diff.clear();
         self.session_mcp = None;
+        self.clear_active_vertical();
         self.last_seq = 0;
         self.pending = false;
         self.local_pending = false;
@@ -613,6 +614,7 @@ impl AppState {
         self.messages.clear();
         self.diff.clear();
         self.session_mcp = None;
+        self.clear_active_vertical();
         self.diff_open = true;
         self.approval = None;
         self.approval_inspect = false;
@@ -1398,5 +1400,68 @@ mod tests {
             1,
             "the durable error is still deduped against the shown note"
         );
+    }
+
+    #[test]
+    fn session_changes_clear_active_vertical_ownership_and_extensions() {
+        let mut state = AppState {
+            session: Some("a".to_string()),
+            active_vertical: Some("Pack A".to_string()),
+            active_vertical_id: Some("pack-a".to_string()),
+            active_vertical_accent: Some("#E5484D".to_string()),
+            active_mode: Some("focus".to_string()),
+            status_pills: vec![StatusPill {
+                id: "health".to_string(),
+                label: "Health".to_string(),
+                text: "ok".to_string(),
+                tone: "ok".to_string(),
+                ok: true,
+            }],
+            status_pills_error: Some("stale error".to_string()),
+            pack_settings: vec![PackSetting {
+                key: "endpoint".to_string(),
+                label: "Endpoint".to_string(),
+                kind: "string".to_string(),
+                value: "https://a.test".to_string(),
+                persisted: true,
+            }],
+            pack_settings_error: Some("stale settings error".to_string()),
+            ..AppState::default()
+        };
+        state.switch_session("b".to_string());
+        assert_eq!(state.active_vertical, None);
+        assert_eq!(state.active_vertical_id, None);
+        assert_eq!(state.active_vertical_accent, None);
+        assert_eq!(state.active_mode, None);
+        assert!(state.status_pills.is_empty());
+        assert_eq!(state.status_pills_error, None);
+        assert!(state.pack_settings.is_empty());
+        assert_eq!(state.pack_settings_error, None);
+
+        state.active_vertical = Some("Pack B".to_string());
+        state.active_vertical_id = Some("pack-b".to_string());
+        state.active_vertical_accent = Some("#30A46C".to_string());
+        state.active_mode = Some("review".to_string());
+        state.status_pills = vec![StatusPill {
+            id: "health".to_string(),
+            label: "Health".to_string(),
+            text: "ok".to_string(),
+            tone: "ok".to_string(),
+            ok: true,
+        }];
+        state.pack_settings = vec![PackSetting {
+            key: "retries".to_string(),
+            label: "Retries".to_string(),
+            kind: "number".to_string(),
+            value: "3".to_string(),
+            persisted: true,
+        }];
+        state.start_draft();
+        assert_eq!(state.active_vertical, None);
+        assert_eq!(state.active_vertical_id, None);
+        assert_eq!(state.active_vertical_accent, None);
+        assert_eq!(state.active_mode, None);
+        assert!(state.status_pills.is_empty());
+        assert!(state.pack_settings.is_empty());
     }
 }

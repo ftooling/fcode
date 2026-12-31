@@ -217,7 +217,6 @@ to connect one, then run `fcode doctor` if checks still fail (or pass `--model <
         let client = client.clone();
         let tx = tx.clone();
         let active_session = Arc::clone(&active_session);
-        let startup_cwd = state.workspace.clone();
         runtime.spawn(async move {
             if let Ok(value) = client.verticals().await {
                 let _ = tx.send(UiEvent::Verticals(value));
@@ -226,11 +225,7 @@ to connect one, then run `fcode doctor` if checks still fail (or pass `--model <
             if let Some(session) = selected
                 && let Ok(value) = client.session_vertical(&session).await
             {
-                let vertical = value["vertical"]["id"].as_str().map(str::to_string);
                 let _ = tx.send(UiEvent::SessionVertical(value));
-                if let Some(vertical_id) = vertical {
-                    refresh_vertical_pack(&client, &tx, &vertical_id, &startup_cwd).await;
-                }
             }
         });
     }
@@ -365,7 +360,18 @@ fn event_loop(
                 continue;
             }
             let turn_completed = matches!(&event, UiEvent::PromptDone { ok: true, .. });
+            let previous_vertical = state.active_vertical_id.clone();
             apply_ui_event(state, event, active_session);
+            if state.active_vertical_id != previous_vertical
+                && let Some(vertical_id) = state.active_vertical_id.clone()
+            {
+                let client = client.clone();
+                let tx = tx.clone();
+                let cwd = state.workspace.clone();
+                runtime.spawn(async move {
+                    refresh_vertical_pack(&client, &tx, &vertical_id, &cwd).await;
+                });
+            }
             // Drain follow-ups only after a turn completes normally. A user
             // cancellation (Esc) leaves queued prompts intact, matching Zed's
             // queue semantics; `/steer` submits explicitly.
@@ -392,6 +398,28 @@ fn event_loop(
                 _ => {}
             }
         }
+    }
+}
+
+fn apply_session_vertical(state: &mut AppState, value: &Value) {
+    let pack = &value["vertical"];
+    let mode = &value["mode"];
+    let next_id = pack["id"].as_str().map(str::to_string);
+    if next_id != state.active_vertical_id {
+        state.clear_vertical_extensions();
+    }
+    state.active_vertical = pack["display_name"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| next_id.clone());
+    state.active_vertical_id = next_id;
+    state.active_vertical_accent = pack["accent_hex"].as_str().map(str::to_string);
+    state.active_mode = mode["id"].as_str().map(str::to_string);
+    if state.active_vertical_id.is_none() {
+        state.clear_vertical_extensions();
+    }
+    if let Some(permission) = value["permission_mode"].as_str() {
+        state.permission_mode = permission.to_string();
     }
 }
 
@@ -441,6 +469,9 @@ pub(super) fn apply_ui_event(
             }
             if let Some(swarm) = &snapshot.swarm {
                 state.apply_swarm(swarm);
+            }
+            if let Some(view) = &snapshot.session_vertical {
+                apply_session_vertical(state, view);
             }
         }
         UiEvent::PromptDone {
@@ -564,27 +595,7 @@ pub(super) fn apply_ui_event(
                 .cloned()
                 .unwrap_or_default();
         }
-        UiEvent::SessionVertical(value) => {
-            let pack = &value["vertical"];
-            let mode = &value["mode"];
-            let next_id = pack["id"].as_str().map(str::to_string);
-            if next_id != state.active_vertical_id {
-                state.clear_vertical_extensions();
-            }
-            state.active_vertical = pack["display_name"]
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| next_id.clone());
-            state.active_vertical_id = next_id;
-            state.active_vertical_accent = pack["accent_hex"].as_str().map(str::to_string);
-            state.active_mode = mode["id"].as_str().map(str::to_string);
-            if state.active_vertical_id.is_none() {
-                state.clear_vertical_extensions();
-            }
-            if let Some(permission) = value["permission_mode"].as_str() {
-                state.permission_mode = permission.to_string();
-            }
-        }
+        UiEvent::SessionVertical(value) => apply_session_vertical(state, &value),
         UiEvent::StatusPills(value) => state.apply_status_pills_payload(&value),
         UiEvent::PackSettings(value) => state.apply_pack_settings_payload(&value),
         UiEvent::Skills(rows) => {
@@ -893,6 +904,39 @@ mod tests {
             Some(1),
             "transient poll failure must not clear the live MCP view"
         );
+    }
+
+    #[test]
+    fn snapshot_applies_the_selected_sessions_vertical_ownership() {
+        let mut state = AppState {
+            session: Some("session-b".into()),
+            selection_generation: 4,
+            ..Default::default()
+        };
+        let snapshot = client::PollSnapshot {
+            session_id: Some("session-b".into()),
+            generation: 4,
+            session_vertical: Some(serde_json::json!({
+                "vertical": {
+                    "id": "pack-b",
+                    "display_name": "Pack B",
+                    "accent_hex": "#30A46C"
+                },
+                "mode": {"id": "review"},
+                "permission_mode": "plan"
+            })),
+            ..Default::default()
+        };
+        apply_ui_event(
+            &mut state,
+            UiEvent::Snapshot(Box::new(snapshot)),
+            &Arc::new(Mutex::new(Some("session-b".into()))),
+        );
+        assert_eq!(state.active_vertical_id.as_deref(), Some("pack-b"));
+        assert_eq!(state.active_vertical.as_deref(), Some("Pack B"));
+        assert_eq!(state.active_vertical_accent.as_deref(), Some("#30A46C"));
+        assert_eq!(state.active_mode.as_deref(), Some("review"));
+        assert_eq!(state.permission_mode, "plan");
     }
 
     #[test]

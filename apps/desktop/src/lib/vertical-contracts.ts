@@ -16,6 +16,7 @@ export const MAX_PACK_SETTINGS_PAYLOAD_BYTES = 64 * 1024;
 export const MAX_PACK_SETTINGS = 32;
 export const MAX_GUIDED_ACTION_FIELDS = 16;
 export const MAX_FIELD_OPTIONS = 32;
+export const MAX_PANEL_STRING_BYTES = 8192;
 
 export const VERTICAL_TONES = ["neutral", "accent", "ok", "warn", "danger"] as const;
 export const VERTICAL_FIELD_KINDS = ["bool", "string", "enum", "number"] as const;
@@ -131,11 +132,31 @@ function allowedKind(value: unknown, field: string): VerticalFieldKind {
   return value as VerticalFieldKind;
 }
 
-function boundedScalar(value: unknown, field: string): VerticalScalar | undefined {
+function boundedScalar(
+  value: unknown,
+  field: string,
+  constraints: { kind: VerticalFieldKind; minLength?: number; maxLength?: number },
+): VerticalScalar | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value === "string") {
-    if (utf8Bytes(value) > 128 || hasControlChar(value)) {
+    if (hasControlChar(value)) {
       throw new Error(`${field} is invalid or exceeds bounds`);
+    }
+    const bytes = utf8Bytes(value);
+    if (bytes > MAX_PANEL_STRING_BYTES) {
+      throw new Error(`${field} exceeds ${MAX_PANEL_STRING_BYTES} bytes`);
+    }
+    if (constraints.kind === "string") {
+      const length = [...value].length;
+      if (constraints.minLength !== undefined && length < constraints.minLength) {
+        throw new Error(`${field} must be at least ${constraints.minLength} characters`);
+      }
+      if (
+        constraints.maxLength !== undefined &&
+        (length > constraints.maxLength || bytes > constraints.maxLength)
+      ) {
+        throw new Error(`${field} must be at most ${constraints.maxLength} characters`);
+      }
     }
     return value;
   }
@@ -235,15 +256,27 @@ export function parsePackSettingsPayload(value: unknown): VerticalPackSetting[] 
     const description = entry.description === undefined || entry.description === null
       ? ""
       : boundedText(entry.description, `${field}.description`, 240, true);
+    const options = parseOptions(entry.options, `${field}.options`);
+    const min = optionalFiniteNumber(entry.min, `${field}.min`);
+    const max = optionalFiniteNumber(entry.max, `${field}.max`);
+    const minLength = optionalNonNegativeInt(entry.min_length ?? entry.minLength, `${field}.min_length`);
+    const maxLength = optionalNonNegativeInt(entry.max_length ?? entry.maxLength, `${field}.max_length`);
     const rawValue = entry.value === undefined || entry.value === null
       ? null
-      : boundedScalar(entry.value, `${field}.value`);
+      : boundedScalar(entry.value, `${field}.value`, { kind, minLength, maxLength });
     const scalar = rawValue === undefined ? null : rawValue;
     verifyScalarMatchesKind(kind, scalar, `${field}.value`);
     if (kind === "enum" && scalar !== null && typeof scalar === "string") {
-      const options = parseOptions(entry.options, `${field}.options`);
       if (options.length > 0 && !options.includes(scalar)) {
         throw new Error(`${field}.value is not a declared option`);
+      }
+    }
+    if (kind === "number" && typeof scalar === "number") {
+      if (min !== undefined && scalar < min) {
+        throw new Error(`${field}.value must be at least ${min}`);
+      }
+      if (max !== undefined && scalar > max) {
+        throw new Error(`${field}.value must be at most ${max}`);
       }
     }
     const persisted = entry.persisted === true;
@@ -254,12 +287,8 @@ export function parsePackSettingsPayload(value: unknown): VerticalPackSetting[] 
       description,
       value: scalar,
       persisted,
-      options: parseOptions(entry.options, `${field}.options`),
+      options,
     };
-    const min = optionalFiniteNumber(entry.min, `${field}.min`);
-    const max = optionalFiniteNumber(entry.max, `${field}.max`);
-    const minLength = optionalNonNegativeInt(entry.min_length ?? entry.minLength, `${field}.min_length`);
-    const maxLength = optionalNonNegativeInt(entry.max_length ?? entry.maxLength, `${field}.max_length`);
     if (min !== undefined) setting.min = min;
     if (max !== undefined) setting.max = max;
     if (minLength !== undefined) setting.minLength = minLength;
@@ -288,13 +317,32 @@ export function parseGuidedActionFields(value: unknown): VerticalActionField[] {
       ? ""
       : boundedText(entry.description, `${field}.description`, 240, true);
     const required = entry.required === true;
-    const defaultValue = boundedScalar(entry.default ?? entry.defaultValue, `${field}.default`);
-    if (defaultValue !== undefined) {
-      verifyScalarMatchesKind(kind, defaultValue, `${field}.default`);
-    }
     const options = parseOptions(entry.options, `${field}.options`);
     if (kind === "enum" && options.length === 0) {
       throw new Error(`${field}.options must not be empty for enum fields`);
+    }
+    const min = optionalFiniteNumber(entry.min, `${field}.min`);
+    const max = optionalFiniteNumber(entry.max, `${field}.max`);
+    const minLength = optionalNonNegativeInt(entry.min_length ?? entry.minLength, `${field}.min_length`);
+    const maxLength = optionalNonNegativeInt(entry.max_length ?? entry.maxLength, `${field}.max_length`);
+    const defaultValue = boundedScalar(entry.default ?? entry.defaultValue, `${field}.default`, {
+      kind,
+      minLength,
+      maxLength,
+    });
+    if (defaultValue !== undefined) {
+      verifyScalarMatchesKind(kind, defaultValue, `${field}.default`);
+      if (kind === "enum" && typeof defaultValue === "string" && !options.includes(defaultValue)) {
+        throw new Error(`${field}.default is not a declared option`);
+      }
+      if (kind === "number" && typeof defaultValue === "number") {
+        if (min !== undefined && defaultValue < min) {
+          throw new Error(`${field}.default must be at least ${min}`);
+        }
+        if (max !== undefined && defaultValue > max) {
+          throw new Error(`${field}.default must be at most ${max}`);
+        }
+      }
     }
     const parsed: VerticalActionField = {
       key,
@@ -305,10 +353,6 @@ export function parseGuidedActionFields(value: unknown): VerticalActionField[] {
       options,
     };
     if (defaultValue !== undefined) parsed.defaultValue = defaultValue;
-    const min = optionalFiniteNumber(entry.min, `${field}.min`);
-    const max = optionalFiniteNumber(entry.max, `${field}.max`);
-    const minLength = optionalNonNegativeInt(entry.min_length ?? entry.minLength, `${field}.min_length`);
-    const maxLength = optionalNonNegativeInt(entry.max_length ?? entry.maxLength, `${field}.max_length`);
     if (min !== undefined) parsed.min = min;
     if (max !== undefined) parsed.max = max;
     if (minLength !== undefined) parsed.minLength = minLength;

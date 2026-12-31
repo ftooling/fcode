@@ -456,7 +456,6 @@ pub(super) fn dispatch_slash(
                         };
                         let client = client.clone();
                         let tx = tx.clone();
-                        let cwd = state.workspace.clone();
                         runtime.spawn(async move {
                             match client.set_session_vertical(&session, body).await {
                                 Ok(value) => {
@@ -464,18 +463,7 @@ pub(super) fn dispatch_slash(
                                         .as_str()
                                         .unwrap_or("cleared")
                                         .to_string();
-                                    let vertical_id =
-                                        value["vertical"]["id"].as_str().map(str::to_string);
                                     let _ = tx.send(UiEvent::SessionVertical(value));
-                                    if let Some(vertical_id) = vertical_id {
-                                        super::refresh_vertical_pack(
-                                            &client,
-                                            &tx,
-                                            &vertical_id,
-                                            &cwd,
-                                        )
-                                        .await;
-                                    }
                                     let _ = tx.send(UiEvent::ActionDone {
                                         message: format!("vertical · {label}"),
                                         session: None,
@@ -2917,6 +2905,65 @@ pub(super) mod tests {
         assert_eq!(state.status, format!("attached · {OTHER_SESSION}"));
         assert_eq!(
             requests,
+            [format!("GET /api/v1/sessions/{OTHER_SESSION} HTTP/1.1")]
+        );
+    }
+
+    #[test]
+    fn attach_clears_previous_vertical_before_setting_or_action() {
+        let (runtime, _, tx, active) = fixture();
+        let (client, requests) = attach_daemon();
+        *active.lock().expect("active session") = Some(CURRENT_SESSION.to_string());
+        let mut state = AppState {
+            session: Some(CURRENT_SESSION.to_string()),
+            active_vertical: Some("Pack A".to_string()),
+            active_vertical_id: Some("pack-a".to_string()),
+            active_vertical_accent: Some("#E5484D".to_string()),
+            active_mode: Some("focus".to_string()),
+            ..AppState::default()
+        };
+        dispatch_slash(
+            &format!("/attach {OTHER_SESSION}"),
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("attach");
+        assert_eq!(state.active_vertical_id, None);
+        assert_eq!(state.active_vertical, None);
+        assert_eq!(state.active_mode, None);
+        dispatch_slash(
+            "/setting endpoint=https://new.test",
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("setting");
+        assert!(
+            state.status.contains("no active vertical"),
+            "{}",
+            state.status
+        );
+        dispatch_slash(
+            "/action run target=abc",
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("action");
+        assert!(
+            state.status.contains("no active vertical"),
+            "{}",
+            state.status
+        );
+        assert_eq!(
+            *requests.lock().expect("request log"),
             [format!("GET /api/v1/sessions/{OTHER_SESSION} HTTP/1.1")]
         );
     }

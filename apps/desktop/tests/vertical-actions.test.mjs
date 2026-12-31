@@ -515,3 +515,140 @@ test("every referenced vertical i18n key exists in en, tr, and fa with matching 
     assert.deepEqual(placeholders(fa[key]), placeholders(en[key]), `fa placeholder mismatch for ${key}`);
   }
 });
+
+test("guided form clicks never dispatch the raw command action", () => {
+  const calls = [];
+  const events = loadTsModule("src/components/shell-events.ts", {
+    "../state/actions": {
+      runVerticalPanelAction: (command, args) => {
+        calls.push({ command, args });
+      },
+    },
+  });
+  const listeners = {};
+  const container = {
+    addEventListener: (type, listener) => {
+      listeners[type] = listener;
+    },
+  };
+  events.bindVerticalContainer(container);
+  const guidedForm = {
+    dataset: { verticalCommand: "run", verticalActionForm: "1" },
+    closest(selector) {
+      return selector === "[data-vertical-action-form]" ? this : null;
+    },
+  };
+  const guidedInput = {
+    closest(selector) {
+      if (selector === "button[data-vertical-command]") return null;
+      if (selector === "[data-vertical-action-form]") return guidedForm;
+      return null;
+    },
+  };
+  listeners.click({ target: guidedInput });
+  assert.deepEqual(calls, [], "clicking a guided input must not run the form command");
+
+  const guidedSubmit = {
+    closest(selector) {
+      if (selector === "button[data-vertical-command]") return guidedForm;
+      if (selector === "[data-vertical-action-form]") return guidedForm;
+      return null;
+    },
+  };
+  listeners.click({ target: guidedSubmit });
+  assert.deepEqual(calls, [], "clicks inside a guided form must be ignored");
+
+  const actionButton = {
+    dataset: { verticalCommand: "run", verticalArgs: '["--fast"]' },
+    closest(selector) {
+      return selector === "button[data-vertical-command]" ? this : null;
+    },
+  };
+  listeners.click({ target: actionButton });
+  assert.deepEqual(calls, [{ command: "run", args: ["--fast"] }]);
+});
+
+test("string settings and guided defaults honor declared limits up to the daemon ceiling", () => {
+  const longText = "a".repeat(200);
+  const settings = contracts.parsePackSettingsPayload({
+    settings: [
+      {
+        key: "endpoint",
+        label: "Endpoint",
+        kind: "string",
+        value: longText,
+        options: [],
+        min_length: 3,
+        max_length: 256,
+      },
+    ],
+  });
+  assert.equal(settings[0].value, longText);
+  assert.throws(
+    () =>
+      contracts.parsePackSettingsPayload({
+        settings: [
+          { key: "short", label: "Short", kind: "string", value: longText, options: [], max_length: 64 },
+        ],
+      }),
+    /at most 64 characters/,
+  );
+  assert.throws(
+    () =>
+      contracts.parsePackSettingsPayload({
+        settings: [
+          { key: "huge", label: "Huge", kind: "string", value: "a".repeat(8193), options: [] },
+        ],
+      }),
+    /exceeds 8192 bytes/,
+  );
+  const fields = contracts.parseGuidedActionFields([
+    { key: "target", label: "Target", kind: "string", default: longText, min_length: 2, max_length: 256 },
+  ]);
+  assert.equal(fields[0].defaultValue, longText);
+  assert.throws(
+    () =>
+      contracts.parseGuidedActionFields([
+        { key: "target", label: "Target", kind: "string", default: longText, max_length: 64 },
+      ]),
+    /at most 64 characters/,
+  );
+  assert.throws(
+    () =>
+      contracts.parseGuidedActionFields([
+        { key: "mode", label: "Mode", kind: "enum", options: ["fast", "safe"], default: "slow" },
+      ]),
+    /not a declared option/,
+  );
+});
+
+test("apiPut uses the native PUT bridge under Tauri", async () => {
+  const calls = { put: [], post: [] };
+  const previousWindow = globalThis.window;
+  globalThis.window = { __TAURI_INTERNALS__: {} };
+  try {
+    const client = loadTsModule("src/api/client.ts", {
+      "@tauri-apps/api/core": { Channel: class {} },
+      "../bindings": {
+        commands: {
+          daemonPut: async (path, body) => {
+            calls.put.push({ path, body });
+            return { status: "ok", data: JSON.stringify({ saved: true }) };
+          },
+          daemonPost: async (path, body) => {
+            calls.post.push({ path, body });
+            return { status: "error", error: "wrong method" };
+          },
+        },
+      },
+    });
+    const result = await client.apiPut("/api/v1/verticals/fmath/settings", { values: { retries: 3 } });
+    assert.deepEqual(result, { saved: true });
+    assert.deepEqual(calls.put, [
+      { path: "/api/v1/verticals/fmath/settings", body: '{"values":{"retries":3}}' },
+    ]);
+    assert.deepEqual(calls.post, []);
+  } finally {
+    globalThis.window = previousWindow;
+  }
+});
