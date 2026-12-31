@@ -11,6 +11,7 @@ use url::{Host, Url};
 
 const CATALOG_SYNC_URL: &str = "https://models.dev/api.json";
 const CATALOG_SYNC_TIMEOUT_SECS: u64 = 60;
+const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 const FORBIDDEN_CATALOG_TOKENS: [&str; 3] = ["1017", "arcehub", "xingchi"];
 const GATEWAY_PROVIDER_IDS: [&str; 4] =
     ["cloudflare-ai-gateway", "helicone", "huggingface", "vercel"];
@@ -340,6 +341,28 @@ fn catalog_contains_forbidden(text: &str) -> bool {
     FORBIDDEN_CATALOG_TOKENS
         .iter()
         .any(|token| lower.contains(token))
+}
+
+fn catalog_has_forbidden_fields(catalog: &FullCatalog) -> bool {
+    catalog.providers.iter().any(|provider| {
+        [
+            &provider.id,
+            &provider.name,
+            &provider.wire,
+            &provider.base_url,
+            &provider.api_key_env,
+            &provider.doc,
+        ]
+        .iter()
+        .any(|value| catalog_contains_forbidden(value))
+            || provider
+                .auth_modes
+                .iter()
+                .any(|mode| catalog_contains_forbidden(mode))
+            || provider.models.iter().any(|model| {
+                catalog_contains_forbidden(&model.id) || catalog_contains_forbidden(&model.name)
+            })
+    })
 }
 
 fn provider_spec(id: &str) -> Option<&'static CatalogProviderSpec> {
@@ -764,13 +787,13 @@ fn normalize_catalog_json(raw: &str) -> Result<(String, usize, usize), String> {
     } else {
         normalize_raw_catalog(&value)?
     };
-    let serialized =
-        serde_json::to_string(&catalog).map_err(|error| format!("serialize catalog: {error}"))?;
-    if catalog_contains_forbidden(&serialized) {
+    if catalog_has_forbidden_fields(&catalog) {
         return Err(
             "catalog contains a forbidden private relay or deprecated snapshot".to_string(),
         );
     }
+    let serialized =
+        serde_json::to_string(&catalog).map_err(|error| format!("serialize catalog: {error}"))?;
     let model_count = catalog
         .providers
         .iter()
@@ -854,6 +877,30 @@ struct SyncOutcome {
     model_count: usize,
 }
 
+async fn read_bounded_catalog_body(mut response: reqwest::Response) -> Result<String, String> {
+    if let Some(length) = response.content_length()
+        && length > MAX_CATALOG_BYTES as u64
+    {
+        return Err(format!(
+            "catalog response is {length} bytes, exceeding the {MAX_CATALOG_BYTES} byte limit"
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("read catalog response: {error}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_CATALOG_BYTES {
+            return Err(format!(
+                "catalog response exceeds the {MAX_CATALOG_BYTES} byte limit"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|error| format!("read catalog response: {error}"))
+}
+
 async fn run_provider_sync_at(
     args: &[String],
     catalog_path: Option<&Path>,
@@ -894,10 +941,7 @@ async fn run_provider_sync_at(
             status.as_u16()
         ));
     }
-    let body = response
-        .text()
-        .await
-        .map_err(|error| format!("read catalog response: {error}"))?;
+    let body = read_bounded_catalog_body(response).await?;
     let (serialized, provider_count, model_count) = normalize_catalog_json(&body)?;
     let saved = match catalog_path {
         Some(path) => fcode_provider::save_runtime_catalog_raw_to(path, &serialized)?,
@@ -1724,6 +1768,68 @@ mod tests {
         (format!("http://{addr}/api.json"), handle)
     }
 
+    fn spawn_mock_catalog_declared_length_server(
+        declared_length: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().take(1) {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let mut buffer = [0_u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buffer);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared_length}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+                let _ = std::io::Write::flush(&mut stream);
+            }
+        });
+        (format!("http://{addr}/api.json"), handle)
+    }
+
+    fn spawn_mock_catalog_chunked_server(
+        total_bytes: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().take(1) {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let mut buffer = [0_u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buffer);
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if std::io::Write::write_all(&mut stream, headers.as_bytes()).is_err() {
+                    continue;
+                }
+                let chunk = vec![b'x'; 64 * 1024];
+                let mut sent = 0usize;
+                let mut failed = false;
+                while sent < total_bytes {
+                    let len = (total_bytes - sent).min(chunk.len());
+                    let size_line = format!("{len:x}\r\n");
+                    if std::io::Write::write_all(&mut stream, size_line.as_bytes()).is_err()
+                        || std::io::Write::write_all(&mut stream, &chunk[..len]).is_err()
+                        || std::io::Write::write_all(&mut stream, b"\r\n").is_err()
+                    {
+                        failed = true;
+                        break;
+                    }
+                    let _ = std::io::Write::flush(&mut stream);
+                    sent += len;
+                }
+                if !failed {
+                    let _ = std::io::Write::write_all(&mut stream, b"0\r\n\r\n");
+                }
+            }
+        });
+        (format!("http://{addr}/api.json"), handle)
+    }
+
     #[test]
     fn raw_catalog_normalizer_maps_upstream_provider_aliases() {
         let alias_only = json!({
@@ -2045,6 +2151,125 @@ mod tests {
             "unexpected error: {error}"
         );
         assert!(!path.exists(), "invalid payload must not create a cache");
+    }
+
+    #[tokio::test]
+    async fn cli_providers_sync_rejects_oversized_catalog_and_preserves_cache() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("catalog_data.json");
+        let args_for = |url: String| vec!["--url".to_string(), url];
+
+        std::fs::write(&path, "existing catalog sentinel").expect("seed cache");
+        let (url, handle) =
+            spawn_mock_catalog_declared_length_server(MAX_CATALOG_BYTES.saturating_add(1));
+        let error = run_provider_sync_at(&args_for(url), Some(&path))
+            .await
+            .expect_err("declared oversized catalog must be rejected");
+        handle.join().expect("server thread");
+        assert!(error.contains("byte limit"), "unexpected error: {error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read cache"),
+            "existing catalog sentinel"
+        );
+
+        let (url, handle) = spawn_mock_catalog_chunked_server(MAX_CATALOG_BYTES.saturating_add(1));
+        let error = run_provider_sync_at(&args_for(url), Some(&path))
+            .await
+            .expect_err("chunked oversized catalog must be rejected");
+        handle.join().expect("server thread");
+        assert!(error.contains("byte limit"), "unexpected error: {error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read cache"),
+            "existing catalog sentinel"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_providers_sync_allows_numeric_tokens_and_still_filters_strings() {
+        let body = r#"{
+            "openai": {
+                "id": "openai",
+                "name": "OpenAI",
+                "api": "https://api.openai.com/v1",
+                "doc": "https://platform.openai.com/docs/models",
+                "env": ["OPENAI_API_KEY"],
+                "models": {
+                    "gpt-test": {
+                        "id": "gpt-test",
+                        "name": "GPT Test",
+                        "limit": {"context": 101750, "output": 10170}
+                    },
+                    "deprecated": {
+                        "id": "bad-1017-model",
+                        "name": "Deprecated Snapshot"
+                    },
+                    "escaped": {
+                        "id": "\u0061rcehub",
+                        "name": "Private Relay"
+                    }
+                }
+            },
+            "bad-1017-provider": {
+                "id": "bad-1017-provider",
+                "name": "Deprecated Provider",
+                "api": "https://deprecated.example/v1",
+                "models": {
+                    "bad-1017-model": {"id": "bad-1017-model", "name": "Bad"}
+                }
+            }
+        }"#;
+        let (url, handle) = spawn_mock_catalog_server("200 OK", body);
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("catalog_data.json");
+        let args = vec!["--url".to_string(), url];
+        let outcome = run_provider_sync_at(&args, Some(&path))
+            .await
+            .expect("numeric limits must not fail sync");
+        handle.join().expect("server thread");
+        assert!(outcome.provider_count > 0);
+        let raw = std::fs::read_to_string(&path).expect("read cache");
+        assert!(raw.contains("\"context\":101750"));
+        assert!(raw.contains("\"output\":10170"));
+        assert!(!raw.contains("bad-1017-model"));
+        assert!(!raw.contains("bad-1017-provider"));
+        assert!(!raw.to_ascii_lowercase().contains("arcehub"));
+        let parsed = fcode_provider::parse_and_validate_catalog(&raw).expect("valid catalog");
+        let openai = parsed
+            .providers
+            .iter()
+            .find(|provider| provider.id == "openai")
+            .expect("openai provider");
+        assert_eq!(openai.models.len(), 1);
+        assert_eq!(openai.models[0].id, "gpt-test");
+        assert_eq!(openai.models[0].context, 101_750);
+        assert_eq!(openai.models[0].output, 10_170);
+
+        let forbidden_full = json!({
+            "version": 1,
+            "provider_count": 1,
+            "providers": [{
+                "id": "openai",
+                "name": "OpenAI",
+                "tier": "popular",
+                "auth_modes": ["api_key"],
+                "wire": "bad-1017",
+                "base_url": "https://api.openai.com/v1",
+                "api_key_env": "OPENAI_API_KEY",
+                "doc": "https://platform.openai.com/docs/models",
+                "local": false,
+                "models": [{
+                    "id": "gpt-test",
+                    "name": "GPT Test",
+                    "context": 101750,
+                    "output": 10170,
+                    "tool_call": true,
+                    "reasoning": false
+                }]
+            }]
+        });
+        let error = normalize_catalog_json(&forbidden_full.to_string())
+            .expect_err("forbidden token in a provider string field must fail");
+        assert!(error.contains("forbidden"), "unexpected error: {error}");
     }
 
     #[tokio::test]

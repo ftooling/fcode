@@ -32,6 +32,9 @@ use crate::state::DaemonState;
 #[derive(Clone)]
 struct ConfigRoot(PathBuf);
 
+#[derive(Clone)]
+struct CatalogSource(Arc<fcode_provider::FullCatalog>);
+
 /// Upper bound on catalog-derived `chat_models` persisted by [`blank_config`].
 const CATALOG_CHAT_MODEL_CAP: usize = 32;
 
@@ -126,7 +129,10 @@ fn reload_pools(state: &DaemonState) {
     }
 }
 
-fn blank_config(id: &str) -> StoredProviderConfig {
+fn blank_config_with_catalog(
+    id: &str,
+    catalog: &fcode_provider::FullCatalog,
+) -> StoredProviderConfig {
     let base_url = match id {
         "vultr" => "https://api.vultrinference.com/v1".to_string(),
         _ => String::new(),
@@ -150,7 +156,7 @@ fn blank_config(id: &str) -> StoredProviderConfig {
         cfg.base_url = preset.base_url.to_string();
         cfg.wire = Some(preset.wire.as_str().to_string());
         cfg.chat_models = preset.models.iter().map(|m| (*m).to_string()).collect();
-    } else if let Some(entry) = fcode_provider::catalog_provider(id) {
+    } else if let Some(entry) = catalog.provider(id) {
         cfg.base_url = entry.base_url.clone();
         cfg.api_key_env = (!entry.api_key_env.is_empty()).then(|| entry.api_key_env.clone());
         if !entry.wire.is_empty() {
@@ -168,6 +174,10 @@ fn blank_config(id: &str) -> StoredProviderConfig {
             .collect();
     }
     cfg
+}
+
+fn blank_config(id: &str) -> StoredProviderConfig {
+    blank_config_with_catalog(id, fcode_provider::full_catalog())
 }
 
 fn sanitized_summaries(state: &DaemonState, id: &str) -> Value {
@@ -1621,12 +1631,18 @@ async fn catalog_patch(
 async fn provider_catalog_search(
     State(state): State<Arc<DaemonState>>,
     config_root: Option<Extension<ConfigRoot>>,
+    catalog_source: Option<Extension<CatalogSource>>,
     Query(query): Query<CatalogSearchQuery>,
 ) -> ApiResult {
     let root = config_root.as_ref().map(|Extension(r)| r);
     let doc = load_providers_from(&resolve_providers_path(root)).map_err(io_err)?;
     let ready = ready_set(&state);
-    let providers: Vec<Value> = fcode_provider::search_catalog(&query.q.unwrap_or_default())
+    let query_text = query.q.unwrap_or_default();
+    let entries: Vec<&fcode_provider::FullCatalogProvider> = match catalog_source.as_ref() {
+        Some(Extension(source)) => source.0.search(&query_text),
+        None => fcode_provider::search_catalog(&query_text),
+    };
+    let providers: Vec<Value> = entries
         .into_iter()
         .map(|entry| {
             json!({
@@ -1816,13 +1832,18 @@ mod tests {
         }
     }
 
-    fn test_app(dir: &FsPath) -> Router {
+    fn test_app_with_catalog(dir: &FsPath, catalog: fcode_provider::FullCatalog) -> Router {
         let engine = SessionEngine::open(dir.join("engine.sqlite3"), Arc::new(DummyBackend))
             .expect("open test engine");
         let state = Arc::new(DaemonState::new(engine));
         router()
             .layer(Extension(ConfigRoot(dir.to_path_buf())))
+            .layer(Extension(CatalogSource(Arc::new(catalog))))
             .with_state(state)
+    }
+
+    fn test_app(dir: &FsPath) -> Router {
+        test_app_with_catalog(dir, fcode_provider::embedded_catalog())
     }
 
     async fn call(
@@ -2010,11 +2031,14 @@ mod tests {
     #[tokio::test]
     async fn provider_catalog_endpoint_searches_and_annotates() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = fcode_provider::embedded_catalog();
         let mut doc = ProvidersDocument::default();
-        doc.providers
-            .insert("openai".to_string(), blank_config("openai"));
+        doc.providers.insert(
+            "openai".to_string(),
+            blank_config_with_catalog("openai", &catalog),
+        );
         save_providers_to(&dir.path().join("providers.toml"), &doc).unwrap();
-        let app = test_app(dir.path());
+        let app = test_app_with_catalog(dir.path(), catalog.clone());
 
         let (status, value) = call(
             app.clone(),
@@ -2040,7 +2064,8 @@ mod tests {
         assert_eq!(openai["ready"], json!(false));
 
         // Model-id substring search finds the owning provider.
-        let model_query = fcode_provider::catalog_provider("openai")
+        let model_query = catalog
+            .provider("openai")
             .and_then(|provider| provider.models.first())
             .map(|model| model.id.clone())
             .expect("openai catalog model");
@@ -2059,16 +2084,26 @@ mod tests {
 
     #[test]
     fn blank_config_falls_back_to_the_full_catalog() {
+        let catalog = fcode_provider::embedded_catalog();
         // `amazon-bedrock` is in the embedded catalog but not in PRESETS.
         assert!(fcode_provider::preset("amazon-bedrock").is_none());
-        let cfg = blank_config("amazon-bedrock");
+        let cfg = blank_config_with_catalog("amazon-bedrock", &catalog);
         assert_eq!(cfg.wire.as_deref(), Some("bedrock"));
         assert_eq!(cfg.api_key_env.as_deref(), Some("AWS_ACCESS_KEY_ID"));
         assert!(!cfg.chat_models.is_empty());
         assert!(cfg.chat_models.len() <= CATALOG_CHAT_MODEL_CAP);
         // Presets still win over the catalog.
-        assert_eq!(blank_config("ollama").wire.as_deref(), Some("openai_chat"));
-        assert!(blank_config("no-such-provider-xyz").chat_models.is_empty());
+        assert_eq!(
+            blank_config_with_catalog("ollama", &catalog)
+                .wire
+                .as_deref(),
+            Some("openai_chat")
+        );
+        assert!(
+            blank_config_with_catalog("no-such-provider-xyz", &catalog)
+                .chat_models
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -2183,6 +2218,9 @@ mod tests {
         let state = Arc::new(DaemonState::new(engine).with_provider(backend));
         router()
             .layer(Extension(ConfigRoot(dir.to_path_buf())))
+            .layer(Extension(CatalogSource(Arc::new(
+                fcode_provider::embedded_catalog(),
+            ))))
             .with_state(state)
     }
 

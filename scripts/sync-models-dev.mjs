@@ -463,6 +463,19 @@ function providerIsForbidden(provider) {
   return false;
 }
 
+function catalogContainsForbidden(catalog) {
+  return catalog.providers.some(
+    (provider) =>
+      providerIsForbidden(provider) ||
+      (Array.isArray(provider.auth_modes) &&
+        provider.auth_modes.some((mode) => containsForbidden(mode))) ||
+      containsForbidden(provider.wire) ||
+      provider.models.some(
+        (model) => containsForbidden(model.id) || containsForbidden(model.name),
+      ),
+  );
+}
+
 function normalizeFullCatalogProvider(raw, limitModels) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const id = String(raw.id ?? "").trim();
@@ -625,10 +638,10 @@ function compareProviders(left, right) {
 
 function buildCatalog(value, limitModels) {
   const catalog = normalizeCatalog(value, limitModels);
-  const serialized = JSON.stringify(catalog);
-  if (containsForbidden(serialized)) {
+  if (catalogContainsForbidden(catalog)) {
     throw new Error("generated catalog still contains a forbidden token");
   }
+  const serialized = JSON.stringify(catalog);
   return { catalog, serialized };
 }
 

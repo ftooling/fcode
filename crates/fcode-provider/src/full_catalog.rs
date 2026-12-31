@@ -160,6 +160,21 @@ pub struct FullCatalog {
     pub providers: Vec<FullCatalogProvider>,
 }
 
+impl FullCatalog {
+    /// Case-insensitive substring search over provider `id`, `name`, `tier`,
+    /// and model ids.
+    #[must_use]
+    pub fn search(&self, query: &str) -> Vec<&FullCatalogProvider> {
+        search_catalog_in(&self.providers, query)
+    }
+
+    /// Exact (case-sensitive) provider lookup by id.
+    #[must_use]
+    pub fn provider(&self, id: &str) -> Option<&FullCatalogProvider> {
+        catalog_provider_in(&self.providers, id)
+    }
+}
+
 fn tier_rank(tier: &str) -> Option<u8> {
     match tier {
         "popular" => Some(0),
@@ -194,7 +209,7 @@ fn catalog_override_path_from(
         .unwrap_or_else(|| default_dir.join("catalog_data.json"))
 }
 
-fn check_forbidden_tokens(text: &str) -> Result<(), String> {
+fn check_forbidden_text(text: &str) -> Result<(), String> {
     let lowered = text.to_ascii_lowercase();
     for token in FORBIDDEN_CATALOG_TOKENS {
         if lowered.contains(token) {
@@ -204,15 +219,35 @@ fn check_forbidden_tokens(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn check_catalog_string_fields(catalog: &FullCatalog) -> Result<(), String> {
+    for provider in &catalog.providers {
+        for value in [
+            &provider.id,
+            &provider.name,
+            &provider.wire,
+            &provider.base_url,
+            &provider.api_key_env,
+            &provider.doc,
+        ] {
+            check_forbidden_text(value)?;
+        }
+        for mode in &provider.auth_modes {
+            check_forbidden_text(mode)?;
+        }
+        for model in &provider.models {
+            check_forbidden_text(&model.id)?;
+            check_forbidden_text(&model.name)?;
+        }
+    }
+    Ok(())
+}
+
 /// Parse and validate a catalog document, rejecting private relays, deprecated
 /// snapshots, schema mismatches, and out-of-order tiers.
 pub fn parse_and_validate_catalog(raw: &str) -> Result<FullCatalog, String> {
-    check_forbidden_tokens(raw)?;
     let catalog: FullCatalog =
         serde_json::from_str(raw).map_err(|error| format!("invalid catalog JSON: {error}"))?;
-    let decoded = serde_json::to_string(&catalog)
-        .map_err(|error| format!("serialize catalog for validation: {error}"))?;
-    check_forbidden_tokens(&decoded)?;
+    check_catalog_string_fields(&catalog)?;
     if catalog.version != 1 {
         return Err(format!(
             "unsupported catalog version {}; expected 1",
@@ -261,7 +296,14 @@ pub fn parse_and_validate_catalog(raw: &str) -> Result<FullCatalog, String> {
     Ok(catalog)
 }
 
-fn embedded_catalog() -> FullCatalog {
+/// Parse the embedded `models.dev` catalog snapshot.
+///
+/// # Panics
+///
+/// Panics when the compiled-in `catalog_data.json` fails validation. Tests and
+/// compile-time guarantees keep that snapshot valid.
+#[must_use]
+pub fn embedded_catalog() -> FullCatalog {
     parse_and_validate_catalog(CATALOG_JSON)
         .unwrap_or_else(|error| panic!("embedded catalog_data.json must be valid: {error}"))
 }
@@ -477,18 +519,9 @@ mod tests {
 
     #[test]
     fn catalog_data_contains_no_deprecated_or_private_entries() {
-        let lowered = CATALOG_JSON.to_ascii_lowercase();
-        let deprecated_snapshot = concat!("10", "17");
-        assert!(
-            !lowered.contains(deprecated_snapshot),
-            "deprecated model snapshot must not ship in the catalog"
-        );
-        for private_id in [concat!("arce", "hub"), concat!("xing", "chi")] {
-            assert!(
-                !lowered.contains(private_id),
-                "non-public relay `{private_id}` must not ship in the public catalog"
-            );
-        }
+        let catalog = parse_and_validate_catalog(CATALOG_JSON).expect("embedded catalog valid");
+        check_catalog_string_fields(&catalog)
+            .expect("shipped provider and model strings must not contain forbidden entries");
     }
 
     fn sample_catalog_json() -> String {
@@ -564,6 +597,24 @@ mod tests {
                 "unexpected error for {token}: {error}"
             );
         }
+        let bad_id = sample_catalog_json().replace("gpt-test", "bad-1017-model");
+        let error = parse_and_validate_catalog(&bad_id).expect_err("bad-1017-model rejected");
+        assert!(
+            error.contains("forbidden token"),
+            "unexpected error for bad-1017-model: {error}"
+        );
+    }
+
+    #[test]
+    fn parse_and_validate_catalog_allows_forbidden_tokens_in_numeric_fields() {
+        let raw = sample_catalog_json()
+            .replace("\"context\":128000", "\"context\":101750")
+            .replace("\"output\":8192", "\"output\":10170");
+        assert!(raw.contains("\"context\":101750"));
+        assert!(raw.contains("\"output\":10170"));
+        let parsed = parse_and_validate_catalog(&raw).expect("numeric limits must pass");
+        assert_eq!(parsed.providers[0].models[0].context, 101_750);
+        assert_eq!(parsed.providers[0].models[0].output, 10_170);
     }
 
     #[test]

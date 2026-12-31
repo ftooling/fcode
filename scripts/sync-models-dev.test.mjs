@@ -137,6 +137,86 @@ test("unsafe context and output integers are rejected without replacing the outp
   });
 });
 
+test("numeric limits containing forbidden tokens are accepted", () => {
+  withTempDir((dir) => {
+    const input = join(dir, "input.json");
+    const output = join(dir, "catalog.json");
+    writeFileSync(
+      input,
+      JSON.stringify({
+        openai: {
+          ...rawProvider("openai", "gpt-test"),
+          models: {
+            "gpt-test": {
+              id: "gpt-test",
+              name: "GPT Test",
+              limit: { context: 101750, output: 10170 },
+            },
+          },
+        },
+      }),
+    );
+    const result = runSync(["--input", input, "--output", output]);
+    assert.equal(result.status, 0, result.stderr);
+    const serialized = readFileSync(output, "utf8");
+    assert.match(serialized, /"context":101750/);
+    assert.match(serialized, /"output":10170/);
+    const catalog = JSON.parse(serialized);
+    const openai = catalog.providers.find((entry) => entry.id === "openai");
+    assert.equal(openai.models[0].context, 101750);
+    assert.equal(openai.models[0].output, 10170);
+  });
+});
+
+test("forbidden provider and model identifiers are still rejected", () => {
+  withTempDir((dir) => {
+    const cases = [
+      ['bad-1017-model', `{"openai":{"id":"openai","name":"OpenAI","models":{"gpt":{"id":"bad-1017-model","name":"Bad","limit":{"context":101750,"output":10170}}}}}`],
+      ['escaped-arcehub', `{"openai":{"id":"openai","name":"OpenAI","models":{"gpt":{"id":"\\u0061rcehub","name":"Escaped","limit":{"context":101750,"output":10170}}}}}`],
+      ['bad-1017-provider', `{"bad-1017":{"id":"bad-1017","name":"Deprecated","models":{"gpt":{"id":"gpt","name":"GPT","limit":{"context":101750,"output":10170}}}}}`],
+    ];
+    for (const [name, payload] of cases) {
+      const input = join(dir, `input-${name}.json`);
+      const output = join(dir, `catalog-${name}.json`);
+      writeFileSync(input, payload);
+      writeFileSync(output, "existing catalog");
+      const result = runSync(["--input", input, "--output", output]);
+      assert.notEqual(result.status, 0, name);
+      assert.equal(readFileSync(output, "utf8"), "existing catalog");
+    }
+  });
+});
+
+test("forbidden tokens in other provider string fields are rejected", () => {
+  withTempDir((dir) => {
+    const input = join(dir, "input.json");
+    const output = join(dir, "catalog.json");
+    writeFileSync(
+      input,
+      JSON.stringify({
+        acme: {
+          id: "acme",
+          name: "Acme",
+          api: "https://acme.example/v1",
+          wire: "bad-1017-wire",
+          models: {
+            "acme-1": {
+              id: "acme-1",
+              name: "Acme 1",
+              limit: { context: 101750, output: 10170 },
+            },
+          },
+        },
+      }),
+    );
+    writeFileSync(output, "existing catalog");
+    const result = runSync(["--input", input, "--output", output]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /forbidden token/);
+    assert.equal(readFileSync(output, "utf8"), "existing catalog");
+  });
+});
+
 test("unsupported full-catalog tiers are rejected before replacing the output", () => {
   withTempDir((dir) => {
     const input = join(dir, "input.json");

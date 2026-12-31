@@ -42,8 +42,8 @@ pub use driver::{OpenAiChatDriver, VULTR_BASE_URL, vultr};
 pub use error::ProviderError;
 pub use full_catalog::{
     FullCatalog, FullCatalogModel, FullCatalogProvider, active_catalog_override_path,
-    catalog_provider, clear_runtime_catalog, clear_runtime_catalog_at, full_catalog,
-    model_output_limit, parse_and_validate_catalog, save_runtime_catalog_raw,
+    catalog_provider, clear_runtime_catalog, clear_runtime_catalog_at, embedded_catalog,
+    full_catalog, model_output_limit, parse_and_validate_catalog, save_runtime_catalog_raw,
     save_runtime_catalog_raw_to, search_catalog,
 };
 pub use governor::{
