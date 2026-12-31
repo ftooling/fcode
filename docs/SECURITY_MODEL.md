@@ -446,9 +446,11 @@ be loopback when present; and `Origin` must be loopback or Tauri. On loopback th
 token is optional. Non-loopback binds are refused unless
 `FCODE_ALLOW_REMOTE_API=1` and a non-empty `FCODE_API_TOKEN` are configured, but
 the loopback `Host` guard still rejects normal remote hostnames; use an SSH
-tunnel to the loopback port for remote access today (device pairing is planned
-in #125). Run one daemon per user on a single-user machine and never expose the
-loopback port to a network.
+tunnel to the loopback port for remote access today. ADR 0024 defines the
+accepted follow-up for #125/#126: serverless, end-to-end encrypted remote
+pairing with per-device Ed25519 keys, scoped access, and instant revocation,
+without an fcode-hosted relay or stored session content. Run one daemon per user
+on a single-user machine and never expose the loopback port to a network.
 
 ---
 
