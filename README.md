@@ -5,6 +5,8 @@
   </picture>
 </p>
 
+<h1 align="center">fcode</h1>
+
 [English](README.md) | [Türkçe](README.tr.md) | [فارسی](README.fa.md)
 
 
