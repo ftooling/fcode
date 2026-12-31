@@ -35,6 +35,7 @@ const capabilities = reactive<Record<CapabilityKey, boolean>>({
 const limit = ref(PAGE_SIZE)
 const expanded = reactive<Record<string, boolean>>({})
 const copiedId = ref('')
+const copyErrorId = ref('')
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 
 const normalizedQuery = computed(() => query.value.trim().toLowerCase())
@@ -58,8 +59,8 @@ function providerHas(provider: CatalogProvider, key: 'toolCall' | 'reasoning'): 
   return provider.models.some((model) => (key === 'toolCall' ? model.toolCall : model.reasoning))
 }
 
-function isLocalOrZeroKey(provider: CatalogProvider): boolean {
-  return provider.local || provider.apiKeyEnv === ''
+function isLocalZeroKey(provider: CatalogProvider): boolean {
+  return provider.local
 }
 
 const filteredProviders = computed(() => {
@@ -67,7 +68,7 @@ const filteredProviders = computed(() => {
   return catalog.providers.filter((provider) => {
     if (activeTier.value !== 'all' && provider.tier !== activeTier.value) return false
     if (capabilities.supported && !provider.supported) return false
-    if (capabilities.local && !isLocalOrZeroKey(provider)) return false
+    if (capabilities.local && !isLocalZeroKey(provider)) return false
     if (capabilities.toolCall && !providerHas(provider, 'toolCall')) return false
     if (capabilities.reasoning && !providerHas(provider, 'reasoning')) return false
     return providerMatchesQuery(provider, needle)
@@ -97,7 +98,10 @@ function reasonLabel(reason: string): string {
 }
 
 function keyLabel(provider: CatalogProvider): string {
-  return provider.apiKeyEnv || copy.value.zeroKey
+  if (provider.id === 'google-vertex') return copy.value.adcNote
+  if (provider.local) return copy.value.zeroKey
+  if (provider.apiKeyEnv) return provider.apiKeyEnv
+  return copy.value.configurationRequired
 }
 
 function modelPool(provider: CatalogProvider): CatalogProvider['models'] {
@@ -154,6 +158,7 @@ function formatTokens(value: number): string {
 
 async function copyCommand(provider: CatalogProvider): Promise<void> {
   const command = `fcode providers connect ${provider.id}`
+  copyErrorId.value = ''
   try {
     await navigator.clipboard.writeText(command)
     copiedId.value = provider.id
@@ -163,6 +168,7 @@ async function copyCommand(provider: CatalogProvider): Promise<void> {
     }, 2000)
   } catch {
     copiedId.value = ''
+    copyErrorId.value = provider.id
   }
 }
 
@@ -302,7 +308,7 @@ onBeforeUnmount(() => {
           {{ reasonLabel(provider.unsupportedReason) }}
         </p>
 
-        <div class="pc-connect">
+        <div v-if="provider.supported" class="pc-connect">
           <code class="pc-command">fcode providers connect {{ provider.id }}</code>
           <button
             type="button"
@@ -314,6 +320,14 @@ onBeforeUnmount(() => {
           >
             {{ copiedId === provider.id ? copy.copied : copy.copyCommand }}
           </button>
+          <p
+            v-if="copyErrorId === provider.id"
+            class="pc-copy-error"
+            role="alert"
+            data-copy-error
+          >
+            {{ copy.copyFailed }}
+          </p>
         </div>
 
         <div class="pc-models-head">

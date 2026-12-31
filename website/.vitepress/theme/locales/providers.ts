@@ -15,6 +15,8 @@ export interface ProviderCatalogCopy {
   supported: string
   unsupported: string
   zeroKey: string
+  configurationRequired: string
+  adcNote: string
   modelsLabel: string
   contextLabel: string
   outputLabel: string
@@ -22,6 +24,7 @@ export interface ProviderCatalogCopy {
   reasoning: string
   copyCommand: string
   copied: string
+  copyFailed: string
   copyAria: string
   docs: string
   externalNewTab: string
@@ -64,6 +67,8 @@ export const PROVIDERS_COPY: Record<Locale, ProviderCatalogCopy> = {
     supported: 'Supported in Rust',
     unsupported: 'Unsupported',
     zeroKey: 'zero key',
+    configurationRequired: 'configuration required',
+    adcNote: 'Google Cloud ADC (no API key)',
     modelsLabel: 'Models',
     contextLabel: 'context',
     outputLabel: 'output',
@@ -71,6 +76,7 @@ export const PROVIDERS_COPY: Record<Locale, ProviderCatalogCopy> = {
     reasoning: 'Reasoning',
     copyCommand: 'Copy command',
     copied: 'Copied',
+    copyFailed: 'Copy failed, copy the command manually',
     copyAria: 'Copy connect command for {provider}',
     docs: 'Docs',
     externalNewTab: 'opens in a new tab',
@@ -113,6 +119,8 @@ export const PROVIDERS_COPY: Record<Locale, ProviderCatalogCopy> = {
     supported: 'Rust ile desteklenir',
     unsupported: 'Desteklenmiyor',
     zeroKey: 'anahtarsız',
+    configurationRequired: 'yapılandırma gerekli',
+    adcNote: 'Google Cloud ADC (API anahtarı yok)',
     modelsLabel: 'Modeller',
     contextLabel: 'bağlam',
     outputLabel: 'çıktı',
@@ -120,6 +128,7 @@ export const PROVIDERS_COPY: Record<Locale, ProviderCatalogCopy> = {
     reasoning: 'Akıl yürütme',
     copyCommand: 'Komutu kopyala',
     copied: 'Kopyalandı',
+    copyFailed: 'Kopyalama başarısız, komutu elle kopyala',
     copyAria: '{provider} bağlantı komutunu kopyala',
     docs: 'Belgeler',
     externalNewTab: 'yeni sekmede açılır',

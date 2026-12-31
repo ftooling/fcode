@@ -971,6 +971,14 @@ html[lang^="tr"] .provider-catalog .pc-badge {
   border-color: var(--ft-accent);
 }
 
+.provider-catalog .pc-copy-error {
+  flex: 1 1 100%;
+  margin: 0;
+  color: var(--ft-accent-ink);
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
 .provider-catalog .pc-models-head {
   display: flex;
   flex-wrap: wrap;

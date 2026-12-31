@@ -5,12 +5,14 @@ on:
     branches: [main]
     paths:
       - "website/**"
+      - "crates/fcode-provider/src/catalog_data.json"
       - "scripts/check-site-sitemap.mjs"
       - "scripts/check-site-i18n-seo.mjs"
       - ".github/workflows/docs.yml"
   pull_request:
     paths:
       - "website/**"
+      - "crates/fcode-provider/src/catalog_data.json"
       - "scripts/check-site-sitemap.mjs"
       - "scripts/check-site-i18n-seo.mjs"
       - ".github/workflows/docs.yml"

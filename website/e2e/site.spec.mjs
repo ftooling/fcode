@@ -771,7 +771,7 @@ test("provider catalog searches, filters, paginates, and copies commands in EN a
   const search = catalog.locator('input[type="search"]');
 
   await expect(cards).toHaveCount(24);
-  await expect(summary).toHaveText("Showing 24 of 330 providers · 2596 models");
+  await expect(summary).toHaveText("Showing 24 of 330 providers · 2587 models");
   await expect(search).toHaveAttribute("aria-label", "Search providers and models");
   await expect(catalog.locator('[data-tier-filter]')).toHaveCount(5);
   await expect(catalog.locator("[data-capability]")).toHaveCount(4);
@@ -781,6 +781,32 @@ test("provider catalog searches, filters, paginates, and copies commands in EN a
   await expect(cards.first()).toHaveAttribute("data-provider", "google-vertex-anthropic");
   await expect(summary).toHaveText("Showing 1 of 1 providers · 12 models");
   await expect(cards.first().locator(".pc-reason")).toContainText("Vertex Anthropic rawPredict");
+  await expect(cards.first().locator(".pc-connect")).toHaveCount(0);
+  await expect(cards.first().locator(".pc-copy")).toHaveCount(0);
+
+  await search.fill("amazon-bedrock");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "amazon-bedrock");
+  await expect(cards.first().locator(".pc-reason")).toContainText("Bedrock wire dialect");
+  await expect(cards.first().locator(".pc-connect")).toHaveCount(0);
+
+  await search.fill("google vertex ai");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "google-vertex");
+  await expect(summary).toHaveText("Showing 1 of 1 providers · 5 models");
+  await expect(cards.first().locator(".pc-key")).toHaveText("Google Cloud ADC (no API key)");
+  await expect(cards.first().locator(".pc-connect")).toHaveCount(1);
+  await cards.first().locator(".pc-more").click();
+  const vertexModels = await cards.first().locator(".pc-model-id").allInnerTexts();
+  expect(vertexModels).toHaveLength(5);
+  expect(vertexModels.some((id) => id.includes("claude"))).toBe(false);
+  expect(vertexModels.some((id) => id.includes("image") || id.includes("tts"))).toBe(false);
+
+  await search.fill("custom endpoint");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "custom");
+  await expect(cards.first().locator(".pc-key")).toHaveText("configuration required");
+  await expect(cards.first().locator(".pc-connect")).toHaveCount(0);
 
   await search.fill("qwen2.5-coder:7b");
   await expect(cards).toHaveCount(1);
@@ -792,6 +818,22 @@ test("provider catalog searches, filters, paginates, and copies commands in EN a
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
     "fcode providers connect ollama",
   );
+
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () =>
+      Promise.reject(new DOMException("denied", "NotAllowedError"));
+  });
+  await catalog.locator('[data-copy-provider="ollama"]').click();
+  await expect(catalog.locator('[data-copy-provider="ollama"]')).toHaveText("Copy command");
+  await expect(catalog.locator("[data-copy-error]")).toHaveText(
+    "Copy failed, copy the command manually",
+  );
+  await page.evaluate(() => {
+    delete navigator.clipboard.writeText;
+  });
+  await catalog.locator('[data-copy-provider="ollama"]').click();
+  await expect(catalog.locator('[data-copy-provider="ollama"]')).toHaveText("Copied");
+  await expect(catalog.locator("[data-copy-error]")).toHaveCount(0);
 
   await search.fill("OPENAI_API_KEY");
   await expect(cards).toHaveCount(1);
@@ -809,7 +851,9 @@ test("provider catalog searches, filters, paginates, and copies commands in EN a
   await catalog.locator('[data-tier-filter="all"]').click();
   await catalog.locator('[data-capability="supported"]').click();
   await catalog.locator('[data-capability="local"]').click();
-  await expect(cards).toHaveCount(5);
+  await expect(cards).toHaveCount(4);
+  await search.fill("custom endpoint");
+  await expect(cards).toHaveCount(0);
   await catalog.locator(".pc-clear").click();
 
   await catalog.locator(".pc-load").first().click();
@@ -828,14 +872,32 @@ test("provider catalog searches, filters, paginates, and copies commands in EN a
   const trCatalog = page.locator(".provider-catalog");
   await expect(trCatalog).toHaveAttribute("data-locale", "tr");
   await expect(trCatalog.locator(".pc-summary")).toHaveText(
-    "24 / 330 sağlayıcı gösteriliyor · 2596 model",
+    "24 / 330 sağlayıcı gösteriliyor · 2587 model",
   );
   const trSearch = trCatalog.locator('input[type="search"]');
   await expect(trSearch).toHaveAttribute("aria-label", "Sağlayıcı ve model ara");
+  await trSearch.fill("custom endpoint");
+  await expect(trCatalog.locator(".pc-card")).toHaveCount(1);
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-key")).toHaveText(
+    "yapılandırma gerekli",
+  );
+  await trSearch.fill("google vertex ai");
+  await expect(trCatalog.locator(".pc-card")).toHaveCount(1);
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-key")).toHaveText(
+    "Google Cloud ADC (API anahtarı yok)",
+  );
   await trSearch.fill("qwen2.5-coder:7b");
   await expect(trCatalog.locator(".pc-card")).toHaveCount(1);
   await expect(trCatalog.locator(".pc-card").first()).toContainText("anahtarsız");
   await expect(trCatalog.locator(".pc-card").first().locator(".pc-copy")).toHaveText("Komutu kopyala");
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () =>
+      Promise.reject(new DOMException("denied", "NotAllowedError"));
+  });
+  await trCatalog.locator('[data-copy-provider="ollama"]').click();
+  await expect(trCatalog.locator("[data-copy-error]")).toHaveText(
+    "Kopyalama başarısız, komutu elle kopyala",
+  );
 
   expect(tracker.errors, "console errors").toEqual([]);
   expect(tracker.badResponses, "HTTP failures").toEqual([]);

@@ -77,6 +77,23 @@ const SUPPORTED_WIRES = new Set([
   'vertex',
 ])
 
+function supportsModel(provider: RawCatalogProvider, modelId: string): boolean {
+  if (provider.id === 'google-vertex') {
+    const lower = modelId.toLowerCase()
+    return (
+      lower.startsWith('gemini') &&
+      !lower.includes('image') &&
+      !lower.includes('tts') &&
+      !lower.includes('embedding') &&
+      !lower.includes('lyria')
+    )
+  }
+  if (provider.wire === 'vertex') {
+    return modelId.toLowerCase().startsWith('gemini')
+  }
+  return true
+}
+
 function unsupportedReason(provider: RawCatalogProvider): string | null {
   if (provider.wire === 'bedrock') {
     return 'Bedrock wire dialect is not implemented in native Rust; use a Bedrock-compatible OpenAI gateway'
@@ -100,16 +117,18 @@ function loadCatalog(): ProvidersCatalogData {
   const raw = JSON.parse(readFileSync(CATALOG_PATH, 'utf8')) as RawCatalog
   const providers = raw.providers.map((provider): CatalogProvider => {
     const reason = unsupportedReason(provider)
-    const models = (provider.models ?? []).map(
-      (model): CatalogModel => ({
-        id: model.id,
-        name: model.name || model.id,
-        context: model.context ?? 0,
-        output: model.output ?? 0,
-        toolCall: Boolean(model.tool_call),
-        reasoning: Boolean(model.reasoning),
-      }),
-    )
+    const models = (provider.models ?? [])
+      .filter((model) => supportsModel(provider, model.id))
+      .map(
+        (model): CatalogModel => ({
+          id: model.id,
+          name: model.name || model.id,
+          context: model.context ?? 0,
+          output: model.output ?? 0,
+          toolCall: Boolean(model.tool_call),
+          reasoning: Boolean(model.reasoning),
+        }),
+      )
     return {
       id: provider.id,
       name: provider.name || provider.id,
