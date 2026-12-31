@@ -440,6 +440,42 @@ impl AppState {
                         usage: None,
                     });
                 }
+                Some("notice") => {
+                    if let Some(text) = data["text"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty())
+                    {
+                        let notice = Message {
+                            role: Role::System,
+                            text: text.to_string(),
+                            reasoning: None,
+                            reasoning_open: false,
+                            tools: Vec::new(),
+                            model: None,
+                            usage: None,
+                        };
+                        if self.streaming_provisional
+                            && self
+                                .messages
+                                .last()
+                                .is_some_and(|last| last.role == Role::Assistant)
+                        {
+                            // Deltas can race ahead of the polled journal
+                            // notice. Keep the open provisional bubble last so
+                            // the next delta and the turn's durable message
+                            // still bind to it instead of stranding a partial
+                            // answer below the notice.
+                            let bubble = self.messages.pop();
+                            self.messages.push(notice);
+                            if let Some(bubble) = bubble {
+                                self.messages.push(bubble);
+                            }
+                        } else {
+                            self.messages.push(notice);
+                        }
+                        self.follow = true;
+                    }
+                }
                 Some("turn_cancelled") => {
                     self.clear_live_retry_status();
                     if let Some(turn_id) = data["turn_id"].as_str() {
@@ -1170,6 +1206,73 @@ mod tests {
         })]);
         assert_eq!(state.title, "Renamed elsewhere");
         assert_eq!(state.sessions[0].title, "Renamed elsewhere");
+    }
+
+    #[test]
+    fn notice_events_render_as_system_messages() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "notice",
+                "data": { "text": "workspace instruction file `AGENTS.md` was truncated" }
+            }
+        })]);
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].role, Role::System);
+        assert!(state.messages[0].text.contains("truncated"));
+        assert!(state.follow);
+    }
+
+    #[test]
+    fn notice_inserted_before_open_provisional_bubble_keeps_it_streaming() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t1"), "Hel", None);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "notice",
+                "data": { "text": "workspace instruction file `AGENTS.md` was truncated" }
+            }
+        })]);
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[0].role, Role::System);
+        assert!(state.messages[0].text.contains("truncated"));
+        assert_eq!(state.messages[1].role, Role::Assistant);
+        assert_eq!(state.messages[1].text, "Hel");
+        assert!(state.streaming_provisional, "the stream stays open");
+        assert!(state.follow);
+
+        state.apply_assistant_delta(Some("t1"), "lo", None);
+        assert_eq!(
+            state.messages.len(),
+            2,
+            "the next delta appends to the same provisional bubble"
+        );
+        assert_eq!(state.messages[1].text, "Hello");
+
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 2,
+            "kind": {
+                "type": "assistant_message",
+                "data": { "turn_id": "t1", "text": "Hello" }
+            }
+        })]);
+        assert_eq!(
+            state.messages.len(),
+            2,
+            "the durable answer replaces the provisional bubble in place"
+        );
+        assert_eq!(state.messages[0].role, Role::System);
+        assert_eq!(state.messages[1].role, Role::Assistant);
+        assert_eq!(state.messages[1].text, "Hello");
+        assert!(!state.streaming_provisional);
     }
 
     #[test]

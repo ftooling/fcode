@@ -43,6 +43,22 @@ side effect passes through a daemon-side gate.
 
 ---
 
+### Repository instruction files
+
+`AGENTS.md` and its per-directory fallback `CLAUDE.md` are repository content
+and therefore untrusted. The engine reads them from the repository or workspace
+root down to the active working directory, capped at 16 KiB per file and 32 KiB
+combined with UTF-8 safe truncation. Symlinks must resolve inside the root,
+working directories outside an explicit root are rejected, and truncated or
+skipped entries emit warnings.
+
+Instruction text is injected only inside an explicit untrusted guidance fence
+that prohibits it from changing permissions, approval policy, sandbox rules,
+tool allowlists, or trust boundaries. It is guidance for style and workflow, not
+a policy source. A session can disable repository instructions with
+`workspace_instructions: false`, and the built-in `plugins.workspace_instructions`
+toggle in `plugins.json` supplies the default for new sessions.
+
 ## 3. Model allowlist
 
 - Built-in providers have a static allowlist in `fcode-provider/src/policy.rs`.

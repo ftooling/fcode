@@ -287,6 +287,12 @@ pub enum SessionEventKind {
         /// Step budget that was reached.
         step_limit: u32,
     },
+    /// A user-facing informational notice, such as a repository instruction
+    /// warning.
+    Notice {
+        /// Human-readable notice text.
+        text: String,
+    },
     /// A failed provider attempt will be retried after a visible wait.
     ProviderRetry {
         /// Turn waiting for the next provider attempt.

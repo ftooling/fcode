@@ -61,6 +61,10 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/files/content", get(workspace_file_content))
         .route("/api/v1/skills", get(skills_list).post(skills_add))
         .route("/api/v1/skills/{name}/toggle", post(skills_toggle))
+        .route(
+            "/api/v1/sessions/{id}/instructions",
+            get(session_instructions).post(set_session_instructions),
+        )
         .route("/api/v1/connectors", post(connector_add))
         .merge(crate::config_raw::router())
         .merge(crate::providers_api::router())
@@ -246,6 +250,11 @@ async fn extensions_list(
         }
         _ => Vec::new(),
     };
+    let workspace_instructions_enabled =
+        crate::extensions::workspace_instructions_enabled(&roots_for_paths.plugins_file);
+    let remote = env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
+    let instructions =
+        instructions_payload(&cwd_text, None, workspace_instructions_enabled, remote);
     let connectors = crate::extensions::CONNECTORS
         .iter()
         .map(|connector| {
@@ -271,6 +280,158 @@ async fn extensions_list(
         "connectors": connectors,
         "workspaces": workspaces,
         "files": files,
+        "workspace_instructions": instructions,
+    })))
+}
+
+/// Serialize the repository instruction files in use for one workspace.
+///
+/// Remote sessions and non-local environments never read daemon-host
+/// instruction files, so their payload is empty even if the same absolute
+/// path exists on the host. `working_dir` is the selected child repository for
+/// local multi-repo sessions; discovery then walks from `cwd` (the session
+/// workspace root) down to that directory.
+pub(crate) fn instructions_payload(
+    cwd: &str,
+    working_dir: Option<&str>,
+    enabled: bool,
+    remote: bool,
+) -> Value {
+    let limits = json!({
+        "per_file_bytes": fcode_core::MAX_INSTRUCTION_FILE_BYTES,
+        "total_bytes": fcode_core::MAX_INSTRUCTION_TOTAL_BYTES,
+    });
+    if remote {
+        return json!({
+            "enabled": enabled,
+            "root": "",
+            "files": [],
+            "in_use": false,
+            "warnings": [],
+            "notices": [],
+            "truncated": false,
+            "skipped": false,
+            "total_bytes": 0,
+            "limits": limits,
+        });
+    }
+    let root = std::path::Path::new(cwd);
+    let discovered = match working_dir {
+        Some(selected) if std::path::Path::new(selected) != root => {
+            fcode_core::discover_workspace_instructions_from_root(
+                root,
+                std::path::Path::new(selected),
+            )
+        }
+        _ => fcode_core::discover_workspace_instructions(root),
+    };
+    let in_use = enabled && discovered.files.iter().any(|file| !file.skipped);
+    let files = discovered
+        .files
+        .iter()
+        .map(|file| {
+            json!({
+                "path": file.path,
+                "in_use": enabled && !file.skipped,
+                "original_bytes": file.original_bytes,
+                "included_bytes": file.included_bytes,
+                "truncated": file.truncated,
+                "skipped": file.skipped,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "enabled": enabled,
+        "root": discovered.root,
+        "files": files,
+        "in_use": in_use,
+        "warnings": discovered.warnings,
+        "notices": discovered.user_notices(),
+        "truncated": discovered.truncated,
+        "skipped": discovered.skipped,
+        "total_bytes": discovered.total_bytes,
+        "limits": limits,
+    })
+}
+
+fn parse_session_id_for_instructions(
+    id: &str,
+) -> Result<fcode_protocol::SessionId, (StatusCode, Json<Value>)> {
+    fcode_protocol::SessionId::from_str(id).map_err(|error| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_session_id",
+            error.to_string(),
+        )
+    })
+}
+
+async fn session_instructions(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let session_id = parse_session_id_for_instructions(&id)?;
+    let snapshot = state.engine.snapshot(session_id).map_err(|error| {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            error.to_string(),
+        )
+    })?;
+    let enabled = state
+        .engine
+        .session_options(session_id)
+        .workspace_instructions
+        != Some(false);
+    let remote = state.session_uses_remote_workspace(session_id);
+    let working_dir = state.session_instruction_working_dir(session_id);
+    Ok(Json(json!({
+        "session_id": session_id.to_string(),
+        "workspace_instructions": instructions_payload(
+            &snapshot.summary.cwd,
+            working_dir.as_deref(),
+            enabled,
+            remote,
+        ),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionInstructionsBody {
+    #[serde(alias = "workspace_instructions")]
+    enabled: bool,
+}
+
+async fn set_session_instructions(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SessionInstructionsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let session_id = parse_session_id_for_instructions(&id)?;
+    let snapshot = state.engine.snapshot(session_id).map_err(|error| {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            error.to_string(),
+        )
+    })?;
+    state
+        .engine
+        .update_session_options(session_id, |options| {
+            options.workspace_instructions = Some(body.enabled);
+        })
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "session", error.to_string()))?;
+    let remote = state.session_uses_remote_workspace(session_id);
+    let working_dir = state.session_instruction_working_dir(session_id);
+    Ok(Json(json!({
+        "ok": true,
+        "session_id": session_id.to_string(),
+        "workspace_instructions": instructions_payload(
+            &snapshot.summary.cwd,
+            working_dir.as_deref(),
+            body.enabled,
+            remote,
+        ),
     })))
 }
 

@@ -204,7 +204,10 @@ fn discover_and_load_runtime_in(
 fn overview(runtime: &fcode_plugin::CordisRuntime, plugins_json: &FsPath) -> Value {
     json!({
         "snapshot": runtime.snapshot(),
-        "builtin_plugins": [crate::extensions::builtin_swarm_plugin(plugins_json)],
+        "builtin_plugins": [
+            crate::extensions::builtin_swarm_plugin(plugins_json),
+            crate::extensions::builtin_workspace_instructions_plugin(plugins_json),
+        ],
         "commands": runtime.registered_commands_detailed().into_iter()
             .map(|(plugin, definition)| json!({
                 "name": format!("/{}", definition.name.trim_start_matches('/')),
