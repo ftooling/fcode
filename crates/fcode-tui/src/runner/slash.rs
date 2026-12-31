@@ -117,46 +117,47 @@ pub(super) fn dispatch_slash(
         "/compact" => {
             let dropped = state.messages.len().saturating_sub(12);
             let retained = state.messages.len().min(12);
-            let mut notices = Vec::new();
             if let Some(session) = state.session.clone() {
+                let generation = state.selection_generation;
                 let body = json!({
                     "dropped_messages": dropped,
                     "retained_messages": retained,
                     "reason": "manual",
                 });
-                match runtime.block_on(client.compact_session(&session, body)) {
-                    Ok(response) => {
-                        notices = response["visible_messages"]
+                let client = client.clone();
+                let tx = tx.clone();
+                runtime.spawn(async move {
+                    let result = client.compact_session(&session, body).await.map(|response| {
+                        response["visible_messages"]
                             .as_array()
                             .into_iter()
                             .flatten()
                             .filter_map(|value| value.as_str().map(str::to_string))
-                            .collect();
-                    }
-                    Err(error) => {
-                        state.set_status(format!("compaction blocked: {error}"));
-                        return Ok(None);
-                    }
-                }
-            }
-            if state.messages.len() > 12 {
-                let tail = state.messages.split_off(state.messages.len() - 12);
-                state.messages.clear();
-                state.push_system(format!(
-                    "compacted {dropped} local message(s); journal retained"
-                ));
-                state.messages.extend(tail);
-            }
-            for notice in &notices {
-                state.push_system(notice.clone());
-            }
-            if notices.is_empty() {
-                state.set_status("local transcript compacted");
+                            .collect::<Vec<_>>()
+                    });
+                    let _ = client::push_event(
+                        &tx,
+                        UiEvent::CompactDone {
+                            session,
+                            generation,
+                            dropped,
+                            retained,
+                            result,
+                        },
+                    )
+                    .await;
+                });
+                state.set_status("compacting transcript...");
             } else {
-                state.set_status(format!(
-                    "local transcript compacted · {} hook notice(s)",
-                    notices.len()
-                ));
+                if state.messages.len() > retained {
+                    let tail = state.messages.split_off(state.messages.len() - retained);
+                    state.messages.clear();
+                    state.push_system(format!(
+                        "compacted {dropped} local message(s); journal retained"
+                    ));
+                    state.messages.extend(tail);
+                }
+                state.set_status("local transcript compacted");
             }
         }
         "/model" => {

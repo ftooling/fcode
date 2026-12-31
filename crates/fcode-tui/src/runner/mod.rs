@@ -504,6 +504,45 @@ pub(super) fn apply_ui_event(
                 }
             }
         }
+        UiEvent::CompactDone {
+            session,
+            generation,
+            dropped,
+            retained,
+            result,
+        } => {
+            if state.selection_generation != generation
+                || state.session.as_deref() != Some(session.as_str())
+            {
+                return;
+            }
+            match result {
+                Ok(notices) => {
+                    if state.messages.len() > retained {
+                        let tail = state.messages.split_off(state.messages.len() - retained);
+                        state.messages.clear();
+                        state.push_system(format!(
+                            "compacted {dropped} local message(s); journal retained"
+                        ));
+                        state.messages.extend(tail);
+                    }
+                    for notice in &notices {
+                        state.push_system(notice.clone());
+                    }
+                    if notices.is_empty() {
+                        state.set_status("local transcript compacted");
+                    } else {
+                        state.set_status(format!(
+                            "local transcript compacted · {} hook notice(s)",
+                            notices.len()
+                        ));
+                    }
+                }
+                Err(error) => {
+                    state.set_status(format!("compaction blocked: {error}"));
+                }
+            }
+        }
         UiEvent::Memory(rows) => {
             state.memory = rows;
             state.open_mode(Mode::Memory);
@@ -1268,5 +1307,70 @@ mod tests {
     #[test]
     fn dot_session_argument_asks_nothing_about_a_session() {
         assert_eq!(poll_requests(&["--session", ".."]), poll_requests(&[]));
+    }
+
+    #[test]
+    fn compact_done_ignores_stale_session_or_generation() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            selection_generation: 2,
+            ..Default::default()
+        };
+        state.push_system("m1".to_string());
+        state.push_system("m2".to_string());
+        state.push_system("m3".to_string());
+        let active = Arc::new(Mutex::new(Some("s1".to_string())));
+
+        apply_ui_event(
+            &mut state,
+            UiEvent::CompactDone {
+                session: "s1".to_string(),
+                generation: 1,
+                dropped: 1,
+                retained: 2,
+                result: Ok(vec!["notice".to_string()]),
+            },
+            &active,
+        );
+        assert_eq!(
+            state.messages.len(),
+            3,
+            "stale generation must not mutate transcript"
+        );
+
+        apply_ui_event(
+            &mut state,
+            UiEvent::CompactDone {
+                session: "s-other".to_string(),
+                generation: 2,
+                dropped: 1,
+                retained: 2,
+                result: Ok(vec!["notice".to_string()]),
+            },
+            &active,
+        );
+        assert_eq!(
+            state.messages.len(),
+            3,
+            "other session must not mutate transcript"
+        );
+
+        apply_ui_event(
+            &mut state,
+            UiEvent::CompactDone {
+                session: "s1".to_string(),
+                generation: 2,
+                dropped: 1,
+                retained: 2,
+                result: Ok(vec!["hook note".to_string()]),
+            },
+            &active,
+        );
+        assert_eq!(
+            state.messages[0].text,
+            "compacted 1 local message(s); journal retained"
+        );
+        assert!(state.messages.iter().any(|m| m.text == "hook note"));
+        assert!(state.status.contains("hook notice"));
     }
 }

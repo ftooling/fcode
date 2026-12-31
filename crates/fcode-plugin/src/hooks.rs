@@ -703,6 +703,46 @@ fn join_reader(handle: std::thread::JoinHandle<()>, received: bool) {
     }
 }
 
+#[cfg(test)]
+fn test_sandbox_helper_override() -> &'static std::sync::Mutex<Option<std::path::PathBuf>> {
+    static OVERRIDE: std::sync::OnceLock<std::sync::Mutex<Option<std::path::PathBuf>>> =
+        std::sync::OnceLock::new();
+    OVERRIDE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn resolve_hook_sandbox_helper() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(path) = test_sandbox_helper_override()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Some(path);
+        }
+    }
+    fcode_winjob::sandbox_spec::resolve_sandbox_helper()
+}
+
+fn sandboxed_hook_command(
+    executable: &str,
+    args: &[String],
+    workspace: &Path,
+) -> Result<std::process::Command, String> {
+    let helper = resolve_hook_sandbox_helper().ok_or_else(|| {
+        "sandbox helper is not available; hook execution fails closed".to_string()
+    })?;
+    let mut command = std::process::Command::new(helper);
+    command
+        .arg("sandbox-exec")
+        .arg("--no-network")
+        .arg(workspace)
+        .arg("--")
+        .arg(executable)
+        .args(args);
+    Ok(command)
+}
+
 fn run_hook_process(
     target: &LifecycleHookTarget,
     event: &str,
@@ -711,14 +751,16 @@ fn run_hook_process(
     workspace: &Path,
     timeout: Duration,
 ) -> ProcessOutcome {
-    let mut command = std::process::Command::new(executable);
+    let mut command = match sandboxed_hook_command(executable, &target.hook.args, workspace) {
+        Ok(command) => command,
+        Err(error) => return failed_outcome(error),
+    };
     configure_isolated_environment(&mut command, target, event);
     command
         .current_dir(workspace)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    command.args(&target.hook.args);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -886,6 +928,14 @@ fn run_hook_process(
     };
     let stdout_result = receive(&stdout_rx);
     let stderr_result = receive(&stderr_rx);
+    let reader_timed_out = stdout_result.is_none() || stderr_result.is_none();
+    if reader_timed_out {
+        // A descendant can keep inherited pipes open after the leader exits.
+        // Terminate the whole group/job again and report timeout instead of
+        // leaving orphaned readers behind the dispatch.
+        guard.terminate_descendants();
+        timed_out = true;
+    }
     join_reader(stdout_reader, stdout_result.is_some());
     join_reader(stderr_reader, stderr_result.is_some());
     if let Some(handle) = writer.take() {
@@ -1032,6 +1082,67 @@ fn bound_message(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    fn sandbox_helper_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct SandboxHelperGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for SandboxHelperGuard {
+        fn drop(&mut self) {
+            *test_sandbox_helper_override()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    fn install_sandbox_helper_script() -> SandboxHelperGuard {
+        let guard = sandbox_helper_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let helper = dir.path().join("fcode-sandbox-helper.sh");
+        std::fs::write(
+            &helper,
+            concat!(
+                "#!/bin/sh\n",
+                "while [ \"$#\" -gt 0 ]; do\n",
+                "  if [ \"$1\" = \"--\" ]; then\n",
+                "    shift\n",
+                "    exec /usr/bin/env -i ",
+                "PATH=\"$PATH\" HOME=\"$HOME\" ",
+                "FCODE_HOOK_EVENT=\"$FCODE_HOOK_EVENT\" ",
+                "FCODE_HOOK_PLUGIN=\"$FCODE_HOOK_PLUGIN\" ",
+                "FCODE_HOOK_NAME=\"$FCODE_HOOK_NAME\" \"$@\"\n",
+                "  fi\n",
+                "  shift\n",
+                "done\n",
+                "echo missing -- >&2\n",
+                "exit 127\n",
+            ),
+        )
+        .expect("write helper");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&helper).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&helper, perms).expect("chmod");
+        }
+        *test_sandbox_helper_override()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(helper.clone());
+        SandboxHelperGuard {
+            _lock: guard,
+            _dir: dir,
+        }
+    }
 
     fn target(
         name: &str,
@@ -1199,6 +1310,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn every_event_payload_is_delivered_on_stdin() {
+        let _helper = install_sandbox_helper_script();
         for event in LIFECYCLE_HOOK_EVENTS {
             let report = run_lifecycle_hooks(
                 &[target(
@@ -1225,6 +1337,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn timeout_kills_the_hook_process_group_and_reports_visibly() {
+        let _helper = install_sandbox_helper_script();
         let started = Instant::now();
         let report = run_lifecycle_hooks(
             &[target(
@@ -1266,6 +1379,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn oversized_output_is_bounded_and_reported() {
+        let _helper = install_sandbox_helper_script();
         let report = run_lifecycle_hooks(
             &[target(
                 "noisy",
@@ -1295,6 +1409,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn failing_hook_stderr_is_a_visible_error() {
+        let _helper = install_sandbox_helper_script();
         let report = run_lifecycle_hooks(
             &[target(
                 "fails",
@@ -1328,6 +1443,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hook_environment_is_isolated_to_safe_variables() {
+        let _helper = install_sandbox_helper_script();
         let report = run_lifecycle_hooks(
             &[target(
                 "env-check",
@@ -1375,6 +1491,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn background_descendant_is_killed_and_normal_exit_is_not_timed_out() {
+        let _helper = install_sandbox_helper_script();
         let started = Instant::now();
         let report = run_lifecycle_hooks(
             &[target(
@@ -1422,6 +1539,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn block_hook_exit_zero_does_not_block_compaction() {
+        let _helper = install_sandbox_helper_script();
         let report = run_lifecycle_hooks(
             &[target(
                 "guard",
@@ -1446,6 +1564,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn blocked_hook_uses_configured_message_with_failure_details() {
+        let _helper = install_sandbox_helper_script();
         let mut guard = target(
             "guard",
             "before_compaction",
@@ -1468,6 +1587,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn endless_output_is_stopped_promptly_as_output_exceeded() {
+        let _helper = install_sandbox_helper_script();
         let started = Instant::now();
         let report = run_lifecycle_hooks(
             &[target(
@@ -1496,6 +1616,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stderr_cap_is_enforced_per_stream() {
+        let _helper = install_sandbox_helper_script();
         let report = run_lifecycle_hooks(
             &[target(
                 "noisy-stderr",
@@ -1540,6 +1661,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hook_stderr_messages_are_sanitized_for_display() {
+        let _helper = install_sandbox_helper_script();
         let report = run_lifecycle_hooks(
             &[target(
                 "dirty-stderr",

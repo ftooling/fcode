@@ -807,6 +807,19 @@ pub enum UiEvent {
         /// Final prompt text including attached file context.
         text: String,
     },
+    /// Manual compaction hook request finished.
+    CompactDone {
+        /// Session the request belonged to.
+        session: String,
+        /// Selection generation when the request started.
+        generation: u64,
+        /// Local messages dropped on success.
+        dropped: usize,
+        /// Local messages retained on success.
+        retained: usize,
+        /// Visible hook notices on success, or the daemon error.
+        result: Result<Vec<String>, String>,
+    },
     /// Fatal poller error.
     Error(String),
 }

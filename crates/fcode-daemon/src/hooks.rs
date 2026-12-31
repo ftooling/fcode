@@ -129,7 +129,193 @@ pub fn hook_workspace(cwd: &str) -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn event_payload_sets_canonical_event_and_bound_text() {
+        let payload = event_payload("session_start", json!({"session_id": "s1"}));
+        assert_eq!(payload["event"], json!("session_start"));
+        assert_eq!(payload["session_id"], json!("s1"));
+        assert_eq!(
+            event_payload("prompt_sent", json!("raw")),
+            json!({"event": "prompt_sent", "data": "raw"})
+        );
+        assert_eq!(bound_hook_text("aébc", 2), "aé");
+        assert_eq!(bound_hook_text("short", 10), "short");
+    }
+
+    #[test]
+    fn internal_dispatch_error_fails_closed_on_before_compaction() {
+        let blocked = internal_dispatch_error("before_compaction", "join error");
+        assert!(blocked.blocked);
+        assert!(blocked.results[0].blocked);
+        assert!(
+            blocked.results[0]
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("dispatch failed"))
+        );
+        let allowed = internal_dispatch_error("prompt_sent", "join error");
+        assert!(!allowed.blocked);
+        assert!(!allowed.results[0].blocked);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod prompt_cancel_tests {
+    use super::*;
     use async_trait::async_trait;
+    use fcode_core::{
+        CoreError, ModelBackend, ModelReply, ModelRequest, ModelStep, PromptOptions, SessionEngine,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn ensure_sandbox_helper() {
+        assert!(
+            fcode_winjob::sandbox_spec::resolve_sandbox_helper().is_some(),
+            "sandbox helper (fcode-daemon) must be available for hook tests; build fcode-daemon first"
+        );
+    }
+
+    struct CountingBackend {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelBackend for CountingBackend {
+        async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ModelReply {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+            })
+        }
+
+        async fn step(&self, _request: ModelRequest) -> Result<ModelStep, CoreError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ModelStep {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+                calls: Vec::new(),
+            })
+        }
+    }
+
+    fn runtime_from_manifest(manifest: &str, root: &std::path::Path) -> CordisRuntime {
+        ensure_sandbox_helper();
+        let manifest = fcode_plugin::parse_manifest(manifest).expect("manifest");
+        let mut runtime = CordisRuntime::new();
+        runtime.register(manifest, root.to_path_buf(), "test", true);
+        runtime.start_all().expect("start plugins");
+        runtime
+    }
+
+    #[tokio::test]
+    async fn cancel_during_prompt_sent_hook_skips_model_inference() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let started = workspace.join("started");
+        let release = workspace.join("release");
+        let script = format!(
+            "echo started > {started}; while [ ! -e {release} ]; do sleep 0.05; done",
+            started = started.display(),
+            release = release.display(),
+        );
+        let manifest = format!(
+            r#"
+name = "slow-prompt-hook"
+version = "0.1.0"
+description = "Slow prompt hook"
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "on-prompt-sent"
+event = "prompt_sent"
+action = "observe"
+executable = "sh"
+args = ["-c", {script:?}]
+"#
+        );
+        let runtime = runtime_from_manifest(&manifest, dir.path());
+        let plugins = Arc::new(std::sync::RwLock::new(runtime));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = SessionEngine::open(
+            dir.path().join("engine.sqlite3"),
+            Arc::new(CountingBackend {
+                calls: Arc::clone(&calls),
+            }),
+        )
+        .expect("engine");
+        let state =
+            Arc::new(crate::state::DaemonState::new(engine).with_plugins(Arc::clone(&plugins)));
+        let session = state
+            .engine
+            .start_session(fcode_core::StartSessionRequest {
+                cwd: workspace.display().to_string(),
+                model: "mock/model-x".to_string(),
+                title: Some("hook cancel".to_string()),
+                prompt: None,
+                options: fcode_core::SessionOptions::default(),
+            })
+            .await
+            .expect("session");
+
+        let state_for_prompt = Arc::clone(&state);
+        let prompt = tokio::spawn(async move {
+            crate::turns::run_or_accept(
+                &state_for_prompt,
+                session.summary.id,
+                "hello".to_string(),
+                Vec::new(),
+                PromptOptions::default(),
+                false,
+                false,
+            )
+            .await
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !started.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "prompt hook did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(
+            state
+                .engine
+                .cancel_active_turn(session.summary.id)
+                .is_some()
+        );
+        std::fs::write(&release, b"go").expect("release hook");
+
+        let result = tokio::time::timeout(Duration::from_secs(2), prompt)
+            .await
+            .expect("prompt completed")
+            .expect("join")
+            .expect("prompt result");
+        assert_eq!(result["stop"], json!("cancelled"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+
+    use async_trait::async_trait;
+
+    fn ensure_sandbox_helper() {
+        assert!(
+            fcode_winjob::sandbox_spec::resolve_sandbox_helper().is_some(),
+            "sandbox helper (fcode-daemon) must be available for hook tests; build fcode-daemon first"
+        );
+    }
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -168,6 +354,7 @@ mod tests {
     }
 
     fn runtime_from_manifest(manifest: &str, root: &Path) -> CordisRuntime {
+        ensure_sandbox_helper();
         let manifest = fcode_plugin::parse_manifest(manifest).expect("manifest");
         let mut runtime = CordisRuntime::new();
         runtime.register(manifest, root.to_path_buf(), "test", true);
@@ -203,26 +390,12 @@ mod tests {
         )
     }
 
-    #[test]
-    fn event_payload_sets_canonical_event_and_bound_text() {
-        let payload = event_payload("session_start", json!({"session_id": "s1"}));
-        assert_eq!(payload["event"], json!("session_start"));
-        assert_eq!(payload["session_id"], json!("s1"));
-        assert_eq!(
-            event_payload("prompt_sent", json!("raw")),
-            json!({"event": "prompt_sent", "data": "raw"})
-        );
-        assert_eq!(bound_hook_text("aébc", 2), "aé");
-        assert_eq!(bound_hook_text("short", 10), "short");
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
     async fn lifecycle_events_deliver_documented_payloads_and_do_not_escalate() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(&workspace).expect("workspace");
-        let capture = dir.path().join("capture.jsonl");
+        let capture = workspace.join("capture.jsonl");
         let script = format!("cat >> {path}; echo >> {path}", path = capture.display());
         let manifest = format!(
             r#"
@@ -487,7 +660,6 @@ args = ["-c", {script:?}]
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn before_compaction_block_fails_closed_with_a_visible_error() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -549,7 +721,6 @@ args = ["-c", "echo no-room >&2; exit 1"]
         assert_eq!(state.permissions.mode(session_id), PermissionMode::Plan);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn before_compaction_block_exit_zero_allows_compaction() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -607,21 +778,5 @@ args = ["-c", "exit 0"]
         assert_eq!(before["results"][0]["status"], json!("ok"));
         assert_eq!(before["results"][0]["blocked"], json!(false));
         assert_eq!(before["results"][0]["exit_code"], json!(0));
-    }
-
-    #[test]
-    fn internal_dispatch_error_fails_closed_on_before_compaction() {
-        let blocked = internal_dispatch_error("before_compaction", "join error");
-        assert!(blocked.blocked);
-        assert!(blocked.results[0].blocked);
-        assert!(
-            blocked.results[0]
-                .message
-                .as_deref()
-                .is_some_and(|message| message.contains("dispatch failed"))
-        );
-        let allowed = internal_dispatch_error("prompt_sent", "join error");
-        assert!(!allowed.blocked);
-        assert!(!allowed.results[0].blocked);
     }
 }
