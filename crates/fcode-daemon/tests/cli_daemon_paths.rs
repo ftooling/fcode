@@ -302,3 +302,22 @@ fn dot_ids_are_refused_before_they_reach_a_path() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+fn a_memory_layer_reaches_the_daemon_as_typed() {
+    // Cut short at `#` or `&`, an unknown layer would name a real one, and
+    // `prune` would delete it.
+    for layer in ["semantic", "semantic#old", "semantic&x=1"] {
+        let list = run_fcode(&["memory", "list", layer], "m1");
+        assert_eq!(
+            list.sent,
+            [format!("GET /api/v1/memory layer={layer} limit=200")]
+        );
+        let prune = run_fcode(&["memory", "prune", "--layer", layer, "--yes"], "m1");
+        let page = format!("GET /api/v1/memory layer={layer} limit=500");
+        assert_eq!(
+            prune.sent,
+            [page.as_str(), "DELETE /api/v1/memory/m1", page.as_str()]
+        );
+    }
+}

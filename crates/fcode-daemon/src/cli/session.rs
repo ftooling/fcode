@@ -826,7 +826,10 @@ pub(super) async fn cmd_memory(mut args: Vec<String>) -> Result<(), String> {
                 .cloned()
                 .unwrap_or_else(|| "semantic".to_string());
             let items = api
-                .get(&format!("/api/v1/memory?layer={layer}&limit=200"))
+                .get(&format!(
+                    "/api/v1/memory?layer={}&limit=200",
+                    urlencode(&layer)
+                ))
                 .await?;
             for item in items["items"].as_array().into_iter().flatten() {
                 println!(
@@ -864,7 +867,10 @@ pub(super) async fn cmd_memory(mut args: Vec<String>) -> Result<(), String> {
             let mut removed = 0;
             loop {
                 let items = api
-                    .get(&format!("/api/v1/memory?layer={layer}&limit=500"))
+                    .get(&format!(
+                        "/api/v1/memory?layer={}&limit=500",
+                        urlencode(&layer)
+                    ))
                     .await?;
                 let mut in_round = 0;
                 for item in items["items"].as_array().into_iter().flatten() {
