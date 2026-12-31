@@ -210,7 +210,8 @@ cat >"$dir/bin/fcode" <<'EOF'
 printf 'fcode 1.2.0-rc.1 (commit abc1234)\n'
 EOF
 chmod +x "$dir/bin/fcode"
-if FCODE_EXPECTED_COMMIT="abc1234deadbeef" bash "$dir/scripts/check-release-fidelity.sh" "$dir/bin/fcode" \
+if env -u GITHUB_REF_NAME -u GITHUB_REF_TYPE FCODE_EXPECTED_COMMIT="abc1234deadbeef" \
+  bash "$dir/scripts/check-release-fidelity.sh" "$dir/bin/fcode" \
   >"$dir/bin.out" 2>"$dir/bin.err"; then
   if grep -qF "commit+version OK" "$dir/bin.out" && grep -qF "1.2.0-rc.1" "$dir/bin.out"; then
     echo "ok: prerelease binary commit and version check"

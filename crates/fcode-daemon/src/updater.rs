@@ -414,13 +414,10 @@ fn release_url(config: &UpdateConfig) -> Result<String, String> {
 /// prereleases, skipping unrelated nightly or alpha tags.
 fn preview_channel_eligible(version: &ParsedVersion) -> bool {
     version.prerelease.is_empty()
-        || version
-            .prerelease
-            .iter()
-            .any(|identifier| match identifier {
-                PrereleaseId::Alpha(value) => matches!(value.as_str(), "rc" | "beta" | "preview"),
-                PrereleaseId::Numeric(_) => false,
-            })
+        || matches!(
+            version.prerelease.first(),
+            Some(PrereleaseId::Alpha(value)) if matches!(value.as_str(), "rc" | "beta" | "preview")
+        )
 }
 
 fn result_from_release_list(
@@ -1752,7 +1749,8 @@ mod tests {
         let rc_list = json!([
             release("v1.1.0", false),
             release("v1.2.0-rc.1", true),
-            release("v9.0.0-alpha.1", true)
+            release("v9.0.0-alpha.1", true),
+            release("v9.0.0-alpha.preview.1", true)
         ]);
         let rc_result = result_from_release_list(&config, &rc_list).expect("select rc");
         assert_eq!(rc_result.latest_version.as_deref(), Some("v1.2.0-rc.1"));
@@ -1761,7 +1759,8 @@ mod tests {
         let preview_list = json!([
             release("v1.1.0", false),
             release("v1.2.0-preview.1", true),
-            release("v9.0.0-alpha.1", true)
+            release("v9.0.0-alpha.1", true),
+            release("v9.0.0-alpha.preview.1", true)
         ]);
         let preview_result =
             result_from_release_list(&config, &preview_list).expect("select preview");

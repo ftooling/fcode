@@ -136,7 +136,7 @@ esac
 
 resolve_preview_version() {
   curl -fsSL --proto '=https' --tlsv1.2 ${headers[@]+"${headers[@]}"} "${api_base}/repos/${repo}/releases?per_page=30" | LC_ALL=C awk '
-    function newer(a, b,   ai, bi, ac, bc, ap, bp, aa, bb, aparts, bparts, an, bn, n, i, x, y) {
+    function newer(a, b,   ai, bi, ac, bc, ap, bp, aa, bb, aparts, bparts, an, bn, n, i, x, y, nx, ny, k, cx, cy) {
       ai = index(a, "-")
       bi = index(b, "-")
       ac = ai > 0 ? substr(a, 1, ai - 1) : a
@@ -159,11 +159,22 @@ resolve_preview_version() {
         if (i > bn) return 1
         x = aparts[i]
         y = bparts[i]
-        if (x == y) continue
         if (x ~ /^[0-9]+$/ && y ~ /^[0-9]+$/) {
-          if ((x + 0) != (y + 0)) return (x + 0) > (y + 0)
+          nx = x
+          ny = y
+          sub(/^0+/, "", nx)
+          sub(/^0+/, "", ny)
+          if (nx == "") nx = "0"
+          if (ny == "") ny = "0"
+          if (length(nx) != length(ny)) return length(nx) > length(ny)
+          for (k = 1; k <= length(nx); k++) {
+            cx = substr(nx, k, 1)
+            cy = substr(ny, k, 1)
+            if (cx != cy) return index("0123456789", cx) > index("0123456789", cy)
+          }
           continue
         }
+        if (x == y) continue
         if (x ~ /^[0-9]+$/) return 0
         if (y ~ /^[0-9]+$/) return 1
         return x > y

@@ -136,6 +136,17 @@ try {
   } else {
     Fail-Test "preview prerelease should be selected: selected '$selected'"
   }
+
+  $largePreviewReleases = @(
+    [pscustomobject]@{ tag_name = "v1.3.0-preview.9223372036854775807"; draft = $false },
+    [pscustomobject]@{ tag_name = "v1.3.0-preview.9223372036854775808"; draft = $false }
+  )
+  $selected = Select-PreviewVersion $largePreviewReleases
+  if ($selected -eq "1.3.0-preview.9223372036854775808") {
+    Write-Host "PASS: large-numeric-preview-identifier"
+  } else {
+    Fail-Test "large numeric preview identifier should sort losslessly: selected '$selected'"
+  }
 } finally {
   Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }

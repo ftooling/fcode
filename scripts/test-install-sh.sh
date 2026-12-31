@@ -73,6 +73,8 @@ for version in \
   1.2.0-rc.9 \
   1.2.0-rc.1a \
   1.3.0-preview.1 \
+  1.3.0-preview.9007199254740992 \
+  1.3.0-preview.9007199254740993 \
   1.3.0-alpha.1; do
   make_release "$version"
 done
@@ -231,6 +233,10 @@ expect_resolved "preview-prerelease-accepted" \
 expect_resolved "alpha-prerelease-excluded" \
   '[{"tag_name":"v1.2.0","draft":false},{"tag_name":"v1.3.0-alpha.1","draft":false}]' \
   "1.2.0"
+
+expect_resolved "large-numeric-preview-identifier" \
+  '[{"tag_name":"v1.3.0-preview.9007199254740992","draft":false},{"tag_name":"v1.3.0-preview.9007199254740993","draft":false}]' \
+  "1.3.0-preview.9007199254740993"
 
 printf '%s' '[]' >"$fixture/api.json"
 : >"$fixture/api-fail"

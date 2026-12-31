@@ -88,7 +88,14 @@ function Compare-SemVer([string]$Left, [string]$Right) {
     $xNumeric = $x -match '^[0-9]+$'
     $yNumeric = $y -match '^[0-9]+$'
     if ($xNumeric -and $yNumeric) {
-      if ([int64]$x -ne [int64]$y) { return [Math]::Sign([int64]$x - [int64]$y) }
+      $xNormalized = $x -replace '^0+(?=\d)', ''
+      $yNormalized = $y -replace '^0+(?=\d)', ''
+      if ($xNormalized.Length -ne $yNormalized.Length) {
+        return $(if ($xNormalized.Length -lt $yNormalized.Length) { -1 } else { 1 })
+      }
+      if ($xNormalized -cne $yNormalized) {
+        return [string]::CompareOrdinal($xNormalized, $yNormalized)
+      }
     } elseif ($xNumeric) {
       return -1
     } elseif ($yNumeric) {
