@@ -21,6 +21,8 @@ Durum: v1.1.0. fcode'da model yönlendirme açık kalır ve iki kural her yerde 
   <figcaption>Masaüstü sağlayıcı sihirbazı, TUI'deki aynı /connect kataloğunu yerel sunucular ve popüler sağlayıcılar olarak ikiye ayırır.</figcaption>
 </figure>
 
+<ProviderCatalog locale="tr" />
+
 ## Yaygın rotalar
 
 | Sağlayıcı | Rota örneği | Kimlik bilgisi |

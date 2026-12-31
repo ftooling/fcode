@@ -51,4 +51,7 @@ pub static EN: Strings = Strings {
     cap_session_exceeded: "session spend cap reached · {spent} of {cap} · raise max_session_cost_usd or start a new session",
     cap_turn_exceeded: "turn spend cap reached · {spent} of {cap} · raise max_turn_cost_usd or start a new turn",
     cost_line: "cost · {tokens} tokens this session · {usd} estimated · {elapsed} elapsed",
+    attach_usage: "usage: /attach <session_id>",
+    attach_done: "attached · {session}",
+    attach_failed: "attach failed: {error}",
 };

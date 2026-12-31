@@ -18,6 +18,18 @@ const RELEASES = JSON.parse(
 );
 const LATEST_RELEASE = RELEASES.releases?.[0];
 const LATEST_VERSION = LATEST_RELEASE?.version;
+const WORKSPACE_VERSION = (() => {
+  const cargo = readFileSync(new URL("../../Cargo.toml", import.meta.url), "utf8");
+  const packageSection = cargo.split(/^\[/m).find((section) => section.startsWith("workspace.package]"));
+  const versionMatch = packageSection && /^version\s*=\s*"([^"]+)"/m.exec(packageSection);
+  if (!versionMatch) throw new Error("could not read [workspace.package].version from Cargo.toml");
+  return versionMatch[1];
+})();
+const CURRENT_TAG = `v${WORKSPACE_VERSION}`;
+const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// Require a complete version token while still allowing punctuation and
+// suffixes such as "v1.2.3'da".
+const exactVersion = (version) => new RegExp(`${escapeRegExp(version)}(?![0-9A-Za-z-]|\\.[0-9A-Za-z])`);
 const DOC_PATHS = [
   "",
   "getting-started",
@@ -618,7 +630,7 @@ test("hero media sits right of copy on desktop, below install on phones, and hon
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
-test("docs navbar, wordmark reveal, brand tokens, theme toggle, and v1.1.0 freshness", async ({ page, request }) => {
+test(`docs navbar, wordmark reveal, brand tokens, theme toggle, and ${CURRENT_TAG} freshness`, async ({ page, request }) => {
   const tracker = trackPage(page);
   await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
 
@@ -716,7 +728,7 @@ test("docs navbar, wordmark reveal, brand tokens, theme toggle, and v1.1.0 fresh
   for (const path of ["", "getting-started", "standards", "benchmarks", "extensions", "swarm"]) {
     await page.goto(path ? `${BASE}${path}` : BASE, { waitUntil: "networkidle" });
     const bodyText = await page.locator("body").innerText();
-    expect(bodyText, `${path || "home"} contains v1.1.0`).toContain("v1.1.0");
+    expect(bodyText, `${path || "home"} contains ${CURRENT_TAG}`).toMatch(exactVersion(CURRENT_TAG));
     expect(bodyText, `${path || "home"} contains stale v1.0.5`).not.toMatch(/\bv?1\.0\.5\b/);
     expect(await brokenImages(page), `${path || "home"} broken images`).toEqual([]);
   }
@@ -757,6 +769,201 @@ test("search opens from docs, returns results, and navigates to mcp and benchmar
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
   expect(await brokenImages(page), "broken images").toEqual([]);
   await expectNoOverflow(page, "benchmarks desktop");
+});
+
+test("provider catalog searches, filters, paginates, and copies commands in EN and TR", async ({ page }) => {
+  const tracker = trackPage(page);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto(`${BASE}providers`, { waitUntil: "networkidle" });
+  const catalog = page.locator(".provider-catalog");
+  await expect(catalog).toBeVisible();
+  await expect(catalog).toHaveAttribute("data-locale", "en");
+  const cards = catalog.locator(".pc-card");
+  const summary = catalog.locator(".pc-summary");
+  const search = catalog.locator('input[type="search"]');
+
+  await expect(cards).toHaveCount(24);
+  await expect(summary).toHaveText("Showing 24 of 330 providers · 2587 models");
+  await expect(search).toHaveAttribute("aria-label", "Search providers and models");
+  await expect(catalog.locator('[data-tier-filter]')).toHaveCount(5);
+  await expect(catalog.locator("[data-capability]")).toHaveCount(4);
+
+  await search.fill("google-vertex-anthropic");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "google-vertex-anthropic");
+  await expect(summary).toHaveText("Showing 1 of 1 providers · 12 models");
+  await expect(cards.first().locator(".pc-reason")).toContainText("Vertex Anthropic rawPredict");
+  await expect(cards.first().locator(".pc-connect")).toHaveCount(0);
+  await expect(cards.first().locator(".pc-copy")).toHaveCount(0);
+
+  await search.fill("amazon-bedrock");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "amazon-bedrock");
+  await expect(cards.first().locator(".pc-reason")).toContainText("Bedrock wire dialect");
+  await expect(cards.first().locator(".pc-connect")).toHaveCount(0);
+
+  await search.fill("google vertex ai");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "google-vertex");
+  await expect(summary).toHaveText("Showing 1 of 1 providers · 5 models");
+  await expect(cards.first().locator(".pc-key")).toHaveText("Google Cloud ADC (no API key)");
+  await expect(cards.first().locator(".pc-connect")).toHaveCount(1);
+  await cards.first().locator(".pc-more").click();
+  const vertexModels = await cards.first().locator(".pc-model-id").allInnerTexts();
+  expect(vertexModels).toHaveLength(5);
+  expect(vertexModels.some((id) => id.includes("claude"))).toBe(false);
+  expect(vertexModels.some((id) => id.includes("image") || id.includes("tts"))).toBe(false);
+
+  await search.fill("custom endpoint");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "custom");
+  await expect(cards.first().locator(".pc-key")).toHaveText("configuration required");
+  await expect(cards.first().locator(".pc-connect")).toHaveCount(0);
+
+  await search.fill("NEON_AI_GATEWAY_BASE_URL");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "neon");
+  await expect(cards.first().locator(".pc-reason")).toContainText("--base-url");
+  await expect(cards.first().locator(".pc-connect")).toHaveCount(0);
+  await expect(cards.first().locator(".pc-copy")).toHaveCount(0);
+
+  await search.fill("wafer.ai");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "wafer.ai");
+  await expect(cards.first().locator(".pc-reason")).toContainText(
+    "unsupported characters",
+  );
+  await expect(cards.first().locator(".pc-connect")).toHaveCount(0);
+  await expect(cards.first().locator(".pc-copy")).toHaveCount(0);
+
+  await search.fill("qwen2.5-coder:7b");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "ollama");
+  await expect(cards.first()).toContainText("zero key");
+
+  await catalog.locator('[data-copy-provider="ollama"]').click();
+  await expect(catalog.locator('[data-copy-provider="ollama"]')).toHaveText("Copied");
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    "fcode providers connect ollama",
+  );
+
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () =>
+      Promise.reject(new DOMException("denied", "NotAllowedError"));
+  });
+  await catalog.locator('[data-copy-provider="ollama"]').click();
+  await expect(catalog.locator('[data-copy-provider="ollama"]')).toHaveText("Copy command");
+  await expect(catalog.locator("[data-copy-error]")).toHaveText(
+    "Copy failed, copy the command manually",
+  );
+  await page.evaluate(() => {
+    delete navigator.clipboard.writeText;
+  });
+  await catalog.locator('[data-copy-provider="ollama"]').click();
+  await expect(catalog.locator('[data-copy-provider="ollama"]')).toHaveText("Copied");
+  await expect(catalog.locator("[data-copy-error]")).toHaveCount(0);
+
+  await search.fill("OPENAI_API_KEY");
+  await expect(cards).toHaveCount(2);
+  const openaiCard = catalog.locator('.pc-card[data-provider="openai"]');
+  await expect(openaiCard).toHaveCount(1);
+  await expect(openaiCard.locator(".pc-model")).toHaveCount(4);
+  await openaiCard.locator(".pc-more").click();
+  await expect(openaiCard.locator(".pc-model")).toHaveCount(12);
+  await expect(openaiCard.locator(".pc-more")).toHaveAttribute("aria-expanded", "true");
+
+  await search.fill("GEMINI_API_KEY");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "gemini");
+  await expect(cards.first().locator(".pc-key")).toHaveText("GEMINI_API_KEY");
+
+  await search.fill("GITHUB_TOKEN");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "github-copilot");
+  await expect(cards.first().locator(".pc-key")).toHaveText("GITHUB_TOKEN");
+
+  await search.fill("AZURE_OPENAI_API_KEY");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "azure-openai");
+  await expect(cards.first().locator(".pc-key")).toHaveText("AZURE_OPENAI_API_KEY");
+
+  await search.fill("GOOGLE_API_KEY");
+  await expect(cards).toHaveCount(0);
+  await search.fill("COPILOT_GITHUB_TOKEN");
+  await expect(cards).toHaveCount(0);
+
+  await catalog.locator(".pc-clear").click();
+  await expect(cards).toHaveCount(24);
+  await catalog.locator('[data-tier-filter="popular"]').click();
+  await expect(cards).toHaveCount(14);
+  await catalog.locator('[data-capability="supported"]').click();
+  await expect(cards).toHaveCount(12);
+  await catalog.locator('[data-tier-filter="all"]').click();
+  await catalog.locator('[data-capability="supported"]').click();
+  await catalog.locator('[data-capability="local"]').click();
+  await expect(cards).toHaveCount(4);
+  await search.fill("custom endpoint");
+  await expect(cards).toHaveCount(0);
+  await catalog.locator(".pc-clear").click();
+
+  await catalog.locator(".pc-load").first().click();
+  await expect(cards).toHaveCount(48);
+  await catalog.locator(".pc-load-all").click();
+  await expect(cards).toHaveCount(330);
+  await search.fill("google-vertex-anthropic");
+  await expect(cards).toHaveCount(1);
+  await expect(summary).toHaveText("Showing 1 of 1 providers · 12 models");
+
+  await page.setViewportSize({ width: 375, height: 844 });
+  await page.goto(`${BASE}providers`, { waitUntil: "networkidle" });
+  await expectNoOverflow(page, "providers EN mobile");
+  await page.goto(`${BASE}tr/providers`, { waitUntil: "networkidle" });
+  await expectNoOverflow(page, "providers TR mobile");
+  const trCatalog = page.locator(".provider-catalog");
+  await expect(trCatalog).toHaveAttribute("data-locale", "tr");
+  await expect(trCatalog.locator(".pc-summary")).toHaveText(
+    "24 / 330 sağlayıcı gösteriliyor · 2587 model",
+  );
+  const trSearch = trCatalog.locator('input[type="search"]');
+  await expect(trSearch).toHaveAttribute("aria-label", "Sağlayıcı ve model ara");
+  await trSearch.fill("custom endpoint");
+  await expect(trCatalog.locator(".pc-card")).toHaveCount(1);
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-key")).toHaveText(
+    "yapılandırma gerekli",
+  );
+  await trSearch.fill("NEON_AI_GATEWAY_BASE_URL");
+  await expect(trCatalog.locator(".pc-card")).toHaveCount(1);
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-reason")).toContainText(
+    "--base-url",
+  );
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-copy")).toHaveCount(0);
+  await trSearch.fill("wafer.ai");
+  await expect(trCatalog.locator(".pc-card")).toHaveCount(1);
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-reason")).toContainText(
+    "desteklenmeyen karakterler",
+  );
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-copy")).toHaveCount(0);
+  await trSearch.fill("google vertex ai");
+  await expect(trCatalog.locator(".pc-card")).toHaveCount(1);
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-key")).toHaveText(
+    "Google Cloud ADC (API anahtarı yok)",
+  );
+  await trSearch.fill("qwen2.5-coder:7b");
+  await expect(trCatalog.locator(".pc-card")).toHaveCount(1);
+  await expect(trCatalog.locator(".pc-card").first()).toContainText("anahtarsız");
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-copy")).toHaveText("Komutu kopyala");
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () =>
+      Promise.reject(new DOMException("denied", "NotAllowedError"));
+  });
+  await trCatalog.locator('[data-copy-provider="ollama"]').click();
+  await expect(trCatalog.locator("[data-copy-error]")).toHaveText(
+    "Kopyalama başarısız, komutu elle kopyala",
+  );
+
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
 test("theme toggle, code copy, nav/sidebar navigation, and mobile menus work", async ({ page }) => {
@@ -933,7 +1140,7 @@ test("all internal links, images, demo captures, and page resources resolve with
       expect(response.status(), `${url} status`).toBeLessThan(400);
       const html = await response.text();
       expect(html, `${url} stale v1.0.5 marker`).not.toMatch(/\bv?1\.0\.5\b/);
-      expect(html, `${url} current v1.1.0 marker`).toContain("1.1.0");
+      expect(html, `${url} current ${CURRENT_TAG} marker`).toMatch(exactVersion(WORKSPACE_VERSION));
       for (const match of html.matchAll(/(?:href|src)="([^"]+)"/g)) {
         const value = match[1];
         if (!value || value.startsWith("#") || value.startsWith("data:") || value.startsWith("mailto:")) continue;
@@ -955,7 +1162,7 @@ test("all internal links, images, demo captures, and page resources resolve with
       await expectNoOverflow(page, `${url} desktop`);
       const text = await page.locator("body").innerText();
       expect(text, `${url} stale v1.0.5 text`).not.toMatch(/\bv?1\.0\.5\b/);
-      expect(text, `${url} current v1.1.0 text`).toContain("v1.1.0");
+      expect(text, `${url} current ${CURRENT_TAG} text`).toMatch(exactVersion(CURRENT_TAG));
     }
   }
   for (const file of DEMO_FILES) {
