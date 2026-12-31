@@ -182,15 +182,56 @@ fn redact_oauth_error(body: &str) -> String {
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("oauth_error");
-        let desc = value
-            .get("error_description")
-            .and_then(Value::as_str)
-            .unwrap_or("authorization request failed");
-        // description is provider-controlled text; keep it but cap length.
-        let desc = desc.chars().take(200).collect::<String>();
+        let desc = match error {
+            "authorization_pending" => "authorization pending",
+            "slow_down" => "slow down",
+            "access_denied" => "access denied",
+            "expired_token" => "device code expired",
+            "invalid_grant" => "invalid or expired grant",
+            "invalid_client" => "invalid client configuration",
+            "invalid_request" => "invalid request",
+            "unauthorized_client" => "client is not authorized",
+            "unsupported_grant_type" => "unsupported grant type",
+            _ => "authorization failed",
+        };
         return format!("{error}: {desc}");
     }
     "authorization request failed".to_string()
+}
+
+fn validate_oauth_endpoint(name: &str, url: &str) -> Result<(), ProviderError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(ProviderError::InvalidConfig(format!("missing {name}")));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (scheme, rest) = if let Some(rest) = lower.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = lower.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return Err(ProviderError::InvalidConfig(format!(
+            "{name} must use https (or http for loopback)"
+        )));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.split(']').next())
+        .unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0");
+    match scheme {
+        "https" => Ok(()),
+        "http" if is_loopback => Ok(()),
+        _ => Err(ProviderError::InvalidConfig(format!(
+            "{name} must use https (or http for loopback)"
+        ))),
+    }
 }
 
 fn form_encode(pairs: &[(&str, &str)]) -> String {
@@ -249,7 +290,8 @@ pub async fn start_device_authorization(
         .as_deref()
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| ProviderError::InvalidConfig("missing token_url".to_string()))?;
-    let _ = token_url;
+    validate_oauth_endpoint("device_authorization_url", endpoint)?;
+    validate_oauth_endpoint("token_url", token_url)?;
     if config.client_id.trim().is_empty() {
         return Err(ProviderError::InvalidConfig(
             "missing client_id".to_string(),
@@ -298,6 +340,7 @@ pub async fn poll_device_token(
         .as_deref()
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| ProviderError::InvalidConfig("missing token_url".to_string()))?;
+    validate_oauth_endpoint("token_url", endpoint)?;
     if config.client_id.trim().is_empty() || device_code.trim().is_empty() {
         return Err(ProviderError::InvalidConfig(
             "missing client_id or device_code".to_string(),
@@ -312,57 +355,50 @@ pub async fn poll_device_token(
     let body = response.body_text();
     let value: Value =
         serde_json::from_str(&body).unwrap_or_else(|_| Value::Object(Default::default()));
-    if response.is_success() {
-        let access_token = value
-            .get("access_token")
-            .and_then(Value::as_str)
-            .filter(|v| !v.trim().is_empty())
-            .ok_or_else(|| {
-                ProviderError::InvalidResponse("token response missing access_token".to_string())
-            })?
-            .to_string();
-        return Ok(DevicePoll::Authorized(OAuthToken {
-            access_token,
-            token_type: value
-                .get("token_type")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            refresh_token: value
-                .get("refresh_token")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            scope: value
-                .get("scope")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        }));
+    if let Some(error) = value.get("error").and_then(Value::as_str) {
+        return match error {
+            "authorization_pending" => Ok(DevicePoll::Pending {
+                interval: current_interval.max(1),
+            }),
+            "slow_down" => Ok(DevicePoll::SlowDown {
+                interval: current_interval.max(1).saturating_add(5),
+            }),
+            "access_denied" | "expired_token" | "invalid_grant" => Ok(DevicePoll::Terminal {
+                error: error.to_string(),
+                description: redact_oauth_error(&body),
+            }),
+            _ => Ok(DevicePoll::Terminal {
+                error: error.to_string(),
+                description: redact_oauth_error(&body),
+            }),
+        };
     }
-    let error = value
-        .get("error")
+    if !response.is_success() {
+        return Err(ProviderError::InvalidResponse(redact_oauth_error(&body)));
+    }
+    let access_token = value
+        .get("access_token")
         .and_then(Value::as_str)
-        .unwrap_or("oauth_error");
-    match error {
-        "authorization_pending" => Ok(DevicePoll::Pending {
-            interval: current_interval.max(1),
-        }),
-        "slow_down" => Ok(DevicePoll::SlowDown {
-            interval: current_interval.max(1).saturating_add(5),
-        }),
-        "access_denied" | "expired_token" | "invalid_grant" => Ok(DevicePoll::Terminal {
-            error: error.to_string(),
-            description: value
-                .get("error_description")
-                .and_then(Value::as_str)
-                .unwrap_or("authorization did not complete")
-                .chars()
-                .take(200)
-                .collect(),
-        }),
-        _ => Ok(DevicePoll::Terminal {
-            error: error.to_string(),
-            description: redact_oauth_error(&body),
-        }),
-    }
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            ProviderError::InvalidResponse("token response missing access_token".to_string())
+        })?
+        .to_string();
+    Ok(DevicePoll::Authorized(OAuthToken {
+        access_token,
+        token_type: value
+            .get("token_type")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        refresh_token: value
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        scope: value
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }))
 }
 
 /// Exchange a browser authorization code for a token.
@@ -385,6 +421,23 @@ pub async fn exchange_authorization_code(
         .as_deref()
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| ProviderError::InvalidConfig("missing token_url".to_string()))?;
+    validate_oauth_endpoint("token_url", endpoint)?;
+    if let Some(auth_url) = config
+        .authorization_url
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+    {
+        validate_oauth_endpoint("authorization_url", auth_url)?;
+    }
+    if let Some(redirect_uri) = redirect_uri.filter(|v| !v.trim().is_empty()) {
+        validate_oauth_endpoint("redirect_uri", redirect_uri)?;
+    } else if let Some(redirect_uri) = config
+        .redirect_uri
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+    {
+        validate_oauth_endpoint("redirect_uri", redirect_uri)?;
+    }
     if config.client_id.trim().is_empty() || code.trim().is_empty() {
         return Err(ProviderError::InvalidConfig(
             "missing client_id or code".to_string(),
@@ -435,26 +488,6 @@ pub async fn exchange_authorization_code(
             .and_then(Value::as_str)
             .map(str::to_string),
     })
-}
-
-/// Redact a secret-looking string for logs/errors.
-#[must_use]
-pub fn redact_secret(value: &str) -> String {
-    if value.trim().is_empty() {
-        return String::new();
-    }
-    "<redacted>".to_string()
-}
-
-/// Build a safe display of a provider connect result without secrets.
-#[must_use]
-pub fn safe_connect_status(provider_id: &str, method: ConnectMethod, ok: bool) -> String {
-    format!(
-        "provider={} method={} status={}",
-        provider_id,
-        method.as_str(),
-        if ok { "connected" } else { "failed" }
-    )
 }
 
 /// Helper for selecting method from catalog auth modes.
@@ -636,8 +669,39 @@ mod tests {
         assert_eq!(got, vec![ConnectMethod::DeviceCode, ConnectMethod::ApiKey]);
     }
 
-    #[test]
-    fn redact_secret_never_returns_value() {
-        assert_eq!(redact_secret("top-secret"), "<redacted>");
+    #[tokio::test]
+    async fn device_code_poll_treats_http_200_oauth_error_as_pending() {
+        let transport = MockTransport::new(vec![HttpResponse {
+            status: 200,
+            headers: Default::default(),
+            body: br#"{"error":"authorization_pending","error_description":"still waiting"}"#
+                .to_vec(),
+        }]);
+        let poll = poll_device_token(&transport, &cfg(), "dev-123", 2)
+            .await
+            .expect("poll");
+        assert_eq!(poll, DevicePoll::Pending { interval: 2 });
+    }
+
+    #[tokio::test]
+    async fn oauth_endpoints_require_https_except_loopback() {
+        let mut insecure = cfg();
+        insecure.token_url = Some("http://example.com/token".to_string());
+        let transport = MockTransport::new(vec![]);
+        let err = poll_device_token(&transport, &insecure, "dev-123", 2)
+            .await
+            .expect_err("must reject insecure endpoint");
+        assert!(err.to_string().contains("https"));
+
+        let mut loopback = cfg();
+        loopback.token_url = Some("http://127.0.0.1:8080/token".to_string());
+        loopback.device_authorization_url = Some("http://127.0.0.1:8080/device".to_string());
+        let transport = MockTransport::new(vec![HttpResponse::new(
+            200,
+            vec![],
+            br#"{"device_code":"d","user_code":"u","verification_uri":"http://127.0.0.1:8080/v","expires_in":600,"interval":5}"#.to_vec(),
+        )]);
+        let ok = start_device_authorization(&transport, &loopback).await;
+        assert!(ok.is_ok());
     }
 }

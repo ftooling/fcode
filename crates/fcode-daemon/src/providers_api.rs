@@ -30,7 +30,7 @@ use crate::provider_connect::{PendingBrowserFlow, PendingConnectFlow, PendingDev
 use crate::provider_pool::{discover_models_remote, probe_provider_key};
 use fcode_provider::{
     ConnectMethod, DevicePoll, OAuthConfig, exchange_authorization_code, poll_device_token,
-    start_device_authorization, supported_methods,
+    start_device_authorization,
 };
 
 use crate::state::DaemonState;
@@ -1088,20 +1088,11 @@ fn validate_provider_id(id: &str) -> Result<String, (StatusCode, Json<Value>)> {
 }
 
 fn provider_oauth_config(
-    catalog: &fcode_provider::FullCatalog,
-    id: &str,
+    _catalog: &fcode_provider::FullCatalog,
+    _id: &str,
     input: Option<OAuthConfig>,
 ) -> Option<OAuthConfig> {
-    if let Some(cfg) = input
-        && (cfg.supports_device_code() || cfg.supports_browser())
-    {
-        return Some(cfg);
-    }
-    // Catalog currently carries auth_modes only; no embedded OAuth endpoints.
-    // A provider may still be connected via device_code/browser when the caller
-    // supplies OAuth endpoints (official app config) through API/CLI.
-    let _ = catalog.provider(id);
-    None
+    input.filter(|cfg| cfg.supports_device_code() || cfg.supports_browser())
 }
 
 fn supported_connect_methods(
@@ -1109,14 +1100,17 @@ fn supported_connect_methods(
     id: &str,
     oauth: Option<&OAuthConfig>,
 ) -> Vec<ConnectMethod> {
-    let modes = catalog
-        .provider(id)
-        .map(|p| p.auth_modes.clone())
-        .unwrap_or_else(|| vec!["api_key".to_string()]);
-    let mut methods = supported_methods(&modes, oauth);
-    if !methods.iter().any(|m| matches!(m, ConnectMethod::ApiKey)) {
-        methods.push(ConnectMethod::ApiKey);
+    let mut methods = vec![ConnectMethod::ApiKey];
+    // Device/browser sign-in is available only when explicit OAuth endpoints are supplied.
+    // Catalog auth_modes may advertise OAuth capability, but runtime requires concrete endpoints.
+    if oauth.is_some_and(OAuthConfig::supports_device_code) {
+        methods.push(ConnectMethod::DeviceCode);
     }
+    if oauth.is_some_and(OAuthConfig::supports_browser) {
+        methods.push(ConnectMethod::Browser);
+    }
+    // Keep catalog id referenced for future provider-declared oauth metadata.
+    let _ = catalog.provider(id);
     methods
 }
 
@@ -1130,21 +1124,23 @@ fn method_not_supported(
         .map(|m| m.as_str())
         .collect::<Vec<_>>()
         .join(", ");
+    let hint = match method {
+        ConnectMethod::DeviceCode | ConnectMethod::Browser => {
+            " Provide oauth endpoints (client_id, token_url, and device_authorization_url/authorization_url) via API, or use --method api_key."
+        }
+        ConnectMethod::ApiKey => "",
+    };
     err(
         StatusCode::BAD_REQUEST,
         format!(
-            "provider `{id}` does not support method `{}`; supported: {supported}",
+            "provider `{id}` does not support method `{}` with current configuration; supported: {supported}.{hint}",
             method.as_str()
         ),
     )
 }
 
 fn new_flow_id(prefix: &str, provider_id: &str) -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
+    let nanos = jiff::Timestamp::now().as_nanosecond();
     format!("{prefix}-{provider_id}-{nanos:x}")
 }
 
@@ -1217,34 +1213,8 @@ async fn verify_provider_config(
         };
     }
 
-    let secrets_env = fcode_provider::config_store::load_secrets_env();
-    let secret = if let Some(secret) = api_key_override {
-        Some(secret)
-    } else if let Some(stored) = cfg
-        .keys
-        .iter()
-        .find(|key| key.enabled && key.api_key.is_some())
-        .and_then(|key| key.api_key.clone())
-    {
-        Some(stored)
-    } else {
-        let env = cfg.api_key_env.as_deref().or_else(|| {
-            PRESETS
-                .iter()
-                .find(|preset| preset.id == id)
-                .map(|preset| preset.api_key_env)
-                .filter(|env| !env.is_empty())
-        });
-        env.and_then(|env| {
-            secrets_env
-                .get(env)
-                .filter(|value| !value.trim().is_empty())
-                .cloned()
-                .or_else(|| std::env::var(env).ok())
-        })
-    };
     let local = crate::provider_backend::is_loopback_base(&cfg.base_url);
-    let secret = match secret {
+    let secret = match resolve_provider_secret(id, cfg, api_key_override) {
         Some(secret) => secret,
         None if local => "fcode-local-no-key".to_string(),
         None => {
@@ -1319,13 +1289,113 @@ fn persist_provider_config(
     })?;
     reload_pools(state);
     let ready = ready_set(state);
-    let entry = provider_entry(state, id, doc.providers.get(id), &ready, "custom");
+    let source = if fcode_provider::PRESETS.iter().any(|preset| preset.id == id) {
+        "preset"
+    } else {
+        "custom"
+    };
+    let entry = provider_entry(state, id, doc.providers.get(id), &ready, source);
     let models = doc
         .providers
         .get(id)
         .map(|c| c.chat_models.clone())
         .unwrap_or_default();
     Ok(json!({"provider": entry, "models": models}))
+}
+
+fn resolve_provider_secret(
+    id: &str,
+    cfg: &StoredProviderConfig,
+    api_key_override: Option<String>,
+) -> Option<String> {
+    if let Some(secret) = api_key_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(secret.to_string());
+    }
+    let secrets_env = fcode_provider::config_store::load_secrets_env();
+    let preset_env = PRESETS
+        .iter()
+        .find(|preset| preset.id == id)
+        .map(|preset| preset.api_key_env)
+        .filter(|env| !env.is_empty());
+    for key in cfg.keys.iter().filter(|key| key.enabled) {
+        if let Some(secret) = key
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(secret.to_string());
+        }
+        let key_env = key
+            .api_key_env
+            .as_deref()
+            .or(cfg.api_key_env.as_deref())
+            .or(preset_env);
+        if let Some(env) = key_env {
+            if let Some(secret) = secrets_env
+                .get(env)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                return Some(secret.to_string());
+            }
+            if let Ok(secret) = std::env::var(env)
+                && !secret.trim().is_empty()
+            {
+                return Some(secret);
+            }
+        }
+    }
+    let env = cfg.api_key_env.as_deref().or(preset_env);
+    env.and_then(|env| {
+        secrets_env
+            .get(env)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var(env)
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
+    })
+}
+
+fn apply_pending_endpoint(
+    cfg: &mut StoredProviderConfig,
+    base_url: &str,
+    wire: Option<&str>,
+) -> Result<bool, (StatusCode, Json<Value>)> {
+    let mut changed = false;
+    let base_url = base_url.trim();
+    if !base_url.is_empty() && cfg.base_url.trim() != base_url {
+        changed = true;
+        cfg.base_url = base_url.to_string();
+    }
+    if let Some(wire) = wire.map(str::trim).filter(|value| !value.is_empty()) {
+        let current = cfg.wire.as_deref().unwrap_or_default();
+        if current != wire {
+            changed = true;
+            cfg.wire = Some(wire.to_string());
+        }
+    }
+    if changed {
+        let wire_kind = parse_wire(cfg.wire.as_deref());
+        if wire_kind == WireKind::Vertex {
+            crate::provider_backend::validate_provider_base_url(&cfg.base_url)
+                .map_err(|reason| err(StatusCode::BAD_REQUEST, reason))?;
+        } else {
+            crate::provider_backend::guard_provider_endpoint(&cfg.base_url)
+                .map_err(|reason| err(StatusCode::BAD_REQUEST, reason))?;
+        }
+    }
+    Ok(changed)
 }
 async fn connect_provider(
     State(state): State<Arc<DaemonState>>,
@@ -1413,11 +1483,15 @@ async fn connect_provider(
     let wire = parse_wire(cfg.wire.as_deref());
     let local = crate::provider_backend::is_loopback_base(&cfg.base_url);
     let base_url_changed = cfg.base_url.trim() != original_base_url;
-    let requested_method = input
-        .method
-        .as_deref()
-        .and_then(ConnectMethod::parse)
-        .unwrap_or(ConnectMethod::ApiKey);
+    let requested_method = match input.method.as_deref() {
+        Some(raw) => ConnectMethod::parse(raw).ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                "method must be one of: api_key, device_code, browser",
+            )
+        })?,
+        None => ConnectMethod::ApiKey,
+    };
     let catalog = catalog_source
         .as_ref()
         .map(|Extension(source)| source.0.as_ref())
@@ -1503,12 +1577,8 @@ async fn connect_provider(
                     )
                 })?
                 .transport();
-            let secret_for_discovery = api_key.clone().or_else(|| {
-                cfg.keys
-                    .iter()
-                    .find(|k| k.enabled)
-                    .and_then(|k| k.api_key.clone())
-            });
+            let secret_for_discovery = resolve_provider_secret(&id, &cfg, api_key.clone())
+                .or_else(|| local.then(|| "fcode-local-no-key".to_string()));
             if (cfg.chat_models.is_empty() || local)
                 && let Some(secret) = secret_for_discovery
                 && let Ok(discovered) = discover_models_remote(
@@ -2011,6 +2081,152 @@ async fn settings_patch(
     Ok(Json(json!({ "ok": true })))
 }
 
+fn validate_wire_label(wire: &str) -> Result<(), (StatusCode, Json<Value>)> {
+    if fcode_provider::WireKind::parse(wire).is_none() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "unknown wire `{wire}`; use openai_chat, openai_responses, anthropic_messages, gemini_native, vertex, or ollama"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_endpoint_candidate(
+    id: &str,
+    base_url: &str,
+    wire: Option<&str>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let mut cfg = blank_config(id);
+    cfg.base_url = base_url.trim().to_string();
+    if let Some(wire) = wire.map(str::trim).filter(|value| !value.is_empty()) {
+        validate_wire_label(wire)?;
+        cfg.wire = Some(wire.to_string());
+    }
+    let wire_kind = parse_wire(cfg.wire.as_deref());
+    if wire_kind == WireKind::Vertex {
+        crate::provider_backend::validate_provider_base_url(&cfg.base_url)
+            .map_err(|reason| err(StatusCode::BAD_REQUEST, reason))?;
+    } else {
+        crate::provider_backend::guard_provider_endpoint(&cfg.base_url)
+            .map_err(|reason| err(StatusCode::BAD_REQUEST, reason))?;
+    }
+    if let Err(error) = crate::provider_backend::validate_provider_doc_entry_shape(id, &cfg) {
+        return Err(err(StatusCode::BAD_REQUEST, error.to_string()));
+    }
+    Ok(())
+}
+
+fn pkce_verifier() -> String {
+    // 32 bytes entropy encoded as URL-safe base64 without padding (43 chars).
+    let mut material = [0_u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut material).is_err() {
+            fill_pkce_fallback(&mut material);
+        }
+    } else {
+        fill_pkce_fallback(&mut material);
+    }
+    base64_url_nopad(&material)
+}
+
+fn fill_pkce_fallback(material: &mut [u8; 32]) {
+    let nanos = jiff::Timestamp::now().as_nanosecond().to_le_bytes();
+    let pid = std::process::id().to_le_bytes();
+    for (i, b) in material.iter_mut().enumerate() {
+        *b = nanos[i % nanos.len()] ^ pid[i % pid.len()] ^ ((i as u8).wrapping_mul(31));
+    }
+    let boxed = Box::new(0_u8);
+    let ptr = (&*boxed as *const u8 as usize).to_le_bytes();
+    for (i, b) in ptr.iter().enumerate() {
+        material[i] ^= *b;
+        material[i + 8] ^= *b;
+        material[i + 16] ^= *b;
+        material[i + 24] ^= *b;
+    }
+}
+
+fn pkce_challenge_s256(verifier: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(verifier.as_bytes());
+    base64_url_nopad(&digest)
+}
+
+fn base64_url_nopad(bytes: &[u8]) -> String {
+    const ALPH: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+        out.push(ALPH[((n >> 18) & 63) as usize] as char);
+        out.push(ALPH[((n >> 12) & 63) as usize] as char);
+        out.push(ALPH[((n >> 6) & 63) as usize] as char);
+        out.push(ALPH[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = (bytes[i] as u32) << 16;
+        out.push(ALPH[((n >> 18) & 63) as usize] as char);
+        out.push(ALPH[((n >> 12) & 63) as usize] as char);
+    } else if rem == 2 {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+        out.push(ALPH[((n >> 18) & 63) as usize] as char);
+        out.push(ALPH[((n >> 12) & 63) as usize] as char);
+        out.push(ALPH[((n >> 6) & 63) as usize] as char);
+    }
+    out
+}
+
+fn resolved_pending_endpoint(
+    root: Option<&ConfigRoot>,
+    id: &str,
+    base_url: Option<&str>,
+    wire: Option<&str>,
+) -> Result<(String, Option<String>), (StatusCode, Json<Value>)> {
+    let p_path = resolve_providers_path(root);
+    let doc = load_providers_from(&p_path).map_err(io_err)?;
+    let existing = doc
+        .providers
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| blank_config(id));
+    let mut resolved_base = existing.base_url.trim().to_string();
+    if let Some(url) = base_url.map(str::trim).filter(|v| !v.is_empty()) {
+        resolved_base = url.to_string();
+    }
+    let mut resolved_wire = existing.wire.clone();
+    if let Some(wire) = wire.map(str::trim).filter(|v| !v.is_empty()) {
+        validate_wire_label(wire)?;
+        resolved_wire = Some(wire.to_string());
+    }
+    if resolved_base.is_empty()
+        && let Some(entry) = fcode_provider::catalog_provider(id)
+    {
+        if let Some(reason) = entry.unsupported_reason() {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("provider `{id}` is unsupported: {reason}"),
+            ));
+        }
+        if !entry.base_url.trim().is_empty() {
+            resolved_base = entry.base_url.clone();
+        }
+    }
+    if resolved_base.is_empty() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "provider `{id}` requires a base_url; use Advanced settings or pass --base-url"
+            ),
+        ));
+    }
+    validate_endpoint_candidate(id, &resolved_base, resolved_wire.as_deref())?;
+    Ok((resolved_base, resolved_wire))
+}
+
 async fn connect_start(
     State(state): State<Arc<DaemonState>>,
     config_root: Option<Extension<ConfigRoot>>,
@@ -2038,46 +2254,25 @@ async fn connect_start(
         return Err(method_not_supported(&id, method, &methods));
     }
     let root = config_root.as_ref().map(|Extension(r)| r);
-    // Persist base_url/wire selection before flow when provided.
-    if input.base_url.is_some() || input.wire.is_some() {
-        let p_path = resolve_providers_path(root);
-        let mut doc = load_providers_from(&p_path).map_err(io_err)?;
-        let mut cfg = doc
-            .providers
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| blank_config(&id));
-        if let Some(url) = input
-            .base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            cfg.base_url = url.to_string();
-        }
-        if let Some(wire) = input
-            .wire
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            cfg.wire = Some(wire.to_string());
-        }
-        doc.providers.insert(id.clone(), cfg);
-        save_providers_to(&p_path, &doc).map_err(io_err)?;
-        reload_pools(&state);
-    }
+    state.connect_flows.cleanup_expired();
+    let (pending_base_url, pending_wire) =
+        resolved_pending_endpoint(root, &id, input.base_url.as_deref(), input.wire.as_deref())?;
 
     match method {
         ConnectMethod::ApiKey => Ok(Json(json!({
             "ok": true,
             "provider_id": id,
             "method": "api_key",
+            "base_url": pending_base_url,
+            "wire": pending_wire,
             "next": "submit api key to /api/v1/providers/connect"
         }))),
         ConnectMethod::DeviceCode => {
             let oauth = oauth.ok_or_else(|| {
-                err(StatusCode::BAD_REQUEST, "device_code sign-in requires oauth configuration (client_id, device_authorization_url, token_url)")
+                err(
+                    StatusCode::BAD_REQUEST,
+                    "device_code sign-in requires oauth configuration with client_id, device_authorization_url, and token_url; pass oauth in the API request or use --method api_key",
+                )
             })?;
             let backend = state.provider.as_ref().ok_or_else(|| {
                 err(
@@ -2110,6 +2305,8 @@ async fn connect_start(
                         .clone()
                         .or(Some(auth.verification_uri.clone())),
                     oauth: oauth.clone(),
+                    base_url: pending_base_url.clone(),
+                    wire: pending_wire.clone(),
                 }),
             );
             Ok(Json(json!({
@@ -2126,9 +2323,73 @@ async fn connect_start(
         }
         ConnectMethod::Browser => {
             let oauth = oauth.ok_or_else(|| {
-                err(StatusCode::BAD_REQUEST, "browser sign-in requires oauth configuration (client_id, authorization_url, token_url)")
+                err(
+                    StatusCode::BAD_REQUEST,
+                    "browser sign-in requires oauth configuration with client_id, authorization_url, and token_url; pass oauth in the API request or use --method api_key",
+                )
             })?;
             let flow_id = new_flow_id("br", &id);
+            let mut auth_url = oauth.authorization_url.clone().unwrap_or_default();
+            // Append minimal params when missing; caller may prebuild URL.
+            fn qenc(s: &str) -> String {
+                let mut out = String::with_capacity(s.len());
+                for b in s.bytes() {
+                    match b {
+                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                            out.push(char::from(b))
+                        }
+                        b' ' => out.push_str("%20"),
+                        _ => {
+                            out.push('%');
+                            out.push(char::from(b"0123456789ABCDEF"[(b >> 4) as usize]));
+                            out.push(char::from(b"0123456789ABCDEF"[(b & 0x0F) as usize]));
+                        }
+                    }
+                }
+                out
+            }
+            let sep = if auth_url.contains('?') { "&" } else { "?" };
+            let mut params: Vec<(String, String)> = Vec::new();
+            if !auth_url.contains("client_id=") {
+                params.push(("client_id".to_string(), oauth.client_id.clone()));
+            }
+            if !auth_url.contains("response_type=") {
+                params.push(("response_type".to_string(), "code".to_string()));
+            }
+            if let Some(scope) = oauth.scope.as_deref().filter(|v| !v.trim().is_empty())
+                && !auth_url.contains("scope=")
+            {
+                params.push(("scope".to_string(), scope.to_string()));
+            }
+            if let Some(redirect_uri) = oauth
+                .redirect_uri
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                && !auth_url.contains("redirect_uri=")
+            {
+                params.push(("redirect_uri".to_string(), redirect_uri.to_string()));
+            }
+            let code_verifier = pkce_verifier();
+            if !auth_url.contains("code_challenge=") {
+                params.push((
+                    "code_challenge".to_string(),
+                    pkce_challenge_s256(&code_verifier),
+                ));
+                params.push(("code_challenge_method".to_string(), "S256".to_string()));
+            }
+            if !params.is_empty() {
+                let mut q = String::new();
+                q.push_str(sep);
+                for (i, (k, v)) in params.iter().enumerate() {
+                    if i > 0 {
+                        q.push('&');
+                    }
+                    q.push_str(&qenc(k));
+                    q.push('=');
+                    q.push_str(&qenc(v));
+                }
+                auth_url.push_str(&q);
+            }
             state.connect_flows.insert(
                 flow_id.clone(),
                 PendingConnectFlow::Browser(PendingBrowserFlow {
@@ -2136,48 +2397,13 @@ async fn connect_start(
                     provider_id: id.clone(),
                     method,
                     expires_at: std::time::Instant::now() + std::time::Duration::from_secs(600),
-                    verification_url: oauth.authorization_url.clone(),
+                    verification_url: Some(auth_url.clone()),
                     oauth: oauth.clone(),
+                    base_url: pending_base_url.clone(),
+                    wire: pending_wire.clone(),
+                    code_verifier,
                 }),
             );
-            // Return authorization URL for manual open/paste-code flow. No local callback listener required.
-            let mut auth_url = oauth.authorization_url.clone().unwrap_or_default();
-            // Append minimal params when missing; caller may prebuild URL.
-            if !auth_url.contains("client_id=") {
-                fn qenc(s: &str) -> String {
-                    let mut out = String::with_capacity(s.len());
-                    for b in s.bytes() {
-                        match b {
-                            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                                out.push(char::from(b))
-                            }
-                            b' ' => out.push_str("%20"),
-                            _ => {
-                                out.push('%');
-                                out.push(char::from(b"0123456789ABCDEF"[(b >> 4) as usize]));
-                                out.push(char::from(b"0123456789ABCDEF"[(b & 0x0F) as usize]));
-                            }
-                        }
-                    }
-                    out
-                }
-                let sep = if auth_url.contains('?') { "&" } else { "?" };
-                let mut q = format!("{sep}client_id={}", qenc(&oauth.client_id));
-                if let Some(scope) = oauth.scope.as_deref().filter(|v| !v.trim().is_empty()) {
-                    q.push_str("&scope=");
-                    q.push_str(&qenc(scope));
-                }
-                if let Some(redirect_uri) = oauth
-                    .redirect_uri
-                    .as_deref()
-                    .filter(|v| !v.trim().is_empty())
-                {
-                    q.push_str("&redirect_uri=");
-                    q.push_str(&qenc(redirect_uri));
-                }
-                q.push_str("&response_type=code");
-                auth_url.push_str(&q);
-            }
             Ok(Json(json!({
                 "ok": true,
                 "provider_id": id,
@@ -2206,6 +2432,7 @@ async fn connect_poll(
     if flow_id.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "flow_id is required"));
     }
+    state.connect_flows.cleanup_expired();
     let Some(flow) = state.connect_flows.get(&flow_id) else {
         return Err(err(
             StatusCode::NOT_FOUND,
@@ -2238,9 +2465,14 @@ async fn connect_poll(
                 DevicePoll::Pending { interval } => Ok(Json(
                     json!({"ok": true, "status":"pending", "interval": interval}),
                 )),
-                DevicePoll::SlowDown { interval } => Ok(Json(
-                    json!({"ok": true, "status":"slow_down", "interval": interval}),
-                )),
+                DevicePoll::SlowDown { interval } => {
+                    state
+                        .connect_flows
+                        .update_device_interval(&flow_id, interval);
+                    Ok(Json(
+                        json!({"ok": true, "status":"slow_down", "interval": interval}),
+                    ))
+                }
                 DevicePoll::Terminal { error, description } => {
                     state.connect_flows.remove(&flow_id);
                     Ok(Json(
@@ -2256,6 +2488,18 @@ async fn connect_poll(
                         .get(&flow.provider_id)
                         .cloned()
                         .unwrap_or_else(|| blank_config(&flow.provider_id));
+                    let endpoint_changed =
+                        apply_pending_endpoint(&mut cfg, &flow.base_url, flow.wire.as_deref())?;
+                    if endpoint_changed {
+                        cfg.keys.clear();
+                        cfg.api_key_env = None;
+                    }
+                    if let Err(error) = crate::provider_backend::validate_provider_doc_entry_shape(
+                        &flow.provider_id,
+                        &cfg,
+                    ) {
+                        return Err(err(StatusCode::BAD_REQUEST, error.to_string()));
+                    }
                     store_api_key(&mut cfg, &token.access_token);
                     let test = verify_provider_config(
                         &state,
@@ -2301,7 +2545,8 @@ async fn connect_verify(
         .get(&id)
         .cloned()
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "unknown provider"))?;
-    let test = verify_provider_config(&state, &id, &cfg, None).await?;
+    let resolved = resolve_provider_secret(&id, &cfg, None);
+    let test = verify_provider_config(&state, &id, &cfg, resolved).await?;
     Ok(Json(
         json!({"ok": test.get("ok").and_then(Value::as_bool).unwrap_or(false), "provider_id": id, "test": test}),
     ))
@@ -2316,6 +2561,7 @@ async fn connect_complete(
     if flow_id.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "flow_id is required"));
     }
+    state.connect_flows.cleanup_expired();
     let Some(flow) = state.connect_flows.get(&flow_id) else {
         return Err(err(
             StatusCode::NOT_FOUND,
@@ -2336,20 +2582,24 @@ async fn connect_complete(
     if code.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "code is required"));
     }
-    // browser flow stores no oauth config currently; require oauth in request by reconstructing not possible.
-    // For now, treat code as an access token only when caller explicitly passes code_verifier == "token" (not used); otherwise fail safely.
-    // Better: store oauth config in browser flow too.
+
     let backend = state.provider.as_ref().ok_or_else(|| {
         err(
             StatusCode::SERVICE_UNAVAILABLE,
             "provider backend unavailable",
         )
     })?;
+    let code_verifier = input
+        .code_verifier
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or(Some(flow.code_verifier.as_str()));
     let token = exchange_authorization_code(
         &*backend.transport(),
         &flow.oauth,
         code,
-        input.code_verifier.as_deref(),
+        code_verifier,
         input.redirect_uri.as_deref(),
     )
     .await
@@ -2367,6 +2617,16 @@ async fn connect_complete(
         .get(&flow.provider_id)
         .cloned()
         .unwrap_or_else(|| blank_config(&flow.provider_id));
+    let endpoint_changed = apply_pending_endpoint(&mut cfg, &flow.base_url, flow.wire.as_deref())?;
+    if endpoint_changed {
+        cfg.keys.clear();
+        cfg.api_key_env = None;
+    }
+    if let Err(error) =
+        crate::provider_backend::validate_provider_doc_entry_shape(&flow.provider_id, &cfg)
+    {
+        return Err(err(StatusCode::BAD_REQUEST, error.to_string()));
+    }
     store_api_key(&mut cfg, &token.access_token);
     let test = verify_provider_config(
         &state,

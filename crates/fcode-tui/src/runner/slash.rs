@@ -786,7 +786,7 @@ pub(super) fn dispatch_slash(
         }
         "/connect" => match parse_connect_args(rest) {
             Err(error) => state.set_status(format!(
-                "connect: {error} · usage: /connect <id> [--method api_key|device_code|browser] [--key <api-key>] [--flow <id> --code <code>]"
+                "connect: {error} · usage: /connect <id> [--key <api-key>] [--key-env <ENV>] [--base-url <url>] [--wire <wire>] [--models a,b] | /connect <id> --method device_code|browser (requires explicit OAuth config via API) | /connect <id> --flow <id> --code <code>"
             )),
             Ok(args) => {
                 if let Some(id) = args.id.clone() {
@@ -822,50 +822,70 @@ pub(super) fn dispatch_slash(
                         match runtime.block_on(client.connect_start(start)) {
                             Ok(started) => {
                                 let flow_id = started["flow_id"].as_str().unwrap_or_default().to_string();
-                                let user_code = started["user_code"].as_str().unwrap_or("");
+                                let user_code = started["user_code"].as_str().unwrap_or("").to_string();
                                 let uri = started["verification_uri_complete"]
                                     .as_str()
                                     .or_else(|| started["verification_uri"].as_str())
-                                    .unwrap_or("");
+                                    .unwrap_or("")
+                                    .to_string();
                                 let interval = started["interval"].as_u64().unwrap_or(5).max(1);
+                                let expires_in = started["expires_in"].as_u64().unwrap_or(600).max(30);
                                 state.push_system(format!(
                                     "connect `{id}` · device code sign-in\n  code: {user_code}\n  verify: {uri}\n  flow: {flow_id}\nComplete verification in any browser (works over SSH), then wait; fcode is polling."
                                 ));
                                 state.set_status(format!("device sign-in pending · code {user_code}"));
-                                // Poll synchronously so the command completes with a confirmed connection.
                                 let poll_client = client.clone();
                                 let poll_id = id.clone();
                                 let poll_flow = flow_id.clone();
-                                let outcome = runtime.block_on(async move {
+                                let poll_tx = tx.clone();
+                                runtime.spawn(async move {
                                     let mut wait = interval;
-                                    loop {
-                                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                                    let deadline = std::time::Instant::now()
+                                        + std::time::Duration::from_secs(expires_in);
+                                    let outcome = loop {
+                                        if std::time::Instant::now() >= deadline {
+                                            break Err("device code flow expired before authorization completed".to_string());
+                                        }
+                                        let sleep_for = std::time::Duration::from_secs(wait)
+                                            .min(deadline.saturating_duration_since(std::time::Instant::now()));
+                                        if sleep_for.is_zero() {
+                                            break Err("device code flow expired before authorization completed".to_string());
+                                        }
+                                        tokio::time::sleep(sleep_for).await;
                                         let res = poll_client.connect_poll(json!({"flow_id": poll_flow})).await;
                                         match res {
-                                            Ok(v) if v["status"].as_str() == Some("authorized") => return Ok(v),
+                                            Ok(v) if v["status"].as_str() == Some("authorized") => break Ok(v),
                                             Ok(v) if v["status"].as_str() == Some("pending") || v["status"].as_str() == Some("slow_down") => {
                                                 wait = v["interval"].as_u64().unwrap_or(wait).max(1);
                                             }
-                                            Ok(v) => return Err(v["error"].as_str().unwrap_or("authorization did not complete").to_string()),
-                                            Err(e) => return Err(e),
+                                            Ok(v) => break Err(v["error"].as_str().unwrap_or("authorization did not complete").to_string()),
+                                            Err(e) => break Err(e),
+                                        }
+                                    };
+                                    match outcome {
+                                        Ok(res) => {
+                                            let ok = res["test"]["ok"].as_bool().unwrap_or(false);
+                                            let detail = if ok {
+                                                format!("{} model(s)", res["test"]["models_count"].as_u64().unwrap_or(0))
+                                            } else {
+                                                res["test"]["error"].as_str().unwrap_or("verification failed").to_string()
+                                            };
+                                            let _ = poll_tx.send(UiEvent::ActionDone {
+                                                message: format!(
+                                                    "connect `{poll_id}` · device sign-in {} · {detail}",
+                                                    if ok { "verified" } else { "saved (test failed)" }
+                                                ),
+                                                session: None,
+                                            });
+                                        }
+                                        Err(error) => {
+                                            let _ = poll_tx.send(UiEvent::ActionDone {
+                                                message: format!("connect failed: {error}"),
+                                                session: None,
+                                            });
                                         }
                                     }
                                 });
-                                match outcome {
-                                    Ok(res) => {
-                                        let ok = res["test"]["ok"].as_bool().unwrap_or(false);
-                                        state.push_system(format!(
-                                            "connect `{poll_id}` · device sign-in {} · {}",
-                                            if ok { "verified" } else { "saved (test failed)" },
-                                            if ok { format!("{} model(s)", res["test"]["models_count"].as_u64().unwrap_or(0)) } else { res["test"]["error"].as_str().unwrap_or("verification failed").to_string() }
-                                        ));
-                                        state.set_status(format!("provider `{poll_id}` {}", if ok { "connected" } else { "saved" }));
-                                    }
-                                    Err(error) => {
-                                        state.push_system(format!("connect failed: {error}"));
-                                        state.set_status("connect failed");
-                                    }
-                                }
                             }
                             Err(error) => {
                                 state.push_system(format!("connect failed: {error}"));
@@ -893,7 +913,7 @@ pub(super) fn dispatch_slash(
                                 state.set_status("connect failed");
                             }
                         }
-                    } else {
+                    } else if method == "api_key" || method == "key" || method == "apikey" {
                         let body = connect_request_body(&args)?;
                         match runtime.block_on(client.connect_provider(body)) {
                             Ok(res) => {
@@ -927,6 +947,11 @@ pub(super) fn dispatch_slash(
                                 state.set_status("connect failed");
                             }
                         }
+                    } else {
+                        state.push_system(format!(
+                            "connect failed: unknown method `{method}`; use api_key, device_code, or browser"
+                        ));
+                        state.set_status("connect failed");
                     }
                 } else {
                     let local = runtime
@@ -2349,6 +2374,30 @@ fn parse_connect_args(rest: &str) -> Result<ConnectArgs, String> {
     if args.code.is_some() && args.flow_id.is_none() {
         return Err("--code requires --flow <flow_id>".to_string());
     }
+    if args.flow_id.is_some() && args.code.is_none() {
+        return Err("--flow requires --code <code>".to_string());
+    }
+    if let Some(method) = args.method.as_deref() {
+        let normalized = method.trim().to_ascii_lowercase();
+        let known = matches!(
+            normalized.as_str(),
+            "api_key"
+                | "apikey"
+                | "key"
+                | "device_code"
+                | "device"
+                | "oauth_device"
+                | "device-code"
+                | "browser"
+                | "pkce"
+                | "oauth_browser"
+        );
+        if !known {
+            return Err(format!(
+                "unknown method `{method}`; use api_key, device_code, or browser"
+            ));
+        }
+    }
     Ok(args)
 }
 
@@ -2745,6 +2794,24 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn connect_args_support_method_flow_and_code() {
+        let device = parse_connect_args("openai --method device_code").expect("device");
+        assert_eq!(device.id.as_deref(), Some("openai"));
+        assert_eq!(device.method.as_deref(), Some("device_code"));
+
+        let browser = parse_connect_args("openai --method browser").expect("browser");
+        assert_eq!(browser.method.as_deref(), Some("browser"));
+
+        let complete = parse_connect_args(
+            "openai --flow flow-123 --code auth-code --code-verifier verifier-1",
+        )
+        .expect("complete");
+        assert_eq!(complete.flow_id.as_deref(), Some("flow-123"));
+        assert_eq!(complete.code.as_deref(), Some("auth-code"));
+        assert_eq!(complete.code_verifier.as_deref(), Some("verifier-1"));
+    }
+
+    #[test]
     fn connect_args_reject_incomplete_manual_flags() {
         assert!(parse_connect_args("--base-url").is_err());
         assert!(parse_connect_args("openai --models ,").is_err());
@@ -2753,12 +2820,101 @@ pub(super) mod tests {
         assert!(parse_connect_args("openai sk-positional").is_err());
         assert!(parse_connect_args("--key-env OPENAI_API_KEY").is_err());
         assert!(parse_connect_args("--base-url https://api.example.invalid/v1").is_err());
+        assert!(parse_connect_args("openai --flow flow-only").is_err());
+        assert!(parse_connect_args("openai --code code-only").is_err());
+        assert!(parse_connect_args("openai --method websocket").is_err());
         let keyenv = parse_connect_args("openai --key-env OPENAI_API_KEY").expect("args");
         assert_eq!(keyenv.key_env.as_deref(), Some("OPENAI_API_KEY"));
         let local = parse_connect_args("ollama --wire ollama").expect("args");
         assert_eq!(local.id.as_deref(), Some("ollama"));
         assert!(parse_connect_args("").expect("catalog").id.is_none());
         assert!(connect_request_body(&ConnectArgs::default()).is_err());
+    }
+
+    #[test]
+    fn connect_device_flow_polls_in_background_without_blocking_dispatch() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (body, delay_ms) = if req.starts_with("POST /api/v1/providers/connect/start") {
+                    (r#"{"ok":true,"provider_id":"openai","method":"device_code","flow_id":"flow-1","user_code":"ABCD-EFGH","verification_uri":"https://issuer.test/verify","interval":1,"expires_in":600}"#.to_string(), 0)
+                } else if req.starts_with("POST /api/v1/providers/connect/poll") {
+                    let count = hits_srv.fetch_add(1, Ordering::SeqCst);
+                    if count == 0 {
+                        (
+                            r#"{"ok":true,"status":"pending","interval":1}"#.to_string(),
+                            0,
+                        )
+                    } else {
+                        (r#"{"ok":true,"status":"authorized","provider":{"id":"openai"},"test":{"ok":true,"models_count":2},"models":["gpt-4o"]}"#.to_string(), 300)
+                    }
+                } else {
+                    (r#"{"error":"unexpected"}"#.to_string(), 0)
+                };
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let client = DaemonClient::new(format!("http://{addr}")).expect("client");
+        let (tx, rx) = mpsc::sync_channel::<UiEvent>(16);
+        let active = Arc::new(Mutex::new(None));
+        let mut state = AppState::default();
+
+        let started = std::time::Instant::now();
+        let result = dispatch_slash(
+            "/connect openai --method device_code",
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        );
+        assert!(result.is_ok());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "dispatch should return before device-code polling completes"
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|m| m.text.contains("device code sign-in") && m.text.contains("ABCD-EFGH")),
+            "start instructions should be visible immediately"
+        );
+
+        let event = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("background poll result");
+        match event {
+            UiEvent::ActionDone { message, .. } => {
+                assert!(message.contains("device sign-in verified"));
+                assert!(message.contains("2 model(s)"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 
     #[test]

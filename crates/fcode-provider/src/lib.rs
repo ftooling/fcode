@@ -76,8 +76,7 @@ pub use vertex::{AdcCredential, VertexAuth, vertex_url};
 
 pub use connect::{
     ConnectMethod, DeviceAuthorization, DevicePoll, OAuthConfig, OAuthToken,
-    exchange_authorization_code, poll_device_token, redact_secret, safe_connect_status,
-    start_device_authorization, supported_methods,
+    exchange_authorization_code, poll_device_token, start_device_authorization, supported_methods,
 };
 pub use wire::{
     ChatChoice, ChatMessage, ChatRequest, ChatResponse, ChatRole, FunctionCall, FunctionDefinition,
