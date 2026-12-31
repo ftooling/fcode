@@ -163,15 +163,16 @@ fn info_output(entry: &packs::PackCatalogEntry, json: bool) -> Result<(), String
     Ok(())
 }
 
+fn resolve_packs_command(args: &mut Vec<String>) -> String {
+    match args.first() {
+        Some(first) if !first.starts_with('-') => args.remove(0),
+        _ => "search".to_string(),
+    }
+}
+
 pub(super) fn cmd_packs(args: Vec<String>) -> Result<(), String> {
     let mut args = args;
-    let command = args
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "search".to_string());
-    if !args.is_empty() {
-        args.remove(0);
-    }
+    let command = resolve_packs_command(&mut args);
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     match command.as_str() {
         "search" => {
@@ -406,6 +407,34 @@ mod tests {
         assert_eq!(positionals, vec!["demo"]);
         assert!(enable);
         assert!(yes);
+    }
+
+    #[test]
+    fn leading_options_default_to_search_and_keep_options() {
+        let mut args = vec![
+            "--json".to_string(),
+            "--catalog".to_string(),
+            "fixture.json".to_string(),
+        ];
+        assert_eq!(resolve_packs_command(&mut args), "search");
+        assert_eq!(args, vec!["--json", "--catalog", "fixture.json"]);
+        let (flags, positionals, _, _, _) =
+            parse_catalog_flags(args, true, false, false).expect("parse default search flags");
+        assert!(flags.json);
+        assert_eq!(flags.catalog.as_deref(), Some("fixture.json"));
+        assert!(positionals.is_empty());
+
+        let mut explicit = vec!["install".to_string(), "demo".to_string()];
+        assert_eq!(resolve_packs_command(&mut explicit), "install");
+        assert_eq!(explicit, vec!["demo"]);
+
+        let mut unknown = vec!["bogus".to_string()];
+        assert_eq!(resolve_packs_command(&mut unknown), "bogus");
+        assert!(unknown.is_empty());
+
+        let mut empty: Vec<String> = Vec::new();
+        assert_eq!(resolve_packs_command(&mut empty), "search");
+        assert!(empty.is_empty());
     }
 
     #[test]

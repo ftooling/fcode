@@ -409,6 +409,9 @@ pub fn parse_public_key(raw: &str) -> Result<Vec<u8>, String> {
 ///
 /// Returns an error when the file cannot be read or the key is not 32 bytes.
 pub fn load_public_key(spec: &str) -> Result<Vec<u8>, String> {
+    if let Ok(key) = parse_public_key(spec) {
+        return Ok(key);
+    }
     let path = Path::new(spec);
     if path.is_file() {
         let bytes = std::fs::read(path)
@@ -579,6 +582,41 @@ fn save_installed_map(path: &Path, packs: &BTreeMap<String, InstalledPack>) -> R
     crate::config_raw::atomic_write(path, &text)
 }
 
+fn installed_map_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+struct InstalledMapLock {
+    file: std::fs::File,
+}
+
+impl Drop for InstalledMapLock {
+    fn drop(&mut self) {
+        use fs2::FileExt;
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
+fn lock_installed_map(path: &Path) -> Result<InstalledMapLock, String> {
+    use fs2::FileExt;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(installed_map_lock_path(path))
+        .map_err(|error| format!("cannot open installed pack metadata lock: {error}"))?;
+    file.lock_exclusive()
+        .map_err(|error| format!("cannot lock installed pack metadata: {error}"))?;
+    Ok(InstalledMapLock { file })
+}
+
 /// Read the installed pack metadata for one catalog name.
 ///
 /// # Errors
@@ -595,6 +633,28 @@ fn parse_installed_manifest_name(path: &Path) -> Result<String, String> {
         .map_err(|error| format!("cannot read {}: {error}", manifest_path.display()))?;
     let manifest = fcode_plugin::parse_manifest(&text).map_err(|error| error.to_string())?;
     Ok(manifest.name)
+}
+
+fn ensure_manifest_name_available(
+    workspace: &Path,
+    paths: &PackPaths,
+    manifest_name: &str,
+    allowed_path: &Path,
+) -> Result<(), String> {
+    let discovery = extensions::discover_plugins_in(workspace, &paths.user_root, &paths.state_path);
+    let allowed = dunce::canonicalize(allowed_path).ok();
+    for plugin in &discovery.plugins {
+        if plugin.scope != "user" || plugin.manifest.name != manifest_name {
+            continue;
+        }
+        let root = dunce::canonicalize(&plugin.root).ok();
+        if root != allowed {
+            return Err(format!(
+                "another user plugin already declares manifest name `{manifest_name}`; refusing to change its enabled state"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn install_catalog_entry(
@@ -660,7 +720,14 @@ fn install_pack_impl(
         .find(name)
         .cloned()
         .ok_or_else(|| format!("pack `{name}` is not present in the verified catalog"))?;
+    let _metadata_lock = lock_installed_map(&paths.metadata_path)?;
     let mut installed = load_installed_map(&paths.metadata_path)?;
+    if installed.contains_key(&entry.name) {
+        return Err(format!(
+            "pack `{}` is already installed; run `fcode packs update {}` to change its pin",
+            entry.name, entry.name
+        ));
+    }
     let path = install_catalog_entry(&entry, &paths.user_root, allow_local)?;
     let manifest_name = match parse_installed_manifest_name(&path) {
         Ok(name) => name,
@@ -669,6 +736,10 @@ fn install_pack_impl(
             return Err(error);
         }
     };
+    if let Err(error) = ensure_manifest_name_available(workspace, paths, &manifest_name, &path) {
+        let _ = std::fs::remove_dir_all(&path);
+        return Err(error);
+    }
     if let Err(error) = extensions::set_plugin_enabled_in(
         workspace,
         &paths.user_root,
@@ -678,9 +749,6 @@ fn install_pack_impl(
     ) {
         let _ = std::fs::remove_dir_all(&path);
         return Err(error);
-    }
-    if entry.name != manifest_name {
-        let _ = extensions::persist_plugin_enabled(&paths.state_path, &entry.name, false);
     }
     let record = InstalledPack {
         entry: entry.clone(),
@@ -844,10 +912,7 @@ pub struct UpdateOutcome {
 }
 
 fn backup_destination(root: &Path, name: &Path) -> PathBuf {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
+    let nonce = jiff::Timestamp::now().as_nanosecond();
     let leaf = name
         .file_name()
         .map(|value| value.to_string_lossy().to_string())
@@ -888,6 +953,7 @@ fn apply_pack_update_impl(
             plan.name, plan.old_commit, plan.new_commit
         ));
     }
+    let _metadata_lock = lock_installed_map(&paths.metadata_path)?;
     let mut installed = load_installed_map(&paths.metadata_path)?;
     let current = installed
         .get(&plan.name)
@@ -899,18 +965,7 @@ fn apply_pack_update_impl(
             plan.name
         ));
     }
-    let discovery = extensions::discover_plugins_in(workspace, &paths.user_root, &paths.state_path);
-    let plugin = discovery
-        .plugins
-        .iter()
-        .find(|plugin| plugin.scope == "user" && plugin.manifest.name == plan.record.manifest_name)
-        .ok_or_else(|| {
-            format!(
-                "installed plugin `{}` is missing from the plugin root",
-                plan.record.manifest_name
-            )
-        })?;
-    let old_root = plugin.root.clone();
+    let old_root = PathBuf::from(&current.installed_path);
     let metadata = std::fs::symlink_metadata(&old_root)
         .map_err(|error| format!("cannot inspect installed plugin: {error}"))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -944,6 +999,13 @@ fn apply_pack_update_impl(
         }
     };
     if new_manifest_name != plan.record.manifest_name {
+        if let Err(error) =
+            ensure_manifest_name_available(workspace, paths, &new_manifest_name, &new_path)
+        {
+            let _ = std::fs::remove_dir_all(&new_path);
+            let _ = std::fs::rename(&backup, &old_root);
+            return Err(error);
+        }
         if let Err(error) =
             extensions::persist_plugin_enabled(&paths.state_path, &plan.record.manifest_name, false)
         {
@@ -1072,27 +1134,24 @@ pub struct RemoveOutcome {
 /// Returns an error when the pack is not installed or cannot be removed safely.
 pub fn remove_pack(
     paths: &PackPaths,
-    workspace: &Path,
+    _workspace: &Path,
     name: &str,
 ) -> Result<RemoveOutcome, String> {
+    let _metadata_lock = lock_installed_map(&paths.metadata_path)?;
     let mut installed = load_installed_map(&paths.metadata_path)?;
-    let record = installed.get(name).cloned();
-    let manifest_name = record
-        .as_ref()
-        .map_or_else(|| name.to_string(), |entry| entry.manifest_name.clone());
+    let record = installed
+        .get(name)
+        .cloned()
+        .ok_or_else(|| format!("pack `{name}` is not installed from a signed catalog"))?;
+    let manifest_name = record.manifest_name.clone();
     let removed_path = extensions::remove_user_plugin_in(
-        workspace,
         &paths.user_root,
         &paths.state_path,
+        Path::new(&record.installed_path),
         &manifest_name,
     )?;
-    if manifest_name != name {
-        let _ = extensions::persist_plugin_enabled(&paths.state_path, name, false);
-    }
-    if record.is_some() {
-        installed.remove(name);
-        save_installed_map(&paths.metadata_path, &installed)?;
-    }
+    installed.remove(name);
+    save_installed_map(&paths.metadata_path, &installed)?;
     Ok(RemoveOutcome {
         name: name.to_string(),
         manifest_name,
@@ -1173,10 +1232,14 @@ mod tests {
         }
     }
 
-    fn manifest_text(version: &str) -> String {
+    fn named_manifest(name: &str, version: &str) -> String {
         format!(
-            "name = \"demo-pack\"\nversion = \"{version}\"\ndescription = \"Fixture pack\"\ncapabilities = [\"commands.register\", \"process\"]\n\n[[commands]]\nname = \"status\"\ndescription = \"Return fixture status\"\nexecutable = \"echo\"\nargs = [\"ok\"]\n"
+            "name = \"{name}\"\nversion = \"{version}\"\ndescription = \"Fixture pack\"\ncapabilities = [\"commands.register\", \"process\"]\n\n[[commands]]\nname = \"status\"\ndescription = \"Return fixture status\"\nexecutable = \"echo\"\nargs = [\"ok\"]\n"
         )
+    }
+
+    fn manifest_text(version: &str) -> String {
+        named_manifest("demo-pack", version)
     }
 
     fn run_git(cwd: &Path, args: &[&str]) -> String {
@@ -1644,5 +1707,292 @@ mod tests {
         assert!(discovery.plugins.is_empty());
         let state = extensions::load_plugin_enable_state(&paths.state_path);
         assert!(!state.enables("user", "demo-pack"));
+    }
+
+    #[test]
+    fn inline_public_key_is_parsed_before_filesystem_lookup() {
+        struct RestoreCurrentDir(PathBuf);
+
+        impl Drop for RestoreCurrentDir {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let attacker = key_pair(99);
+        let attacker_raw = attacker.public_key().as_ref().to_vec();
+        std::fs::write(dir.path().join(OFFICIAL_CATALOG_PUBKEY_HEX), &attacker_raw)
+            .expect("plant official-name key file");
+        let custom_key = key_pair(5);
+        let custom_hex = hex_encode(custom_key.public_key().as_ref());
+        std::fs::write(dir.path().join(&custom_hex), &attacker_raw)
+            .expect("plant custom-name key file");
+
+        let original = std::env::current_dir().expect("current dir");
+        std::env::set_current_dir(dir.path()).expect("enter temp cwd");
+        let _restore = RestoreCurrentDir(original);
+
+        let official =
+            load_public_key(OFFICIAL_CATALOG_PUBKEY_HEX).expect("official inline key loads");
+        assert_eq!(
+            official,
+            parse_public_key(OFFICIAL_CATALOG_PUBKEY_HEX).expect("official key bytes")
+        );
+        assert_ne!(official, attacker_raw);
+
+        let custom = load_public_key(&custom_hex).expect("custom inline key loads");
+        assert_eq!(custom, custom_key.public_key().as_ref());
+        assert_ne!(custom, attacker_raw);
+    }
+
+    #[test]
+    fn remove_requires_an_installed_pack_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let paths = PackPaths::from_config_dir(&config);
+        let manual_dir = paths.user_root.join("manual");
+        std::fs::create_dir_all(&manual_dir).expect("manual plugin dir");
+        std::fs::write(
+            manual_dir.join("fcode-plugin.toml"),
+            named_manifest("manual", "0.1.0"),
+        )
+        .expect("write manual manifest");
+
+        let error = remove_pack(&paths, &workspace, "manual")
+            .expect_err("manual plugins are not pack removals");
+        assert!(error.contains("not installed"), "{error}");
+        assert!(manual_dir.join("fcode-plugin.toml").is_file());
+    }
+
+    #[test]
+    fn remove_uses_recorded_path_and_removes_broken_packs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let paths = PackPaths::from_config_dir(&config);
+
+        let broken_dir = paths.user_root.join("broken-pack");
+        std::fs::create_dir_all(&broken_dir).expect("broken dir");
+        std::fs::write(broken_dir.join("fcode-plugin.toml"), "name = [broken")
+            .expect("write broken manifest");
+        extensions::persist_plugin_enabled(&paths.state_path, "broken-pack", true)
+            .expect("enable state");
+        let entry = strict_entry("broken-pack");
+        let map = BTreeMap::from([(
+            entry.name.clone(),
+            InstalledPack {
+                entry,
+                manifest_name: "broken-pack".to_string(),
+                installed_path: broken_dir.display().to_string(),
+            },
+        )]);
+        save_installed_map(&paths.metadata_path, &map).expect("write metadata");
+
+        let removed = remove_pack(&paths, &workspace, "broken-pack").expect("broken pack removed");
+        assert_eq!(removed.manifest_name, "broken-pack");
+        assert!(!broken_dir.exists());
+        assert!(
+            load_installed_pack(&paths, "broken-pack")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !extensions::load_plugin_enable_state(&paths.state_path).enables("user", "broken-pack")
+        );
+    }
+
+    #[test]
+    fn remove_binds_to_recorded_path_not_duplicate_manifest_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let paths = PackPaths::from_config_dir(&config);
+        let other_dir = paths.user_root.join("a-other");
+        let recorded_dir = paths.user_root.join("z-recorded");
+        for plugin_dir in [&other_dir, &recorded_dir] {
+            std::fs::create_dir_all(plugin_dir).expect("plugin dir");
+            std::fs::write(
+                plugin_dir.join("fcode-plugin.toml"),
+                named_manifest("shared", "0.1.0"),
+            )
+            .expect("write manifest");
+        }
+        let entry = strict_entry("shared-pack");
+        let map = BTreeMap::from([(
+            entry.name.clone(),
+            InstalledPack {
+                entry,
+                manifest_name: "shared".to_string(),
+                installed_path: recorded_dir.display().to_string(),
+            },
+        )]);
+        save_installed_map(&paths.metadata_path, &map).expect("write metadata");
+
+        remove_pack(&paths, &workspace, "shared-pack").expect("recorded path removed");
+        assert!(!recorded_dir.exists());
+        assert!(other_dir.join("fcode-plugin.toml").is_file());
+        assert!(
+            load_installed_pack(&paths, "shared-pack")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn remove_cleans_metadata_when_recorded_directory_is_already_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let paths = PackPaths::from_config_dir(&config);
+        std::fs::create_dir_all(&paths.user_root).expect("user root");
+        extensions::persist_plugin_enabled(&paths.state_path, "gone-manifest", true)
+            .expect("enable state");
+        let entry = strict_entry("gone-pack");
+        let recorded_dir = paths.user_root.join("gone-pack");
+        let map = BTreeMap::from([(
+            entry.name.clone(),
+            InstalledPack {
+                entry,
+                manifest_name: "gone-manifest".to_string(),
+                installed_path: recorded_dir.display().to_string(),
+            },
+        )]);
+        save_installed_map(&paths.metadata_path, &map).expect("write metadata");
+
+        let removed = remove_pack(&paths, &workspace, "gone-pack").expect("stale record removed");
+        assert_eq!(removed.manifest_name, "gone-manifest");
+        assert!(!recorded_dir.exists());
+        assert!(load_installed_pack(&paths, "gone-pack").unwrap().is_none());
+        assert!(
+            !extensions::load_plugin_enable_state(&paths.state_path)
+                .enables("user", "gone-manifest")
+        );
+    }
+
+    #[test]
+    fn install_rejects_an_already_installed_catalog_name_before_cloning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let paths = PackPaths::from_config_dir(&config);
+        let entry = strict_entry("demo-pack");
+        let map = BTreeMap::from([(
+            entry.name.clone(),
+            InstalledPack {
+                entry: entry.clone(),
+                manifest_name: "demo-pack".to_string(),
+                installed_path: paths.user_root.join("demo-pack").display().to_string(),
+            },
+        )]);
+        save_installed_map(&paths.metadata_path, &map).expect("write metadata");
+        let catalog = strict_catalog(vec![entry]);
+
+        let error = install_pack_local(&catalog, &paths, &workspace, "demo-pack", false)
+            .expect_err("existing catalog name must go through update");
+        assert!(error.contains("already installed"), "{error}");
+        assert!(error.contains("update"), "{error}");
+        assert!(!paths.user_root.join("demo-pack").exists());
+    }
+
+    #[test]
+    fn manifest_collision_and_catalog_name_state_are_preserved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let paths = PackPaths::from_config_dir(&config);
+        let repo = FixtureRepo::new(dir.path());
+        let (commit, sha) = repo.publish("0.1.0");
+
+        let manual_dir = paths.user_root.join("other");
+        std::fs::create_dir_all(&manual_dir).expect("manual dir");
+        std::fs::write(
+            manual_dir.join("fcode-plugin.toml"),
+            named_manifest("demo-pack", "0.1.0"),
+        )
+        .expect("write manual manifest");
+        extensions::persist_plugin_enabled(&paths.state_path, "tools", true)
+            .expect("catalog name state");
+        extensions::persist_plugin_enabled(&paths.state_path, "demo-pack", true)
+            .expect("collision state");
+
+        let mut entry = fixture_entry(&repo, &commit, &sha);
+        entry.name = "tools".to_string();
+        let catalog = strict_catalog(vec![entry]);
+
+        let error = install_pack_local(&catalog, &paths, &workspace, "tools", false)
+            .expect_err("duplicate manifest name must be rejected");
+        assert!(error.contains("another user plugin"), "{error}");
+        assert!(!paths.user_root.join("demo-pack").exists());
+        assert!(manual_dir.join("fcode-plugin.toml").is_file());
+        let state = extensions::load_plugin_enable_state(&paths.state_path);
+        assert!(state.enables("user", "tools"));
+        assert!(state.enables("user", "demo-pack"));
+
+        std::fs::remove_dir_all(&manual_dir).expect("remove manual duplicate");
+        let installed = install_pack_local(&catalog, &paths, &workspace, "tools", false)
+            .expect("install after collision cleared");
+        assert_eq!(installed.name, "tools");
+        assert_eq!(installed.manifest_name, "demo-pack");
+        let state = extensions::load_plugin_enable_state(&paths.state_path);
+        assert!(
+            state.enables("user", "tools"),
+            "catalog name must not change unrelated enabled state"
+        );
+
+        let error = install_pack_local(&catalog, &paths, &workspace, "tools", false)
+            .expect_err("installed catalog name rejected");
+        assert!(error.contains("already installed"), "{error}");
+
+        remove_pack(&paths, &workspace, "tools").expect("remove namespaced pack");
+        let state = extensions::load_plugin_enable_state(&paths.state_path);
+        assert!(
+            state.enables("user", "tools"),
+            "removal must not clear state under the catalog name"
+        );
+    }
+
+    #[test]
+    fn installed_map_lock_waits_for_the_cross_process_lock() {
+        use fs2::FileExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config");
+        let paths = PackPaths::from_config_dir(&config);
+        std::fs::create_dir_all(&config).expect("config dir");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(installed_map_lock_path(&paths.metadata_path))
+            .expect("open lock");
+        lock.lock_exclusive().expect("hold lock");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let metadata_path = paths.metadata_path.clone();
+        let worker = std::thread::spawn(move || {
+            let result = lock_installed_map(&metadata_path).map(|_guard| ());
+            let _ = sender.send(result);
+        });
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(150))
+                .is_err(),
+            "metadata lock must wait for the cross-process lock"
+        );
+        FileExt::unlock(&lock).expect("unlock");
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker finished")
+            .expect("lock acquired");
+        worker.join().expect("worker thread");
     }
 }

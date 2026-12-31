@@ -1191,43 +1191,106 @@ pub(crate) fn install_plugin_verified_local_at(
     install_plugin_verified_into(url, pin, root, expected_version, expected_sha256, true)
 }
 
-/// Remove an installed user plugin directory and clear its enabled state.
+fn resolve_absent_user_plugin_root(
+    canonical_user: &Path,
+    installed_path: &Path,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    if installed_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("plugin root is not a safe user-scoped plugin directory".to_string());
+    }
+    let mut cursor = installed_path.to_path_buf();
+    if cursor.is_relative() {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        cursor = cwd.join(cursor);
+    }
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name().map(|value| value.to_os_string()) else {
+                    return Err(
+                        "plugin root is not a safe user-scoped plugin directory".to_string()
+                    );
+                };
+                missing.push(name);
+                let Some(parent) = cursor.parent() else {
+                    return Err(
+                        "plugin root is not a safe user-scoped plugin directory".to_string()
+                    );
+                };
+                if parent == cursor {
+                    return Err(
+                        "plugin root is not a safe user-scoped plugin directory".to_string()
+                    );
+                }
+                cursor = parent.to_path_buf();
+            }
+            Err(error) => return Err(format!("cannot inspect plugin directory: {error}")),
+        }
+    }
+    let canonical_ancestor =
+        dunce::canonicalize(&cursor).map_err(|error| format!("invalid plugin root: {error}"))?;
+    if !canonical_ancestor.starts_with(canonical_user) {
+        return Err("plugin root is not a safe user-scoped plugin directory".to_string());
+    }
+    let mut resolved = canonical_ancestor;
+    for component in missing.into_iter().rev() {
+        resolved.push(component);
+    }
+    if resolved == canonical_user || !resolved.starts_with(canonical_user) {
+        return Err("plugin root is not a safe user-scoped plugin directory".to_string());
+    }
+    Ok(resolved)
+}
+
+/// Remove a recorded user plugin directory and clear its enabled state.
 ///
-/// Only a canonical directory strictly inside the user plugin root can be
-/// removed, and symlinked plugin roots are refused.
+/// The removal is bound to the recorded installation path instead of a
+/// manifest-name lookup, so broken packs can still be removed and a duplicate
+/// plugin name can never redirect deletion. Only a canonical directory strictly
+/// inside the user plugin root can be removed, and symlinked plugin roots are
+/// refused. When the recorded directory is already absent, the state is still
+/// cleared so a retried removal can finish metadata cleanup.
 ///
 /// # Errors
 ///
-/// Returns an error when the plugin is missing or cannot be removed safely.
+/// Returns an error when the recorded path is unsafe or cannot be removed.
 pub(crate) fn remove_user_plugin_in(
-    workspace: &Path,
     user_root: &Path,
     state_path: &Path,
-    name: &str,
+    installed_path: &Path,
+    manifest_name: &str,
 ) -> Result<PathBuf, String> {
-    let discovery = discover_plugins_in(workspace, user_root, state_path);
-    let plugin = discovery
-        .plugins
-        .iter()
-        .find(|plugin| plugin.manifest.name == name && plugin.scope == "user")
-        .ok_or_else(|| discovery.missing_message(name))?;
-    let root = plugin.root.clone();
-    let metadata = std::fs::symlink_metadata(&root)
-        .map_err(|error| format!("cannot inspect plugin directory: {error}"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err("plugin root is not a safe user-scoped plugin directory".to_string());
-    }
-    let canonical_root =
-        dunce::canonicalize(&root).map_err(|error| format!("invalid plugin root: {error}"))?;
     let canonical_user =
         dunce::canonicalize(user_root).map_err(|error| format!("invalid plugins root: {error}"))?;
-    if canonical_root == canonical_user || !canonical_root.starts_with(&canonical_user) {
-        return Err("plugin root is not a safe user-scoped plugin directory".to_string());
+    match std::fs::symlink_metadata(installed_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err("plugin root is not a safe user-scoped plugin directory".to_string());
+            }
+            let canonical_root = dunce::canonicalize(installed_path)
+                .map_err(|error| format!("invalid plugin root: {error}"))?;
+            if canonical_root == canonical_user || !canonical_root.starts_with(&canonical_user) {
+                return Err("plugin root is not a safe user-scoped plugin directory".to_string());
+            }
+            persist_plugin_enabled(state_path, manifest_name, false)?;
+            std::fs::remove_dir_all(&canonical_root)
+                .map_err(|error| format!("remove plugin directory: {error}"))?;
+            Ok(canonical_root)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let resolved = resolve_absent_user_plugin_root(&canonical_user, installed_path)?;
+            persist_plugin_enabled(state_path, manifest_name, false)?;
+            Ok(resolved)
+        }
+        Err(error) => Err(format!("cannot inspect plugin directory: {error}")),
     }
-    persist_plugin_enabled(state_path, name, false)?;
-    std::fs::remove_dir_all(&canonical_root)
-        .map_err(|error| format!("remove plugin directory: {error}"))?;
-    Ok(canonical_root)
 }
 
 /// One built-in connector template.
