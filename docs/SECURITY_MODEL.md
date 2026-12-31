@@ -627,3 +627,35 @@ vulnerability. Use GitHub Private Vulnerability Reporting.
 - Detached turns keep the same engine cancellation gate, journal write-ahead
   tool claims, and approval policy; dropping an HTTP connection only drops a
   waiter, not authorization or journaling.
+
+---
+
+## 15. Remote pairing and device-key authentication (#125)
+
+- **Off by default:** remote device state is lazily initialized only after an
+  explicit local-owner host operation creates a pairing; until then signed
+  device requests fail closed with `remote_disabled`. Remote device
+  authentication also requires the explicit remote-mode settings
+  (`FCODE_ALLOW_REMOTE_API=1` and a non-empty `FCODE_API_TOKEN`) plus the
+  loopback and valid-host browser guards.
+- **Ephemeral SPAKE2 pairing:** pairing keys live only in memory and are never
+  persisted. A device public key is enrolled only through a MAC-authenticated
+  `DeviceEnrollment` signed with the live pairing key and an explicit host
+  confirmation gate (`accept: true`) after SAS verification. Pairing offers are
+  bounded by TTL, throttling, and lockout; the pairing code is not embedded in
+  the pairing link.
+- **Signed device requests:** each paired device signs a canonical,
+  length-prefixed, domain-separated transcript (`fcode-remote-http-request-v1`)
+  over method, path and query, timestamp, and nonce with its Ed25519 key.
+  Requests carry `x-fcode-device-id`, `x-fcode-device-timestamp`,
+  `x-fcode-device-nonce`, and `x-fcode-device-signature`; timestamps outside
+  the 60 second window are rejected, nonces are reserved before signature
+  verification and capped in the replay cache, and malformed or unauthenticated
+  device requests fail closed.
+- **Scope ceilings, host-only isolation, and revocation:** paired devices are
+  limited to the strict `RemoteScope` ceiling `read` < `prompt` < `approval`
+  for the explicit session route allowlist. Unknown routes and all
+  `/api/v1/remote/*` pairing and device-admin routes are host-only and denied
+  to device authentication. Pairing, authentication, and scope-denial events
+  are audited; revocation is persisted and enforced on the device's next
+  request, with revocation and scope re-checked during authorization.

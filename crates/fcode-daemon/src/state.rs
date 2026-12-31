@@ -4,12 +4,14 @@
 //! Shared daemon state.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use fcode_core::SessionEngine;
 use fcode_memory::TelemetryStore;
 use fcode_plugin::CordisRuntime;
 use fcode_provider::config_store::ProvidersDocument;
+use fcode_remote::{DeviceRegistry, PairingStore, RemoteAuditLog};
 use fcode_swarm::SwarmHub;
 
 use crate::active_repo::ActiveRepoRegistry;
@@ -78,6 +80,22 @@ pub struct DaemonState {
     shutdown: tokio_util::sync::CancellationToken,
     /// Per-process token written to the profile data dir for updater shutdown.
     updater_token: Option<String>,
+    /// Directory holding `remote-devices.json` and `remote-audit.jsonl` when
+    /// remote state is initialized lazily by a local owner.
+    remote_config_dir: Option<PathBuf>,
+    /// In-memory pending pairing store. `None` until a local owner explicitly
+    /// initializes remote state; `PairingStore::new()` has no disk path so the
+    /// live SPAKE2 `pairing_key` never touches disk.
+    pub remote_pairing: Arc<Mutex<Option<PairingStore>>>,
+    /// Paired device public key registry. `None` until remote state is enabled.
+    pub remote_devices: Arc<Mutex<Option<DeviceRegistry>>>,
+    /// Append-only remote access audit log.
+    pub remote_audit: Arc<Mutex<Option<RemoteAuditLog>>>,
+    /// Replay cache for signed device requests: `device_id:nonce:signature` to
+    /// expiry in Unix milliseconds.
+    pub remote_device_nonces: Arc<Mutex<BTreeMap<String, u64>>>,
+    /// SAS confirmation fingerprints from verified host exchanges, memory only.
+    pub remote_pairing_sas: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl DaemonState {
@@ -115,6 +133,12 @@ impl DaemonState {
             authorized_workspaces: Arc::new(Mutex::new(BTreeSet::new())),
             shutdown: tokio_util::sync::CancellationToken::new(),
             updater_token: None,
+            remote_config_dir: None,
+            remote_pairing: Arc::new(Mutex::new(None)),
+            remote_devices: Arc::new(Mutex::new(None)),
+            remote_audit: Arc::new(Mutex::new(None)),
+            remote_device_nonces: Arc::new(Mutex::new(BTreeMap::new())),
+            remote_pairing_sas: Arc::new(Mutex::new(BTreeMap::new())),
         };
         let environments = Arc::clone(&state.environments);
         state.restore_worktree_constraints(&environments);
@@ -344,5 +368,104 @@ impl DaemonState {
     pub fn with_policies(mut self, policies: Arc<SessionPolicyRegistry>) -> Self {
         self.policies = policies;
         self
+    }
+
+    /// Override the config directory used for lazy remote device registry and
+    /// audit log storage.
+    #[must_use]
+    pub fn with_remote_config_dir(mut self, dir: PathBuf) -> Self {
+        self.remote_config_dir = Some(dir);
+        self
+    }
+
+    /// Attach a pre-initialized pairing store for the daemon process. Pairing
+    /// keys live only in this in-memory store and are never persisted.
+    #[must_use]
+    pub fn with_remote_pairing(self, store: PairingStore) -> Self {
+        *self
+            .remote_pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(store);
+        self
+    }
+
+    /// Attach a pre-initialized device registry.
+    #[must_use]
+    pub fn with_remote_devices(self, registry: DeviceRegistry) -> Self {
+        *self
+            .remote_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(registry);
+        self
+    }
+
+    /// Attach a remote audit log.
+    #[must_use]
+    pub fn with_remote_audit(self, log: RemoteAuditLog) -> Self {
+        *self
+            .remote_audit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(log);
+        self
+    }
+
+    fn remote_config_dir(&self) -> PathBuf {
+        self.remote_config_dir
+            .clone()
+            .unwrap_or_else(fcode_protocol::paths::config_dir)
+    }
+
+    /// Whether remote device state has been explicitly initialized in this
+    /// daemon process. Remote device authentication fails closed when false.
+    #[must_use]
+    pub fn remote_enabled(&self) -> bool {
+        self.remote_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    /// Initialize lazy remote state from a local-owner HTTP request, returning
+    /// I/O or parse errors cleanly instead of panicking.
+    pub fn ensure_remote_enabled(&self) -> Result<(), fcode_remote::RemoteError> {
+        let needs_devices = self
+            .remote_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none();
+        let loaded = if needs_devices {
+            let dir = self.remote_config_dir();
+            Some(DeviceRegistry::load(dir.join("remote-devices.json"))?)
+        } else {
+            None
+        };
+        {
+            let mut slot = self
+                .remote_pairing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_none() {
+                *slot = Some(PairingStore::new());
+            }
+        }
+        if let Some(registry) = loaded {
+            let mut slot = self
+                .remote_devices
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_none() {
+                *slot = Some(registry);
+            }
+        }
+        let mut audit = self
+            .remote_audit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if audit.is_none() {
+            *audit = Some(RemoteAuditLog::new(
+                self.remote_config_dir().join("remote-audit.jsonl"),
+            ));
+        }
+        Ok(())
     }
 }

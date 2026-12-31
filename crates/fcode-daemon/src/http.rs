@@ -354,29 +354,26 @@ fn api_router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/daemon/shutdown", post(shutdown_daemon))
         .route("/openapi.json", get(openapi))
         .merge(crate::api_extra::router())
+        .merge(crate::remote_api::router())
 }
 
 /// Router for the daemon JSON API.
 pub fn router(state: Arc<DaemonState>) -> Router {
-    api_router()
-        .layer(middleware::from_fn(loopback_guard))
-        .with_state(state)
-}
-
-/// Testable router builder with explicit guard settings instead of process
-/// environment variables.
-#[cfg(test)]
-fn router_with_settings(
-    state: Arc<DaemonState>,
-    allow_remote: bool,
-    expected_token: Option<String>,
-) -> Router {
-    let expected_token = Arc::new(expected_token);
+    let guard_state = Arc::clone(&state);
     let guard = move |request: Request, next: Next| {
-        let expected_token = Arc::clone(&expected_token);
+        let state = Arc::clone(&guard_state);
         async move {
-            loopback_guard_with_settings(request, next, allow_remote, expected_token.as_deref())
-                .await
+            let allow_remote =
+                std::env::var("FCODE_ALLOW_REMOTE_API").is_ok_and(|value| value == "1");
+            let expected_token = std::env::var("FCODE_API_TOKEN").ok();
+            loopback_guard_with_settings(
+                request,
+                next,
+                allow_remote,
+                expected_token.as_deref(),
+                &state,
+            )
+            .await
         }
     };
     api_router()
@@ -384,19 +381,69 @@ fn router_with_settings(
         .with_state(state)
 }
 
-/// Reject browser/DNS-rebinding requests that do not target an allowed host.
-async fn loopback_guard(request: Request, next: Next) -> Response {
-    let allow_remote = std::env::var("FCODE_ALLOW_REMOTE_API").is_ok_and(|value| value == "1");
-    let expected_token = std::env::var("FCODE_API_TOKEN").ok();
-    loopback_guard_with_settings(request, next, allow_remote, expected_token.as_deref()).await
+/// Testable router builder with explicit guard settings instead of process
+/// environment variables.
+#[cfg(test)]
+pub(crate) fn router_with_settings(
+    state: Arc<DaemonState>,
+    allow_remote: bool,
+    expected_token: Option<String>,
+) -> Router {
+    let guard_state = Arc::clone(&state);
+    let expected_token = Arc::new(expected_token);
+    let guard = move |request: Request, next: Next| {
+        let expected_token = Arc::clone(&expected_token);
+        let state = Arc::clone(&guard_state);
+        async move {
+            loopback_guard_with_settings(
+                request,
+                next,
+                allow_remote,
+                expected_token.as_deref(),
+                &state,
+            )
+            .await
+        }
+    };
+    api_router()
+        .layer(middleware::from_fn(guard))
+        .with_state(state)
 }
 
+/// Reject browser/DNS-rebinding requests that do not target an allowed host,
+/// and authenticate paired device requests when device headers are present.
 async fn loopback_guard_with_settings(
     request: Request,
     next: Next,
     allow_remote: bool,
     expected_token: Option<&str>,
+    state: &DaemonState,
 ) -> Response {
+    if crate::remote_api::has_device_auth_headers(request.headers()) {
+        let expected_token = expected_token
+            .map(str::trim)
+            .filter(|token| !token.is_empty());
+        let remote_mode = allow_remote && expected_token.is_some() && state.remote_enabled();
+        if let Err(rejection) = evaluate_host_and_browser_guard(request.headers(), remote_mode) {
+            return rejection.into_response();
+        }
+        match crate::remote_api::authenticate_device_request(
+            state,
+            request.method(),
+            request.uri(),
+            request.headers(),
+            crate::remote_api::now_unix_ms(),
+        ) {
+            Ok(_) => return next.run(request).await,
+            Err(error) => {
+                return (
+                    error.status(),
+                    Json(json!({"code": error.code(), "message": error.message()})),
+                )
+                    .into_response();
+            }
+        }
+    }
     match evaluate_http_guard(request.headers(), allow_remote, expected_token) {
         Ok(()) => next.run(request).await,
         Err(rejection) => rejection.into_response(),
@@ -469,6 +516,13 @@ fn evaluate_http_guard(
             return Err(GuardRejection::InvalidApiToken);
         }
     }
+    evaluate_host_and_browser_guard(headers, allow_remote && expected_token.is_some())
+}
+
+fn evaluate_host_and_browser_guard(
+    headers: &HeaderMap,
+    allow_remote_host: bool,
+) -> Result<(), GuardRejection> {
     if let Some(site) = headers
         .get("sec-fetch-site")
         .and_then(|value| value.to_str().ok())
@@ -483,13 +537,13 @@ fn evaluate_http_guard(
         // An absent or empty Host is only possible for non-browser clients; it
         // is not a DNS-rebinding vector because browsers always send the name.
         if !host.is_empty() {
-            let accepted = if allow_remote && expected_token.is_some() {
+            let accepted = if allow_remote_host {
                 host_is_loopback(host) || host_is_valid_remote(host)
             } else {
                 host_is_loopback(host)
             };
             if !accepted {
-                return Err(if allow_remote && expected_token.is_some() {
+                return Err(if allow_remote_host {
                     GuardRejection::InvalidHost
                 } else {
                     GuardRejection::LoopbackOnly
