@@ -1399,6 +1399,169 @@ async fn per_tool_timeout_override_wins_and_journals_reason() {
     }
 }
 
+struct SyncBlockingTool {
+    started: Mutex<std::sync::mpsc::Sender<()>>,
+    finished: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[async_trait]
+impl fcode_core::ToolDispatcher for SyncBlockingTool {
+    fn timeout(&self, _invocation: &fcode_core::ToolInvocation) -> Option<Duration> {
+        Some(Duration::from_millis(60))
+    }
+
+    async fn dispatch(&self, _invocation: fcode_core::ToolInvocation) -> Result<String, CoreError> {
+        let started = self.started.lock().expect("started sender").clone();
+        let finished = self.finished.lock().expect("finished sender").clone();
+        let release = Arc::clone(&self.release);
+        tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            let (lock, condvar) = &*release;
+            let mut released = lock.lock().expect("release lock");
+            while !*released {
+                released = condvar.wait(released).expect("release wait");
+            }
+            let _ = finished.send(());
+            Ok("finished after deadline".to_string())
+        })
+        .await
+        .map_err(|error| CoreError::Backend(format!("blocking tool task failed: {error}")))?
+    }
+}
+
+#[tokio::test]
+async fn blocking_sync_tool_timeout_fires_on_schedule_and_turn_continues() {
+    use fcode_core::ModelStep;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(ToolStepBackend {
+        steps: Mutex::new(
+            vec![
+                ModelStep {
+                    text: String::new(),
+                    reasoning: None,
+                    usage: None,
+                    calls: vec![fcode_core::ModelToolCall {
+                        provider_call_id: "call_blocking".to_string(),
+                        tool: "blocking_sync_tool".to_string(),
+                        arguments: serde_json::json!({}),
+                        thought_signature: None,
+                    }],
+                },
+                ModelStep {
+                    text: "recovered after blocking timeout".to_string(),
+                    reasoning: None,
+                    usage: None,
+                    calls: Vec::new(),
+                },
+            ]
+            .into(),
+        ),
+        requests: Mutex::new(Vec::new()),
+    });
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+    let dispatcher = SyncBlockingTool {
+        started: Mutex::new(started_tx),
+        finished: Mutex::new(finished_tx),
+        release: Arc::clone(&release),
+    };
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("timeout-blocking.sqlite3"),
+        backend.clone(),
+        Some(Arc::new(dispatcher)),
+    )
+    .expect("engine");
+    let session = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let started_at = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.submit_prompt(session.summary.id, "run blocking sync tool".into()),
+    )
+    .await
+    .expect("turn must continue after tool timeout")
+    .expect("prompt");
+    let elapsed = started_at.elapsed();
+
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(
+        outcome.assistant_text.as_deref(),
+        Some("recovered after blocking timeout")
+    );
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("blocking tool task must start");
+    assert!(
+        finished_rx.try_recv().is_err(),
+        "deadline must fire while the blocking task is still running"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(45),
+        "deadline fired too early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "deadline fired too late: {elapsed:?}"
+    );
+
+    let requests = backend.requests.lock().expect("requests").clone();
+    assert_eq!(requests.len(), 2);
+    let tool_result = &requests[1].tool_context[1];
+    assert_eq!(tool_result.role, ModelRole::Tool);
+    assert!(
+        tool_result.text.contains("blocking_sync_tool"),
+        "unexpected tool result: {}",
+        tool_result.text
+    );
+    assert!(
+        tool_result.text.contains("timed out after 60ms"),
+        "unexpected tool result: {}",
+        tool_result.text
+    );
+
+    let snapshot = engine.snapshot(session.summary.id).expect("snapshot");
+    let completed = snapshot
+        .events
+        .iter()
+        .find_map(|event| match &event.kind {
+            SessionEventKind::ToolCallCompleted {
+                ok,
+                output,
+                reason,
+                timeout_ms,
+                ..
+            } => Some((*ok, output.clone(), reason.clone(), *timeout_ms)),
+            _ => None,
+        })
+        .expect("tool completion");
+    assert!(!completed.0);
+    assert!(completed.1.contains("blocking_sync_tool"));
+    assert!(completed.1.contains("timed out after 60ms"));
+    assert!(
+        completed
+            .2
+            .as_deref()
+            .is_some_and(|reason| reason.contains("timed out after 60ms")),
+        "missing timeout reason: {:?}",
+        completed.2
+    );
+    assert_eq!(completed.3, Some(60));
+
+    {
+        let (lock, condvar) = &*release;
+        *lock.lock().expect("release lock") = true;
+        condvar.notify_all();
+    }
+    finished_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("blocking task must finish after release");
+}
+
 #[tokio::test]
 async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
     use fcode_core::ModelStep;
