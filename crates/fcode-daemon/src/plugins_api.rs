@@ -113,6 +113,7 @@ fn discover_and_load_runtime_in(
     state_path: &FsPath,
 ) -> fcode_plugin::CordisRuntime {
     let enable_state = crate::extensions::load_plugin_enable_state(state_path);
+    let plugins_json = plugins_json_path_for_state(state_path);
     let mut runtime = fcode_plugin::CordisRuntime::new();
 
     // (root, scope). Later entries override earlier ones by manifest name.
@@ -177,11 +178,15 @@ fn discover_and_load_runtime_in(
     }
 
     for record in records {
-        // Bundled examples are always enabled. User plugins are enabled
+        // Bundled examples use the built-in toggle file (`plugins.json`),
+        // where a missing entry means enabled. User plugins are enabled
         // exactly when the single state file shared with the CLI lists their
         // name. Workspace plugins are never loaded here.
-        let enabled =
-            record.scope == "builtin" || enable_state.enables(record.scope, &record.manifest.name);
+        let enabled = if record.scope == "builtin" {
+            crate::extensions::builtin_feature_enabled(&plugins_json, &record.manifest.name)
+        } else {
+            enable_state.enables(record.scope, &record.manifest.name)
+        };
         runtime.register(record.manifest, record.root, record.scope, enabled);
     }
 
@@ -289,6 +294,20 @@ fn plugin_state_path_for(root: &FsPath) -> PathBuf {
         .unwrap_or_else(crate::extensions::plugin_state_path)
 }
 
+/// The `plugins.json` built-in toggle file next to an enabled-state file.
+fn plugins_json_path_for_state(state_path: &FsPath) -> PathBuf {
+    state_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.join("plugins.json"))
+        .unwrap_or_else(crate::extensions::plugins_json_path)
+}
+
+/// The `plugins.json` built-in toggle file next to the plugins root.
+fn plugins_json_path_for(root: &FsPath) -> PathBuf {
+    plugins_json_path_for_state(&plugin_state_path_for(root))
+}
+
 fn lock_plugins_write(
     state: &DaemonState,
 ) -> std::sync::RwLockWriteGuard<'_, fcode_plugin::CordisRuntime> {
@@ -338,13 +357,13 @@ async fn create_plugin(
     })))
 }
 
-/// Refuse an enable/disable request for a workspace-scoped plugin with the
-/// same reason the CLI and discovery list surfaces use, before touching the
-/// enabled-state file. Returns the plugin root and its current enabled flag.
+/// Refuse a request for a workspace-scoped plugin with the same reason the
+/// CLI and discovery list surfaces use, before touching enabled state.
+/// Returns the plugin root, current enabled flag and scope.
 fn ensure_toggleable_plugin(
     runtime: &fcode_plugin::CordisRuntime,
     name: &str,
-) -> Result<(PathBuf, bool), ApiError> {
+) -> Result<(PathBuf, bool, String), ApiError> {
     let Some(plugin) = runtime
         .snapshot()
         .plugins
@@ -360,12 +379,15 @@ fn ensure_toggleable_plugin(
             crate::extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON,
         ));
     }
-    Ok((PathBuf::from(plugin.path), plugin.enabled))
+    Ok((PathBuf::from(plugin.path), plugin.enabled, plugin.scope))
 }
 
-/// Validate the plugin manifest on disk with the same reader and message the
-/// CLI discovery path uses before enabling it.
-fn validate_enable_manifest(name: &str, plugin_root: &FsPath) -> Result<(), ApiError> {
+/// Read, parse and file-validate the plugin manifest on disk with the same
+/// reader and message the CLI discovery path uses.
+fn read_validated_manifest(
+    name: &str,
+    plugin_root: &FsPath,
+) -> Result<fcode_plugin::PluginManifest, ApiError> {
     let manifest_path = plugin_root.join("fcode-plugin.toml");
     let invalid = |error: fcode_plugin::PluginError| {
         ApiError::bad_request(format!(
@@ -376,7 +398,26 @@ fn validate_enable_manifest(name: &str, plugin_root: &FsPath) -> Result<(), ApiE
     let raw = fcode_plugin::read_plugin_manifest(&manifest_path).map_err(invalid)?;
     let manifest = fcode_plugin::parse_manifest(&raw).map_err(invalid)?;
     fcode_plugin::validate_plugin_files(&manifest, plugin_root).map_err(invalid)?;
-    Ok(())
+    Ok(manifest)
+}
+
+/// Persist a toggle in the file that owns its scope: `plugins.json` for
+/// built-ins and `plugins-enabled.json` for user plugins.
+fn persist_plugin_toggle(
+    root: &FsPath,
+    name: &str,
+    enabled: bool,
+    scope: &str,
+) -> Result<(), String> {
+    if scope == "builtin" {
+        crate::extensions::persist_builtin_plugin_enabled(
+            &plugins_json_path_for(root),
+            name,
+            enabled,
+        )
+    } else {
+        crate::extensions::persist_plugin_enabled(&plugin_state_path_for(root), name, enabled)
+    }
 }
 
 async fn enable_plugin(
@@ -385,26 +426,65 @@ async fn enable_plugin(
     Extension(root): Extension<PathBuf>,
 ) -> ApiResult {
     let mut runtime = lock_plugins_write(&state);
-    let (plugin_root, was_enabled) = ensure_toggleable_plugin(&runtime, &name)?;
-    validate_enable_manifest(&name, &plugin_root)?;
+    let (plugin_root, was_enabled, scope) = ensure_toggleable_plugin(&runtime, &name)?;
+    let manifest = read_validated_manifest(&name, &plugin_root)?;
+    let registered = runtime
+        .registered_manifest(&name)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(format!("plugin resource not found: {name}")))?;
+    if manifest.name != name {
+        return Err(ApiError::bad_request(format!(
+            "plugin `{name}` manifest now declares name `{}`; reload or reinstall it before enabling",
+            manifest.name
+        )));
+    }
+    if manifest != registered {
+        return Err(ApiError::bad_request(format!(
+            "plugin `{name}` manifest changed since the daemon loaded it; reload it before enabling"
+        )));
+    }
     runtime
         .check_enable(&name)
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    let state_path = plugin_state_path_for(&root);
     // Persist first under the runtime lock so a failed save leaves the
     // runtime unchanged and concurrent transitions stay serialized.
-    crate::extensions::persist_plugin_enabled(&state_path, &name, true)
+    persist_plugin_toggle(&root, &name, true, &scope)
         .map_err(|err| ApiError::internal(err.to_string()))?;
     if let Err(err) = runtime.enable(&name) {
-        crate::extensions::persist_plugin_enabled(&state_path, &name, was_enabled).map_err(
-            |rollback| {
-                ApiError::internal(format!("{err}; restoring plugin state failed: {rollback}"))
-            },
-        )?;
+        persist_plugin_toggle(&root, &name, was_enabled, &scope).map_err(|rollback| {
+            ApiError::internal(format!("{err}; restoring plugin state failed: {rollback}"))
+        })?;
         return Err(ApiError::internal(err.to_string()));
     }
     let snapshot = runtime.snapshot();
     Ok(Json(json!({ "ok": true, "snapshot": snapshot })))
+}
+
+/// Whether the user plugin root still holds a directory or manifest for
+/// `name`, including a broken manifest or a repository-named directory whose
+/// manifest declares `name`.
+fn user_plugin_entry_present(root: &FsPath, name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let file_name = entry.file_name();
+        if file_name.to_string_lossy().starts_with('.') {
+            return false;
+        }
+        let dir = entry.path();
+        if !dir.is_dir() {
+            return false;
+        }
+        if file_name.to_string_lossy().as_ref() == name {
+            return true;
+        }
+        let manifest_path = dir.join("fcode-plugin.toml");
+        fcode_plugin::read_plugin_manifest(&manifest_path)
+            .ok()
+            .and_then(|text| crate::extensions::declared_manifest_name(&text))
+            .is_some_and(|declared| declared == name)
+    })
 }
 
 async fn disable_plugin(
@@ -413,14 +493,79 @@ async fn disable_plugin(
     Extension(root): Extension<PathBuf>,
 ) -> ApiResult {
     let mut runtime = lock_plugins_write(&state);
-    ensure_toggleable_plugin(&runtime, &name)?;
-    crate::extensions::persist_plugin_enabled(&plugin_state_path_for(&root), &name, false)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    runtime
-        .disable(&name)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let snapshot = runtime.snapshot();
-    Ok(Json(json!({ "ok": true, "snapshot": snapshot })))
+    let state_path = plugin_state_path_for(&root);
+    let stored_user_name = crate::extensions::load_plugin_enable_state(&state_path)
+        .enabled_names
+        .iter()
+        .any(|entry| entry == &name);
+    let target = runtime
+        .snapshot()
+        .plugins
+        .into_iter()
+        .find(|plugin| plugin.name == name);
+    match target {
+        Some(plugin) if plugin.scope == "user" => {
+            persist_plugin_toggle(&root, &name, false, &plugin.scope)
+                .map_err(|err| ApiError::internal(err.to_string()))?;
+            runtime
+                .disable(&name)
+                .map_err(|err| ApiError::internal(err.to_string()))?;
+            let snapshot = runtime.snapshot();
+            Ok(Json(json!({ "ok": true, "snapshot": snapshot })))
+        }
+        Some(plugin) if plugin.scope == "workspace" => {
+            // A stored user name must be cleared before the workspace-only
+            // refusal, so removing or breaking a user plugin never leaves a
+            // stale name behind.
+            if stored_user_name {
+                crate::extensions::persist_plugin_enabled(&state_path, &name, false)
+                    .map_err(|err| ApiError::internal(err.to_string()))?;
+                let snapshot = runtime.snapshot();
+                return Ok(Json(json!({ "ok": true, "snapshot": snapshot })));
+            }
+            let _ = plugin;
+            Err(ApiError::bad_request(
+                crate::extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON,
+            ))
+        }
+        Some(plugin) => {
+            // Older enable handlers stored built-in names in
+            // plugins-enabled.json. Clear any stored user name, but only treat
+            // it as a stale user-plugin request when a same-named user plugin
+            // is still present in the user root; otherwise the built-in itself
+            // must still be disabled.
+            let stale_user_entry = stored_user_name && user_plugin_entry_present(&root, &name);
+            if stored_user_name {
+                crate::extensions::persist_plugin_enabled(&state_path, &name, false)
+                    .map_err(|err| ApiError::internal(err.to_string()))?;
+            }
+            if stale_user_entry {
+                let snapshot = runtime.snapshot();
+                return Ok(Json(json!({ "ok": true, "snapshot": snapshot })));
+            }
+            persist_plugin_toggle(&root, &name, false, &plugin.scope)
+                .map_err(|err| ApiError::internal(err.to_string()))?;
+            runtime
+                .disable(&name)
+                .map_err(|err| ApiError::internal(err.to_string()))?;
+            let snapshot = runtime.snapshot();
+            Ok(Json(json!({ "ok": true, "snapshot": snapshot })))
+        }
+        None => {
+            // A user plugin whose manifest broke before daemon discovery is
+            // not registered in the runtime, but its stored name must still be
+            // removable instead of staying stuck in the enabled-state file.
+            if stored_user_name {
+                crate::extensions::persist_plugin_enabled(&state_path, &name, false)
+                    .map_err(|err| ApiError::internal(err.to_string()))?;
+                let snapshot = runtime.snapshot();
+                return Ok(Json(json!({ "ok": true, "snapshot": snapshot })));
+            }
+            Err(ApiError::not_found(format!(
+                "plugin resource not found: {name}"
+            )))
+        }
+    }
 }
 
 async fn reload_plugin(
@@ -431,14 +576,13 @@ async fn reload_plugin(
         let runtime = lock_plugins_read(&state);
         root_path_of(&runtime, &name).ok_or_else(|| ApiError::not_found("unknown plugin"))?
     };
-    let raw = fcode_plugin::read_plugin_manifest(&root_path.join("fcode-plugin.toml")).map_err(
-        |err| match err {
-            fcode_plugin::PluginError::Manifest(_) => ApiError::bad_request(err.to_string()),
-            _ => ApiError::internal(err.to_string()),
-        },
-    )?;
-    let manifest =
-        fcode_plugin::parse_manifest(&raw).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    let manifest = read_validated_manifest(&name, &root_path)?;
+    if manifest.name != name {
+        return Err(ApiError::bad_request(format!(
+            "plugin `{name}` manifest now declares name `{}`; reload cannot rename a plugin",
+            manifest.name
+        )));
+    }
 
     {
         let mut runtime = lock_plugins_write(&state);
@@ -820,6 +964,7 @@ mod tests {
                 text: "ok".to_string(),
                 reasoning: None,
                 usage: None,
+                attempts: 1,
             })
         }
 
@@ -832,6 +977,7 @@ mod tests {
                 reasoning: None,
                 usage: None,
                 calls: Vec::new(),
+                attempts: 1,
             })
         }
     }
@@ -1692,6 +1838,609 @@ source_command = "status_json"
         );
         assert!(!runtime.service_registry().has("svc_a"));
         assert!(!runtime.service_registry().has("svc_b"));
+    }
+
+    #[tokio::test]
+    async fn reload_rejects_a_manifest_that_fails_file_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_root = tmp.path().join("plugins");
+        let state_path = tmp.path().join("plugins-enabled.json");
+        let plugin_dir = user_root.join("prompter");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let manifest = |version: &str| {
+            format!(
+                "name = \"prompter\"\nversion = \"{version}\"\ndescription = \"Prompt parity\"\ncapabilities = [\"vertical.mode\"]\n\n[vertical]\nid = \"prompter\"\ndisplay_name = \"Prompter\"\naccent_hex = \"#E5484D\"\nsystem_prompt_file = \"prompt.md\"\n\n[[modes]]\nid = \"focus\"\nslash_command = \"/prompter\"\nlabel = \"Prompter\"\n"
+            )
+        };
+        std::fs::write(plugin_dir.join("fcode-plugin.toml"), manifest("1.0.0")).unwrap();
+        std::fs::write(plugin_dir.join("prompt.md"), "You are Prompter.\n").unwrap();
+        std::fs::write(&state_path, r#"{"enabled":["prompter"]}"#).unwrap();
+
+        let engine = test_state(tmp.path());
+        let runtime = discover_and_load_runtime_in(&user_root, &state_path);
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(user_root.clone()).with_state(Arc::clone(&state));
+
+        std::fs::write(plugin_dir.join("fcode-plugin.toml"), manifest("1.0.1")).unwrap();
+        std::fs::remove_file(plugin_dir.join("prompt.md")).unwrap();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/prompter/reload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("invalid manifest")),
+            "body: {body}"
+        );
+        let runtime = state.plugins.read().unwrap();
+        let prompter = snapshot_plugin(&runtime, "prompter").expect("prompter registered");
+        assert_eq!(
+            prompter.version, "1.0.0",
+            "the failed reload must not apply"
+        );
+        assert!(prompter.enabled);
+    }
+
+    #[tokio::test]
+    async fn builtin_toggle_uses_plugins_json_and_never_leaks_into_user_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_root = tmp.path().join("plugins");
+        std::fs::create_dir_all(&user_root).unwrap();
+        let state_path = tmp.path().join("plugins-enabled.json");
+        let plugins_json = tmp.path().join("plugins.json");
+        std::fs::write(&state_path, r#"{"enabled":["kept"]}"#).unwrap();
+
+        let engine = test_state(tmp.path());
+        let runtime = discover_and_load_runtime_in(&user_root, &state_path);
+        assert!(
+            snapshot_plugin(&runtime, "custom-statusline-plugin")
+                .expect("bundled plugin discovered")
+                .enabled
+        );
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(user_root.clone()).with_state(Arc::clone(&state));
+
+        for (action, expected) in [("disable", false), ("enable", true), ("disable", false)] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/plugins/custom-statusline-plugin/{action}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (status, body) = json_response(response).await;
+            assert_eq!(status, StatusCode::OK, "{action}: {body}");
+            assert_eq!(
+                snapshot_plugin(&state.plugins.read().unwrap(), "custom-statusline-plugin")
+                    .expect("builtin registered")
+                    .enabled,
+                expected
+            );
+            assert_eq!(
+                crate::extensions::load_plugin_state_from(&state_path),
+                vec!["kept".to_string()],
+                "built-in toggles must not touch the user enabled-state file"
+            );
+            let value: Value = serde_json::from_str(
+                &std::fs::read_to_string(&plugins_json).expect("plugins.json"),
+            )
+            .expect("plugins.json json");
+            assert_eq!(
+                value["plugins"]["custom-statusline-plugin"],
+                json!(expected)
+            );
+        }
+
+        let fresh = discover_and_load_runtime_in(&user_root, &state_path);
+        assert!(
+            !snapshot_plugin(&fresh, "custom-statusline-plugin")
+                .expect("bundled plugin discovered")
+                .enabled,
+            "a disabled built-in stays off on the next start"
+        );
+
+        let shadow_dir = user_root.join("custom-statusline-plugin");
+        std::fs::create_dir_all(&shadow_dir).unwrap();
+        std::fs::write(
+            shadow_dir.join("fcode-plugin.toml"),
+            trust_manifest("custom-statusline-plugin", "1.0.0"),
+        )
+        .unwrap();
+        let shadow = discover_and_load_runtime_in(&user_root, &state_path);
+        let user_plugin = snapshot_plugin(&shadow, "custom-statusline-plugin")
+            .expect("same-name user plugin discovered");
+        assert_eq!(user_plugin.scope, "user");
+        assert!(
+            !user_plugin.enabled,
+            "turning a built-in off must not enable a same-name user plugin later"
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_of_legacy_builtin_stored_name_also_disables_the_builtin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_root = tmp.path().join("plugins");
+        std::fs::create_dir_all(&user_root).unwrap();
+        let state_path = tmp.path().join("plugins-enabled.json");
+        let plugins_json = tmp.path().join("plugins.json");
+        std::fs::write(&state_path, r#"{"enabled":["custom-statusline-plugin"]}"#).unwrap();
+
+        let engine = test_state(tmp.path());
+        let runtime = discover_and_load_runtime_in(&user_root, &state_path);
+        assert!(
+            snapshot_plugin(&runtime, "custom-statusline-plugin")
+                .expect("bundled plugin discovered")
+                .enabled
+        );
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(user_root).with_state(Arc::clone(&state));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/custom-statusline-plugin/disable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["ok"], json!(true));
+        assert!(
+            crate::extensions::load_plugin_state_from(&state_path).is_empty(),
+            "the legacy stored name must be cleared"
+        );
+        assert!(
+            !snapshot_plugin(&state.plugins.read().unwrap(), "custom-statusline-plugin")
+                .expect("builtin registered")
+                .enabled,
+            "the built-in must still be disabled in the runtime"
+        );
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&plugins_json).expect("plugins.json"))
+                .expect("plugins.json json");
+        assert_eq!(
+            value["plugins"]["custom-statusline-plugin"],
+            json!(false),
+            "the built-in disable must be persisted in plugins.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_of_stale_user_entry_does_not_toggle_same_named_builtin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_root = tmp.path().join("plugins");
+        let shadow_dir = user_root.join("custom-statusline-plugin");
+        std::fs::create_dir_all(&shadow_dir).unwrap();
+        let state_path = tmp.path().join("plugins-enabled.json");
+        let plugins_json = tmp.path().join("plugins.json");
+        std::fs::write(&state_path, r#"{"enabled":["custom-statusline-plugin"]}"#).unwrap();
+        std::fs::write(shadow_dir.join("fcode-plugin.toml"), "not = [valid").unwrap();
+
+        let engine = test_state(tmp.path());
+        let runtime = discover_and_load_runtime_in(&user_root, &state_path);
+        assert!(
+            snapshot_plugin(&runtime, "custom-statusline-plugin")
+                .expect("bundled fallback discovered")
+                .enabled
+        );
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(user_root).with_state(Arc::clone(&state));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/custom-statusline-plugin/disable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(
+            crate::extensions::load_plugin_state_from(&state_path).is_empty(),
+            "the stale user name must be cleared"
+        );
+        assert!(
+            snapshot_plugin(&state.plugins.read().unwrap(), "custom-statusline-plugin")
+                .expect("builtin registered")
+                .enabled,
+            "clearing a stale user entry must not disable the same-named built-in"
+        );
+        assert!(
+            !plugins_json.exists(),
+            "clearing a stale user entry must not write built-in state"
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_of_stale_user_entry_in_repo_named_dir_does_not_toggle_builtin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_root = tmp.path().join("plugins");
+        let shadow_dir = user_root.join("statusline-pack");
+        std::fs::create_dir_all(&shadow_dir).unwrap();
+        let state_path = tmp.path().join("plugins-enabled.json");
+        let plugins_json = tmp.path().join("plugins.json");
+        std::fs::write(&state_path, r#"{"enabled":["custom-statusline-plugin"]}"#).unwrap();
+        std::fs::write(
+            shadow_dir.join("fcode-plugin.toml"),
+            "name = \"custom-statusline-plugin\"\nversion = \"1.0.0\"\ndescription = \"Broken user plugin\"\ncapabilities = [\"unknown.capability\"]\n",
+        )
+        .unwrap();
+
+        let engine = test_state(tmp.path());
+        let runtime = discover_and_load_runtime_in(&user_root, &state_path);
+        assert!(
+            snapshot_plugin(&runtime, "custom-statusline-plugin")
+                .expect("bundled fallback discovered")
+                .enabled
+        );
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(user_root).with_state(Arc::clone(&state));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/custom-statusline-plugin/disable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(
+            crate::extensions::load_plugin_state_from(&state_path).is_empty(),
+            "the stale user name must be cleared"
+        );
+        assert!(
+            snapshot_plugin(&state.plugins.read().unwrap(), "custom-statusline-plugin")
+                .expect("builtin registered")
+                .enabled,
+            "clearing a stale user entry must not disable the same-named built-in"
+        );
+        assert!(
+            !plugins_json.exists(),
+            "clearing a stale user entry must not write built-in state"
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_clears_a_stored_name_whose_manifest_broke_before_startup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_root = tmp.path().join("plugins");
+        let state_path = tmp.path().join("plugins-enabled.json");
+        let plugin_dir = user_root.join("broken");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("fcode-plugin.toml"),
+            trust_manifest("broken", "1.0.0"),
+        )
+        .unwrap();
+        std::fs::write(&state_path, r#"{"enabled":["broken"]}"#).unwrap();
+        std::fs::write(plugin_dir.join("fcode-plugin.toml"), "not = [valid").unwrap();
+
+        let engine = test_state(tmp.path());
+        let runtime = discover_and_load_runtime_in(&user_root, &state_path);
+        assert!(
+            snapshot_plugin(&runtime, "broken").is_none(),
+            "the broken manifest is not registered in the runtime"
+        );
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(user_root).with_state(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/broken/disable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["ok"], json!(true));
+        assert!(crate::extensions::load_plugin_state_from(&state_path).is_empty());
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/missing/disable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    }
+
+    #[tokio::test]
+    async fn enable_asks_for_a_reload_when_the_manifest_content_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_root = tmp.path().join("plugins");
+        let state_path = tmp.path().join("plugins-enabled.json");
+        let plugin_dir = user_root.join("alpha");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("fcode-plugin.toml"),
+            trust_manifest("alpha", "1.0.0"),
+        )
+        .unwrap();
+
+        let engine = test_state(tmp.path());
+        let runtime = discover_and_load_runtime_in(&user_root, &state_path);
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(user_root.clone()).with_state(Arc::clone(&state));
+
+        std::fs::write(
+            plugin_dir.join("fcode-plugin.toml"),
+            trust_manifest("alpha", "1.0.1"),
+        )
+        .unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/alpha/enable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("reload")),
+            "body: {body}"
+        );
+        assert!(crate::extensions::load_plugin_state_from(&state_path).is_empty());
+        assert_eq!(
+            snapshot_plugin(&state.plugins.read().unwrap(), "alpha")
+                .expect("alpha registered")
+                .version,
+            "1.0.0"
+        );
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/alpha/reload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "reload: {body}");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/alpha/enable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "enable after reload: {body}");
+        let alpha =
+            snapshot_plugin(&state.plugins.read().unwrap(), "alpha").expect("alpha registered");
+        assert!(alpha.enabled);
+        assert_eq!(alpha.version, "1.0.1");
+        assert_eq!(
+            crate::extensions::load_plugin_state_from(&state_path),
+            vec!["alpha".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn enable_refuses_a_manifest_whose_name_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_root = tmp.path().join("plugins");
+        let state_path = tmp.path().join("plugins-enabled.json");
+        let plugin_dir = user_root.join("alpha");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("fcode-plugin.toml"),
+            trust_manifest("alpha", "1.0.0"),
+        )
+        .unwrap();
+
+        let engine = test_state(tmp.path());
+        let runtime = discover_and_load_runtime_in(&user_root, &state_path);
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(user_root.clone()).with_state(Arc::clone(&state));
+
+        std::fs::write(
+            plugin_dir.join("fcode-plugin.toml"),
+            trust_manifest("renamed", "1.0.0"),
+        )
+        .unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/alpha/enable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("declares name `renamed`")),
+            "body: {body}"
+        );
+        assert!(crate::extensions::load_plugin_state_from(&state_path).is_empty());
+        assert!(
+            !snapshot_plugin(&state.plugins.read().unwrap(), "alpha")
+                .expect("alpha registered")
+                .enabled
+        );
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/alpha/reload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("declares name `renamed`")),
+            "body: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_rejects_a_dependency_cycle_before_changing_runtime_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_root = tmp.path().join("plugins");
+        let state_path = tmp.path().join("plugins-enabled.json");
+        let cycle_manifest = |name: &str, inject: &str, provide: &str| {
+            format!(
+                "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"Cycle\"\ninject = [\"{inject}\"]\nprovide = [\"{provide}\"]\n"
+            )
+        };
+        let alpha_dir = user_root.join("alpha");
+        let beta_dir = user_root.join("beta");
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::create_dir_all(&beta_dir).unwrap();
+        std::fs::write(
+            alpha_dir.join("fcode-plugin.toml"),
+            cycle_manifest("alpha", "svc_b", "svc_a"),
+        )
+        .unwrap();
+        std::fs::write(
+            beta_dir.join("fcode-plugin.toml"),
+            "name = \"beta\"\nversion = \"1.0.0\"\ndescription = \"Cycle\"\nprovide = [\"svc_b\"]\n",
+        )
+        .unwrap();
+        std::fs::write(&state_path, r#"{"enabled":["alpha","beta"]}"#).unwrap();
+
+        let engine = test_state(tmp.path());
+        let runtime = discover_and_load_runtime_in(&user_root, &state_path);
+        let baseline_ready_count = {
+            let snapshot = runtime.snapshot();
+            let ready_user_plugins = snapshot
+                .plugins
+                .iter()
+                .filter(|plugin| plugin.scope == "user")
+                .collect::<Vec<_>>();
+            assert_eq!(ready_user_plugins.len(), 2, "{:?}", snapshot.plugins);
+            assert!(
+                ready_user_plugins
+                    .iter()
+                    .all(|plugin| plugin.lifecycle == fcode_plugin::PluginLifecycleState::Ready),
+                "{:?}",
+                snapshot.plugins
+            );
+            assert!(runtime.service_registry().has("svc_a"));
+            assert!(runtime.service_registry().has("svc_b"));
+            snapshot.ready_count
+        };
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(user_root.clone()).with_state(Arc::clone(&state));
+
+        std::fs::write(
+            beta_dir.join("fcode-plugin.toml"),
+            cycle_manifest("beta", "svc_a", "svc_b"),
+        )
+        .unwrap();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/beta/reload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("cyclic")),
+            "body: {body}"
+        );
+        let runtime = state.plugins.read().unwrap();
+        let beta = snapshot_plugin(&runtime, "beta").expect("beta registered");
+        assert_eq!(beta.lifecycle, fcode_plugin::PluginLifecycleState::Ready);
+        assert!(runtime.service_registry().has("svc_a"));
+        assert!(
+            runtime.service_registry().has("svc_b"),
+            "a rejected reload must not withdraw services before cycle validation"
+        );
+        assert_eq!(runtime.snapshot().ready_count, baseline_ready_count);
     }
 
     #[cfg(unix)]
