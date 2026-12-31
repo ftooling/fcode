@@ -50,24 +50,25 @@ impl CachedTip {
     }
 
     fn matches(&self, metadata: &Metadata) -> bool {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-
-        if self.len != metadata.len() || self.modified != metadata.modified().ok() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            self.dev == metadata.dev()
-                && self.ino == metadata.ino()
-                && self.ctime == metadata.ctime()
-                && self.ctime_nsec == metadata.ctime_nsec()
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
+        self.len == metadata.len()
+            && self.modified == metadata.modified().ok()
+            && unix_metadata_matches(self, metadata)
     }
+}
+
+#[cfg(unix)]
+fn unix_metadata_matches(cached: &CachedTip, metadata: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    cached.dev == metadata.dev()
+        && cached.ino == metadata.ino()
+        && cached.ctime == metadata.ctime()
+        && cached.ctime_nsec == metadata.ctime_nsec()
+}
+
+#[cfg(not(unix))]
+fn unix_metadata_matches(_cached: &CachedTip, _metadata: &Metadata) -> bool {
+    true
 }
 
 static AUDIT_WRITE_STATE: LazyLock<Mutex<HashMap<PathBuf, CachedTip>>> =
