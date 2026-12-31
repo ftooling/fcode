@@ -467,10 +467,11 @@ fn reject_symlinks(root: &Path) -> Result<(), String> {
 }
 
 fn staging_nonce() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0)
+    static STAGING_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = u128::try_from(jiff::Timestamp::now().as_nanosecond()).unwrap_or_default();
+    let sequence =
+        u128::from(STAGING_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1_000_000);
+    nanos.wrapping_mul(1_000_000).wrapping_add(sequence)
 }
 
 fn staging_destination(root: &Path, name: &str) -> PathBuf {
@@ -1039,6 +1040,62 @@ pub fn persist_plugin_enabled(state_path: &Path, name: &str, enabled: bool) -> R
         names.retain(|item| item != name);
         if enabled {
             names.push(name.to_string());
+        }
+        value["enabled"] = json!(names);
+    })
+}
+
+fn enabled_names_from(value: &Value) -> Vec<String> {
+    value["enabled"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Read the old manifest's enabled state and migrate it to the new manifest
+/// name under one cross-process state lock. Returns whether the old manifest
+/// was enabled when the migration ran.
+pub(crate) fn migrate_plugin_enabled_state(
+    state_path: &Path,
+    old_manifest: &str,
+    new_manifest: &str,
+) -> Result<bool, String> {
+    let mut was_enabled = false;
+    update_plugin_state_document(state_path, |value| {
+        let mut names = enabled_names_from(value);
+        was_enabled = names.iter().any(|item| item == old_manifest);
+        names.retain(|item| item != old_manifest && item != new_manifest);
+        if was_enabled {
+            names.push(new_manifest.to_string());
+        }
+        value["enabled"] = json!(names);
+    })?;
+    Ok(was_enabled)
+}
+
+/// Restore enabled state after rolling back a manifest rename. If the new
+/// manifest name is enabled, the old manifest name is re-enabled; in every
+/// case the new name is cleared so an interrupted migration cannot leave a
+/// stale entry behind.
+pub(crate) fn rollback_plugin_enabled_migration(
+    state_path: &Path,
+    old_manifest: &str,
+    new_manifest: &str,
+) -> Result<(), String> {
+    if old_manifest == new_manifest {
+        return Ok(());
+    }
+    update_plugin_state_document(state_path, |value| {
+        let mut names = enabled_names_from(value);
+        let new_enabled = names.iter().any(|item| item == new_manifest);
+        names.retain(|item| item != new_manifest);
+        if new_enabled && !names.iter().any(|item| item == old_manifest) {
+            names.push(old_manifest.to_string());
         }
         value["enabled"] = json!(names);
     })
