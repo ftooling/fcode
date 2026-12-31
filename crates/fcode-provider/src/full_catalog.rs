@@ -11,12 +11,21 @@
 //! deprecated models must never appear in `catalog_data.json`; the tests
 //! below enforce that.
 
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 /// Raw embedded catalog JSON (`models.dev` snapshot, scrubbed).
 const CATALOG_JSON: &str = include_str!("catalog_data.json");
+
+/// Environment variable that overrides the runtime catalog cache path.
+const CATALOG_FILE_ENV: &str = "FCODE_CATALOG_FILE";
+
+/// Tokens that must never appear in a shipped or runtime catalog.
+const FORBIDDEN_CATALOG_TOKENS: [&str; 3] = ["1017", "arcehub", "xingchi"];
 
 /// One model offered by a catalog provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,15 +160,154 @@ pub struct FullCatalog {
     pub providers: Vec<FullCatalogProvider>,
 }
 
-fn parse_catalog() -> FullCatalog {
-    serde_json::from_str(CATALOG_JSON).expect("embedded catalog_data.json must deserialize")
+fn tier_rank(tier: &str) -> Option<u8> {
+    match tier {
+        "popular" => Some(0),
+        "local" => Some(1),
+        "cloud" | "gateway" => Some(2),
+        "custom" => Some(3),
+        _ => None,
+    }
 }
 
-/// The embedded catalog, parsed once and cached for the process lifetime.
+/// Path to the optional runtime catalog cache.
+///
+/// `FCODE_CATALOG_FILE` wins when set to a non-empty value. Otherwise the
+/// standard fcode config directory is used (`%APPDATA%\fcode` on Windows,
+/// `$XDG_CONFIG_HOME/fcode` on Linux, with the active profile suffix), so
+/// every surface resolves the same cache location.
+#[must_use]
+pub fn active_catalog_override_path() -> PathBuf {
+    catalog_override_path_from(
+        &|key| std::env::var_os(key),
+        crate::config_store::config_dir(),
+    )
+}
+
+fn catalog_override_path_from(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    default_dir: PathBuf,
+) -> PathBuf {
+    get(CATALOG_FILE_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_dir.join("catalog_data.json"))
+}
+
+/// Parse and validate a catalog document, rejecting private relays, deprecated
+/// snapshots, schema mismatches, and out-of-order tiers.
+pub fn parse_and_validate_catalog(raw: &str) -> Result<FullCatalog, String> {
+    let lowered = raw.to_ascii_lowercase();
+    for token in FORBIDDEN_CATALOG_TOKENS {
+        if lowered.contains(token) {
+            return Err(format!("catalog contains forbidden token `{token}`"));
+        }
+    }
+    let catalog: FullCatalog =
+        serde_json::from_str(raw).map_err(|error| format!("invalid catalog JSON: {error}"))?;
+    if catalog.version != 1 {
+        return Err(format!(
+            "unsupported catalog version {}; expected 1",
+            catalog.version
+        ));
+    }
+    if catalog.providers.is_empty() {
+        return Err("catalog must contain at least one provider".to_string());
+    }
+    if catalog.provider_count != catalog.providers.len() {
+        return Err(format!(
+            "provider_count {} does not match providers length {}",
+            catalog.provider_count,
+            catalog.providers.len()
+        ));
+    }
+    let mut previous_rank: Option<u8> = None;
+    for provider in &catalog.providers {
+        if provider.id.trim().is_empty() {
+            return Err("catalog provider id must not be empty".to_string());
+        }
+        let rank = tier_rank(&provider.tier).ok_or_else(|| {
+            format!(
+                "unknown tier `{}` for provider `{}`",
+                provider.tier, provider.id
+            )
+        })?;
+        if let Some(previous) = previous_rank
+            && rank < previous
+        {
+            return Err(format!(
+                "provider `{}` with tier `{}` is out of order",
+                provider.id, provider.tier
+            ));
+        }
+        previous_rank = Some(rank);
+        for model in &provider.models {
+            if model.id.trim().is_empty() {
+                return Err(format!(
+                    "provider `{}` contains a model with an empty id",
+                    provider.id
+                ));
+            }
+        }
+    }
+    Ok(catalog)
+}
+
+fn embedded_catalog() -> FullCatalog {
+    parse_and_validate_catalog(CATALOG_JSON)
+        .unwrap_or_else(|error| panic!("embedded catalog_data.json must be valid: {error}"))
+}
+
+fn load_catalog_with_fallback(path: &Path) -> FullCatalog {
+    match fs::read_to_string(path) {
+        Ok(raw) => match parse_and_validate_catalog(&raw) {
+            Ok(catalog) => catalog,
+            Err(_) => embedded_catalog(),
+        },
+        Err(_) => embedded_catalog(),
+    }
+}
+
+fn parse_catalog() -> FullCatalog {
+    load_catalog_with_fallback(&active_catalog_override_path())
+}
+
+/// The active catalog, parsed once and cached for the process lifetime.
+///
+/// A valid runtime cache at [`active_catalog_override_path`] wins; missing,
+/// unreadable, or invalid caches fall back to the embedded snapshot.
 #[must_use]
 pub fn full_catalog() -> &'static FullCatalog {
     static CATALOG: OnceLock<FullCatalog> = OnceLock::new();
     CATALOG.get_or_init(parse_catalog)
+}
+
+/// Validate `raw` and atomically write it to the active runtime catalog path
+/// with owner-only permissions on Unix.
+pub fn save_runtime_catalog_raw(raw: &str) -> Result<PathBuf, String> {
+    save_runtime_catalog_raw_to(&active_catalog_override_path(), raw)
+}
+
+/// Validate `raw` and atomically write it to an explicit catalog path.
+pub fn save_runtime_catalog_raw_to(path: &Path, raw: &str) -> Result<PathBuf, String> {
+    parse_and_validate_catalog(raw)?;
+    crate::config_store::write_atomic(path, raw).map_err(|error| error.to_string())?;
+    Ok(path.to_path_buf())
+}
+
+/// Remove the active runtime catalog cache. Returns `true` when a file was
+/// removed and `false` when no cache existed.
+pub fn clear_runtime_catalog() -> Result<bool, String> {
+    clear_runtime_catalog_at(&active_catalog_override_path())
+}
+
+/// Remove an explicit runtime catalog cache path.
+pub fn clear_runtime_catalog_at(path: &Path) -> Result<bool, String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("remove {}: {error}", path.display())),
+    }
 }
 
 /// Case-insensitive substring search over provider `id`, `name`, `tier`, and
@@ -304,6 +452,196 @@ mod tests {
                 !lowered.contains(private_id),
                 "non-public relay `{private_id}` must not ship in the public catalog"
             );
+        }
+    }
+
+    fn sample_catalog_json() -> String {
+        serde_json::to_string(&FullCatalog {
+            version: 1,
+            provider_count: 1,
+            providers: vec![FullCatalogProvider {
+                id: "openai".to_string(),
+                name: "OpenAI".to_string(),
+                tier: "popular".to_string(),
+                auth_modes: vec!["api_key".to_string()],
+                wire: "openai_responses".to_string(),
+                base_url: "https://api.openai.com/v1".to_string(),
+                api_key_env: "OPENAI_API_KEY".to_string(),
+                doc: "https://platform.openai.com/docs/models".to_string(),
+                local: false,
+                models: vec![FullCatalogModel {
+                    id: "gpt-test".to_string(),
+                    name: "GPT Test".to_string(),
+                    context: 128000,
+                    output: 8192,
+                    tool_call: true,
+                    reasoning: false,
+                }],
+            }],
+        })
+        .expect("serialize sample catalog")
+    }
+
+    #[test]
+    fn parse_and_validate_catalog_accepts_valid_json() {
+        let parsed = parse_and_validate_catalog(&sample_catalog_json()).expect("valid catalog");
+        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.provider_count, 1);
+        assert_eq!(parsed.providers[0].id, "openai");
+
+        let embedded = parse_and_validate_catalog(CATALOG_JSON).expect("embedded catalog valid");
+        assert_eq!(embedded.provider_count, embedded.providers.len());
+    }
+
+    #[test]
+    fn parse_and_validate_catalog_rejects_bad_counts_and_empty_providers() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&sample_catalog_json()).expect("sample json");
+        value["provider_count"] = serde_json::json!(2);
+        let mismatch = serde_json::to_string(&value).expect("serialize");
+        let error = parse_and_validate_catalog(&mismatch).expect_err("count mismatch rejected");
+        assert!(
+            error.contains("provider_count"),
+            "unexpected error: {error}"
+        );
+
+        let empty = r#"{"version":1,"provider_count":0,"providers":[]}"#;
+        let error = parse_and_validate_catalog(empty).expect_err("empty providers rejected");
+        assert!(
+            error.contains("at least one provider"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn parse_and_validate_catalog_rejects_private_relays_and_deprecated_snapshots() {
+        for token in [
+            concat!("arce", "hub"),
+            concat!("xing", "chi"),
+            concat!("10", "17"),
+        ] {
+            let raw = sample_catalog_json().replace("gpt-test", &format!("model-{token}"));
+            let error =
+                parse_and_validate_catalog(&raw).expect_err("forbidden token must be rejected");
+            assert!(
+                error.contains("forbidden token"),
+                "unexpected error for {token}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_and_validate_catalog_rejects_out_of_order_tiers() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&sample_catalog_json()).expect("sample json");
+        let mut cloud = value["providers"][0].clone();
+        cloud["id"] = serde_json::json!("cloud-provider");
+        cloud["tier"] = serde_json::json!("cloud");
+        value["providers"]
+            .as_array_mut()
+            .expect("providers array")
+            .insert(0, cloud);
+        value["provider_count"] = serde_json::json!(2);
+        let raw = serde_json::to_string(&value).expect("serialize");
+        let error = parse_and_validate_catalog(&raw).expect_err("tier order rejected");
+        assert!(error.contains("out of order"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn runtime_catalog_falls_back_when_override_is_missing_or_invalid() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let missing = dir.path().join("missing.json");
+        let from_missing = load_catalog_with_fallback(&missing);
+        assert_eq!(from_missing.provider_count, full_catalog().provider_count);
+
+        let invalid = dir.path().join("invalid.json");
+        fs::write(&invalid, "{not-json").expect("write invalid");
+        let from_invalid = load_catalog_with_fallback(&invalid);
+        assert!(from_invalid.providers.len() >= 100);
+
+        let forbidden = dir.path().join("forbidden.json");
+        fs::write(
+            &forbidden,
+            sample_catalog_json().replace("gpt-test", concat!("10", "17")),
+        )
+        .expect("write forbidden");
+        let from_forbidden = load_catalog_with_fallback(&forbidden);
+        assert!(from_forbidden.providers.len() >= 100);
+
+        let valid = dir.path().join("valid.json");
+        fs::write(&valid, sample_catalog_json()).expect("write valid");
+        let from_valid = load_catalog_with_fallback(&valid);
+        assert_eq!(from_valid.provider_count, 1);
+        assert_eq!(from_valid.providers[0].id, "openai");
+    }
+
+    #[test]
+    fn active_catalog_override_path_honors_env_var_then_config_dir() {
+        let with_env = catalog_override_path_from(
+            &|key| (key == CATALOG_FILE_ENV).then(|| OsString::from("/tmp/custom-catalog.json")),
+            PathBuf::from("/tmp/config"),
+        );
+        assert_eq!(with_env, PathBuf::from("/tmp/custom-catalog.json"));
+
+        let empty_env = catalog_override_path_from(
+            &|key| (key == CATALOG_FILE_ENV).then(|| OsString::from("")),
+            PathBuf::from("/tmp/config"),
+        );
+        assert_eq!(
+            empty_env,
+            PathBuf::from("/tmp/config").join("catalog_data.json")
+        );
+
+        let no_env = catalog_override_path_from(&|_| None, PathBuf::from("/tmp/config"));
+        assert_eq!(
+            no_env,
+            PathBuf::from("/tmp/config").join("catalog_data.json")
+        );
+    }
+
+    #[test]
+    fn runtime_catalog_save_and_clear_round_trip() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("nested").join("catalog_data.json");
+        let raw = sample_catalog_json();
+
+        let bad = raw.replace("gpt-test", concat!("arce", "hub"));
+        assert!(save_runtime_catalog_raw_to(&path, &bad).is_err());
+        assert!(!path.exists());
+
+        let saved = save_runtime_catalog_raw_to(&path, &raw).expect("save catalog");
+        assert_eq!(saved, path);
+        assert_eq!(fs::read_to_string(&path).expect("read"), raw);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "catalog cache must be owner-only");
+        }
+
+        assert!(clear_runtime_catalog_at(&path).expect("clear"));
+        assert!(!path.exists());
+        assert!(!clear_runtime_catalog_at(&path).expect("clear missing"));
+    }
+
+    #[test]
+    fn runtime_catalog_save_overwrites_existing_cache() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("catalog_data.json");
+        let first = sample_catalog_json().replace("GPT Test", "First Catalog");
+        let second = sample_catalog_json();
+
+        save_runtime_catalog_raw_to(&path, &first).expect("save first catalog");
+        assert_eq!(fs::read_to_string(&path).expect("read first"), first);
+
+        let saved = save_runtime_catalog_raw_to(&path, &second).expect("overwrite catalog");
+        assert_eq!(saved, path);
+        assert_eq!(fs::read_to_string(&path).expect("read second"), second);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "catalog cache must be owner-only");
         }
     }
 }
