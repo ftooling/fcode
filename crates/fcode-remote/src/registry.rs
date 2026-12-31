@@ -62,6 +62,14 @@ impl SaveFailure {
             Self::AfterRename(error) => RegisterFailure::AfterRename(error),
         }
     }
+
+    fn into_revoke_failure(self) -> RevokeFailure {
+        match self {
+            Self::BeforeRename(error) => RevokeFailure::BeforeRename(error),
+            #[cfg(unix)]
+            Self::AfterRename(error) => RevokeFailure::AfterRename(error),
+        }
+    }
 }
 
 /// Registration failure together with whether the registry file was already
@@ -82,6 +90,37 @@ impl RegisterFailure {
     }
 
     pub(crate) fn into_error(self) -> RemoteError {
+        match self {
+            Self::BeforeRename(error) => error,
+            #[cfg(unix)]
+            Self::AfterRename(error) => error,
+        }
+    }
+}
+
+/// Revocation failure together with whether the registry file was already
+/// replaced before the error occurred.
+pub enum RevokeFailure {
+    BeforeRename(RemoteError),
+    #[cfg(unix)]
+    AfterRename(RemoteError),
+}
+
+impl RevokeFailure {
+    /// Whether the registry file was already replaced before the error
+    /// occurred, meaning the revocation is persisted on disk.
+    #[must_use]
+    pub fn replaced_file(&self) -> bool {
+        match self {
+            Self::BeforeRename(_) => false,
+            #[cfg(unix)]
+            Self::AfterRename(_) => true,
+        }
+    }
+
+    /// Convert into the underlying error.
+    #[must_use]
+    pub fn into_error(self) -> RemoteError {
         match self {
             Self::BeforeRename(error) => error,
             #[cfg(unix)]
@@ -456,21 +495,35 @@ impl DeviceRegistry {
     /// Revoke a device immediately. Revocation is persisted and blocks every
     /// later reconnect challenge, scope check, and handshake for that id.
     pub fn revoke_device(&mut self, device_id: &str) -> Result<RemoteDeviceRecord, RemoteError> {
+        self.revoke_device_classified(device_id)
+            .map_err(RevokeFailure::into_error)
+    }
+
+    /// Revoke a device and report whether a save error happened after the
+    /// registry file was already replaced on disk.
+    pub fn revoke_device_classified(
+        &mut self,
+        device_id: &str,
+    ) -> Result<RemoteDeviceRecord, RevokeFailure> {
         let _process_guard = REGISTRY_WRITE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _lock = acquire_registry_lock(&self.path)?;
-        self.reload_from_disk()?;
+        let _lock = acquire_registry_lock(&self.path).map_err(RevokeFailure::BeforeRename)?;
+        self.reload_from_disk()
+            .map_err(RevokeFailure::BeforeRename)?;
         let was_revoked = self
             .devices
             .get(device_id)
-            .ok_or_else(|| RemoteError::DeviceNotFound(device_id.to_string()))?
+            .ok_or_else(|| RemoteError::DeviceNotFound(device_id.to_string()))
+            .map_err(RevokeFailure::BeforeRename)?
             .revoked;
         let updated = if let Some(record) = self.devices.get_mut(device_id) {
             record.revoked = true;
             record.clone()
         } else {
-            return Err(RemoteError::DeviceNotFound(device_id.to_string()));
+            return Err(RevokeFailure::BeforeRename(RemoteError::DeviceNotFound(
+                device_id.to_string(),
+            )));
         };
         match self.save_classified() {
             Ok(()) => Ok(updated),
@@ -480,7 +533,7 @@ impl DeviceRegistry {
                 {
                     restored.revoked = was_revoked;
                 }
-                Err(error.into_error())
+                Err(error.into_revoke_failure())
             }
         }
     }
@@ -546,6 +599,14 @@ impl DeviceRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _lock = acquire_registry_lock(&self.path)?;
         Self::load(&self.path)
+    }
+
+    /// Reload device records from disk under the registry file lock, replacing
+    /// the in-memory snapshot with the latest persisted state.
+    pub fn refresh_from_disk(&mut self) -> Result<(), RemoteError> {
+        let latest = self.load_latest_under_lock()?;
+        self.devices = latest.devices;
+        Ok(())
     }
 
     /// Authorize a required scope for an active device.

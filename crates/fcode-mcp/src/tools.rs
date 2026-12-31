@@ -1331,7 +1331,7 @@ Primary commands:
   fcode workspaces <COMMAND>         # recent, pinned, and remembered workspaces
   fcode tree                         # list fcode git worktrees
   fcode bench [--json]               # run reproducible local micro-benchmarks
-  fcode doctor [--redact]            # diagnose credentials, daemon, and data dir
+  fcode doctor [--redact] [--fix]    # diagnose or repair credentials, daemon, and data dir
   fcode bug-report [--json]          # generate a PII-scrubbed GitHub issue draft
   fcode update [--check|--yes]       # check and verify GitHub Releases updates (alias: upgrade)
   --version, -h, --help

@@ -26,5 +26,7 @@ pub use pairing::{
     MIN_PAIRING_TTL, PairingChallenge, PairingOffer, PairingStore, RemoteExchange,
     RemoteVerification, default_pairing_path, pairing_link, start_remote,
 };
-pub use registry::{DeviceEnrollment, DeviceRegistry, RemoteDeviceRecord, default_registry_path};
+pub use registry::{
+    DeviceEnrollment, DeviceRegistry, RemoteDeviceRecord, RevokeFailure, default_registry_path,
+};
 pub use scopes::{RemoteScope, action_required_scope};
