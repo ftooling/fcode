@@ -671,17 +671,27 @@ pub fn active_json(turns: &TurnRuntime, session_id: SessionId) -> Value {
     }
 }
 
+/// Prompt payload accepted by [`run_or_accept`].
+pub struct RunPrompt {
+    pub text: String,
+    pub images: Vec<PromptImage>,
+    pub options: PromptOptions,
+}
+
 /// Convenience wrapper used by handlers: spawn and optionally await.
 pub async fn run_or_accept(
     state: &Arc<DaemonState>,
     session_id: SessionId,
-    text: String,
-    images: Vec<PromptImage>,
-    options: PromptOptions,
+    prompt: RunPrompt,
     async_requested: bool,
     enqueue: bool,
     initiator: Option<String>,
 ) -> Result<Value, Arc<CoreError>> {
+    let RunPrompt {
+        text,
+        images,
+        options,
+    } = prompt;
     let turn_id = TurnId::new();
     let policy = state.policies.get(session_id);
     let permission = state.permissions.mode(session_id);

@@ -1152,14 +1152,16 @@ async fn create_session(
         let result = match crate::turns::run_or_accept(
             &state,
             session_id,
-            prompt,
-            Vec::new(),
-            PromptOptions {
-                max_steps: body.max_steps.map(|value| value as usize),
-                max_tokens: body.max_tokens,
-                model: None,
-                max_turn_cost_usd: body.max_turn_cost_usd,
-                max_session_cost_usd: body.max_session_cost_usd,
+            crate::turns::RunPrompt {
+                text: prompt,
+                images: Vec::new(),
+                options: PromptOptions {
+                    max_steps: body.max_steps.map(|value| value as usize),
+                    max_tokens: body.max_tokens,
+                    model: None,
+                    max_turn_cost_usd: body.max_turn_cost_usd,
+                    max_session_cost_usd: body.max_session_cost_usd,
+                },
             },
             body.r#async.unwrap_or(false),
             false,
@@ -1322,14 +1324,16 @@ async fn submit_prompt(
     let value = crate::turns::run_or_accept(
         &state,
         id,
-        body.text,
-        images,
-        PromptOptions {
-            max_steps: body.max_steps.map(|value| value as usize),
-            max_tokens: body.max_tokens,
-            model: body.model,
-            max_turn_cost_usd: body.max_turn_cost_usd,
-            max_session_cost_usd: body.max_session_cost_usd,
+        crate::turns::RunPrompt {
+            text: body.text,
+            images,
+            options: PromptOptions {
+                max_steps: body.max_steps.map(|value| value as usize),
+                max_tokens: body.max_tokens,
+                model: body.model,
+                max_turn_cost_usd: body.max_turn_cost_usd,
+                max_session_cost_usd: body.max_session_cost_usd,
+            },
         },
         body.r#async.unwrap_or(false),
         body.enqueue.unwrap_or(false),
