@@ -32,17 +32,24 @@ impl Drop for RegistryLock {
 
 enum SaveFailure {
     BeforeRename(RemoteError),
+    #[cfg(unix)]
     AfterRename(RemoteError),
 }
 
 impl SaveFailure {
     fn replaced_file(&self) -> bool {
-        matches!(self, Self::AfterRename(_))
+        match self {
+            Self::BeforeRename(_) => false,
+            #[cfg(unix)]
+            Self::AfterRename(_) => true,
+        }
     }
 
     fn into_error(self) -> RemoteError {
         match self {
-            Self::BeforeRename(error) | Self::AfterRename(error) => error,
+            Self::BeforeRename(error) => error,
+            #[cfg(unix)]
+            Self::AfterRename(error) => error,
         }
     }
 }
