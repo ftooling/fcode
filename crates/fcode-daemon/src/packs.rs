@@ -409,13 +409,25 @@ pub fn parse_public_key(raw: &str) -> Result<Vec<u8>, String> {
 ///
 /// Returns an error when the file cannot be read or the key is not 32 bytes.
 pub fn load_public_key(spec: &str) -> Result<Vec<u8>, String> {
+    load_public_key_in_dir(None, spec)
+}
+
+fn load_public_key_in_dir(base_dir: Option<&Path>, spec: &str) -> Result<Vec<u8>, String> {
     if let Ok(key) = parse_public_key(spec) {
         return Ok(key);
     }
     let path = Path::new(spec);
-    if path.is_file() {
-        let bytes = std::fs::read(path)
-            .map_err(|error| format!("cannot read public key file {}: {error}", path.display()))?;
+    let resolved = match (path.is_relative(), base_dir) {
+        (true, Some(base)) => base.join(path),
+        _ => path.to_path_buf(),
+    };
+    if resolved.is_file() {
+        let bytes = std::fs::read(&resolved).map_err(|error| {
+            format!(
+                "cannot read public key file {}: {error}",
+                resolved.display()
+            )
+        })?;
         if bytes.len() == 32 {
             return Ok(bytes);
         }
@@ -1711,14 +1723,6 @@ mod tests {
 
     #[test]
     fn inline_public_key_is_parsed_before_filesystem_lookup() {
-        struct RestoreCurrentDir(PathBuf);
-
-        impl Drop for RestoreCurrentDir {
-            fn drop(&mut self) {
-                let _ = std::env::set_current_dir(&self.0);
-            }
-        }
-
         let dir = tempfile::tempdir().expect("tempdir");
         let attacker = key_pair(99);
         let attacker_raw = attacker.public_key().as_ref().to_vec();
@@ -1728,22 +1732,25 @@ mod tests {
         let custom_hex = hex_encode(custom_key.public_key().as_ref());
         std::fs::write(dir.path().join(&custom_hex), &attacker_raw)
             .expect("plant custom-name key file");
+        std::fs::write(dir.path().join("custom.pub"), &attacker_raw)
+            .expect("write custom key file");
 
-        let original = std::env::current_dir().expect("current dir");
-        std::env::set_current_dir(dir.path()).expect("enter temp cwd");
-        let _restore = RestoreCurrentDir(original);
-
-        let official =
-            load_public_key(OFFICIAL_CATALOG_PUBKEY_HEX).expect("official inline key loads");
+        let official = load_public_key_in_dir(Some(dir.path()), OFFICIAL_CATALOG_PUBKEY_HEX)
+            .expect("official inline key loads");
         assert_eq!(
             official,
             parse_public_key(OFFICIAL_CATALOG_PUBKEY_HEX).expect("official key bytes")
         );
         assert_ne!(official, attacker_raw);
 
-        let custom = load_public_key(&custom_hex).expect("custom inline key loads");
+        let custom =
+            load_public_key_in_dir(Some(dir.path()), &custom_hex).expect("custom inline key loads");
         assert_eq!(custom, custom_key.public_key().as_ref());
         assert_ne!(custom, attacker_raw);
+
+        let file_key =
+            load_public_key_in_dir(Some(dir.path()), "custom.pub").expect("custom key file loads");
+        assert_eq!(file_key, attacker_raw);
     }
 
     #[test]
