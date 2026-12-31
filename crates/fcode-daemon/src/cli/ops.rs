@@ -350,6 +350,76 @@ impl DoctorFixPaths {
     }
 }
 
+/// Identity of a filesystem object captured when a stale repair is planned.
+/// The repair only unlinks the path while the object still matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StaleFileMetadata {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl StaleFileMetadata {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+        }
+    }
+}
+
+/// What made a path stale at plan time, re-checked right before removal so a
+/// replacement daemon that started after confirmation keeps its live state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StaleFileState {
+    PidFile {
+        contents: String,
+        metadata: StaleFileMetadata,
+    },
+    #[cfg(unix)]
+    Socket { metadata: StaleFileMetadata },
+}
+
+impl StaleFileState {
+    fn still_stale_at(&self, path: &Path) -> bool {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        let expected = match self {
+            Self::PidFile { metadata, .. } => metadata,
+            #[cfg(unix)]
+            Self::Socket { metadata } => metadata,
+        };
+        if StaleFileMetadata::from_metadata(&metadata) != *expected {
+            return false;
+        }
+        match self {
+            Self::PidFile { contents, .. } => {
+                std::fs::read_to_string(path).is_ok_and(|current| current == *contents)
+            }
+            #[cfg(unix)]
+            Self::Socket { .. } => {
+                use std::os::unix::fs::FileTypeExt;
+                use std::os::unix::net::UnixStream;
+                metadata.file_type().is_socket()
+                    && matches!(
+                        UnixStream::connect(path),
+                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+                    )
+            }
+        }
+    }
+}
+
 /// One safe, deterministic repair proposed by `fcode doctor --fix`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DoctorRepair {
@@ -359,6 +429,7 @@ enum DoctorRepair {
     RemoveStaleFile {
         path: PathBuf,
         reason: String,
+        state: StaleFileState,
     },
 }
 
@@ -406,7 +477,7 @@ impl DoctorRepair {
         }
     }
 
-    fn apply(&self) -> Result<(), String> {
+    fn apply(&self, redact: bool) -> Result<(), String> {
         match self {
             Self::CreateDir(path) => {
                 let mut builder = std::fs::DirBuilder::new();
@@ -416,15 +487,18 @@ impl DoctorRepair {
                     use std::os::unix::fs::DirBuilderExt;
                     builder.mode(0o700);
                 }
-                builder
-                    .create(path)
-                    .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+                builder.create(path).map_err(|error| {
+                    format!("cannot create {}: {error}", doctor_path_text(path, redact))
+                })?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
                         .map_err(|error| {
-                            format!("cannot set permissions on {}: {error}", path.display())
+                            format!(
+                                "cannot set permissions on {}: {error}",
+                                doctor_path_text(path, redact)
+                            )
                         })?;
                 }
                 Ok(())
@@ -433,14 +507,27 @@ impl DoctorRepair {
             Self::SetDirMode0700(path) => {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
-                    |error| format!("cannot set permissions on {}: {error}", path.display()),
+                    |error| {
+                        format!(
+                            "cannot set permissions on {}: {error}",
+                            doctor_path_text(path, redact)
+                        )
+                    },
                 )
             }
-            Self::RemoveStaleFile { path, .. } => match std::fs::remove_file(path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
-            },
+            Self::RemoveStaleFile { path, state, .. } => {
+                if !state.still_stale_at(path) {
+                    return Ok(());
+                }
+                match std::fs::remove_file(path) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(format!(
+                        "cannot remove {}: {error}",
+                        doctor_path_text(path, redact)
+                    )),
+                }
+            }
         }
     }
 }
@@ -496,6 +583,9 @@ fn plan_stale_socket(path: &Path, repairs: &mut Vec<DoctorRepair>) {
             repairs.push(DoctorRepair::RemoveStaleFile {
                 path: path.to_path_buf(),
                 reason: "socket has no listener".to_string(),
+                state: StaleFileState::Socket {
+                    metadata: StaleFileMetadata::from_metadata(&metadata),
+                },
             });
         }
         Err(_) => {}
@@ -504,6 +594,25 @@ fn plan_stale_socket(path: &Path, repairs: &mut Vec<DoctorRepair>) {
 
 #[cfg(not(unix))]
 fn plan_stale_socket(_path: &Path, _repairs: &mut Vec<DoctorRepair>) {}
+
+fn plan_stale_pid_file(
+    path: &Path,
+    contents: &str,
+    reason: String,
+    repairs: &mut Vec<DoctorRepair>,
+) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    repairs.push(DoctorRepair::RemoveStaleFile {
+        path: path.to_path_buf(),
+        reason,
+        state: StaleFileState::PidFile {
+            contents: contents.to_string(),
+            metadata: StaleFileMetadata::from_metadata(&metadata),
+        },
+    });
+}
 
 fn plan_doctor_fixes(paths: &DoctorFixPaths, process_alive: &dyn Fn(u32) -> bool) -> DoctorFixPlan {
     let mut plan = DoctorFixPlan::default();
@@ -516,29 +625,37 @@ fn plan_doctor_fixes(paths: &DoctorFixPaths, process_alive: &dyn Fn(u32) -> bool
         Ok(text) => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
-                plan.repairs.push(DoctorRepair::RemoveStaleFile {
-                    path: pid_path,
-                    reason: "empty daemon pid file".to_string(),
-                });
+                plan_stale_pid_file(
+                    &pid_path,
+                    &text,
+                    "empty daemon pid file".to_string(),
+                    &mut plan.repairs,
+                );
             } else if let Ok(pid) = trimmed.parse::<u32>() {
                 if pid <= 1 {
-                    plan.repairs.push(DoctorRepair::RemoveStaleFile {
-                        path: pid_path,
-                        reason: format!("invalid daemon pid {pid}"),
-                    });
+                    plan_stale_pid_file(
+                        &pid_path,
+                        &text,
+                        format!("invalid daemon pid {pid}"),
+                        &mut plan.repairs,
+                    );
                 } else if process_alive(pid) {
                     daemon_alive = true;
                 } else {
-                    plan.repairs.push(DoctorRepair::RemoveStaleFile {
-                        path: pid_path,
-                        reason: format!("daemon process {pid} is not running"),
-                    });
+                    plan_stale_pid_file(
+                        &pid_path,
+                        &text,
+                        format!("daemon process {pid} is not running"),
+                        &mut plan.repairs,
+                    );
                 }
             } else {
-                plan.repairs.push(DoctorRepair::RemoveStaleFile {
-                    path: pid_path,
-                    reason: "daemon pid file does not contain a pid".to_string(),
-                });
+                plan_stale_pid_file(
+                    &pid_path,
+                    &text,
+                    "daemon pid file does not contain a pid".to_string(),
+                    &mut plan.repairs,
+                );
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -686,9 +803,16 @@ fn execute_doctor_fix(
     let mut applied: Vec<&DoctorRepair> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for repair in &plan.repairs {
-        match repair.apply() {
+        match repair.apply(options.redact) {
             Ok(()) => applied.push(repair),
-            Err(error) => failed.push(format!("{}: {error}", describe(repair).trim_start())),
+            Err(error) => {
+                let error = if options.redact {
+                    redact_text_with_home(&error, fcode_protocol::paths::home_dir_env().as_deref())
+                } else {
+                    error
+                };
+                failed.push(format!("{}: {error}", describe(repair).trim_start()));
+            }
         }
     }
     if options.json {
@@ -1260,6 +1384,133 @@ mod tests {
         let plan = plan_doctor_fixes(&paths, &|pid| pid == 424242);
         assert!(plan.repairs.is_empty(), "{:?}", plan.repairs);
         assert!(paths.data.join("daemon.pid").exists());
+    }
+
+    #[test]
+    fn doctor_fix_keeps_pid_file_replaced_by_live_daemon_before_apply() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let paths = doctor_test_paths(root, Vec::new());
+        doctor_test_private_dir(&paths.data);
+        doctor_test_private_dir(&paths.config);
+        let pid_path = paths.data.join("daemon.pid");
+        std::fs::write(&pid_path, "424242").expect("write stale pid");
+
+        let plan = plan_doctor_fixes(&paths, &|_| false);
+        assert_eq!(plan.repairs.len(), 1, "{:?}", plan.repairs);
+
+        // A replacement daemon starts after planning and replaces the stale
+        // PID file before the user confirms the repair.
+        std::fs::remove_file(&pid_path).expect("remove stale pid");
+        std::fs::write(&pid_path, "555555").expect("write replacement pid");
+
+        let options = DoctorFixOptions {
+            redact: false,
+            yes: true,
+            json: false,
+            interactive: false,
+        };
+        let (result, _, _) = doctor_test_run_fix(&plan, options, "");
+        result.expect("replacement daemon state must not fail the run");
+        assert_eq!(
+            std::fs::read_to_string(&pid_path).expect("replacement pid survives"),
+            "555555"
+        );
+    }
+
+    #[test]
+    fn doctor_fix_keeps_pid_file_overwritten_in_place_before_apply() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let paths = doctor_test_paths(root, Vec::new());
+        doctor_test_private_dir(&paths.data);
+        doctor_test_private_dir(&paths.config);
+        let pid_path = paths.data.join("daemon.pid");
+        std::fs::write(&pid_path, "424242").expect("write stale pid");
+
+        let plan = plan_doctor_fixes(&paths, &|_| false);
+        assert_eq!(plan.repairs.len(), 1, "{:?}", plan.repairs);
+
+        // Same inode, new contents: the PID file now belongs to a live daemon.
+        std::fs::write(&pid_path, "31337").expect("overwrite pid");
+        let options = DoctorFixOptions {
+            redact: false,
+            yes: true,
+            json: false,
+            interactive: false,
+        };
+        let (result, _, _) = doctor_test_run_fix(&plan, options, "");
+        result.expect("overwritten pid file must not fail the run");
+        assert_eq!(
+            std::fs::read_to_string(&pid_path).expect("replacement pid survives"),
+            "31337"
+        );
+    }
+
+    #[test]
+    fn doctor_fix_redact_hides_failed_repair_error_path() {
+        let home = fcode_protocol::paths::home_dir_env().expect("home dir");
+        let temp = tempfile::Builder::new()
+            .tempdir_in(&home)
+            .expect("tempdir in home");
+        let blocker = temp.path().join("blocked");
+        std::fs::write(&blocker, b"file").expect("write blocking file");
+        let target = blocker.join("child");
+        let plan = DoctorFixPlan {
+            repairs: vec![DoctorRepair::CreateDir(target.clone())],
+            notes: Vec::new(),
+        };
+        let options = DoctorFixOptions {
+            redact: true,
+            yes: true,
+            json: false,
+            interactive: false,
+        };
+        let (result, stdout, _) = doctor_test_run_fix(&plan, options, "");
+        assert!(result.is_err(), "repair over a file must fail");
+        let raw_target = target.display().to_string();
+        let raw_home = home.display().to_string();
+        assert!(!stdout.contains(&raw_target), "raw path leaked: {stdout}");
+        assert!(!stdout.contains(&raw_home), "home path leaked: {stdout}");
+        assert!(
+            stdout.contains("<HOME>") || stdout.contains("<USER>"),
+            "redaction placeholder missing: {stdout}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_fix_keeps_socket_replaced_by_live_daemon_before_apply() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let socket = root.join("data").join("ipc").join("fcode.sock");
+        std::fs::create_dir_all(socket.parent().expect("ipc parent")).expect("ipc dir");
+        let stale_listener = UnixListener::bind(&socket).expect("bind stale socket");
+        drop(stale_listener);
+
+        let paths = doctor_test_paths(root, vec![socket.clone()]);
+        doctor_test_private_dir(&paths.data);
+        doctor_test_private_dir(&paths.config);
+        let plan = plan_doctor_fixes(&paths, &|_| false);
+        assert_eq!(plan.repairs.len(), 1, "{:?}", plan.repairs);
+
+        // A replacement daemon binds a live socket after planning.
+        std::fs::remove_file(&socket).expect("remove stale socket");
+        let live_listener = UnixListener::bind(&socket).expect("bind replacement socket");
+
+        let options = DoctorFixOptions {
+            redact: false,
+            yes: true,
+            json: false,
+            interactive: false,
+        };
+        let (result, _, _) = doctor_test_run_fix(&plan, options, "");
+        result.expect("replacement socket must not fail the run");
+        assert!(socket.exists(), "replacement socket must survive");
+        UnixStream::connect(&socket).expect("replacement socket is still live");
+        drop(live_listener);
     }
 
     #[cfg(unix)]
