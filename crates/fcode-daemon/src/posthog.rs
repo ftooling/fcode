@@ -37,8 +37,9 @@ pub const ALLOWED_EVENTS: [&str; 7] = [
 
 /// Non-PII property allowlist. Any additional property is dropped before a
 /// payload is built, even if it was scrubbed.
-const ALLOWED_PROPERTY_KEYS: [&str; 14] = [
+const ALLOWED_PROPERTY_KEYS: [&str; 15] = [
     "app_mode",
+    "install_channel",
     "error_category",
     "version",
     "environment",
@@ -53,6 +54,7 @@ const ALLOWED_PROPERTY_KEYS: [&str; 14] = [
     "permission_mode",
     "provider",
 ];
+const INSTALL_CHANNELS: [&str; 6] = ["cargo", "installer", "homebrew", "scoop", "npm", "binary"];
 const APP_MODES: [&str; 6] = ["cli", "tui", "desktop", "daemon", "mcp", "acp"];
 const SURFACES: [&str; 7] = ["cli", "tui", "desktop", "acp", "daemon", "mcp", "unknown"];
 const STOP_REASONS: [&str; 4] = ["completed", "max_steps_reached", "cancelled", "error"];
@@ -80,6 +82,45 @@ fn normalized_surface(raw: &str) -> &'static str {
     normalized_choice(raw, &SURFACES, "unknown")
 }
 
+/// Infer the install channel from the executable path without retaining the
+/// path or any user name. Only fixed allowlisted labels are returned.
+fn detect_install_channel_from_path(path: &std::path::Path) -> &'static str {
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if normalized.contains("/.cargo/bin/") {
+        return "cargo";
+    }
+    if normalized.contains("/cellar/fcode/")
+        || normalized.contains("/opt/homebrew/")
+        || normalized.contains("/home/linuxbrew/")
+        || normalized.contains("/linuxbrew/")
+    {
+        return "homebrew";
+    }
+    if normalized.contains("/scoop/apps/fcode/") || normalized.contains("/scoop/shims/") {
+        return "scoop";
+    }
+    if normalized.contains("/node_modules/") {
+        return "npm";
+    }
+    if normalized.contains("/.local/bin/")
+        || normalized.contains("/appdata/local/fcode/")
+        || normalized.contains("/appdata/local/programs/fcode/")
+    {
+        return "installer";
+    }
+    "binary"
+}
+
+fn detect_install_channel() -> &'static str {
+    std::env::current_exe()
+        .ok()
+        .map(|path| detect_install_channel_from_path(&path))
+        .unwrap_or("binary")
+}
+
 /// Mask arbitrary provider names to `custom`; only catalog/built-in provider
 /// ids are retained.
 fn public_provider_label(raw: &str) -> String {
@@ -105,6 +146,10 @@ fn sanitize_allowed_property(name: &str, value: &Value) -> Option<Value> {
     match name {
         "input_tokens" | "cached_input_tokens" | "output_tokens" | "step_count" | "duration_ms" => {
             value.as_u64().map(Value::from)
+        }
+        "install_channel" => {
+            let text = value.as_str()?;
+            Some(json!(normalized_choice(text, &INSTALL_CHANNELS, "binary")))
         }
         "stop_reason" => {
             let text = value.as_str()?;
@@ -838,8 +883,15 @@ pub async fn capture_event_with(
             raw_input_map.get("app_mode").and_then(Value::as_str)
         )),
     );
+    let detected_channel = detect_install_channel();
+    let install_channel = raw_input_map
+        .get("install_channel")
+        .and_then(Value::as_str)
+        .map(|raw| normalized_choice(raw, &INSTALL_CHANNELS, detected_channel))
+        .unwrap_or(detected_channel);
+    props.insert("install_channel".to_string(), json!(install_channel));
     for name in ALLOWED_PROPERTY_KEYS {
-        if name == "app_mode" || name == "environment" {
+        if name == "app_mode" || name == "environment" || name == "install_channel" {
             continue;
         }
         if let Some(value) = raw_input_map.get(name)
@@ -1857,6 +1909,199 @@ mod tests {
         assert!(!request.contains("secret-mode"));
         assert!(!request.contains("not-a-number"));
         assert!(!request.contains("must be dropped"));
+    }
+
+    #[test]
+    fn detect_install_channel_from_path_covers_posix_and_windows_paths() {
+        use std::path::Path;
+
+        let cargo_paths = [
+            "/home/alice/.cargo/bin/fcode",
+            "C:\\Users\\Alice\\.cargo\\bin\\fcode.exe",
+            "c:/users/alice/.CARGO/BIN/fcode.exe",
+        ];
+        for raw in cargo_paths {
+            assert_eq!(detect_install_channel_from_path(Path::new(raw)), "cargo");
+        }
+
+        let homebrew_paths = [
+            "/opt/homebrew/bin/fcode",
+            "/usr/local/Cellar/fcode/1.2.3/bin/fcode",
+            "/home/linuxbrew/.linuxbrew/bin/fcode",
+            "/usr/local/linuxbrew/bin/fcode",
+            "C:\\Users\\Alice\\Linuxbrew\\bin\\fcode.exe",
+        ];
+        for raw in homebrew_paths {
+            assert_eq!(detect_install_channel_from_path(Path::new(raw)), "homebrew");
+        }
+
+        let scoop_paths = [
+            "C:\\Users\\Alice\\scoop\\apps\\fcode\\current\\fcode.exe",
+            "C:\\Users\\Alice\\scoop\\shims\\fcode.exe",
+        ];
+        for raw in scoop_paths {
+            assert_eq!(detect_install_channel_from_path(Path::new(raw)), "scoop");
+        }
+
+        let npm_paths = [
+            "/home/alice/.nvm/versions/node/v22/lib/node_modules/fcode/bin/fcode.js",
+            "C:\\Users\\Alice\\AppData\\Roaming\\npm\\node_modules\\fcode\\bin\\fcode.exe",
+        ];
+        for raw in npm_paths {
+            assert_eq!(detect_install_channel_from_path(Path::new(raw)), "npm");
+        }
+
+        let installer_paths = [
+            "/home/alice/.local/bin/fcode",
+            "C:\\Users\\Alice\\AppData\\Local\\fcode\\fcode.exe",
+            "C:\\Users\\Alice\\AppData\\Local\\Programs\\fcode\\fcode.exe",
+        ];
+        for raw in installer_paths {
+            assert_eq!(
+                detect_install_channel_from_path(Path::new(raw)),
+                "installer"
+            );
+        }
+
+        let fallback_paths = [
+            "/usr/bin/fcode",
+            "/home/alice/custom-build/fcode",
+            "C:\\Users\\Alice\\Desktop\\fcode.exe",
+        ];
+        for raw in fallback_paths {
+            let channel = detect_install_channel_from_path(Path::new(raw));
+            assert_eq!(channel, "binary");
+            assert!(INSTALL_CHANNELS.contains(&channel));
+            assert!(!channel.contains("alice") && !channel.contains("Alice"));
+        }
+    }
+
+    #[test]
+    fn install_channel_property_is_allowlisted_and_normalized() {
+        assert!(ALLOWED_PROPERTY_KEYS.contains(&"install_channel"));
+        assert_eq!(
+            sanitize_allowed_property("install_channel", &json!("Homebrew")),
+            Some(json!("homebrew"))
+        );
+        assert_eq!(
+            sanitize_allowed_property("install_channel", &json!("NPM")),
+            Some(json!("npm"))
+        );
+        assert_eq!(
+            sanitize_allowed_property("install_channel", &json!("C:\\Users\\Alice\\fcode.exe")),
+            Some(json!("binary"))
+        );
+        assert_eq!(
+            sanitize_allowed_property("install_channel", &json!(42)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_emits_auto_detected_install_channel_without_paths() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host = format!("http://127.0.0.1:{port}");
+        let enabled = settings_with(true, false);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            tokio::io::AsyncWriteExt::write_all(&mut socket, response)
+                .await
+                .unwrap();
+            request
+        });
+
+        let sent = capture_event_with(
+            &host,
+            "test_key",
+            &enabled,
+            None,
+            None,
+            "app_started",
+            "desktop",
+            json!({ "app_mode": "desktop" }),
+        )
+        .await
+        .unwrap();
+        assert!(sent);
+
+        let request = server.await.unwrap();
+        let expected = detect_install_channel();
+        assert!(INSTALL_CHANNELS.contains(&expected));
+        assert!(request.contains(&format!("\"install_channel\":\"{expected}\"")));
+        assert!(!request.contains("Users"));
+        assert!(!request.contains("Alice"));
+    }
+
+    #[tokio::test]
+    async fn capture_accepts_only_allowlisted_install_channel_overrides() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host = format!("http://127.0.0.1:{port}");
+        let enabled = settings_with(true, false);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            tokio::io::AsyncWriteExt::write_all(&mut socket, response)
+                .await
+                .unwrap();
+            request
+        });
+
+        let sent = capture_event_with(
+            &host,
+            "test_key",
+            &enabled,
+            None,
+            None,
+            "app_started",
+            "desktop",
+            json!({ "app_mode": "desktop", "install_channel": "Homebrew" }),
+        )
+        .await
+        .unwrap();
+        assert!(sent);
+        let request = server.await.unwrap();
+        assert!(request.contains("\"install_channel\":\"homebrew\""));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host2 = format!("http://127.0.0.1:{port}");
+        let server2 = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            tokio::io::AsyncWriteExt::write_all(&mut socket, response)
+                .await
+                .unwrap();
+            request
+        });
+
+        let sent = capture_event_with(
+            &host2,
+            "test_key",
+            &enabled,
+            None,
+            None,
+            "app_started",
+            "desktop",
+            json!({
+                "app_mode": "desktop",
+                "install_channel": "C:\\Users\\Alice\\AppData\\Local\\fcode\\fcode.exe"
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(sent);
+        let request = server2.await.unwrap();
+        let expected = detect_install_channel();
+        assert!(request.contains(&format!("\"install_channel\":\"{expected}\"")));
+        assert!(!request.contains("Alice"));
+        assert!(!request.contains("Users"));
+        assert!(!request.contains("AppData"));
     }
 
     #[test]
