@@ -67,6 +67,24 @@ const CATALOG_URL = new URL(
 )
 const CATALOG_PATH = fileURLToPath(CATALOG_URL)
 const WATCH_PATH = '../../../crates/fcode-provider/src/catalog_data.json'
+const PRESETS_URL = new URL(
+  '../../../crates/fcode-provider/src/presets.rs',
+  import.meta.url,
+)
+const PRESETS_PATH = fileURLToPath(PRESETS_URL)
+const PRESETS_WATCH_PATH = '../../../crates/fcode-provider/src/presets.rs'
+
+function loadPresetApiKeyEnvs(): Map<string, string> {
+  const source = readFileSync(PRESETS_PATH, 'utf8')
+  const envs = new Map<string, string>()
+  for (const match of source.matchAll(/ProviderPreset\s*\{([^}]*)\}/g)) {
+    const body = match[1]
+    const id = /\bid:\s*"([^"]+)"/.exec(body)?.[1]
+    const env = /\bapi_key_env:\s*"([^"]*)"/.exec(body)?.[1]
+    if (id && env !== undefined) envs.set(id, env)
+  }
+  return envs
+}
 
 const SUPPORTED_WIRES = new Set([
   'openai_chat',
@@ -129,8 +147,11 @@ function unsupportedReason(provider: RawCatalogProvider): string | null {
 
 function loadCatalog(): ProvidersCatalogData {
   const raw = JSON.parse(readFileSync(CATALOG_PATH, 'utf8')) as RawCatalog
+  const presetEnvs = loadPresetApiKeyEnvs()
   const providers = raw.providers.map((provider): CatalogProvider => {
     const reason = unsupportedReason(provider)
+    const presetEnv = presetEnvs.get(provider.id)
+    const apiKeyEnv = presetEnv !== undefined ? presetEnv : (provider.api_key_env ?? '')
     const models = (provider.models ?? [])
       .filter((model) => supportsModel(provider, model.id))
       .map(
@@ -148,7 +169,7 @@ function loadCatalog(): ProvidersCatalogData {
       name: provider.name || provider.id,
       tier: provider.tier,
       wire: provider.wire,
-      apiKeyEnv: provider.api_key_env ?? '',
+      apiKeyEnv,
       doc: provider.doc ?? '',
       local: Boolean(provider.local),
       supported: reason === null,
@@ -165,7 +186,7 @@ function loadCatalog(): ProvidersCatalogData {
 }
 
 export default defineLoader({
-  watch: [WATCH_PATH],
+  watch: [WATCH_PATH, PRESETS_WATCH_PATH],
   load(): ProvidersCatalogData {
     return loadCatalog()
   },

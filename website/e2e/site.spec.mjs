@@ -852,11 +852,33 @@ test("provider catalog searches, filters, paginates, and copies commands in EN a
   await expect(catalog.locator("[data-copy-error]")).toHaveCount(0);
 
   await search.fill("OPENAI_API_KEY");
+  await expect(cards).toHaveCount(2);
+  const openaiCard = catalog.locator('.pc-card[data-provider="openai"]');
+  await expect(openaiCard).toHaveCount(1);
+  await expect(openaiCard.locator(".pc-model")).toHaveCount(4);
+  await openaiCard.locator(".pc-more").click();
+  await expect(openaiCard.locator(".pc-model")).toHaveCount(12);
+  await expect(openaiCard.locator(".pc-more")).toHaveAttribute("aria-expanded", "true");
+
+  await search.fill("GEMINI_API_KEY");
   await expect(cards).toHaveCount(1);
-  await expect(cards.first().locator(".pc-model")).toHaveCount(4);
-  await cards.first().locator(".pc-more").click();
-  await expect(cards.first().locator(".pc-model")).toHaveCount(12);
-  await expect(cards.first().locator(".pc-more")).toHaveAttribute("aria-expanded", "true");
+  await expect(cards.first()).toHaveAttribute("data-provider", "gemini");
+  await expect(cards.first().locator(".pc-key")).toHaveText("GEMINI_API_KEY");
+
+  await search.fill("GITHUB_TOKEN");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "github-copilot");
+  await expect(cards.first().locator(".pc-key")).toHaveText("GITHUB_TOKEN");
+
+  await search.fill("AZURE_OPENAI_API_KEY");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "azure-openai");
+  await expect(cards.first().locator(".pc-key")).toHaveText("AZURE_OPENAI_API_KEY");
+
+  await search.fill("GOOGLE_API_KEY");
+  await expect(cards).toHaveCount(0);
+  await search.fill("COPILOT_GITHUB_TOKEN");
+  await expect(cards).toHaveCount(0);
 
   await catalog.locator(".pc-clear").click();
   await expect(cards).toHaveCount(24);

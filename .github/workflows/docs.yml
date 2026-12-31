@@ -6,6 +6,7 @@ on:
     paths:
       - "website/**"
       - "crates/fcode-provider/src/catalog_data.json"
+      - "crates/fcode-provider/src/presets.rs"
       - "scripts/check-site-sitemap.mjs"
       - "scripts/check-site-i18n-seo.mjs"
       - ".github/workflows/docs.yml"
@@ -13,6 +14,7 @@ on:
     paths:
       - "website/**"
       - "crates/fcode-provider/src/catalog_data.json"
+      - "crates/fcode-provider/src/presets.rs"
       - "scripts/check-site-sitemap.mjs"
       - "scripts/check-site-i18n-seo.mjs"
       - ".github/workflows/docs.yml"
