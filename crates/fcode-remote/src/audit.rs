@@ -226,7 +226,18 @@ impl RemoteAuditLog {
                     corrupt_start,
                 } => {
                     quarantine_corrupt_tail(&self.path, &existing[corrupt_start..])?;
-                    file.set_len(clean_len as u64)?;
+                    drop(file);
+                    let mut truncate_options = OpenOptions::new();
+                    truncate_options.write(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        truncate_options.mode(0o600);
+                    }
+                    let truncate_file = truncate_options.open(&self.path)?;
+                    truncate_file.set_len(clean_len as u64)?;
+                    drop(truncate_file);
+                    file = options.open(&self.path)?;
                     false
                 }
                 ExistingAnalysis::CorruptMiddle { offset } => {
