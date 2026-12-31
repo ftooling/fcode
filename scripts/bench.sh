@@ -69,10 +69,13 @@ pss_kib_tree() {
 create_sessions_at() {
   local port="$1" count="$2" i
   for ((i = 0; i < count; i += 1)); do
-    curl -fsS -X POST "http://127.0.0.1:$port/api/v1/sessions" \
+    if ! curl -fsS -X POST "http://127.0.0.1:$port/api/v1/sessions" \
       -H 'content-type: application/json' \
       -d "{\"cwd\":\"$root\",\"model\":\"anthropic/claude-sonnet-4-6\",\"title\":\"bench-$i\",\"prompt\":null}" \
-      >/dev/null
+      >/dev/null; then
+      echo "BENCH_ERROR: failed to create session $i at port $port" >&2
+      return 1
+    fi
   done
 }
 measure_daemon() {
@@ -82,24 +85,36 @@ measure_daemon() {
     --socket "$data/ipc/fcode.sock" >"$data/daemon.log" 2>&1 &
   pid=$!
   for i in $(seq 1 100); do
-    curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null 2>&1 && break
+    if curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then
+      break
+    fi
     sleep 0.1
   done
   if ! curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then
+    echo "BENCH_ERROR: daemon health check failed" >&2
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     rm -rf "$data"
     return 1
   fi
   if [ "$sessions" -gt 0 ]; then
-    create_sessions_at "$port" "$sessions"
+    if ! create_sessions_at "$port" "$sessions"; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      rm -rf "$data"
+      return 1
+    fi
   fi
   sleep 0.2
-  rss_value="$(awk '/^VmRSS:/ {print $2; exit}' "/proc/$pid/status")"
+  rss_value="$(awk '/^VmRSS:/ {print $2; exit}' "/proc/$pid/status" 2>/dev/null || true)"
   pss_value="$(pss_kib_tree "$pid")"
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
   rm -rf "$data"
+  if [ -z "$rss_value" ] || [ -z "$pss_value" ]; then
+    echo "BENCH_ERROR: failed to read RSS/PSS for daemon trial" >&2
+    return 1
+  fi
   printf '%s %s\n' "$rss_value" "$pss_value"
 }
 median_kib() {
@@ -117,13 +132,27 @@ ten_rss_samples=()
 ten_pss_samples=()
 extra_pss_samples=()
 for _trial in $(seq 1 5); do
-  read -r r p <<<"$(measure_daemon 0)"
+  if ! measure_output="$(measure_daemon 0)"; then
+    echo "BENCH_ERROR: measure_daemon failed for 0-session trial" >&2
+    exit 1
+  fi
+  read -r r p <<<"$measure_output"
   idle_rss_samples+=("$r")
   idle_pss_samples+=("$p")
-  read -r r p <<<"$(measure_daemon 1)"
+
+  if ! measure_output="$(measure_daemon 1)"; then
+    echo "BENCH_ERROR: measure_daemon failed for 1-session trial" >&2
+    exit 1
+  fi
+  read -r r p <<<"$measure_output"
   one_rss_samples+=("$r")
   one_pss_samples+=("$p")
-  read -r r10 p10 <<<"$(measure_daemon 10)"
+
+  if ! measure_output="$(measure_daemon 10)"; then
+    echo "BENCH_ERROR: measure_daemon failed for 10-session trial" >&2
+    exit 1
+  fi
+  read -r r10 p10 <<<"$measure_output"
   ten_rss_samples+=("$r10")
   ten_pss_samples+=("$p10")
   extra_pss_samples+=("$(( (p10 - p) / 9 ))")

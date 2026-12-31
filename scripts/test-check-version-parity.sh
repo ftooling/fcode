@@ -184,4 +184,16 @@ write_fixture "$dir" "1.2.0"
 append_readme "$dir" "Pinned \`jcode\` v1.12.0; fcode v1.0.6 is stale."
 expect_fail "stale fcode claim next to third-party competitor is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
 
+# A wrapped fcode version after a line that only mentions a competitor must
+# still be rejected (the version belongs to fcode, not the competitor).
+dir="$tmp/third-party-wrap-fcode-stale"
+write_fixture "$dir" "1.2.0"
+cat >"$dir/website/benchmarks.md" <<'EOF'
+# Benchmarks
+
+Compared with Goose, fcode
+v1.0.6 is the current release.
+EOF
+expect_fail "wrapped fcode version after competitor mention is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
 echo "VERSION_PARITY_TESTS_OK"

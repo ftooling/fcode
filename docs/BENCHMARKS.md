@@ -7,10 +7,11 @@ were built/installed and measured together; unavailable tools are marked
 `N/A (not installed)` or `N/A (install failed)` and never guessed.
 
 The latest committed baseline is the historical v1.0.6 run. It remains the
-published evidence until the benchmarks workflow runs after merge and refreshes
-`benchmarks/results.json` and `benchmarks/harness-bench-v<version>.json`. Raw
-evidence for that v1.0.6 baseline: `benchmarks/results.json` (schema 1, release
-1.0.6) and `benchmarks/harness-bench-v1.0.6.json`, from
+published evidence until a maintainer manually runs the benchmarks workflow and
+commits its artifacts to refresh `benchmarks/results.json` and
+`benchmarks/harness-bench-v<version>.json`. Raw evidence for that v1.0.6
+baseline: `benchmarks/results.json` (schema 1, release 1.0.6) and
+`benchmarks/harness-bench-v1.0.6.json`, from
 [run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809)
 (commit `e1b15f2`, 2026-12-23T17:46:35Z).
 
@@ -70,12 +71,13 @@ measured fairly are recorded as `N/A (install failed)`, `N/A (not installed)`, o
 
 ### Separate control-plane reference: `pingdotgg/t3code` v0.1.18
 
-`pingdotgg/t3code` is recorded separately with `category: "control_plane"` and
-is excluded from the single-binary agent CLI composite and its tables. It is an
-Electron and Node.js/TypeScript orchestration UI with a `t3` CLI that drives
-external agent CLIs and ACP providers; it is not a standalone native agent loop.
-It is MIT-licensed. Attribution is factual only: not affiliated with T3 Tools,
-Inc., and no T3 branding is used.
+`pingdotgg/t3code` is planned as a separate `category: "control_plane"` record
+for future benchmark runs and is absent from the committed schema 1
+`results.json`; when recorded, it is excluded from the single-binary agent CLI
+composite and its tables. It is an Electron and Node.js/TypeScript orchestration
+UI with a `t3` CLI that drives external agent CLIs and ACP providers; it is not a
+standalone native agent loop. It is MIT-licensed. Attribution is factual only:
+not affiliated with T3 Tools, Inc., and no T3 branding is used.
 
 Pinned release metadata for `v0.1.18`:
 

@@ -86,7 +86,7 @@ const THIRD_PARTY_PREFIX_RE = new RegExp(
   'i',
 );
 const THIRD_PARTY_PREVIOUS_LINE_RE = new RegExp(
-  `(?<![0-9A-Za-z_-])(?:${THIRD_PARTY_TOOL_NAMES})(?![0-9A-Za-z_-])`,
+  `(?:^|[\\s(])(?:\`?(?:${THIRD_PARTY_TOOL_NAMES})\`?(?:\\s+v?\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)?(?:\\s*\\([^)]*\\))?(?:[):,]?\\s*)?)$`,
   'i',
 );
 

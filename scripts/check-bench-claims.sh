@@ -108,32 +108,59 @@ for tool in "${competitor_tools[@]}"; do
   if ! jq -e --arg tool "$tool" '(.competitors[$tool] | type == "object") and (.windows.competitors[$tool] | type == "object")' "$json" >/dev/null; then
     echo "BENCH_DRIFT: results.json is missing competitor '$tool' on one runner" >&2
     fail=1
+    continue
   fi
-  if ! jq -e --arg tool "$tool" '.competitors[$tool].installed == true and .windows.competitors[$tool].installed == true' "$json" >/dev/null; then
-    status="$(jq -r --arg tool "$tool" '.competitors[$tool].status // "unset"' "$json")"
-    case "$status" in
-      install_failed|not_installed|"N/A (OS unsupported)") ;;
-      not_measured)
-        if [ "$schema_version" -lt 2 ]; then
-          echo "BENCH_DRIFT: absent competitor '$tool' has dishonest status '$status'" >&2
-          fail=1
-        else
-          reason="$(jq -r --arg tool "$tool" '.competitors[$tool].reason // empty' "$json")"
-          if [ -z "$reason" ]; then
-            echo "BENCH_DRIFT: not_measured competitor '$tool' has no reason" >&2
+
+  for runner in ubuntu windows; do
+    if [ "$runner" = "ubuntu" ]; then
+      runner_prefix=""
+      runner_name="ubuntu"
+    else
+      runner_prefix=".windows"
+      runner_name="windows"
+    fi
+    installed="$(jq -r --arg tool "$tool" "${runner_prefix}.competitors[\$tool].installed // false" "$json")"
+    status="$(jq -r --arg tool "$tool" "${runner_prefix}.competitors[\$tool].status // \"unset\"" "$json")"
+    reason="$(jq -r --arg tool "$tool" "${runner_prefix}.competitors[\$tool].reason // empty" "$json")"
+
+    if [ "$installed" = "true" ]; then
+      if [ "$status" != "measured" ]; then
+        echo "BENCH_DRIFT: $runner_name competitor '$tool' is installed but status is '$status'" >&2
+        fail=1
+      fi
+      if [ -n "$reason" ]; then
+        echo "BENCH_DRIFT: $runner_name measured competitor '$tool' must not carry a reason" >&2
+        fail=1
+      fi
+    else
+      case "$status" in
+        install_failed|not_installed|"N/A (OS unsupported)") ;;
+        not_measured)
+          if [ "$schema_version" -lt 2 ]; then
+            echo "BENCH_DRIFT: $runner_name absent competitor '$tool' has dishonest status '$status'" >&2
+            fail=1
+          elif [ -z "$reason" ]; then
+            echo "BENCH_DRIFT: $runner_name not_measured competitor '$tool' has no reason" >&2
             fail=1
           fi
-        fi
-        ;;
-      *)
-        echo "BENCH_DRIFT: absent competitor '$tool' has dishonest status '$status'" >&2
-        fail=1
-        ;;
-    esac
-    expect_any "N/A (${status//_/ })" "${tables[@]}"
-  else
-    version="$(jq -r --arg tool "$tool" '.competitors[$tool].version' "$json")"
-    expect_any "$version" "${tables[@]}"
+          ;;
+        *)
+          echo "BENCH_DRIFT: $runner_name absent competitor '$tool' has dishonest status '$status'" >&2
+          fail=1
+          ;;
+      esac
+      expect_any "N/A (${status//_/ })" "${tables[@]}"
+    fi
+  done
+
+  if jq -e --arg tool "$tool" '.competitors[$tool].installed == true or .windows.competitors[$tool].installed == true' "$json" >/dev/null; then
+    version="$(jq -r --arg tool "$tool" 'if .competitors[$tool].installed == true then .competitors[$tool].version else .windows.competitors[$tool].version end' "$json")"
+    if [ -z "$version" ] || [ "$version" = "null" ]; then
+      echo "BENCH_DRIFT: measured competitor '$tool' is missing a version" >&2
+      fail=1
+    else
+      expect_any "$version" "${tables[@]}"
+    fi
   fi
 done
 

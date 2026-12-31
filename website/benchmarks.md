@@ -12,24 +12,26 @@ competitor were measured together; unavailable tools are marked
 `N/A (not installed)` or `N/A (install failed)` and never guessed.
 
 The tables below are historical v1.0.6 evidence and remain the latest committed
-baseline until the benchmarks workflow runs after merge and refreshes
-`benchmarks/results.json`. The workflow now pins `jcode` v1.12.0, DeepSeek
-Harness (`dsh`) 0.4.0-rc.1, Goose v1.64.0, Crush v1.2.1, and `pi` v1.12.0
-alongside the existing tools, verifies official checksums, and does not run
-curl-to-shell installers. The next CI run emits schema 2 with interactive time to
-first input, idle PSS, and PSS per additional session. The eligibility table,
-license terms, and method limits are in
+baseline until a maintainer manually runs the benchmarks workflow and commits
+its artifacts to refresh `benchmarks/results.json`. The workflow now pins
+`jcode` v1.12.0, DeepSeek Harness (`dsh`) 0.4.0-rc.1, Goose v1.64.0, Crush
+v1.2.1, and `pi` v1.12.0 alongside the existing tools, verifies official
+checksums, and does not run curl-to-shell installers. The next CI run emits
+schema 2 with interactive time to first input, idle PSS, and PSS per additional
+session. The eligibility table, license terms, and method limits are in
 [docs/BENCHMARKS.md](https://github.com/ftooling/fcode/blob/main/docs/BENCHMARKS.md).
 
-`pingdotgg/t3code` (version 0.1.18, MIT) is installed and recorded separately as
-a `category: "control_plane"` reference. It is an Electron and Node.js/TypeScript
+`pingdotgg/t3code` (version 0.1.18, MIT) is pinned as a separate
+`category: "control_plane"` reference for future benchmark runs and is absent
+from the committed schema 1 `results.json`; when recorded, it is excluded from
+the single-binary agent CLI composite. It is an Electron and Node.js/TypeScript
 orchestration UI and `t3` CLI that drives external agent CLIs and ACP providers,
-not a standalone native agent loop, so it is excluded from the single-binary
-agent CLI composite. Attribution is factual only: not affiliated with T3 Tools,
-Inc., and no T3 branding is used. No benchmark figure for `t3code` is recorded
-on the current runner, so its separate cells stay `not_measured` until CI
-measures that section. Pinned archive URLs, byte counts, and SHA-256 values are
-in [docs/BENCHMARKS.md](https://github.com/ftooling/fcode/blob/main/docs/BENCHMARKS.md).
+not a standalone native agent loop. Attribution is factual only: not affiliated
+with T3 Tools, Inc., and no T3 branding is used. No benchmark figure for
+`t3code` is recorded in the committed baseline, so its separate cells remain
+`not_measured` until a future run measures that section. Pinned archive URLs,
+byte counts, and SHA-256 values are in
+[docs/BENCHMARKS.md](https://github.com/ftooling/fcode/blob/main/docs/BENCHMARKS.md).
 
 ::: info Measurement vintage
 No benchmark run has been recorded on v1.1.0 yet. Figures below were recorded on

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import pty
@@ -19,12 +20,15 @@ import re
 import select
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
 import tempfile
 import termios
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 PROBE = "fzp47"
@@ -127,6 +131,63 @@ def iter_proc_stat() -> dict[int, tuple[int, int]]:
     return out
 
 
+def reserve_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def fcode_daemon_pid(home: Path) -> int | None:
+    pid_file = home / ".local" / "share" / "fcode" / "daemon.pid"
+    try:
+        raw = pid_file.read_text().strip()
+    except OSError:
+        return None
+    if not raw.isdigit():
+        return None
+    pid = int(raw)
+    if pid <= 1:
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return None
+    return pid
+
+
+def stop_fcode_daemon(port: int | None, home: Path) -> None:
+    if port is None:
+        return
+    pid = fcode_daemon_pid(home)
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.05)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        return
+    url = f"http://127.0.0.1:{port}/api/v1/shutdown"
+    request = urllib.request.Request(url, data=b"{}", method="POST")
+    request.add_header("content-type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=0.5):
+            pass
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return
+
+
 def tree_pids(root_pid: int, pgid: int) -> set[int]:
     proc_map = iter_proc_stat()
     children: dict[int, list[int]] = {}
@@ -167,7 +228,13 @@ def sum_tree_pss(root_pid: int, pgid: int) -> int:
     return total
 
 
-def stop_tree(root_pid: int, pgid: int, proc: subprocess.Popen[bytes]) -> None:
+def stop_tree(
+    root_pid: int,
+    pgid: int,
+    proc: subprocess.Popen[bytes],
+    fcode_http_port: int | None = None,
+    home: Path | None = None,
+) -> None:
     for sig in (signal.SIGTERM, signal.SIGKILL):
         pids = tree_pids(root_pid, pgid)
         if proc.poll() is not None:
@@ -189,6 +256,8 @@ def stop_tree(root_pid: int, pgid: int, proc: subprocess.Popen[bytes]) -> None:
                 time.sleep(0.05)
         elif alive:
             time.sleep(0.05)
+    if fcode_http_port is not None and home is not None:
+        stop_fcode_daemon(fcode_http_port, home)
 
 
 def run_once(
@@ -219,8 +288,17 @@ def run_once(
             "JCODE_MEMORY_ENABLED": "0",
         }
     )
+    fcode_http_port: int | None = None
+    is_fcode = bool(argv) and Path(argv[0]).name == "fcode"
+    if is_fcode:
+        env.pop("FCODE_DAEMON_URL", None)
+        fcode_http_port = reserve_loopback_port()
+        env["FCODE_HTTP_PORT"] = str(fcode_http_port)
     master_fd, slave_fd = pty.openpty()
     termios.tcsetwinsize(slave_fd, (24, 80))
+    attrs = termios.tcgetattr(slave_fd)
+    attrs[3] &= ~termios.ECHO
+    termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
     try:
         proc = subprocess.Popen(
             argv,
@@ -310,7 +388,7 @@ def run_once(
             os.close(master_fd)
         except OSError:
             pass
-        stop_tree(proc.pid, pgid, proc)
+        stop_tree(proc.pid, pgid, proc, fcode_http_port, home)
         try:
             proc.wait(timeout=1)
         except subprocess.TimeoutExpired:

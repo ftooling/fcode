@@ -137,7 +137,8 @@ npm_bin() {
 }
 
 install_npm_tool() {
-  local tool="$1" url="$2" integrity="$3" prefix="$root/tools/$tool"
+  local tool="$1" url="$2" integrity="$3"
+  local prefix="$root/tools/$tool"
   local archive="$root/dl/${tool}.tgz"
   mkdir -p "$prefix"
   curl -fsSL --retry 3 --connect-timeout 15 "$url" -o "$archive"
