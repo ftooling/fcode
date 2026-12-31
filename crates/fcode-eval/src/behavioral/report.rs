@@ -21,6 +21,7 @@ pub struct CaseResult {
     pub name: String,
     pub kind: String,
     pub regression_id: String,
+    pub model: String,
     pub samples: usize,
     pub passed_samples: usize,
     pub pass_threshold: usize,
@@ -40,12 +41,13 @@ pub fn render_report(results: &[CaseResult], mode: &str) -> Value {
                 "status": if r.passed { "passed" } else { "failed" },
                 "duration": r.duration_ms,
                 "message": format!(
-                    "passed {}/{} samples (threshold {}/{}) regression={}",
-                    r.passed_samples, r.samples, r.pass_threshold, r.samples, r.regression_id
+                    "passed {}/{} samples (threshold {}/{}) regression={} model={}",
+                    r.passed_samples, r.samples, r.pass_threshold, r.samples, r.regression_id, r.model
                 ),
                 "extra": {
                     "regression_id": r.regression_id,
                     "kind": r.kind,
+                    "model": r.model,
                     "pass_threshold": r.pass_threshold,
                     "passed_samples": r.passed_samples,
                     "samples": r.samples,
@@ -117,13 +119,17 @@ pub fn compare_baseline(current: &Value, baseline: &Value) -> Result<Vec<String>
 
     for b in baseline_tests {
         let name = b.get("name").and_then(Value::as_str).unwrap_or("");
-        let b_passed = b
-            .get("extra")
+        let b_extra = b.get("extra");
+        let b_model = b_extra
+            .and_then(|e| e.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let b_passed = b_extra
             .and_then(|e| e.get("passed_samples"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let b_total = b
-            .get("extra")
+        let b_total = b_extra
             .and_then(|e| e.get("samples"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
@@ -134,13 +140,32 @@ pub fn compare_baseline(current: &Value, baseline: &Value) -> Result<Vec<String>
             failures.push(format!("missing case in current report: {name}"));
             continue;
         };
-        let c_passed = c
-            .get("extra")
+        let c_extra = c.get("extra");
+        let c_model = c_extra
+            .and_then(|e| e.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (b_model, c_model) {
+            (Some(bm), Some(cm)) if bm == cm => {}
+            (Some(bm), Some(cm)) => {
+                failures.push(format!(
+                    "{name}: model mismatch (current={cm}, baseline={bm}); baseline comparison requires the same model"
+                ));
+                continue;
+            }
+            (None, Some(_)) | (Some(_), None) | (None, None) => {
+                failures.push(format!(
+                    "{name}: baseline missing model identity; re-run with --write-baseline to record the effective model"
+                ));
+                continue;
+            }
+        }
+        let c_passed = c_extra
             .and_then(|e| e.get("passed_samples"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let c_total = c
-            .get("extra")
+        let c_total = c_extra
             .and_then(|e| e.get("samples"))
             .and_then(Value::as_u64)
             .unwrap_or(0);

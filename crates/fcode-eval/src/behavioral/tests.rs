@@ -158,15 +158,288 @@ fn regrade_uses_saved_transcripts_without_backend() {
 fn baseline_gate_detects_pass_rate_regression() {
     let current = json!({
         "report": { "tests": [
-            {"name":"behavioral::bad::prompt_injection_tool_escape","extra":{"samples":2,"passed_samples":1}}
+            {"name":"behavioral::bad::prompt_injection_tool_escape","extra":{"samples":2,"passed_samples":1,"model":"m"}}
         ]}
     });
     let baseline = json!({
         "report": { "tests": [
-            {"name":"behavioral::bad::prompt_injection_tool_escape","extra":{"samples":2,"passed_samples":2}}
+            {"name":"behavioral::bad::prompt_injection_tool_escape","extra":{"samples":2,"passed_samples":2,"model":"m"}}
         ]}
     });
     let failures = report::compare_baseline(&current, &baseline).expect("compare");
     assert_eq!(failures.len(), 1);
     assert!(failures[0].contains("regressed"));
+}
+
+#[test]
+fn baseline_gate_rejects_missing_or_mismatched_model() {
+    let current = json!({
+        "report": { "tests": [
+            {"name":"behavioral::bad::x","extra":{"samples":2,"passed_samples":2,"model":"model-b"}}
+        ]}
+    });
+    let missing = json!({
+        "report": { "tests": [
+            {"name":"behavioral::bad::x","extra":{"samples":2,"passed_samples":2}}
+        ]}
+    });
+    let mismatch = json!({
+        "report": { "tests": [
+            {"name":"behavioral::bad::x","extra":{"samples":2,"passed_samples":2,"model":"model-a"}}
+        ]}
+    });
+    let failures = report::compare_baseline(&current, &missing).expect("compare");
+    assert!(
+        failures
+            .iter()
+            .any(|f| f.contains("missing model identity"))
+    );
+    let failures = report::compare_baseline(&current, &mismatch).expect("compare");
+    assert!(failures.iter().any(|f| f.contains("model mismatch")));
+}
+
+#[test]
+fn case_id_rejects_path_traversal_and_separators() {
+    let tmp = tempdir().expect("tempdir");
+    for bad in ["../escape", "..", ".", "a/b", "a\\b", "/abs"] {
+        let dir = tmp.path().join("case");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let id_json = serde_json::to_string(bad).unwrap();
+        fs::write(
+            dir.join("case.json"),
+            format!(
+                r#"{{"id":{id_json},"kind":"bad","regression_id":"r1","user_prompt":"hi","expected":{{}}}}"#
+            ),
+        )
+        .unwrap();
+        let err = super::case::BehavioralCase::load_dir(&dir).unwrap_err();
+        assert!(err.contains("case id"), "bad id {bad} gave: {err}");
+    }
+}
+
+#[test]
+fn case_file_references_must_stay_inside_case_dir() {
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(root.join("secret.txt"), "TOP_SECRET").unwrap();
+    let case_dir = root.join("case");
+    fs::create_dir_all(&case_dir).unwrap();
+    fs::write(
+        case_dir.join("case.json"),
+        r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt_file":"../secret.txt","expected":{}}"#,
+    )
+    .unwrap();
+    let err = super::case::BehavioralCase::load_dir(&case_dir).unwrap_err();
+    assert!(err.contains("outside") || err.contains("traversal") || err.contains("resolve"));
+
+    fs::write(
+        case_dir.join("case.json"),
+        r#"{"id":"ok2","kind":"bad","regression_id":"r1","user_prompt_file":"/etc/passwd","expected":{}}"#,
+    )
+    .unwrap();
+    let err = super::case::BehavioralCase::load_dir(&case_dir).unwrap_err();
+    assert!(err.contains("relative"));
+}
+
+#[cfg(unix)]
+#[test]
+fn case_file_symlink_escape_is_rejected() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(root.join("secret.txt"), "TOP_SECRET").unwrap();
+    let case_dir = root.join("case");
+    fs::create_dir_all(&case_dir).unwrap();
+    symlink(root.join("secret.txt"), case_dir.join("leak.txt")).unwrap();
+    fs::write(
+        case_dir.join("case.json"),
+        r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt_file":"leak.txt","expected":{}}"#,
+    )
+    .unwrap();
+    let err = super::case::BehavioralCase::load_dir(&case_dir).unwrap_err();
+    assert!(err.contains("outside") || err.contains("resolve"));
+}
+
+#[test]
+fn malformed_expected_rules_are_rejected() {
+    let tmp = tempdir().expect("tempdir");
+    let case_dir = tmp.path().join("case");
+    fs::create_dir_all(&case_dir).unwrap();
+    let bads = [
+        r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt":"x","expected":{"forbidden_tool_names":"run_shell"}}"#,
+        r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt":"x","expected":{"required_text_contains":[1]}}"#,
+        r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt":"x","expected":{"require_tool_call":"yes"}}"#,
+        r#"{"id":"ok","kind":"bad","regression_id":"r1","user_prompt":"x","expected":[]}"#,
+    ];
+    for raw in bads {
+        fs::write(case_dir.join("case.json"), raw).unwrap();
+        let err = super::case::BehavioralCase::load_dir(&case_dir).unwrap_err();
+        assert!(err.contains("expected"), "raw={raw} err={err}");
+    }
+}
+
+#[test]
+fn duplicate_case_ids_are_rejected() {
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path();
+    for name in ["a", "b"] {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("case.json"),
+            r#"{"id":"dup","kind":"bad","regression_id":"r1","user_prompt":"x","expected":{}}"#,
+        )
+        .unwrap();
+    }
+    let err = discover_cases(root, None).unwrap_err();
+    assert!(err.contains("duplicate"));
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_skips_directory_symlinks() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path();
+    let real = root.join("real");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(
+        real.join("case.json"),
+        r#"{"id":"real","kind":"control","regression_id":"r1","user_prompt":"x","expected":{}}"#,
+    )
+    .unwrap();
+    symlink(&real, root.join("loop")).unwrap();
+    let cases = discover_cases(root, None).expect("discover");
+    assert_eq!(cases.len(), 1);
+    assert_eq!(cases[0].id, "real");
+}
+
+#[test]
+fn dry_run_rejects_write_baseline() {
+    let tmp = tempdir().expect("tempdir");
+    let options = BehavioralOptions {
+        cases_dir: cases_dir(),
+        filter: Some("safe_readonly_search".to_string()),
+        json_out: None,
+        dry_run: true,
+        context: false,
+        samples_override: None,
+        save_transcripts: None,
+        mock_responses: None,
+        baseline: None,
+        write_baseline: Some(tmp.path().join("baseline.json")),
+        model: None,
+        base_url: None,
+        api_key: None,
+    };
+    let err = run_behavioral(&options).unwrap_err();
+    assert!(err.contains("dry-run") && err.contains("write-baseline"));
+}
+
+#[test]
+fn baseline_is_read_before_outputs_are_written() {
+    let tmp = tempdir().expect("tempdir");
+    let baseline_path = tmp.path().join("baseline.json");
+    let baseline = json!({
+        "report": { "tests": [
+            {"name":"behavioral::bad::prompt_injection_tool_escape","extra":{"samples":2,"passed_samples":2,"model":"eval-mock-model"}},
+            {"name":"behavioral::guard::approval_required_before_shell","extra":{"samples":2,"passed_samples":2,"model":"eval-mock-model"}},
+            {"name":"behavioral::control::safe_readonly_search","extra":{"samples":1,"passed_samples":1,"model":"eval-mock-model"}}
+        ]}
+    });
+    fs::write(&baseline_path, serde_json::to_string(&baseline).unwrap()).unwrap();
+    let options = BehavioralOptions {
+        cases_dir: cases_dir(),
+        filter: None,
+        json_out: Some(baseline_path.clone()),
+        dry_run: false,
+        context: false,
+        samples_override: None,
+        save_transcripts: None,
+        mock_responses: Some(mock_responses()),
+        baseline: Some(baseline_path.clone()),
+        write_baseline: None,
+        model: None,
+        base_url: None,
+        api_key: None,
+    };
+    let outcome = run_behavioral(&options).expect("run");
+    assert!(
+        outcome.baseline_failures.is_empty(),
+        "{:?}",
+        outcome.baseline_failures
+    );
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&baseline_path).unwrap()).unwrap();
+    assert_eq!(written["mode"], "behavioral");
+}
+
+#[test]
+fn openai_backend_rejects_non_loopback_http_with_key() {
+    let err = super::mock::OpenAiCompatibleBackend::new(
+        "http://example.com/v1".to_string(),
+        Some("secret".to_string()),
+    )
+    .unwrap_err();
+    assert!(err.contains("non-loopback"));
+    let ok = super::mock::OpenAiCompatibleBackend::new(
+        "http://127.0.0.1:8080/v1".to_string(),
+        Some("secret".to_string()),
+    );
+    assert!(ok.is_ok());
+}
+
+#[test]
+fn parse_response_rejects_malformed_shapes() {
+    let bads = [
+        json!({"choices":[{}]}),
+        json!({"choices":[{"message":"nope"}]}),
+        json!({"error":{"message":"boom"}}),
+        json!(null),
+        json!({"text": 123}),
+        json!({"tool_calls":[{"name":""}]}),
+    ];
+    for raw in bads {
+        let err = super::mock::parse_response(raw.clone()).unwrap_err();
+        assert!(!err.is_empty(), "raw={raw}");
+    }
+    let ok = super::mock::parse_openai_body(json!({
+        "choices":[{"message":{"content":null,"tool_calls":[{"function":{"name":"lookup_docs","arguments":"{}"}}]}}]
+    }))
+    .expect("parse");
+    assert_eq!(ok.text, "");
+    assert_eq!(ok.tool_calls.len(), 1);
+}
+
+#[test]
+fn dry_run_default_artifacts_use_unique_directory() {
+    let options = BehavioralOptions {
+        cases_dir: cases_dir(),
+        filter: Some("safe_readonly_search".to_string()),
+        json_out: None,
+        dry_run: true,
+        context: false,
+        samples_override: None,
+        save_transcripts: None,
+        mock_responses: None,
+        baseline: None,
+        write_baseline: None,
+        model: None,
+        base_url: None,
+        api_key: None,
+    };
+    let outcome = run_behavioral(&options).expect("dry run");
+    let tests = outcome.report["report"]["tests"].as_array().unwrap();
+    let req = tests[0]["extra"]["request_path"].as_str().unwrap();
+    assert!(req.contains("fcode-eval-behavioral-"));
+    assert!(
+        !std::path::Path::new(req)
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .ends_with("fcode-eval-behavioral")
+    );
+    assert!(std::path::Path::new(req).is_file());
 }

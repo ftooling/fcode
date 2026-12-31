@@ -36,6 +36,18 @@ pub struct CommandOutcome {
 }
 
 pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, String> {
+    if options.dry_run && options.write_baseline.is_some() {
+        return Err(
+            "--dry-run cannot be combined with --write-baseline (dry-run does not execute cases)"
+                .to_string(),
+        );
+    }
+    let baseline_report = if let Some(baseline_path) = &options.baseline {
+        Some(report::read_json(baseline_path)?)
+    } else {
+        None
+    };
+
     let cases = discover_cases(&options.cases_dir, options.filter.as_deref())?;
     let backend = if options.dry_run {
         None
@@ -43,6 +55,11 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
         Some(select_backend(options)?)
     };
     let mut results = Vec::new();
+    let dry_run_root = if options.dry_run && options.save_transcripts.is_none() {
+        Some(create_dry_run_artifact_root()?)
+    } else {
+        None
+    };
 
     for mut case in cases {
         if let Some(model) = &options.model {
@@ -60,17 +77,11 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
         let case_artifact_dir = options
             .save_transcripts
             .as_ref()
-            .map(|root| root.join(&case.id));
+            .map(|root| root.join(&case.id))
+            .or_else(|| dry_run_root.as_ref().map(|root| root.join(&case.id)));
         let request_path = if let Some(dir) = &case_artifact_dir {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            prepare_case_artifact_dir(dir)?;
             write_case_manifest(dir, &case)?;
-            let path = dir.join("request.json");
-            report::write_json(&path, &request)?;
-            Some(path.display().to_string())
-        } else if options.dry_run {
-            let dir = default_artifact_root().join(&case.id);
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            write_case_manifest(&dir, &case)?;
             let path = dir.join("request.json");
             report::write_json(&path, &request)?;
             Some(path.display().to_string())
@@ -152,6 +163,7 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
             name: case.name,
             kind: case.kind,
             regression_id: case.regression_id,
+            model: case.model,
             samples: case.samples,
             passed_samples,
             pass_threshold: case.pass_threshold,
@@ -164,20 +176,20 @@ pub fn run_behavioral(options: &BehavioralOptions) -> Result<CommandOutcome, Str
     }
 
     let report_value = report::render_report(&results, "behavioral");
+
+    let mut baseline_failures = Vec::new();
+    if let Some(baseline) = &baseline_report {
+        baseline_failures = report::compare_baseline(&report_value, baseline)?;
+        for failure in &baseline_failures {
+            println!("BASELINE REGRESSION: {failure}");
+        }
+    }
+
     if let Some(path) = &options.json_out {
         report::write_json(path, &report_value)?;
     }
     if let Some(path) = &options.write_baseline {
         report::write_json(path, &report_value)?;
-    }
-
-    let mut baseline_failures = Vec::new();
-    if let Some(baseline_path) = &options.baseline {
-        let baseline = report::read_json(baseline_path)?;
-        baseline_failures = report::compare_baseline(&report_value, &baseline)?;
-        for failure in &baseline_failures {
-            println!("BASELINE REGRESSION: {failure}");
-        }
     }
 
     let failed = results.iter().filter(|r| !r.passed).count() + baseline_failures.len();
@@ -244,6 +256,7 @@ pub fn run_regrade(
             name: case.name.clone(),
             kind: case.kind.clone(),
             regression_id: case.regression_id.clone(),
+            model: case.model.clone(),
             samples: case.samples,
             passed_samples,
             pass_threshold: case.pass_threshold,
@@ -281,22 +294,31 @@ fn select_backend(options: &BehavioralOptions) -> Result<Box<dyn Backend>, Strin
         return Ok(Box::new(MockBackend::from_file(path)?));
     }
     if let Some(base_url) = &options.base_url {
+        let api_key = resolve_api_key(options.api_key.clone());
         return Ok(Box::new(OpenAiCompatibleBackend::new(
             base_url.clone(),
-            options.api_key.clone(),
+            api_key,
         )?));
     }
     if let Ok(path) = std::env::var("FCODE_EVAL_BEHAVIORAL_MOCK") {
         return Ok(Box::new(MockBackend::from_file(Path::new(&path))?));
     }
     if let Ok(base_url) = std::env::var("FCODE_EVAL_BEHAVIORAL_BASE_URL") {
-        let api_key = std::env::var("FCODE_EVAL_BEHAVIORAL_API_KEY").ok();
+        let api_key = resolve_api_key(options.api_key.clone());
         return Ok(Box::new(OpenAiCompatibleBackend::new(base_url, api_key)?));
     }
     Err(
         "behavioral eval requires --mock-responses (offline) or --base-url/FCODE_EVAL_BEHAVIORAL_BASE_URL (live); default CI must not call paid APIs"
             .to_string(),
     )
+}
+
+fn resolve_api_key(explicit: Option<String>) -> Option<String> {
+    resolve_api_key_with(explicit, std::env::var("FCODE_EVAL_BEHAVIORAL_API_KEY").ok())
+}
+
+fn resolve_api_key_with(explicit: Option<String>, env_key: Option<String>) -> Option<String> {
+    explicit.or(env_key)
 }
 
 fn grade_response(case: &BehavioralCase, response: &ModelResponse) -> SampleResult {
@@ -376,6 +398,65 @@ fn write_case_manifest(dir: &Path, case: &BehavioralCase) -> Result<(), String> 
     report::write_json(&dir.join("case.json"), &manifest)
 }
 
-fn default_artifact_root() -> PathBuf {
-    std::env::temp_dir().join("fcode-eval-behavioral")
+fn prepare_case_artifact_dir(dir: &Path) -> Result<(), String> {
+    if dir.exists() {
+        let file_type = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("stat {}: {e}", dir.display()))?
+            .file_type();
+        if file_type.is_symlink() || !file_type.is_dir() {
+            return Err(format!(
+                "artifact path {} exists but is not a directory",
+                dir.display()
+            ));
+        }
+        for entry in
+            std::fs::read_dir(dir).map_err(|e| format!("read dir {}: {e}", dir.display()))?
+        {
+            let entry = entry.map_err(|e| format!("read dir entry {}: {e}", dir.display()))?;
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("stat {}: {e}", path.display()))?;
+            if file_type.is_dir() {
+                std::fs::remove_dir_all(&path)
+                    .map_err(|e| format!("remove dir {}: {e}", path.display()))?;
+            } else {
+                std::fs::remove_file(&path)
+                    .map_err(|e| format!("remove file {}: {e}", path.display()))?;
+            }
+        }
+    } else {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create dir {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn create_dry_run_artifact_root() -> Result<PathBuf, String> {
+    let dir = tempfile::Builder::new()
+        .prefix("fcode-eval-behavioral-")
+        .tempdir()
+        .map_err(|e| format!("create temp artifact dir: {e}"))?;
+    let path = dir.keep();
+    println!("DRY-RUN artifacts: {}", path.display());
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_api_key_takes_precedence_over_env() {
+        let resolved = resolve_api_key_with(
+            Some("explicit-key".to_string()),
+            Some("env-key".to_string()),
+        );
+        assert_eq!(resolved.as_deref(), Some("explicit-key"));
+    }
+
+    #[test]
+    fn env_api_key_used_when_explicit_missing() {
+        let resolved = resolve_api_key_with(None, Some("env-key-2".to_string()));
+        assert_eq!(resolved.as_deref(), Some("env-key-2"));
+    }
 }

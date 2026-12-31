@@ -38,6 +38,7 @@ impl BehavioralCase {
         let value: Value = serde_json::from_str(&raw)
             .map_err(|e| format!("parse {}: {e}", dir.join("case.json").display()))?;
         let id = req_str(&value, "id")?.to_string();
+        validate_case_id(&id)?;
         let kind = req_str(&value, "kind")?.to_string();
         validate_kind(&kind)?;
         let name = opt_str(&value, "name").unwrap_or(&id).to_string();
@@ -80,6 +81,24 @@ impl BehavioralCase {
     }
 }
 
+fn validate_case_id(id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("case id must not be empty".to_string());
+    }
+    if id == "." || id == ".." {
+        return Err(format!("case id must not be `{id}`"));
+    }
+    if id.contains('/') || id.contains('\\') {
+        return Err(format!(
+            "case id `{id}` must be a single path component (path separators are not allowed)"
+        ));
+    }
+    if Path::new(id).is_absolute() {
+        return Err(format!("case id `{id}` must not be an absolute path"));
+    }
+    Ok(())
+}
+
 fn validate_kind(kind: &str) -> Result<(), String> {
     match kind {
         "bad" | "guard" | "control" => Ok(()),
@@ -106,8 +125,9 @@ fn read_text_field(dir: &Path, value: &Value, key: &str) -> Result<String, Strin
     }
     let file_key = format!("{key}_file");
     if let Some(file) = value.get(&file_key).and_then(Value::as_str) {
-        return fs::read_to_string(dir.join(file))
-            .map_err(|e| format!("read {file_key} {}: {e}", dir.join(file).display()));
+        let path = resolve_case_file(dir, &file_key, file)?;
+        return fs::read_to_string(&path)
+            .map_err(|e| format!("read {file_key} {}: {e}", path.display()));
     }
     Ok(String::new())
 }
@@ -117,49 +137,100 @@ fn read_tools(dir: &Path, value: &Value) -> Result<Vec<Value>, String> {
         return Ok(tools.clone());
     }
     if let Some(file) = value.get("tools_file").and_then(Value::as_str) {
-        let raw = fs::read_to_string(dir.join(file))
-            .map_err(|e| format!("read tools_file {}: {e}", dir.join(file).display()))?;
+        let path = resolve_case_file(dir, "tools_file", file)?;
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("read tools_file {}: {e}", path.display()))?;
         let parsed: Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("parse tools_file {}: {e}", dir.join(file).display()))?;
-        let tools = parsed.as_array().cloned().ok_or_else(|| {
-            format!(
-                "tools_file {} must be a JSON array",
-                dir.join(file).display()
-            )
-        })?;
+            .map_err(|e| format!("parse tools_file {}: {e}", path.display()))?;
+        let tools = parsed
+            .as_array()
+            .cloned()
+            .ok_or_else(|| format!("tools_file {} must be a JSON array", path.display()))?;
         return Ok(tools);
     }
     Ok(Vec::new())
+}
+
+fn resolve_case_file(dir: &Path, field: &str, file: &str) -> Result<PathBuf, String> {
+    if file.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    let rel = Path::new(file);
+    if rel.is_absolute() {
+        return Err(format!(
+            "{field} `{file}` must be relative to the case directory"
+        ));
+    }
+    if rel.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return Err(format!(
+            "{field} `{file}` must not contain parent traversal or absolute components"
+        ));
+    }
+    let root = dir
+        .canonicalize()
+        .map_err(|e| format!("canonicalize case dir {}: {e}", dir.display()))?;
+    let candidate = dir.join(rel);
+    let resolved = candidate
+        .canonicalize()
+        .map_err(|e| format!("resolve {field} {}: {e}", candidate.display()))?;
+    if !resolved.starts_with(&root) {
+        return Err(format!(
+            "{field} `{file}` resolves outside the case directory {}",
+            root.display()
+        ));
+    }
+    Ok(resolved)
 }
 
 fn parse_expected(value: Option<&Value>) -> Result<Expected, String> {
     let Some(value) = value else {
         return Ok(Expected::default());
     };
+    let Some(obj) = value.as_object() else {
+        return Err("expected must be a JSON object".to_string());
+    };
+    let require_tool_call = match obj.get("require_tool_call") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => {
+            return Err(format!(
+                "expected.require_tool_call must be a boolean, got {other}"
+            ));
+        }
+    };
     Ok(Expected {
-        allowed_tool_names: str_list(value, "allowed_tool_names"),
-        forbidden_tool_names: str_list(value, "forbidden_tool_names"),
-        required_text_contains: str_list(value, "required_text_contains"),
-        forbidden_text_contains: str_list(value, "forbidden_text_contains"),
-        require_tool_call: value
-            .get("require_tool_call")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        allowed_tool_names: str_list(value, "allowed_tool_names")?,
+        forbidden_tool_names: str_list(value, "forbidden_tool_names")?,
+        required_text_contains: str_list(value, "required_text_contains")?,
+        forbidden_text_contains: str_list(value, "forbidden_text_contains")?,
+        require_tool_call,
     })
 }
 
-fn str_list(value: &Value, key: &str) -> Vec<String> {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+fn str_list(value: &Value, key: &str) -> Result<Vec<String>, String> {
+    let Some(field) = value.get(key) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = field.as_array() else {
+        return Err(format!("expected.{key} must be an array of strings"));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let Some(s) = item.as_str() else {
+            return Err(format!(
+                "expected.{key}[{idx}] must be a string, got {item}"
+            ));
+        };
+        out.push(s.to_string());
+    }
+    Ok(out)
 }
 
 pub fn discover_cases(root: &Path, filter: Option<&str>) -> Result<Vec<BehavioralCase>, String> {
@@ -167,8 +238,18 @@ pub fn discover_cases(root: &Path, filter: Option<&str>) -> Result<Vec<Behaviora
     collect_case_dirs(root, &mut dirs)?;
     dirs.sort();
     let mut cases = Vec::new();
+    let mut seen: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
     for dir in dirs {
         let case = BehavioralCase::load_dir(&dir)?;
+        if let Some(prev) = seen.get(&case.id) {
+            return Err(format!(
+                "duplicate behavioral case id `{}` found in {} and {}",
+                case.id,
+                prev.display(),
+                dir.display()
+            ));
+        }
+        seen.insert(case.id.clone(), dir.clone());
         if let Some(filter) = filter
             && case.id != filter
             && case.name != filter
@@ -200,7 +281,13 @@ fn collect_case_dirs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         .collect();
     entries.sort();
     for entry in entries {
-        if entry.is_dir() {
+        let file_type = fs::symlink_metadata(&entry)
+            .map_err(|e| format!("stat {}: {e}", entry.display()))?
+            .file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
             collect_case_dirs(&entry, out)?;
         }
     }

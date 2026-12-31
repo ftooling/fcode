@@ -1822,7 +1822,9 @@ async fn run() -> Result<(), String> {
     match command {
         CliCommand::Deterministic(options) => run_deterministic(options).await,
         CliCommand::Behavioral(options) => {
-            let outcome = behavioral::run_behavioral(&options)?;
+            let outcome = tokio::task::spawn_blocking(move || behavioral::run_behavioral(&options))
+                .await
+                .map_err(|e| format!("behavioral eval task failed: {e}"))??;
             print_behavioral_summary(&outcome);
             if outcome.failed > 0 {
                 return Err(format!("{} behavioral eval case(s) failed", outcome.failed));
