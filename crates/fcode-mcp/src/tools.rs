@@ -840,8 +840,10 @@ pub struct MemorySearchInput {
     /// Search mode: `exact` (default) or `hybrid`.
     ///
     /// `hybrid` uses deterministic local trigram reranking over JSONL substring
-    /// matches and, when needed, scans JSONL records for paraphrase recall.
-    /// It is fully offline and makes no remote network calls.
+    /// matches and scans JSONL records for paraphrase recall. It is fully
+    /// offline and makes no remote network calls. In offline hybrid mode,
+    /// recall is based on deterministic trigram/token overlap, so synonyms with
+    /// zero surface overlap may require semantic or vector search.
     #[serde(default)]
     pub mode: Option<String>,
 }

@@ -4,7 +4,9 @@
 //! Deterministic local reranking for hybrid memory search.
 //!
 //! The default reranker is fully offline and uses character trigram TF-IDF-like
-//! cosine similarity. No network calls are made.
+//! cosine similarity plus token-overlap fallback. No network calls are made.
+//! Because matching is deterministic and surface-form based, synonyms with zero
+//! lexical or token overlap may require semantic or vector search for recall.
 
 use std::collections::BTreeMap;
 

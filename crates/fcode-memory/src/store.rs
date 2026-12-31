@@ -3,6 +3,8 @@
 
 //! SQLite WAL store for session summaries and the append-only journal.
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::path::Path;
 use std::sync::Once;
 use std::time::Duration;
@@ -60,6 +62,122 @@ pub struct JournalSearchHit {
     /// Local reranker score (higher is better), present in hybrid mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank_score: Option<f64>,
+}
+
+#[derive(Debug)]
+struct RankedJournalHit(JournalSearchHit);
+
+impl PartialEq for RankedJournalHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedJournalHit {}
+
+impl PartialOrd for RankedJournalHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankedJournalHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // "Greater" means worse so `BinaryHeap` pops the worst candidate first.
+        let left_score = self.0.rerank_score.unwrap_or(0.0);
+        let right_score = other.0.rerank_score.unwrap_or(0.0);
+        right_score
+            .total_cmp(&left_score)
+            .then_with(|| self.0.rank.total_cmp(&other.0.rank))
+            .then_with(|| other.0.event.seq.cmp(&self.0.event.seq))
+            .then_with(|| {
+                self.0
+                    .event
+                    .id
+                    .to_string()
+                    .cmp(&other.0.event.id.to_string())
+            })
+    }
+}
+
+#[derive(Debug)]
+struct RankedMemoryHit(MemoryItemHit);
+
+impl PartialEq for RankedMemoryHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedMemoryHit {}
+
+impl PartialOrd for RankedMemoryHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankedMemoryHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // "Greater" means worse so `BinaryHeap` pops the worst candidate first.
+        let left_score = self.0.rerank_score.unwrap_or(0.0);
+        let right_score = other.0.rerank_score.unwrap_or(0.0);
+        right_score
+            .total_cmp(&left_score)
+            .then_with(|| self.0.rank.total_cmp(&other.0.rank))
+            .then_with(|| other.0.item.updated_at.cmp(&self.0.item.updated_at))
+            .then_with(|| self.0.item.id.to_string().cmp(&other.0.item.id.to_string()))
+    }
+}
+
+fn push_top_journal(heap: &mut BinaryHeap<RankedJournalHit>, hit: JournalSearchHit, limit: usize) {
+    if limit == 0 {
+        return;
+    }
+    if heap.len() < limit {
+        heap.push(RankedJournalHit(hit));
+    } else if let Some(worst) = heap.peek() {
+        let candidate = RankedJournalHit(hit);
+        if candidate.cmp(worst) == Ordering::Less {
+            heap.pop();
+            heap.push(candidate);
+        }
+    }
+}
+
+fn push_top_memory(heap: &mut BinaryHeap<RankedMemoryHit>, hit: MemoryItemHit, limit: usize) {
+    if limit == 0 {
+        return;
+    }
+    if heap.len() < limit {
+        heap.push(RankedMemoryHit(hit));
+    } else if let Some(worst) = heap.peek() {
+        let candidate = RankedMemoryHit(hit);
+        if candidate.cmp(worst) == Ordering::Less {
+            heap.pop();
+            heap.push(candidate);
+        }
+    }
+}
+
+fn compare_journal_hits(left: &JournalSearchHit, right: &JournalSearchHit) -> Ordering {
+    right
+        .rerank_score
+        .unwrap_or(0.0)
+        .total_cmp(&left.rerank_score.unwrap_or(0.0))
+        .then_with(|| left.rank.total_cmp(&right.rank))
+        .then_with(|| right.event.seq.cmp(&left.event.seq))
+        .then_with(|| left.event.id.to_string().cmp(&right.event.id.to_string()))
+}
+
+fn compare_memory_hits(left: &MemoryItemHit, right: &MemoryItemHit) -> Ordering {
+    right
+        .rerank_score
+        .unwrap_or(0.0)
+        .total_cmp(&left.rerank_score.unwrap_or(0.0))
+        .then_with(|| left.rank.total_cmp(&right.rank))
+        .then_with(|| right.item.updated_at.cmp(&left.item.updated_at))
+        .then_with(|| left.item.id.to_string().cmp(&right.item.id.to_string()))
 }
 
 /// SQLite-backed session store.
@@ -960,6 +1078,9 @@ impl MemoryStore {
         mode: SearchMode,
         reranker: Option<&dyn LocalReranker>,
     ) -> Result<Vec<JournalSearchHit>, MemoryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let Some(fts) = fts_query(query) else {
             return Ok(Vec::new());
         };
@@ -978,59 +1099,76 @@ impl MemoryStore {
         let rows = statement.query_map(params![fts, candidate_limit.cast_signed()], |row| {
             Ok((row_to_event(row)?, row.get::<_, f64>(6)?))
         })?;
-        let mut hits = Vec::new();
-        for row in rows {
-            let (event, rank) = row?;
-            hits.push(JournalSearchHit {
-                event,
-                rank,
-                rerank_score: None,
-            });
-        }
-        if matches!(mode, SearchMode::Hybrid) {
-            // Always include nonlexical candidates for paraphrase recall, even when
-            // FTS has lexical hits. Scan all rows (not just the newest window) so
-            // relevant older records are not excluded before reranking. Offline only.
-            let lexical_ids: std::collections::HashSet<EventId> =
-                hits.iter().map(|hit| hit.event.id).collect();
-            let mut seen = lexical_ids.clone();
-            let mut fallback = self.conn.prepare(
-                "SELECT id, session_id, seq, at, schema_version, kind_json
-                 FROM events",
-            )?;
-            let rows = fallback.query_map([], row_to_event)?;
+        if !matches!(mode, SearchMode::Hybrid) {
+            let mut hits = Vec::new();
             for row in rows {
-                let event = row?;
-                if seen.insert(event.id) {
-                    hits.push(JournalSearchHit {
-                        event,
-                        rank: 0.0,
-                        rerank_score: None,
-                    });
+                let (event, rank) = row?;
+                hits.push(JournalSearchHit {
+                    event,
+                    rank,
+                    rerank_score: None,
+                });
+                if hits.len() == limit as usize {
+                    break;
                 }
             }
-            let default = TrigramReranker;
-            let reranker = reranker.unwrap_or(&default);
-            for hit in &mut hits {
-                let text = searchable_text(&hit.event);
-                hit.rerank_score = Some(reranker.score(query, &text));
-            }
-            hits.sort_by(|left, right| {
-                right
-                    .rerank_score
-                    .unwrap_or(0.0)
-                    .total_cmp(&left.rerank_score.unwrap_or(0.0))
-                    .then_with(|| left.rank.total_cmp(&right.rank))
-                    .then_with(|| right.event.seq.cmp(&left.event.seq))
-                    .then_with(|| left.event.id.cmp(&right.event.id))
-            });
-            // Keep authoritative lexical FTS hits, but also keep nonlexical
-            // candidates that score positively under the local reranker.
-            hits.retain(|hit| {
-                lexical_ids.contains(&hit.event.id) || hit.rerank_score.unwrap_or(0.0) > 0.0
-            });
+            return Ok(hits);
         }
-        hits.truncate(limit as usize);
+
+        // Always include nonlexical candidates for paraphrase recall, even when
+        // FTS has lexical hits. Scan all rows (not just the newest window) so
+        // relevant older records are not excluded before reranking. Offline only.
+        // Score rows lazily and keep only a bounded top-K set in memory.
+        let mut lexical_ids: std::collections::HashSet<EventId> = std::collections::HashSet::new();
+        let default = TrigramReranker;
+        let reranker = reranker.unwrap_or(&default);
+        let limit_usize = limit as usize;
+        let mut top: BinaryHeap<RankedJournalHit> = BinaryHeap::with_capacity(limit_usize + 1);
+
+        for row in rows {
+            let (event, rank) = row?;
+            lexical_ids.insert(event.id);
+            let text = searchable_text(&event);
+            let score = reranker.score(query, &text);
+            push_top_journal(
+                &mut top,
+                JournalSearchHit {
+                    event,
+                    rank,
+                    rerank_score: Some(score),
+                },
+                limit_usize,
+            );
+        }
+
+        let mut fallback = self.conn.prepare(
+            "SELECT id, session_id, seq, at, schema_version, kind_json
+             FROM events",
+        )?;
+        let rows = fallback.query_map([], row_to_event)?;
+        for row in rows {
+            let event = row?;
+            if lexical_ids.contains(&event.id) {
+                continue;
+            }
+            let text = searchable_text(&event);
+            let score = reranker.score(query, &text);
+            if score <= 0.0 {
+                continue;
+            }
+            push_top_journal(
+                &mut top,
+                JournalSearchHit {
+                    event,
+                    rank: 0.0,
+                    rerank_score: Some(score),
+                },
+                limit_usize,
+            );
+        }
+
+        let mut hits: Vec<JournalSearchHit> = top.into_iter().map(|hit| hit.0).collect();
+        hits.sort_by(compare_journal_hits);
         Ok(hits)
     }
 
@@ -1046,6 +1184,9 @@ impl MemoryStore {
         mode: SearchMode,
         reranker: Option<&dyn LocalReranker>,
     ) -> Result<Vec<MemoryItemHit>, MemoryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let Some(fts) = fts_query(query) else {
             return Ok(Vec::new());
         };
@@ -1065,50 +1206,57 @@ impl MemoryStore {
             params![fts, candidate_limit.cast_signed()],
             row_to_memory_item_hit,
         )?;
-        let mut hits = Vec::new();
-        for row in rows {
-            hits.push(row?);
-        }
-        if matches!(mode, SearchMode::Hybrid) {
-            // Always include nonlexical candidates for paraphrase recall, even when
-            // FTS has lexical hits. Scan all rows (not just the newest window) so
-            // relevant older records are not excluded before reranking. Offline only.
-            let lexical_ids: std::collections::HashSet<crate::coala::MemoryId> =
-                hits.iter().map(|hit| hit.item.id).collect();
-            let mut seen = lexical_ids.clone();
-            let mut fallback = self.conn.prepare(
-                "SELECT id, layer, content, source_event_id, metadata_json,
-                        created_at, updated_at, 0.0 AS rank
-                 FROM memory_items",
-            )?;
-            let rows = fallback.query_map([], row_to_memory_item_hit)?;
+        if !matches!(mode, SearchMode::Hybrid) {
+            let mut hits = Vec::new();
             for row in rows {
-                let hit = row?;
-                if seen.insert(hit.item.id) {
-                    hits.push(hit);
+                hits.push(row?);
+                if hits.len() == limit as usize {
+                    break;
                 }
             }
-            let default = TrigramReranker;
-            let reranker = reranker.unwrap_or(&default);
-            for hit in &mut hits {
-                hit.rerank_score = Some(reranker.score(query, &hit.item.content));
-            }
-            hits.sort_by(|left, right| {
-                right
-                    .rerank_score
-                    .unwrap_or(0.0)
-                    .total_cmp(&left.rerank_score.unwrap_or(0.0))
-                    .then_with(|| left.rank.total_cmp(&right.rank))
-                    .then_with(|| right.item.updated_at.cmp(&left.item.updated_at))
-                    .then_with(|| left.item.id.cmp(&right.item.id))
-            });
-            // Keep authoritative lexical FTS hits, but also keep nonlexical
-            // candidates that score positively under the local reranker.
-            hits.retain(|hit| {
-                lexical_ids.contains(&hit.item.id) || hit.rerank_score.unwrap_or(0.0) > 0.0
-            });
+            return Ok(hits);
         }
-        hits.truncate(limit as usize);
+
+        // Always include nonlexical candidates for paraphrase recall, even when
+        // FTS has lexical hits. Scan all rows (not just the newest window) so
+        // relevant older records are not excluded before reranking. Offline only.
+        // Score rows lazily and keep only a bounded top-K set in memory.
+        let mut lexical_ids: std::collections::HashSet<crate::coala::MemoryId> =
+            std::collections::HashSet::new();
+        let default = TrigramReranker;
+        let reranker = reranker.unwrap_or(&default);
+        let limit_usize = limit as usize;
+        let mut top: BinaryHeap<RankedMemoryHit> = BinaryHeap::with_capacity(limit_usize + 1);
+
+        for row in rows {
+            let mut hit = row?;
+            lexical_ids.insert(hit.item.id);
+            hit.rerank_score = Some(reranker.score(query, &hit.item.content));
+            push_top_memory(&mut top, hit, limit_usize);
+        }
+
+        let mut fallback = self.conn.prepare(
+            "SELECT id, layer, content, source_event_id, metadata_json,
+                    created_at, updated_at, 0.0 AS rank
+             FROM memory_items",
+        )?;
+        let rows = fallback.query_map([], row_to_memory_item_hit)?;
+        for row in rows {
+            let hit = row?;
+            if lexical_ids.contains(&hit.item.id) {
+                continue;
+            }
+            let score = reranker.score(query, &hit.item.content);
+            if score <= 0.0 {
+                continue;
+            }
+            let mut hit = hit;
+            hit.rerank_score = Some(score);
+            push_top_memory(&mut top, hit, limit_usize);
+        }
+
+        let mut hits: Vec<MemoryItemHit> = top.into_iter().map(|hit| hit.0).collect();
+        hits.sort_by(compare_memory_hits);
         Ok(hits)
     }
 
@@ -1946,6 +2094,91 @@ mod tests {
             hits.iter().any(|hit| hit.event.id == relevant.id),
             "paraphrase-relevant journal record must remain when a lexical hit exists"
         );
+    }
+
+    #[test]
+    fn hybrid_journal_limit_zero_short_circuits_and_top_k_keeps_old_records() {
+        let (_dir, store) = temp_store();
+        let summary = new_summary("hybrid-limit", "/repo", "mock-provider/model");
+        store.upsert_session(&summary).expect("session");
+
+        let relevant_old = user_event(summary.id, 1, "allocator heap leak in allocator memory");
+        store.append_event(&relevant_old).expect("old relevant");
+
+        for seq in 2..=249 {
+            let text = if seq == 120 {
+                "allocator heap leak in parser cache".to_string()
+            } else {
+                format!("banana pancake recipe note {seq} {}", "filler ".repeat(8))
+            };
+            store
+                .append_event(&user_event(summary.id, seq, text))
+                .expect("filler");
+        }
+        let distractor_new = user_event(summary.id, 250, "allocator note");
+        store.append_event(&distractor_new).expect("new distractor");
+
+        let empty = store
+            .search_journal("allocator heap leak", 0, SearchMode::Hybrid, None)
+            .expect("limit zero");
+        assert!(empty.is_empty());
+
+        let hits = store
+            .search_journal("allocator heap leak", 2, SearchMode::Hybrid, None)
+            .expect("hybrid top-k");
+        assert_eq!(hits.len(), 2);
+        assert!(
+            hits.iter().any(|hit| hit.event.id == relevant_old.id),
+            "old relevant record must remain discoverable in bounded top-k results"
+        );
+        assert!(hits[0].rerank_score.unwrap_or(0.0) >= hits[1].rerank_score.unwrap_or(0.0));
+    }
+
+    #[test]
+    fn hybrid_memory_items_limit_zero_short_circuits_and_top_k_keeps_old_records() {
+        let (_dir, store) = temp_store();
+        let relevant_old = crate::coala::MemoryItem::new(
+            crate::coala::MemoryLayer::Semantic,
+            "allocator heap leak in allocator memory".to_string(),
+        );
+        store.put_memory_item(&relevant_old).expect("old relevant");
+
+        for idx in 0..248 {
+            let item = if idx == 120 {
+                crate::coala::MemoryItem::new(
+                    crate::coala::MemoryLayer::Semantic,
+                    "allocator heap leak in parser cache".to_string(),
+                )
+            } else {
+                crate::coala::MemoryItem::new(
+                    crate::coala::MemoryLayer::Semantic,
+                    format!("banana pancake recipe note {idx} {}", "filler ".repeat(8)),
+                )
+            };
+            store.put_memory_item(&item).expect("filler");
+        }
+        let distractor_new = crate::coala::MemoryItem::new(
+            crate::coala::MemoryLayer::Semantic,
+            "allocator note".to_string(),
+        );
+        store
+            .put_memory_item(&distractor_new)
+            .expect("new distractor");
+
+        let empty = store
+            .search_memory_items("allocator heap leak", 0, SearchMode::Hybrid, None)
+            .expect("limit zero");
+        assert!(empty.is_empty());
+
+        let hits = store
+            .search_memory_items("allocator heap leak", 2, SearchMode::Hybrid, None)
+            .expect("hybrid top-k");
+        assert_eq!(hits.len(), 2);
+        assert!(
+            hits.iter().any(|hit| hit.item.id == relevant_old.id),
+            "old relevant record must remain discoverable in bounded top-k results"
+        );
+        assert!(hits[0].rerank_score.unwrap_or(0.0) >= hits[1].rerank_score.unwrap_or(0.0));
     }
 
     #[test]
