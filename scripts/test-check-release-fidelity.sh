@@ -160,7 +160,7 @@ expect_pass "stable manifests enforce strict parity" "$dir" "manifests agree on 
 
 dir="$tmp/stable-mismatch"
 write_fixture "$dir" "1.2.0" "1.2.0"
-sed -i 's/"version": "1.2.0"/"version": "1.1.0"/' "$dir/packaging/scoop/fcode.json"
+sed -i.bak 's/"version": "1\.2\.0"/"version": "1.1.0"/' "$dir/packaging/scoop/fcode.json" && rm -f "$dir/packaging/scoop/fcode.json.bak"
 expect_fail "stable tag rejects stale packaging manifest" "$dir" "scoop manifest version '1.1.0' != expected '1.2.0'"
 
 dir="$tmp/tag-matches-stable"
@@ -187,19 +187,18 @@ done
 
 dir="$tmp/prerelease-justfile-mismatch"
 write_fixture "$dir" "1.2.0-rc.1" "1.1.0"
-sed -i 's/fcode_1.2.0-rc.1_x64-setup.exe/fcode_1.1.0_x64-setup.exe/' "$dir/justfile"
+sed -i.bak 's/fcode_1\.2\.0-rc\.1_x64-setup\.exe/fcode_1.1.0_x64-setup.exe/' "$dir/justfile" && rm -f "$dir/justfile.bak"
 expect_fail "prerelease rejects stale justfile installer path" "$dir" \
   "justfile installer path 'fcode_1.1.0_x64-setup.exe' != fcode_1.2.0-rc.1_x64-setup.exe"
 
 dir="$tmp/prerelease-packaging-drift"
 write_fixture "$dir" "1.2.0-rc.1" "1.2.0-rc.1"
-sed -i 's/"version": "1.2.0-rc.1"/"version": "1.2.0-rc.1"/' "$dir/packaging/scoop/fcode.json"
 expect_fail "prerelease rejects prerelease packaging manifests" "$dir" \
   "packaging manifests must stay pinned to a stable version"
 
 dir="$tmp/prerelease-app-mismatch"
 write_fixture "$dir" "1.2.0-rc.1" "1.1.0"
-sed -i 's/"version": "1.2.0-rc.1"/"version": "1.1.0"/' "$dir/apps/desktop/package.json"
+sed -i.bak 's/"version": "1\.2\.0-rc\.1"/"version": "1.1.0"/' "$dir/apps/desktop/package.json" && rm -f "$dir/apps/desktop/package.json.bak"
 expect_fail "prerelease rejects stale app manifest" "$dir" "desktop package.json version '1.1.0' != expected '1.2.0-rc.1'"
 
 dir="$tmp/prerelease-binary"

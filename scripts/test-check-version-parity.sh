@@ -171,8 +171,8 @@ expect_fail "stale fcode requirement claim is rejected" "$dir" "'v1.0.6' does no
 # the workspace version.
 dir="$tmp/prerelease-public-stable"
 write_fixture "$dir" "1.1.0"
-sed -i 's/^version = "1.1.0"$/version = "1.2.0-rc.1"/' "$dir/Cargo.toml"
-sed -i 's/"version": "1.1.0"/"version": "1.2.0-rc.1"/' "$dir/website/package.json"
+sed -i.bak 's/^version = "1\.1\.0"$/version = "1.2.0-rc.1"/' "$dir/Cargo.toml" && rm -f "$dir/Cargo.toml.bak"
+sed -i.bak 's/"version": "1\.1\.0"/"version": "1.2.0-rc.1"/' "$dir/website/package.json" && rm -f "$dir/website/package.json.bak"
 mkdir -p "$dir/website/.vitepress/dist"
 cat >"$dir/website/.vitepress/dist/llms.txt" <<'EOF'
 # fcode
@@ -191,13 +191,13 @@ expect_pass "prerelease workspace accepts stable public release references" "$di
 
 dir="$tmp/prerelease-package-mismatch"
 cp -R "$tmp/prerelease-public-stable" "$dir"
-sed -i 's/"version": "1.2.0-rc.1"/"version": "1.1.0"/' "$dir/website/package.json"
+sed -i.bak 's/"version": "1\.2\.0-rc\.1"/"version": "1.1.0"/' "$dir/website/package.json" && rm -f "$dir/website/package.json.bak"
 expect_fail "prerelease workspace requires website/package.json to match workspace" "$dir" \
   "website/package.json .version is '1.1.0', expected '1.2.0-rc.1'"
 
 dir="$tmp/prerelease-public-mismatch"
 write_fixture "$dir" "1.2.0-rc.1"
-sed -i 's/1\.2\.0-rc\.1/1.1.0-rc.1/g' "$dir/website/public/releases.json"
+sed -i.bak 's/1\.2\.0-rc\.1/1.1.0-rc.1/g' "$dir/website/public/releases.json" && rm -f "$dir/website/public/releases.json.bak"
 expect_fail "prerelease workspace rejects mismatched prerelease public release" "$dir" \
   "prerelease workspace must keep website/public/releases.json on a stable release or the workspace version (found '1.1.0-rc.1')"
 
