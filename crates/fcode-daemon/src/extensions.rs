@@ -115,6 +115,29 @@ pub fn builtin_swarm_plugin(plugins_json: &Path) -> Value {
     })
 }
 
+/// Built-in toggle controlling whether repository `AGENTS.md` and `CLAUDE.md`
+/// files are loaded into the system prompt as untrusted guidance.
+pub const WORKSPACE_INSTRUCTIONS_PLUGIN: &str = "workspace_instructions";
+
+/// Whether repository instruction discovery is enabled globally in
+/// `plugins.json`.
+#[must_use]
+pub fn workspace_instructions_enabled(plugins_json: &Path) -> bool {
+    builtin_feature_enabled(plugins_json, WORKSPACE_INSTRUCTIONS_PLUGIN)
+}
+
+/// The built-in repository-instructions entry for the plugins overview.
+#[must_use]
+pub fn builtin_workspace_instructions_plugin(plugins_json: &Path) -> Value {
+    json!({
+        "name": WORKSPACE_INSTRUCTIONS_PLUGIN,
+        "builtin": true,
+        "scope": "builtin",
+        "enabled": workspace_instructions_enabled(plugins_json),
+        "description": "Load AGENTS.md and CLAUDE.md from the repository root down to the working folder as untrusted guidance.",
+    })
+}
+
 /// One skill root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillRoot {

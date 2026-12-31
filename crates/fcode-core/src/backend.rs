@@ -252,6 +252,8 @@ pub struct ModelRequest {
     pub max_tokens: Option<u32>,
     /// Git baseline captured on this session's first local turn, when present.
     pub workspace_baseline: Option<crate::workspace::WorkspaceBaseline>,
+    /// Untrusted repository instruction files found for this turn, when any.
+    pub workspace_instructions: Option<crate::instructions::WorkspaceInstructions>,
 }
 
 /// One provider inference step.

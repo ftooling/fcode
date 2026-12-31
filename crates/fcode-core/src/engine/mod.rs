@@ -132,6 +132,11 @@ pub struct SessionOptions {
     pub max_turn_cost_usd: Option<f64>,
     /// Optional per-session cumulative estimated USD spend cap.
     pub max_session_cost_usd: Option<f64>,
+    /// Optional override for loading repository `AGENTS.md`/`CLAUDE.md`
+    /// instructions. `None` and `Some(true)` load them; `Some(false)` disables
+    /// them for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_instructions: Option<bool>,
 }
 
 /// Durable session metadata alongside runtime options in the SQLite store.

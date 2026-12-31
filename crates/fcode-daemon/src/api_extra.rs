@@ -60,6 +60,10 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/files/content", get(workspace_file_content))
         .route("/api/v1/skills", get(skills_list).post(skills_add))
         .route("/api/v1/skills/{name}/toggle", post(skills_toggle))
+        .route(
+            "/api/v1/sessions/{id}/instructions",
+            get(session_instructions).post(set_session_instructions),
+        )
         .route("/api/v1/connectors", post(connector_add))
         .merge(crate::config_raw::router())
         .merge(crate::providers_api::router())
@@ -245,6 +249,9 @@ async fn extensions_list(
         }
         _ => Vec::new(),
     };
+    let workspace_instructions_enabled =
+        crate::extensions::workspace_instructions_enabled(&roots_for_paths.plugins_file);
+    let instructions = instructions_payload(&cwd_text, workspace_instructions_enabled);
     let connectors = crate::extensions::CONNECTORS
         .iter()
         .map(|connector| {
@@ -270,6 +277,107 @@ async fn extensions_list(
         "connectors": connectors,
         "workspaces": workspaces,
         "files": files,
+        "workspace_instructions": instructions,
+    })))
+}
+
+/// Serialize the repository instruction files in use for one workspace.
+pub(crate) fn instructions_payload(cwd: &str, enabled: bool) -> Value {
+    let discovered = fcode_core::discover_workspace_instructions(std::path::Path::new(cwd));
+    let files = discovered
+        .files
+        .iter()
+        .map(|file| {
+            json!({
+                "path": file.path,
+                "in_use": enabled && !file.skipped,
+                "original_bytes": file.original_bytes,
+                "included_bytes": file.included_bytes,
+                "truncated": file.truncated,
+                "skipped": file.skipped,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "enabled": enabled,
+        "root": discovered.root,
+        "files": files,
+        "warnings": discovered.warnings,
+        "notices": discovered.user_notices(),
+        "truncated": discovered.truncated,
+        "skipped": discovered.skipped,
+        "total_bytes": discovered.total_bytes,
+        "limits": {
+            "per_file_bytes": fcode_core::MAX_INSTRUCTION_FILE_BYTES,
+            "total_bytes": fcode_core::MAX_INSTRUCTION_TOTAL_BYTES,
+        },
+    })
+}
+
+fn parse_session_id_for_instructions(
+    id: &str,
+) -> Result<fcode_protocol::SessionId, (StatusCode, Json<Value>)> {
+    fcode_protocol::SessionId::from_str(id).map_err(|error| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_session_id",
+            error.to_string(),
+        )
+    })
+}
+
+async fn session_instructions(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let session_id = parse_session_id_for_instructions(&id)?;
+    let snapshot = state.engine.snapshot(session_id).map_err(|error| {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            error.to_string(),
+        )
+    })?;
+    let enabled = state
+        .engine
+        .session_options(session_id)
+        .workspace_instructions
+        != Some(false);
+    Ok(Json(json!({
+        "session_id": session_id.to_string(),
+        "workspace_instructions": instructions_payload(&snapshot.summary.cwd, enabled),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionInstructionsBody {
+    #[serde(alias = "workspace_instructions")]
+    enabled: bool,
+}
+
+async fn set_session_instructions(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SessionInstructionsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let session_id = parse_session_id_for_instructions(&id)?;
+    let snapshot = state.engine.snapshot(session_id).map_err(|error| {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            error.to_string(),
+        )
+    })?;
+    let mut options = state.engine.session_options(session_id);
+    options.workspace_instructions = Some(body.enabled);
+    state
+        .engine
+        .configure_session(session_id, options)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "session", error.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "session_id": session_id.to_string(),
+        "workspace_instructions": instructions_payload(&snapshot.summary.cwd, body.enabled),
     })))
 }
 

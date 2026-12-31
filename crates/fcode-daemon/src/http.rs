@@ -65,6 +65,11 @@ pub struct CreateSessionBody {
     #[serde(default)]
     #[schema(nullable)]
     pub system_prompt_append: Option<String>,
+    /// Optional override for repository `AGENTS.md`/`CLAUDE.md` instructions.
+    /// Omit (or set true) to load them; set false to disable for this session.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub workspace_instructions: Option<bool>,
     /// Optional vertical workbench pack id or plugin name to activate.
     #[serde(default)]
     #[schema(nullable)]
@@ -839,12 +844,20 @@ async fn create_session(
             }),
         ));
     }
+    let global_instructions_enabled =
+        crate::extensions::workspace_instructions_enabled(&crate::extensions::plugins_json_path());
+    let workspace_instructions = match body.workspace_instructions {
+        Some(enabled) => Some(enabled),
+        None if !global_instructions_enabled => Some(false),
+        None => None,
+    };
     let session_options = SessionOptions {
         max_steps: body.max_steps.map(|value| value as usize),
         max_tokens: body.max_tokens,
         system_prompt_append: system_prompt_append.clone(),
         max_turn_cost_usd: body.max_turn_cost_usd,
         max_session_cost_usd: body.max_session_cost_usd,
+        workspace_instructions,
     };
     let headless_trust = body.trust_mcp.unwrap_or_else(|| {
         runtime_mode.is_some_and(crate::session_policy::RuntimeMode::is_non_interactive)
@@ -1156,10 +1169,15 @@ async fn snapshot_session(
     let id = parse_session(&id)?;
     let snapshot = state.engine.snapshot(id).map_err(|e| api_error(&e))?;
     let baseline = state.engine.session_baseline(id);
+    let instructions_enabled =
+        state.engine.session_options(id).workspace_instructions != Some(false);
+    let instructions =
+        crate::api_extra::instructions_payload(&snapshot.summary.cwd, instructions_enabled);
     Ok(Json(json!({
         "summary": snapshot.summary,
         "events": snapshot.events,
         "workspace_baseline": baseline,
+        "workspace_instructions": instructions,
     })))
 }
 

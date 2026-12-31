@@ -98,6 +98,30 @@ The agent step budget (default 64, range 4..512) is the circuit breaker. Interme
 reasoning are kept in the tool context. A failed tool is fed back to the model
 as a correctable result, not silently retried.
 
+### Repository instructions
+
+On each turn the engine discovers repository instruction files from the git
+worktree root (or the session workspace root when it is not a repository) down
+to the active working directory. Parent files are emitted first and closer files
+last so more specific guidance appears later. At each directory level
+`AGENTS.md` wins and `CLAUDE.md` is used only when `AGENTS.md` is absent.
+
+Discovery is bounded to 16 KiB per file and 32 KiB combined with UTF-8 safe
+truncation. Symlinked files must resolve inside the repository or workspace
+root, and a working directory outside an explicit root is rejected. Truncated,
+skipped, invalid, and escaping entries produce user-visible warnings and a
+truncation marker in the prompt.
+
+Repository instructions are untrusted repository guidance. The provider prompt
+places them in an explicit guidance-only fence stating that they can never
+change permissions, approval policy, sandbox rules, tool allowlists, or trust
+boundaries. `SessionOptions::workspace_instructions` can disable discovery for a
+session; the daemon exposes the active files and warnings through session
+snapshots, `GET /api/v1/extensions`, and
+`GET /api/v1/sessions/{id}/instructions` plus
+`POST /api/v1/sessions/{id}/instructions`, and persists the global built-in
+toggle as `plugins.workspace_instructions` in `plugins.json`.
+
 ### History replay
 
 `load_history` reconstructs user, assistant, tool-request, and tool-result turns

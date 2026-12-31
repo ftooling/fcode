@@ -117,6 +117,16 @@ impl SessionEngine {
             let history = load_history(&store, session_id)?;
             (summary, history)
         };
+        let workspace_instructions = if session_options.workspace_instructions == Some(false) {
+            None
+        } else {
+            let found =
+                crate::instructions::discover_workspace_instructions(Path::new(&summary.cwd));
+            for warning in &found.warnings {
+                tracing::warn!(%session_id, "{warning}");
+            }
+            if found.is_empty() { None } else { Some(found) }
+        };
         let workspace_baseline = match self.preflight_workspace(session_id, &summary.cwd).await {
             Ok(baseline) => baseline,
             Err(error) => {
@@ -325,6 +335,7 @@ impl SessionEngine {
             system_prompt_append: session_options.system_prompt_append.clone(),
             max_tokens: max_tokens.or(session_options.max_tokens),
             workspace_baseline,
+            workspace_instructions,
         };
         let span = telemetry::model_span(&request_base, capture);
         let step_limit = max_steps
