@@ -1564,6 +1564,8 @@ impl SessionEngine {
                             ok: false,
                             output: "indeterminate: session ended while the tool was running; filesystem changes may have occurred".to_string(),
                             duration_ms: 0,
+                            reason: None,
+                            timeout_ms: None,
                         },
                     )?;
                     events.push(event);

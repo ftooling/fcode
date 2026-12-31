@@ -755,6 +755,7 @@ fn map_engine_event(
             ok,
             output,
             duration_ms,
+            ..
         } if *event_turn == turn_id => {
             let tool = call_tools
                 .lock()

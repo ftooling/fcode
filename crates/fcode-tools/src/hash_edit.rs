@@ -267,10 +267,12 @@ pub struct EditReceipt {
 
 /// Read a file with anchors, returning both the anchored view and exact bytes.
 ///
-/// The size check runs against `fs::metadata` before opening the file, and the
-/// read uses `take(MAX_FILE_BYTES + 1)` from the single opened handle so sparse,
-/// growing, or racing files cannot trigger an unbounded allocation or split the
-/// anchors from the recorded bytes.
+/// The metadata check runs against `fs::metadata` before opening the file and
+/// rejects anything that is not a regular file, so a named pipe, device, or
+/// directory cannot block a blocking-pool worker forever. The read uses
+/// `take(MAX_FILE_BYTES + 1)` from the single opened handle so sparse, growing,
+/// or racing files cannot trigger an unbounded allocation or split the anchors
+/// from the recorded bytes.
 ///
 /// # Errors
 ///
@@ -280,6 +282,12 @@ pub fn read_anchored_with_bytes(
 ) -> Result<(AnchoredFile, Vec<u8>), ToolsError> {
     let path = path.as_ref();
     let metadata = fs::metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(ToolsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        )));
+    }
     if metadata.len() > MAX_FILE_BYTES {
         return Err(ToolsError::TooLarge {
             size: metadata.len(),
@@ -617,6 +625,27 @@ mod tests {
             read_anchored(&path),
             Err(ToolsError::TooLarge { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_anchored_rejects_named_pipe_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let error = read_anchored_with_bytes(&fifo).expect_err("FIFO must be rejected");
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            read_anchored(&fifo).is_err(),
+            "FIFO must be rejected before open"
+        );
     }
 
     #[test]

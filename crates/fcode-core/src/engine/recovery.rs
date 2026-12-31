@@ -138,6 +138,8 @@ impl SessionEngine {
                         ok: false,
                         output: "indeterminate: interrupted tool call recovered after daemon restart; side effects were not re-executed".to_string(),
                         duration_ms: 0,
+                        reason: None,
+                        timeout_ms: None,
                     },
                 )?;
                 events.push(event);

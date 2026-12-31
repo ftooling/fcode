@@ -49,6 +49,7 @@ url = "2"
 fcode-core.workspace = true
 fcode-protocol.workspace = true
 fcode-mcp.workspace = true
+fcode-remote.workspace = true
 fcode-winjob.workspace = true
 serde.workspace = true
 serde_json.workspace = true

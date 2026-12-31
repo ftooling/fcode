@@ -272,7 +272,7 @@ fn api_error(error: &CoreError) -> (StatusCode, Json<ApiError>) {
         CoreError::InvalidRequest(_) | CoreError::Workspace(_) => StatusCode::BAD_REQUEST,
         CoreError::EventTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
         CoreError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
-        CoreError::TimedOut(_) => StatusCode::GATEWAY_TIMEOUT,
+        CoreError::TimedOut(_) | CoreError::ToolTimedOut(_) => StatusCode::GATEWAY_TIMEOUT,
         CoreError::Backend(_) => StatusCode::BAD_GATEWAY,
         CoreError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -1766,6 +1766,13 @@ async fn undo(
             }),
         )
     })?;
+    // Serialize the restore with mutating tools, including a timed-out
+    // mutation that still owns the workspace lock on the blocking pool.
+    let _workspace_lock = state
+        .workspace_locks
+        .acquire(id, &validated_cwd)
+        .await
+        .map_err(|error| crate::worktree_api::lock_error(&error))?;
     let reverted = store
         .revert(id, turn, call, &validated_cwd)
         .map_err(|error| {
@@ -2658,6 +2665,9 @@ mod tests {
         assert_eq!(error.code, "RateLimited");
 
         let (status, _) = api_error(&CoreError::TimedOut("deadline".into()));
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+
+        let (status, _) = api_error(&CoreError::ToolTimedOut("tool deadline".into()));
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
 
         let (status, _) = api_error(&CoreError::Backend("provider unavailable".into()));
