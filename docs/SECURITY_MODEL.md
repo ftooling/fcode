@@ -431,10 +431,15 @@ requests, so a restart cannot silently execute a privileged call.
 - Plugin/skill installs reject symlinks in staged repositories, verify pins before
   atomic rename, ignore hidden staging directories during discovery, and execute
   plugin commands with a 30s timeout, process-group kill, and 1 MiB output cap.
-- Skill discovery and the `skill` tool only load real directories and regular
-  files confined to the canonical skills root; symlinked roots, skill dirs, or
-  `SKILL.md` files are rejected. Loads are capped at 32 KiB and require UTF-8
-  with closed front matter. Skill prompt entries carry only sanitized,
+- Skill discovery, the prompt catalog, and the `skill` tool only load real
+  directories and regular files confined to the canonical skills root, opened
+  with `O_NOFOLLOW` and rechecked by device and inode on the opened handle;
+  symlinked roots, skill dirs, or `SKILL.md` files are rejected. Loads are
+  capped at 32 KiB and require UTF-8 with closed front matter. Workspace policy
+  hard-deny rules apply to skill discovery, the catalog, and loads; the standard
+  workspace and global skill roots are exempt only from the built-in `.fcode`
+  and `~/.config/fcode` directory deny patterns, while repository-configured
+  hard-deny rules still block them. Skill prompt entries carry only sanitized,
   length-capped metadata for enabled skills. Loaded content is fenced as
   untrusted guidance and cannot alter policy, permissions, sandboxing, or tool
   allowlists.

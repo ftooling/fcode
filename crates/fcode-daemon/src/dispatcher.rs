@@ -1791,8 +1791,21 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     .unwrap_or_else(crate::extensions::plugins_json_path);
                 // Skills are discovered relative to the session workspace used
                 // by the system-prompt catalog, not a selected child repository.
-                crate::extensions::load_skill(&invocation.cwd, &plugins_json, name)
-                    .map_err(CoreError::InvalidRequest)
+                let skill_policy = self.policy(&invocation.cwd)?;
+                crate::extensions::load_skill_with_policy(
+                    &invocation.cwd,
+                    &plugins_json,
+                    name,
+                    &skill_policy,
+                )
+                .map_err(|error| match error {
+                    crate::extensions::SkillLoadError::PolicyDenied(reason) => {
+                        policy_denial("skill", None, mode_label, reason)
+                    }
+                    crate::extensions::SkillLoadError::Invalid(reason) => {
+                        CoreError::InvalidRequest(reason)
+                    }
+                })
             }
             "search" => {
                 self.search(&policy, &invocation.arguments, &env_id, &effective_cwd)
@@ -3736,6 +3749,48 @@ message = "post reviewed"
             .dispatch(invocation("skill", serde_json::json!({"name": name})))
             .await
             .expect("read-only sessions may load enabled skills");
+    }
+
+    #[tokio::test]
+    async fn skill_tool_respects_workspace_policy_hard_deny() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        let plugins_json = dir.path().join("plugins.json");
+        let name = "workspace-denied-dispatch-guide-test119";
+        let skill_dir = workspace.join(".fcode").join("skills").join(name);
+        std::fs::create_dir_all(&skill_dir).expect("mkdir");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\ndescription: Denied dispatch guideline\n---\n# Denied\nDo not load.\n",
+        )
+        .expect("write");
+        std::fs::write(
+            workspace.join(".fcode").join("policy.toml"),
+            format!("[hard_deny]\npaths = [\".fcode/skills/{name}\"]\n"),
+        )
+        .expect("write policy");
+
+        let dispatcher = WorkspaceDispatcher::new().with_plugins_json(plugins_json);
+        let error = dispatcher
+            .dispatch(ToolInvocation {
+                session_id: SessionId::new(),
+                cwd: workspace,
+                bound_cwd: None,
+                turn_id: TurnId::new(),
+                call_id: fcode_protocol::ToolCallId::new(),
+                tool: "skill".to_string(),
+                arguments: serde_json::json!({"name": name}),
+                approved_by_user: false,
+            })
+            .await
+            .expect_err("hard-denied skill must be rejected");
+        match error {
+            CoreError::ToolPolicyDenied(denial) => {
+                assert_eq!(denial.tool, "skill");
+                assert!(denial.reason.contains("protected path"), "{denial:?}");
+            }
+            other => panic!("expected ToolPolicyDenied, got {other:?}"),
+        }
     }
 
     #[tokio::test]

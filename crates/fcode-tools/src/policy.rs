@@ -179,6 +179,8 @@ struct CompiledHardPattern {
     /// holds in its written form and for the current canonical target even
     /// when a symlink behind it is replaced while the policy stays in memory.
     live_source: Option<PathBuf>,
+    /// True for repository or programmatic patterns; built-in defaults stay false.
+    explicit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -351,7 +353,31 @@ fn compile_hard_pattern(pattern: &Path, root: &Path) -> CompiledHardPattern {
         pattern_text,
         kind,
         live_source,
+        explicit: false,
     }
+}
+
+fn hard_deny_skill_root_prefixes(path: &Path) -> Vec<String> {
+    let normalized = lowercase(&path_match_string(&normalize_for_match(path)));
+    let canonical = lowercase(&canonical_match_string(path));
+    if normalized == canonical {
+        vec![normalized]
+    } else {
+        vec![normalized, canonical]
+    }
+}
+
+fn candidate_under_any_prefix(
+    normalized: &HardCandidate,
+    canonical: Option<&HardCandidate>,
+    prefixes: &[String],
+) -> bool {
+    prefixes.iter().any(|prefix| {
+        slash_path_starts_with(&normalized.text_lower, prefix, true)
+            || canonical.is_some_and(|canonical| {
+                slash_path_starts_with(&canonical.text_lower, prefix, true)
+            })
+    })
 }
 
 fn hard_pattern_matches_compiled(
@@ -471,13 +497,16 @@ fn hard_pattern_matches_compiled(
 #[derive(Debug, Clone)]
 pub struct HardDenySet {
     patterns: BTreeSet<PathBuf>,
+    explicit_patterns: BTreeSet<PathBuf>,
     root: Option<PathBuf>,
     compiled: Vec<CompiledHardPattern>,
 }
 
 impl PartialEq for HardDenySet {
     fn eq(&self, other: &Self) -> bool {
-        self.patterns == other.patterns && self.root == other.root
+        self.patterns == other.patterns
+            && self.explicit_patterns == other.explicit_patterns
+            && self.root == other.root
     }
 }
 
@@ -491,12 +520,21 @@ impl HardDenySet {
             .into_iter()
             .map(PathBuf::from)
             .collect();
-        Self::from_patterns(patterns, None)
+        let mut set = Self {
+            patterns,
+            explicit_patterns: BTreeSet::new(),
+            root: None,
+            compiled: Vec::new(),
+        };
+        set.rebuild_compiled();
+        set
     }
 
     fn from_patterns(patterns: BTreeSet<PathBuf>, root: Option<PathBuf>) -> Self {
+        let explicit_patterns = patterns.clone();
         let mut set = Self {
             patterns,
+            explicit_patterns,
             root,
             compiled: Vec::new(),
         };
@@ -509,23 +547,34 @@ impl HardDenySet {
         self.compiled = self
             .patterns
             .iter()
-            .map(|pattern| compile_hard_pattern(pattern, &root))
+            .map(|pattern| {
+                let mut compiled = compile_hard_pattern(pattern, &root);
+                compiled.explicit = self.explicit_patterns.contains(pattern);
+                compiled
+            })
             .collect();
     }
 
     /// Insert one additional pattern.
     pub fn insert(&mut self, pattern: impl Into<PathBuf>) {
         let pattern = pattern.into();
-        if self.patterns.insert(pattern.clone()) {
+        let added = self.patterns.insert(pattern.clone());
+        let marked = self.explicit_patterns.insert(pattern.clone());
+        if added {
             let root = self.root.clone().unwrap_or_else(|| PathBuf::from("/"));
-            self.compiled.push(compile_hard_pattern(&pattern, &root));
+            let mut compiled = compile_hard_pattern(&pattern, &root);
+            compiled.explicit = true;
+            self.compiled.push(compiled);
+        } else if marked {
+            self.rebuild_compiled();
         }
     }
 
     fn extend_patterns(&mut self, patterns: impl IntoIterator<Item = PathBuf>) {
         let mut changed = false;
         for pattern in patterns {
-            changed |= self.patterns.insert(pattern);
+            changed |= self.patterns.insert(pattern.clone());
+            changed |= self.explicit_patterns.insert(pattern);
         }
         if changed {
             self.rebuild_compiled();
@@ -561,6 +610,19 @@ impl HardDenySet {
     }
 
     fn is_denied(&self, root: &Path, path: &Path) -> bool {
+        self.is_denied_with_skill_exemption(root, path, false)
+    }
+
+    fn is_denied_for_skill(&self, root: &Path, path: &Path) -> bool {
+        self.is_denied_with_skill_exemption(root, path, true)
+    }
+
+    fn is_denied_with_skill_exemption(
+        &self,
+        root: &Path,
+        path: &Path,
+        exempt_builtin_skill_roots: bool,
+    ) -> bool {
         if cfg!(windows) && path_has_ntfs_stream_component(path) {
             return true;
         }
@@ -570,8 +632,33 @@ impl HardDenySet {
         let candidate_canonical = canonical_path
             .as_deref()
             .map(|canonical| HardCandidate::new(canonical, root));
+        let workspace_skill_prefixes =
+            hard_deny_skill_root_prefixes(&root.join(".fcode").join("skills"));
+        let global_skill_prefixes = home_dir()
+            .map(|home| {
+                hard_deny_skill_root_prefixes(&home.join(".config").join("fcode").join("skills"))
+            })
+            .unwrap_or_default();
         let mut budget = GlobBudget::new();
         for compiled in &self.compiled {
+            let exempt_skill_root_pattern = exempt_builtin_skill_roots
+                && !compiled.explicit
+                && match compiled.pattern_text.as_str() {
+                    ".fcode" => candidate_under_any_prefix(
+                        &candidate_normalized,
+                        candidate_canonical.as_ref(),
+                        &workspace_skill_prefixes,
+                    ),
+                    "~/.config/fcode" => candidate_under_any_prefix(
+                        &candidate_normalized,
+                        candidate_canonical.as_ref(),
+                        &global_skill_prefixes,
+                    ),
+                    _ => false,
+                };
+            if exempt_skill_root_pattern {
+                continue;
+            }
             if hard_pattern_matches_compiled(compiled, &candidate_normalized, &mut budget) {
                 return true;
             }
@@ -857,6 +944,29 @@ impl Policy {
         }
 
         Ok(normalized)
+    }
+
+    /// Authorize a skill file path against the hard-deny rules.
+    ///
+    /// Skill files under the standard workspace (`<root>/.fcode/skills`) and
+    /// global (`~/.config/fcode/skills`) skill roots are exempt from the
+    /// built-in config-directory hard-deny patterns that cover those roots.
+    /// Repository-configured hard-deny rules and every other built-in pattern
+    /// still apply, so a workspace policy can deny a skill path explicitly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolsError::PolicyDenied`] when a hard-deny rule covers the
+    /// path.
+    pub fn authorize_skill_path(&self, path: impl AsRef<Path>) -> Result<(), ToolsError> {
+        let path = path.as_ref();
+        if self.hard_deny.is_denied_for_skill(&self.root, path) {
+            return Err(ToolsError::PolicyDenied(format!(
+                "{} is a protected path and cannot be read as a skill",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Check if a path is allowed by the repo-scoped allowlist.
@@ -2757,6 +2867,42 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
             policy
                 .authorize_path(&path, Access::Read)
                 .unwrap_or_else(|error| panic!("{relative} must remain readable: {error}"));
+        }
+    }
+
+    #[test]
+    fn skill_paths_exempt_builtin_config_roots_but_not_repo_hard_deny() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_dir = dir.path().join(".fcode").join("skills").join("demo");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        let skill_file = skill_dir.join("SKILL.md");
+        std::fs::write(&skill_file, "skill").expect("skill file");
+
+        let policy = Policy::new(dir.path()).expect("policy");
+        assert!(
+            matches!(
+                policy.authorize_path(&skill_file, Access::Read),
+                Err(ToolsError::PolicyDenied(_))
+            ),
+            "read_file still applies the built-in .fcode hard deny"
+        );
+        policy
+            .authorize_skill_path(&skill_file)
+            .expect("standard workspace skill root is exempt from the built-in config-dir deny");
+
+        for pattern in [".fcode", ".fcode/skills/demo", "SKILL.md"] {
+            write_policy_file(
+                dir.path(),
+                &format!("[hard_deny]\npaths = [\"{pattern}\"]\n"),
+            );
+            let policy = Policy::new(dir.path()).expect("policy");
+            assert!(
+                matches!(
+                    policy.authorize_skill_path(&skill_file),
+                    Err(ToolsError::PolicyDenied(_))
+                ),
+                "repository hard deny {pattern} must block the skill file"
+            );
         }
     }
 

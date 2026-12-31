@@ -47,8 +47,12 @@ unknown or disabled names, symlinked skill roots, skill directories, or
 canonicalized workspace; it does not reject every symlinked path component,
 such as a `.fcode` directory that points to another directory inside the
 workspace. Malformed, oversized, or non-UTF-8 files are reported as clear
-non-fatal tool errors. Loaded skill text is fenced as untrusted guidance only
-and never grants permissions or changes policy. The TUI and Desktop surface
+non-fatal tool errors. Workspace policy hard-deny rules apply to discovery, the
+prompt catalog, and `skill` loads: the standard workspace and global skill roots
+are exempt only from the built-in `.fcode` and `~/.config/fcode` directory deny
+patterns, while repository-configured hard-deny rules still block them. Loaded
+skill text is fenced as untrusted guidance only and never grants permissions or
+changes policy. The TUI and Desktop surface
 `skill` calls with dedicated grouping and target names.
 
 ```bash

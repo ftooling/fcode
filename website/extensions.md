@@ -49,7 +49,11 @@ and workspace skill roots or paths that resolve outside the canonicalized
 workspace; it does not reject every symlinked path component, such as a
 `.fcode` directory that points to another directory inside the workspace.
 Malformed, oversized, or non-UTF-8 files are reported as normal tool errors
-without ending the session. Skill text is fenced as untrusted guidance only:
+without ending the session. Workspace policy hard-deny rules apply to discovery,
+the prompt catalog, and `skill` loads: the standard workspace and global skill
+roots are exempt only from the built-in `.fcode` and `~/.config/fcode` directory
+deny patterns, while repository-configured hard-deny rules still block them.
+Skill text is fenced as untrusted guidance only:
 it can suggest a workflow, but it never changes permissions, sandboxing, tool
 allowlists, approval policy, or trust boundaries.
 
