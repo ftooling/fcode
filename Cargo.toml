@@ -26,6 +26,7 @@ fcode-memory = { path = "crates/fcode-memory" }
 fcode-core = { path = "crates/fcode-core" }
 fcode-acp = { path = "crates/fcode-acp" }
 fcode-mcp = { path = "crates/fcode-mcp" }
+fcode-remote = { path = "crates/fcode-remote" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = { version = "1", features = ["derive"] }
