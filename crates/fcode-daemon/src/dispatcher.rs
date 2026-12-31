@@ -1971,15 +1971,25 @@ impl ToolDispatcher for WorkspaceDispatcher {
                 "verification checks are denied for read-only sessions",
             ));
         }
-        let selected = self
-            .active_repos
-            .as_ref()
-            .and_then(|repos| repos.get(session_id));
-        let effective_cwd = match selected {
-            Some(selected) => Self::resolve_active_repo(&env_id, cwd, &selected).await?,
-            None if is_remote => Self::resolve_default_remote_cwd(&env_id, cwd).await?,
-            None => cwd.to_path_buf(),
-        };
+        // Configured checks execute project code, so they follow the same
+        // prompt-free shell rule as language servers: only a session that may
+        // run shell without an interactive approval question can run them.
+        if let Some(mode) = mode
+            && !mode.allows_shell_without_approval()
+        {
+            return Err(policy_denial(
+                "verification",
+                Some(&spec.program),
+                Some(mode.as_str()),
+                format!(
+                    "verification checks are denied in {} mode; switch to swarm-auto to allow shell execution",
+                    mode.as_str()
+                ),
+            ));
+        }
+        // The engine binds the repository once per verification attempt and
+        // passes that bound path here; never re-read the active selection.
+        let effective_cwd = cwd.to_path_buf();
         let policy = if is_remote {
             self.policy(cwd).unwrap_or_else(|_| {
                 let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -2011,9 +2021,15 @@ impl ToolDispatcher for WorkspaceDispatcher {
         } else {
             policy.root().to_path_buf()
         };
-        let mut command = match remote_command(&env_id, &run_cwd, &spec.program, &spec.args)? {
-            Some(command) => command,
-            None => sandboxed_command(&spec.program, &spec.args, &run_cwd, true)?.into(),
+        let remote_token = is_remote.then(next_verification_token);
+        let mut command = if let Some(token) = remote_token.as_deref() {
+            match remote_verification_command(&env_id, &run_cwd, token, &spec.program, &spec.args)?
+            {
+                Some(command) => command,
+                None => sandboxed_command(&spec.program, &spec.args, &run_cwd, true)?.into(),
+            }
+        } else {
+            sandboxed_command(&spec.program, &spec.args, &run_cwd, true)?.into()
         };
         if !is_remote {
             command.current_dir(&run_cwd);
@@ -2023,37 +2039,74 @@ impl ToolDispatcher for WorkspaceDispatcher {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        command.process_group(0);
         if is_remote {
             sanitize_remote_environment(&mut command);
         } else {
             sanitize_environment(&mut command, policy.root());
         }
-        let mut child = command
-            .spawn()
-            .map_err(|error| CoreError::Backend(format!("spawn {}: {error}", spec.program)))?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let wait = async {
-            let ((stdout, _), (stderr, _), status) = tokio::join!(
-                read_bounded_with_cap(stdout, output_cap),
-                read_bounded_with_cap(stderr, output_cap),
-                child.wait()
-            );
-            (stdout, stderr, status)
+        let mut verified = VerificationChild::spawn(
+            command,
+            spec.program.as_str(),
+            remote_token.map(|token| (env_id.clone(), run_cwd.clone(), token)),
+        )
+        .await?;
+        let stdout = verified.child.stdout.take();
+        let stderr = verified.child.stderr.take();
+        let stdout_capture = new_bounded_capture();
+        let stderr_capture = new_bounded_capture();
+        let mut stdout_task = tokio::spawn(read_bounded_shared(
+            stdout,
+            output_cap,
+            Arc::clone(&stdout_capture),
+        ));
+        let mut stderr_task = tokio::spawn(read_bounded_shared(
+            stderr,
+            output_cap,
+            Arc::clone(&stderr_capture),
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let status = match tokio::time::timeout_at(deadline, verified.child.wait()).await {
+            Ok(status) => status.ok(),
+            Err(_) => None,
         };
-        let timeout = Duration::from_millis(timeout_ms);
-        let (status, timed_out, raw_stdout, raw_stderr) =
-            match tokio::time::timeout(timeout, wait).await {
-                Ok((stdout, stderr, status)) => (status.ok(), false, stdout, stderr),
-                Err(_) => {
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
-                    (None, true, Vec::new(), Vec::new())
-                }
+        let mut timed_out = status.is_none();
+        let drained = if timed_out {
+            false
+        } else {
+            let drain = async {
+                let _ = (&mut stdout_task).await;
+                let _ = (&mut stderr_task).await;
             };
+            tokio::time::timeout_at(deadline, drain).await.is_ok()
+        };
+        if !drained {
+            timed_out = true;
+            verified.terminate().await;
+            // Give the reader tasks a brief chance to drain bytes that were
+            // already in the pipes before aborting them.
+            let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                let _ = (&mut stdout_task).await;
+                let _ = (&mut stderr_task).await;
+            })
+            .await;
+            stdout_task.abort();
+            stderr_task.abort();
+        } else {
+            verified.mark_finished();
+        }
+        let (raw_stdout, stdout_truncated) = snapshot_bounded_capture(&stdout_capture);
+        let (raw_stderr, stderr_truncated) = snapshot_bounded_capture(&stderr_capture);
         let exit_code = status.and_then(|status| status.code());
         let passed = status.is_some_and(|status| status.success()) && !timed_out;
-        let mut output = combined_bounded_output(&raw_stdout, &raw_stderr, output_cap);
+        let mut output = combined_bounded_output(
+            &raw_stdout,
+            stdout_truncated,
+            &raw_stderr,
+            stderr_truncated,
+            output_cap,
+        );
         if timed_out {
             if !output.is_empty() {
                 output.push('\n');
@@ -2074,6 +2127,196 @@ impl ToolDispatcher for WorkspaceDispatcher {
             output,
         })
     }
+}
+
+/// A spawned verification command with tree teardown on timeout, cancellation,
+/// or drop. Unix checks run in their own process group; Windows checks are
+/// assigned to a kill-on-close job object. Remote checks additionally record
+/// their remote shell pid so termination can signal the remote process rather
+/// than only the local SSH or WSL transport.
+struct VerificationChild {
+    child: tokio::process::Child,
+    #[cfg(unix)]
+    process_group: u32,
+    #[cfg(windows)]
+    job: Option<fcode_winjob::JobObject>,
+    remote: Option<(String, PathBuf, String)>,
+    finished: bool,
+}
+
+impl VerificationChild {
+    async fn spawn(
+        mut command: tokio::process::Command,
+        program: &str,
+        remote: Option<(String, PathBuf, String)>,
+    ) -> Result<Self, CoreError> {
+        let spawned = command
+            .spawn()
+            .map_err(|error| CoreError::Backend(format!("spawn {program}: {error}")))?;
+        #[cfg(windows)]
+        let mut child = spawned;
+        #[cfg(not(windows))]
+        let child = spawned;
+        #[cfg(unix)]
+        let process_group = child
+            .id()
+            .ok_or_else(|| CoreError::Backend(format!("spawn {program}: missing process id")))?;
+        #[cfg(windows)]
+        let job = {
+            let job = fcode_winjob::JobObject::create().map_err(|error| {
+                CoreError::Backend(format!("create Windows job object for {program}: {error}"))
+            })?;
+            let Some(handle) = child.raw_handle() else {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(CoreError::Backend(format!(
+                    "assign Windows job object for {program}: missing process handle"
+                )));
+            };
+            if let Err(error) = job.assign(handle) {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(CoreError::Backend(format!(
+                    "assign Windows job object for {program}: {error}"
+                )));
+            }
+            Some(job)
+        };
+        Ok(Self {
+            child,
+            #[cfg(unix)]
+            process_group,
+            #[cfg(windows)]
+            job,
+            remote,
+            finished: false,
+        })
+    }
+
+    fn mark_finished(&mut self) {
+        self.finished = true;
+    }
+
+    async fn terminate(&mut self) {
+        if let Some((env_id, cwd, token)) = self.remote.take() {
+            terminate_remote_verification(&env_id, &cwd, &token).await;
+        }
+        #[cfg(unix)]
+        let _ = fcode_winjob::kill_process_group(self.process_group);
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            let _ = job.terminate();
+        }
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        self.finished = true;
+    }
+}
+
+impl Drop for VerificationChild {
+    fn drop(&mut self) {
+        if let Some((env_id, cwd, token)) = self.remote.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                terminate_remote_verification(&env_id, &cwd, &token).await;
+            });
+        }
+        if !self.finished {
+            #[cfg(unix)]
+            let _ = fcode_winjob::kill_process_group(self.process_group);
+            #[cfg(windows)]
+            if let Some(job) = &self.job {
+                let _ = job.terminate();
+            }
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
+fn new_bounded_capture() -> Arc<std::sync::Mutex<(Vec<u8>, bool)>> {
+    Arc::new(std::sync::Mutex::new((Vec::new(), false)))
+}
+
+fn snapshot_bounded_capture(capture: &Arc<std::sync::Mutex<(Vec<u8>, bool)>>) -> (Vec<u8>, bool) {
+    let guard = capture
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (guard.0.clone(), guard.1)
+}
+
+async fn read_bounded_shared<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: Option<R>,
+    cap: usize,
+    capture: Arc<std::sync::Mutex<(Vec<u8>, bool)>>,
+) {
+    let Some(reader) = reader.as_mut() else {
+        return;
+    };
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let mut guard = capture
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let remaining = cap.saturating_sub(guard.0.len());
+                if remaining > 0 {
+                    guard.0.extend_from_slice(&buffer[..read.min(remaining)]);
+                }
+                if read > remaining {
+                    guard.1 = true;
+                }
+            }
+        }
+    }
+}
+
+static VERIFICATION_TOKEN_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn next_verification_token() -> String {
+    let sequence = VERIFICATION_TOKEN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{sequence}", std::process::id())
+}
+
+fn remote_verification_pidfile(token: &str) -> String {
+    format!("${{TMPDIR:-/tmp}}/fcode-verify-{token}.pid")
+}
+
+fn remote_verification_command(
+    env_id: &str,
+    cwd: &Path,
+    token: &str,
+    program: &str,
+    args: &[String],
+) -> Result<Option<tokio::process::Command>, CoreError> {
+    if env_id == DEFAULT_ENVIRONMENT_ID {
+        return Ok(None);
+    }
+    let mut script = format!(
+        "pidfile=\"{}\"; printf '%s' \"$$\" > \"$pidfile\"",
+        remote_verification_pidfile(token)
+    );
+    if program == "git" {
+        script.push_str("; export GIT_PAGER=cat PAGER=cat");
+    }
+    script.push_str("; exec ");
+    script.push_str(&environments::shell_quote(program));
+    for arg in args {
+        script.push(' ');
+        script.push_str(&environments::shell_quote(arg));
+    }
+    remote_shell_command(env_id, cwd, &script)
+}
+
+async fn terminate_remote_verification(env_id: &str, cwd: &Path, token: &str) {
+    let script = format!(
+        "pidfile=\"{}\"; if [ -f \"$pidfile\" ]; then pid=$(cat \"$pidfile\" 2>/dev/null || true); if [ -n \"$pid\" ]; then kill -9 -- \"-$pid\" 2>/dev/null || true; kill -9 -- \"$pid\" 2>/dev/null || true; fi; rm -f \"$pidfile\"; fi",
+        remote_verification_pidfile(token)
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), remote_stdout(env_id, cwd, &script)).await;
 }
 
 fn lsp_program_name(program: &str) -> &str {
@@ -2123,6 +2366,9 @@ fn windows_plain_path(raw: &str) -> String {
 fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path) {
     let tmp = workspace.join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
     let _ = std::fs::create_dir_all(&tmp);
+    // Drop every inherited variable before re-adding the filtered set so
+    // sensitive variables never survive in the child environment.
+    command.env_clear();
     for (key, value) in std::env::vars() {
         let upper = key.to_ascii_uppercase();
         let sensitive = upper.contains("API_KEY")
@@ -3165,7 +3411,13 @@ async fn read_bounded_with_cap<R: tokio::io::AsyncRead + Unpin>(
     (kept, truncated)
 }
 
-fn combined_bounded_output(stdout: &[u8], stderr: &[u8], cap: usize) -> String {
+fn combined_bounded_output(
+    stdout: &[u8],
+    stdout_truncated: bool,
+    stderr: &[u8],
+    stderr_truncated: bool,
+    cap: usize,
+) -> String {
     let stdout = String::from_utf8_lossy(stdout);
     let stderr = String::from_utf8_lossy(stderr);
     let mut text = stdout.trim_end().to_string();
@@ -3176,7 +3428,11 @@ fn combined_bounded_output(stdout: &[u8], stderr: &[u8], cap: usize) -> String {
         }
         text.push_str(stderr);
     }
-    bound_verification_text(&text, cap)
+    let mut bounded = bound_verification_text(&text, cap);
+    if (stdout_truncated || stderr_truncated) && !bounded.contains("output truncated") {
+        bounded.push_str("\n… output truncated");
+    }
+    bounded
 }
 
 fn bound_verification_text(text: &str, cap: usize) -> String {

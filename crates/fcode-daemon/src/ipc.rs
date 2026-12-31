@@ -102,7 +102,12 @@ async fn handle_request(
         }
         ClientRequest::ListSessions { limit } => {
             match state.engine.list_sessions(limit.unwrap_or(50)) {
-                Ok(sessions) => ServerResponse::Sessions { sessions },
+                Ok(sessions) => ServerResponse::Sessions {
+                    sessions: sessions
+                        .iter()
+                        .map(fcode_protocol::SessionSummary::compact_for_list)
+                        .collect(),
+                },
                 Err(error) => ServerResponse::Error(ProtocolError::new(
                     ErrorCode::Internal,
                     error.to_string(),

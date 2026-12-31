@@ -9,7 +9,7 @@ import type { ApprovalDecision } from "../components/approval";
 import { parseDiff } from "../components/chat";
 import { t } from "../i18n";
 import { pushPromptHistory } from "../lib/composer-history";
-import { formatId, humanStatus, modelWithEffort, statusClass, workspaceName, type Json } from "../lib/format";
+import { formatId, humanStatus, modelWithEffort, normalizeVerificationStatus, parseVerificationChecks, statusClass, workspaceName, type Json } from "../lib/format";
 import { parseMentionPaths } from "../lib/mentions";
 import {
   selectionQueue,
@@ -165,13 +165,6 @@ export function localizeSpendCapError(message: string): string | null {
   return t(key, { spent: `$${match[2]}`, cap: `$${match[3]}` });
 }
 
-function normalizeVerificationStatus(value: unknown): "not_checked" | "passed" | "failed" {
-  const status = String(value ?? "").trim().toLowerCase();
-  if (status === "passed" || status === "pass") return "passed";
-  if (status === "failed" || status === "fail" || status === "failure") return "failed";
-  return "not_checked";
-}
-
 function verificationStatusLabel(status: unknown): string {
   switch (normalizeVerificationStatus(status)) {
     case "passed":
@@ -181,23 +174,6 @@ function verificationStatusLabel(status: unknown): string {
     default:
       return t("verification.notChecked");
   }
-}
-
-function parseVerificationChecks(raw: unknown): VerificationCheckView[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.map((item) => {
-    const check = (item ?? {}) as Json;
-    return {
-      name: String(check.name ?? "check"),
-      program: String(check.program ?? ""),
-      args: Array.isArray(check.args) ? check.args.map(String) : [],
-      passed: Boolean(check.passed),
-      exitCode: check.exit_code == null ? null : Number(check.exit_code),
-      durationMs: Number(check.duration_ms ?? 0),
-      timedOut: Boolean(check.timed_out),
-      output: String(check.output ?? ""),
-    };
-  });
 }
 
 function verificationNote(
@@ -222,6 +198,19 @@ function verificationNote(
     }
   }
   return text;
+}
+
+function pushSystemNoteKeepingStreamTail(text: string): void {
+  const last = state.messages.at(-1);
+  if (last?.role === "assistant" && last.streaming) {
+    state.messages.splice(state.messages.length - 1, 0, {
+      role: "system",
+      text,
+      tools: [],
+    });
+    return;
+  }
+  pushSystemNote(text);
 }
 
 function applyVerificationFields(source: Json): void {
@@ -413,7 +402,9 @@ export function applyEvents(incoming: Json[]): void {
         state.verificationChecks = checks;
         const attempt = Math.max(1, Number(data.attempt ?? 1));
         const maxAttempts = Math.max(attempt, Number(data.max_attempts ?? attempt));
-        pushSystemNote(verificationNote(status, checks, attempt, maxAttempts));
+        pushSystemNoteKeepingStreamTail(
+          verificationNote(status, checks, attempt, maxAttempts),
+        );
         break;
       }
       case "error": {
@@ -550,7 +541,11 @@ export async function loadSessionSummary(): Promise<void> {
     state.sessionStatus = summary.status ?? state.sessionStatus;
     if (summary.model) setBaseModel(String(summary.model));
     state.cwd = summary.cwd ?? state.cwd;
-    applyVerificationFields(summary);
+    const rawSummarySeq = summary.last_seq ?? summary.lastSeq;
+    const summarySeq = rawSummarySeq == null ? null : Number(rawSummarySeq);
+    if (summarySeq === null || !Number.isFinite(summarySeq) || summarySeq >= state.lastSeq) {
+      applyVerificationFields(summary);
+    }
     if (state.sessionStatus === "idle" && !state.pending) {
       markPendingToolsSettled("interrupted");
     }

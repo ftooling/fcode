@@ -1968,8 +1968,9 @@ async fn set_session_verification(
     options.verification_max_retries = body.max_retries;
     state
         .engine
-        .configure_session(id, options.clone())
+        .configure_session(id, options)
         .map_err(|error| api_error(&error))?;
+    let options = state.engine.session_options(id);
     let summary = state
         .engine
         .snapshot(id)

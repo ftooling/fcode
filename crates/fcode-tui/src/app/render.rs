@@ -385,13 +385,17 @@ impl AppState {
             .repo_badge()
             .unwrap_or_else(|| truncate(&self.branch, 18));
         let environment = self.environment_badge();
+        let verification_badge = self.session.as_ref().map(|_| self.verification_badge());
+        let verification_width = verification_badge
+            .as_ref()
+            .map_or(0, |(label, _)| 4 + label.chars().count());
         let mut session_line = vec![
             Span::styled(
                 format!(
                     "  {}",
                     truncate(
                         &display_workspace_path(&self.workspace),
-                        width.saturating_sub(48)
+                        width.saturating_sub(48 + verification_width)
                     )
                 ),
                 Style::default().fg(TEXT),
@@ -406,8 +410,7 @@ impl AppState {
                 Style::default().fg(if self.pending { WARNING } else { SUCCESS }),
             ),
         ];
-        if self.session.is_some() {
-            let (label, color) = self.verification_badge();
+        if let Some((label, color)) = verification_badge {
             session_line.push(Span::styled(
                 format!("  · {label}"),
                 Style::default().fg(color),

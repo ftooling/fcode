@@ -106,6 +106,8 @@ impl SessionEngine {
             max_turn_cost_usd,
             max_session_cost_usd,
         } = request;
+        let mut verification_status = VerificationStatus::NotChecked;
+        let mut verification_checks: Vec<VerificationCheckResult> = Vec::new();
         let session_options = self.session_options(session_id);
         let (summary, history) = {
             let store = self
@@ -122,7 +124,13 @@ impl SessionEngine {
             Err(error) => {
                 if gate.is_cancelled() {
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    return Ok(cancelled_outcome(turn_id, 0, None));
+                    return Ok(cancelled_outcome(
+                        turn_id,
+                        0,
+                        None,
+                        verification_status,
+                        verification_checks.clone(),
+                    ));
                 }
                 let protocol = error.protocol_error();
                 let _transition = self
@@ -332,7 +340,7 @@ impl SessionEngine {
         let step_limit = max_steps
             .or(session_options.max_steps)
             .map_or_else(|| self.max_agent_steps(), clamp_agent_steps);
-        let verification_checks = session_options.verification_checks.clone();
+        let verification_specs = session_options.verification_checks.clone();
         let verification_max_attempts = session_options
             .verification_max_retries
             .unwrap_or(DEFAULT_VERIFICATION_MAX_RETRIES)
@@ -348,7 +356,13 @@ impl SessionEngine {
         for round in 0..step_limit {
             if gate.is_cancelled() {
                 self.finalize_cancelled(session_id, turn_id, &state)?;
-                return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                return Ok(cancelled_outcome(
+                    turn_id,
+                    step_count,
+                    usage_total,
+                    verification_status,
+                    verification_checks.clone(),
+                ));
             }
             let request = ModelRequest {
                 history: history.clone(),
@@ -407,7 +421,13 @@ impl SessionEngine {
                 None => {
                     abort_and_join(&mut backend_task).await;
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                    return Ok(cancelled_outcome(
+                        turn_id,
+                        step_count,
+                        usage_total,
+                        verification_status,
+                        verification_checks.clone(),
+                    ));
                 }
             };
             telemetry::record_step(&span, &step, capture, &turn_model);
@@ -457,9 +477,15 @@ impl SessionEngine {
             if step.is_final() {
                 if gate.is_cancelled() {
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                    return Ok(cancelled_outcome(
+                        turn_id,
+                        step_count,
+                        usage_total,
+                        verification_status,
+                        verification_checks.clone(),
+                    ));
                 }
-                if verification_checks.is_empty() {
+                if verification_specs.is_empty() {
                     self.record_verification_attempt(
                         session_id,
                         turn_id,
@@ -472,20 +498,60 @@ impl SessionEngine {
                     break;
                 }
                 verification_attempt = verification_attempt.saturating_add(1);
-                let mut results = Vec::with_capacity(verification_checks.len());
-                for spec in &verification_checks {
+                // Bind the effective repository once for the whole verification
+                // attempt so a selection switch between checks cannot mix
+                // repositories into one pass/fail aggregate.
+                let attempt_cwd: Result<PathBuf, String> = match dispatcher.as_deref() {
+                    Some(dispatcher) => {
+                        let bind =
+                            dispatcher.bind_invocation_cwd(session_id, Path::new(&summary.cwd));
+                        tokio::pin!(bind);
+                        let binding = tokio::select! {
+                            biased;
+                            result = &mut bind => Some(result),
+                            () = gate.cancelled() => None,
+                        };
+                        match binding {
+                            None => {
+                                self.finalize_cancelled(session_id, turn_id, &state)?;
+                                return Ok(cancelled_outcome(
+                                    turn_id,
+                                    step_count,
+                                    usage_total,
+                                    verification_status,
+                                    verification_checks.clone(),
+                                ));
+                            }
+                            Some(Ok(path)) => Ok(path),
+                            Some(Err(error)) => Err(error.to_string()),
+                        }
+                    }
+                    None => Ok(PathBuf::from(&summary.cwd)),
+                };
+                let mut results = Vec::with_capacity(verification_specs.len());
+                for spec in &verification_specs {
                     if gate.is_cancelled() {
                         self.finalize_cancelled(session_id, turn_id, &state)?;
-                        return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                        return Ok(cancelled_outcome(
+                            turn_id,
+                            step_count,
+                            usage_total,
+                            verification_status,
+                            verification_checks.clone(),
+                        ));
                     }
                     let output_cap = spec
                         .output_cap
                         .unwrap_or(fcode_protocol::DEFAULT_VERIFICATION_OUTPUT_CAP)
                         .clamp(MIN_VERIFICATION_OUTPUT_CAP, MAX_VERIFICATION_OUTPUT_CAP);
-                    let result = match dispatcher.as_deref() {
-                        Some(dispatcher) => {
-                            let check =
-                                dispatcher.verify_check(session_id, Path::new(&summary.cwd), spec);
+                    let result = match (dispatcher.as_deref(), &attempt_cwd) {
+                        (Some(_), Err(error)) => failed_verification_result(
+                            spec,
+                            format!("verification check could not run: {error}"),
+                            output_cap,
+                        ),
+                        (Some(dispatcher), Ok(bound_cwd)) => {
+                            let check = dispatcher.verify_check(session_id, bound_cwd, spec);
                             tokio::pin!(check);
                             let outcome = tokio::select! {
                                 biased;
@@ -495,7 +561,13 @@ impl SessionEngine {
                             match outcome {
                                 None => {
                                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                                    return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                                    return Ok(cancelled_outcome(
+                                        turn_id,
+                                        step_count,
+                                        usage_total,
+                                        verification_status,
+                                        verification_checks.clone(),
+                                    ));
                                 }
                                 Some(Ok(mut result)) => {
                                     result.name = spec.name.clone();
@@ -512,7 +584,7 @@ impl SessionEngine {
                                 ),
                             }
                         }
-                        None => failed_verification_result(
+                        (None, _) => failed_verification_result(
                             spec,
                             "verification check could not run: no tool dispatcher is configured"
                                 .to_string(),
@@ -527,6 +599,8 @@ impl SessionEngine {
                 } else {
                     VerificationStatus::Failed
                 };
+                verification_status = status;
+                verification_checks = results.clone();
                 self.record_verification_attempt(
                     session_id,
                     turn_id,
@@ -542,6 +616,31 @@ impl SessionEngine {
                 let retry_allowed = verification_attempt < verification_max_attempts;
                 let step_room = round + 1 < step_limit;
                 if retry_allowed && step_room {
+                    // A failed check that still has retry budget triggers
+                    // another provider call, so the accumulated spend must be
+                    // within both caps before that call starts.
+                    let estimated_turn_cost_micro_usd = estimate_conservative_cost_micro_usd(
+                        &turn_model,
+                        usage_total.unwrap_or_default(),
+                    );
+                    let cumulative_session_cost_micro_usd =
+                        prior_session_spend_micro_usd.saturating_add(estimated_turn_cost_micro_usd);
+                    if let Some(reason) = check_spend_cap_micro_usd(
+                        estimated_turn_cost_micro_usd,
+                        cumulative_session_cost_micro_usd,
+                        effective_turn_cap,
+                        effective_session_cap,
+                    ) {
+                        return self.finish_backend(
+                            session_id,
+                            turn_id,
+                            &state,
+                            &turn_model,
+                            Err(CoreError::InvalidRequest(reason)),
+                            step_count,
+                            usage_total,
+                        );
+                    }
                     let feedback = verification_feedback_message(
                         verification_attempt,
                         verification_max_attempts,
@@ -592,7 +691,13 @@ impl SessionEngine {
             for call in &step.calls {
                 if gate.is_cancelled() {
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                    return Ok(cancelled_outcome(
+                        turn_id,
+                        step_count,
+                        usage_total,
+                        verification_status,
+                        verification_checks.clone(),
+                    ));
                 }
                 let result = self
                     .execute_provider_tool(
@@ -622,7 +727,13 @@ impl SessionEngine {
         if let Some(limit) = paused_limit {
             if gate.is_cancelled() {
                 self.finalize_cancelled(session_id, turn_id, &state)?;
-                return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                return Ok(cancelled_outcome(
+                    turn_id,
+                    step_count,
+                    usage_total,
+                    verification_status,
+                    verification_checks.clone(),
+                ));
             }
             let mut wrap_context = tool_context;
             wrap_context.push(ModelTurn::user(WRAP_UP_INSTRUCTION));
@@ -659,7 +770,13 @@ impl SessionEngine {
                 None => {
                     abort_and_join(&mut wrap_task).await;
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    Ok(cancelled_outcome(turn_id, step_count, usage_total))
+                    Ok(cancelled_outcome(
+                        turn_id,
+                        step_count,
+                        usage_total,
+                        verification_status,
+                        verification_checks.clone(),
+                    ))
                 }
                 Some(Ok(Ok(reply))) => {
                     step_count = step_count.saturating_add(1);
@@ -803,8 +920,16 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut projected = store.session(session_id)?;
+        let verification_status = projected.verification_status;
+        let verification_checks = projected.verification_checks.clone();
         if projected.status.is_terminal() {
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                usage_total,
+                verification_status,
+                verification_checks.clone(),
+            ));
         }
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
@@ -819,7 +944,13 @@ impl SessionEngine {
             )?);
             store.append_events_and_summary(&events, &projected)?;
             self.publish_batch(events, projected)?;
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                usage_total,
+                verification_status,
+                verification_checks.clone(),
+            ));
         }
         projected.status = SessionStatus::Idle;
         let (summary_text, reasoning, usage) = match reply {
@@ -895,8 +1026,8 @@ impl SessionEngine {
             step_limit: Some(limit),
             step_count,
             usage: usage_total,
-            verification_status: VerificationStatus::NotChecked,
-            verification_checks: Vec::new(),
+            verification_status,
+            verification_checks,
         })
     }
 
@@ -970,8 +1101,16 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut projected = store.session(session_id)?;
+        let verification_status = projected.verification_status;
+        let verification_checks = projected.verification_checks.clone();
         if projected.status.is_terminal() {
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                usage_total,
+                verification_status,
+                verification_checks.clone(),
+            ));
         }
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
@@ -986,7 +1125,13 @@ impl SessionEngine {
             )?);
             store.append_events_and_summary(&events, &projected)?;
             self.publish_batch(events, projected)?;
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                usage_total,
+                verification_status,
+                verification_checks.clone(),
+            ));
         }
         projected.status = SessionStatus::Idle;
         let crate::backend::ModelStep {
@@ -1021,8 +1166,6 @@ impl SessionEngine {
             Err(error) => return Err(error),
         };
         store.append_event_and_summary(&event, &projected)?;
-        let verification_status = projected.verification_status;
-        let verification_checks = projected.verification_checks.clone();
         self.publish_event(JournalUpdate {
             event,
             summary: projected,
@@ -1067,8 +1210,16 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut projected = store.session(session_id)?;
+        let verification_status = projected.verification_status;
+        let verification_checks = projected.verification_checks.clone();
         if projected.status.is_terminal() {
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                usage_total,
+                verification_status,
+                verification_checks.clone(),
+            ));
         }
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
@@ -1083,7 +1234,13 @@ impl SessionEngine {
             )?);
             store.append_events_and_summary(&events, &projected)?;
             self.publish_batch(events, projected)?;
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                usage_total,
+                verification_status,
+                verification_checks.clone(),
+            ));
         }
         projected.status = SessionStatus::Idle;
         match reply {
@@ -1122,8 +1279,6 @@ impl SessionEngine {
                     Err(error) => return Err(error),
                 };
                 store.append_event_and_summary(&event, &projected)?;
-                let verification_status = projected.verification_status;
-                let verification_checks = projected.verification_checks.clone();
                 self.publish_event(JournalUpdate {
                     event,
                     summary: projected,
@@ -1239,7 +1394,13 @@ fn accumulate_usage(total: &mut Option<TokenUsage>, usage: Option<TokenUsage>) {
     };
 }
 
-fn cancelled_outcome(turn_id: TurnId, step_count: u32, usage: Option<TokenUsage>) -> TurnOutcome {
+fn cancelled_outcome(
+    turn_id: TurnId,
+    step_count: u32,
+    usage: Option<TokenUsage>,
+    verification_status: VerificationStatus,
+    verification_checks: Vec<VerificationCheckResult>,
+) -> TurnOutcome {
     TurnOutcome {
         turn_id,
         stop: TurnStop::Cancelled,
@@ -1248,8 +1409,8 @@ fn cancelled_outcome(turn_id: TurnId, step_count: u32, usage: Option<TokenUsage>
         step_limit: None,
         step_count,
         usage,
-        verification_status: VerificationStatus::NotChecked,
-        verification_checks: Vec::new(),
+        verification_status,
+        verification_checks,
     }
 }
 

@@ -98,17 +98,24 @@ impl AppState {
                 self.local_pending = false;
             }
         }
-        if let Some(status) = summary["verification_status"]
-            .as_str()
-            .or_else(|| summary["verificationStatus"].as_str())
-        {
-            self.verification_status = normalize_verification_status(status);
-        }
-        if let Some(checks) = summary["verification_checks"]
-            .as_array()
-            .or_else(|| summary["verificationChecks"].as_array())
-        {
-            self.verification_checks = parse_verification_checks(checks);
+        // A summary fetched before newer journal events may describe an older
+        // verification state; never let it overwrite events already applied.
+        let summary_is_current = summary["last_seq"]
+            .as_u64()
+            .is_none_or(|seq| seq >= self.last_seq);
+        if summary_is_current {
+            if let Some(status) = summary["verification_status"]
+                .as_str()
+                .or_else(|| summary["verificationStatus"].as_str())
+            {
+                self.verification_status = normalize_verification_status(status);
+            }
+            if let Some(checks) = summary["verification_checks"]
+                .as_array()
+                .or_else(|| summary["verificationChecks"].as_array())
+            {
+                self.verification_checks = parse_verification_checks(checks);
+            }
         }
     }
 
@@ -839,7 +846,7 @@ impl AppState {
 
     /// Push a local system note.
     pub fn push_system(&mut self, text: impl Into<String>) {
-        self.messages.push(Message {
+        let message = Message {
             role: Role::System,
             text: text.into(),
             reasoning: None,
@@ -847,7 +854,23 @@ impl AppState {
             tools: Vec::new(),
             model: None,
             usage: None,
-        });
+        };
+        if self.streaming_provisional
+            && self
+                .messages
+                .last()
+                .is_some_and(|last| last.role == Role::Assistant)
+        {
+            // Keep the live bubble last so its durable answer still replaces
+            // the provisional message instead of being appended after a note.
+            let bubble = self.messages.pop();
+            self.messages.push(message);
+            if let Some(bubble) = bubble {
+                self.messages.push(bubble);
+            }
+        } else {
+            self.messages.push(message);
+        }
         self.follow = true;
     }
 

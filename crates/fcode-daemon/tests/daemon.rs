@@ -259,7 +259,7 @@ async fn http_health_openapi_and_session_lifecycle() {
         .expect("events");
     let events = body_json(events).await;
     let all_events = events["events"].as_array().expect("events");
-    assert_eq!(all_events.len(), 4);
+    assert_eq!(all_events.len(), 5);
 
     let tail = app
         .clone()
@@ -276,8 +276,8 @@ async fn http_health_openapi_and_session_lifecycle() {
     let tail = body_json(tail).await;
     let tail_events = tail["events"].as_array().expect("tail events");
     assert_eq!(tail_events.len(), 2);
-    assert_eq!(tail_events[0]["seq"], all_events[2]["seq"]);
-    assert_eq!(tail_events[1]["seq"], all_events[3]["seq"]);
+    assert_eq!(tail_events[0]["seq"], all_events[3]["seq"]);
+    assert_eq!(tail_events[1]["seq"], all_events[4]["seq"]);
 
     let snapshot = app
         .clone()
@@ -290,6 +290,87 @@ async fn http_health_openapi_and_session_lifecycle() {
         .expect("snapshot");
     let snapshot = body_json(snapshot).await;
     assert_eq!(snapshot["summary"]["status"], "idle");
+}
+
+#[tokio::test]
+async fn http_verification_configuration_returns_normalized_options() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(DaemonState::new(engine(dir.path())));
+    let app = http::router(state);
+
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "cwd": dir.path(),
+                        "model": "mock-provider/mock-model-fast",
+                        "title": "verification config"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("create");
+    let created = body_json(created).await;
+    let session_id = created["session"]["id"].as_str().expect("session id");
+
+    let configured = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{session_id}/verification"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "max_retries": 99,
+                        "checks": [{
+                            "name": "  tests  ",
+                            "program": " cargo ",
+                            "args": ["test"],
+                            "timeout_ms": 5,
+                            "output_cap": 1_000_000
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("configure verification");
+    assert_eq!(configured.status(), StatusCode::OK);
+    let configured = body_json(configured).await;
+    let checks = configured["checks"].as_array().expect("checks");
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["name"], "tests");
+    assert_eq!(checks[0]["program"], "cargo");
+    assert_eq!(
+        checks[0]["timeout_ms"],
+        json!(fcode_protocol::MIN_VERIFICATION_TIMEOUT_MS)
+    );
+    assert_eq!(
+        checks[0]["output_cap"],
+        json!(fcode_protocol::MAX_VERIFICATION_OUTPUT_CAP)
+    );
+    assert_eq!(
+        configured["max_retries"],
+        json!(fcode_protocol::MAX_VERIFICATION_MAX_RETRIES)
+    );
+
+    let loaded = app
+        .oneshot(
+            Request::get(format!("/api/v1/sessions/{session_id}/verification"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("load verification");
+    assert_eq!(loaded.status(), StatusCode::OK);
+    let loaded = body_json(loaded).await;
+    assert_eq!(loaded["checks"], configured["checks"]);
+    assert_eq!(loaded["max_retries"], configured["max_retries"]);
 }
 
 #[tokio::test]

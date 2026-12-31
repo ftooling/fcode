@@ -5,7 +5,7 @@
 //! token/cost accounting, elapsed time and clipboard actions.
 
 import { t } from "../i18n";
-import { displayWorkspacePath, escapeHtml, normalizeVerificationStatus, type Json } from "../lib/format";
+import { displayWorkspacePath, escapeHtml, normalizeVerificationStatus, parseVerificationChecks, type Json } from "../lib/format";
 import { state } from "../state/store";
 import type { UiState, VerificationCheckView } from "../state/types";
 import { closeFloatingSurface, openFloatingSurface } from "../ui/floating";
@@ -28,23 +28,6 @@ export interface SessionInfoModel {
   elapsed: string;
   verificationStatus: "not_checked" | "passed" | "failed";
   verificationChecks: VerificationCheckView[];
-}
-
-function parseVerificationChecks(raw: unknown): VerificationCheckView[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.map((item) => {
-    const check = (item ?? {}) as Json;
-    return {
-      name: String(check.name ?? "check"),
-      program: String(check.program ?? ""),
-      args: Array.isArray(check.args) ? check.args.map(String) : [],
-      passed: Boolean(check.passed),
-      exitCode: check.exit_code == null ? null : Number(check.exit_code),
-      durationMs: Number(check.duration_ms ?? 0),
-      timedOut: Boolean(check.timed_out),
-      output: String(check.output ?? ""),
-    };
-  });
 }
 
 function verificationLabel(status: string): string {
@@ -163,10 +146,9 @@ export function collectSessionInfo(
   const verificationStatus = normalizeVerificationStatus(
     source.verificationStatus ?? summary.verification_status ?? summary.verificationStatus,
   );
-  const rawChecks = Array.isArray(source.verificationChecks)
+  const verificationChecks: VerificationCheckView[] = Array.isArray(source.verificationChecks)
     ? source.verificationChecks
-    : summary.verification_checks ?? summary.verificationChecks;
-  const verificationChecks = parseVerificationChecks(rawChecks);
+    : parseVerificationChecks(summary.verification_checks ?? summary.verificationChecks);
 
   return {
     hasSession: Boolean(source.session),
