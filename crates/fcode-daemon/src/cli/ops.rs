@@ -505,12 +505,83 @@ impl DirIdentity {
     }
 }
 
+/// Set a directory to mode 0700 without requiring read permission on that
+/// directory. The parent directory is opened instead, the entry is verified
+/// with a no-follow `statat` (including its planned `dev`/`ino` identity when
+/// one is given), and `chmodat` changes the permissions relative to the
+/// verified parent. Owner-only directories such as 0300 or 0000 therefore
+/// remain repairable; opening the target with `O_RDONLY` would fail with
+/// EACCES before the repair runs.
 #[cfg(unix)]
-fn open_directory_nofollow(path: &Path) -> Result<std::fs::File, rustix::io::Errno> {
-    use rustix::fs::{Mode, OFlags};
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(path, flags, Mode::from_raw_mode(0))?;
-    Ok(std::fs::File::from(fd))
+fn set_directory_mode_0700_nofollow(
+    path: &Path,
+    expected: Option<DirIdentity>,
+    redact: bool,
+) -> Result<RepairOutcome, String> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let gone =
+        |error: Errno| error == Errno::LOOP || error == Errno::NOTDIR || error == Errno::NOENT;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Some(name) = path.file_name() else {
+        return Err(format!(
+            "cannot open {}: path has no file name",
+            doctor_path_text(path, redact)
+        ));
+    };
+    let parent_fd = match rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0),
+    ) {
+        Ok(fd) => fd,
+        Err(error) if gone(error) => return Ok(RepairOutcome::Skipped),
+        Err(error) => {
+            return Err(format!(
+                "cannot open {}: {error}",
+                doctor_path_text(path, redact)
+            ));
+        }
+    };
+    let stat = match rustix::fs::statat(&parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(error) if gone(error) => return Ok(RepairOutcome::Skipped),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect {}: {error}",
+                doctor_path_text(path, redact)
+            ));
+        }
+    };
+    if !FileType::from_raw_mode(stat.st_mode).is_dir() {
+        return Ok(RepairOutcome::Skipped);
+    }
+    if let Some(expected) = expected {
+        let actual = DirIdentity {
+            dev: stat.st_dev as u64,
+            ino: stat.st_ino as u64,
+        };
+        if actual != expected {
+            return Ok(RepairOutcome::Skipped);
+        }
+    }
+    match rustix::fs::chmodat(
+        &parent_fd,
+        name,
+        Mode::from_raw_mode(0o700),
+        AtFlags::empty(),
+    ) {
+        Ok(()) => Ok(RepairOutcome::Applied),
+        Err(error) if gone(error) => Ok(RepairOutcome::Skipped),
+        Err(error) => Err(format!(
+            "cannot set permissions on {}: {error}",
+            doctor_path_text(path, redact)
+        )),
+    }
 }
 
 /// Result of applying one planned repair.
@@ -603,7 +674,13 @@ impl DoctorRepair {
                 match builder.create(path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        return Ok(RepairOutcome::Skipped);
+                        if std::fs::symlink_metadata(path).is_ok() {
+                            return Ok(RepairOutcome::Skipped);
+                        }
+                        return Err(format!(
+                            "cannot create {}: {error}",
+                            doctor_path_text(path, redact)
+                        ));
                     }
                     Err(error) => {
                         return Err(format!(
@@ -614,66 +691,16 @@ impl DoctorRepair {
                 }
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    let file = match open_directory_nofollow(path) {
-                        Ok(file) => file,
-                        Err(error)
-                            if error == rustix::io::Errno::LOOP
-                                || error == rustix::io::Errno::NOTDIR
-                                || error == rustix::io::Errno::NOENT =>
-                        {
-                            return Ok(RepairOutcome::Skipped);
-                        }
-                        Err(error) => {
-                            return Err(format!(
-                                "cannot open {}: {error}",
-                                doctor_path_text(path, redact)
-                            ));
-                        }
-                    };
-                    file.set_permissions(std::fs::Permissions::from_mode(0o700))
-                        .map_err(|error| {
-                            format!(
-                                "cannot set permissions on {}: {error}",
-                                doctor_path_text(path, redact)
-                            )
-                        })?;
+                    set_directory_mode_0700_nofollow(path, None, redact)
                 }
-                Ok(RepairOutcome::Applied)
+                #[cfg(not(unix))]
+                {
+                    Ok(RepairOutcome::Applied)
+                }
             }
             #[cfg(unix)]
             Self::SetDirMode0700 { path, identity } => {
-                use std::os::unix::fs::PermissionsExt;
-                let file = match open_directory_nofollow(path) {
-                    Ok(file) => file,
-                    Err(error)
-                        if error == rustix::io::Errno::LOOP
-                            || error == rustix::io::Errno::NOTDIR
-                            || error == rustix::io::Errno::NOENT =>
-                    {
-                        return Ok(RepairOutcome::Skipped);
-                    }
-                    Err(error) => {
-                        return Err(format!(
-                            "cannot open {}: {error}",
-                            doctor_path_text(path, redact)
-                        ));
-                    }
-                };
-                let metadata = file.metadata().map_err(|error| {
-                    format!("cannot inspect {}: {error}", doctor_path_text(path, redact))
-                })?;
-                if DirIdentity::from_metadata(&metadata) != *identity {
-                    return Ok(RepairOutcome::Skipped);
-                }
-                file.set_permissions(std::fs::Permissions::from_mode(0o700))
-                    .map_err(|error| {
-                        format!(
-                            "cannot set permissions on {}: {error}",
-                            doctor_path_text(path, redact)
-                        )
-                    })?;
-                Ok(RepairOutcome::Applied)
+                set_directory_mode_0700_nofollow(path, Some(*identity), redact)
             }
             Self::RemoveStaleFile { path, state, .. } => {
                 if !state.still_stale_at(path) {
@@ -861,6 +888,25 @@ fn path_entry_matches(entry: &Path, expected: &Path) -> bool {
     }
 }
 
+fn missing_path_note(
+    bin: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+    redact: bool,
+    hint: impl FnOnce(&str) -> String,
+) -> Option<String> {
+    let path_env = path_env?;
+    if std::env::split_paths(path_env).any(|entry| path_entry_matches(&entry, bin)) {
+        return None;
+    }
+    let bin_text = doctor_path_text(bin, redact);
+    Some(format!(
+        "  ! {} is not on PATH; {}",
+        bin_text,
+        hint(&bin_text)
+    ))
+}
+
+#[cfg(unix)]
 fn doctor_path_note(
     home: Option<&Path>,
     path_env: Option<&std::ffi::OsStr>,
@@ -868,14 +914,35 @@ fn doctor_path_note(
 ) -> Option<String> {
     let home = home?;
     let bin = home.join(".local").join("bin");
-    let path_env = path_env?;
-    if std::env::split_paths(path_env).any(|entry| path_entry_matches(&entry, &bin)) {
-        return None;
-    }
-    Some(format!(
-        "  ! {} is not on PATH; add it in your shell profile, for example: export PATH=\"$HOME/.local/bin:$PATH\"",
-        doctor_path_text(&bin, redact)
-    ))
+    missing_path_note(&bin, path_env, redact, |_| {
+        "add it in your shell profile, for example: export PATH=\"$HOME/.local/bin:$PATH\""
+            .to_string()
+    })
+}
+
+#[cfg(windows)]
+fn doctor_path_note(
+    home: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+    redact: bool,
+) -> Option<String> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| home.join("AppData").join("Local")))?;
+    let bin = local_app_data.join("fcode").join("bin");
+    missing_path_note(&bin, path_env, redact, |bin_text| {
+        format!("add it in PowerShell, for example: $env:Path = \"{bin_text};$env:Path\"")
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn doctor_path_note(
+    _home: Option<&Path>,
+    _path_env: Option<&std::ffi::OsStr>,
+    _redact: bool,
+) -> Option<String> {
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2001,6 +2068,7 @@ mod tests {
         drop(live_listener);
     }
 
+    #[cfg(unix)]
     #[test]
     fn doctor_path_note_explains_missing_local_bin_and_skips_present_entry() {
         let home = Path::new("home").join("user");
@@ -2028,5 +2096,82 @@ mod tests {
             .is_none()
         );
         assert!(doctor_path_note(Some(&home), None, false).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn doctor_path_note_uses_windows_install_bin_and_powershell_hint() {
+        let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+        else {
+            return;
+        };
+        let home = Path::new("home").join("user");
+        let bin = local_app_data.join("fcode").join("bin");
+        let without_bin = std::env::join_paths([Path::new("C:\\Windows")]).expect("join path list");
+        let note = doctor_path_note(Some(&home), Some(&without_bin), false)
+            .expect("missing Windows install bin note");
+        assert!(
+            note.contains(&doctor_path_text(&bin, false)),
+            "note names the missing Windows folder: {note}"
+        );
+        assert!(note.contains("PowerShell"), "{note}");
+        assert!(!note.contains("export PATH="), "{note}");
+        let with_bin = std::env::join_paths([Path::new("C:\\Windows"), bin.as_path()])
+            .expect("join path list");
+        assert!(doctor_path_note(Some(&home), Some(&with_bin), false).is_none());
+    }
+
+    #[test]
+    fn doctor_missing_path_note_matches_entries_and_formats_the_hint() {
+        let bin = Path::new("opt").join("fcode").join("bin");
+        let without_bin =
+            std::env::join_paths([Path::new("usr"), Path::new("bin")]).expect("join path list");
+        let note = missing_path_note(&bin, Some(&without_bin), false, |bin_text| {
+            format!("use {bin_text}")
+        })
+        .expect("missing bin note");
+        assert!(note.contains(&doctor_path_text(&bin, false)), "{note}");
+        assert!(note.contains("use "), "{note}");
+        let with_bin =
+            std::env::join_paths([Path::new("usr"), bin.as_path()]).expect("join path list");
+        assert!(missing_path_note(&bin, Some(&with_bin), false, |_| "hint".into()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_fix_repairs_owner_unreadable_directory_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in [0o300, 0o000] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let root = temp.path();
+            let paths = doctor_test_paths(root, Vec::new());
+            doctor_test_private_dir(&paths.data);
+            doctor_test_private_dir(&paths.config);
+            std::fs::set_permissions(&paths.data, std::fs::Permissions::from_mode(mode))
+                .expect("set unreadable mode");
+
+            let plan = plan_doctor_fixes(&paths, &|_| false);
+            assert_eq!(plan.repairs.len(), 1, "mode {mode:o}: {:?}", plan.repairs);
+
+            let options = DoctorFixOptions {
+                redact: false,
+                yes: true,
+                json: true,
+                interactive: false,
+            };
+            let (result, stdout, _) = doctor_test_run_fix(&plan, options, "");
+            result.unwrap_or_else(|error| panic!("mode {mode:o} repair failed: {error}"));
+            let payload: Value = serde_json::from_str(&stdout).expect("json payload");
+            assert_eq!(payload["ok"], json!(true), "mode {mode:o}");
+            let repaired_mode = std::fs::metadata(&paths.data)
+                .expect("data metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(repaired_mode, 0o700, "mode {mode:o} was not repaired");
+        }
     }
 }
