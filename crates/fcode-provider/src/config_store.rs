@@ -272,7 +272,8 @@ pub struct GlobalSettings {
     /// Opt-in background GitHub Releases update check.
     #[serde(default = "default_true")]
     pub update_check_enabled: bool,
-    /// Update channel: `"stable"` (default) or opt-in `"rc"` for pre-releases.
+    /// Update channel: `"stable"` (default) or opt-in `"preview"` (legacy
+    /// `"rc"` is accepted) for pre-releases.
     #[serde(default = "default_update_channel")]
     pub update_channel: String,
     /// Download and SHA-256 verify a detected update in the background.

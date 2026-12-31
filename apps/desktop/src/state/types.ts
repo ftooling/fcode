@@ -383,7 +383,7 @@ export interface UiState {
   diagnosticsEnabled: boolean;
   maxAgentSteps: number;
   updateCheckEnabled: boolean;
-  updateChannel: "stable" | "rc";
+  updateChannel: "stable" | "preview" | "rc";
   updateAutoDownload: boolean;
   onboardingCompleted: boolean;
   updateStatus: UpdateStatus | null;
