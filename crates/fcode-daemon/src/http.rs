@@ -7,7 +7,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::{OpenApi, ToSchema};
 
+use crate::config_raw::ConfigRoots;
 use crate::state::DaemonState;
 
 /// Health response.
@@ -65,6 +66,11 @@ pub struct CreateSessionBody {
     #[serde(default)]
     #[schema(nullable)]
     pub system_prompt_append: Option<String>,
+    /// Optional override for repository `AGENTS.md`/`CLAUDE.md` instructions.
+    /// Omit (or set true) to load them; set false to disable for this session.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub workspace_instructions: Option<bool>,
     /// Optional vertical workbench pack id or plugin name to activate.
     #[serde(default)]
     #[schema(nullable)]
@@ -857,6 +863,7 @@ async fn list_sessions(State(state): State<Arc<DaemonState>>) -> ApiResult<Value
 #[utoipa::path(post, path = "/api/v1/sessions", request_body = CreateSessionBody, responses((status = 200, description = "Started")))]
 async fn create_session(
     State(state): State<Arc<DaemonState>>,
+    roots: Option<Extension<ConfigRoots>>,
     Json(body): Json<CreateSessionBody>,
 ) -> ApiResult<Value> {
     let runtime_mode = body
@@ -915,12 +922,17 @@ async fn create_session(
             }),
         ));
     }
+    let config_roots = roots.map_or_else(|| state.config_roots().clone(), |Extension(roots)| roots);
+    let workspace_instructions = body
+        .workspace_instructions
+        .or_else(|| crate::extensions::default_workspace_instructions(&config_roots.plugins_file));
     let session_options = SessionOptions {
         max_steps: body.max_steps.map(|value| value as usize),
         max_tokens: body.max_tokens,
         system_prompt_append: system_prompt_append.clone(),
         max_turn_cost_usd: body.max_turn_cost_usd,
         max_session_cost_usd: body.max_session_cost_usd,
+        workspace_instructions,
     };
     let headless_trust = body.trust_mcp.unwrap_or_else(|| {
         runtime_mode.is_some_and(crate::session_policy::RuntimeMode::is_non_interactive)
@@ -1235,10 +1247,21 @@ async fn snapshot_session(
     let id = parse_session(&id)?;
     let snapshot = state.engine.snapshot(id).map_err(|e| api_error(&e))?;
     let baseline = state.engine.session_baseline(id);
+    let instructions_enabled =
+        state.engine.session_options(id).workspace_instructions != Some(false);
+    let remote = state.session_uses_remote_workspace(id);
+    let working_dir = state.session_instruction_working_dir(id);
+    let instructions = crate::api_extra::instructions_payload(
+        &snapshot.summary.cwd,
+        working_dir.as_deref(),
+        instructions_enabled,
+        remote,
+    );
     Ok(Json(json!({
         "summary": snapshot.summary,
         "events": snapshot.events,
         "workspace_baseline": baseline,
+        "workspace_instructions": instructions,
     })))
 }
 

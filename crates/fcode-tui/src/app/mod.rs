@@ -10,6 +10,7 @@
 pub mod animation;
 pub mod clipboard;
 pub mod commands;
+pub mod extensions;
 pub mod input;
 pub mod mascot;
 pub mod mentions;

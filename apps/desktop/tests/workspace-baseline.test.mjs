@@ -220,7 +220,7 @@ test("loadSessionSummary maps workspace_baseline from snapshot into state", asyn
     "../lib/mentions": { parseMentionPaths: () => [] },
     "../lib/selection-queue": { selectionQueue: { runUser: async (_o, fn) => fn({ cancelled: () => false }), runStartup: async (_o, fn) => fn({ cancelled: () => false }), hasUserTask: () => false, noteUserChoice: () => {} } },
     "../lib/session-transcript": { buildTranscriptMarkdown: () => "" },
-    "./actions-vertical": { activateVertical: async () => {}, addSessionNote: async () => {}, applyVerticalAccent: () => {}, loadSessionNotes: async () => {}, loadSessionVertical: async () => {}, loadVerticalPanels: async () => {}, loadVerticals: async () => {} },
+    "./actions-vertical": { activateVertical: async () => {}, addSessionNote: async () => {}, applyVerticalAccent: () => {}, loadSessionNotes: async () => {}, loadSessionVertical: async () => {}, loadVerticalPanels: async () => {}, loadVerticalSettings: async () => {}, loadVerticalStatusPills: async () => {}, runVerticalGuidedAction: async () => false, saveVerticalSettings: async () => false, loadVerticals: async () => {} },
     "./store": {
       clearStreamingDeltas: () => {},
       dequeuePrompt: () => null,
@@ -331,7 +331,7 @@ test("loadSessionSummary refreshes diff inspector only when baseline changes", a
     "../lib/mentions": { parseMentionPaths: () => [] },
     "../lib/selection-queue": { selectionQueue: { runUser: async (_o, fn) => fn({ cancelled: () => false }), runStartup: async (_o, fn) => fn({ cancelled: () => false }), hasUserTask: () => false, noteUserChoice: () => {} } },
     "../lib/session-transcript": { buildTranscriptMarkdown: () => "" },
-    "./actions-vertical": { activateVertical: async () => {}, addSessionNote: async () => {}, applyVerticalAccent: () => {}, loadSessionNotes: async () => {}, loadSessionVertical: async () => {}, loadVerticalPanels: async () => {}, loadVerticals: async () => {} },
+    "./actions-vertical": { activateVertical: async () => {}, addSessionNote: async () => {}, applyVerticalAccent: () => {}, loadSessionNotes: async () => {}, loadSessionVertical: async () => {}, loadVerticalPanels: async () => {}, loadVerticalSettings: async () => {}, loadVerticalStatusPills: async () => {}, runVerticalGuidedAction: async () => false, saveVerticalSettings: async () => false, loadVerticals: async () => {} },
     "./store": {
       clearStreamingDeltas: () => {},
       dequeuePrompt: () => null,
