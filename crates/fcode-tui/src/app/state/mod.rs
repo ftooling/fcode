@@ -168,6 +168,13 @@ pub struct AppState {
     /// not render the same failure a second time; it is cleared when a note
     /// is consumed or a new prompt starts.
     pub last_prompt_error: Option<String>,
+    /// Exact footer text currently showing a live provider-retry wait. The
+    /// durable notice stays in the transcript even when it is historical;
+    /// only an active turn owns this live status.
+    pub live_retry_status: Option<String>,
+    /// Retry notice replayed while the session status was still unknown, kept
+    /// until the summary confirms an active turn or discards a finished one.
+    pub deferred_retry_status: Option<String>,
 }
 
 impl Default for AppState {
@@ -260,6 +267,8 @@ impl Default for AppState {
             streaming_turn: None,
             finalized_turns: std::collections::VecDeque::new(),
             last_prompt_error: None,
+            live_retry_status: None,
+            deferred_retry_status: None,
         }
     }
 }
