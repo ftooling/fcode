@@ -9,7 +9,6 @@
 
 [English](README.md) | [Türkçe](README.tr.md) | [فارسی](README.fa.md)
 
-
 <p align="center">
   <a href="https://github.com/ftooling/fcode/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ftooling/fcode?style=flat&label=release&color=e5484d" /></a>
   <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7dd3a8.svg" /></a>
