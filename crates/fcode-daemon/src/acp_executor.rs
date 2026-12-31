@@ -123,6 +123,7 @@ fn is_read_only_tool(tool: &str) -> bool {
     matches!(
         tool,
         "read_file"
+            | "skill"
             | "search"
             | "web_fetch"
             | "docs_lookup"

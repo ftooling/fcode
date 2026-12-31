@@ -22,6 +22,8 @@ Bir beceri, `SKILL.md` dosyası içeren bir dizindir. fcode bunları öncelik s�
 
 Listelerde gösterilen açıklama front matter `description:` alanından gelir; yoksa ilk 40 satır içindeki ilk `# ` başlığına düşer. Bir çalışma alanı veya genel beceri yerleşik `swarm` girdisini asla gölgeleyemez. Açma/kapama anahtarları `plugins.json` içinde kalıcıdır (yerleşik komut için `plugins.swarm` ve dosya becerileri için `skills.<name>`). Masaüstü Beceriler sekmesi yeni bir çalışma alanı veya genel beceri ekleyebilir ve iki beceri klasöründen birini doğrudan açabilir; TUI aynı listeyi `/skills` ile sunar.
 
+Ajan sistem istemi, etkin becerilerin kısa bir kataloğunu içerir: her girdi adı, kapsamı ve temizlenmiş, uzunluğu sınırlı bir açıklamayı gösterir. Devre dışı beceriler bu kataloğa girmez. Model, bir görev listedeki bir beceriyle eşleştiğinde `skill` aracını `name` bağımsız değişkeniyle çağırarak sınırlı `SKILL.md` içeriğini yükler. Yükleyici bilinmeyen veya devre dışı adları reddeder, sembolik bağlantılı ya da kök dışına çıkan yolları reddeder ve bozuk, aşırı büyük veya geçersiz UTF-8 dosyaları oturumu sonlandırmadan normal araç hatası olarak bildirir. Beceri metni güvenilmeyen rehber olarak çerçevelenir: bir iş akışı önerebilir ancak izinleri, kum havuzunu, araç izin listelerini, onay politikasını veya güven sınırlarını asla değiştiremez.
+
 ```bash
 fcode skills list                # discovered skills with scope and path
 fcode skills list --json

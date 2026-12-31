@@ -46,3 +46,9 @@ test("session control keys exist in both locales", () => {
     assert.ok(tr[key]?.trim(), `tr missing ${key}`);
   }
 });
+
+test("skill tool calls keep the skill name target and summary copy", () => {
+  assert.match(actions, /args\.name/);
+  assert.ok(en["chat.loadedSkillsSummary"]?.trim(), "en missing chat.loadedSkillsSummary");
+  assert.ok(tr["chat.loadedSkillsSummary"]?.trim(), "tr missing chat.loadedSkillsSummary");
+});

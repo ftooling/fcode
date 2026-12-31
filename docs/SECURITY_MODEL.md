@@ -7,7 +7,7 @@ Status: v1.1.0. Only boundaries implemented in the code are listed here.
 ## 1. Trust boundaries
 
 ```text
-untrusted: model output, provider responses, repository content, MCP tool schemas, plugin manifests, natural-language automation plans
+untrusted: model output, provider responses, repository content, workspace skill files, MCP tool schemas, plugin manifests, natural-language automation plans
 semi-trusted: local user, editor/ACP client, desktop webview
 trusted: daemon process, journal, built-in allowlist, policy root
 ```
@@ -431,6 +431,13 @@ requests, so a restart cannot silently execute a privileged call.
 - Plugin/skill installs reject symlinks in staged repositories, verify pins before
   atomic rename, ignore hidden staging directories during discovery, and execute
   plugin commands with a 30s timeout, process-group kill, and 1 MiB output cap.
+- Skill discovery and the `skill` tool only load real directories and regular
+  files confined to the canonical skills root; symlinked roots, skill dirs, or
+  `SKILL.md` files are rejected. Loads are capped at 32 KiB and require UTF-8
+  with closed front matter. Skill prompt entries carry only sanitized,
+  length-capped metadata for enabled skills. Loaded content is fenced as
+  untrusted guidance and cannot alter policy, permissions, sandboxing, or tool
+  allowlists.
 - MCP OAuth resource metadata is HTTPS, same-origin, and private/IMDS addresses
   are blocked by `fcode-mcp/src/ssrf.rs`.
 - In loopback mode the daemon HTTP API parses `Host` exactly (`127.0.0.1`,

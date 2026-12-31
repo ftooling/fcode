@@ -226,6 +226,7 @@ pub struct WorkspaceDispatcher {
     workspace_locks: Option<Arc<WorkspaceLockRegistry>>,
     active_repos: Option<Arc<ActiveRepoRegistry>>,
     lsp: Option<Arc<LspManager>>,
+    plugins_json: Option<PathBuf>,
     file_hashes: Arc<ReadFileHashes>,
 }
 
@@ -258,8 +259,17 @@ impl WorkspaceDispatcher {
             workspace_locks: None,
             active_repos: None,
             lsp: LspManager::from_env().map(Arc::new),
+            plugins_json: None,
             file_hashes: Arc::new(ReadFileHashes::new()),
         }
+    }
+
+    /// Use an explicit `plugins.json` path for skill enablement (tests and
+    /// embedded hosts).
+    #[must_use]
+    pub fn with_plugins_json(mut self, path: PathBuf) -> Self {
+        self.plugins_json = Some(path);
+        self
     }
 
     /// Attach the shared session-scoped file hash cache used by `/undo` and
@@ -1600,6 +1610,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
             && !matches!(
                 invocation.tool.as_str(),
                 "read_file"
+                    | "skill"
                     | "search"
                     | "web_fetch"
                     | "docs_lookup"
@@ -1628,6 +1639,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
             let read_tool = matches!(
                 invocation.tool.as_str(),
                 "read_file"
+                    | "skill"
                     | "search"
                     | "web_fetch"
                     | "docs_lookup"
@@ -1762,6 +1774,23 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     }
                     Err(error) => Err(error),
                 }
+            }
+            "skill" => {
+                let name = invocation
+                    .arguments
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        CoreError::InvalidRequest(
+                            "skill tool requires a string `name` argument".to_string(),
+                        )
+                    })?;
+                let plugins_json = self
+                    .plugins_json
+                    .clone()
+                    .unwrap_or_else(crate::extensions::plugins_json_path);
+                crate::extensions::load_skill(&effective_cwd, &plugins_json, name)
+                    .map_err(CoreError::InvalidRequest)
             }
             "search" => {
                 self.search(&policy, &invocation.arguments, &env_id, &effective_cwd)
@@ -3626,6 +3655,85 @@ message = "post reviewed"
                 "{tool}: unexpected error: {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn skill_tool_loads_enabled_skills_and_rejects_disabled_or_malformed_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        let plugins_json = dir.path().join("plugins.json");
+        let name = "workspace-dispatch-guide-test119";
+        let skill_dir = workspace.join(".fcode").join("skills").join(name);
+        std::fs::create_dir_all(&skill_dir).expect("mkdir");
+        let skill_file = skill_dir.join("SKILL.md");
+        let good = "---\ndescription: Dispatch checklist\n---\n# Dispatch\nRun the checks.\n";
+        std::fs::write(&skill_file, good).expect("write");
+
+        let dispatcher = WorkspaceDispatcher::new().with_plugins_json(plugins_json.clone());
+        let session = SessionId::new();
+        let invocation = |tool: &str, arguments: serde_json::Value| ToolInvocation {
+            session_id: session,
+            cwd: workspace.clone(),
+            bound_cwd: None,
+            turn_id: TurnId::new(),
+            call_id: fcode_protocol::ToolCallId::new(),
+            tool: tool.to_string(),
+            arguments,
+            approved_by_user: false,
+        };
+
+        let output = dispatcher
+            .dispatch(invocation("skill", serde_json::json!({"name": name})))
+            .await
+            .expect("enabled skill loads");
+        assert!(output.contains("Run the checks."), "{output}");
+        assert!(
+            output.contains("UNTRUSTED SKILL CONTENT"),
+            "workspace skill output must be fenced as untrusted guidance: {output}"
+        );
+
+        let error = dispatcher
+            .dispatch(invocation("skill", serde_json::json!({})))
+            .await
+            .expect_err("missing name must be rejected");
+        assert!(error.to_string().contains("`name`"), "{error}");
+
+        let error = dispatcher
+            .dispatch(invocation(
+                "skill",
+                serde_json::json!({"name": "workspace-missing-dispatch-test119"}),
+            ))
+            .await
+            .expect_err("unknown skill must be rejected");
+        assert!(error.to_string().contains("unknown skill"), "{error}");
+
+        std::fs::write(&skill_file, "---\ndescription: broken\n").expect("write broken");
+        let error = dispatcher
+            .dispatch(invocation("skill", serde_json::json!({"name": name})))
+            .await
+            .expect_err("malformed skill must be reported");
+        assert!(error.to_string().contains("malformed SKILL.md"), "{error}");
+
+        std::fs::write(&skill_file, good).expect("restore");
+        crate::extensions::set_skill_enabled(&workspace, &plugins_json, name, false)
+            .expect("disable");
+        let error = dispatcher
+            .dispatch(invocation("skill", serde_json::json!({"name": name})))
+            .await
+            .expect_err("disabled skill must be rejected");
+        assert!(error.to_string().contains("disabled"), "{error}");
+
+        crate::extensions::set_skill_enabled(&workspace, &plugins_json, name, true)
+            .expect("enable");
+        let registry = ReadOnlyRegistry::new();
+        registry.mark(session);
+        let read_only = WorkspaceDispatcher::new()
+            .with_plugins_json(plugins_json)
+            .with_read_only(registry);
+        read_only
+            .dispatch(invocation("skill", serde_json::json!({"name": name})))
+            .await
+            .expect("read-only sessions may load enabled skills");
     }
 }
 

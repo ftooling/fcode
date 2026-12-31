@@ -35,6 +35,15 @@ either skills folder; `/api/v1/skills` exposes the same operations. The TUI
 The description shown in listings comes from the front matter `description:`
 field, falling back to the first `# ` heading within the first 40 lines.
 
+The agent system prompt includes a concise catalog of enabled skills (name,
+scope, and a sanitized, length-capped description); disabled skills are left
+out. The `skill` tool takes a `name` argument and loads that skill's bounded
+`SKILL.md`, rejecting unknown or disabled names, symlinked or escaping paths,
+and malformed, oversized, or non-UTF-8 files as clear non-fatal tool errors.
+Loaded skill text is fenced as untrusted guidance only and never grants
+permissions or changes policy. The TUI and Desktop surface `skill` calls with
+dedicated grouping and target names.
+
 ```bash
 fcode skills list                # discovered skills with scope and path
 fcode skills list --json

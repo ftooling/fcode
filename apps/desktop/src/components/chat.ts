@@ -50,7 +50,7 @@ export const READ_INSPECTION_TOOLS = new Set([
 ]);
 
 /** Semantic tool buckets used by the smart transcript grouping. */
-export type ToolCategory = "explore" | "web" | "command" | "edit" | "other";
+export type ToolCategory = "explore" | "skill" | "web" | "command" | "edit" | "other";
 
 const TOOL_CATEGORIES: Record<string, Exclude<ToolCategory, "other">> = {
   read_file: "explore",
@@ -60,6 +60,7 @@ const TOOL_CATEGORIES: Record<string, Exclude<ToolCategory, "other">> = {
   git_status: "explore",
   git_diff: "explore",
   git_log: "explore",
+  skill: "skill",
   web_fetch: "web",
   docs_lookup: "web",
   run_command: "command",
@@ -71,6 +72,7 @@ const TOOL_CATEGORIES: Record<string, Exclude<ToolCategory, "other">> = {
 
 const TOOL_GROUP_ICONS: Record<ToolCategory, string> = {
   explore: "◎",
+  skill: "✦",
   web: "◈",
   command: "▸",
   edit: "✎",
@@ -99,6 +101,8 @@ export function toolGroupSummary(tools: ToolView[]): string {
       const searches = tools.filter((tool) => tool.tool === "search").length;
       return t("chat.exploredSummary", { files: tools.length - searches, searches });
     }
+    case "skill":
+      return t("chat.loadedSkillsSummary", { count: tools.length });
     case "web":
       return t("chat.fetchedSummary", { count: tools.length });
     case "command":

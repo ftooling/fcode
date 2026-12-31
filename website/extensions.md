@@ -36,6 +36,16 @@ command and `skills.<name>` for file skills). The desktop Skills tab can add a
 new workspace or global skill and open either skills folder directly; the TUI
 exposes the same list with `/skills`.
 
+The agent system prompt includes a concise catalog of enabled skills: each entry
+shows the name, scope, and a sanitized, length-capped description. Disabled
+skills are omitted. When a task matches a listed skill, the model calls the
+`skill` tool with its `name` to load the bounded `SKILL.md` content. The loader
+rejects unknown or disabled names, rejects symlinked or escaping paths, and
+reports malformed, oversized, or non-UTF-8 files as normal tool errors without
+ending the session. Skill text is fenced as untrusted guidance only: it can
+suggest a workflow, but it never changes permissions, sandboxing, tool
+allowlists, approval policy, or trust boundaries.
+
 ```bash
 fcode skills list                # discovered skills with scope and path
 fcode skills list --json

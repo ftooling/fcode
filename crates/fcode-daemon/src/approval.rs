@@ -173,6 +173,7 @@ fn is_read_only_tool(tool: &str) -> bool {
     matches!(
         tool,
         "read_file"
+            | "skill"
             | "search"
             | "web_fetch"
             | "docs_lookup"
@@ -198,6 +199,7 @@ fn summary_for(tool: &str, arguments: &Value) -> String {
         .as_str()
         .or_else(|| arguments["program"].as_str())
         .or_else(|| arguments["query"].as_str())
+        .or_else(|| arguments["name"].as_str())
         .unwrap_or("");
     if target.is_empty() {
         tool.to_string()
