@@ -2571,7 +2571,7 @@ async fn restarted_remote_session_without_binding_rejects_prompt_branch_handoff_
 
     let parent = state
         .engine
-        .start_session_remote(fcode_core::StartSessionRequest {
+        .start_session(fcode_core::StartSessionRequest {
             cwd: workspace.display().to_string(),
             model: "mock-provider/mock-model-fast".to_string(),
             title: Some("remote parent".to_string()),
@@ -2579,11 +2579,16 @@ async fn restarted_remote_session_without_binding_rejects_prompt_branch_handoff_
             options: fcode_core::SessionOptions::default(),
         })
         .await
-        .expect("start remote parent")
+        .expect("start session")
         .summary
         .id;
 
-    // Simulate an explicit remote binding that is lost on restart.
+    // Simulate a restored remote session that lost its explicit environment binding.
+    // Mark remote in the engine and bind/unbind to leave no explicit binding.
+    state
+        .engine
+        .set_remote_workspace(parent, true)
+        .expect("mark remote");
     state.environments.bind_session(parent, "ssh:B");
     state.environments.unbind_session(parent);
     state.environments.set_active("ssh:B");

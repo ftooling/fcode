@@ -156,10 +156,14 @@ impl DaemonState {
     /// Reject prompts for restored remote sessions that lost their explicit
     /// environment binding. Prompt admission must not silently fall back to the
     /// active default environment.
+    ///
+    /// Holds the environment bind lock so prompt admission cannot observe a
+    /// transient remote/no-binding state during bind/persist/rollback.
     pub fn ensure_prompt_environment_ready(
         &self,
         session_id: fcode_protocol::SessionId,
     ) -> Result<(), fcode_core::CoreError> {
+        let _bind_guard = self.environments.lock_bind_sync();
         if self.session_is_local_only(session_id) {
             return Ok(());
         }

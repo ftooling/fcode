@@ -481,7 +481,7 @@ pub struct EnvironmentRegistry {
     local_only_all: AtomicBool,
     /// Serializes session binding + remote-marker updates so concurrent binds
     /// cannot interleave and leave routing state diverged from persistence.
-    bind_lock: tokio::sync::Mutex<()>,
+    bind_lock: Mutex<()>,
 }
 
 impl Default for EnvironmentRegistry {
@@ -499,7 +499,7 @@ impl EnvironmentRegistry {
             sessions: Mutex::new(BTreeMap::new()),
             local_only: Mutex::new(BTreeSet::new()),
             local_only_all: AtomicBool::new(false),
-            bind_lock: tokio::sync::Mutex::new(()),
+            bind_lock: Mutex::new(()),
         }
     }
 
@@ -585,8 +585,10 @@ impl EnvironmentRegistry {
     }
 
     /// Lock guarding session bind + remote marker updates.
-    pub async fn lock_bind(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.bind_lock.lock().await
+    pub fn lock_bind_sync(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.bind_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Environment in effect for one session: `local` for a local-only
@@ -1130,32 +1132,36 @@ async fn bind_session_environment(
         ));
     }
     let environment = lookup_environment(&body.environment_id).await?;
-    let _bind_guard = state.environments.lock_bind().await;
-    let previous_binding = state.environments.explicit_for_session(session);
-    let was_local_only = state.environments.is_local_only(session);
-    if local_only {
-        state.environments.restrict_local(session);
-    }
-    state.environments.bind_session(session, &environment.id);
-    let effective_env = state.environments.for_session(session);
-    let is_remote = effective_env != DEFAULT_ENVIRONMENT_ID;
-    if let Err(error) = state.engine.set_remote_workspace(session, is_remote) {
-        // Restore routing state so the in-memory binding and persisted marker
-        // cannot diverge when the marker update fails.
-        if was_local_only {
+    let result = {
+        let _bind_guard = state.environments.lock_bind_sync();
+        let previous_binding = state.environments.explicit_for_session(session);
+        let was_local_only = state.environments.is_local_only(session);
+        if local_only {
             state.environments.restrict_local(session);
-        } else if let Some(previous) = previous_binding {
-            state.environments.bind_session(session, &previous);
-        } else {
-            state.environments.unbind_session(session);
         }
-        return Err(core_error_response(error));
-    }
-    Ok(Json(json!({
-        "session_id": id,
-        "environment_id": effective_env,
-        "remote_workspace": is_remote,
-    })))
+        state.environments.bind_session(session, &environment.id);
+        let effective_env = state.environments.for_session(session);
+        let is_remote = effective_env != DEFAULT_ENVIRONMENT_ID;
+        if let Err(error) = state.engine.set_remote_workspace(session, is_remote) {
+            // Restore routing state so the in-memory binding and persisted marker
+            // cannot diverge when the marker update fails.
+            if was_local_only {
+                state.environments.restrict_local(session);
+            } else if let Some(previous) = previous_binding {
+                state.environments.bind_session(session, &previous);
+            } else {
+                state.environments.unbind_session(session);
+            }
+            Err(core_error_response(error))
+        } else {
+            Ok(json!({
+                "session_id": id,
+                "environment_id": effective_env,
+                "remote_workspace": is_remote,
+            }))
+        }
+    };
+    result.map(Json)
 }
 
 /// Select the active sub-repository cwd for one session.

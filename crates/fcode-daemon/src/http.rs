@@ -1272,35 +1272,42 @@ async fn branch_session(
     Json(body): Json<BranchBody>,
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
-    let parent_local_only = state.session_is_local_only(id);
-    let parent_env_id = if parent_local_only {
-        crate::environments::DEFAULT_ENVIRONMENT_ID.to_string()
-    } else {
-        state.environments.for_session(id)
+    let (parent_env_id, is_remote, parent_local_only) = {
+        let _bind_guard = state.environments.lock_bind_sync();
+        let parent_local_only = state.session_is_local_only(id);
+        let parent_env_id = if parent_local_only {
+            crate::environments::DEFAULT_ENVIRONMENT_ID.to_string()
+        } else {
+            state.environments.for_session(id)
+        };
+        if !parent_local_only
+            && state.engine.session_is_remote(id)
+            && state.environments.explicit_for_session(id).is_none()
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ApiError {
+                    code: "environment_rebind_required".into(),
+                    message: "parent session has a remote workspace marker but no environment binding after restart; rebind the session environment before branching".into(),
+                    retryable: false,
+                    details: None,
+                }),
+            ));
+        }
+        let is_remote = parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
+        (parent_env_id, is_remote, parent_local_only)
     };
-    if !parent_local_only
-        && state.engine.session_is_remote(id)
-        && state.environments.explicit_for_session(id).is_none()
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ApiError {
-                code: "environment_rebind_required".into(),
-                message: "parent session has a remote workspace marker but no environment binding after restart; rebind the session environment before branching".into(),
-                retryable: false,
-                details: None,
-            }),
-        ));
-    }
-    let is_remote = parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
     let summary = state
         .engine
         .branch_session(id, body.title, is_remote)
         .map_err(|e| api_error(&e))?;
-    if parent_local_only {
-        state.environments.restrict_local(summary.id);
-    } else {
-        state.environments.bind_session(summary.id, &parent_env_id);
+    {
+        let _bind_guard = state.environments.lock_bind_sync();
+        if parent_local_only {
+            state.environments.restrict_local(summary.id);
+        } else {
+            state.environments.bind_session(summary.id, &parent_env_id);
+        }
     }
     Ok(Json(json!({ "session": summary })))
 }
@@ -1403,27 +1410,31 @@ async fn handoff_session(
         Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{summary}"),
         _ => summary.clone(),
     };
-    let parent_local_only = state.session_is_local_only(parent_id);
-    let parent_env_id = if parent_local_only {
-        crate::environments::DEFAULT_ENVIRONMENT_ID.to_string()
-    } else {
-        state.environments.for_session(parent_id)
+    let (parent_env_id, is_remote, parent_local_only) = {
+        let _bind_guard = state.environments.lock_bind_sync();
+        let parent_local_only = state.session_is_local_only(parent_id);
+        let parent_env_id = if parent_local_only {
+            crate::environments::DEFAULT_ENVIRONMENT_ID.to_string()
+        } else {
+            state.environments.for_session(parent_id)
+        };
+        if !parent_local_only
+            && state.engine.session_is_remote(parent_id)
+            && state.environments.explicit_for_session(parent_id).is_none()
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ApiError {
+                    code: "environment_rebind_required".into(),
+                    message: "parent session has a remote workspace marker but no environment binding after restart; rebind the session environment before handoff".into(),
+                    retryable: false,
+                    details: None,
+                }),
+            ));
+        }
+        let is_remote = parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
+        (parent_env_id, is_remote, parent_local_only)
     };
-    if !parent_local_only
-        && state.engine.session_is_remote(parent_id)
-        && state.environments.explicit_for_session(parent_id).is_none()
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ApiError {
-                code: "environment_rebind_required".into(),
-                message: "parent session has a remote workspace marker but no environment binding after restart; rebind the session environment before handoff".into(),
-                retryable: false,
-                details: None,
-            }),
-        ));
-    }
-    let is_remote = parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
     let request = StartSessionRequest {
         cwd: snapshot.summary.cwd.clone(),
         model,
@@ -1445,10 +1456,13 @@ async fn handoff_session(
     state.permissions.set(child_id, mode);
     let policy = state.policies.get(parent_id);
     state.policies.set(child_id, policy);
-    if parent_local_only {
-        state.environments.restrict_local(child_id);
-    } else {
-        state.environments.bind_session(child_id, &parent_env_id);
+    {
+        let _bind_guard = state.environments.lock_bind_sync();
+        if parent_local_only {
+            state.environments.restrict_local(child_id);
+        } else {
+            state.environments.bind_session(child_id, &parent_env_id);
+        }
     }
     Ok(Json(json!({
         "parent_session_id": parent_id,
