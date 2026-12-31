@@ -795,8 +795,7 @@ async fn get_pack_settings(
 ) -> ApiResult {
     let pack = pack_for_target(&state, &target)?;
     let settings_path = plugin_settings_path_for(&root);
-    let document =
-        read_settings_document(&settings_path).map_err(|error| ApiError::internal(error))?;
+    let document = read_settings_document(&settings_path).map_err(ApiError::internal)?;
     let persisted = persisted_settings_map(&document, &pack.plugin);
     let (settings, values) = enriched_settings(&pack.settings, &persisted);
     Ok(Json(json!({
@@ -821,8 +820,7 @@ fn save_pack_settings(
     let settings_path = plugin_settings_path_for(root);
     let mut final_values = Map::new();
     if merge {
-        let document =
-            read_settings_document(&settings_path).map_err(|error| ApiError::internal(error))?;
+        let document = read_settings_document(&settings_path).map_err(ApiError::internal)?;
         let persisted = persisted_settings_map(&document, &pack.plugin);
         for definition in &pack.settings {
             if let Some(value) = persisted.get(&definition.key)
@@ -844,8 +842,7 @@ fn save_pack_settings(
     for (key, value) in submitted {
         final_values.insert(key, value);
     }
-    write_pack_settings(&settings_path, &pack.plugin, &final_values)
-        .map_err(|error| ApiError::internal(error))?;
+    write_pack_settings(&settings_path, &pack.plugin, &final_values).map_err(ApiError::internal)?;
     let (settings, values) = enriched_settings(&pack.settings, &final_values);
     Ok(Json(json!({
         "ok": true,
