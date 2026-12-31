@@ -314,7 +314,10 @@ fn select_backend(options: &BehavioralOptions) -> Result<Box<dyn Backend>, Strin
 }
 
 fn resolve_api_key(explicit: Option<String>) -> Option<String> {
-    resolve_api_key_with(explicit, std::env::var("FCODE_EVAL_BEHAVIORAL_API_KEY").ok())
+    resolve_api_key_with(
+        explicit,
+        std::env::var("FCODE_EVAL_BEHAVIORAL_API_KEY").ok(),
+    )
 }
 
 fn resolve_api_key_with(explicit: Option<String>, env_key: Option<String>) -> Option<String> {
