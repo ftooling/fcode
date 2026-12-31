@@ -9,6 +9,7 @@ mod notes;
 mod ops;
 mod packs;
 mod providers;
+mod remote;
 mod session;
 mod statusline;
 mod usage;
@@ -49,6 +50,7 @@ USAGE:
     fcode models                 Show the strict model allowlist
     fcode providers [COMMAND]    list, search, connect, local, keys, test, add, delete, reload, sync
     fcode sessions               List sessions
+    fcode remote <COMMAND>       pair, devices, revoke paired remote devices
     fcode notes <COMMAND>        list, add, delete, export per-session notes
     fcode memory <COMMAND>       remember, search, list, inspect, prune
     fcode automations <COMMAND>  list, plan, add, run, toggle, enable, disable, remove
@@ -309,6 +311,28 @@ COMMANDS:
     inspect <ID>                     Show one memory with its metadata
     prune [--layer <NAME>] --yes     Delete a whole memory layer
                                      (default layer: working; --yes is required)
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "remote",
+        "\
+fcode remote: pair, list, and revoke remote devices
+
+USAGE:
+    fcode remote <COMMAND>           Without a command: list devices
+
+COMMANDS:
+    pair [--scope read|prompt|approval] [--ttl <SECONDS>]
+         [--endpoint <ADDR>] [--label <NAME>] [--json]
+                                     Create a one-time pairing link and a
+                                     separate 8-digit code (TTL 30..900s,
+                                     default 300s)
+    devices [--json]                 List paired devices with scope and state
+                                     (alias: list, ls)
+    revoke <DEVICE_ID> [--json]      Revoke a device immediately
 
 OPTIONS:
     -h, --help                       Show this help
@@ -687,6 +711,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "packs",
     "plugins",
     "providers",
+    "remote",
     "run",
     "schedule",
     "serve",
@@ -806,6 +831,10 @@ fn help_reply(topic: Option<&str>) -> HelpReply {
 /// The unknown-command error, shared by the dispatch fallback and
 /// `fcode help <unknown topic>`; the caller prefixes it with `fcode: `.
 fn unknown_command_error(name: &str) -> String {
+    if name == "extensions" {
+        return "unknown command `extensions`; use `fcode plugins list` instead (run `fcode plugins --help`)"
+            .to_string();
+    }
     match closest_command(name) {
         Some(suggestion) => {
             format!("unknown command `{name}`; did you mean `{suggestion}`? try --help")
@@ -892,6 +921,7 @@ pub fn main_entry() -> std::process::ExitCode {
         "models" => exit(run_async(providers::cmd_models(args))),
         "providers" => exit(run_async(providers::cmd_providers(args))),
         "sessions" => exit(run_async(session::cmd_sessions(args))),
+        "remote" => exit(remote::cmd_remote(args)),
         "notes" => exit(run_async(notes::cmd_notes(args))),
         "memory" => exit(run_async(session::cmd_memory(args))),
         "automations" | "schedule" => exit(run_async(automations::cmd_automations(args))),
@@ -937,13 +967,21 @@ pub fn main_entry() -> std::process::ExitCode {
             print!("{HELP}");
             std::process::ExitCode::SUCCESS
         }
-        other if Path::new(other).is_dir() => {
+        other if directory_launch_target(other, Path::new(".")).is_some() => {
             let mut tui_args = vec!["--cwd".to_string(), other.to_string()];
             tui_args.extend(args);
             exit(run_tui(tui_args))
         }
         other => exit(Err(unknown_command_error(other))),
     }
+}
+
+/// Whether an unmatched top-level word should launch the TUI in that
+/// directory. The removed `extensions` command is rejected before the
+/// directory check so a stray `extensions/` directory cannot mask its
+/// migration guidance, while other existing directories keep working.
+fn directory_launch_target<'a>(command: &'a str, cwd: &Path) -> Option<&'a str> {
+    (command != "extensions" && cwd.join(command).is_dir()).then_some(command)
 }
 
 fn exit(result: Result<(), String>) -> std::process::ExitCode {
@@ -1837,6 +1875,39 @@ mod tests {
             }
             other => panic!("fcode help zzz-nothing must be rejected, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn extensions_command_error_points_at_plugins() {
+        assert_eq!(
+            unknown_command_error("extensions"),
+            "unknown command `extensions`; use `fcode plugins list` instead (run `fcode plugins --help`)"
+        );
+        match help_reply(Some("extensions")) {
+            HelpReply::Unknown(error) => assert!(
+                error.contains("fcode plugins"),
+                "fcode help extensions must point at plugins: {error}"
+            ),
+            other => panic!("fcode help extensions must be rejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extensions_guidance_wins_over_a_matching_directory_while_other_directories_launch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("extensions")).expect("extensions dir");
+        std::fs::create_dir(dir.path().join("project")).expect("project dir");
+        assert_eq!(
+            directory_launch_target("extensions", dir.path()),
+            None,
+            "a stray extensions directory must not mask the removal guidance"
+        );
+        assert_eq!(
+            directory_launch_target("project", dir.path()),
+            Some("project"),
+            "an actual workspace directory must still launch"
+        );
+        assert_eq!(directory_launch_target("missing", dir.path()), None);
     }
 
     #[test]
