@@ -395,7 +395,7 @@ pub trait ModelBackend: Send + Sync + 'static {
     /// Perform one inference step while forwarding deltas and retry events.
     ///
     /// Backends that do not report retry progress keep the default behavior
-    /// and ignore the retry sink.
+    /// and report the single attempt through the retry sink.
     ///
     /// # Errors
     ///
@@ -406,14 +406,16 @@ pub trait ModelBackend: Send + Sync + 'static {
         delta: Option<DeltaSink>,
         retry: Option<RetrySink>,
     ) -> Result<ModelStep, CoreError> {
-        let _ = retry;
+        if let Some(sink) = &retry {
+            sink(RetryEvent::AttemptStarted { attempt: 1 });
+        }
         self.step_streaming(request, delta).await
     }
 
     /// Complete one prompt while forwarding deltas and retry events.
     ///
     /// Backends that do not report retry progress keep the default behavior
-    /// and ignore the retry sink.
+    /// and report the single attempt through the retry sink.
     ///
     /// # Errors
     ///
@@ -424,7 +426,9 @@ pub trait ModelBackend: Send + Sync + 'static {
         delta: Option<DeltaSink>,
         retry: Option<RetrySink>,
     ) -> Result<ModelReply, CoreError> {
-        let _ = retry;
+        if let Some(sink) = &retry {
+            sink(RetryEvent::AttemptStarted { attempt: 1 });
+        }
         self.complete_streaming(request, delta).await
     }
 

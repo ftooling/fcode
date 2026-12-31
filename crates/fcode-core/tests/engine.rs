@@ -113,12 +113,14 @@ impl ModelBackend for RetryingBackend {
         retry: Option<fcode_core::RetrySink>,
     ) -> Result<ModelStep, CoreError> {
         if let Some(sink) = retry {
+            sink(fcode_core::RetryEvent::AttemptStarted { attempt: 1 });
             sink(fcode_core::RetryEvent::Wait(fcode_core::RetryNotice {
                 attempt: 2,
                 max_attempts: 3,
                 delay_ms: 250,
                 reason: "rate limited (HTTP 429)".to_string(),
             }));
+            sink(fcode_core::RetryEvent::AttemptStarted { attempt: 2 });
         }
         Ok(ModelStep {
             text: "recovered".to_string(),
@@ -809,6 +811,7 @@ impl ModelBackend for RetryWaitBackend {
         retry: Option<fcode_core::RetrySink>,
     ) -> Result<ModelStep, CoreError> {
         if let Some(sink) = retry {
+            sink(fcode_core::RetryEvent::AttemptStarted { attempt: 1 });
             sink(fcode_core::RetryEvent::Wait(fcode_core::RetryNotice {
                 attempt: 2,
                 max_attempts: 3,
@@ -1986,6 +1989,83 @@ async fn step_budget_pauses_cleanly_with_wrap_up_and_resumes() {
         .expect("resumed turn");
     assert_eq!(resumed.stop, TurnStop::Paused);
     assert_eq!(*backend.step_calls.lock().expect("step calls"), 8);
+}
+
+struct GovernorRejectedWrapUpBackend {
+    step_calls: Mutex<usize>,
+}
+
+#[async_trait]
+impl ModelBackend for GovernorRejectedWrapUpBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Err(CoreError::Backend(
+            "governor-rejected wrap-up must be driven by the engine".into(),
+        ))
+    }
+
+    async fn step(&self, _request: ModelRequest) -> Result<fcode_core::ModelStep, CoreError> {
+        let mut calls = self.step_calls.lock().expect("step calls");
+        *calls += 1;
+        Ok(fcode_core::ModelStep {
+            text: format!("working step {calls}"),
+            reasoning: None,
+            usage: None,
+            calls: vec![fcode_core::ModelToolCall {
+                provider_call_id: format!("call_{calls}"),
+                tool: "read_file".to_string(),
+                arguments: serde_json::json!({"path": "README.md"}),
+                thought_signature: None,
+            }],
+            attempts: 1,
+        })
+    }
+
+    async fn complete_streaming_with_retry(
+        &self,
+        _request: ModelRequest,
+        _delta: Option<DeltaSink>,
+        _retry: Option<fcode_core::RetrySink>,
+    ) -> Result<ModelReply, CoreError> {
+        // A governor rejection happens before admission, so no attempt starts
+        // and no AttemptStarted event is reported.
+        Err(CoreError::Backend(
+            "provider `mock-provider` is rate limited".to_string(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn wrap_up_governor_rejection_on_first_attempt_does_not_overcount() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(GovernorRejectedWrapUpBackend {
+        step_calls: Mutex::new(0),
+    });
+    let dispatcher = Arc::new(EchoDispatcher {
+        calls: Mutex::new(Vec::new()),
+    });
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("wrap-governor.sqlite3"),
+        backend.clone(),
+        Some(dispatcher),
+    )
+    .expect("engine");
+    engine.set_max_agent_steps(4);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+
+    let outcome = engine
+        .submit_prompt(started.summary.id, "keep reading".into())
+        .await
+        .expect("paused outcome");
+    assert_eq!(outcome.stop, TurnStop::Paused);
+    assert_eq!(outcome.step_count, 4);
+    assert_eq!(*backend.step_calls.lock().expect("step calls"), 4);
+    assert_eq!(
+        outcome.attempts, 4,
+        "a wrap-up attempt rejected before admission must not be counted"
+    );
 }
 
 #[tokio::test]

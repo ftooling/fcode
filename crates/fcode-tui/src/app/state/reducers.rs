@@ -482,10 +482,12 @@ impl AppState {
                         self.deferred_retry_status = None;
                         self.status = text.clone();
                         self.live_retry_status = Some(text.clone());
-                    } else {
+                    } else if !self.streaming_provisional {
                         // The selected session's summary may still be on its
                         // way; keep the newest replayed notice so an active
                         // summary can promote it, while an idle summary drops it.
+                        // A retry from another turn must not be deferred while a
+                        // live stream is already open.
                         self.deferred_retry_status = Some(text.clone());
                     }
                     self.push_retry_note(text);
@@ -1621,6 +1623,40 @@ mod tests {
             "stale idle summary must keep the live retry footer"
         );
         assert!(state.status.starts_with("retrying in 1.3s"));
+    }
+
+    #[test]
+    fn stale_retry_for_an_old_turn_is_not_deferred_while_another_turn_streams() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t2"), "t2 live", None);
+        assert!(state.streaming_provisional);
+        let initial_status = state.status.clone();
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 1300,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        assert_eq!(state.deferred_retry_status, None);
+        assert_eq!(state.live_retry_status, None);
+        assert_eq!(state.status, initial_status);
+        state.apply_summary(&serde_json::json!({ "status": "active" }));
+        assert_eq!(state.deferred_retry_status, None);
+        assert_eq!(state.live_retry_status, None);
+        assert_eq!(
+            state.status, initial_status,
+            "a stale retry from t1 must not surface while t2 is streaming"
+        );
     }
 
     #[test]
