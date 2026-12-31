@@ -1,0 +1,888 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! One-time SPAKE2 pairing challenges, links, and host confirmation.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use ring::hkdf::{self, HKDF_SHA256};
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use spake2::{Ed25519Group, Identity, Password, Spake2};
+
+use crate::error::RemoteError;
+use crate::keys::hex_encode;
+use crate::registry::{DeviceEnrollment, DeviceRegistry, RemoteDeviceRecord};
+use crate::scopes::RemoteScope;
+
+/// Default pairing lifetime in seconds.
+pub const DEFAULT_PAIRING_TTL: Duration = Duration::from_secs(300);
+/// Shortest accepted pairing lifetime.
+pub const MIN_PAIRING_TTL: Duration = Duration::from_secs(30);
+/// Longest accepted pairing lifetime.
+pub const MAX_PAIRING_TTL: Duration = Duration::from_secs(900);
+/// Default attempt budget before a pairing record is locked out.
+pub const DEFAULT_MAX_PAIRING_ATTEMPTS: u32 = 5;
+
+const BACKOFF_BASE_MS: u64 = 1_000;
+const BACKOFF_MAX_MS: u64 = 30_000;
+const CONFIRM_DOMAIN: &[u8] = b"fcode-remote-confirm-v1";
+const PAIRING_HKDF_SALT: &[u8] = b"fcode-remote-pairing-v1";
+
+/// One-time pairing offer shown on the host. The link carries only endpoint
+/// and pairing id; the 8-digit code is displayed separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingOffer {
+    pub pairing_id: String,
+    pub endpoint: String,
+    pub link: String,
+    pub code: String,
+    pub scope: RemoteScope,
+    pub label: String,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+impl PairingOffer {
+    /// Copyable contact link without the pairing code or any secret.
+    #[must_use]
+    pub fn link(&self) -> &str {
+        &self.link
+    }
+}
+
+/// Build a one-time pairing link containing only the endpoint and pairing id.
+pub fn pairing_link(endpoint: &str, pairing_id: &str) -> Result<String, RemoteError> {
+    let endpoint = normalize_endpoint(endpoint)?;
+    let pairing_id = validate_pairing_id(pairing_id)?;
+    Ok(format!("fcode://{endpoint}?pairing={pairing_id}"))
+}
+
+fn normalize_endpoint(raw: &str) -> Result<String, RemoteError> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let normalized = stripped.trim_end_matches('/');
+    if normalized.is_empty()
+        || normalized.chars().any(|ch| {
+            ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '?' | '#' | '@' | '\\')
+        })
+    {
+        return Err(RemoteError::InvalidEndpoint);
+    }
+    Ok(normalized.to_string())
+}
+
+fn validate_pairing_id(raw: &str) -> Result<String, RemoteError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(RemoteError::InvalidPairingId);
+    }
+    if !trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return Err(RemoteError::InvalidPairingId);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], RemoteError> {
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; N];
+    rng.fill(&mut bytes)
+        .map_err(|_| RemoteError::Crypto("system random unavailable".to_string()))?;
+    Ok(bytes)
+}
+
+fn random_pairing_id() -> Result<String, RemoteError> {
+    let bytes: [u8; 16] = random_bytes()?;
+    Ok(hex_encode(&bytes))
+}
+
+fn random_pairing_code() -> Result<String, RemoteError> {
+    const RANGE: u32 = 100_000_000;
+    let zone = (u32::MAX / RANGE) * RANGE;
+    loop {
+        let raw = u32::from_le_bytes(random_bytes::<4>()?);
+        if raw < zone {
+            return Ok(format!("{:08}", raw % RANGE));
+        }
+    }
+}
+
+/// State of a pending pairing record.
+enum PairingStatus {
+    AwaitingRemote,
+    HostStarted {
+        spake: Spake2<Ed25519Group>,
+        host_message: Vec<u8>,
+    },
+    Verified,
+}
+
+/// One pending pairing record owned by the host daemon.
+pub struct PairingChallenge {
+    pairing_id: String,
+    code: String,
+    scope: RemoteScope,
+    label: String,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+    attempts: u32,
+    max_attempts: u32,
+    backoff_until_ms: u64,
+    locked_out: bool,
+    status: PairingStatus,
+}
+
+impl PairingChallenge {
+    #[must_use]
+    pub fn pairing_id(&self) -> &str {
+        &self.pairing_id
+    }
+
+    #[must_use]
+    pub fn scope(&self) -> RemoteScope {
+        self.scope
+    }
+
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    #[must_use]
+    pub fn created_at_ms(&self) -> u64 {
+        self.created_at_ms
+    }
+
+    #[must_use]
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+
+    #[must_use]
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    #[must_use]
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    #[must_use]
+    pub fn is_locked_out(&self) -> bool {
+        self.locked_out
+    }
+
+    fn check_usable(&self, now_ms: u64) -> Result<(), RemoteError> {
+        if now_ms >= self.expires_at_ms {
+            return Err(RemoteError::PairingExpired);
+        }
+        if self.locked_out {
+            return Err(RemoteError::PairingLockedOut);
+        }
+        if now_ms < self.backoff_until_ms {
+            return Err(RemoteError::PairingThrottled {
+                retry_after_ms: self.backoff_until_ms - now_ms,
+            });
+        }
+        Ok(())
+    }
+
+    fn register_failure(&mut self, now_ms: u64) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.status = PairingStatus::AwaitingRemote;
+        if self.attempts >= self.max_attempts {
+            self.locked_out = true;
+            self.code.clear();
+            self.backoff_until_ms = u64::MAX;
+            return;
+        }
+        let shift = (self.attempts.saturating_sub(1)).min(5);
+        let delay = BACKOFF_BASE_MS
+            .saturating_mul(1u64 << shift)
+            .min(BACKOFF_MAX_MS);
+        self.backoff_until_ms = now_ms.saturating_add(delay);
+    }
+}
+
+/// Result of a verified remote SPAKE2 exchange before host confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteVerification {
+    pub pairing_id: String,
+    pub sas: String,
+    pub pairing_key: Vec<u8>,
+    pub confirm_tag: Vec<u8>,
+}
+
+/// Result of a verified host SPAKE2 exchange awaiting host confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostVerification {
+    pub pairing_id: String,
+    pub sas: String,
+    pub pairing_key: Vec<u8>,
+    pub scope: RemoteScope,
+    pub label: String,
+}
+
+/// Remote-side SPAKE2 exchange state.
+pub struct RemoteExchange {
+    pairing_id: String,
+    outbound_message: Vec<u8>,
+    spake: Spake2<Ed25519Group>,
+}
+
+impl RemoteExchange {
+    /// First SPAKE2 message to send to the host.
+    #[must_use]
+    pub fn outbound_message(&self) -> &[u8] {
+        &self.outbound_message
+    }
+
+    /// Finish the exchange with the host message, deriving the pairing key,
+    /// 6-digit SAS, and host confirmation tag.
+    pub fn finish(self, host_message: &[u8]) -> Result<RemoteVerification, RemoteError> {
+        let spake_key = self
+            .spake
+            .finish(host_message)
+            .map_err(|error| RemoteError::Spake2(error.to_string()))?;
+        let (pairing_key, sas) = derive_pairing_material(
+            &self.pairing_id,
+            &spake_key,
+            &self.outbound_message,
+            host_message,
+        )?;
+        let confirm_tag = confirmation_tag(
+            &pairing_key,
+            &self.pairing_id,
+            &self.outbound_message,
+            host_message,
+        );
+        Ok(RemoteVerification {
+            pairing_id: self.pairing_id,
+            sas,
+            pairing_key,
+            confirm_tag,
+        })
+    }
+}
+
+fn identities(pairing_id: &str) -> (Identity, Identity) {
+    let id_a = format!("fcode-remote/device/{pairing_id}");
+    let id_b = format!("fcode-remote/host/{pairing_id}");
+    (
+        Identity::new(id_a.as_bytes()),
+        Identity::new(id_b.as_bytes()),
+    )
+}
+
+/// Start the remote side of a SPAKE2 pairing exchange for `pairing_id` using
+/// the 8-digit code displayed by the host.
+pub fn start_remote(
+    pairing_id: &str,
+    code: &str,
+) -> Result<(RemoteExchange, Vec<u8>), RemoteError> {
+    let pairing_id = validate_pairing_id(pairing_id)?;
+    if code.len() != 8 || !code.chars().all(|ch| ch.is_ascii_digit()) {
+        return Err(RemoteError::InvalidPairingCode);
+    }
+    let (id_a, id_b) = identities(&pairing_id);
+    let (spake, outbound_message) =
+        Spake2::<Ed25519Group>::start_a(&Password::new(code.as_bytes()), &id_a, &id_b);
+    let exchange = RemoteExchange {
+        pairing_id,
+        outbound_message: outbound_message.clone(),
+        spake,
+    };
+    Ok((exchange, outbound_message))
+}
+
+/// In-memory store of pending one-time pairing records.
+pub struct PairingStore {
+    records: BTreeMap<String, PairingChallenge>,
+    max_attempts: u32,
+}
+
+impl Default for PairingStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PairingStore {
+    /// New empty store with the default 5-attempt budget.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            records: BTreeMap::new(),
+            max_attempts: DEFAULT_MAX_PAIRING_ATTEMPTS,
+        }
+    }
+
+    /// Create a pending pairing record and return the host-facing offer.
+    pub fn create_pairing(
+        &mut self,
+        endpoint: &str,
+        scope: RemoteScope,
+        label: Option<&str>,
+        ttl: Duration,
+        now_ms: u64,
+    ) -> Result<PairingOffer, RemoteError> {
+        if ttl < MIN_PAIRING_TTL || ttl > MAX_PAIRING_TTL {
+            return Err(RemoteError::InvalidTtl);
+        }
+        let endpoint = normalize_endpoint(endpoint)?;
+        let label = crate::registry::normalize_label(label.unwrap_or(""))?;
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let expires_at_ms = now_ms.saturating_add(ttl_ms);
+
+        for _ in 0..4 {
+            let pairing_id = random_pairing_id()?;
+            if self.records.contains_key(&pairing_id) {
+                continue;
+            }
+            let code = random_pairing_code()?;
+            let link = pairing_link(&endpoint, &pairing_id)?;
+            let challenge = PairingChallenge {
+                pairing_id: pairing_id.clone(),
+                code: code.clone(),
+                scope,
+                label: label.clone(),
+                created_at_ms: now_ms,
+                expires_at_ms,
+                attempts: 0,
+                max_attempts: self.max_attempts,
+                backoff_until_ms: 0,
+                locked_out: false,
+                status: PairingStatus::AwaitingRemote,
+            };
+            self.records.insert(pairing_id.clone(), challenge);
+            return Ok(PairingOffer {
+                pairing_id,
+                endpoint,
+                link,
+                code,
+                scope,
+                label,
+                created_at_ms: now_ms,
+                expires_at_ms,
+            });
+        }
+        Err(RemoteError::Crypto(
+            "could not allocate a unique pairing id".to_string(),
+        ))
+    }
+
+    /// Number of pending records, including locked-out records.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Whether a pairing record with this id is still present.
+    #[must_use]
+    pub fn contains(&self, pairing_id: &str) -> bool {
+        self.records.contains_key(pairing_id)
+    }
+
+    /// Inspect a pending record without consuming it.
+    #[must_use]
+    pub fn challenge(&self, pairing_id: &str) -> Option<&PairingChallenge> {
+        self.records.get(pairing_id)
+    }
+
+    fn prepare(&mut self, pairing_id: &str, now_ms: u64) -> Result<(), RemoteError> {
+        let expired = match self.records.get(pairing_id) {
+            None => return Err(RemoteError::PairingNotFound),
+            Some(record) => {
+                if now_ms >= record.expires_at_ms {
+                    true
+                } else {
+                    record.check_usable(now_ms)?;
+                    false
+                }
+            }
+        };
+        if expired {
+            self.records.remove(pairing_id);
+            return Err(RemoteError::PairingExpired);
+        }
+        Ok(())
+    }
+
+    /// Start the host side of the SPAKE2 exchange for a pending pairing.
+    pub fn start_host(&mut self, pairing_id: &str, now_ms: u64) -> Result<Vec<u8>, RemoteError> {
+        self.prepare(pairing_id, now_ms)?;
+        let record = self
+            .records
+            .get_mut(pairing_id)
+            .ok_or(RemoteError::PairingNotFound)?;
+        if !matches!(record.status, PairingStatus::AwaitingRemote) {
+            return Err(RemoteError::PairingInvalidState);
+        }
+        let (id_a, id_b) = identities(pairing_id);
+        let (spake, outbound) =
+            Spake2::<Ed25519Group>::start_b(&Password::new(record.code.as_bytes()), &id_a, &id_b);
+        record.status = PairingStatus::HostStarted {
+            spake,
+            host_message: outbound.clone(),
+        };
+        Ok(outbound)
+    }
+
+    /// Verify the remote SPAKE2 message and confirmation tag. A wrong code or
+    /// malformed confirmation consumes an attempt and applies exponential
+    /// backoff; reaching the attempt budget locks the record out.
+    pub fn finish_host(
+        &mut self,
+        pairing_id: &str,
+        remote_message: &[u8],
+        remote_confirm_tag: &[u8],
+        now_ms: u64,
+    ) -> Result<HostVerification, RemoteError> {
+        self.prepare(pairing_id, now_ms)?;
+        let record = self
+            .records
+            .get_mut(pairing_id)
+            .ok_or(RemoteError::PairingNotFound)?;
+        let status = std::mem::replace(&mut record.status, PairingStatus::AwaitingRemote);
+        let (spake, host_message) = match status {
+            PairingStatus::HostStarted {
+                spake,
+                host_message,
+            } => (spake, host_message),
+            other => {
+                record.status = other;
+                return Err(RemoteError::PairingInvalidState);
+            }
+        };
+        let spake_key = match spake.finish(remote_message) {
+            Ok(key) => key,
+            Err(error) => {
+                record.register_failure(now_ms);
+                return Err(RemoteError::Spake2(error.to_string()));
+            }
+        };
+        let (pairing_key, sas) =
+            derive_pairing_material(pairing_id, &spake_key, remote_message, &host_message)?;
+        let transcript = confirmation_transcript(pairing_id, remote_message, &host_message);
+        let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &pairing_key);
+        if hmac::verify(&hmac_key, &transcript, remote_confirm_tag).is_err() {
+            record.register_failure(now_ms);
+            return Err(RemoteError::PairingConfirmationFailed);
+        }
+        record.status = PairingStatus::Verified;
+        Ok(HostVerification {
+            pairing_id: record.pairing_id.clone(),
+            sas,
+            pairing_key,
+            scope: record.scope,
+            label: record.label.clone(),
+        })
+    }
+
+    /// Host confirmation gate. The device public key is persisted only after
+    /// the host explicitly confirms the pairing. A confirmed or rejected
+    /// record is consumed so the one-time code cannot be replayed.
+    pub fn confirm_pairing(
+        &mut self,
+        pairing_id: &str,
+        host_confirmed: bool,
+        enrollment: DeviceEnrollment,
+        registry: &mut DeviceRegistry,
+        now_ms: u64,
+    ) -> Result<RemoteDeviceRecord, RemoteError> {
+        self.prepare(pairing_id, now_ms)?;
+        let record = self
+            .records
+            .get(pairing_id)
+            .ok_or(RemoteError::PairingNotFound)?;
+        if !matches!(record.status, PairingStatus::Verified) {
+            return Err(RemoteError::PairingNotVerified);
+        }
+        if !host_confirmed {
+            self.records.remove(pairing_id);
+            return Err(RemoteError::PairingRejected);
+        }
+        let scope = record.scope;
+        let record_label = record.label.clone();
+        let label = if enrollment.label.trim().is_empty() {
+            record_label
+        } else {
+            enrollment.label.trim().to_string()
+        };
+        let device_id = enrollment.device_id;
+        let public_key_hex = enrollment.public_key_hex;
+        let registered =
+            registry.register_device(&device_id, &label, &public_key_hex, scope, now_ms)?;
+        self.records.remove(pairing_id);
+        Ok(registered)
+    }
+}
+
+fn derive_pairing_material(
+    pairing_id: &str,
+    spake_key: &[u8],
+    remote_message: &[u8],
+    host_message: &[u8],
+) -> Result<(Vec<u8>, String), RemoteError> {
+    let salt = hkdf::Salt::new(HKDF_SHA256, PAIRING_HKDF_SALT);
+    let prk = salt.extract(spake_key);
+
+    let key_info: [&[u8]; 4] = [b"key", pairing_id.as_bytes(), remote_message, host_message];
+    let mut key_bytes = [0u8; 32];
+    prk.expand(&key_info, HKDF_SHA256)
+        .map_err(|error| RemoteError::Crypto(error.to_string()))?
+        .fill(&mut key_bytes)
+        .map_err(|error| RemoteError::Crypto(error.to_string()))?;
+
+    let sas_info: [&[u8]; 4] = [b"sas", pairing_id.as_bytes(), remote_message, host_message];
+    let mut sas_bytes = [0u8; 32];
+    prk.expand(&sas_info, HKDF_SHA256)
+        .map_err(|error| RemoteError::Crypto(error.to_string()))?
+        .fill(&mut sas_bytes)
+        .map_err(|error| RemoteError::Crypto(error.to_string()))?;
+
+    let sas_value =
+        u32::from_be_bytes([sas_bytes[0], sas_bytes[1], sas_bytes[2], sas_bytes[3]]) % 1_000_000;
+    Ok((key_bytes.to_vec(), format!("{sas_value:06}")))
+}
+
+fn confirmation_transcript(
+    pairing_id: &str,
+    remote_message: &[u8],
+    host_message: &[u8],
+) -> Vec<u8> {
+    let mut transcript = Vec::with_capacity(CONFIRM_DOMAIN.len() + 1 + pairing_id.len() + 64 + 2);
+    transcript.extend_from_slice(CONFIRM_DOMAIN);
+    transcript.push(0);
+    transcript.extend_from_slice(pairing_id.as_bytes());
+    transcript.push(0);
+    transcript.extend_from_slice(remote_message);
+    transcript.extend_from_slice(host_message);
+    transcript
+}
+
+fn confirmation_tag(
+    pairing_key: &[u8],
+    pairing_id: &str,
+    remote_message: &[u8],
+    host_message: &[u8],
+) -> Vec<u8> {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, pairing_key);
+    let transcript = confirmation_transcript(pairing_id, remote_message, host_message);
+    hmac::sign(&key, &transcript).as_ref().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::generate_device_keypair;
+
+    fn complete_successful_exchange(
+        store: &mut PairingStore,
+        offer: &PairingOffer,
+        now_ms: u64,
+    ) -> (HostVerification, RemoteVerification) {
+        let (remote, remote_message) =
+            start_remote(&offer.pairing_id, &offer.code).expect("start remote");
+        let host_message = store
+            .start_host(&offer.pairing_id, now_ms)
+            .expect("start host");
+        let remote_done = remote.finish(&host_message).expect("remote finish");
+        let host_done = store
+            .finish_host(
+                &offer.pairing_id,
+                &remote_message,
+                &remote_done.confirm_tag,
+                now_ms,
+            )
+            .expect("host finish");
+        (host_done, remote_done)
+    }
+
+    #[test]
+    fn spake2_pairing_roundtrip_matches_six_digit_sas_and_key() {
+        let mut store = PairingStore::new();
+        let offer = store
+            .create_pairing(
+                "daemon.example.ts.net:8899",
+                RemoteScope::Prompt,
+                Some("laptop"),
+                DEFAULT_PAIRING_TTL,
+                1_000,
+            )
+            .expect("offer");
+        assert_eq!(offer.pairing_id.len(), 32);
+        assert!(offer.pairing_id.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_eq!(offer.code.len(), 8);
+        assert!(offer.code.chars().all(|ch| ch.is_ascii_digit()));
+        assert_eq!(offer.expires_at_ms, 1_000 + 300_000);
+
+        let (host_done, remote_done) = complete_successful_exchange(&mut store, &offer, 2_000);
+        assert_eq!(host_done.sas, remote_done.sas);
+        assert_eq!(host_done.sas.len(), 6);
+        assert!(host_done.sas.chars().all(|ch| ch.is_ascii_digit()));
+        assert_eq!(host_done.pairing_key, remote_done.pairing_key);
+        assert_eq!(host_done.pairing_id, offer.pairing_id);
+        assert_eq!(host_done.scope, RemoteScope::Prompt);
+        assert_eq!(host_done.label, "laptop");
+    }
+
+    #[test]
+    fn pairing_link_contains_only_endpoint_and_id() {
+        let mut store = PairingStore::new();
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Read,
+                Some("phone"),
+                DEFAULT_PAIRING_TTL,
+                100,
+            )
+            .expect("offer");
+        assert!(offer.link.starts_with("fcode://127.0.0.1:8899?pairing="));
+        assert!(offer.link.contains(&offer.pairing_id));
+        assert!(!offer.link.contains(&offer.code));
+        assert!(!offer.link.contains("token"));
+        assert_eq!(
+            offer.link,
+            pairing_link("http://127.0.0.1:8899/", &offer.pairing_id).expect("link")
+        );
+        assert!(matches!(
+            pairing_link("bad endpoint with spaces", &offer.pairing_id),
+            Err(RemoteError::InvalidEndpoint)
+        ));
+        assert!(matches!(
+            pairing_link("127.0.0.1:8899", "bad/id"),
+            Err(RemoteError::InvalidPairingId)
+        ));
+    }
+
+    #[test]
+    fn pairing_ttl_is_bounded() {
+        let mut store = PairingStore::new();
+        assert!(matches!(
+            store.create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Read,
+                None,
+                Duration::from_secs(1),
+                0
+            ),
+            Err(RemoteError::InvalidTtl)
+        ));
+        assert!(matches!(
+            store.create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Read,
+                None,
+                Duration::from_secs(901),
+                0
+            ),
+            Err(RemoteError::InvalidTtl)
+        ));
+        assert!(
+            store
+                .create_pairing(
+                    "127.0.0.1:8899",
+                    RemoteScope::Read,
+                    None,
+                    Duration::from_secs(60),
+                    0
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn expired_pairing_fails_and_is_removed() {
+        let mut store = PairingStore::new();
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Read,
+                None,
+                Duration::from_secs(60),
+                1_000,
+            )
+            .expect("offer");
+        assert!(matches!(
+            store.start_host(&offer.pairing_id, 61_000),
+            Err(RemoteError::PairingExpired)
+        ));
+        assert!(!store.contains(&offer.pairing_id));
+        assert!(matches!(
+            store.start_host(&offer.pairing_id, 61_001),
+            Err(RemoteError::PairingNotFound)
+        ));
+    }
+
+    #[test]
+    fn wrong_code_fails_with_backoff_and_locks_out() {
+        let mut store = PairingStore::new();
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Read,
+                None,
+                DEFAULT_PAIRING_TTL,
+                0,
+            )
+            .expect("offer");
+        let wrong_code = if offer.code == "00000000" {
+            "00000001"
+        } else {
+            "00000000"
+        };
+        let mut now_ms = 10_000;
+        for attempt in 1..=DEFAULT_MAX_PAIRING_ATTEMPTS {
+            let (remote, remote_message) =
+                start_remote(&offer.pairing_id, wrong_code).expect("start remote");
+            let host_message = store
+                .start_host(&offer.pairing_id, now_ms)
+                .expect("start host");
+            let remote_done = remote.finish(&host_message).expect("remote finish");
+            assert_ne!(remote_done.confirm_tag.len(), 0);
+            let failure = store
+                .finish_host(
+                    &offer.pairing_id,
+                    &remote_message,
+                    &remote_done.confirm_tag,
+                    now_ms,
+                )
+                .expect_err("wrong code must fail");
+            assert!(matches!(failure, RemoteError::PairingConfirmationFailed));
+            let challenge = store.challenge(&offer.pairing_id).expect("challenge");
+            assert_eq!(challenge.attempts(), attempt);
+            if attempt < DEFAULT_MAX_PAIRING_ATTEMPTS {
+                assert!(!challenge.is_locked_out());
+                assert!(matches!(
+                    store.start_host(&offer.pairing_id, now_ms + 1),
+                    Err(RemoteError::PairingThrottled { .. })
+                ));
+                now_ms += BACKOFF_MAX_MS;
+            } else {
+                assert!(challenge.is_locked_out());
+            }
+        }
+        assert!(matches!(
+            store.start_host(&offer.pairing_id, now_ms + BACKOFF_MAX_MS),
+            Err(RemoteError::PairingLockedOut)
+        ));
+        assert!(matches!(
+            store.start_host(&offer.pairing_id, now_ms + BACKOFF_MAX_MS),
+            Err(RemoteError::PairingLockedOut)
+        ));
+    }
+
+    #[test]
+    fn host_confirmation_gate_is_required_and_single_use() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut registry =
+            DeviceRegistry::load(dir.path().join("remote-devices.json")).expect("registry");
+        let mut store = PairingStore::new();
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Approval,
+                Some("tablet"),
+                DEFAULT_PAIRING_TTL,
+                100,
+            )
+            .expect("offer");
+        let (host_done, _remote_done) = complete_successful_exchange(&mut store, &offer, 200);
+        assert_eq!(host_done.sas.len(), 6);
+
+        let keypair = generate_device_keypair().expect("keypair");
+        let enrollment = DeviceEnrollment::new("device-1", "tablet", keypair.public_key_hex());
+        let rejected = store
+            .confirm_pairing(
+                &offer.pairing_id,
+                false,
+                enrollment.clone(),
+                &mut registry,
+                300,
+            )
+            .expect_err("host rejection must fail");
+        assert!(matches!(rejected, RemoteError::PairingRejected));
+        assert!(registry.is_empty());
+        assert!(!store.contains(&offer.pairing_id));
+
+        let mut second_store = PairingStore::new();
+        let second = second_store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Approval,
+                Some("tablet"),
+                DEFAULT_PAIRING_TTL,
+                400,
+            )
+            .expect("offer");
+        let (_, _) = complete_successful_exchange(&mut second_store, &second, 500);
+        let record = second_store
+            .confirm_pairing(&second.pairing_id, true, enrollment, &mut registry, 600)
+            .expect("host confirmed");
+        assert_eq!(record.device_id, "device-1");
+        assert_eq!(record.scope, RemoteScope::Approval);
+        assert_eq!(record.label, "tablet");
+        assert_eq!(registry.len(), 1);
+        assert!(!second_store.contains(&second.pairing_id));
+        assert!(matches!(
+            second_store.start_host(&second.pairing_id, 700),
+            Err(RemoteError::PairingNotFound)
+        ));
+    }
+
+    #[test]
+    fn confirm_before_finish_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut registry =
+            DeviceRegistry::load(dir.path().join("remote-devices.json")).expect("registry");
+        let mut store = PairingStore::new();
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Read,
+                None,
+                DEFAULT_PAIRING_TTL,
+                100,
+            )
+            .expect("offer");
+        let keypair = generate_device_keypair().expect("keypair");
+        let enrollment = DeviceEnrollment::new("device-1", "phone", keypair.public_key_hex());
+        let error = store
+            .confirm_pairing(&offer.pairing_id, true, enrollment, &mut registry, 150)
+            .expect_err("must verify spake2 first");
+        assert!(matches!(error, RemoteError::PairingNotVerified));
+        assert!(registry.is_empty());
+        assert!(store.contains(&offer.pairing_id));
+    }
+
+    #[test]
+    fn generated_codes_are_eight_digits_and_unique_ids() {
+        let mut ids = std::collections::BTreeSet::new();
+        let mut store = PairingStore::new();
+        for index in 0..32u64 {
+            let offer = store
+                .create_pairing(
+                    "127.0.0.1:8899",
+                    RemoteScope::Read,
+                    None,
+                    DEFAULT_PAIRING_TTL,
+                    index,
+                )
+                .expect("offer");
+            assert_eq!(offer.code.len(), 8);
+            assert!(offer.code.chars().all(|ch| ch.is_ascii_digit()));
+            assert!(ids.insert(offer.pairing_id));
+        }
+    }
+}

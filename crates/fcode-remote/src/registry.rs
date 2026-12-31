@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Persistent per-device registry storing public keys, scopes, and revocation.
+
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::RemoteError;
+use crate::keys::{normalize_public_key_hex, verify_reconnect_challenge};
+use crate::scopes::{RemoteScope, action_required_scope};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Path of the daemon device registry under the shared config directory.
+#[must_use]
+pub fn default_registry_path() -> PathBuf {
+    fcode_protocol::paths::config_dir().join("remote-devices.json")
+}
+
+/// One paired remote device. Private keys are never stored here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDeviceRecord {
+    pub device_id: String,
+    pub label: String,
+    pub public_key_hex: String,
+    pub scope: RemoteScope,
+    pub created_at_ms: u64,
+    pub last_seen_at_ms: u64,
+    pub revoked: bool,
+}
+
+impl RemoteDeviceRecord {
+    /// Whether this device is active and may still authenticate.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        !self.revoked
+    }
+
+    /// Whether this device's scope permits the named remote action.
+    #[must_use]
+    pub fn permits_action(&self, action: &str) -> bool {
+        self.is_active() && self.scope.permits_action(action) == Some(true)
+    }
+}
+
+/// Enrollment data supplied by a remote device after the SPAKE2 exchange.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceEnrollment {
+    pub device_id: String,
+    pub label: String,
+    pub public_key_hex: String,
+}
+
+impl DeviceEnrollment {
+    /// Construct enrollment data from device metadata.
+    #[must_use]
+    pub fn new(
+        device_id: impl Into<String>,
+        label: impl Into<String>,
+        public_key_hex: impl Into<String>,
+    ) -> Self {
+        Self {
+            device_id: device_id.into(),
+            label: label.into(),
+            public_key_hex: public_key_hex.into(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RegistryDocument {
+    devices: BTreeMap<String, RemoteDeviceRecord>,
+}
+
+/// Device registry persisted atomically as `remote-devices.json` with mode
+/// `0600` on Unix.
+#[derive(Debug, Clone)]
+pub struct DeviceRegistry {
+    path: PathBuf,
+    devices: BTreeMap<String, RemoteDeviceRecord>,
+}
+
+impl DeviceRegistry {
+    /// Load the registry at `path`, returning an empty registry when the file
+    /// does not exist yet.
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self, RemoteError> {
+        let path = path.into();
+        if !path.exists() {
+            return Ok(Self {
+                path,
+                devices: BTreeMap::new(),
+            });
+        }
+        let text = std::fs::read_to_string(&path)?;
+        if text.trim().is_empty() {
+            return Ok(Self {
+                path,
+                devices: BTreeMap::new(),
+            });
+        }
+        let document: RegistryDocument = serde_json::from_str(&text)?;
+        Ok(Self {
+            path,
+            devices: document.devices,
+        })
+    }
+
+    /// Load the registry from the shared config directory.
+    pub fn load_default() -> Result<Self, RemoteError> {
+        Self::load(default_registry_path())
+    }
+
+    /// Registry file path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Number of stored device records, including revoked records.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.devices.len()
+    }
+
+    /// Whether the registry has no device records.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.devices.is_empty()
+    }
+
+    /// All device records ordered by device id.
+    #[must_use]
+    pub fn devices(&self) -> Vec<RemoteDeviceRecord> {
+        self.devices.values().cloned().collect()
+    }
+
+    /// Look up one device record by id.
+    #[must_use]
+    pub fn get(&self, device_id: &str) -> Option<&RemoteDeviceRecord> {
+        self.devices.get(device_id)
+    }
+
+    /// Persist the registry atomically. On Unix the temporary file is created
+    /// with mode `0600` before rename so the public keys never have broad
+    /// permissions.
+    pub fn save(&self) -> Result<(), RemoteError> {
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("remote-devices.json");
+        let document = RegistryDocument {
+            devices: self.devices.clone(),
+        };
+        let mut bytes = serde_json::to_vec_pretty(&document)?;
+        bytes.push(b'\n');
+
+        let temp_path = parent.join(format!(
+            ".{file_name}.tmp-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write_result = (|| -> Result<(), RemoteError> {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temp_path, &self.path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        write_result
+    }
+
+    fn persist_or_rollback(
+        &mut self,
+        previous: BTreeMap<String, RemoteDeviceRecord>,
+    ) -> Result<(), RemoteError> {
+        if let Err(error) = self.save() {
+            self.devices = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Register a newly paired device. Existing device ids and existing public
+    /// keys are rejected so key rotation always requires a fresh pairing with a
+    /// new device identity instead of a silent key replacement.
+    pub fn register_device(
+        &mut self,
+        device_id: &str,
+        label: &str,
+        public_key_hex: &str,
+        scope: RemoteScope,
+        now_ms: u64,
+    ) -> Result<RemoteDeviceRecord, RemoteError> {
+        let device_id = validate_device_id(device_id)?;
+        let public_key_hex = normalize_public_key_hex(public_key_hex)?;
+        let label = normalize_label(label)?;
+        if self.devices.contains_key(&device_id) {
+            return Err(RemoteError::DeviceAlreadyRegistered(device_id));
+        }
+        if let Some(existing) = self
+            .devices
+            .values()
+            .find(|record| record.public_key_hex == public_key_hex)
+        {
+            return Err(RemoteError::PublicKeyAlreadyRegistered(
+                existing.device_id.clone(),
+            ));
+        }
+        let record = RemoteDeviceRecord {
+            device_id: device_id.clone(),
+            label,
+            public_key_hex,
+            scope,
+            created_at_ms: now_ms,
+            last_seen_at_ms: 0,
+            revoked: false,
+        };
+        let previous = self.devices.clone();
+        self.devices.insert(device_id, record.clone());
+        self.persist_or_rollback(previous)?;
+        Ok(record)
+    }
+
+    /// Revoke a device immediately. Revocation is persisted and blocks every
+    /// later reconnect challenge, scope check, and handshake for that id.
+    pub fn revoke_device(&mut self, device_id: &str) -> Result<RemoteDeviceRecord, RemoteError> {
+        let was_revoked = self
+            .devices
+            .get(device_id)
+            .ok_or_else(|| RemoteError::DeviceNotFound(device_id.to_string()))?
+            .revoked;
+        if let Some(record) = self.devices.get_mut(device_id) {
+            record.revoked = true;
+        }
+        let updated = self
+            .devices
+            .get(device_id)
+            .ok_or_else(|| RemoteError::DeviceNotFound(device_id.to_string()))?
+            .clone();
+        if let Err(error) = self.save() {
+            if let Some(restored) = self.devices.get_mut(device_id) {
+                restored.revoked = was_revoked;
+            }
+            return Err(error);
+        }
+        Ok(updated)
+    }
+
+    /// Verify an Ed25519 reconnect challenge for `device_id` and update
+    /// `last_seen_at_ms`. Revoked devices fail before the signature check.
+    pub fn verify_reconnect(
+        &mut self,
+        device_id: &str,
+        challenge: &[u8],
+        signature: &[u8],
+        now_ms: u64,
+    ) -> Result<RemoteDeviceRecord, RemoteError> {
+        let record = self
+            .devices
+            .get(device_id)
+            .ok_or_else(|| RemoteError::DeviceNotFound(device_id.to_string()))?;
+        if record.revoked {
+            return Err(RemoteError::DeviceRevoked(device_id.to_string()));
+        }
+        verify_reconnect_challenge(&record.public_key_hex, challenge, signature)?;
+        let previous_last_seen = record.last_seen_at_ms;
+        if let Some(record) = self.devices.get_mut(device_id) {
+            record.last_seen_at_ms = now_ms;
+        }
+        if let Err(error) = self.save() {
+            if let Some(restored) = self.devices.get_mut(device_id) {
+                restored.last_seen_at_ms = previous_last_seen;
+            }
+            return Err(error);
+        }
+        self.devices
+            .get(device_id)
+            .cloned()
+            .ok_or_else(|| RemoteError::DeviceNotFound(device_id.to_string()))
+    }
+
+    /// Authorize a named remote action for an active device.
+    pub fn authorize_action(
+        &self,
+        device_id: &str,
+        action: &str,
+    ) -> Result<RemoteScope, RemoteError> {
+        let required = action_required_scope(action)
+            .ok_or_else(|| RemoteError::UnknownAction(action.to_string()))?;
+        self.authorize_scope(device_id, required)?;
+        Ok(required)
+    }
+
+    /// Authorize a required scope for an active device.
+    pub fn authorize_scope(
+        &self,
+        device_id: &str,
+        required: RemoteScope,
+    ) -> Result<RemoteScope, RemoteError> {
+        let record = self
+            .devices
+            .get(device_id)
+            .ok_or_else(|| RemoteError::DeviceNotFound(device_id.to_string()))?;
+        if record.revoked {
+            return Err(RemoteError::DeviceRevoked(device_id.to_string()));
+        }
+        if !record.scope.permits(required) {
+            return Err(RemoteError::ScopeDenied {
+                required,
+                granted: record.scope,
+            });
+        }
+        Ok(required)
+    }
+}
+
+fn validate_device_id(raw: &str) -> Result<String, RemoteError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(RemoteError::InvalidDeviceId);
+    }
+    if !trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(RemoteError::InvalidDeviceId);
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn normalize_label(raw: &str) -> Result<String, RemoteError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("remote device".to_string());
+    }
+    if trimmed.chars().count() > 64 || trimmed.chars().any(char::is_control) {
+        return Err(RemoteError::InvalidLabel);
+    }
+    Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::{
+        generate_device_keypair, sign_reconnect_challenge, verify_reconnect_challenge,
+    };
+
+    #[test]
+    fn registry_persists_atomically_and_reloads_records() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-devices.json");
+        let keypair = generate_device_keypair().expect("keypair");
+        let mut registry = DeviceRegistry::load(&path).expect("load");
+        assert!(registry.is_empty());
+        let record = registry
+            .register_device(
+                "dev-1",
+                "laptop",
+                &keypair.public_key_hex(),
+                RemoteScope::Prompt,
+                1_000,
+            )
+            .expect("register");
+        assert_eq!(record.device_id, "dev-1");
+        assert!(!record.revoked);
+        assert_eq!(record.created_at_ms, 1_000);
+        assert_eq!(record.last_seen_at_ms, 0);
+        assert!(path.exists());
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("dev-1"));
+        assert!(text.contains("public_key_hex"));
+        assert!(!text.contains("private"));
+        assert!(!text.contains("pkcs8"));
+
+        let mut reloaded = DeviceRegistry::load(&path).expect("reload");
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(
+            reloaded.get("dev-1").expect("record").scope,
+            RemoteScope::Prompt
+        );
+
+        let revoked = reloaded.revoke_device("dev-1").expect("revoke");
+        assert!(revoked.revoked);
+        let after = DeviceRegistry::load(&path).expect("reload revoked");
+        assert!(after.get("dev-1").expect("record").revoked);
+        assert!(matches!(
+            after.authorize_scope("dev-1", RemoteScope::Read),
+            Err(RemoteError::DeviceRevoked(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_file_uses_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-devices.json");
+        let keypair = generate_device_keypair().expect("keypair");
+        let mut registry = DeviceRegistry::load(&path).expect("load");
+        registry
+            .register_device(
+                "dev-1",
+                "laptop",
+                &keypair.public_key_hex(),
+                RemoteScope::Read,
+                1,
+            )
+            .expect("register");
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn reconnect_challenge_verifies_then_fails_after_revocation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-devices.json");
+        let keypair = generate_device_keypair().expect("keypair");
+        let mut registry = DeviceRegistry::load(&path).expect("load");
+        registry
+            .register_device(
+                "dev-1",
+                "phone",
+                &keypair.public_key_hex(),
+                RemoteScope::Read,
+                1_000,
+            )
+            .expect("register");
+        let challenge = b"host reconnect challenge";
+        let signature = sign_reconnect_challenge(&keypair, challenge);
+
+        let verified = registry
+            .verify_reconnect("dev-1", challenge, &signature, 2_000)
+            .expect("valid reconnect");
+        assert_eq!(verified.last_seen_at_ms, 2_000);
+        verify_reconnect_challenge(&keypair.public_key_hex(), challenge, &signature)
+            .expect("direct verify");
+
+        registry.revoke_device("dev-1").expect("revoke");
+        assert!(matches!(
+            registry.verify_reconnect("dev-1", challenge, &signature, 3_000),
+            Err(RemoteError::DeviceRevoked(_))
+        ));
+        let reloaded = DeviceRegistry::load(&path).expect("reload");
+        assert!(reloaded.get("dev-1").expect("record").revoked);
+        assert!(!reloaded.get("dev-1").expect("record").is_active());
+    }
+
+    #[test]
+    fn silent_key_replacement_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-devices.json");
+        let first = generate_device_keypair().expect("first");
+        let second = generate_device_keypair().expect("second");
+        let mut registry = DeviceRegistry::load(&path).expect("load");
+        registry
+            .register_device(
+                "dev-1",
+                "laptop",
+                &first.public_key_hex(),
+                RemoteScope::Read,
+                10,
+            )
+            .expect("register first");
+
+        assert!(matches!(
+            registry.register_device(
+                "dev-1",
+                "laptop",
+                &second.public_key_hex(),
+                RemoteScope::Prompt,
+                20,
+            ),
+            Err(RemoteError::DeviceAlreadyRegistered(_))
+        ));
+        assert!(matches!(
+            registry.register_device(
+                "dev-2",
+                "other",
+                &first.public_key_hex(),
+                RemoteScope::Prompt,
+                20,
+            ),
+            Err(RemoteError::PublicKeyAlreadyRegistered(_))
+        ));
+        registry.revoke_device("dev-1").expect("revoke");
+        assert!(matches!(
+            registry.register_device(
+                "dev-1",
+                "laptop",
+                &second.public_key_hex(),
+                RemoteScope::Prompt,
+                30,
+            ),
+            Err(RemoteError::DeviceAlreadyRegistered(_))
+        ));
+        assert_eq!(registry.len(), 1);
+        assert_eq!(
+            registry.get("dev-1").expect("record").public_key_hex,
+            first.public_key_hex()
+        );
+    }
+
+    #[test]
+    fn registry_enforces_scope_and_revocation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-devices.json");
+        let keypair = generate_device_keypair().expect("keypair");
+        let mut registry = DeviceRegistry::load(&path).expect("load");
+        registry
+            .register_device(
+                "dev-1",
+                "browser",
+                &keypair.public_key_hex(),
+                RemoteScope::Prompt,
+                10,
+            )
+            .expect("register");
+        assert_eq!(
+            registry
+                .authorize_action("dev-1", "prompt.submit")
+                .expect("prompt allowed"),
+            RemoteScope::Prompt
+        );
+        assert!(matches!(
+            registry.authorize_action("dev-1", "approval.resolve"),
+            Err(RemoteError::ScopeDenied {
+                required: RemoteScope::Approval,
+                granted: RemoteScope::Prompt
+            })
+        ));
+        assert!(matches!(
+            registry.authorize_action("dev-1", "daemon.shutdown"),
+            Err(RemoteError::UnknownAction(_))
+        ));
+        registry.revoke_device("dev-1").expect("revoke");
+        assert!(matches!(
+            registry.authorize_action("dev-1", "sessions.list"),
+            Err(RemoteError::DeviceRevoked(_))
+        ));
+    }
+}

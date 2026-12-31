@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Furkan Köykıran
+
+[package]
+name = "fcode-remote"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Serverless zero-data remote pairing, device registry, scopes, and revocation for fcode"
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/fcode-remote"
+readme = "../../README.md"
+keywords = ["remote", "pairing", "spake2", "ed25519", "security"]
+categories = ["authentication", "cryptography"]
+rust-version.workspace = true
+
+[dependencies]
+fcode-protocol.workspace = true
+ring = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+spake2 = "0.4"
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
