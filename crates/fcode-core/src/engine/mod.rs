@@ -1576,6 +1576,7 @@ impl SessionEngine {
                         latest.as_ref().map(|event| &event.kind),
                         Some(
                             SessionEventKind::UserMessage { .. }
+                                | SessionEventKind::ProviderRetry { .. }
                                 | SessionEventKind::ToolCallRequested { .. }
                                 | SessionEventKind::ToolCallCompleted { .. }
                         )

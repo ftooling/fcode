@@ -5,6 +5,94 @@
 
 use super::*;
 
+/// Per-call attempt accounting that survives failures and cancellation.
+///
+/// Retry notices announce the upcoming attempt before its wait starts, so the
+/// announced attempt only counts once its wait elapses or the backend returns
+/// an outcome after failing it.
+#[derive(Debug, Default)]
+struct AttemptTracker {
+    state: std::sync::Mutex<AttemptState>,
+}
+
+#[derive(Debug, Default)]
+struct AttemptState {
+    known: u32,
+    upcoming: Option<UpcomingAttempt>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UpcomingAttempt {
+    attempt: u32,
+    ready_at: Instant,
+}
+
+impl AttemptTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn mark_started(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.known = state.known.max(1);
+    }
+
+    fn record_notice(&self, notice: &RetryNotice) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.known = state.known.max(notice.attempt.saturating_sub(1));
+        state.upcoming = Some(UpcomingAttempt {
+            attempt: notice.attempt,
+            ready_at: Instant::now() + Duration::from_millis(notice.delay_ms),
+        });
+    }
+
+    fn finish_success(&self, reported: u32) -> u32 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reported.max(1).max(state.known)
+    }
+
+    fn finish_error(&self) -> u32 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let announced = state.upcoming.map_or(0, |upcoming| upcoming.attempt);
+        state.known.max(announced).max(1)
+    }
+
+    fn finish_cancelled(&self) -> u32 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut total = state.known;
+        if let Some(upcoming) = state.upcoming
+            && Instant::now() >= upcoming.ready_at
+        {
+            total = total.max(upcoming.attempt);
+        }
+        total
+    }
+}
+
+fn tracked_retry_sink(tracker: &Arc<AttemptTracker>, journal: &RetrySink) -> RetrySink {
+    let tracker = Arc::clone(tracker);
+    let journal = Arc::clone(journal);
+    Arc::new(move |notice: RetryNotice| {
+        tracker.record_notice(&notice);
+        journal(notice);
+    })
+}
+
 /// Tool-less instruction appended for the graceful wrap-up turn.
 const WRAP_UP_INSTRUCTION: &str = "The tool step budget for this turn is exhausted. Do not call any tools. Write a concise progress summary of what you found and did, the current state, and the next concrete steps so the user can continue in a new turn.";
 
@@ -365,13 +453,16 @@ impl SessionEngine {
             let span_for_task = span.clone();
             let step_started = Instant::now();
             let delta_sink = Some(self.delta_sink(session_id, turn_id, &state));
-            let retry_sink = Some(Arc::clone(&retry_sink));
+            let attempt_tracker = AttemptTracker::new();
+            let call_retry = Some(tracked_retry_sink(&attempt_tracker, &retry_sink));
+            let tracker_for_task = Arc::clone(&attempt_tracker);
             // Own the backend step in a task so cancellation can abort it
             // instead of leaving a stuck provider call wedged in the turn.
             let mut backend_task = tokio::spawn(
                 async move {
+                    tracker_for_task.mark_started();
                     AssertUnwindSafe(
-                        backend.step_streaming_with_retry(request, delta_sink, retry_sink),
+                        backend.step_streaming_with_retry(request, delta_sink, call_retry),
                     )
                     .catch_unwind()
                     .await
@@ -388,6 +479,7 @@ impl SessionEngine {
             let step = match backend_result {
                 Some(Ok(Ok(step))) => step,
                 Some(Ok(Err(error))) => {
+                    attempts_total = attempts_total.saturating_add(attempt_tracker.finish_error());
                     return self.finish_backend(
                         session_id,
                         turn_id,
@@ -400,6 +492,7 @@ impl SessionEngine {
                     );
                 }
                 Some(Err(error)) => {
+                    attempts_total = attempts_total.saturating_add(attempt_tracker.finish_error());
                     return self.finish_backend(
                         session_id,
                         turn_id,
@@ -415,6 +508,8 @@ impl SessionEngine {
                 }
                 None => {
                     abort_and_join(&mut backend_task).await;
+                    attempts_total =
+                        attempts_total.saturating_add(attempt_tracker.finish_cancelled());
                     self.finalize_cancelled(session_id, turn_id, &state)?;
                     return Ok(cancelled_outcome(
                         turn_id,
@@ -428,7 +523,8 @@ impl SessionEngine {
             let step_duration_ms =
                 u64::try_from(step_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             step_count = step_count.saturating_add(1);
-            attempts_total = attempts_total.saturating_add(step.attempts.max(1));
+            let step_attempts = attempt_tracker.finish_success(step.attempts);
+            attempts_total = attempts_total.saturating_add(step_attempts);
             accumulate_usage(&mut usage_total, step.usage);
             if let Err(error) = self.record_step_completed(
                 session_id,
@@ -438,7 +534,7 @@ impl SessionEngine {
                 step.usage.unwrap_or_default(),
                 u32::try_from(step.calls.len()).unwrap_or(u32::MAX),
                 step_duration_ms,
-                step.attempts.max(1),
+                step_attempts,
             ) {
                 tracing::warn!(%error, "step telemetry event could not be journaled");
             }
@@ -558,9 +654,12 @@ impl SessionEngine {
             let backend = Arc::clone(&backend);
             let span_for_task = span.clone();
             let wrap_delta = Some(self.delta_sink(session_id, turn_id, &state));
-            let wrap_retry = Some(Arc::clone(&retry_sink));
+            let attempt_tracker = AttemptTracker::new();
+            let wrap_retry = Some(tracked_retry_sink(&attempt_tracker, &retry_sink));
+            let tracker_for_task = Arc::clone(&attempt_tracker);
             let mut wrap_task = tokio::spawn(
                 async move {
+                    tracker_for_task.mark_started();
                     AssertUnwindSafe(backend.complete_streaming_with_retry(
                         wrap_request,
                         wrap_delta,
@@ -585,6 +684,8 @@ impl SessionEngine {
             return match wrap_result {
                 None => {
                     abort_and_join(&mut wrap_task).await;
+                    attempts_total =
+                        attempts_total.saturating_add(attempt_tracker.finish_cancelled());
                     self.finalize_cancelled(session_id, turn_id, &state)?;
                     Ok(cancelled_outcome(
                         turn_id,
@@ -595,7 +696,8 @@ impl SessionEngine {
                 }
                 Some(Ok(Ok(reply))) => {
                     step_count = step_count.saturating_add(1);
-                    attempts_total = attempts_total.saturating_add(reply.attempts.max(1));
+                    let reply_attempts = attempt_tracker.finish_success(reply.attempts);
+                    attempts_total = attempts_total.saturating_add(reply_attempts);
                     accumulate_usage(&mut usage_total, reply.usage);
                     if let Err(error) = self.record_step_completed(
                         session_id,
@@ -605,7 +707,7 @@ impl SessionEngine {
                         reply.usage.unwrap_or_default(),
                         0,
                         0,
-                        reply.attempts.max(1),
+                        reply_attempts,
                     ) {
                         tracing::warn!(%error, "wrap-up step telemetry event could not be journaled");
                     }
@@ -621,28 +723,34 @@ impl SessionEngine {
                         usage_total,
                     )
                 }
-                Some(Ok(Err(error))) => self.finish_paused(
-                    session_id,
-                    turn_id,
-                    &state,
-                    &turn_model,
-                    limit,
-                    Err(error),
-                    step_count,
-                    attempts_total,
-                    usage_total,
-                ),
-                Some(Err(error)) => self.finish_paused(
-                    session_id,
-                    turn_id,
-                    &state,
-                    &turn_model,
-                    limit,
-                    Err(CoreError::Backend(format!("wrap-up task failed: {error}"))),
-                    step_count,
-                    attempts_total,
-                    usage_total,
-                ),
+                Some(Ok(Err(error))) => {
+                    attempts_total = attempts_total.saturating_add(attempt_tracker.finish_error());
+                    self.finish_paused(
+                        session_id,
+                        turn_id,
+                        &state,
+                        &turn_model,
+                        limit,
+                        Err(error),
+                        step_count,
+                        attempts_total,
+                        usage_total,
+                    )
+                }
+                Some(Err(error)) => {
+                    attempts_total = attempts_total.saturating_add(attempt_tracker.finish_error());
+                    self.finish_paused(
+                        session_id,
+                        turn_id,
+                        &state,
+                        &turn_model,
+                        limit,
+                        Err(CoreError::Backend(format!("wrap-up task failed: {error}"))),
+                        step_count,
+                        attempts_total,
+                        usage_total,
+                    )
+                }
             };
         }
 
@@ -1115,5 +1223,60 @@ fn cancelled_outcome(
         step_count,
         attempts,
         usage,
+    }
+}
+
+#[cfg(test)]
+mod attempt_tracker_tests {
+    use super::*;
+
+    fn notice(attempt: u32, delay_ms: u64) -> RetryNotice {
+        RetryNotice {
+            attempt,
+            max_attempts: attempt + 1,
+            delay_ms,
+            reason: "rate limited".to_string(),
+        }
+    }
+
+    #[test]
+    fn cancelled_call_keeps_started_attempt_but_not_unstarted_retry() {
+        let tracker = AttemptTracker::new();
+        tracker.mark_started();
+        tracker.record_notice(&notice(2, 60_000));
+        assert_eq!(
+            tracker.finish_cancelled(),
+            1,
+            "the first attempt happened; the announced retry has not started"
+        );
+    }
+
+    #[test]
+    fn cancelled_call_counts_retry_after_its_wait_elapsed() {
+        let tracker = AttemptTracker::new();
+        tracker.mark_started();
+        tracker.record_notice(&notice(2, 0));
+        assert_eq!(
+            tracker.finish_cancelled(),
+            2,
+            "a retry whose wait elapsed counts as an attempt"
+        );
+    }
+
+    #[test]
+    fn failed_wrap_up_counts_announced_attempt_and_success_never_undercounts() {
+        let tracker = AttemptTracker::new();
+        tracker.mark_started();
+        tracker.record_notice(&notice(2, 500));
+        assert_eq!(tracker.finish_error(), 2);
+
+        let tracker = AttemptTracker::new();
+        tracker.mark_started();
+        tracker.record_notice(&notice(3, 0));
+        assert_eq!(
+            tracker.finish_success(1),
+            2,
+            "backend-reported attempts cannot drop already completed attempts"
+        );
     }
 }

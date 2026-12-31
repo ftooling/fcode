@@ -808,11 +808,19 @@ impl ProviderBackend {
     fn select_pool_key(
         &self,
         provider: &ProviderId,
+        excluded: &[String],
     ) -> Result<(Option<SelectedKey>, ApiKey), CoreError> {
         if let Some(pool) = self.pools.pool(provider.as_str())
             && !pool.is_empty()
         {
-            if let Some(selected) = pool.select_key(Timestamp::now()) {
+            let now = Timestamp::now();
+            let selected = if excluded.is_empty() {
+                pool.select_key(now)
+            } else {
+                pool.select_key_excluding(now, excluded)
+                    .or_else(|| pool.select_key(now))
+            };
+            if let Some(selected) = selected {
                 let api_key =
                     ApiKey::new(provider, selected.secret.clone()).map_err(provider_error)?;
                 return Ok((Some(selected), api_key));
@@ -992,6 +1000,7 @@ impl ProviderBackend {
         let mut last_transient = false;
         let governor = self.governor_for(provider);
         let mut attempt = 0usize;
+        let mut attempted_key_ids: Vec<String> = Vec::new();
 
         while attempt < max_attempts {
             attempt += 1;
@@ -1001,7 +1010,10 @@ impl ProviderBackend {
             let (selected, key) = if is_vertex {
                 (None, None)
             } else {
-                let (selected, key) = self.select_pool_key(provider)?;
+                let (selected, key) = self.select_pool_key(provider, &attempted_key_ids)?;
+                if let Some(selected) = &selected {
+                    attempted_key_ids.push(selected.id.clone());
+                }
                 (selected, Some(key))
             };
             let emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1079,6 +1091,21 @@ impl ProviderBackend {
                     }
                     let retry_index = u32::try_from(attempt).unwrap_or(u32::MAX);
                     let delay_ms = self.backoff.delay(retry_index, retry_after);
+                    let ready_at = Timestamp::now()
+                        + jiff::SignedDuration::from_millis(
+                            i64::try_from(delay_ms).unwrap_or(i64::MAX),
+                        );
+                    let credential_ready = if is_vertex {
+                        true
+                    } else if let Some(pool) = pool.as_ref().filter(|pool| !pool.is_empty()) {
+                        pool.has_selectable_key_excluding(ready_at, &attempted_key_ids)
+                            || pool.has_selectable_key(ready_at)
+                    } else {
+                        self.key(provider).is_ok()
+                    };
+                    if !credential_ready {
+                        break;
+                    }
                     let next_attempt = retry_index.saturating_add(1);
                     if let Some(sink) = &retry {
                         sink(RetryNotice {
@@ -2910,6 +2937,125 @@ mod tests {
             notices[0].reason.contains("transport"),
             "{}",
             notices[0].reason
+        );
+    }
+
+    fn custom_pool_document(
+        rotation: &str,
+        cooldown_secs: u64,
+        keys: Vec<(&str, u32)>,
+    ) -> ProvidersDocument {
+        let entries = keys
+            .into_iter()
+            .map(
+                |(id, priority)| fcode_provider::config_store::StoredKeyEntry {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    api_key: Some(format!("sk-{id}-secret-value")),
+                    api_key_env: None,
+                    enabled: true,
+                    priority,
+                    weight: 1,
+                },
+            )
+            .collect();
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "mock-provider".to_string(),
+            StoredProviderConfig {
+                base_url: "http://127.0.0.1:9/v1".to_string(),
+                wire: Some("openai".to_string()),
+                chat_models: vec!["mock-model-fast".to_string()],
+                rotation: Some(rotation.to_string()),
+                cooldown_base_secs: Some(cooldown_secs),
+                keys: entries,
+                ..StoredProviderConfig::default()
+            },
+        );
+        ProvidersDocument { providers }
+    }
+
+    #[test]
+    fn priority_failover_wait_keeps_the_attempted_primary_excluded() {
+        let backend = ProviderBackend::new(Arc::new(MockTransport::new(Vec::new())))
+            .with_custom_provider(
+                "mock-provider",
+                "http://127.0.0.1:9/v1",
+                "FCODE_TEST_API_KEY",
+                vec!["mock-model-fast".to_string()],
+                Vec::new(),
+            )
+            .expect("custom provider");
+        let doc = custom_pool_document(
+            "priority_failover",
+            15,
+            vec![("primary", 1), ("secondary", 2)],
+        );
+        backend.pools().reload_from(&doc, &BTreeMap::new());
+        let provider = ProviderId::Custom("mock-provider".to_string());
+        let pool = backend.pools().pool("mock-provider").expect("mock pool");
+
+        let (first, _) = backend
+            .select_pool_key(&provider, &[])
+            .expect("primary credential");
+        let attempted = vec![first.expect("pool selection").id];
+        assert_eq!(attempted, vec!["primary".to_string()]);
+
+        // Simulate the retry wait outlasting the primary's cooldown.
+        pool.report_failure("primary", Some(429), Timestamp::now());
+        pool.report_success(
+            "primary",
+            Timestamp::now() + jiff::SignedDuration::from_secs(61),
+        );
+
+        let (failover, _) = backend
+            .select_pool_key(&provider, &attempted)
+            .expect("failover credential");
+        assert_eq!(
+            failover.expect("pool selection").id,
+            "secondary",
+            "the attempted primary must stay excluded even after its cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_key_pool_transport_failure_does_not_announce_impossible_retry() {
+        let transport = Arc::new(FlakyTransport {
+            calls: AtomicUsize::new(0),
+        });
+        let backend = ProviderBackend::new(transport.clone())
+            .with_custom_provider(
+                "mock-provider",
+                "http://127.0.0.1:9/v1",
+                "FCODE_TEST_API_KEY",
+                vec!["mock-model-fast".to_string()],
+                Vec::new(),
+            )
+            .expect("custom provider")
+            .with_backoff_policy(BackoffPolicy::new(500, 1_000, 0.0));
+        let doc = custom_pool_document("priority_failover", 15, vec![("only", 1)]);
+        backend.pools().reload_from(&doc, &BTreeMap::new());
+        let notices = Arc::new(Mutex::new(Vec::<RetryNotice>::new()));
+        let sink: RetrySink = {
+            let notices = Arc::clone(&notices);
+            Arc::new(move |notice| notices.lock().expect("notices").push(notice))
+        };
+        let error = backend
+            .step_streaming_with_retry(
+                request("mock-provider/mock-model-fast", "hello"),
+                None,
+                Some(sink),
+            )
+            .await
+            .expect_err("single-key failure must not retry before cooldown");
+        assert!(
+            error.to_string().contains("interrupted") || error.to_string().contains("transport"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            notices.lock().expect("notices").is_empty(),
+            "no retry notice may be announced when the next credential is cooling down"
         );
     }
 

@@ -790,6 +790,91 @@ async fn ending_a_session_while_a_turn_runs_keeps_session_ended_last() {
     );
 }
 
+struct RetryWaitBackend {
+    started: Arc<Notify>,
+}
+
+#[async_trait]
+impl ModelBackend for RetryWaitBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Err(CoreError::Backend(
+            "retry wait backend is driven by the engine".into(),
+        ))
+    }
+
+    async fn step_streaming_with_retry(
+        &self,
+        _request: ModelRequest,
+        _delta: Option<DeltaSink>,
+        retry: Option<fcode_core::RetrySink>,
+    ) -> Result<ModelStep, CoreError> {
+        if let Some(sink) = retry {
+            sink(fcode_core::RetryNotice {
+                attempt: 2,
+                max_attempts: 3,
+                delay_ms: 60_000,
+                reason: "rate limited (HTTP 429)".to_string(),
+            });
+        }
+        self.started.notify_waiters();
+        std::future::pending::<()>().await;
+        unreachable!("pending backend future never completes")
+    }
+}
+
+#[tokio::test]
+async fn ending_a_session_during_retry_wait_journals_cancellation_and_attempts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started_gate = Arc::new(Notify::new());
+    let backend = Arc::new(RetryWaitBackend {
+        started: Arc::clone(&started_gate),
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(started.summary.id, "retrying".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), started_gate.notified())
+        .await
+        .expect("backend starts retry wait");
+    engine
+        .end_session(started.summary.id, EndReason::DaemonShutdown)
+        .expect("end");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("turn ends")
+        .expect("task")
+        .expect("outcome");
+    assert_eq!(outcome.stop, TurnStop::Cancelled);
+    assert_eq!(
+        outcome.attempts, 1,
+        "the started attempt counts even when cancelled during the retry wait"
+    );
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert!(matches!(
+        snapshot.events.last().expect("last").kind,
+        SessionEventKind::SessionEnded { .. }
+    ));
+    let before_end = snapshot
+        .events
+        .iter()
+        .rev()
+        .nth(1)
+        .expect("event before session end");
+    assert!(
+        matches!(before_end.kind, SessionEventKind::TurnCancelled { .. }),
+        "a retry-waiting turn must journal TurnCancelled before SessionEnded"
+    );
+}
+
 struct PanickingBackend;
 
 #[async_trait]

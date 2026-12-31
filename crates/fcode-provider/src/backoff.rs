@@ -8,7 +8,6 @@
 //! tests can assert exact bounds without sleeping.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default first-retry delay in milliseconds.
 pub const DEFAULT_BASE_DELAY_MS: u64 = 500;
@@ -124,10 +123,7 @@ pub fn jitter_sample() -> f64 {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0);
+    let nanos = u64::try_from(jiff::Timestamp::now().as_nanosecond()).unwrap_or(0);
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut state = nanos ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     if state == 0 {
