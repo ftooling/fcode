@@ -7,6 +7,7 @@ mod automations;
 mod extensions;
 mod notes;
 mod ops;
+mod packs;
 mod providers;
 mod session;
 mod statusline;
@@ -54,6 +55,7 @@ USAGE:
     fcode schedule <COMMAND>     Alias for automations
     fcode skills <COMMAND>       Discover or install pinned skills
     fcode plugins <COMMAND>      list, create, inspect, install, enable, disable, reload, run
+    fcode packs <COMMAND>        Search, inspect, install, update, remove signed vertical packs
     fcode commands <COMMAND>     list and run plugin slash commands
     fcode usage [--json|--otlp]  Show local telemetry & usage summary or export OTLP
     fcode statusline [OPTIONS]   Render compact Clawd-grade companion statusline
@@ -145,6 +147,30 @@ COMMANDS:
     run <PLUGIN> <COMMAND> [ARGS]    Execute a plugin command via the daemon
 
 OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "packs",
+        "\
+fcode packs: search, inspect, install, update and remove signed vertical packs
+
+USAGE:
+    fcode packs <COMMAND>            Without a command: search
+
+COMMANDS:
+    search [QUERY] [--category <CAT>]
+                                     Search a verified signed pack catalog
+    info <NAME>                      Show one pack entry from the catalog
+    install <NAME> [--enable]        Install a pinned pack, disabled by default
+    update <NAME> [--yes]            Re-pin an installed pack to the catalog commit
+    remove <NAME>                    Remove an installed pack and clear its state
+
+OPTIONS:
+    --catalog <PATH>                 Catalog JSON file
+    --signature <PATH>               Detached Ed25519 signature file
+    --pubkey <HEX|PATH>              Public key override (default: official key)
+    --json                           Machine-readable output
     -h, --help                       Show this help
 ",
     ),
@@ -650,6 +676,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "memory",
     "models",
     "notes",
+    "packs",
     "plugins",
     "providers",
     "run",
@@ -862,6 +889,7 @@ pub fn main_entry() -> std::process::ExitCode {
         "automations" | "schedule" => exit(run_async(automations::cmd_automations(args))),
         "skills" => exit(extensions::cmd_skills(args)),
         "plugins" => exit(extensions::cmd_plugins(args)),
+        "packs" => exit(packs::cmd_packs(args)),
         "commands" => exit(run_async(extensions::cmd_commands(args))),
         "usage" => exit(run_async(usage::cmd_usage(args))),
         "statusline" => exit(statusline::cmd_statusline(args)),

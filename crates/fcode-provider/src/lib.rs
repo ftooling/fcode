@@ -54,6 +54,11 @@ pub use key_pool::{
 pub use local_probe::{LOCAL_PROBE_TIMEOUT, parse_openai_models_json, probe_local_preset};
 pub use policy::{ModelCapability, ModelPolicy, ProviderId, VULTR_CHAT_MODELS, VULTR_IMAGE_MODELS};
 pub use presets::{PRESETS, ProviderPreset, WireKind, preset};
+/// Shared `ring` cryptography crate for sibling workspace crates.
+///
+/// Re-exported so signature verification in the daemon uses the exact locked
+/// `ring` version without adding another dependency edge to `Cargo.lock`.
+pub use ring;
 pub use router::{ModelRole, Route, fallback, route};
 pub use sse::{
     SSE_CONTENT_TYPE, SSE_DONE, SseDeltaEmitter, SseEvent, SseStreamDecoder, is_event_stream,

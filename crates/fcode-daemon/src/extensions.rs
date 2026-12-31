@@ -385,14 +385,20 @@ fn skill_description(text: &str) -> String {
     String::new()
 }
 
-/// Validate a remote Git URL and a full commit SHA.
-///
-/// # Errors
-///
-/// Returns a message for a non-HTTPS URL or a SHA that is not exactly 40 hex
-/// characters.
-pub fn validate_pinned_source(url: &str, pin: &str) -> Result<(), String> {
-    if !url.starts_with("https://") {
+fn source_url_allowed(url: &str, allow_local: bool) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    #[cfg(test)]
+    if allow_local && (url.starts_with("file://") || Path::new(url).is_absolute()) {
+        return true;
+    }
+    let _ = allow_local;
+    false
+}
+
+fn validate_pinned_source_inner(url: &str, pin: &str, allow_local: bool) -> Result<(), String> {
+    if !source_url_allowed(url, allow_local) {
         return Err("remote source must be an https:// Git URL".to_string());
     }
     if url.contains(char::is_whitespace) || url.contains("..") {
@@ -402,6 +408,21 @@ pub fn validate_pinned_source(url: &str, pin: &str) -> Result<(), String> {
         return Err("--pin must be a full 40-character commit SHA".to_string());
     }
     Ok(())
+}
+
+/// Validate a remote Git URL and a full commit SHA.
+///
+/// # Errors
+///
+/// Returns a message for a non-HTTPS URL or a SHA that is not exactly 40 hex
+/// characters.
+pub fn validate_pinned_source(url: &str, pin: &str) -> Result<(), String> {
+    validate_pinned_source_inner(url, pin, false)
+}
+
+#[cfg(test)]
+pub(crate) fn validate_pinned_source_local(url: &str, pin: &str) -> Result<(), String> {
+    validate_pinned_source_inner(url, pin, true)
 }
 
 fn repository_name(url: &str) -> Result<String, String> {
@@ -453,8 +474,8 @@ fn staging_destination(root: &Path, name: &str) -> PathBuf {
     root.join(format!(".{name}.staging-{}-{nonce}", std::process::id()))
 }
 
-fn clone_pinned(url: &str, pin: &str, destination: &Path) -> Result<(), String> {
-    validate_pinned_source(url, pin)?;
+fn clone_pinned(url: &str, pin: &str, destination: &Path, allow_local: bool) -> Result<(), String> {
+    validate_pinned_source_inner(url, pin, allow_local)?;
     if destination.exists() {
         return Err(format!("{} already exists", destination.display()));
     }
@@ -646,7 +667,7 @@ pub fn install_skill_verified(
         return Err(format!("{} already exists", destination.display()));
     }
     let staging = staging_destination(&root, &name);
-    if let Err(error) = clone_pinned(url, pin, &staging) {
+    if let Err(error) = clone_pinned(url, pin, &staging, false) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
@@ -1073,33 +1094,25 @@ pub fn install_plugin(url: &str, pin: &str, workspace: Option<&Path>) -> Result<
     install_plugin_verified(url, pin, workspace, None, None)
 }
 
-/// Install a plugin with optional version and SHA-256 pin verification.
-///
-/// # Errors
-///
-/// Returns a validation or Git error.
-pub fn install_plugin_verified(
+fn install_plugin_verified_into(
     url: &str,
     pin: &str,
-    workspace: Option<&Path>,
+    root: &Path,
     expected_version: Option<&str>,
     expected_sha256: Option<&str>,
+    allow_local: bool,
 ) -> Result<PathBuf, String> {
     let name = repository_name(url)?;
-    let root = workspace.map_or_else(
-        || config_dir().join("plugins"),
-        |path| path.join(".fcode").join("plugins"),
-    );
-    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
     let destination = root.join(&name);
-    if !destination.starts_with(&root) {
+    if !destination.starts_with(root) {
         return Err("plugin destination escapes the plugins root".to_string());
     }
     if destination.exists() {
         return Err(format!("{} already exists", destination.display()));
     }
-    let staging = staging_destination(&root, &name);
-    if let Err(error) = clone_pinned(url, pin, &staging) {
+    let staging = staging_destination(root, &name);
+    if let Err(error) = clone_pinned(url, pin, &staging, allow_local) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
@@ -1120,6 +1133,95 @@ pub fn install_plugin_verified(
         return Err(format!("install finalization failed: {error}"));
     }
     Ok(destination)
+}
+
+/// Install a plugin with optional version and SHA-256 pin verification.
+///
+/// # Errors
+///
+/// Returns a validation or Git error.
+pub fn install_plugin_verified(
+    url: &str,
+    pin: &str,
+    workspace: Option<&Path>,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
+    let root = workspace.map_or_else(
+        || config_dir().join("plugins"),
+        |path| path.join(".fcode").join("plugins"),
+    );
+    install_plugin_verified_into(url, pin, &root, expected_version, expected_sha256, false)
+}
+
+/// Install a user-scoped plugin into an explicit plugin root.
+///
+/// Used by the signed pack catalog flow, which resolves the config directory
+/// once and never falls back to non-HTTPS sources.
+///
+/// # Errors
+///
+/// Returns a validation or Git error.
+pub(crate) fn install_plugin_verified_at(
+    url: &str,
+    pin: &str,
+    root: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
+    install_plugin_verified_into(url, pin, root, expected_version, expected_sha256, false)
+}
+
+/// Local-filesystem variant of [`install_plugin_verified_at`] used only by
+/// unit-test fixtures. Production builds never accept `file://` or local paths.
+#[cfg(test)]
+pub(crate) fn install_plugin_verified_local_at(
+    url: &str,
+    pin: &str,
+    root: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
+    install_plugin_verified_into(url, pin, root, expected_version, expected_sha256, true)
+}
+
+/// Remove an installed user plugin directory and clear its enabled state.
+///
+/// Only a canonical directory strictly inside the user plugin root can be
+/// removed, and symlinked plugin roots are refused.
+///
+/// # Errors
+///
+/// Returns an error when the plugin is missing or cannot be removed safely.
+pub(crate) fn remove_user_plugin_in(
+    workspace: &Path,
+    user_root: &Path,
+    state_path: &Path,
+    name: &str,
+) -> Result<PathBuf, String> {
+    let discovery = discover_plugins_in(workspace, user_root, state_path);
+    let plugin = discovery
+        .plugins
+        .iter()
+        .find(|plugin| plugin.manifest.name == name && plugin.scope == "user")
+        .ok_or_else(|| discovery.missing_message(name))?;
+    let root = plugin.root.clone();
+    let metadata = std::fs::symlink_metadata(&root)
+        .map_err(|error| format!("cannot inspect plugin directory: {error}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("plugin root is not a safe user-scoped plugin directory".to_string());
+    }
+    let canonical_root =
+        dunce::canonicalize(&root).map_err(|error| format!("invalid plugin root: {error}"))?;
+    let canonical_user =
+        dunce::canonicalize(user_root).map_err(|error| format!("invalid plugins root: {error}"))?;
+    if canonical_root == canonical_user || !canonical_root.starts_with(&canonical_user) {
+        return Err("plugin root is not a safe user-scoped plugin directory".to_string());
+    }
+    persist_plugin_enabled(state_path, name, false)?;
+    std::fs::remove_dir_all(&canonical_root)
+        .map_err(|error| format!("remove plugin directory: {error}"))?;
+    Ok(canonical_root)
 }
 
 /// One built-in connector template.
