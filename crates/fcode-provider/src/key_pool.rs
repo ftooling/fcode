@@ -283,10 +283,15 @@ struct KeyPoolInner {
 
 impl KeyPoolInner {
     fn eligible_indices(&self, now: jiff::Timestamp) -> Vec<usize> {
+        self.eligible_indices_excluding(now, &[])
+    }
+
+    fn eligible_indices_excluding(&self, now: jiff::Timestamp, excluded: &[String]) -> Vec<usize> {
         self.entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.is_selectable(now))
+            .filter(|(_, entry)| !excluded.iter().any(|id| id == &entry.id))
             .filter(|(_, entry)| entry.source.resolve_secret().is_some())
             .map(|(index, _)| index)
             .collect()
@@ -409,11 +414,31 @@ impl KeyPool {
         !inner.eligible_indices(now).is_empty()
     }
 
+    /// Whether at least one enabled, healthy key resolves to a non-empty
+    /// secret and is not listed in `excluded`.
+    pub fn has_selectable_key_excluding(&self, now: jiff::Timestamp, excluded: &[String]) -> bool {
+        let Ok(inner) = self.inner.read() else {
+            return false;
+        };
+        !inner.eligible_indices_excluding(now, excluded).is_empty()
+    }
+
     /// Selects the next usable key, advancing the rotation cursor and usage
     /// counters. Returns `None` when no key is currently eligible.
     pub fn select_key(&self, now: jiff::Timestamp) -> Option<SelectedKey> {
+        self.select_key_excluding(now, &[])
+    }
+
+    /// Selects the next usable key that is not listed in `excluded`, advancing
+    /// the rotation cursor and usage counters. Returns `None` when no
+    /// non-excluded key is currently eligible.
+    pub fn select_key_excluding(
+        &self,
+        now: jiff::Timestamp,
+        excluded: &[String],
+    ) -> Option<SelectedKey> {
         let mut inner = self.inner.write().ok()?;
-        let eligible = inner.eligible_indices(now);
+        let eligible = inner.eligible_indices_excluding(now, excluded);
         if inner.strategy == RotationStrategy::RoundRobin {
             let all_exhausted = eligible.iter().all(|candidate| {
                 let entry = &inner.entries[*candidate];
@@ -703,6 +728,38 @@ mod tests {
         pool.report_success("primary", later(3600));
         let fourth = pool.select_key(later(3600)).expect("key available");
         assert_eq!(fourth.id, "primary", "primary restored after cooldown");
+    }
+
+    #[test]
+    fn excluding_attempted_keys_skips_healthy_primary() {
+        let mut primary = literal("primary", "tk-primaryprimary-1111");
+        primary.priority = 1;
+        let mut secondary = literal("secondary", "tk-secondarysecondary-2222");
+        secondary.priority = 2;
+
+        let pool = KeyPool::new(
+            RotationStrategy::PriorityFailover,
+            BASE,
+            vec![primary, secondary],
+        );
+
+        let start = now();
+        let first = pool.select_key(start).expect("key available");
+        assert_eq!(first.id, "primary");
+        assert!(pool.has_selectable_key_excluding(start, std::slice::from_ref(&first.id)));
+        let failover = pool
+            .select_key_excluding(start, std::slice::from_ref(&first.id))
+            .expect("secondary available");
+        assert_eq!(failover.id, "secondary");
+        let attempted = vec![first.id.clone(), failover.id.clone()];
+        assert!(
+            !pool.has_selectable_key_excluding(start, &attempted),
+            "no unattempted key remains"
+        );
+        assert!(
+            pool.select_key_excluding(start, &attempted).is_none(),
+            "excluding every attempted key must not reselect one"
+        );
     }
 
     #[test]
