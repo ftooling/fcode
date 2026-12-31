@@ -76,8 +76,10 @@ args = ["--from-journal"]
 - `capabilities` şunlardan biri olmalıdır: `process`, `files`, `network`,
   `tools.register`, `commands.register`, `middleware.tool`, `ui.settings`,
   `ui.panels`, `vertical.mode`, `automation.trigger`, `mcp.bridge`
-- her katkıda bulunulan uzantı yeteneğini bildirmelidir: `[[commands]]` yalnızca
-  `commands.register` veya `process` ile çalışır; araçlar, middleware,
+- her katkıda bulunulan uzantı yeteneğini bildirmelidir: `[[commands]]` için
+  yalnızca `commands.register` manifest doğrulamasından geçer, ama komut
+  çalıştırmak `process` ister ve `process` olmadan yetenek reddi döner;
+  yalnızca `process` çalıştırmayı destekler. Araçlar, middleware,
   tetikleyiciler, köprüler, modlar, paneller ve ayar arayüzü sırasıyla
   `tools.register`, `middleware.tool`, `automation.trigger`, `mcp.bridge`,
   `vertical.mode`, `ui.panels` ve `ui.settings` gerektirir

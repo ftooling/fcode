@@ -318,18 +318,15 @@ async fn toggle_plugin(
             return Err(extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON.to_string());
         }
         // A running daemon may still have the same-named user plugin loaded
-        // even though local discovery only sees the workspace plugin. Disable
-        // it before clearing the stored user name, so a failed daemon request
-        // leaves the stored name in place and a retry can reach the daemon.
+        // even though local discovery only sees the workspace plugin. Its
+        // disable route clears the stored user name, so a failed request leaves
+        // that name in place for retry and a successful one needs no save.
         if api.health().await {
             let overview = api.get("/api/v1/plugins").await?;
             if daemon_has_user_plugin(&overview, name) {
                 let path = format!("/api/v1/plugins/{}/disable", urlencode(name));
                 match api.post(&path, json!({})).await {
-                    Ok(_) => {
-                        save()?;
-                        return Ok(PluginToggleOutcome::Daemon);
-                    }
+                    Ok(_) => return Ok(PluginToggleOutcome::Daemon),
                     Err(error) if error.contains("plugin resource not found") => {}
                     Err(error) => return Err(error),
                 }
@@ -1698,12 +1695,15 @@ mod tests {
         let saved = std::cell::Cell::new(false);
         let outcome = toggle_plugin(&api, "twin", false, Some("workspace"), || {
             saved.set(true);
-            Ok(())
+            Err("save must not run after a daemon disable".to_string())
         })
         .await
         .expect("the loaded user plugin must be disabled in the daemon");
         assert_eq!(outcome, PluginToggleOutcome::Daemon);
-        assert!(saved.get(), "the stored user name must still be cleared");
+        assert!(
+            !saved.get(),
+            "the daemon disable route already clears the stored user name"
+        );
         assert_eq!(*disabled.lock().expect("lock"), vec!["twin".to_string()]);
         server.abort();
     }
@@ -1781,14 +1781,14 @@ mod tests {
 
         let outcome = toggle_plugin(&api, "twin", false, Some("workspace"), || {
             saved.set(true);
-            Ok(())
+            Err("save must not run after a daemon disable".to_string())
         })
         .await
         .expect("the retry must disable the live user plugin");
         assert_eq!(outcome, PluginToggleOutcome::Daemon);
         assert!(
-            saved.get(),
-            "the stored user name must be cleared after success"
+            !saved.get(),
+            "the daemon disable route already clears the stored user name"
         );
         assert_eq!(*disabled.lock().expect("lock"), vec!["twin".to_string()]);
         server.abort();
@@ -1862,14 +1862,14 @@ mod tests {
 
         let outcome = toggle_plugin(&api, "twin", false, Some("workspace"), || {
             saved.set(true);
-            Ok(())
+            Err("save must not run after a daemon disable".to_string())
         })
         .await
         .expect("the retry must disable the live user plugin");
         assert_eq!(outcome, PluginToggleOutcome::Daemon);
         assert!(
-            saved.get(),
-            "the stored user name must be cleared after success"
+            !saved.get(),
+            "the daemon disable route already clears the stored user name"
         );
         assert_eq!(*disabled.lock().expect("lock"), vec!["twin".to_string()]);
         server.abort();
