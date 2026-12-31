@@ -51,7 +51,7 @@ struct Options {
 #[derive(Debug, Clone)]
 enum CliCommand {
     Deterministic(Options),
-    Behavioral(behavioral::BehavioralOptions),
+    Behavioral(Box<behavioral::BehavioralOptions>),
     Regrade {
         transcripts_dir: PathBuf,
         json_out: Option<PathBuf>,
@@ -212,21 +212,23 @@ fn parse_behavioral_args(args: Vec<String>) -> Result<CliCommand, String> {
         i += 1;
     }
     let cases_dir = cases_dir.ok_or("--cases is required for behavioral mode")?;
-    Ok(CliCommand::Behavioral(behavioral::BehavioralOptions {
-        cases_dir,
-        filter,
-        json_out,
-        dry_run,
-        context,
-        samples_override,
-        save_transcripts,
-        mock_responses,
-        baseline,
-        write_baseline,
-        model,
-        base_url,
-        api_key,
-    }))
+    Ok(CliCommand::Behavioral(Box::new(
+        behavioral::BehavioralOptions {
+            cases_dir,
+            filter,
+            json_out,
+            dry_run,
+            context,
+            samples_override,
+            save_transcripts,
+            mock_responses,
+            baseline,
+            write_baseline,
+            model,
+            base_url,
+            api_key,
+        },
+    )))
 }
 
 fn parse_regrade_args(args: Vec<String>) -> Result<CliCommand, String> {
