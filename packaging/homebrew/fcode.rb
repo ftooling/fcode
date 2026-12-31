@@ -9,24 +9,24 @@ class Fcode < Formula
   on_macos do
     on_arm do
       url "https://github.com/ftooling/fcode/releases/download/v1.1.0/fcode-v1.1.0-aarch64-apple-darwin.tar.gz"
-      sha256 "c52e0fbf1cbed78c25549b3b784bcfc041ae91005a287bdcce32bcbfc7b304c7"
+      sha256 "d1627e54c7840760f37219b2290aec48613cd7ae0de75d3437a2cdf4f11acc78"
     end
 
     on_intel do
       url "https://github.com/ftooling/fcode/releases/download/v1.1.0/fcode-v1.1.0-x86_64-apple-darwin.tar.gz"
-      sha256 "596d14150de6c4577cd3af43f7f87b8ddb3c6631ef708033571df46929bc06d6"
+      sha256 "82629c9b28498a62a1fec09965692f91fc3352a71061763168f2e13dade069cd"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/ftooling/fcode/releases/download/v1.1.0/fcode-v1.1.0-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "46359d535dfd8e180e4b105dc43ba4d54a3d840d0ae23c086b07887c15fe685e"
+      sha256 "71a69a4bc3776c000d52535403726ca0f84600fcc68a2f93c1fb95c454f502cb"
     end
 
     on_intel do
       url "https://github.com/ftooling/fcode/releases/download/v1.1.0/fcode-v1.1.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "9b10eef9fc437c6323c45eb024d07c3a5b09dfe6558bea16843591f48093f835"
+      sha256 "43d80569ab94df806b082b6335c11db7d38a8296fae5eaadb9d373b91237dfa4"
     end
   end
 
