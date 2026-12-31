@@ -355,9 +355,13 @@ Windows, `bash` elsewhere) launched in the selected workspace.
   model catalog output limit unless overridden per request or by
   `FCODE_MAX_TOKENS`.
 - Each model step journals `StepCompleted` (`turn_id`, step, model, token usage,
-  tool calls, duration), in addition to `ToolCallRequested` and
-  `ToolCallCompleted`. ACP emits structured tool/usage notifications and daemon
-  SSE replays the same journal events.
+  tool calls, duration, and `attempts`), in addition to `ToolCallRequested` and
+  `ToolCallCompleted`. Retried provider attempts emit `ProviderRetry`
+  (`turn_id`, `attempt`, `max_attempts`, `delay_ms`, and a safe category
+  `reason`) before the wait. Both `attempts` and `ProviderRetry` fields are
+  additive with `#[serde(default)]` so older journals stay readable. ACP emits
+  structured tool/usage notifications and daemon SSE replays the same journal
+  events.
 - External MCP sessions connect per-session servers (static `mcp.json` plus
   ephemeral host-injected configs), expose `mcp__<server>__<tool>` tools in the
   provider schema, dispatch through `WorkspaceDispatcher`, and tear down on

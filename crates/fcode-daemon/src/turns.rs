@@ -760,6 +760,7 @@ pub fn outcome_json(outcome: &TurnOutcome) -> Value {
         "stepLimit": outcome.step_limit,
         "assistantText": outcome.assistant_text,
         "stepCount": outcome.step_count,
+        "attempts": outcome.attempts,
         "usage": outcome.usage,
     })
 }
@@ -1275,6 +1276,23 @@ mod tests {
             turns.completed(session_id, turn_id),
             Some(Err(error)) if error.to_string().contains("panicked")
         ));
+    }
+
+    #[test]
+    fn outcome_json_exposes_total_attempts() {
+        let outcome = TurnOutcome {
+            turn_id: TurnId::new(),
+            stop: TurnStop::Completed,
+            assistant_text: Some("done".to_string()),
+            pause_reason: None,
+            step_limit: None,
+            step_count: 2,
+            attempts: 3,
+            usage: None,
+        };
+        let value = outcome_json(&outcome);
+        assert_eq!(value["stepCount"], 2);
+        assert_eq!(value["attempts"], 3);
     }
 
     #[test]

@@ -53,7 +53,8 @@ pub struct UpdateConfig {
     pub api_base: String,
     /// True when checks are suppressed by environment or user settings.
     pub disabled: bool,
-    /// Update channel: `stable` (full releases only) or `rc` (includes pre-releases).
+    /// Update channel: `stable` (full releases only) or `preview` (includes
+    /// `rc` and `beta` pre-releases; legacy `rc` is accepted as an alias).
     pub channel: String,
     /// Download and verify detected updates in the background.
     pub auto_download: bool,
@@ -64,11 +65,16 @@ pub struct UpdateConfig {
 }
 
 fn normalize_channel(raw: &str) -> String {
-    if raw.trim().eq_ignore_ascii_case("rc") {
-        "rc".to_string()
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("preview") || trimmed.eq_ignore_ascii_case("rc") {
+        "preview".to_string()
     } else {
         "stable".to_string()
     }
+}
+
+fn channel_is_preview(channel: &str) -> bool {
+    normalize_channel(channel) == "preview"
 }
 
 impl UpdateConfig {
@@ -88,11 +94,15 @@ impl UpdateConfig {
         let env_disabled = std::env::var("FCODE_NO_UPDATE_CHECK").is_ok_and(|v| v.trim() == "1");
         let settings = load_settings().unwrap_or_default();
         let settings_disabled = !settings.update_check_enabled;
+        let env_channel = std::env::var("FCODE_CHANNEL")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let channel = normalize_channel(env_channel.as_deref().unwrap_or(&settings.update_channel));
         Self {
             repo,
             api_base,
             disabled: env_disabled || settings_disabled,
-            channel: normalize_channel(&settings.update_channel),
+            channel,
             auto_download: settings.update_auto_download_enabled,
             cache_path: data_dir().join("update-check.json"),
             current_version: fcode_protocol::PROTOCOL_VERSION.to_string(),
@@ -107,7 +117,7 @@ pub struct UpdateCheckResult {
     pub status: String,
     /// Version of the running binary at check time.
     pub current_version: String,
-    /// Update channel used for the check (`stable` or `rc`).
+    /// Update channel used for the check (`stable` or `preview`).
     #[serde(default = "default_channel")]
     pub channel: String,
     /// Latest published version tag, when known.
@@ -388,7 +398,7 @@ fn validate_updater_url(config: &UpdateConfig, raw_url: &str) -> Result<(), Stri
 
 fn release_url(config: &UpdateConfig) -> Result<String, String> {
     validate_repo_slug(&config.repo)?;
-    let url = if config.channel == "rc" {
+    let url = if channel_is_preview(&config.channel) {
         format!(
             "{}/repos/{}/releases?per_page=30",
             config.api_base, config.repo
@@ -400,17 +410,14 @@ fn release_url(config: &UpdateConfig) -> Result<String, String> {
     Ok(url)
 }
 
-/// RC channel accepts final releases and `rc`/`beta` prereleases, skipping
-/// unrelated nightly or alpha tags.
-fn rc_channel_eligible(version: &ParsedVersion) -> bool {
+/// Preview channel accepts final releases and `rc`/`beta`/`preview`
+/// prereleases, skipping unrelated nightly or alpha tags.
+fn preview_channel_eligible(version: &ParsedVersion) -> bool {
     version.prerelease.is_empty()
-        || version
-            .prerelease
-            .iter()
-            .any(|identifier| match identifier {
-                PrereleaseId::Alpha(value) => value.starts_with("rc") || value.starts_with("beta"),
-                PrereleaseId::Numeric(_) => false,
-            })
+        || matches!(
+            version.prerelease.first(),
+            Some(PrereleaseId::Alpha(value)) if matches!(value.as_str(), "rc" | "beta" | "preview")
+        )
 }
 
 fn result_from_release_list(
@@ -435,13 +442,13 @@ fn result_from_release_list(
         let Some(version) = parse_version(tag) else {
             continue;
         };
-        if !rc_channel_eligible(&version) {
+        if !preview_channel_eligible(&version) {
             continue;
         }
         candidates.push((release, version));
     }
     let Some((best, _)) = candidates.into_iter().max_by(|a, b| a.1.cmp(&b.1)) else {
-        return Err("no published releases found for the rc channel".to_string());
+        return Err("no published releases found for the preview channel".to_string());
     };
     Ok(result_from_release(config, best))
 }
@@ -658,14 +665,19 @@ pub async fn check_updates(config: &UpdateConfig, force_refresh: bool) -> Update
         let text = get_text(&client, config, &url).await?;
         let body: Value =
             serde_json::from_str(&text).map_err(|e| format!("invalid release json: {e}"))?;
-        if config.channel == "rc" {
+        if channel_is_preview(&config.channel) {
             result_from_release_list(config, &body)
         } else {
-            if body
+            let prerelease_flag = body
                 .get("prerelease")
                 .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            let prerelease_tag = body
+                .get("tag_name")
+                .and_then(Value::as_str)
+                .and_then(parse_version)
+                .is_some_and(|version| !version.prerelease.is_empty());
+            if prerelease_flag || prerelease_tag {
                 return Err("stable channel ignores pre-release tags".to_string());
             }
             Ok(result_from_release(config, &body))
@@ -1037,13 +1049,61 @@ fn staging_dir() -> PathBuf {
     data_dir().join("updates")
 }
 
-/// Backing implementation for `fcode update`: `--check`, `--yes`, `--json`.
-pub async fn run_cli_update(args: &[String]) -> Result<(), String> {
-    let check_only = args.iter().any(|a| a == "--check");
-    let assume_yes = args.iter().any(|a| a == "--yes");
-    let as_json = args.iter().any(|a| a == "--json");
+fn parse_cli_channel(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("preview") || trimmed.eq_ignore_ascii_case("rc") {
+        Ok("preview".to_string())
+    } else if trimmed.eq_ignore_ascii_case("stable") {
+        Ok("stable".to_string())
+    } else {
+        Err(format!(
+            "invalid update channel '{raw}': expected stable or preview"
+        ))
+    }
+}
 
-    let config = UpdateConfig::load();
+fn parse_cli_update_args(args: &[String]) -> Result<(bool, bool, bool, Option<String>), String> {
+    let mut check_only = false;
+    let mut assume_yes = false;
+    let mut as_json = false;
+    let mut channel = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--check" => check_only = true,
+            "--yes" => assume_yes = true,
+            "--json" => as_json = true,
+            "--preview" => channel = Some("preview".to_string()),
+            "--stable" => channel = Some("stable".to_string()),
+            "--channel" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--channel requires stable or preview".to_string());
+                };
+                channel = Some(parse_cli_channel(value)?);
+                index += 1;
+            }
+            value if value.starts_with("--channel=") => {
+                channel = Some(parse_cli_channel(&value["--channel=".len()..])?);
+            }
+            other => {
+                return Err(format!("unknown update argument: {other}"));
+            }
+        }
+        index += 1;
+    }
+    Ok((check_only, assume_yes, as_json, channel))
+}
+
+/// Backing implementation for `fcode update`: `--check`, `--yes`, `--json`,
+/// `--channel <stable|preview>` (or `--preview` / `--stable`).
+pub async fn run_cli_update(args: &[String]) -> Result<(), String> {
+    let (check_only, assume_yes, as_json, channel) = parse_cli_update_args(args)?;
+
+    let mut config = UpdateConfig::load();
+    if let Some(channel) = channel {
+        config.channel = channel;
+    }
     let result = check_updates(&config, true).await;
 
     if as_json {
@@ -1650,6 +1710,91 @@ mod tests {
         assert!(validate_updater_url(&config, "http://127.0.0.1:9999/evil.exe").is_err());
         assert!(validate_updater_url(&config, "https://evil.example.com/evil.exe").is_err());
         assert!(validate_updater_url(&config, "https://user:pass@github.com/a/b").is_err());
+    }
+
+    #[test]
+    fn channel_normalization_accepts_preview_and_legacy_rc() {
+        assert_eq!(normalize_channel("preview"), "preview");
+        assert_eq!(normalize_channel(" PREVIEW "), "preview");
+        assert_eq!(normalize_channel("rc"), "preview");
+        assert_eq!(normalize_channel("stable"), "stable");
+        assert_eq!(normalize_channel("nightly"), "stable");
+        assert_eq!(parse_cli_channel("preview").as_deref(), Ok("preview"));
+        assert_eq!(parse_cli_channel("rc").as_deref(), Ok("preview"));
+        assert_eq!(parse_cli_channel("stable").as_deref(), Ok("stable"));
+        assert!(parse_cli_channel("nightly").is_err());
+        let parsed =
+            parse_cli_update_args(&["--check".to_string(), "--channel=preview".to_string()])
+                .expect("parse preview flags");
+        assert!(parsed.0);
+        assert_eq!(parsed.3.as_deref(), Some("preview"));
+    }
+
+    #[test]
+    fn preview_channel_selects_newest_rc_or_newer_stable() {
+        let dir = test_temp_dir();
+        let mut config = test_config(1, dir.path().join("update-check.json"), "1.0.0", false);
+        config.channel = "preview".to_string();
+        let release = |tag: &str, prerelease: bool| {
+            json!({
+                "tag_name": tag,
+                "name": format!("Release {tag}"),
+                "draft": false,
+                "prerelease": prerelease,
+                "html_url": format!("https://example.test/releases/{tag}"),
+                "body": "notes",
+                "assets": []
+            })
+        };
+        let rc_list = json!([
+            release("v1.1.0", false),
+            release("v1.2.0-rc.1", true),
+            release("v9.0.0-alpha.1", true),
+            release("v9.0.0-alpha.preview.1", true)
+        ]);
+        let rc_result = result_from_release_list(&config, &rc_list).expect("select rc");
+        assert_eq!(rc_result.latest_version.as_deref(), Some("v1.2.0-rc.1"));
+        assert!(rc_result.update_available);
+
+        let preview_list = json!([
+            release("v1.1.0", false),
+            release("v1.2.0-preview.1", true),
+            release("v9.0.0-alpha.1", true),
+            release("v9.0.0-alpha.preview.1", true)
+        ]);
+        let preview_result =
+            result_from_release_list(&config, &preview_list).expect("select preview");
+        assert_eq!(
+            preview_result.latest_version.as_deref(),
+            Some("v1.2.0-preview.1")
+        );
+        assert!(preview_result.update_available);
+
+        let stable_list = json!([
+            release("v1.1.0", false),
+            release("v1.2.0-rc.1", true),
+            release("v1.3.0", false)
+        ]);
+        let stable_result = result_from_release_list(&config, &stable_list)
+            .expect("newer stable wins over older rc");
+        assert_eq!(stable_result.latest_version.as_deref(), Some("v1.3.0"));
+        assert!(stable_result.update_available);
+    }
+
+    #[tokio::test]
+    async fn stable_channel_ignores_prerelease_tag_even_without_flag() {
+        let mock = spawn_mock_api("v1.1.0-rc.1", FAKE_ASSET_SHA256).await;
+        let dir = test_temp_dir();
+        let config = test_config(
+            mock.port,
+            dir.path().join("update-check.json"),
+            "1.0.0",
+            false,
+        );
+        let result = check_updates(&config, true).await;
+        assert_eq!(result.status, STATUS_UNAVAILABLE);
+        assert!(!result.update_available);
+        assert!(result.latest_version.is_none());
     }
 
     #[test]

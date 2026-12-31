@@ -1734,8 +1734,11 @@ async fn settings_patch(
         settings.update_check_enabled = v;
     }
     if let Some(v) = input.update_channel {
-        settings.update_channel = if v.trim().eq_ignore_ascii_case("rc") {
+        let trimmed = v.trim();
+        settings.update_channel = if trimmed.eq_ignore_ascii_case("rc") {
             "rc".to_string()
+        } else if trimmed.eq_ignore_ascii_case("preview") {
+            "preview".to_string()
         } else {
             "stable".to_string()
         };
@@ -1819,6 +1822,7 @@ mod tests {
                 text: "ok".to_string(),
                 reasoning: None,
                 usage: None,
+                attempts: 1,
             })
         }
 
@@ -1828,6 +1832,7 @@ mod tests {
                 reasoning: None,
                 usage: None,
                 calls: Vec::new(),
+                attempts: 1,
             })
         }
     }

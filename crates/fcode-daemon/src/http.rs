@@ -2537,6 +2537,7 @@ mod tests {
                 text: "ok".to_string(),
                 reasoning: None,
                 usage: None,
+                attempts: 1,
             })
         }
 
@@ -2546,6 +2547,7 @@ mod tests {
                 reasoning: None,
                 usage: None,
                 calls: Vec::new(),
+                attempts: 1,
             })
         }
     }
@@ -2567,6 +2569,7 @@ mod tests {
                     reasoning_tokens: None,
                     cached_input_tokens: None,
                 }),
+                attempts: 1,
             })
         }
     }

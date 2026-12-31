@@ -29,6 +29,14 @@ if [ -z "$version" ]; then
 fi
 echo "canonical version: $version"
 
+is_prerelease_version() {
+  printf '%s\n' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$'
+}
+
+is_stable_version() {
+  printf '%s\n' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'
+}
+
 check_eq() {
   local label="$1" actual="$2" expected="$3"
   if [ "$actual" != "$expected" ]; then
@@ -586,8 +594,20 @@ check_eq "website/package.json .version" "$pkg_version" "$version"
 echo "Checking website/public/releases.json top release..."
 release_version="$(json_string_field website/public/releases.json 'd => d.releases && d.releases[0] && d.releases[0].version' 'website/public/releases.json releases[0].version')"
 release_tag="$(json_string_field website/public/releases.json 'd => d.releases && d.releases[0] && d.releases[0].tag' 'website/public/releases.json releases[0].tag')"
-check_eq "website/public/releases.json releases[0].version" "$release_version" "$version"
-check_eq "website/public/releases.json releases[0].tag" "$release_tag" "v$version"
+# Prerelease workspace versions are not published as the public current
+# release, so the public site stays on the latest stable release.
+public_version="$version"
+if is_prerelease_version "$version"; then
+  public_version="$release_version"
+  if [ "$release_version" != "$version" ] && ! is_stable_version "$release_version"; then
+    echo "VERSION_PARITY_FAIL: prerelease workspace must keep website/public/releases.json on a stable release or the workspace version (found '$release_version')" >&2
+    fail=1
+  fi
+  check_eq "website/public/releases.json releases[0].tag" "$release_tag" "v$release_version"
+else
+  check_eq "website/public/releases.json releases[0].version" "$release_version" "$version"
+  check_eq "website/public/releases.json releases[0].tag" "$release_tag" "v$version"
+fi
 
 check_dist=0
 while [ "$#" -gt 0 ]; do
@@ -608,12 +628,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 echo "Checking website components and pages for current-release references..."
-if ! node_parity components "$version" \
+if ! node_parity components "$public_version" \
   website/.vitepress/theme/HomePage.vue \
   website/.vitepress/theme/SiteHeader.vue; then
   fail=1
 fi
-if ! node_parity pages "$version" website/.vitepress/pages.ts; then
+if ! node_parity pages "$public_version" website/.vitepress/pages.ts; then
   fail=1
 fi
 
@@ -638,7 +658,7 @@ check_changelog_heading() {
     return
   fi
   heading="${heading#\#\# v}"
-  check_eq "$file top release heading" "$heading" "$version"
+  check_eq "$file top release heading" "$heading" "$public_version"
 }
 
 check_changelog_heading website/changelog.md
@@ -648,7 +668,7 @@ check_dist_llms_file() {
   local file="$1"
   local kind="$2"
   echo "Checking generated $file current-release references..."
-  if ! node_parity llms "$version" "$kind" "$file"; then
+  if ! node_parity llms "$public_version" "$kind" "$file"; then
     fail=1
   fi
 }
@@ -659,7 +679,7 @@ if [ "$check_dist" -eq 1 ]; then
 fi
 
 echo "Checking docs and site copy for stale or mismatched current-version claims..."
-if ! node_parity claims "$version" \
+if ! node_parity claims "$public_version" \
   docs/USE_CASES.md \
   README.md \
   README.tr.md \
@@ -675,11 +695,11 @@ fi
 
 # Guard against a common drift: a docs status line that names another release
 # as the current one without marking it as historical evidence.
-if ! node_parity status "$version" docs/USE_CASES.md; then
+if ! node_parity status "$public_version" docs/USE_CASES.md; then
   fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi
-echo "VERSION_PARITY_OK: current release references match v$version"
+echo "VERSION_PARITY_OK: current release references match v$public_version"
