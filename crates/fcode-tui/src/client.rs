@@ -153,6 +153,47 @@ impl DaemonClient {
         self.get(&path).await
     }
 
+    /// Fetch evaluated status pills for one vertical pack.
+    pub async fn pack_status_pills(&self, vertical_id: &str, cwd: &str) -> Result<Value, String> {
+        self.get(&format!(
+            "/api/v1/verticals/{}/status-pills?cwd={}",
+            path_segment(vertical_id)?,
+            urlencode(cwd)
+        ))
+        .await
+    }
+
+    /// Fetch typed settings for one vertical pack.
+    pub async fn pack_settings(&self, vertical_id: &str) -> Result<Value, String> {
+        self.get(&format!(
+            "/api/v1/verticals/{}/settings",
+            path_segment(vertical_id)?
+        ))
+        .await
+    }
+
+    /// Save pack-scoped settings for one vertical pack.
+    pub async fn patch_pack_settings(
+        &self,
+        vertical_id: &str,
+        values: Value,
+    ) -> Result<Value, String> {
+        self.patch(
+            &format!("/api/v1/verticals/{}/settings", path_segment(vertical_id)?),
+            json!({ "values": values }),
+        )
+        .await
+    }
+
+    /// Execute one guided action through its owning plugin.
+    pub async fn execute_guided_action(&self, plugin: &str, body: Value) -> Result<Value, String> {
+        self.post(
+            &format!("/api/v1/plugins/{}/execute", path_segment(plugin)?),
+            body,
+        )
+        .await
+    }
+
     /// List notes for one session.
     pub async fn session_notes(&self, session: &str) -> Result<Value, String> {
         self.get(&format!(
@@ -782,6 +823,10 @@ pub enum UiEvent {
     SessionVertical(Value),
     /// Discovered vertical packs object.
     Verticals(Value),
+    /// Evaluated status pills payload for the active vertical pack.
+    StatusPills(Value),
+    /// Pack-scoped settings payload for the active vertical pack.
+    PackSettings(Value),
     /// Skills overlay rows.
     Skills(Vec<String>),
     /// Telemetry usage overlay rows.

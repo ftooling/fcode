@@ -358,6 +358,29 @@ pub(super) fn dispatch_slash(
                         if rows.is_empty() {
                             rows.push("active vertical declares no panels".to_string());
                         }
+                        match client.pack_settings(&vertical_id).await {
+                            Ok(value) => {
+                                let settings_rows = match fcode_tui::app::extensions::parse_pack_settings_payload(&value) {
+                                    Ok(settings) => {
+                                        let formatted = fcode_tui::app::extensions::format_pack_settings_rows(&settings);
+                                        if formatted.is_empty() {
+                                            vec!["  no pack settings declared".to_string()]
+                                        } else {
+                                            formatted
+                                        }
+                                    }
+                                    Err(error) => {
+                                        vec![format!("  invalid settings payload: {error}")]
+                                    }
+                                };
+                                let _ = tx.send(UiEvent::PackSettings(value));
+                                rows.push("◆ Settings".to_string());
+                                rows.extend(settings_rows);
+                            }
+                            Err(error) => {
+                                rows.push(format!("◆ Settings · error: {error}"));
+                            }
+                        }
                         rows
                     }
                     None => {
@@ -433,6 +456,7 @@ pub(super) fn dispatch_slash(
                         };
                         let client = client.clone();
                         let tx = tx.clone();
+                        let cwd = state.workspace.clone();
                         runtime.spawn(async move {
                             match client.set_session_vertical(&session, body).await {
                                 Ok(value) => {
@@ -440,7 +464,18 @@ pub(super) fn dispatch_slash(
                                         .as_str()
                                         .unwrap_or("cleared")
                                         .to_string();
+                                    let vertical_id =
+                                        value["vertical"]["id"].as_str().map(str::to_string);
                                     let _ = tx.send(UiEvent::SessionVertical(value));
+                                    if let Some(vertical_id) = vertical_id {
+                                        super::refresh_vertical_pack(
+                                            &client,
+                                            &tx,
+                                            &vertical_id,
+                                            &cwd,
+                                        )
+                                        .await;
+                                    }
                                     let _ = tx.send(UiEvent::ActionDone {
                                         message: format!("vertical · {label}"),
                                         session: None,
@@ -456,6 +491,125 @@ pub(super) fn dispatch_slash(
                     }
                     Ok(None) => state.set_status("no active session for vertical activation"),
                     Err(error) => state.set_status(format!("vertical failed: {error}")),
+                }
+            }
+        }
+        "/setting" => {
+            match state.active_vertical_id.clone() {
+                None => state.set_status("no active vertical · activate a pack with /vertical <id>"),
+                Some(vertical_id) if rest.is_empty() => {
+                    let client = client.clone();
+                    let tx = tx.clone();
+                    runtime.spawn(async move {
+                        match client.pack_settings(&vertical_id).await {
+                            Ok(value) => {
+                                let mut rows = vec!["◆ Settings".to_string()];
+                                match fcode_tui::app::extensions::parse_pack_settings_payload(&value)
+                                {
+                                    Ok(settings) => {
+                                        let formatted = fcode_tui::app::extensions::format_pack_settings_rows(&settings);
+                                        if formatted.is_empty() {
+                                            rows.push("  no pack settings declared".to_string());
+                                        } else {
+                                            rows.extend(formatted);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        rows.push(format!("  invalid settings payload: {error}"));
+                                    }
+                                }
+                                let _ = tx.send(UiEvent::PackSettings(value));
+                                let _ = tx.send(UiEvent::Panels(rows));
+                            }
+                            Err(error) => {
+                                let _ = tx.send(UiEvent::Error(format!(
+                                    "settings failed: {error}"
+                                )));
+                            }
+                        }
+                    });
+                }
+                Some(vertical_id) => {
+                    match fcode_tui::app::extensions::parse_setting_arguments(rest) {
+                        Ok(values) => {
+                            let client = client.clone();
+                            let tx = tx.clone();
+                            runtime.spawn(async move {
+                                match client.patch_pack_settings(&vertical_id, values).await {
+                                    Ok(value) => {
+                                        let _ = tx.send(UiEvent::PackSettings(value));
+                                        let _ = tx.send(UiEvent::ActionDone {
+                                            message: format!("settings saved · {vertical_id}"),
+                                            session: None,
+                                        });
+                                    }
+                                    Err(error) => {
+                                        let _ = tx.send(UiEvent::Error(format!(
+                                            "settings failed: {error}"
+                                        )));
+                                    }
+                                }
+                            });
+                        }
+                        Err(error) => state.set_status(error),
+                    }
+                }
+            }
+        }
+        "/action" => {
+            match state.active_vertical_id.clone() {
+                None => state.set_status("no active vertical · activate a pack with /vertical <id>"),
+                Some(vertical_id) => {
+                    match fcode_tui::app::extensions::parse_guided_action_arguments(rest) {
+                        Err(error) => state.set_status(error),
+                        Ok((action_id, fields)) => {
+                            let plugin = state
+                                .vertical_packs
+                                .iter()
+                                .find(|pack| pack["id"].as_str() == Some(vertical_id.as_str()))
+                                .and_then(|pack| pack["plugin"].as_str())
+                                .map(str::to_string);
+                            let Some(plugin) = plugin else {
+                                state.set_status(format!(
+                                    "vertical `{vertical_id}` is not loaded"
+                                ));
+                                return Ok(None);
+                            };
+                            let body = json!({
+                                "action": action_id,
+                                "fields": fields,
+                                "vertical": vertical_id,
+                                "cwd": state.workspace.clone(),
+                            });
+                            let client = client.clone();
+                            let tx = tx.clone();
+                            runtime.spawn(async move {
+                                match client.execute_guided_action(&plugin, body).await {
+                                    Ok(value) => {
+                                        let output = value["output"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .replace('\n', " ");
+                                        let preview: String = output.trim().chars().take(80).collect();
+                                        let message = if preview.is_empty() {
+                                            format!("action `{action_id}` ok")
+                                        } else {
+                                            format!("action `{action_id}` ok · {preview}")
+                                        };
+                                        let _ = tx.send(UiEvent::ActionDone {
+                                            message,
+                                            session: None,
+                                        });
+                                    }
+                                    Err(error) => {
+                                        let _ = tx.send(UiEvent::Error(format!(
+                                            "action failed: {error}"
+                                        )));
+                                    }
+                                }
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -2234,8 +2388,20 @@ fn format_panel_rows(kind: &str, data: &Value) -> Vec<String> {
         }
         "action_bar" => {
             for action in data["actions"].as_array().into_iter().flatten() {
+                let id = action["id"].as_str().unwrap_or("");
+                let fields = match fcode_tui::app::extensions::parse_guided_action_fields(
+                    action.get("fields"),
+                ) {
+                    Ok(fields) => fcode_tui::app::extensions::format_guided_fields_summary(&fields),
+                    Err(error) => format!("invalid fields: {error}"),
+                };
+                let hint = if fields.is_empty() {
+                    "(run from Desktop or plugin command)".to_string()
+                } else {
+                    format!("fields: {fields} · /action {id} key=value")
+                };
                 rows.push(format!(
-                    "  {} -> {} {} (run from Desktop or plugin command)",
+                    "  {} -> {} {} · {}",
                     action["label"].as_str().unwrap_or(""),
                     action["command"].as_str().unwrap_or(""),
                     action["args"]
@@ -2244,7 +2410,8 @@ fn format_panel_rows(kind: &str, data: &Value) -> Vec<String> {
                         .flatten()
                         .filter_map(|value| value.as_str())
                         .collect::<Vec<_>>()
-                        .join(" ")
+                        .join(" "),
+                    hint
                 ));
             }
         }
@@ -2540,6 +2707,31 @@ pub(super) mod tests {
             &json!({"columns": ["A", "B"], "rows": [["1", "2"]]}),
         );
         assert_eq!(table.join("\n"), "  | A | B |\n  | 1 | 2 |");
+        let actions = format_panel_rows(
+            "action_bar",
+            &json!({
+                "schema_version": 1,
+                "kind": "action_bar",
+                "actions": [{
+                    "id": "run",
+                    "label": "Run",
+                    "command": "run",
+                    "args": [],
+                    "fields": [
+                        {"key": "target", "label": "Target", "kind": "string", "required": true}
+                    ]
+                }]
+            }),
+        );
+        let rendered_actions = actions.join("\n");
+        assert!(
+            rendered_actions.contains("fields: target:string*"),
+            "{rendered_actions}"
+        );
+        assert!(
+            rendered_actions.contains("/action run"),
+            "{rendered_actions}"
+        );
     }
 
     #[test]

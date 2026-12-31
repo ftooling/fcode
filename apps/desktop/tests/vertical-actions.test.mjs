@@ -42,7 +42,7 @@ function loadTsModule(rel, stubs = {}) {
       return `const { ${bound} } = globalThis.__verticalTestStubs[${JSON.stringify(spec)}];`;
     })
     .replace(/export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\s)/g, "")
-    .replace(/export\s*\{[^}]*\};?/g, "");
+    .replace(/export\s*\{[^}]*\}(?:\s*from\s*["'][^"']+["'])?;?/g, "");
   const body = `"use strict";\n${transformed}\nreturn { ${[...exportNames].join(", ")} };`;
   const factory = new Function(body);
   const previous = globalThis.__verticalTestStubs;
@@ -54,6 +54,8 @@ function loadTsModule(rel, stubs = {}) {
   }
 }
 
+const contracts = loadTsModule("src/lib/vertical-contracts.ts");
+
 function makeStorage() {
   const values = new Map();
   return {
@@ -63,8 +65,10 @@ function makeStorage() {
   };
 }
 
-function createHarness() {
+function createHarness({ onGet, onPost, onPut } = {}) {
   const calls = [];
+  const gets = [];
+  const puts = [];
   const toasts = [];
   const pack = {
     id: "fmath",
@@ -83,6 +87,10 @@ function createHarness() {
     activeVerticalMode: null,
     verticalPacks: [pack],
     verticalPanelData: {},
+    verticalStatusPills: [],
+    verticalStatusPillsError: "",
+    verticalSettings: [],
+    verticalSettingsError: "",
     messages: [],
     permissionMode: "ask",
   };
@@ -97,9 +105,13 @@ function createHarness() {
   };
   const api = loadTsModule("src/state/actions-vertical.ts", {
     "../api/client": {
-      apiGet: async () => ({}),
+      apiGet: async (path) => {
+        gets.push(path);
+        return onGet ? onGet(path) : {};
+      },
       apiPost: async (path, body) => {
         calls.push({ path, body });
+        if (onPost) return onPost(path, body);
         if (path.endsWith("/vertical")) {
           const mode = pack.modes.find((item) => item.slash_command === body.slash_command) ?? null;
           return { vertical: pack, mode, permission_mode: "plan" };
@@ -111,8 +123,13 @@ function createHarness() {
           output: "exported",
         };
       },
+      apiPut: async (path, body) => {
+        puts.push({ path, body });
+        return onPut ? onPut(path, body) : {};
+      },
       apiDelete: async () => ({}),
     },
+    "../lib/vertical-contracts": contracts,
     "../i18n": { t: (key) => key },
     "./types": { PERMISSION_MODES: ["ask", "plan", "auto-edit", "swarm-auto"] },
     "./store": { resolvedTheme: () => "dark", state },
@@ -124,7 +141,7 @@ function createHarness() {
       },
     },
   });
-  return { api, state, calls, toasts };
+  return { api, state, calls, gets, puts, toasts, pack };
 }
 
 test("vertical panel mode slash commands activate the matching vertical mode", async () => {
@@ -156,4 +173,269 @@ test("vertical panel plugin commands forward extra args unchanged", async () => 
   });
   assert.equal(state.messages.length, 2);
   assert.match(state.messages[0].text, /\/math-export · fmath\nexported/);
+});
+
+
+test("vertical status pills load, validate, and fail closed on malformed payloads", async () => {
+  const { api, state, gets } = createHarness({
+    onGet: (path) => {
+      if (path.startsWith("/api/v1/verticals/fmath/status-pills")) {
+        return {
+          status_pills: [
+            { id: "health", label: "Health", tone: "ok", ok: true, text: "healthy" },
+            { id: "broken", label: "Broken", tone: "danger", ok: false, text: null, error: "bad json" },
+          ],
+        };
+      }
+      if (path === "/api/v1/verticals/fmath/settings") {
+        return { settings: [] };
+      }
+      return {};
+    },
+  });
+  state.activeVertical = { id: "fmath", plugin: "fmath" };
+
+  await api.loadVerticalStatusPills();
+  assert.deepEqual(gets, [
+    "/api/v1/verticals/fmath/status-pills?cwd=%2Fworkspace%2Fproject",
+  ]);
+  assert.equal(state.verticalStatusPills.length, 2);
+  assert.equal(state.verticalStatusPills[0].text, "healthy");
+  assert.equal(state.verticalStatusPills[1].error, "bad json");
+  assert.equal(state.verticalStatusPillsError, "");
+
+  const { api: badApi, state: badState } = createHarness({
+    onGet: () => ({ status_pills: [{ id: "bad", label: "Bad", ok: "yes" }] }),
+  });
+  badState.activeVertical = { id: "fmath", plugin: "fmath" };
+  await badApi.loadVerticalStatusPills();
+  assert.deepEqual(badState.verticalStatusPills, []);
+  assert.match(badState.verticalStatusPillsError, /ok must be a boolean/);
+});
+
+test("vertical settings load and save validated payloads through the daemon", async () => {
+  const settingsPayload = {
+    settings: [
+      { key: "endpoint", label: "Endpoint", kind: "string", value: "https://example.test", persisted: false, options: [] },
+      { key: "retries", label: "Retries", kind: "number", value: 2, persisted: true, options: [], min: 0, max: 5 },
+      { key: "enabled", label: "Enabled", kind: "bool", value: false, persisted: false, options: [] },
+      { key: "mode", label: "Mode", kind: "enum", value: "safe", persisted: false, options: ["fast", "safe"] },
+    ],
+  };
+  const { api, state, puts, toasts } = createHarness({
+    onGet: (path) => {
+      if (path === "/api/v1/verticals/fmath/settings") return settingsPayload;
+      if (path.startsWith("/api/v1/verticals/fmath/status-pills")) return { status_pills: [] };
+      return {};
+    },
+    onPut: () => ({ ...settingsPayload, settings: settingsPayload.settings.map((entry) => ({ ...entry, persisted: true })) }),
+  });
+  state.activeVertical = { id: "fmath", plugin: "fmath" };
+
+  await api.loadVerticalSettings();
+  assert.equal(state.verticalSettings.length, 4);
+  assert.equal(state.verticalSettings[1].value, 2);
+  assert.equal(state.verticalSettingsError, "");
+
+  const ok = await api.saveVerticalSettings({ retries: 4, enabled: true, mode: "fast" });
+  assert.equal(ok, true);
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0].path, "/api/v1/verticals/fmath/settings");
+  assert.deepEqual(puts[0].body, { values: { retries: 4, enabled: true, mode: "fast" } });
+  assert.equal(state.verticalSettings[1].persisted, true);
+  assert.ok(toasts.includes("vertical.settingsSaved"));
+
+  const { api: failApi, state: failState, toasts: failToasts } = createHarness({
+    onPut: () => {
+      throw new Error("daemon offline");
+    },
+  });
+  failState.activeVertical = { id: "fmath", plugin: "fmath" };
+  const failed = await failApi.saveVerticalSettings({ retries: 4 });
+  assert.equal(failed, false);
+  assert.match(failToasts[0], /vertical.settingsFailed/);
+});
+
+test("vertical guided actions validate fields and execute through the plugin endpoint", async () => {
+  const { api, state, calls, gets, toasts } = createHarness({
+    onGet: (path) => {
+      if (path.startsWith("/api/v1/verticals/fmath/status-pills")) return { status_pills: [] };
+      if (path === "/api/v1/verticals/fmath/settings") return { settings: [] };
+      return {};
+    },
+    onPost: () => ({ ok: true, output: "ran guided action" }),
+  });
+  state.activeVertical = { id: "fmath", plugin: "fmath" };
+
+  const fields = contracts.parseGuidedActionFields([
+    { key: "target", label: "Target", kind: "string", required: true, min_length: 2, max_length: 12 },
+    { key: "mode", label: "Mode", kind: "enum", options: ["fast", "safe"], default: "safe" },
+    { key: "count", label: "Count", kind: "number", min: 0, max: 5 },
+    { key: "dry_run", label: "Dry run", kind: "bool" },
+  ]);
+  const built = contracts.buildGuidedFieldsPayload(fields, {
+    target: "main.rs",
+    mode: "fast",
+    count: "3",
+    dry_run: true,
+  });
+  assert.equal(built.ok, true);
+  assert.deepEqual(built.values, { target: "main.rs", mode: "fast", count: 3, dry_run: true });
+
+  const invalid = contracts.buildGuidedFieldsPayload(fields, { target: "x", mode: "slow", count: "9" });
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.error, /at least 2 characters/);
+
+  const ok = await api.runVerticalGuidedAction({
+    panelId: "actions",
+    actionId: "run",
+    command: "run",
+    fields: built.values,
+  });
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, "/api/v1/plugins/fmath/execute");
+  assert.deepEqual(calls[0].body, {
+    command: "run",
+    action: "run",
+    fields: { target: "main.rs", mode: "fast", count: 3, dry_run: true },
+    cwd: "/workspace/project",
+    vertical: "fmath",
+    panel: "actions",
+  });
+  assert.equal(state.messages.length, 1);
+  assert.match(state.messages[0].text, /run · fmath\nran guided action/);
+  assert.ok(toasts.includes("vertical.panelActionOk"));
+  assert.ok(gets.some((path) => path.startsWith("/api/v1/verticals/fmath/status-pills")));
+  assert.ok(gets.includes("/api/v1/verticals/fmath/settings"));
+});
+
+test("declarative validators reject oversized and malformed payloads", () => {
+  assert.throws(
+    () => contracts.parseStatusPillsPayload({ status_pills: new Array(13).fill({ id: "x", label: "X", ok: true, text: "y" }) }),
+    /exceeds 12 entries/,
+  );
+  assert.throws(
+    () => contracts.parseStatusPillsPayload({ status_pills: [{ id: "x", label: "X", tone: "evil", ok: true, text: "y" }] }),
+    /tone is invalid/,
+  );
+  assert.throws(
+    () => contracts.parsePackSettingsPayload({
+      settings: [{ key: "mode", label: "Mode", kind: "enum", value: "other", options: ["fast", "safe"] }],
+    }),
+    /not a declared option/,
+  );
+  assert.throws(
+    () => contracts.parseGuidedActionFields([{ key: "mode", label: "Mode", kind: "enum" }]),
+    /options must not be empty/,
+  );
+  const badSetting = contracts.buildSettingsValuesPayload(
+    contracts.parsePackSettingsPayload({ settings: [{ key: "retries", label: "Retries", kind: "number", value: 1, options: [], min: 0, max: 5 }] }),
+    { retries: "9" },
+  );
+  assert.equal(badSetting.ok, false);
+  assert.match(badSetting.error, /must be at most 5/);
+});
+
+function loadVerticalPanelsModule(activePack) {
+  const t = (key, params = {}) => {
+    const suffix = Object.entries(params)
+      .map(([name, value]) => `${name}=${value}`)
+      .join(",");
+    return suffix ? `${key}(${suffix})` : key;
+  };
+  return loadTsModule("src/components/vertical-panels.ts", {
+    "../i18n": { t },
+    "../lib/format": { escapeHtml },
+    "../lib/vertical-contracts": contracts,
+    "../state/store": { state: { activeVertical: activePack, verticalPanelData: {} } },
+  });
+}
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+test("panels render escaped status pills, settings forms, and guided action fields", () => {
+  const pack = {
+    id: "fmath",
+    plugin: "fmath",
+    display_name: "fMath",
+    panels: [
+      {
+        id: "actions",
+        title: "Actions",
+        kind: "action_bar",
+        slot: "inspector",
+        actions: [
+          {
+            id: "run",
+            label: "Run <script>",
+            command: "run",
+            fields: [
+              { key: "target", label: "Target", kind: "string", required: true, max_length: 20 },
+              { key: "mode", label: "Mode", kind: "enum", options: ["fast", "safe"], default: "safe" },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const panels = loadVerticalPanelsModule(pack);
+
+  const pills = panels.renderStatusPillsMarkup([
+    { id: "health", label: "Health", tone: "ok", ok: true, text: "healthy" },
+    { id: "broken", label: "Broken", tone: "danger", ok: false, text: null, error: "<bad>" },
+  ]);
+  assert.match(pills, /class="vertical-status-pill tone-ok"/);
+  assert.match(pills, /data-vertical-status-pill="health"/);
+  assert.match(pills, /<strong>healthy<\/strong>/);
+  assert.match(pills, /tone-danger vertical-status-pill-failed/);
+  assert.match(pills, /&lt;bad&gt;/);
+  assert.doesNotMatch(pills, /<bad>/);
+  assert.match(
+    panels.renderStatusPillsMarkup({ status_pills: [{ id: "bad", label: "Bad", ok: "yes" }] }),
+    /vertical\.statusPillsInvalid/,
+  );
+  assert.match(
+    panels.renderStatusPillsMarkup([], "payload too large"),
+    /vertical-status-pills-error[^>]*>payload too large/,
+  );
+
+  const settings = panels.renderSettingsFormMarkup(pack, [
+    { key: "endpoint", label: "Endpoint", kind: "string", value: "https://example.test", persisted: true, options: [] },
+    { key: "retries", label: "Retries", kind: "number", value: 2, persisted: false, options: [], min: 0, max: 5 },
+    { key: "enabled", label: "Enabled", kind: "bool", value: true, persisted: false, options: [] },
+    { key: "mode", label: "Mode", kind: "enum", value: "safe", persisted: false, options: ["fast", "safe"] },
+  ]);
+  assert.match(settings, /data-vertical-settings-form="1"/);
+  assert.match(settings, /data-vertical-target="fmath"/);
+  assert.match(settings, /name="endpoint"/);
+  assert.match(settings, /type="checkbox" [^>]*checked/);
+  assert.match(settings, /<option value="safe" selected>safe<\/option>/);
+  assert.match(
+    panels.renderSettingsFormMarkup(pack, [{ key: "bad key", label: "Bad", kind: "string" }]),
+    /vertical\.settingsInvalid/,
+  );
+
+  const panelHtml = panels.renderPanelSlot("inspector");
+  assert.match(panelHtml, /data-vertical-action-form="1"/);
+  assert.match(panelHtml, /data-vertical-action="run"/);
+  assert.match(panelHtml, /data-vertical-command="run"/);
+  assert.match(panelHtml, /data-vertical-field="target"/);
+  assert.match(panelHtml, /data-vertical-field="mode"/);
+  assert.match(panelHtml, /Run &lt;script&gt;/);
+
+  const malformedPack = {
+    ...pack,
+    panels: [{ ...pack.panels[0], actions: [{ id: "bad", label: "Bad", command: "run", fields: [{ key: "mode", label: "Mode", kind: "enum" }] }] }],
+  };
+  const malformed = loadVerticalPanelsModule(malformedPack).renderPanelSlot("inspector");
+  assert.match(malformed, /vertical-panel-error/);
+  assert.match(malformed, /vertical\.invalidActionFields/);
 });

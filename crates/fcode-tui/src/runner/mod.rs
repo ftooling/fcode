@@ -217,6 +217,7 @@ to connect one, then run `fcode doctor` if checks still fail (or pass `--model <
         let client = client.clone();
         let tx = tx.clone();
         let active_session = Arc::clone(&active_session);
+        let startup_cwd = state.workspace.clone();
         runtime.spawn(async move {
             if let Ok(value) = client.verticals().await {
                 let _ = tx.send(UiEvent::Verticals(value));
@@ -225,7 +226,11 @@ to connect one, then run `fcode doctor` if checks still fail (or pass `--model <
             if let Some(session) = selected
                 && let Ok(value) = client.session_vertical(&session).await
             {
+                let vertical = value["vertical"]["id"].as_str().map(str::to_string);
                 let _ = tx.send(UiEvent::SessionVertical(value));
+                if let Some(vertical_id) = vertical {
+                    refresh_vertical_pack(&client, &tx, &vertical_id, &startup_cwd).await;
+                }
             }
         });
     }
@@ -562,17 +567,26 @@ pub(super) fn apply_ui_event(
         UiEvent::SessionVertical(value) => {
             let pack = &value["vertical"];
             let mode = &value["mode"];
+            let next_id = pack["id"].as_str().map(str::to_string);
+            if next_id != state.active_vertical_id {
+                state.clear_vertical_extensions();
+            }
             state.active_vertical = pack["display_name"]
                 .as_str()
                 .map(str::to_string)
-                .or_else(|| pack["id"].as_str().map(str::to_string));
-            state.active_vertical_id = pack["id"].as_str().map(str::to_string);
+                .or_else(|| next_id.clone());
+            state.active_vertical_id = next_id;
             state.active_vertical_accent = pack["accent_hex"].as_str().map(str::to_string);
             state.active_mode = mode["id"].as_str().map(str::to_string);
+            if state.active_vertical_id.is_none() {
+                state.clear_vertical_extensions();
+            }
             if let Some(permission) = value["permission_mode"].as_str() {
                 state.permission_mode = permission.to_string();
             }
         }
+        UiEvent::StatusPills(value) => state.apply_status_pills_payload(&value),
+        UiEvent::PackSettings(value) => state.apply_pack_settings_payload(&value),
         UiEvent::Skills(rows) => {
             state.skills_rows = rows;
             state.open_mode(Mode::Skills);
@@ -596,6 +610,21 @@ pub(super) fn apply_ui_event(
             state.set_status(format!("renamed · {title}"));
         }
         UiEvent::Error(error) => state.set_status(error),
+    }
+}
+
+/// Refresh status pills and pack-scoped settings for one active vertical.
+pub(super) async fn refresh_vertical_pack(
+    client: &DaemonClient,
+    tx: &mpsc::SyncSender<UiEvent>,
+    vertical_id: &str,
+    cwd: &str,
+) {
+    if let Ok(value) = client.pack_status_pills(vertical_id, cwd).await {
+        let _ = tx.send(UiEvent::StatusPills(value));
+    }
+    if let Ok(value) = client.pack_settings(vertical_id).await {
+        let _ = tx.send(UiEvent::PackSettings(value));
     }
 }
 

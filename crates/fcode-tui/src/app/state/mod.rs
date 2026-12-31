@@ -5,6 +5,7 @@
 
 use super::animation::AnimationState;
 use super::commands::{COMMANDS, Command};
+use super::extensions::{PackSetting, StatusPill};
 use crate::i18n::{self, Locale, Strings};
 use ratatui::style::Color;
 use serde_json::Value;
@@ -121,6 +122,14 @@ pub struct AppState {
     pub active_mode: Option<String>,
     /// Cached lines for `/panels` overlay.
     pub panels_rows: Vec<String>,
+    /// Validated statusline/header pills for the active vertical pack.
+    pub status_pills: Vec<StatusPill>,
+    /// Last fail-closed status pill payload error, if any.
+    pub status_pills_error: Option<String>,
+    /// Validated pack-scoped settings for the active vertical pack.
+    pub pack_settings: Vec<PackSetting>,
+    /// Last fail-closed pack settings payload error, if any.
+    pub pack_settings_error: Option<String>,
     /// Cached per-session notes.
     pub notes: Vec<Value>,
     /// Cached lines for `/notes` overlay.
@@ -238,6 +247,10 @@ impl Default for AppState {
             active_vertical_accent: None,
             active_mode: None,
             panels_rows: Vec::new(),
+            status_pills: Vec::new(),
+            status_pills_error: None,
+            pack_settings: Vec::new(),
+            pack_settings_error: None,
             notes: Vec::new(),
             notes_rows: Vec::new(),
             skills_rows: Vec::new(),
@@ -491,6 +504,43 @@ impl AppState {
             return ("verified", "✔", SUCCESS);
         }
         ("idle", "◇", MUTED)
+    }
+
+    /// Apply one status pill payload, clearing stale pills on malformed or
+    /// oversized input so untrusted data never reaches rendering.
+    pub fn apply_status_pills_payload(&mut self, payload: &Value) {
+        match super::extensions::parse_status_pills_payload(payload) {
+            Ok(pills) => {
+                self.status_pills = pills;
+                self.status_pills_error = None;
+            }
+            Err(error) => {
+                self.status_pills.clear();
+                self.status_pills_error = Some(error);
+            }
+        }
+    }
+
+    /// Apply one pack settings payload, failing closed on bad input.
+    pub fn apply_pack_settings_payload(&mut self, payload: &Value) {
+        match super::extensions::parse_pack_settings_payload(payload) {
+            Ok(settings) => {
+                self.pack_settings = settings;
+                self.pack_settings_error = None;
+            }
+            Err(error) => {
+                self.pack_settings.clear();
+                self.pack_settings_error = Some(error);
+            }
+        }
+    }
+
+    /// Clear pack-scoped extension state when no vertical is active.
+    pub fn clear_vertical_extensions(&mut self) {
+        self.status_pills.clear();
+        self.status_pills_error = None;
+        self.pack_settings.clear();
+        self.pack_settings_error = None;
     }
 
     /// Commands matching the current slash prefix.

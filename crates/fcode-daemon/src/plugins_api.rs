@@ -14,7 +14,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+
+use fcode_plugin::manifest::{PluginSettingDef, PluginStatusPillDef};
 
 use tokio::io::AsyncReadExt;
 
@@ -232,23 +234,541 @@ fn root_path_of(runtime: &fcode_plugin::CordisRuntime, name: &str) -> Option<Pat
         .map(|plugin| PathBuf::from(plugin.path))
 }
 
+/// Maximum bytes accepted from one status pill source command.
+const MAX_STATUS_PILL_OUTPUT_BYTES: usize = 4 * 1024;
+/// Maximum bytes accepted for one rendered status pill value.
+const MAX_STATUS_PILL_TEXT_BYTES: usize = 64;
+/// Maximum characters kept in a fail-closed status pill error detail.
+const MAX_STATUS_PILL_ERROR_CHARS: usize = 160;
+/// Status pill source commands are bounded in time as well as output size.
+const STATUS_PILL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The persisted pack-scoped settings store, stored next to the shared
+/// `plugins-enabled.json` file so tests and embedded hosts never touch the real
+/// user config directory.
+fn plugin_settings_path_for(root: &FsPath) -> PathBuf {
+    root.parent()
+        .map(|parent| parent.join("plugins-settings.json"))
+        .unwrap_or_else(|| fcode_provider::config_store::config_dir().join("plugins-settings.json"))
+}
+
+fn settings_lock_path(path: &FsPath) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+fn is_control_char(ch: char) -> bool {
+    let code = ch as u32;
+    code <= 0x1f || (0x7f..=0x9f).contains(&code)
+}
+
+fn read_settings_document(path: &FsPath) -> Result<Value, String> {
+    let mut value = match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let parsed: Value = serde_json::from_str(&text)
+                .map_err(|error| format!("{} must be valid JSON: {error}", path.display()))?;
+            if !parsed.is_object() {
+                return Err(format!("{} must be a JSON object", path.display()));
+            }
+            parsed
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            json!({ "version": 1, "settings": {} })
+        }
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    match value.get("settings") {
+        None => {
+            value["settings"] = json!({});
+        }
+        Some(Value::Object(_)) => {}
+        Some(_) => {
+            return Err(format!(
+                "{} field `settings` must be an object",
+                path.display()
+            ));
+        }
+    }
+    Ok(value)
+}
+
+fn persisted_settings_map(document: &Value, plugin: &str) -> Map<String, Value> {
+    document
+        .get("settings")
+        .and_then(|settings| settings.get(plugin))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn write_pack_settings(
+    path: &FsPath,
+    plugin: &str,
+    values: &Map<String, Value>,
+) -> Result<(), String> {
+    use fs2::FileExt;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(settings_lock_path(path))
+        .map_err(|error| format!("cannot open plugin settings lock: {error}"))?;
+    lock.lock_exclusive()
+        .map_err(|error| format!("cannot lock plugin settings: {error}"))?;
+    let result = (|| {
+        let mut document = read_settings_document(path)?;
+        let settings = document
+            .get_mut("settings")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| format!("{} field `settings` must be an object", path.display()))?;
+        if values.is_empty() {
+            settings.remove(plugin);
+        } else {
+            settings.insert(plugin.to_string(), Value::Object(values.clone()));
+        }
+        let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
+        crate::config_raw::atomic_write(path, &text)
+    })();
+    let _ = FileExt::unlock(&lock);
+    result
+}
+
+fn validate_typed_value(
+    kind: &str,
+    options: &[String],
+    min: Option<f64>,
+    max: Option<f64>,
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+    value: &Value,
+) -> Result<(), String> {
+    match kind {
+        "bool" => {
+            if value.is_boolean() {
+                Ok(())
+            } else {
+                Err("must be a boolean".to_string())
+            }
+        }
+        "string" => {
+            let Some(text) = value.as_str() else {
+                return Err("must be a string".to_string());
+            };
+            if text.chars().any(is_control_char) {
+                return Err("must not contain control characters".to_string());
+            }
+            let chars = text.chars().count();
+            if let Some(min_length) = min_length
+                && chars < min_length
+            {
+                return Err(format!("must be at least {min_length} characters"));
+            }
+            if let Some(max_length) = max_length
+                && (chars > max_length || text.len() > max_length)
+            {
+                return Err(format!("must be at most {max_length} characters"));
+            }
+            if text.len() > fcode_plugin::MAX_PANEL_STRING_CHARS {
+                return Err(format!(
+                    "must be at most {} bytes",
+                    fcode_plugin::MAX_PANEL_STRING_CHARS
+                ));
+            }
+            Ok(())
+        }
+        "enum" => {
+            let Some(text) = value.as_str() else {
+                return Err("must be a string".to_string());
+            };
+            if options.iter().any(|option| option == text) {
+                Ok(())
+            } else {
+                Err("must match one of the declared options".to_string())
+            }
+        }
+        "number" => {
+            let Some(number) = value.as_f64() else {
+                return Err("must be a number".to_string());
+            };
+            if !number.is_finite() {
+                return Err("must be a finite number".to_string());
+            }
+            if let Some(min) = min
+                && number < min
+            {
+                return Err(format!("must be at least {min}"));
+            }
+            if let Some(max) = max
+                && number > max
+            {
+                return Err(format!("must be at most {max}"));
+            }
+            Ok(())
+        }
+        other => Err(format!("unsupported type `{other}`")),
+    }
+}
+
+fn validate_setting_values(
+    definitions: &[PluginSettingDef],
+    values: &Map<String, Value>,
+) -> Result<(), String> {
+    for (key, value) in values {
+        let Some(definition) = definitions.iter().find(|entry| entry.key == *key) else {
+            return Err(format!("unknown setting `{key}`"));
+        };
+        validate_typed_value(
+            &definition.kind,
+            &definition.options,
+            definition.min,
+            definition.max,
+            definition.min_length,
+            definition.max_length,
+            value,
+        )
+        .map_err(|error| format!("invalid setting `{key}`: {error}"))?;
+    }
+    Ok(())
+}
+
+fn effective_setting_value(
+    definition: &PluginSettingDef,
+    persisted: &Map<String, Value>,
+) -> (Value, bool) {
+    if let Some(value) = persisted.get(&definition.key)
+        && validate_typed_value(
+            &definition.kind,
+            &definition.options,
+            definition.min,
+            definition.max,
+            definition.min_length,
+            definition.max_length,
+            value,
+        )
+        .is_ok()
+    {
+        return (value.clone(), true);
+    }
+    (definition.default.clone().unwrap_or(Value::Null), false)
+}
+
+fn enriched_settings(
+    definitions: &[PluginSettingDef],
+    persisted: &Map<String, Value>,
+) -> (Vec<Value>, Map<String, Value>) {
+    let mut settings = Vec::with_capacity(definitions.len());
+    let mut values = Map::new();
+    for definition in definitions {
+        let (value, is_persisted) = effective_setting_value(definition, persisted);
+        values.insert(definition.key.clone(), value.clone());
+        let mut entry = serde_json::to_value(definition).unwrap_or_else(|_| json!({}));
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("value".to_string(), value);
+            object.insert("persisted".to_string(), json!(is_persisted));
+        }
+        settings.push(entry);
+    }
+    (settings, values)
+}
+
+fn parse_settings_submission(body: &Value) -> Result<Map<String, Value>, ApiError> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("settings body must be a JSON object"))?;
+    if object.len() == 1
+        && let Some(values) = object.get("values")
+    {
+        return values
+            .as_object()
+            .cloned()
+            .ok_or_else(|| ApiError::bad_request("`values` must be a JSON object"));
+    }
+    Ok(object.clone())
+}
+
+fn sanitize_status_error(message: &str) -> String {
+    let cleaned: String = message
+        .chars()
+        .filter(|ch| !is_control_char(*ch))
+        .take(MAX_STATUS_PILL_ERROR_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "status pill evaluation failed".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn validate_status_pill_text(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("status text is empty".to_string());
+    }
+    if text.len() > MAX_STATUS_PILL_TEXT_BYTES {
+        return Err(format!(
+            "status text exceeds {MAX_STATUS_PILL_TEXT_BYTES} bytes"
+        ));
+    }
+    if text.chars().any(is_control_char) {
+        return Err("status text contains control characters".to_string());
+    }
+    Ok(())
+}
+
+fn parse_status_pill_output(output: &str) -> Result<String, String> {
+    let parsed: Value = serde_json::from_str(output)
+        .map_err(|_| "status command returned invalid JSON".to_string())?;
+    let text = match &parsed {
+        Value::String(text) => text.clone(),
+        Value::Object(object) => {
+            if let Some(text) = object.get("text").and_then(Value::as_str) {
+                text.to_string()
+            } else if let Some(value) = object.get("value").and_then(Value::as_str) {
+                value.to_string()
+            } else {
+                return Err("status JSON must contain string text or value".to_string());
+            }
+        }
+        _ => return Err("status JSON must be a string or object".to_string()),
+    };
+    validate_status_pill_text(&text)?;
+    Ok(text)
+}
+
+#[derive(Debug, Clone)]
+struct PillEvaluation {
+    text: Option<String>,
+    error: Option<String>,
+}
+
+impl PillEvaluation {
+    fn ok(text: String) -> Self {
+        Self {
+            text: Some(text),
+            error: None,
+        }
+    }
+
+    fn failed(error: String) -> Self {
+        Self {
+            text: None,
+            error: Some(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PillJob {
+    plugin: String,
+    index: usize,
+    definition: PluginStatusPillDef,
+    command: Option<Result<fcode_plugin::PluginCommand, String>>,
+}
+
+fn resolve_pill_command(
+    runtime: &fcode_plugin::CordisRuntime,
+    plugin: &str,
+    source: &str,
+) -> Result<fcode_plugin::PluginCommand, String> {
+    let needle = source.trim().trim_start_matches('/');
+    let declared_name = runtime
+        .declared_command_names_for_plugin(plugin)
+        .into_iter()
+        .find(|name| name.trim().trim_start_matches('/') == needle)
+        .ok_or_else(|| format!("declared command `{source}` not found"))?;
+    runtime
+        .declared_command(plugin, &declared_name)
+        .map_err(|error| error.to_string())
+}
+
+fn collect_pill_jobs(
+    runtime: &fcode_plugin::CordisRuntime,
+    packs: &[fcode_plugin::VerticalPackView],
+) -> Vec<PillJob> {
+    let mut jobs = Vec::new();
+    for pack in packs {
+        for (index, definition) in pack.status_pills.iter().enumerate() {
+            let command = definition
+                .source_command
+                .as_deref()
+                .map(|source| resolve_pill_command(runtime, &pack.plugin, source));
+            jobs.push(PillJob {
+                plugin: pack.plugin.clone(),
+                index,
+                definition: definition.clone(),
+                command,
+            });
+        }
+    }
+    jobs
+}
+
+async fn evaluate_pill(
+    definition: &PluginStatusPillDef,
+    command: Option<&Result<fcode_plugin::PluginCommand, String>>,
+    workspace: &FsPath,
+) -> PillEvaluation {
+    if let Some(text) = &definition.static_text {
+        return match validate_status_pill_text(text) {
+            Ok(()) => PillEvaluation::ok(text.clone()),
+            Err(error) => PillEvaluation::failed(error),
+        };
+    }
+    let Some(source) = definition.source_command.as_deref() else {
+        return PillEvaluation::failed("status pill has no source".to_string());
+    };
+    let command = match command {
+        Some(Ok(command)) => command.clone(),
+        Some(Err(error)) => return PillEvaluation::failed(sanitize_status_error(error)),
+        None => {
+            return PillEvaluation::failed(format!("declared command `{source}` not found"));
+        }
+    };
+    let output = match run_plugin_command_bounded(
+        command,
+        workspace.to_path_buf(),
+        Vec::new(),
+        MAX_STATUS_PILL_OUTPUT_BYTES,
+        STATUS_PILL_TIMEOUT,
+    )
+    .await
+    {
+        Ok(output) => output,
+        Err(error) => return PillEvaluation::failed(sanitize_status_error(&error)),
+    };
+    match parse_status_pill_output(&output) {
+        Ok(text) => PillEvaluation::ok(text),
+        Err(error) => PillEvaluation::failed(error),
+    }
+}
+
+fn status_pill_json(definition: &PluginStatusPillDef, evaluation: &PillEvaluation) -> Value {
+    let mut entry = serde_json::to_value(definition).unwrap_or_else(|_| json!({}));
+    if let Some(object) = entry.as_object_mut() {
+        let text = evaluation.text.clone().map_or(Value::Null, Value::String);
+        let ok = evaluation.text.is_some() && evaluation.error.is_none();
+        object.insert("text".to_string(), text.clone());
+        object.insert("value".to_string(), text);
+        object.insert("ok".to_string(), json!(ok));
+        object.insert(
+            "error".to_string(),
+            evaluation.error.clone().map_or(Value::Null, Value::String),
+        );
+    }
+    entry
+}
+
+async fn evaluate_pill_jobs(
+    jobs: Vec<PillJob>,
+    workspace: PathBuf,
+) -> std::collections::BTreeMap<String, Vec<PillEvaluation>> {
+    let futures = jobs.into_iter().map(|job| {
+        let workspace = workspace.clone();
+        async move {
+            let evaluation = evaluate_pill(&job.definition, job.command.as_ref(), &workspace).await;
+            (job.plugin, job.index, evaluation)
+        }
+    });
+    let results = futures::future::join_all(futures).await;
+    let mut grouped: std::collections::BTreeMap<String, Vec<Option<PillEvaluation>>> =
+        std::collections::BTreeMap::new();
+    for (plugin, index, evaluation) in results {
+        let slots = grouped.entry(plugin).or_default();
+        if slots.len() <= index {
+            slots.resize(index + 1, None);
+        }
+        slots[index] = Some(evaluation);
+    }
+    grouped
+        .into_iter()
+        .map(|(plugin, slots)| {
+            let evaluations = slots
+                .into_iter()
+                .map(|slot| {
+                    slot.unwrap_or_else(|| {
+                        PillEvaluation::failed("status pill evaluation failed".to_string())
+                    })
+                })
+                .collect();
+            (plugin, evaluations)
+        })
+        .collect()
+}
+
+fn pack_overview_json(
+    pack: &fcode_plugin::VerticalPackView,
+    settings_document: &Value,
+    pill_evaluations: Option<&Vec<PillEvaluation>>,
+) -> Value {
+    let mut value = serde_json::to_value(pack).unwrap_or_else(|_| json!({}));
+    let persisted = persisted_settings_map(settings_document, &pack.plugin);
+    let (settings, _) = enriched_settings(&pack.settings, &persisted);
+    let pills: Vec<Value> = pack
+        .status_pills
+        .iter()
+        .enumerate()
+        .map(|(index, definition)| {
+            let evaluation = pill_evaluations
+                .and_then(|evaluations| evaluations.get(index))
+                .cloned()
+                .unwrap_or_else(|| {
+                    PillEvaluation::failed("status pill evaluation failed".to_string())
+                });
+            status_pill_json(definition, &evaluation)
+        })
+        .collect();
+    if let Some(object) = value.as_object_mut() {
+        object.insert("settings".to_string(), Value::Array(settings));
+        object.insert("status_pills".to_string(), Value::Array(pills));
+    }
+    value
+}
+
 async fn list_plugins(
     State(state): State<Arc<DaemonState>>,
     roots: Option<Extension<ConfigRoots>>,
+    Extension(root): Extension<PathBuf>,
 ) -> Json<Value> {
     let roots = ConfigRoots::resolve(roots);
-    let runtime = lock_plugins_read(&state);
-    let mut body = overview(&runtime, &roots.plugins_file);
-    // An installed user plugin stays off until it is enabled (on earlier
-    // releases the daemon started every user-root plugin regardless of this
-    // state). Tell the caller how to turn one on.
-    let off: Vec<String> = runtime
-        .snapshot()
-        .plugins
+    let settings_path = plugin_settings_path_for(&root);
+    let settings_document = read_settings_document(&settings_path).unwrap_or_else(|error| {
+        tracing::warn!(%error, path = %settings_path.display(), "cannot read plugin settings; using defaults");
+        json!({ "version": 1, "settings": {} })
+    });
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (mut body, packs, jobs, off) = {
+        let runtime = lock_plugins_read(&state);
+        let packs = runtime.vertical_packs();
+        let jobs = collect_pill_jobs(&runtime, &packs);
+        let mut body = overview(&runtime, &roots.plugins_file);
+        body["vertical_packs"] = json!([]);
+        // An installed user plugin stays off until it is enabled (on earlier
+        // releases the daemon started every user-root plugin regardless of this
+        // state). Tell the caller how to turn one on.
+        let off: Vec<String> = runtime
+            .snapshot()
+            .plugins
+            .iter()
+            .filter(|plugin| plugin.scope == "user" && !plugin.enabled)
+            .map(|plugin| plugin.name.clone())
+            .collect();
+        (body, packs, jobs, off)
+    };
+    let evaluations = evaluate_pill_jobs(jobs, workspace).await;
+    let enriched_packs: Vec<Value> = packs
         .iter()
-        .filter(|plugin| plugin.scope == "user" && !plugin.enabled)
-        .map(|plugin| plugin.name.clone())
+        .map(|pack| {
+            let pill_evaluations = evaluations.get(&pack.plugin);
+            pack_overview_json(pack, &settings_document, pill_evaluations)
+        })
         .collect();
+    body["vertical_packs"] = Value::Array(enriched_packs);
     if !off.is_empty() {
         body["how_to_enable"] = json!({
             "plugins": off,
@@ -256,6 +776,146 @@ async fn list_plugins(
         });
     }
     Json(body)
+}
+
+fn pack_for_target(
+    state: &DaemonState,
+    target: &str,
+) -> Result<fcode_plugin::VerticalPackView, ApiError> {
+    let runtime = lock_plugins_read(state);
+    runtime
+        .find_vertical(target)
+        .ok_or_else(|| ApiError::not_found(format!("vertical pack not found: {target}")))
+}
+
+async fn get_pack_settings(
+    State(state): State<Arc<DaemonState>>,
+    Path(target): Path<String>,
+    Extension(root): Extension<PathBuf>,
+) -> ApiResult {
+    let pack = pack_for_target(&state, &target)?;
+    let settings_path = plugin_settings_path_for(&root);
+    let document =
+        read_settings_document(&settings_path).map_err(|error| ApiError::internal(error))?;
+    let persisted = persisted_settings_map(&document, &pack.plugin);
+    let (settings, values) = enriched_settings(&pack.settings, &persisted);
+    Ok(Json(json!({
+        "ok": true,
+        "plugin": pack.plugin,
+        "vertical": pack.id,
+        "settings": settings,
+        "values": values,
+    })))
+}
+
+fn save_pack_settings(
+    state: &DaemonState,
+    target: &str,
+    root: &FsPath,
+    body: &Value,
+    merge: bool,
+) -> Result<Json<Value>, ApiError> {
+    let pack = pack_for_target(state, target)?;
+    let submitted = parse_settings_submission(body)?;
+    validate_setting_values(&pack.settings, &submitted).map_err(ApiError::bad_request)?;
+    let settings_path = plugin_settings_path_for(root);
+    let mut final_values = Map::new();
+    if merge {
+        let document =
+            read_settings_document(&settings_path).map_err(|error| ApiError::internal(error))?;
+        let persisted = persisted_settings_map(&document, &pack.plugin);
+        for definition in &pack.settings {
+            if let Some(value) = persisted.get(&definition.key)
+                && validate_typed_value(
+                    &definition.kind,
+                    &definition.options,
+                    definition.min,
+                    definition.max,
+                    definition.min_length,
+                    definition.max_length,
+                    value,
+                )
+                .is_ok()
+            {
+                final_values.insert(definition.key.clone(), value.clone());
+            }
+        }
+    }
+    for (key, value) in submitted {
+        final_values.insert(key, value);
+    }
+    write_pack_settings(&settings_path, &pack.plugin, &final_values)
+        .map_err(|error| ApiError::internal(error))?;
+    let (settings, values) = enriched_settings(&pack.settings, &final_values);
+    Ok(Json(json!({
+        "ok": true,
+        "plugin": pack.plugin,
+        "vertical": pack.id,
+        "settings": settings,
+        "values": values,
+    })))
+}
+
+async fn put_pack_settings(
+    State(state): State<Arc<DaemonState>>,
+    Path(target): Path<String>,
+    Extension(root): Extension<PathBuf>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    save_pack_settings(&state, &target, &root, &body, false)
+}
+
+async fn patch_pack_settings(
+    State(state): State<Arc<DaemonState>>,
+    Path(target): Path<String>,
+    Extension(root): Extension<PathBuf>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    save_pack_settings(&state, &target, &root, &body, true)
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusPillsQuery {
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+async fn get_pack_status_pills(
+    State(state): State<Arc<DaemonState>>,
+    Path(target): Path<String>,
+    Query(query): Query<StatusPillsQuery>,
+) -> ApiResult {
+    let workspace = match query.cwd {
+        Some(cwd) => validate_command_workspace(PathBuf::from(cwd))?,
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    let (pack, jobs) = {
+        let runtime = lock_plugins_read(&state);
+        let pack = runtime
+            .find_vertical(&target)
+            .ok_or_else(|| ApiError::not_found(format!("vertical pack not found: {target}")))?;
+        let jobs = collect_pill_jobs(&runtime, std::slice::from_ref(&pack));
+        (pack, jobs)
+    };
+    let evaluations = evaluate_pill_jobs(jobs, workspace).await;
+    let pack_evaluations = evaluations.get(&pack.plugin).cloned().unwrap_or_default();
+    let pills: Vec<Value> = pack
+        .status_pills
+        .iter()
+        .enumerate()
+        .map(|(index, definition)| {
+            let evaluation = pack_evaluations.get(index).cloned().unwrap_or_else(|| {
+                PillEvaluation::failed("status pill evaluation failed".to_string())
+            });
+            status_pill_json(definition, &evaluation)
+        })
+        .collect();
+    Ok(Json(json!({
+        "ok": true,
+        "plugin": pack.plugin,
+        "vertical": pack.id,
+        "status_pills": pills,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -631,6 +1291,158 @@ fn validate_command_workspace(raw_cwd: PathBuf) -> Result<PathBuf, ApiError> {
     Ok(workspace)
 }
 
+fn normalize_command_name(value: &str) -> String {
+    value.trim().trim_start_matches('/').to_ascii_lowercase()
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedAction {
+    vertical: String,
+    panel: String,
+    action: fcode_plugin::PluginPanelActionDef,
+}
+
+struct ActionSelector<'a> {
+    plugin: Option<&'a str>,
+    vertical: Option<&'a str>,
+    panel: Option<&'a str>,
+    action: Option<&'a str>,
+    fields: &'a Map<String, Value>,
+    command: &'a str,
+}
+
+fn resolve_action(
+    runtime: &fcode_plugin::CordisRuntime,
+    selector: &ActionSelector<'_>,
+) -> Result<Option<ResolvedAction>, ApiError> {
+    if selector.action.is_none() && selector.fields.is_empty() {
+        return Ok(None);
+    }
+    let mut candidates = Vec::new();
+    for pack in runtime.vertical_packs() {
+        if let Some(plugin) = selector.plugin
+            && pack.plugin != plugin
+        {
+            continue;
+        }
+        if let Some(vertical) = selector.vertical
+            && pack.id != vertical
+            && pack.plugin != vertical
+        {
+            continue;
+        }
+        for panel in &pack.panels {
+            if let Some(panel_id) = selector.panel
+                && panel.id != panel_id
+            {
+                continue;
+            }
+            for action in &panel.actions {
+                if let Some(action_id) = selector.action
+                    && !action.id.eq_ignore_ascii_case(action_id)
+                {
+                    continue;
+                }
+                let command_matches = selector.command.is_empty()
+                    || normalize_command_name(&action.command) == selector.command;
+                if selector.action.is_some() {
+                    if !selector.command.is_empty() && !command_matches {
+                        continue;
+                    }
+                } else if !command_matches {
+                    continue;
+                }
+                candidates.push(ResolvedAction {
+                    vertical: pack.id.clone(),
+                    panel: panel.id.clone(),
+                    action: action.clone(),
+                });
+            }
+        }
+    }
+    if candidates.is_empty() {
+        if let Some(action_id) = selector.action {
+            return Err(ApiError::bad_request(format!(
+                "unknown guided action `{action_id}`"
+            )));
+        }
+        return Err(ApiError::bad_request(
+            "no declared guided action matches this command",
+        ));
+    }
+    if candidates.len() > 1 {
+        let matching: Vec<ResolvedAction> = candidates
+            .into_iter()
+            .filter(|candidate| {
+                selector.fields.keys().all(|key| {
+                    candidate
+                        .action
+                        .fields
+                        .iter()
+                        .any(|field| field.key == *key)
+                })
+            })
+            .collect();
+        if matching.len() != 1 {
+            return Err(ApiError::bad_request(
+                "ambiguous guided action; specify the action id",
+            ));
+        }
+        return Ok(matching.into_iter().next());
+    }
+    Ok(candidates.into_iter().next())
+}
+
+fn render_field_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(number) => number.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn validate_action_fields(
+    action: &fcode_plugin::PluginPanelActionDef,
+    provided: &Map<String, Value>,
+) -> Result<Vec<String>, String> {
+    for key in provided.keys() {
+        if !action.fields.iter().any(|field| field.key == *key) {
+            return Err(format!("unknown field `{key}` for action `{}`", action.id));
+        }
+    }
+    let mut args = Vec::new();
+    for field in &action.fields {
+        let value = provided.get(&field.key).or(field.default.as_ref());
+        let Some(value) = value else {
+            if field.required {
+                return Err(format!("missing required field `{}`", field.key));
+            }
+            continue;
+        };
+        validate_typed_value(
+            &field.kind,
+            &field.options,
+            field.min,
+            field.max,
+            field.min_length,
+            field.max_length,
+            value,
+        )
+        .map_err(|error| format!("invalid field `{}`: {error}", field.key))?;
+        args.push(format!("--{}={}", field.key, render_field_value(value)));
+    }
+    Ok(args)
+}
+
+fn guided_action_details(action: &ResolvedAction) -> Value {
+    json!({
+        "id": action.action.id,
+        "panel": action.panel,
+        "vertical": action.vertical,
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct ExecuteBody {
     #[serde(default)]
@@ -639,6 +1451,14 @@ struct ExecuteBody {
     cwd: Option<String>,
     #[serde(default)]
     args: Vec<String>,
+    #[serde(default, alias = "action_fields")]
+    fields: Map<String, Value>,
+    #[serde(default, alias = "action_id")]
+    action: Option<String>,
+    #[serde(default, alias = "panel_id")]
+    panel: Option<String>,
+    #[serde(default, alias = "vertical_id")]
+    vertical: Option<String>,
 }
 
 async fn execute_command(
@@ -651,9 +1471,27 @@ async fn execute_command(
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let workspace = validate_command_workspace(raw_cwd)?;
-    let definition = {
+    let normalized = normalize_command_name(&body.command);
+    let (definition, resolved_action, guided_args) = {
         let runtime = lock_plugins_read(&state);
+        let selector = ActionSelector {
+            plugin: Some(&name),
+            vertical: body.vertical.as_deref(),
+            panel: body.panel.as_deref(),
+            action: body.action.as_deref(),
+            fields: &body.fields,
+            command: &normalized,
+        };
+        let resolved = resolve_action(&runtime, &selector)?;
         let command = if body.command.trim().is_empty() {
+            resolved
+                .as_ref()
+                .map(|action| action.action.command.clone())
+                .unwrap_or_default()
+        } else {
+            body.command.clone()
+        };
+        let command = if command.trim().is_empty() {
             runtime
                 .snapshot()
                 .plugins
@@ -662,14 +1500,30 @@ async fn execute_command(
                 .and_then(|p| p.commands.into_iter().next())
                 .unwrap_or_else(|| name.clone())
         } else {
-            body.command
+            command
         };
-        runtime
+        let definition = runtime
             .declared_command(&name, &command)
-            .map_err(|err| ApiError::internal(err.to_string()))?
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let guided_args = match &resolved {
+            Some(action) => validate_action_fields(&action.action, &body.fields)
+                .map_err(ApiError::bad_request)?,
+            None => Vec::new(),
+        };
+        (definition, resolved, guided_args)
     };
-    let output = run_plugin_command(definition, workspace, body.args).await?;
-    Ok(Json(json!({ "ok": true, "output": output })))
+    let mut args = Vec::new();
+    if let Some(action) = &resolved_action {
+        args.extend(action.action.args.iter().cloned());
+        args.extend(guided_args);
+    }
+    args.extend(body.args);
+    let output = run_plugin_command(definition, workspace, args).await?;
+    let mut response = json!({ "ok": true, "output": output });
+    if let Some(action) = &resolved_action {
+        response["guided_action"] = guided_action_details(action);
+    }
+    Ok(Json(response))
 }
 
 #[derive(Debug, Deserialize)]
@@ -795,6 +1649,16 @@ fn router_with_root(root: PathBuf) -> Router<Arc<DaemonState>> {
         .route("/api/v1/plugins/{name}/reload", post(reload_plugin))
         .route("/api/v1/plugins/{name}/execute", post(execute_command))
         .route("/api/v1/plugins/{name}", delete(delete_plugin))
+        .route(
+            "/api/v1/verticals/{target}/settings",
+            get(get_pack_settings)
+                .put(put_pack_settings)
+                .patch(patch_pack_settings),
+        )
+        .route(
+            "/api/v1/verticals/{target}/status-pills",
+            get(get_pack_status_pills),
+        )
         .layer(Extension(root))
 }
 
@@ -834,11 +1698,19 @@ mod tests {
     }
 
     fn test_state(dir: &FsPath) -> Arc<DaemonState> {
-        let engine = fcode_core::SessionEngine::open(
-            dir.join("plugins-test.sqlite3"),
-            Arc::new(DummyBackend),
-        )
-        .expect("open test engine");
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Every engine gets its own journal path so a test can build a fresh
+        // router over the same settings directory (and parallel tests never
+        // contend for one SQLite owner lock).
+        static NEXT_TEST_JOURNAL: AtomicU64 = AtomicU64::new(0);
+        let sequence = NEXT_TEST_JOURNAL.fetch_add(1, Ordering::Relaxed);
+        let journal = dir.join(format!(
+            "plugins-test-{}-{sequence}.sqlite3",
+            std::process::id()
+        ));
+        let engine = fcode_core::SessionEngine::open(journal, Arc::new(DummyBackend))
+            .expect("open test engine");
         Arc::new(DaemonState::new(engine))
     }
 
@@ -1689,6 +2561,376 @@ source_command = "status_json"
         );
         assert!(!runtime.service_registry().has("svc_a"));
         assert!(!runtime.service_registry().has("svc_b"));
+    }
+
+    const PACK_MANIFEST: &str = r##"
+name = "demo"
+version = "0.2.0"
+description = "Demo vertical"
+capabilities = ["commands.register", "process", "ui.panels", "ui.settings", "vertical.mode"]
+
+[vertical]
+id = "demo"
+display_name = "Demo Vertical"
+accent_hex = "#E5484D"
+default_mode = "focus"
+
+[[modes]]
+id = "focus"
+slash_command = "/demo"
+label = "Demo"
+
+[[commands]]
+name = "status_json"
+description = "Status"
+executable = "echo"
+args = ["{\"text\":\"healthy\"}"]
+
+[[commands]]
+name = "run"
+description = "Run guided"
+executable = "echo"
+args = ["guided"]
+
+[[commands]]
+name = "broken_status"
+description = "Broken status"
+executable = "echo"
+args = ["not-json"]
+
+[[status_pills]]
+id = "static"
+label = "Static"
+tone = "neutral"
+static_text = "ready"
+
+[[status_pills]]
+id = "health"
+label = "Health"
+tone = "ok"
+source_command = "status_json"
+
+[[status_pills]]
+id = "broken"
+label = "Broken"
+tone = "danger"
+source_command = "broken_status"
+
+[[settings]]
+key = "endpoint"
+label = "Endpoint"
+kind = "string"
+default = "https://example.test"
+min_length = 3
+max_length = 64
+
+[[settings]]
+key = "retries"
+label = "Retries"
+kind = "number"
+default = 2
+min = 0
+max = 5
+
+[[settings]]
+key = "enabled"
+label = "Enabled"
+kind = "bool"
+default = false
+
+[[settings]]
+key = "mode"
+label = "Mode"
+kind = "enum"
+options = ["fast", "safe"]
+default = "safe"
+
+[[ui_panels]]
+id = "actions"
+title = "Actions"
+slot = "inspector"
+kind = "action_bar"
+actions = [
+  { id = "run", label = "Run", command = "run", args = [], fields = [
+    { key = "target", label = "Target", kind = "string", required = true, min_length = 1, max_length = 32 },
+    { key = "mode", label = "Mode", kind = "enum", options = ["fast", "safe"], default = "safe" },
+    { key = "count", label = "Count", kind = "number", default = 2, min = 0, max = 5 }
+  ] }
+]
+"##;
+
+    fn pack_app(tmp: &FsPath, manifest: &str) -> Router {
+        let plugins_root = tmp.join("plugins");
+        let plugin_dir = plugins_root.join("demo");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
+        std::fs::write(plugin_dir.join("fcode-plugin.toml"), manifest).expect("write manifest");
+        let parsed = fcode_plugin::parse_manifest(manifest).expect("manifest");
+        let mut runtime = fcode_plugin::CordisRuntime::new();
+        runtime.register(parsed, plugin_dir, "user", true);
+        runtime.start_all().expect("start plugin");
+        let base = test_state(tmp);
+        let state = Arc::new(
+            DaemonState::new(base.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        router_with_root(plugins_root).with_state(state)
+    }
+
+    async fn send_json(
+        app: Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let request_body = match body {
+            Some(value) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = app
+            .oneshot(builder.body(request_body).unwrap())
+            .await
+            .unwrap();
+        json_response(response).await
+    }
+
+    #[tokio::test]
+    async fn status_pills_evaluate_static_and_command_sources_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = pack_app(tmp.path(), PACK_MANIFEST);
+        let (status, body) = send_json(
+            app.clone(),
+            "GET",
+            "/api/v1/verticals/demo/status-pills",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let pills = body["status_pills"].as_array().expect("status pills");
+        assert_eq!(pills.len(), 3);
+        let find = |id: &str| {
+            pills
+                .iter()
+                .find(|pill| pill["id"] == json!(id))
+                .unwrap_or_else(|| panic!("missing pill {id}"))
+        };
+        assert_eq!(find("static")["text"], json!("ready"));
+        assert_eq!(find("static")["ok"], json!(true));
+        assert_eq!(find("health")["text"], json!("healthy"));
+        assert_eq!(find("health")["ok"], json!(true));
+        assert_eq!(find("broken")["ok"], json!(false));
+        assert_eq!(find("broken")["text"], Value::Null);
+        assert!(
+            find("broken")["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("invalid JSON")),
+            "broken pill must surface a bounded error: {body}"
+        );
+
+        // The overview carries the same evaluated pills and enriched settings.
+        let (status, overview) = send_json(app, "GET", "/api/v1/plugins", None).await;
+        assert_eq!(status, StatusCode::OK, "body: {overview}");
+        let pack = &overview["vertical_packs"][0];
+        assert_eq!(pack["id"], json!("demo"));
+        assert_eq!(pack["status_pills"][1]["text"], json!("healthy"));
+        assert_eq!(pack["settings"][0]["value"], json!("https://example.test"));
+        assert_eq!(pack["settings"][0]["persisted"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn pack_settings_read_write_validate_and_persist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = pack_app(tmp.path(), PACK_MANIFEST);
+
+        let (status, initial) =
+            send_json(app.clone(), "GET", "/api/v1/verticals/demo/settings", None).await;
+        assert_eq!(status, StatusCode::OK, "body: {initial}");
+        assert_eq!(initial["values"]["endpoint"], json!("https://example.test"));
+        assert_eq!(initial["values"]["retries"], json!(2));
+        assert_eq!(initial["values"]["enabled"], json!(false));
+        assert_eq!(initial["values"]["mode"], json!("safe"));
+        assert_eq!(initial["settings"][1]["persisted"], json!(false));
+
+        for (body, expected) in [
+            (json!({"retries": 9}), "invalid setting `retries`"),
+            (json!({"retries": -1}), "invalid setting `retries`"),
+            (json!({"unknown": 1}), "unknown setting `unknown`"),
+            (json!({"endpoint": 5}), "invalid setting `endpoint`"),
+            (json!({"endpoint": "ab"}), "invalid setting `endpoint`"),
+            (
+                json!({"endpoint": "x".repeat(65)}),
+                "invalid setting `endpoint`",
+            ),
+            (json!({"mode": "turbo"}), "invalid setting `mode`"),
+            (json!({"enabled": "yes"}), "invalid setting `enabled`"),
+        ] {
+            let (status, rejected) = send_json(
+                app.clone(),
+                "PUT",
+                "/api/v1/verticals/demo/settings",
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body: {rejected}");
+            assert!(
+                rejected["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(expected),
+                "expected {expected:?} in {rejected}"
+            );
+        }
+
+        let (status, saved) = send_json(
+            app.clone(),
+            "PUT",
+            "/api/v1/verticals/demo/settings",
+            Some(json!({
+                "values": {
+                    "endpoint": "https://saved.test",
+                    "retries": 4,
+                    "enabled": true,
+                    "mode": "fast"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {saved}");
+        assert_eq!(saved["values"]["endpoint"], json!("https://saved.test"));
+        assert_eq!(saved["values"]["retries"], json!(4));
+        assert_eq!(saved["values"]["enabled"], json!(true));
+        assert_eq!(saved["values"]["mode"], json!("fast"));
+        assert_eq!(saved["settings"][0]["persisted"], json!(true));
+
+        let persisted_path = tmp.path().join("plugins-settings.json");
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(&persisted_path).expect("settings file"))
+                .expect("settings json");
+        assert_eq!(persisted["version"], json!(1));
+        assert_eq!(
+            persisted["settings"]["demo"]["endpoint"],
+            json!("https://saved.test")
+        );
+        assert_eq!(persisted["settings"]["demo"]["retries"], json!(4));
+
+        // PATCH merges only the submitted keys and keeps the rest persisted.
+        let (status, patched) = send_json(
+            app.clone(),
+            "PATCH",
+            "/api/v1/verticals/demo/settings",
+            Some(json!({"retries": 3})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {patched}");
+        assert_eq!(patched["values"]["endpoint"], json!("https://saved.test"));
+        assert_eq!(patched["values"]["retries"], json!(3));
+
+        // A fresh router sees the same values from disk.
+        let restarted = pack_app(tmp.path(), PACK_MANIFEST);
+        let (status, reloaded) =
+            send_json(restarted, "GET", "/api/v1/verticals/demo/settings", None).await;
+        assert_eq!(status, StatusCode::OK, "body: {reloaded}");
+        assert_eq!(reloaded["values"]["endpoint"], json!("https://saved.test"));
+        assert_eq!(reloaded["values"]["retries"], json!(3));
+        assert_eq!(reloaded["values"]["enabled"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn guided_action_fields_validate_and_build_named_arguments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = pack_app(tmp.path(), PACK_MANIFEST);
+        let cwd = tmp.path().to_string_lossy().into_owned();
+
+        let (status, rejected) = send_json(
+            app.clone(),
+            "POST",
+            "/api/v1/plugins/demo/execute",
+            Some(json!({
+                "command": "run",
+                "action": "run",
+                "fields": {},
+                "cwd": cwd
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {rejected}");
+        assert!(
+            rejected["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("missing required field `target`"),
+            "body: {rejected}"
+        );
+
+        for (fields, expected) in [
+            (
+                json!({"target": "abc", "extra": "x"}),
+                "unknown field `extra`",
+            ),
+            (
+                json!({"target": "abc", "mode": "turbo"}),
+                "invalid field `mode`",
+            ),
+            (
+                json!({"target": "abc", "count": 9}),
+                "invalid field `count`",
+            ),
+            (
+                json!({"target": "abc", "count": -1}),
+                "invalid field `count`",
+            ),
+            (
+                json!({"target": "abc", "target_extra": "x"}),
+                "unknown field `target_extra`",
+            ),
+            (json!({"target": "x".repeat(33)}), "invalid field `target`"),
+        ] {
+            let (status, rejected) = send_json(
+                app.clone(),
+                "POST",
+                "/api/v1/plugins/demo/execute",
+                Some(json!({
+                    "command": "run",
+                    "action": "run",
+                    "fields": fields,
+                    "cwd": cwd
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body: {rejected}");
+            assert!(
+                rejected["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(expected),
+                "expected {expected:?} in {rejected}"
+            );
+        }
+
+        let (status, executed) = send_json(
+            app,
+            "POST",
+            "/api/v1/plugins/demo/execute",
+            Some(json!({
+                "command": "run",
+                "action": "run",
+                "fields": {"target": "abc"},
+                "cwd": cwd
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {executed}");
+        assert_eq!(executed["ok"], json!(true));
+        let output = executed["output"].as_str().unwrap_or_default();
+        assert!(output.contains("--target=abc"), "output: {output}");
+        assert!(output.contains("--mode=safe"), "output: {output}");
+        assert!(output.contains("--count=2"), "output: {output}");
+        assert_eq!(executed["guided_action"]["id"], json!("run"));
+        assert_eq!(executed["guided_action"]["panel"], json!("actions"));
+        assert_eq!(executed["guided_action"]["vertical"], json!("demo"));
     }
 
     #[cfg(unix)]

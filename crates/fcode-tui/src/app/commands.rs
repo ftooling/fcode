@@ -203,6 +203,14 @@ pub const COMMANDS: &[Command] = &[
         help: "Show declarative panels for the active vertical",
     },
     Command {
+        name: "/setting",
+        help: "Read or update active vertical pack settings: /setting key=value",
+    },
+    Command {
+        name: "/action",
+        help: "Run a guided vertical action: /action <id> [key=value ...]",
+    },
+    Command {
         name: "/vertical",
         help: "Activate, list, or clear a vertical workbench pack",
     },
