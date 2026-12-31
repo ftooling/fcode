@@ -48,6 +48,7 @@ struct ActiveTurnHandle {
 const MAX_COMPLETED_TURNS: usize = 256;
 const MAX_QUEUE_DEVICE_RECHECK_RETRIES: u32 = 5;
 const QUEUE_DEVICE_RECHECK_RETRY_BASE_MS: u64 = 50;
+const QUEUE_DEVICE_RECHECK_RETRY_MAX_MS: u64 = 2_000;
 
 #[derive(Clone)]
 struct QueuedPrompt {
@@ -307,22 +308,23 @@ impl TurnRuntime {
             if entry.scheduled {
                 return;
             }
-            if entry.attempts >= MAX_QUEUE_DEVICE_RECHECK_RETRIES {
+            if entry.attempts == MAX_QUEUE_DEVICE_RECHECK_RETRIES {
                 tracing::warn!(
                     %session_id,
-                    "queued prompt remains paused after bounded device registry retry attempts"
+                    "fast device registry retry budget exhausted; continuing capped-backoff recovery"
                 );
-                return;
             }
-            entry.attempts += 1;
+            entry.attempts = entry.attempts.saturating_add(1);
             entry.scheduled = true;
             entry.attempts
         };
         let turns = Arc::clone(self);
         let state = Arc::clone(state);
         tokio::spawn(async move {
-            let shift = attempt.saturating_sub(1).min(3);
-            let delay_ms = QUEUE_DEVICE_RECHECK_RETRY_BASE_MS.saturating_mul(1u64 << shift);
+            let shift = attempt.saturating_sub(1).min(16);
+            let delay_ms = QUEUE_DEVICE_RECHECK_RETRY_BASE_MS
+                .saturating_mul(1u64 << shift)
+                .min(QUEUE_DEVICE_RECHECK_RETRY_MAX_MS);
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             let still_scheduled = {
                 let mut retries = turns
@@ -1046,13 +1048,136 @@ mod tests {
             "bounded retry must start the prompt after recovery"
         );
         assert_eq!(state.turns.queued_len(session_id), 0);
-        let events = state.engine.events(session_id, 0, 100).expect("events");
+        let mut journaled = false;
+        let mut events = Vec::new();
+        for _ in 0..300 {
+            events = state.engine.events(session_id, 0, 100).expect("events");
+            if events.iter().any(|event| {
+                matches!(
+                    event.kind,
+                    fcode_protocol::SessionEventKind::UserMessage { .. }
+                )
+            }) {
+                journaled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(
-            events.iter().any(|event| matches!(
-                event.kind,
-                fcode_protocol::SessionEventKind::UserMessage { .. }
-            )),
+            journaled,
             "retried remote prompt must be journaled: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_queue_recovers_after_fast_retry_budget_is_exhausted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = fcode_core::SessionEngine::open(
+            dir.path().join("engine.sqlite3"),
+            Arc::new(BlockingBackend),
+        )
+        .expect("engine");
+        let started = engine
+            .start_session(fcode_core::StartSessionRequest {
+                cwd: workspace.path().to_string_lossy().to_string(),
+                model: "mock/model".to_string(),
+                title: None,
+                prompt: None,
+                options: fcode_core::SessionOptions::default(),
+            })
+            .await
+            .expect("start session");
+        let session_id = started.summary.id;
+
+        let devices_path = dir.path().join("remote-devices.json");
+        let keypair = fcode_remote::generate_device_keypair().expect("keypair");
+        let mut registry = fcode_remote::DeviceRegistry::load(&devices_path).expect("registry");
+        registry
+            .register_device(
+                "dev-recovery",
+                "phone",
+                &keypair.public_key_hex(),
+                fcode_remote::RemoteScope::Prompt,
+                1_000,
+            )
+            .expect("register");
+        let audit_path = dir.path().join("remote-audit.jsonl");
+        let state = Arc::new(
+            DaemonState::new(engine)
+                .with_remote_devices(registry)
+                .with_remote_audit(fcode_remote::RemoteAuditLog::new(audit_path)),
+        );
+
+        let lock_dir = dir.path().join("remote-devices.json.lock");
+        let _ = std::fs::remove_file(&lock_dir);
+        std::fs::create_dir(&lock_dir).expect("lock dir");
+        state.turns.queue_prompt(
+            session_id,
+            "queued through prolonged registry outage".to_string(),
+            Vec::new(),
+            PromptOptions::default(),
+            SessionPolicy::default(),
+            PermissionMode::Ask,
+            None,
+            Some("dev-recovery".to_string()),
+        );
+        state.turns.drain_queue(&state, session_id);
+
+        let mut exhausted = false;
+        for _ in 0..1_000 {
+            let attempts = state
+                .turns
+                .queue_retries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&session_id)
+                .map_or(0, |entry| entry.attempts);
+            if attempts > MAX_QUEUE_DEVICE_RECHECK_RETRIES {
+                exhausted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            exhausted,
+            "fast retry budget must be exhausted before testing recovery"
+        );
+        assert_eq!(state.turns.queued_len(session_id), 1);
+        assert!(!state.turns.is_running(session_id));
+
+        std::fs::remove_dir(&lock_dir).expect("remove lock dir");
+        let mut recovered = false;
+        for _ in 0..500 {
+            if state.turns.is_running(session_id) {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            recovered,
+            "capped-backoff recovery must start the queued prompt after registry recovery"
+        );
+        assert_eq!(state.turns.queued_len(session_id), 0);
+        let mut journaled = false;
+        let mut events = Vec::new();
+        for _ in 0..300 {
+            events = state.engine.events(session_id, 0, 100).expect("events");
+            if events.iter().any(|event| {
+                matches!(
+                    event.kind,
+                    fcode_protocol::SessionEventKind::UserMessage { .. }
+                )
+            }) {
+                journaled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            journaled,
+            "recovered remote prompt must be journaled: {events:?}"
         );
     }
 

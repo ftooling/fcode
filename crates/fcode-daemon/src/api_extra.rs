@@ -1579,6 +1579,23 @@ impl SettledTurns {
     }
 }
 
+fn revalidate_remote_stream_device(state: &DaemonState, device_id: Option<&str>) -> bool {
+    let Some(device_id) = device_id else {
+        return true;
+    };
+    match crate::remote_api::recheck_active_device(state, device_id) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                device_id,
+                "terminating paired-device stream after registry revalidation failed"
+            );
+            false
+        }
+    }
+}
+
 async fn session_stream(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
@@ -1644,6 +1661,9 @@ async fn session_stream(
             if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
                 return;
             }
+            if !revalidate_remote_stream_device(&stream_state, remote_device_id.as_deref()) {
+                return;
+            }
             let page = match engine.events(session_id, cursor, 500) {
                 Ok(page) => page,
                 Err(error) => {
@@ -1690,9 +1710,10 @@ async fn session_stream(
                     tokio::select! {
                         () = guard.cancelled() => return,
                         _ = revocation_check.tick() => {
-                            if let Some(device_id) = remote_device_id.as_deref()
-                                && crate::remote_api::recheck_active_device(&stream_state, device_id).is_err()
-                            {
+                            if !revalidate_remote_stream_device(
+                                &stream_state,
+                                remote_device_id.as_deref(),
+                            ) {
                                 return;
                             }
                         }
@@ -1759,6 +1780,10 @@ async fn session_stream(
                     // Catch up to the actual journal tail, not one page.
                     loop {
                         if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                            return;
+                        }
+                        if !revalidate_remote_stream_device(&stream_state, remote_device_id.as_deref())
+                        {
                             return;
                         }
                         let page = match engine.events(session_id, last, 500) {

@@ -435,6 +435,14 @@ pub fn authenticate_device_request(
     let record = match registry.verify_reconnect(device_id, &transcript, &signature, now_ms) {
         Ok(record) => record,
         Err(RemoteError::DeviceRevoked(_)) => return Err(DeviceAuthError::DeviceRevoked),
+        Err(error @ (RemoteError::Io(_) | RemoteError::Json(_))) => {
+            tracing::warn!(
+                %error,
+                device_id,
+                "device registry unavailable during request signature verification"
+            );
+            return Err(DeviceAuthError::TransientIo);
+        }
         Err(_) => return Err(DeviceAuthError::InvalidSignature),
     };
     let route = resolved_remote_route(method, uri.path());
@@ -459,6 +467,14 @@ pub fn authenticate_device_request(
                     },
                 );
                 return Err(DeviceAuthError::ScopeDenied);
+            }
+            Err(error @ (RemoteError::Io(_) | RemoteError::Json(_))) => {
+                tracing::warn!(
+                    %error,
+                    device_id,
+                    "device registry unavailable during scope authorization"
+                );
+                return Err(DeviceAuthError::TransientIo);
             }
             Err(_) => return Err(DeviceAuthError::InvalidSignature),
         }
@@ -2132,6 +2148,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registry_unavailable_during_request_auth_returns_503() {
+        let (dir, _state, app) = test_app();
+        let paired = pair_device(
+            &app,
+            dir.path(),
+            "dev-registry-outage",
+            RemoteScope::Read,
+            "phone",
+        )
+        .await;
+        let uri = "/api/v1/sessions";
+        let registry_path = dir.path().join("remote-devices.json");
+        let original_registry = std::fs::read_to_string(&registry_path).expect("registry contents");
+
+        let lock_path = dir.path().join("remote-devices.json.lock");
+        let _ = std::fs::remove_file(&lock_path);
+        std::fs::create_dir(&lock_path).expect("lock dir");
+        let headers = device_headers(
+            &paired.keypair,
+            &paired.device_id,
+            "GET",
+            uri,
+            None,
+            "registry-io-outage",
+        );
+        let (status, body) = call(&app, "GET", uri, "127.0.0.1:8899", None, &headers).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], json!("device_registry_unavailable"));
+        std::fs::remove_dir(&lock_path).expect("remove lock dir");
+
+        std::fs::write(&registry_path, b"{invalid json").expect("corrupt registry");
+        let headers = device_headers(
+            &paired.keypair,
+            &paired.device_id,
+            "GET",
+            uri,
+            None,
+            "registry-json-outage",
+        );
+        let (status, body) = call(&app, "GET", uri, "127.0.0.1:8899", None, &headers).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], json!("device_registry_unavailable"));
+        std::fs::write(&registry_path, original_registry).expect("restore registry");
+    }
+
+    #[tokio::test]
     async fn replay_nonce_is_reserved_only_after_full_device_auth() {
         let (dir, state, app) = test_app();
         let workspace = tempfile::tempdir().expect("workspace");
@@ -2292,6 +2354,201 @@ mod tests {
         })
         .await
         .expect("revocation must terminate an open SSE stream");
+    }
+
+    #[tokio::test]
+    async fn cli_revocation_during_journal_replay_stops_before_next_page() {
+        use http_body_util::BodyExt;
+
+        let (dir, state, app) = test_app();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let session_id = create_session(&app, workspace.path()).await;
+        let parsed_session: fcode_protocol::SessionId =
+            session_id.parse().expect("session id parse");
+        let events_before_renames = state
+            .engine
+            .snapshot(parsed_session)
+            .expect("snapshot")
+            .summary
+            .last_seq;
+        for index in 0..600 {
+            state
+                .engine
+                .rename_session(parsed_session, format!("replay title {index}"))
+                .expect("rename session");
+        }
+        let paired = pair_device(
+            &app,
+            dir.path(),
+            "dev-replay-revoke",
+            RemoteScope::Read,
+            "phone",
+        )
+        .await;
+        let stream_uri = format!("/api/v1/sessions/{session_id}/stream");
+        let headers = device_headers(
+            &paired.keypair,
+            &paired.device_id,
+            "GET",
+            &stream_uri,
+            None,
+            "replay-revoke-stream",
+        );
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri(&stream_uri)
+            .header("host", "my-box.tailnet.ts.net:8899");
+        for (name, value) in &headers {
+            builder = builder.header(*name, value.as_str());
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::empty()).expect("stream request"))
+            .await
+            .expect("stream response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut text = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(frame) = body.frame().await {
+                let frame = frame.expect("frame");
+                if let Some(data) = frame.data_ref() {
+                    text.push_str(&String::from_utf8_lossy(data));
+                    if text.contains("session_started") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("first replay event");
+        assert!(
+            text.contains("session_started"),
+            "stream did not start replaying the journal"
+        );
+
+        let registry_path = dir.path().join("remote-devices.json");
+        let mut cli_registry = DeviceRegistry::load(&registry_path).expect("cli registry");
+        cli_registry
+            .revoke_device(&paired.device_id)
+            .expect("cli revoke");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(frame) = body.frame().await {
+                let frame = frame.expect("frame");
+                if let Some(data) = frame.data_ref() {
+                    text.push_str(&String::from_utf8_lossy(data));
+                }
+            }
+        })
+        .await
+        .expect("stream must terminate after replay revalidation failure");
+
+        let expected_first_page_renames =
+            500usize.saturating_sub(usize::try_from(events_before_renames).unwrap_or(usize::MAX));
+        let received_renames = text.matches("\"type\":\"session_renamed\"").count();
+        assert_eq!(
+            received_renames, expected_first_page_renames,
+            "stream must stop after the first replay page instead of draining later pages"
+        );
+        assert!(received_renames < 600);
+    }
+
+    #[tokio::test]
+    async fn registry_outage_during_lag_catch_up_stops_before_replaying_pages() {
+        use http_body_util::BodyExt;
+
+        let (dir, state, app) = test_app();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let session_id = create_session(&app, workspace.path()).await;
+        let parsed_session: fcode_protocol::SessionId =
+            session_id.parse().expect("session id parse");
+        let paired = pair_device(
+            &app,
+            dir.path(),
+            "dev-lag-outage",
+            RemoteScope::Read,
+            "phone",
+        )
+        .await;
+        let stream_uri = format!("/api/v1/sessions/{session_id}/stream");
+        let headers = device_headers(
+            &paired.keypair,
+            &paired.device_id,
+            "GET",
+            &stream_uri,
+            None,
+            "lag-outage-stream",
+        );
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri(&stream_uri)
+            .header("host", "my-box.tailnet.ts.net:8899");
+        for (name, value) in &headers {
+            builder = builder.header(*name, value.as_str());
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::empty()).expect("stream request"))
+            .await
+            .expect("stream response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut text = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(frame) = body.frame().await {
+                let frame = frame.expect("frame");
+                if let Some(data) = frame.data_ref() {
+                    text.push_str(&String::from_utf8_lossy(data));
+                    if text.contains("session_started") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("initial replay event");
+
+        for index in 0..700 {
+            state
+                .engine
+                .rename_session(parsed_session, format!("lag title {index}"))
+                .expect("rename session");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(frame) = body.frame().await {
+                let frame = frame.expect("frame");
+                if let Some(data) = frame.data_ref() {
+                    text.push_str(&String::from_utf8_lossy(data));
+                    if text.contains("event: lag") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("lag notification");
+        assert!(text.contains("event: lag"), "stream did not report lag");
+
+        let lock_path = dir.path().join("remote-devices.json.lock");
+        let _ = std::fs::remove_file(&lock_path);
+        std::fs::create_dir(&lock_path).expect("lock dir");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(frame) = body.frame().await {
+                let frame = frame.expect("frame");
+                if let Some(data) = frame.data_ref() {
+                    text.push_str(&String::from_utf8_lossy(data));
+                }
+            }
+        })
+        .await
+        .expect("stream must terminate after lag catch-up revalidation failure");
+        assert_eq!(
+            text.matches("\"type\":\"session_renamed\"").count(),
+            0,
+            "lag catch-up must revalidate before replaying journal pages"
+        );
+        std::fs::remove_dir(&lock_path).expect("remove lock dir");
     }
 
     #[tokio::test]
