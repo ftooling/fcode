@@ -416,3 +416,94 @@ Daemon endpoints:
 - `POST /api/v1/sessions` accepts optional `vertical` and `mode` fields.
 
 See `examples/plugins/example-vertical` and ADR 0017.
+
+## 11. Lifecycle hooks (sessions, folders, compaction, sub-agents)
+
+Plugins may declare bounded, read-only lifecycle hooks. Hooks are declared in
+the manifest, require the `hooks.lifecycle` capability, and executable hooks
+also require `process`. They can observe, annotate, warn, or guard
+`before_compaction`; they never widen session permissions, approvals, or
+capabilities.
+
+```toml
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "session-note"
+event = "session_start"
+action = "annotate"
+message = "workspace opened"
+
+[[hooks]]
+name = "compaction-guard"
+event = "before_compaction"
+action = "block"
+executable = "sh"
+args = ["-c", "exit 0"]
+timeout_ms = 5000
+```
+
+Hook fields:
+
+| Key | Type | Required | Meaning |
+|---|---|---|---|
+| `name` | string | yes | Unique hook name within the plugin. |
+| `event` | string | yes | One of the six lifecycle events below. |
+| `action` | `observe` \| `annotate` \| `warn` \| `block` | yes | What the hook does with its result. |
+| `message` | string | no | Bounded visible note for `annotate`, `warn`, or a blocked hook. |
+| `executable` | string | no | Bare program name; omitted means declarative only. |
+| `args` | string array | no | Arguments passed verbatim to the executable (max 32, 1024 bytes each). |
+| `timeout_ms` | integer | no | Per-hook timeout in `100..=15000`; defaults to `5000`. |
+
+Isolation and limits:
+
+- Hooks run with a cleared environment containing only `PATH`, `HOME` (plus
+  Windows essentials on Windows), and `FCODE_HOOK_EVENT`,
+  `FCODE_HOOK_PLUGIN`, and `FCODE_HOOK_NAME`.
+- The event payload is delivered as JSON on stdin (max 32 KiB); the hook runs
+  with the workspace as its current directory.
+- Each of stdout and stderr is capped at 16 KiB; visible messages are capped at
+  2 KiB. Exceeding a limit is a visible error.
+- On timeout the host kills the process group (a Windows Job Object on
+  Windows) and reports the timeout visibly.
+- Matching hooks run in deterministic order: plugin name ascending, then hook
+  name ascending. Every error, timeout, output overflow, annotation, warning,
+  and block is visible in the dispatch report and host logs.
+- Only `action = "block"` on `before_compaction` can deny a lifecycle point.
+  The hook is a guard: exit 0 allows compaction, and any failure, timeout,
+  output overflow, or missing capability blocks compaction with a visible
+  `hook_blocked` error. `block` on any other event is rejected at manifest
+  validation.
+
+Every stdin payload is a JSON object with the canonical `event` field plus
+these event-specific fields:
+
+| Event | Payload fields |
+|---|---|
+| `session_start` | `session_id`, `cwd`, `model`, `title`, `permission`, `surface`, `environment_id`, `trust_mcp`, `vertical` |
+| `prompt_sent` | `session_id`, `cwd`, `model`, `title`, `turn_id`, `text` (truncated to 8000 chars), `text_truncated`, `image_count` |
+| `file_changed` | `session_id`, `cwd`, `tool`, `operation` (`edited`, `written`, `deleted`), `path`, `turn_id`, `call_id` |
+| `before_compaction` | `session_id`, `cwd`, `model`, `title`, `event_count`, `last_seq`, `dropped_messages`, `retained_messages`, `reason`, `phase` (`before`) |
+| `after_compaction` | `session_id`, `cwd`, `model`, `title`, `event_count`, `last_seq`, `dropped_messages`, `retained_messages`, `reason`, `phase` (`after`) |
+| `subagent_end` | `run_id`, `agent_id`, `role`, `session_id`, `cwd`, `model`, `goal` (truncated to 2000 chars), `status` (`completed`, `cancelled`, `failed`), `stop`, `tool_count`, `touched_files` (max 200, 512 chars each), `text` (truncated to 4000 chars), `duration_ms` |
+
+Each hook result in a report includes `plugin`, `hook`, `event`, `action`,
+`status` (`ok`, `failed`, `timed_out`, `output_exceeded`, `payload_too_large`,
+`capability_denied`), `ok`, `blocked`, `exit_code`, `message`, bounded `stdout`
+and `stderr`, and `duration_ms`. A dispatch report carries `event`, `blocked`,
+and ordered `results`.
+
+Daemon integration:
+
+- Session creation returns `hooks.session_start` (and `hooks.prompt_sent` when
+  an inline prompt ran).
+- Prompt submission returns `hooks.prompt_sent`.
+- Successful `edit_file`, `write_file`, and `delete_file` calls dispatch
+  `file_changed` and append visible hook notes to the tool output.
+- `POST /api/v1/sessions/{id}/compact` accepts optional `dropped_messages`,
+  `retained_messages`, and `reason`, dispatches `before_compaction` then
+  `after_compaction`, returns both reports and `visible_messages`, or returns
+  `409 hook_blocked` when a guard denies compaction. The TUI `/compact` command
+  calls this endpoint before compacting its local transcript.
+- Swarm worker completion dispatches `subagent_end` and emits visible hook
+  messages on the swarm event stream.

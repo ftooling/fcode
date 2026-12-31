@@ -665,11 +665,46 @@ pub async fn run_or_accept(
     let turn_id = TurnId::new();
     let policy = state.policies.get(session_id);
     let permission = state.permissions.mode(session_id);
-    let provider = state
-        .engine
-        .snapshot(session_id)
-        .ok()
+    let snapshot = state.engine.snapshot(session_id).ok();
+    let provider = snapshot
+        .as_ref()
         .and_then(|snapshot| snapshot.summary.model.split('/').next().map(str::to_string));
+    let mut prompt_hook_report = None;
+    if let Some(snapshot) = &snapshot {
+        let summary = &snapshot.summary;
+        let text_chars = text.chars().count();
+        let payload = crate::hooks::event_payload(
+            "prompt_sent",
+            json!({
+                "session_id": session_id.to_string(),
+                "cwd": summary.cwd,
+                "model": summary.model,
+                "title": summary.title,
+                "turn_id": turn_id.to_string(),
+                "text": crate::hooks::bound_hook_text(
+                    &text,
+                    crate::hooks::MAX_HOOK_PROMPT_TEXT_CHARS,
+                ),
+                "text_truncated": text_chars > crate::hooks::MAX_HOOK_PROMPT_TEXT_CHARS,
+                "image_count": images.len(),
+            }),
+        );
+        prompt_hook_report = Some(
+            crate::hooks::dispatch_state_hooks(
+                state,
+                "prompt_sent",
+                payload,
+                &crate::hooks::hook_workspace(&summary.cwd),
+            )
+            .await,
+        );
+    }
+    let attach_hooks = |mut value: Value| -> Value {
+        if let Some(report) = &prompt_hook_report {
+            value["hooks"] = json!({ "prompt_sent": report });
+        }
+        value
+    };
     let waiter = match state.turns.spawn_turn(
         state,
         session_id,
@@ -687,25 +722,25 @@ pub async fn run_or_accept(
                 .turns
                 .queue_prompt(session, text, images, options, policy, permission, provider);
             state.turns.drain_queue(state, session);
-            return Ok(json!({
+            return Ok(attach_hooks(json!({
                 "accepted": true,
                 "queued": true,
                 "status": "queued",
                 "queuePosition": position,
-            }));
+            })));
         }
         Err(error) => return Err(Arc::new(error)),
     };
     if async_requested {
-        return Ok(json!({
+        return Ok(attach_hooks(json!({
             "accepted": true,
             "async": true,
             "turnId": waiter.turn_id(),
             "status": "running",
-        }));
+        })));
     }
     match waiter.wait().await {
-        Ok(outcome) => Ok(outcome_json(&outcome)),
+        Ok(outcome) => Ok(attach_hooks(outcome_json(&outcome))),
         Err(error) => Err(error),
     }
 }

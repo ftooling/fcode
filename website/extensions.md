@@ -173,6 +173,56 @@ fcode plugins create journal-summary  # scaffold a new plugin manifest
 Each example includes an `fcode-plugin.toml`, at least one command, and a
 demonstration of `[[middlewares]]` for cross-cutting concerns.
 
+### Lifecycle hooks
+
+Plugins may declare bounded, read-only lifecycle hooks for sessions, folders,
+compaction, and sub-agent completion. They require the `hooks.lifecycle`
+capability; executable hooks also require `process`. Hooks run with a cleared
+environment (only `PATH`, `HOME`, Windows essentials, and `FCODE_HOOK_EVENT`,
+`FCODE_HOOK_PLUGIN`, `FCODE_HOOK_NAME`), receive the event JSON on stdin (max
+32 KiB), have a per-hook timeout of 100..15000 ms (default 5000), keep at most
+16 KiB per output stream, and are torn down with their process group (or
+Windows Job Object) on timeout. They run in deterministic plugin-name then
+hook-name order and can never widen permissions, approvals, or capabilities.
+
+```toml
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "compaction-guard"
+event = "before_compaction"
+action = "block"
+executable = "sh"
+args = ["-c", "exit 0"]
+timeout_ms = 5000
+```
+
+Fields: `name` (unique), `event`, `action` (`observe`, `annotate`, `warn`, or
+`block`), optional `message`, optional bare `executable`, optional `args`, and
+optional `timeout_ms`. Only `block` on `before_compaction` is allowed: exit 0
+allows compaction, and any failure, timeout, output overflow, or missing
+capability blocks it with a visible `hook_blocked` error. Errors, timeouts,
+warnings, annotations, and blocks are always reported visibly.
+
+Every payload includes the canonical `event` field:
+
+| Event | Payload fields |
+|---|---|
+| `session_start` | `session_id`, `cwd`, `model`, `title`, `permission`, `surface`, `environment_id`, `trust_mcp`, `vertical` |
+| `prompt_sent` | `session_id`, `cwd`, `model`, `title`, `turn_id`, `text` (max 8000 chars), `text_truncated`, `image_count` |
+| `file_changed` | `session_id`, `cwd`, `tool`, `operation` (`edited`, `written`, `deleted`), `path`, `turn_id`, `call_id` |
+| `before_compaction` | `session_id`, `cwd`, `model`, `title`, `event_count`, `last_seq`, `dropped_messages`, `retained_messages`, `reason`, `phase` (`before`) |
+| `after_compaction` | `session_id`, `cwd`, `model`, `title`, `event_count`, `last_seq`, `dropped_messages`, `retained_messages`, `reason`, `phase` (`after`) |
+| `subagent_end` | `run_id`, `agent_id`, `role`, `session_id`, `cwd`, `model`, `goal` (max 2000 chars), `status` (`completed`, `cancelled`, `failed`), `stop`, `tool_count`, `touched_files` (max 200), `text` (max 4000 chars), `duration_ms` |
+
+Reports contain ordered per-hook results with `plugin`, `hook`, `event`,
+`action`, `status` (`ok`, `failed`, `timed_out`, `output_exceeded`,
+`payload_too_large`, `capability_denied`), `ok`, `blocked`, `exit_code`,
+`message`, `stdout`, `stderr`, and `duration_ms`. Session creation, prompt
+submission, file edits, `POST /api/v1/sessions/{id}/compact` (used by TUI
+`/compact`), and swarm sub-agent completion all dispatch their matching events
+and return or emit visible messages.
+
 ## Connectors
 
 Connectors are templates that write a validated MCP server entry into the daemon

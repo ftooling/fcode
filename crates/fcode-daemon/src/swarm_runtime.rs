@@ -6,11 +6,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use fcode_core::{EngineNotification, SessionEngine, StartSessionRequest, TurnStop};
-use fcode_protocol::SessionEventKind;
+use fcode_plugin::CordisRuntime;
+use fcode_protocol::{SessionEventKind, SessionId};
 use fcode_swarm::{
     SwarmAgentReply, SwarmAgentRequest, SwarmError, SwarmEventKind, SwarmSessionRunner,
     WorktreeLease, WorktreeProvider,
@@ -26,6 +28,7 @@ pub struct EngineSwarmRunner {
     engine: SessionEngine,
     read_only: ReadOnlyRegistry,
     permissions: Option<Arc<crate::permission::PermissionRegistry>>,
+    plugins: Option<Arc<RwLock<CordisRuntime>>>,
 }
 
 impl EngineSwarmRunner {
@@ -36,6 +39,7 @@ impl EngineSwarmRunner {
             engine,
             read_only,
             permissions: None,
+            plugins: None,
         }
     }
 
@@ -48,11 +52,19 @@ impl EngineSwarmRunner {
         self.permissions = Some(permissions);
         self
     }
+
+    /// Attach the shared plugin runtime for `subagent_end` hooks.
+    #[must_use]
+    pub fn with_plugins(mut self, plugins: Arc<RwLock<CordisRuntime>>) -> Self {
+        self.plugins = Some(plugins);
+        self
+    }
 }
 
 #[async_trait]
 impl SwarmSessionRunner for EngineSwarmRunner {
     async fn run_agent(&self, request: SwarmAgentRequest) -> Result<SwarmAgentReply, SwarmError> {
+        let hook_started = Instant::now();
         let title = format!(
             "swarm {} · {}",
             request.role,
@@ -171,10 +183,31 @@ impl SwarmSessionRunner for EngineSwarmRunner {
                         _ => {}
                     }
                 }
+                let touched_files: Vec<String> = touched.into_iter().collect();
+                let text = outcome.assistant_text.unwrap_or_default();
+                let stop = match outcome.stop {
+                    TurnStop::Completed => "completed",
+                    TurnStop::Paused => "paused",
+                    TurnStop::Cancelled => "cancelled",
+                };
+                dispatch_subagent_end_hooks(
+                    self.plugins.as_ref(),
+                    &request,
+                    SubagentEndHook {
+                        session_id,
+                        status: "completed",
+                        stop: Some(stop),
+                        tool_count,
+                        touched_files: &touched_files,
+                        text: &text,
+                        duration_ms: hook_started.elapsed().as_millis(),
+                    },
+                )
+                .await;
                 Ok(SwarmAgentReply {
-                    text: outcome.assistant_text.unwrap_or_default(),
+                    text,
                     session_id: Some(session_id.to_string()),
-                    touched_files: touched.into_iter().collect(),
+                    touched_files,
                     tool_count,
                 })
             }
@@ -182,15 +215,97 @@ impl SwarmSessionRunner for EngineSwarmRunner {
                 let _ = self
                     .engine
                     .end_session(session_id, fcode_protocol::EndReason::Cancelled);
+                dispatch_subagent_end_hooks(
+                    self.plugins.as_ref(),
+                    &request,
+                    SubagentEndHook {
+                        session_id,
+                        status: "cancelled",
+                        stop: Some("cancelled"),
+                        tool_count: 0,
+                        touched_files: &[],
+                        text: "",
+                        duration_ms: hook_started.elapsed().as_millis(),
+                    },
+                )
+                .await;
                 Err(SwarmError::Cancelled)
             }
             Err(error) => {
                 let _ = self
                     .engine
                     .end_session(session_id, fcode_protocol::EndReason::Failed);
-                Err(SwarmError::Agent(error.to_string()))
+                let message = error.to_string();
+                dispatch_subagent_end_hooks(
+                    self.plugins.as_ref(),
+                    &request,
+                    SubagentEndHook {
+                        session_id,
+                        status: "failed",
+                        stop: None,
+                        tool_count: 0,
+                        touched_files: &[],
+                        text: &message,
+                        duration_ms: hook_started.elapsed().as_millis(),
+                    },
+                )
+                .await;
+                Err(SwarmError::Agent(message))
             }
         }
+    }
+}
+
+pub(crate) struct SubagentEndHook<'a> {
+    pub(crate) session_id: SessionId,
+    pub(crate) status: &'a str,
+    pub(crate) stop: Option<&'a str>,
+    pub(crate) tool_count: usize,
+    pub(crate) touched_files: &'a [String],
+    pub(crate) text: &'a str,
+    pub(crate) duration_ms: u128,
+}
+
+pub(crate) async fn dispatch_subagent_end_hooks(
+    plugins: Option<&Arc<RwLock<CordisRuntime>>>,
+    request: &SwarmAgentRequest,
+    hook: SubagentEndHook<'_>,
+) {
+    let Some(plugins) = plugins else {
+        return;
+    };
+    let touched: Vec<String> = hook
+        .touched_files
+        .iter()
+        .take(200)
+        .map(|path| crate::hooks::bound_hook_text(path, 512))
+        .collect();
+    let payload = crate::hooks::event_payload(
+        "subagent_end",
+        serde_json::json!({
+            "run_id": request.run_id.to_string(),
+            "agent_id": request.agent_id.to_string(),
+            "role": request.role.as_str(),
+            "session_id": hook.session_id.to_string(),
+            "cwd": request.cwd.display().to_string(),
+            "model": request.model,
+            "goal": crate::hooks::bound_hook_text(&request.goal, 2_000),
+            "status": hook.status,
+            "stop": hook.stop,
+            "tool_count": hook.tool_count,
+            "touched_files": touched,
+            "text": crate::hooks::bound_hook_text(hook.text, 4_000),
+            "duration_ms": u64::try_from(hook.duration_ms).unwrap_or(u64::MAX),
+        }),
+    );
+    let report =
+        crate::hooks::dispatch_plugin_hooks(plugins, "subagent_end", payload, &request.cwd).await;
+    for message in report.visible_messages() {
+        request.events.emit(SwarmEventKind::AgentMessage {
+            from: request.agent_id,
+            to: None,
+            text: message,
+        });
     }
 }
 
@@ -280,6 +395,15 @@ impl WorktreeProvider for GitWorktrees {
     }
 }
 
+/// Optional integrations and configuration for [`engine_for`].
+pub struct SwarmEngineSetup<'a> {
+    pub permissions: Option<Arc<crate::permission::PermissionRegistry>>,
+    pub plugins: Option<Arc<RwLock<CordisRuntime>>>,
+    pub config: fcode_swarm::SwarmConfig,
+    pub worktrees: bool,
+    pub cwd: &'a Path,
+}
+
 /// Build a swarm engine with real sessions and optional worktrees.
 ///
 /// # Errors
@@ -289,21 +413,21 @@ pub fn engine_for(
     engine: SessionEngine,
     hub: fcode_swarm::SwarmHub,
     read_only: ReadOnlyRegistry,
-    permissions: Option<Arc<crate::permission::PermissionRegistry>>,
-    config: fcode_swarm::SwarmConfig,
-    worktrees: bool,
-    cwd: &Path,
+    setup: SwarmEngineSetup<'_>,
 ) -> Result<fcode_swarm::SwarmEngine, SwarmError> {
     let mut runner = EngineSwarmRunner::new(engine, read_only);
-    if let Some(permissions) = permissions {
+    if let Some(permissions) = setup.permissions {
         runner = runner.with_permissions(permissions);
     }
+    if let Some(plugins) = setup.plugins {
+        runner = runner.with_plugins(plugins);
+    }
     let runner = Arc::new(runner);
-    let mut config = config;
-    config.use_worktrees = worktrees;
+    let mut config = setup.config;
+    config.use_worktrees = setup.worktrees;
     let mut swarm = fcode_swarm::SwarmEngine::new(runner, config).with_hub(hub);
-    if worktrees {
-        swarm = swarm.with_worktrees(Arc::new(GitWorktrees::new(cwd)));
+    if setup.worktrees {
+        swarm = swarm.with_worktrees(Arc::new(GitWorktrees::new(setup.cwd)));
     }
     Ok(swarm)
 }

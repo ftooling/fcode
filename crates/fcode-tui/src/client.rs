@@ -353,6 +353,15 @@ impl DaemonClient {
         Ok(Some(session))
     }
 
+    /// Dispatch compaction lifecycle hooks for a session.
+    pub async fn compact_session(&self, session: &str, body: Value) -> Result<Value, String> {
+        self.post(
+            &format!("/api/v1/sessions/{}/compact", path_segment(session)?),
+            body,
+        )
+        .await
+    }
+
     /// Submit a prompt and wait for the turn outcome.
     pub async fn prompt(&self, session: &str, text: &str) -> Result<Value, String> {
         self.post(

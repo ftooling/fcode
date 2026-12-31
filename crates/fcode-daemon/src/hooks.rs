@@ -1,0 +1,548 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Furkan Köykıran
+
+//! Daemon dispatch bridge for plugin lifecycle hooks.
+//!
+//! Lifecycle hooks execute off the async executor threads, never hold the
+//! plugin runtime lock while running, and return structured visible reports.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use fcode_plugin::{CordisRuntime, HookDispatchReport};
+use serde_json::{Map, Value, json};
+
+use crate::state::DaemonState;
+
+/// Maximum characters of prompt text included in a `prompt_sent` payload.
+pub const MAX_HOOK_PROMPT_TEXT_CHARS: usize = 8_000;
+
+/// Build a lifecycle hook payload with the canonical `event` field set.
+#[must_use]
+pub fn event_payload(event: &str, fields: Value) -> Value {
+    let mut map = match fields {
+        Value::Object(map) => map,
+        other => {
+            let mut map = Map::new();
+            map.insert("data".to_string(), other);
+            map
+        }
+    };
+    map.insert("event".to_string(), json!(event));
+    Value::Object(map)
+}
+
+/// Bound a free-form string for a lifecycle hook payload.
+#[must_use]
+pub fn bound_hook_text(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// Dispatch one lifecycle event through the shared plugin runtime.
+///
+/// Runs matching hooks in deterministic order on the blocking pool. Every
+/// error, timeout, output-limit violation, annotation, and warning is logged
+/// and preserved in the returned report. Hooks never widen permissions.
+pub async fn dispatch_plugin_hooks(
+    plugins: &Arc<RwLock<CordisRuntime>>,
+    event: &str,
+    payload: Value,
+    workspace: &Path,
+) -> HookDispatchReport {
+    let targets = {
+        let guard = plugins
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.lifecycle_hook_targets(event)
+    };
+    if targets.is_empty() {
+        return HookDispatchReport::empty(event);
+    }
+    let event_owned = event.to_string();
+    let workspace = workspace.to_path_buf();
+    let outcome = tokio::task::spawn_blocking(move || {
+        fcode_plugin::run_lifecycle_hooks(&targets, &event_owned, &payload, &workspace)
+    })
+    .await;
+    let report = match outcome {
+        Ok(report) => report,
+        Err(error) => {
+            let report = HookDispatchReport::internal_error(
+                event,
+                "host",
+                "dispatch",
+                format!("lifecycle hook dispatch failed: {error}"),
+            );
+            log_report(&report);
+            return report;
+        }
+    };
+    log_report(&report);
+    report
+}
+
+/// Dispatch one lifecycle event using daemon state's plugin runtime.
+pub async fn dispatch_state_hooks(
+    state: &DaemonState,
+    event: &str,
+    payload: Value,
+    workspace: &Path,
+) -> HookDispatchReport {
+    dispatch_plugin_hooks(&state.plugins, event, payload, workspace).await
+}
+
+/// Log every visible hook note, warning, block, and error.
+pub fn log_report(report: &HookDispatchReport) {
+    for message in report.visible_messages() {
+        tracing::warn!(event = %report.event, "{message}");
+    }
+    for result in &report.results {
+        if !result.ok {
+            tracing::warn!(
+                event = %result.event,
+                plugin = %result.plugin,
+                hook = %result.hook,
+                status = ?result.status,
+                exit_code = ?result.exit_code,
+                message = result.message.as_deref().unwrap_or("hook failed"),
+                "plugin lifecycle hook reported an error"
+            );
+        }
+    }
+}
+
+/// Workspace directory used to run hooks for a session.
+#[must_use]
+pub fn hook_workspace(cwd: &str) -> PathBuf {
+    let path = PathBuf::from(cwd);
+    if path.is_dir() {
+        path
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use async_trait::async_trait;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use fcode_core::{
+        CoreError, ModelBackend, ModelReply, ModelRequest, ModelStep, SessionEngine,
+        ToolDispatcher, ToolInvocation,
+    };
+    use fcode_protocol::{SessionId, ToolCallId, TurnId};
+    use fcode_swarm::{AgentId, AgentRole, EventSink, SwarmAgentRequest, SwarmId};
+    use tower::ServiceExt;
+
+    use crate::dispatcher::WorkspaceDispatcher;
+    use crate::permission::PermissionMode;
+    use crate::swarm_runtime::{SubagentEndHook, dispatch_subagent_end_hooks};
+
+    struct DummyBackend;
+
+    #[async_trait]
+    impl ModelBackend for DummyBackend {
+        async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+            Ok(ModelReply {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+            })
+        }
+
+        async fn step(&self, _request: ModelRequest) -> Result<ModelStep, CoreError> {
+            Ok(ModelStep {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+                calls: Vec::new(),
+            })
+        }
+    }
+
+    fn runtime_from_manifest(manifest: &str, root: &Path) -> CordisRuntime {
+        let manifest = fcode_plugin::parse_manifest(manifest).expect("manifest");
+        let mut runtime = CordisRuntime::new();
+        runtime.register(manifest, root.to_path_buf(), "test", true);
+        runtime.start_all().expect("start plugins");
+        runtime
+    }
+
+    async fn request_json(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let body = body
+            .map(|value| Body::from(value.to_string()))
+            .unwrap_or_else(Body::empty);
+        let response = app
+            .clone()
+            .oneshot(builder.body(body).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[test]
+    fn event_payload_sets_canonical_event_and_bound_text() {
+        let payload = event_payload("session_start", json!({"session_id": "s1"}));
+        assert_eq!(payload["event"], json!("session_start"));
+        assert_eq!(payload["session_id"], json!("s1"));
+        assert_eq!(
+            event_payload("prompt_sent", json!("raw")),
+            json!({"event": "prompt_sent", "data": "raw"})
+        );
+        assert_eq!(bound_hook_text("aébc", 2), "aé");
+        assert_eq!(bound_hook_text("short", 10), "short");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lifecycle_events_deliver_documented_payloads_and_do_not_escalate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let capture = dir.path().join("capture.jsonl");
+        let script = format!("cat >> {path}; echo >> {path}", path = capture.display());
+        let manifest = format!(
+            r#"
+name = "hook-probe"
+version = "0.1.0"
+description = "Lifecycle hook probe"
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "on-session-start"
+event = "session_start"
+action = "observe"
+executable = "sh"
+args = ["-c", {script:?}]
+
+[[hooks]]
+name = "on-prompt-sent"
+event = "prompt_sent"
+action = "observe"
+executable = "sh"
+args = ["-c", {script:?}]
+
+[[hooks]]
+name = "on-file-changed"
+event = "file_changed"
+action = "annotate"
+message = "file hook noted"
+executable = "sh"
+args = ["-c", {script:?}]
+
+[[hooks]]
+name = "on-before-compaction"
+event = "before_compaction"
+action = "annotate"
+message = "checked transcript"
+executable = "sh"
+args = ["-c", {script:?}]
+
+[[hooks]]
+name = "on-after-compaction"
+event = "after_compaction"
+action = "observe"
+executable = "sh"
+args = ["-c", {script:?}]
+
+[[hooks]]
+name = "on-subagent-end"
+event = "subagent_end"
+action = "observe"
+executable = "sh"
+args = ["-c", {script:?}]
+"#
+        );
+        let runtime = runtime_from_manifest(&manifest, dir.path());
+        let plugins = Arc::new(RwLock::new(runtime));
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("engine");
+        let state = Arc::new(DaemonState::new(engine).with_plugins(Arc::clone(&plugins)));
+        let app = crate::http::router(Arc::clone(&state));
+
+        let (status, created) = request_json(
+            &app,
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.display().to_string(),
+                "model": "mock/model-x",
+                "title": "hook probe",
+                "permission": "plan",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(
+            created["hooks"]["session_start"]["results"][0]["status"],
+            json!("ok"),
+            "{created}"
+        );
+        let session_id = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .parse::<SessionId>()
+            .expect("uuid");
+        assert_eq!(state.permissions.mode(session_id), PermissionMode::Plan);
+
+        let (status, prompted) = request_json(
+            &app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/prompt"),
+            Some(json!({"text": "hello hook"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{prompted}");
+        assert_eq!(
+            prompted["hooks"]["prompt_sent"]["results"][0]["status"],
+            json!("ok"),
+            "{prompted}"
+        );
+
+        let turn_id = TurnId::new();
+        let call_id = ToolCallId::new();
+        let dispatcher = WorkspaceDispatcher::new().with_plugins(Arc::clone(&plugins));
+        let output = dispatcher
+            .dispatch(ToolInvocation {
+                session_id,
+                cwd: workspace.clone(),
+                bound_cwd: None,
+                turn_id,
+                call_id,
+                tool: "write_file".to_string(),
+                arguments: json!({"path": "note.txt", "content": "hello"}),
+                approved_by_user: false,
+            })
+            .await
+            .expect("write");
+        assert!(
+            output.contains("[hook:hook-probe/on-file-changed] file hook noted"),
+            "{output}"
+        );
+
+        let (status, compacted) = request_json(
+            &app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/compact"),
+            Some(json!({
+                "dropped_messages": 2,
+                "retained_messages": 5,
+                "reason": "manual",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{compacted}");
+        assert_eq!(compacted["compacted"], json!(true));
+        let visible = compacted["visible_messages"]
+            .as_array()
+            .expect("visible messages");
+        assert!(
+            visible.iter().any(|value| value
+                .as_str()
+                .is_some_and(|text| text.contains("checked transcript"))),
+            "{compacted}"
+        );
+
+        let run_id = SwarmId::new();
+        let agent_id = AgentId::new();
+        let request = SwarmAgentRequest {
+            run_id,
+            agent_id,
+            role: AgentRole::Coder,
+            model: "mock/model-x".to_string(),
+            cwd: workspace.clone(),
+            goal: "probe goal".to_string(),
+            prompt: "do it".to_string(),
+            context: "ctx".to_string(),
+            events: EventSink::new(run_id, 32),
+        };
+        let worker_session = SessionId::new();
+        dispatch_subagent_end_hooks(
+            Some(&plugins),
+            &request,
+            SubagentEndHook {
+                session_id: worker_session,
+                status: "completed",
+                stop: Some("completed"),
+                tool_count: 0,
+                touched_files: &[],
+                text: "ok",
+                duration_ms: 12,
+            },
+        )
+        .await;
+
+        let raw = std::fs::read_to_string(&capture).expect("capture");
+        let payloads: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("payload json"))
+            .collect();
+        let events: Vec<&str> = payloads
+            .iter()
+            .filter_map(|payload| payload["event"].as_str())
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                "session_start",
+                "prompt_sent",
+                "file_changed",
+                "before_compaction",
+                "after_compaction",
+                "subagent_end",
+            ]
+        );
+        let payload = |event: &str| {
+            payloads
+                .iter()
+                .find(|payload| payload["event"] == json!(event))
+                .unwrap_or_else(|| panic!("missing {event} payload"))
+        };
+
+        let started = payload("session_start");
+        assert_eq!(started["session_id"], json!(session_id.to_string()));
+        assert!(started["cwd"].as_str().is_some());
+        assert_eq!(started["model"], json!("mock/model-x"));
+        assert_eq!(started["title"], json!("hook probe"));
+        assert_eq!(started["permission"], json!("plan"));
+        assert!(started.get("surface").is_some());
+        assert!(started.get("environment_id").is_some());
+        assert_eq!(started["trust_mcp"], json!(false));
+        assert!(started.get("vertical").is_some());
+
+        let prompted = payload("prompt_sent");
+        assert_eq!(prompted["session_id"], json!(session_id.to_string()));
+        assert_eq!(prompted["model"], json!("mock/model-x"));
+        assert_eq!(prompted["title"], json!("hook probe"));
+        assert!(prompted["turn_id"].as_str().is_some());
+        assert_eq!(prompted["text"], json!("hello hook"));
+        assert_eq!(prompted["text_truncated"], json!(false));
+        assert_eq!(prompted["image_count"], json!(0));
+
+        let changed = payload("file_changed");
+        assert_eq!(changed["session_id"], json!(session_id.to_string()));
+        assert_eq!(changed["tool"], json!("write_file"));
+        assert_eq!(changed["operation"], json!("written"));
+        assert_eq!(changed["path"], json!("note.txt"));
+        assert_eq!(changed["turn_id"], json!(turn_id.to_string()));
+        assert_eq!(changed["call_id"], json!(call_id.to_string()));
+        assert!(changed["cwd"].as_str().is_some());
+
+        for (event, phase) in [
+            ("before_compaction", "before"),
+            ("after_compaction", "after"),
+        ] {
+            let compact = payload(event);
+            assert_eq!(compact["session_id"], json!(session_id.to_string()));
+            assert!(compact["event_count"].as_u64().is_some());
+            assert!(compact["last_seq"].as_u64().is_some());
+            assert_eq!(compact["dropped_messages"], json!(2));
+            assert_eq!(compact["retained_messages"], json!(5));
+            assert_eq!(compact["reason"], json!("manual"));
+            assert_eq!(compact["phase"], json!(phase));
+        }
+
+        let ended = payload("subagent_end");
+        assert_eq!(ended["run_id"], json!(run_id.to_string()));
+        assert_eq!(ended["agent_id"], json!(agent_id.to_string()));
+        assert_eq!(ended["role"], json!("coder"));
+        assert_eq!(ended["session_id"], json!(worker_session.to_string()));
+        assert!(ended["cwd"].as_str().is_some());
+        assert_eq!(ended["model"], json!("mock/model-x"));
+        assert_eq!(ended["goal"], json!("probe goal"));
+        assert_eq!(ended["status"], json!("completed"));
+        assert_eq!(ended["stop"], json!("completed"));
+        assert_eq!(ended["tool_count"], json!(0));
+        assert!(ended["touched_files"].is_array());
+        assert_eq!(ended["text"], json!("ok"));
+        assert!(ended["duration_ms"].as_u64().is_some());
+
+        assert_eq!(
+            state.permissions.mode(session_id),
+            PermissionMode::Plan,
+            "lifecycle hooks must not widen session permissions"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn before_compaction_block_fails_closed_with_a_visible_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let manifest = r#"
+name = "hook-blocker"
+version = "0.1.0"
+description = "Blocks compaction"
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "guard"
+event = "before_compaction"
+action = "block"
+executable = "sh"
+args = ["-c", "echo no-room >&2; exit 1"]
+"#;
+        let runtime = runtime_from_manifest(manifest, dir.path());
+        let plugins = Arc::new(RwLock::new(runtime));
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("engine");
+        let state = Arc::new(DaemonState::new(engine).with_plugins(plugins));
+        let app = crate::http::router(Arc::clone(&state));
+        let (status, created) = request_json(
+            &app,
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.display().to_string(),
+                "model": "mock/model-x",
+                "permission": "plan",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let session_id = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .parse::<SessionId>()
+            .expect("uuid");
+
+        let (status, blocked) = request_json(
+            &app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/compact"),
+            Some(json!({"dropped_messages": 1, "retained_messages": 2})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+        assert_eq!(blocked["code"], json!("hook_blocked"));
+        let message = blocked["message"].as_str().unwrap_or_default();
+        assert!(message.contains("blocked before_compaction"), "{message}");
+        assert!(message.contains("no-room"), "{message}");
+        let before = &blocked["details"]["hooks"]["before_compaction"];
+        assert_eq!(before["blocked"], json!(true));
+        assert_eq!(before["results"][0]["status"], json!("failed"));
+        assert_eq!(before["results"][0]["blocked"], json!(true));
+        assert_eq!(state.permissions.mode(session_id), PermissionMode::Plan);
+    }
+}

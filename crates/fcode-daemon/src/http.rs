@@ -162,6 +162,23 @@ pub struct PromptBody {
     pub enqueue: Option<bool>,
 }
 
+/// Compaction lifecycle request body.
+#[derive(Debug, Deserialize, Default, ToSchema)]
+pub struct CompactBody {
+    /// Number of local transcript messages the client will drop.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub dropped_messages: Option<u32>,
+    /// Number of local transcript messages the client will keep.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub retained_messages: Option<u32>,
+    /// Human-readable trigger reason, usually `manual` or `auto`.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub reason: Option<String>,
+}
+
 /// Cancel request body.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CancelBody {
@@ -332,6 +349,7 @@ fn api_router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/sessions/{id}/events", get(session_events))
         .route("/api/v1/sessions/{id}/spend", get(session_spend))
         .route("/api/v1/sessions/{id}/prompt", post(submit_prompt))
+        .route("/api/v1/sessions/{id}/compact", post(compact_session))
         .route("/api/v1/sessions/{id}/turn", get(session_turn_status))
         .route("/api/v1/sessions/{id}/cancel", post(cancel_turn))
         .route("/api/v1/sessions/{id}/approvals", post(resolve_approval))
@@ -630,6 +648,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         session_events,
         session_spend,
         submit_prompt,
+        compact_session,
         session_turn_status,
         cancel_turn,
         resolve_approval,
@@ -649,6 +668,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         CreateSessionBody,
         PromptBody,
         PromptImageBody,
+        CompactBody,
         CancelBody,
         ApprovalBody,
         EndBody,
@@ -1074,6 +1094,27 @@ async fn create_session(
             }
         }
     }
+    let session_start_report = crate::hooks::dispatch_state_hooks(
+        &state,
+        "session_start",
+        crate::hooks::event_payload(
+            "session_start",
+            json!({
+                "session_id": session_id.to_string(),
+                "cwd": started.summary.cwd.clone(),
+                "model": started.summary.model.clone(),
+                "title": started.summary.title.clone(),
+                "permission": mode.as_str(),
+                "surface": surface,
+                "environment_id": environment_id.clone(),
+                "trust_mcp": headless_trust,
+                "vertical": vertical_activation.clone(),
+            }),
+        ),
+        &crate::hooks::hook_workspace(&started.summary.cwd),
+    )
+    .await;
+    let mut prompt_hooks: Option<Value> = None;
     let turn_id = if let Some(prompt) = body.prompt {
         let result = match crate::turns::run_or_accept(
             &state,
@@ -1117,6 +1158,7 @@ async fn create_session(
                 return Err((status, Json(body)));
             }
         };
+        prompt_hooks = result.get("hooks").cloned();
         result["turnId"]
             .as_str()
             .and_then(|value| TurnId::from_str(value).ok())
@@ -1137,6 +1179,16 @@ async fn create_session(
             json!({ "app_mode": "daemon", "surface": surface }),
         ));
     }
+    let mut hooks = serde_json::Map::new();
+    hooks.insert(
+        "session_start".to_string(),
+        serde_json::to_value(&session_start_report).unwrap_or(Value::Null),
+    );
+    if let Some(Value::Object(prompt_map)) = prompt_hooks
+        && let Some(report) = prompt_map.get("prompt_sent")
+    {
+        hooks.insert("prompt_sent".to_string(), report.clone());
+    }
     Ok(Json(json!({
         "session": summary,
         "turnId": turn_id,
@@ -1145,6 +1197,7 @@ async fn create_session(
         "worktree": created_worktree
             .as_ref()
             .map(crate::worktree_api::worktree_json),
+        "hooks": Value::Object(hooks),
     })))
 }
 
@@ -1260,6 +1313,86 @@ async fn submit_prompt(
     .await
     .map_err(|error| api_error(&error))?;
     Ok(Json(value))
+}
+
+#[utoipa::path(post, path = "/api/v1/sessions/{id}/compact", request_body = CompactBody, responses((status = 200, description = "Compaction lifecycle hooks dispatched")))]
+async fn compact_session(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<CompactBody>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    let snapshot = state
+        .engine
+        .snapshot(id)
+        .map_err(|error| api_error(&error))?;
+    let summary = &snapshot.summary;
+    let dropped = body.dropped_messages.unwrap_or(0);
+    let retained = body.retained_messages.unwrap_or(0);
+    let reason = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("manual");
+    let workspace = crate::hooks::hook_workspace(&summary.cwd);
+    let base_fields = |phase: &str| {
+        json!({
+            "session_id": id.to_string(),
+            "cwd": summary.cwd,
+            "model": summary.model,
+            "title": summary.title,
+            "event_count": snapshot.events.len(),
+            "last_seq": snapshot.events.last().map(|event| event.seq),
+            "dropped_messages": dropped,
+            "retained_messages": retained,
+            "reason": reason,
+            "phase": phase,
+        })
+    };
+    let before = crate::hooks::dispatch_state_hooks(
+        &state,
+        "before_compaction",
+        crate::hooks::event_payload("before_compaction", base_fields("before")),
+        &workspace,
+    )
+    .await;
+    if before.blocked {
+        let message = before
+            .block_message()
+            .unwrap_or_else(|| format!("compaction blocked by plugin hook: {}", before.event));
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                code: "hook_blocked".into(),
+                message,
+                retryable: false,
+                details: Some(Box::new(json!({
+                    "hooks": { "before_compaction": before },
+                }))),
+            }),
+        ));
+    }
+    let after = crate::hooks::dispatch_state_hooks(
+        &state,
+        "after_compaction",
+        crate::hooks::event_payload("after_compaction", base_fields("after")),
+        &workspace,
+    )
+    .await;
+    let visible_messages: Vec<String> = before
+        .visible_messages()
+        .into_iter()
+        .chain(after.visible_messages())
+        .collect();
+    Ok(Json(json!({
+        "compacted": true,
+        "hooks": {
+            "before_compaction": before,
+            "after_compaction": after,
+        },
+        "visible_messages": visible_messages,
+    })))
 }
 
 #[utoipa::path(get, path = "/api/v1/sessions/{id}/turn", responses((status = 200, description = "Turn status")))]

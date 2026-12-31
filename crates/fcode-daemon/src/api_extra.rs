@@ -1359,10 +1359,13 @@ async fn swarm_start(
         state.engine.as_ref().clone(),
         state.swarm.clone(),
         state.read_only.clone(),
-        Some(std::sync::Arc::clone(&state.permissions)),
-        config,
-        worktrees,
-        &cwd,
+        swarm_runtime::SwarmEngineSetup {
+            permissions: Some(std::sync::Arc::clone(&state.permissions)),
+            plugins: Some(std::sync::Arc::clone(&state.plugins)),
+            config,
+            worktrees,
+            cwd: &cwd,
+        },
     )
     .map_err(|error| {
         api_error(

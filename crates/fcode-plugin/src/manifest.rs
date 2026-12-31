@@ -8,6 +8,10 @@
 //! entry point that turns untrusted text into a validated [`PluginManifest`].
 
 use crate::error::PluginError;
+use crate::hooks::{
+    HOOK_ACTIONS, HOOK_MAX_TIMEOUT_MS, HOOK_MIN_TIMEOUT_MS, LIFECYCLE_HOOK_EVENTS,
+    MAX_HOOK_ARG_BYTES, MAX_HOOK_ARGS, MAX_PLUGIN_HOOKS,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -27,6 +31,7 @@ pub const ALLOWED_CAPABILITIES: &[&str] = &[
     "vertical.mode",
     "automation.trigger",
     "mcp.bridge",
+    "hooks.lifecycle",
 ];
 
 /// Maximum number of declared commands in one manifest.
@@ -221,6 +226,33 @@ pub struct PluginPanelActionDef {
     pub args: Vec<String>,
 }
 
+/// A bounded, read-only lifecycle hook contributed by a plugin.
+///
+/// Hooks observe lifecycle points, may annotate or warn, and can only block
+/// `before_compaction`. They can never widen a session permission.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PluginHookDef {
+    /// Unique hook name within the plugin.
+    pub name: String,
+    /// Lifecycle event: `session_start`, `prompt_sent`, `file_changed`,
+    /// `before_compaction`, `after_compaction`, or `subagent_end`.
+    pub event: String,
+    /// Action to take: `observe`, `annotate`, `warn`, or `block`.
+    pub action: String,
+    /// Visible note attached for `annotate`, `warn`, or a blocked hook.
+    #[serde(default)]
+    pub message: String,
+    /// Bare executable name; when omitted the hook is declarative only.
+    #[serde(default)]
+    pub executable: Option<String>,
+    /// Arguments passed verbatim to the executable.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Per-hook timeout in milliseconds (`100..=15000`, default `5000`).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
 /// The complete, validated contents of a `fcode-plugin.toml` manifest.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct PluginManifest {
@@ -266,6 +298,9 @@ pub struct PluginManifest {
     /// Declarative, host-rendered UI panels (v2 manifests).
     #[serde(default)]
     pub ui_panels: Vec<PluginUiPanelDef>,
+    /// Bounded lifecycle hooks for sessions, files, compaction, and sub-agents.
+    #[serde(default)]
+    pub hooks: Vec<PluginHookDef>,
 }
 
 /// Returns `true` when `name` is a valid plugin identifier.
@@ -524,7 +559,79 @@ fn validate(manifest: &PluginManifest) -> Result<(), PluginError> {
     if !manifest.mcp_bridges.is_empty() && !has("mcp.bridge") {
         return Err(deny("mcp.bridge"));
     }
+    if !manifest.hooks.is_empty() && !has("hooks.lifecycle") {
+        return Err(deny("hooks.lifecycle"));
+    }
+    if manifest.hooks.iter().any(|hook| hook.executable.is_some()) && !has("process") {
+        return Err(deny("process"));
+    }
 
+    let mut hook_names = std::collections::BTreeSet::new();
+    for hook in &manifest.hooks {
+        if !valid_symbol(&hook.name, 48) || !hook_names.insert(hook.name.clone()) {
+            return Err(PluginError::Manifest(format!(
+                "invalid or duplicate hook name: {:?}",
+                hook.name
+            )));
+        }
+        if !LIFECYCLE_HOOK_EVENTS.contains(&hook.event.as_str()) {
+            return Err(PluginError::Manifest(format!(
+                "unknown lifecycle hook event for hook {:?}: {:?}",
+                hook.name, hook.event
+            )));
+        }
+        if !HOOK_ACTIONS.contains(&hook.action.as_str()) {
+            return Err(PluginError::Manifest(format!(
+                "unknown hook action for hook {:?}: {:?}",
+                hook.name, hook.action
+            )));
+        }
+        if hook.action == "block" && hook.event != "before_compaction" {
+            return Err(PluginError::Manifest(format!(
+                "hook {:?} may only block `before_compaction`, not {:?}",
+                hook.name, hook.event
+            )));
+        }
+        if hook.action == "block" && hook.executable.is_none() {
+            return Err(PluginError::Manifest(format!(
+                "block hook {:?} requires an executable",
+                hook.name
+            )));
+        }
+        if !safe_display_text(&hook.message, 1024, true) {
+            return Err(PluginError::Manifest(format!(
+                "invalid message for hook {:?}",
+                hook.name
+            )));
+        }
+        if let Some(executable) = &hook.executable
+            && unsafe_executable(executable)
+        {
+            return Err(PluginError::Manifest(format!(
+                "unsafe executable for hook {:?}",
+                hook.name
+            )));
+        }
+        if hook.args.len() > MAX_HOOK_ARGS
+            || hook
+                .args
+                .iter()
+                .any(|arg| arg.len() > MAX_HOOK_ARG_BYTES || arg.contains('\0'))
+        {
+            return Err(PluginError::Manifest(format!(
+                "invalid args for hook {:?}",
+                hook.name
+            )));
+        }
+        if let Some(timeout_ms) = hook.timeout_ms
+            && !(HOOK_MIN_TIMEOUT_MS..=HOOK_MAX_TIMEOUT_MS).contains(&timeout_ms)
+        {
+            return Err(PluginError::Manifest(format!(
+                "hook {:?} timeout_ms must be {HOOK_MIN_TIMEOUT_MS}..={HOOK_MAX_TIMEOUT_MS}",
+                hook.name
+            )));
+        }
+    }
     if manifest.commands.len() > MAX_PLUGIN_COMMANDS
         || manifest.tools.len() > MAX_PLUGIN_TOOLS
         || manifest.middlewares.len() > MAX_PLUGIN_MIDDLEWARES
@@ -532,6 +639,7 @@ fn validate(manifest: &PluginManifest) -> Result<(), PluginError> {
         || manifest.mcp_bridges.len() > MAX_PLUGIN_MCP_BRIDGES
         || manifest.modes.len() > MAX_VERTICAL_MODES
         || manifest.ui_panels.len() > MAX_VERTICAL_PANELS
+        || manifest.hooks.len() > MAX_PLUGIN_HOOKS
     {
         return Err(PluginError::Manifest(
             "manifest declares too many extensions".to_string(),
@@ -1259,6 +1367,153 @@ permission_profile = "ask"
         );
         assert!(matches!(
             parse_manifest(&bad_refresh),
+            Err(PluginError::Manifest(_))
+        ));
+    }
+
+    #[test]
+    fn lifecycle_hooks_require_capabilities_and_valid_fields() {
+        let base = |capabilities: &str, extra: &str| {
+            format!(
+                r#"
+name = "hook-demo"
+version = "0.1.0"
+description = "Hook demo"
+capabilities = [{capabilities}]
+{extra}
+"#
+            )
+        };
+        let valid = base(
+            r#""hooks.lifecycle", "process""#,
+            r#"
+[[hooks]]
+name = "session-note"
+event = "session_start"
+action = "annotate"
+message = "hello"
+
+[[hooks]]
+name = "compaction-guard"
+event = "before_compaction"
+action = "block"
+executable = "sh"
+args = ["-c", "exit 1"]
+timeout_ms = 100
+"#,
+        );
+        let manifest = parse_manifest(&valid).expect("valid hooks manifest");
+        assert_eq!(manifest.hooks.len(), 2);
+        assert_eq!(manifest.hooks[0].event, "session_start");
+        assert_eq!(manifest.hooks[1].action, "block");
+        assert_eq!(manifest.hooks[1].timeout_ms, Some(100));
+        assert!(
+            parse_manifest(&base(
+                r#""hooks.lifecycle""#,
+                r#"
+[[hooks]]
+name = "observe-only"
+event = "after_compaction"
+action = "observe"
+"#,
+            ))
+            .is_ok(),
+            "declarative hooks need no process capability"
+        );
+
+        let cases = [
+            (
+                r#""process""#,
+                r#"
+[[hooks]]
+name = "no-lifecycle"
+event = "session_start"
+action = "observe"
+"#,
+                "hooks.lifecycle",
+            ),
+            (
+                r#""hooks.lifecycle""#,
+                r#"
+[[hooks]]
+name = "needs-process"
+event = "session_start"
+action = "observe"
+executable = "echo"
+"#,
+                "process",
+            ),
+        ];
+        for (capabilities, extra, wanted) in cases {
+            match parse_manifest(&base(capabilities, extra)) {
+                Err(PluginError::CapabilityDenied { capability, .. }) => {
+                    assert_eq!(capability, wanted);
+                }
+                other => panic!("expected capability denial for {wanted}, got {other:?}"),
+            }
+        }
+
+        let hook = |name: &str, event: &str, action: &str, extra: &str| {
+            format!(
+                r#"
+[[hooks]]
+name = "{name}"
+event = "{event}"
+action = "{action}"
+{extra}
+"#
+            )
+        };
+        let hook_cap = r#""hooks.lifecycle", "process""#;
+        let invalid = [
+            hook("bad-event", "turn_end", "observe", ""),
+            hook("bad-action", "session_start", "mutate", ""),
+            hook(
+                "block-unsafe",
+                "file_changed",
+                "block",
+                r#"executable = "sh""#,
+            ),
+            hook("block-no-exec", "before_compaction", "block", ""),
+            hook(
+                "unsafe-exec",
+                "session_start",
+                "observe",
+                r#"executable = "../sh""#,
+            ),
+            hook("too-fast", "session_start", "observe", "timeout_ms = 99"),
+            hook("too-slow", "session_start", "observe", "timeout_ms = 15001"),
+        ];
+        for extra in invalid {
+            assert!(
+                matches!(
+                    parse_manifest(&base(hook_cap, &extra)),
+                    Err(PluginError::Manifest(_))
+                ),
+                "expected manifest rejection for:\n{extra}"
+            );
+        }
+        let duplicate = format!(
+            "{}{}",
+            hook("duplicate", "session_start", "observe", ""),
+            hook("duplicate", "prompt_sent", "observe", "")
+        );
+        assert!(
+            matches!(
+                parse_manifest(&base(hook_cap, &duplicate)),
+                Err(PluginError::Manifest(_))
+            ),
+            "duplicate hook names must be rejected"
+        );
+
+        let mut many = String::new();
+        for index in 0..=MAX_PLUGIN_HOOKS {
+            many.push_str(&format!(
+                "[[hooks]]\nname = \"h{index}\"\nevent = \"session_start\"\naction = \"observe\"\n"
+            ));
+        }
+        assert!(matches!(
+            parse_manifest(&base(hook_cap, &many)),
             Err(PluginError::Manifest(_))
         ));
     }
