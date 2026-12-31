@@ -44,6 +44,9 @@ pub enum CoreError {
     /// The model provider request timed out.
     #[error("model provider timed out: {0}")]
     TimedOut(String),
+    /// A tool call exceeded the dispatcher's configured time limit.
+    #[error("{0}")]
+    ToolTimedOut(String),
     /// Filesystem resolution failed.
     #[error("workspace error: {0}")]
     Workspace(String),
@@ -195,7 +198,7 @@ impl CoreError {
             }
             Self::Backend(_) => ErrorCode::Backend,
             Self::RateLimited(_) => ErrorCode::RateLimited,
-            Self::TimedOut(_) => ErrorCode::Unavailable,
+            Self::TimedOut(_) | Self::ToolTimedOut(_) => ErrorCode::Unavailable,
         };
         let error = ProtocolError::new(code, truncate_message(&self.to_string(), 4000));
         if let Some(details) = details {
