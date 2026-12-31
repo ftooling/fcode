@@ -5,39 +5,48 @@
   </picture>
 </p>
 
+<h1 align="center">fcode</h1>
+
 [English](README.md) | [Türkçe](README.tr.md) | **فارسی**
 
 <p align="center">
-  <a href="https://github.com/ftooling/fcode/releases/latest"><img alt="آخرین نسخه" src="https://img.shields.io/github/v/release/ftooling/fcode?label=release" /></a>
-  <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg" /></a>
+  <a href="https://github.com/ftooling/fcode/releases/latest"><img alt="آخرین نسخه" src="https://img.shields.io/github/v/release/ftooling/fcode?style=flat&label=release&color=e5484d" /></a>
+  <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7dd3a8.svg" /></a>
 </p>
 
-fcode یک ایجنت کدنویسی متن‌باز و محلی‌محور (local-first) است که با Rust نوشته شده است. از آن در ترمینال، به‌عنوان برنامهٔ دسکتاپ، یا از طریق ACP در ادیتور خود استفاده کنید. نشست‌ها روی دستگاه خودتان ذخیره می‌شوند و مدل‌های محلی از طریق Ollama و LM Studio پشتیبانی می‌شوند.
+fcode یک ایجنت کدنویسی متن‌باز و محلی‌محور (local-first) است که با Rust نوشته شده است. از آن در ترمینال، به‌عنوان برنامهٔ دسکتاپ، یا از طریق ادیتور خود استفاده کنید؛ نشست‌های شما به‌صورت پیش‌فرض روی دستگاه خودتان ذخیره می‌شوند.
 
-![نشست دسکتاپ fcode](assets/screenshots/desktop-session.webp)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="website/public/demo/fcode-desktop-session-light.webp" type="image/webp" />
+    <img src="website/public/demo/fcode-desktop-session-dark.webp" width="840" alt="نشست دسکتاپ fcode در acme-api با فراخوانی ابزار، هدر Retry-After را اضافه می‌کند؛ دیف ویرایش فایلِ گسترش‌یافته و تست‌های موفق دیده می‌شوند." loading="eager" decoding="async" />
+  </picture>
+</p>
 
 ## نصب
 
-**پیشنهادی (macOS و Linux):**
+**پیشنهادی:** اسکریپت نصب یک‌خطی. در Linux و macOS، ‏`install.sh` به `curl`، ‏`tar`، ‏`awk` و `sha256sum` یا `shasum` نیاز دارد و پیش از نصب، مجموع‌های کنترلی SHA-256 را بررسی می‌کند. در Windows، ‏`install.ps1` از `Get-FileHash` و `Expand-Archive` داخلی استفاده می‌کند و به ابزار اضافه‌ای نیاز ندارد.
+
+**Linux و macOS**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell)**
 
 ```powershell
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 ```
 
-**npm:**
-
-```bash
-npm install -g @ftooling/fcode
-```
-
 <details>
 <summary>روش‌های دیگر نصب</summary>
+
+**npm**
+
+```bash
+npm install -g @ftooling/fcode    # Linux x64/arm64 (glibc)، ‏macOS x64/arm64، ‏Windows x64
+```
 
 **Homebrew (macOS و Linux)**
 
