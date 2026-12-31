@@ -384,6 +384,10 @@ const sessionActions = loadTsModule("src/state/actions-session.ts", {
     loadSessionNotes: async () => {},
     loadSessionVertical: async () => {},
     loadVerticalPanels: async () => {},
+    loadVerticalSettings: async () => {},
+    loadVerticalStatusPills: async () => {},
+    runVerticalGuidedAction: async () => false,
+    saveVerticalSettings: async () => false,
   },
 });
 

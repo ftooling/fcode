@@ -13,7 +13,8 @@ use crate::context::{EffectScope, ServiceDescriptor, ServiceRegistry};
 use crate::error::PluginError;
 use crate::manifest::{
     MAX_SYSTEM_PROMPT_FILE_BYTES, PluginCommand, PluginManifest, PluginMcpBridgeDef, PluginModeDef,
-    PluginToolDef, PluginTriggerDef, PluginUiPanelDef, PluginVerticalDef, read_plugin_text_file,
+    PluginSettingDef, PluginStatusPillDef, PluginToolDef, PluginTriggerDef, PluginUiPanelDef,
+    PluginVerticalDef, read_plugin_text_file,
 };
 
 /// The lifecycle state of a plugin inside the runtime.
@@ -105,7 +106,7 @@ pub struct PluginRecordView {
 }
 
 /// Serialized view of one active vertical workbench pack.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerticalPackView {
     /// Owning plugin name.
     pub plugin: String,
@@ -135,6 +136,12 @@ pub struct VerticalPackView {
     pub modes: Vec<PluginModeDef>,
     /// Declared declarative UI panels.
     pub panels: Vec<PluginUiPanelDef>,
+    /// Declared statusline/header pill indicators.
+    #[serde(default)]
+    pub status_pills: Vec<PluginStatusPillDef>,
+    /// Declared pack-scoped settings entries.
+    #[serde(default)]
+    pub settings: Vec<PluginSettingDef>,
     /// MCP bridges declared by the owning plugin.
     pub mcp_bridges: Vec<PluginMcpBridgeDef>,
 }
@@ -944,6 +951,8 @@ impl CordisRuntime {
                 capabilities: record.manifest.capabilities.clone(),
                 modes: record.manifest.modes.clone(),
                 panels: record.manifest.ui_panels.clone(),
+                status_pills: record.manifest.status_pills.clone(),
+                settings: record.manifest.settings.clone(),
                 mcp_bridges: record.manifest.mcp_bridges.clone(),
             });
         }
@@ -1317,6 +1326,8 @@ mod tests {
             vertical: None,
             modes: Vec::new(),
             ui_panels: Vec::new(),
+            status_pills: Vec::new(),
+            settings: Vec::new(),
         }
     }
 

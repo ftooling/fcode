@@ -195,7 +195,7 @@ export async function apiDelete<T = Json>(path: string): Promise<T> {
 
 export async function apiPut<T = Json>(path: string, body: unknown): Promise<T> {
   if (isTauri()) {
-    return JSON.parse(unwrap(await commands.daemonPost(path, JSON.stringify(body)))) as T;
+    return JSON.parse(unwrap(await commands.daemonPut(path, JSON.stringify(body)))) as T;
   }
   return httpJson<T>("PUT", path, body);
 }

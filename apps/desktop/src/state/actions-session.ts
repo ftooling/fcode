@@ -25,6 +25,8 @@ import {
   loadSessionNotes,
   loadSessionVertical,
   loadVerticalPanels,
+  loadVerticalSettings,
+  loadVerticalStatusPills,
   loadVerticals,
 } from "./actions-vertical";
 import {
@@ -1655,7 +1657,11 @@ export async function handleSlash(line: string): Promise<void> {
       return;
     }
     state.inspector = "vertical";
-    await loadVerticalPanels();
+    await Promise.all([
+      loadVerticalPanels(),
+      loadVerticalStatusPills(),
+      loadVerticalSettings(),
+    ]);
     hooks.renderInspector();
     hooks.setInspector?.(true);
     return;

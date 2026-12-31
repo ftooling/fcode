@@ -1267,5 +1267,17 @@
   "verification.label": "Doğrulama",
   "verification.passed": "doğrulandı",
   "verification.failed": "doğrulama başarısız",
-  "verification.notChecked": "denetlenmedi"
+  "verification.notChecked": "denetlenmedi",
+  "vertical.chooseOption": "Bir seçenek seçin",
+  "vertical.invalidActionFields": "Geçersiz eylem alanları: {error}",
+  "vertical.pillFailed": "kullanılamıyor",
+  "vertical.settingDefault": "varsayılan",
+  "vertical.settingSaved": "kaydedildi",
+  "vertical.settingsFailed": "ayarlar başarısız: {error}",
+  "vertical.settingsHint": "Değişiklikler bu dikey pakete uygulanır.",
+  "vertical.settingsInvalid": "Geçersiz ayarlar: {error}",
+  "vertical.settingsSave": "Ayarları kaydet",
+  "vertical.settingsSaved": "ayarlar kaydedildi",
+  "vertical.settingsTitle": "Paket ayarları",
+  "vertical.statusPillsInvalid": "Geçersiz durum rozetleri: {error}"
 }
