@@ -219,11 +219,14 @@ fn validate_oauth_endpoint(name: &str, url: &str) -> Result<(), ProviderError> {
         .rsplit_once('@')
         .map(|(_, h)| h)
         .unwrap_or(authority);
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.split(']').next())
-        .unwrap_or(host);
-    let host = host.split(':').next().unwrap_or(host);
+    let host = if let Some(bracketed) = host.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or(bracketed)
+    } else {
+        host.rsplit_once(':')
+            .filter(|(name, port)| !name.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+            .map(|(name, _)| name)
+            .unwrap_or(host)
+    };
     let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0");
     match scheme {
         "https" => Ok(()),
@@ -702,6 +705,17 @@ mod tests {
             br#"{"device_code":"d","user_code":"u","verification_uri":"http://127.0.0.1:8080/v","expires_in":600,"interval":5}"#.to_vec(),
         )]);
         let ok = start_device_authorization(&transport, &loopback).await;
+        assert!(ok.is_ok());
+
+        let mut ipv6 = cfg();
+        ipv6.token_url = Some("http://[::1]:8080/token".to_string());
+        ipv6.device_authorization_url = Some("http://[::1]:8080/device".to_string());
+        let transport = MockTransport::new(vec![HttpResponse::new(
+            200,
+            vec![],
+            br#"{"device_code":"d","user_code":"u","verification_uri":"http://[::1]:8080/v","expires_in":600,"interval":5}"#.to_vec(),
+        )]);
+        let ok = start_device_authorization(&transport, &ipv6).await;
         assert!(ok.is_ok());
     }
 }

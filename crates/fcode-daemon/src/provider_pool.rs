@@ -291,17 +291,27 @@ fn build_probe_request(base_url: &str, wire: WireKind, secret: &str) -> HttpRequ
     }
 }
 
-fn count_models_from_body(body: &str) -> usize {
+fn extract_model_ids_from_body(body: &str) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return 0;
+        return Vec::new();
     };
+    let mut ids = Vec::new();
     if let Some(data) = value.get("data").and_then(Value::as_array) {
-        data.len()
+        for entry in data {
+            if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                ids.push(id.to_string());
+            }
+        }
     } else if let Some(models) = value.get("models").and_then(Value::as_array) {
-        models.len()
-    } else {
-        0
+        for entry in models {
+            if let Some(name) = entry.get("name").and_then(Value::as_str) {
+                ids.push(name.strip_prefix("models/").unwrap_or(name).to_string());
+            }
+        }
     }
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 fn should_record_failure(status: u16) -> bool {
@@ -340,12 +350,14 @@ pub async fn probe_provider_key(
                 if let Some(pool) = pool {
                     pool.report_success(&key.id, now);
                 }
-                let count = count_models_from_body(&resp.body_text());
+                let model_ids = extract_model_ids_from_body(&resp.body_text());
+                let count = model_ids.len();
                 json!({
                     "ok": true,
                     "status": status,
                     "latency_ms": latency_ms,
                     "models_count": count,
+                    "models": model_ids,
                     "error": Value::Null,
                 })
             } else {
@@ -429,27 +441,7 @@ pub async fn discover_models_remote(
         )));
     }
 
-    let body = resp.body_text();
-    let value: Value = serde_json::from_str(&body)
-        .map_err(|err| CoreError::Backend(format!("invalid models response: {err}")))?;
-
-    let mut ids = Vec::new();
-    if let Some(data) = value.get("data").and_then(Value::as_array) {
-        for entry in data {
-            if let Some(id) = entry.get("id").and_then(Value::as_str) {
-                ids.push(id.to_string());
-            }
-        }
-    } else if let Some(models) = value.get("models").and_then(Value::as_array) {
-        for entry in models {
-            if let Some(name) = entry.get("name").and_then(Value::as_str) {
-                ids.push(name.strip_prefix("models/").unwrap_or(name).to_string());
-            }
-        }
-    }
-
-    ids.sort();
-    ids.dedup();
+    let ids = extract_model_ids_from_body(&resp.body_text());
     Ok(ids)
 }
 

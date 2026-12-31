@@ -1272,6 +1272,27 @@ fn store_api_key(cfg: &mut StoredProviderConfig, secret: &str) {
     }
 }
 
+fn apply_verified_models(cfg: &mut StoredProviderConfig, test: &Value) {
+    if !cfg.chat_models.is_empty() {
+        return;
+    }
+    let Some(models) = test.get("models").and_then(Value::as_array) else {
+        return;
+    };
+    let mut ids = models
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    if !ids.is_empty() {
+        cfg.chat_models = ids;
+    }
+}
+
 fn persist_provider_config(
     state: &Arc<DaemonState>,
     root: Option<&ConfigRoot>,
@@ -2112,40 +2133,24 @@ fn validate_endpoint_candidate(
         crate::provider_backend::guard_provider_endpoint(&cfg.base_url)
             .map_err(|reason| err(StatusCode::BAD_REQUEST, reason))?;
     }
-    if let Err(error) = crate::provider_backend::validate_provider_doc_entry_shape(id, &cfg) {
+    if let Err(error) =
+        crate::provider_backend::validate_provider_doc_entry_shape_without_credentials(id, &cfg)
+    {
         return Err(err(StatusCode::BAD_REQUEST, error.to_string()));
     }
     Ok(())
 }
 
-fn pkce_verifier() -> String {
+fn pkce_verifier() -> Result<String, (StatusCode, Json<Value>)> {
     // 32 bytes entropy encoded as URL-safe base64 without padding (43 chars).
     let mut material = [0_u8; 32];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        if f.read_exact(&mut material).is_err() {
-            fill_pkce_fallback(&mut material);
-        }
-    } else {
-        fill_pkce_fallback(&mut material);
-    }
-    base64_url_nopad(&material)
-}
-
-fn fill_pkce_fallback(material: &mut [u8; 32]) {
-    let nanos = jiff::Timestamp::now().as_nanosecond().to_le_bytes();
-    let pid = std::process::id().to_le_bytes();
-    for (i, b) in material.iter_mut().enumerate() {
-        *b = nanos[i % nanos.len()] ^ pid[i % pid.len()] ^ ((i as u8).wrapping_mul(31));
-    }
-    let boxed = Box::new(0_u8);
-    let ptr = (&*boxed as *const u8 as usize).to_le_bytes();
-    for (i, b) in ptr.iter().enumerate() {
-        material[i] ^= *b;
-        material[i + 8] ^= *b;
-        material[i + 16] ^= *b;
-        material[i + 24] ^= *b;
-    }
+    getrandom::fill(&mut material).map_err(|error| {
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to generate PKCE verifier: {error}"),
+        )
+    })?;
+    Ok(base64_url_nopad(&material))
 }
 
 fn pkce_challenge_s256(verifier: &str) -> String {
@@ -2369,7 +2374,7 @@ async fn connect_start(
             {
                 params.push(("redirect_uri".to_string(), redirect_uri.to_string()));
             }
-            let code_verifier = pkce_verifier();
+            let code_verifier = pkce_verifier()?;
             if !auth_url.contains("code_challenge=") {
                 params.push((
                     "code_challenge".to_string(),
@@ -2494,12 +2499,6 @@ async fn connect_poll(
                         cfg.keys.clear();
                         cfg.api_key_env = None;
                     }
-                    if let Err(error) = crate::provider_backend::validate_provider_doc_entry_shape(
-                        &flow.provider_id,
-                        &cfg,
-                    ) {
-                        return Err(err(StatusCode::BAD_REQUEST, error.to_string()));
-                    }
                     store_api_key(&mut cfg, &token.access_token);
                     let test = verify_provider_config(
                         &state,
@@ -2508,6 +2507,13 @@ async fn connect_poll(
                         Some(token.access_token.clone()),
                     )
                     .await?;
+                    apply_verified_models(&mut cfg, &test);
+                    if let Err(error) = crate::provider_backend::validate_provider_doc_entry_shape(
+                        &flow.provider_id,
+                        &cfg,
+                    ) {
+                        return Err(err(StatusCode::BAD_REQUEST, error.to_string()));
+                    }
                     // Persist only after we have a token; the token is stored in credential store (providers.toml 0600) not transcripts.
                     let saved = persist_provider_config(&state, root, &flow.provider_id, cfg)?;
                     if crate::posthog::is_egress_allowed_from_env(
@@ -2622,11 +2628,6 @@ async fn connect_complete(
         cfg.keys.clear();
         cfg.api_key_env = None;
     }
-    if let Err(error) =
-        crate::provider_backend::validate_provider_doc_entry_shape(&flow.provider_id, &cfg)
-    {
-        return Err(err(StatusCode::BAD_REQUEST, error.to_string()));
-    }
     store_api_key(&mut cfg, &token.access_token);
     let test = verify_provider_config(
         &state,
@@ -2635,6 +2636,12 @@ async fn connect_complete(
         Some(token.access_token.clone()),
     )
     .await?;
+    apply_verified_models(&mut cfg, &test);
+    if let Err(error) =
+        crate::provider_backend::validate_provider_doc_entry_shape(&flow.provider_id, &cfg)
+    {
+        return Err(err(StatusCode::BAD_REQUEST, error.to_string()));
+    }
     let saved = persist_provider_config(&state, root, &flow.provider_id, cfg)?;
     if crate::posthog::is_egress_allowed_from_env(
         &fcode_provider::config_store::load_settings().unwrap_or_default(),

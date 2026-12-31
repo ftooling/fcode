@@ -812,7 +812,10 @@ pub(super) fn dispatch_slash(
                                 state.set_status("connect failed");
                             }
                         }
-                    } else if method == "device_code" || method == "device" {
+                    } else if matches!(
+                        fcode_provider::connect::ConnectMethod::parse(&method),
+                        Some(fcode_provider::connect::ConnectMethod::DeviceCode)
+                    ) {
                         let start = json!({
                             "id": id,
                             "method": "device_code",
@@ -2377,26 +2380,12 @@ fn parse_connect_args(rest: &str) -> Result<ConnectArgs, String> {
     if args.flow_id.is_some() && args.code.is_none() {
         return Err("--flow requires --code <code>".to_string());
     }
-    if let Some(method) = args.method.as_deref() {
-        let normalized = method.trim().to_ascii_lowercase();
-        let known = matches!(
-            normalized.as_str(),
-            "api_key"
-                | "apikey"
-                | "key"
-                | "device_code"
-                | "device"
-                | "oauth_device"
-                | "device-code"
-                | "browser"
-                | "pkce"
-                | "oauth_browser"
-        );
-        if !known {
-            return Err(format!(
-                "unknown method `{method}`; use api_key, device_code, or browser"
-            ));
-        }
+    if let Some(method) = args.method.as_deref()
+        && fcode_provider::connect::ConnectMethod::parse(method).is_none()
+    {
+        return Err(format!(
+            "unknown method `{method}`; use api_key, device_code, or browser"
+        ));
     }
     Ok(args)
 }
@@ -2798,6 +2787,11 @@ pub(super) mod tests {
         let device = parse_connect_args("openai --method device_code").expect("device");
         assert_eq!(device.id.as_deref(), Some("openai"));
         assert_eq!(device.method.as_deref(), Some("device_code"));
+
+        let device_alias = parse_connect_args("openai --method oauth_device").expect("alias");
+        assert_eq!(device_alias.method.as_deref(), Some("oauth_device"));
+        let device_dash = parse_connect_args("openai --method device-code").expect("dash alias");
+        assert_eq!(device_dash.method.as_deref(), Some("device-code"));
 
         let browser = parse_connect_args("openai --method browser").expect("browser");
         assert_eq!(browser.method.as_deref(), Some("browser"));
