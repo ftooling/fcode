@@ -423,6 +423,7 @@ closed instead of guessing.
 | Malformed SSE | `InvalidResponse`; no partial answer committed |
 | Backend panic | caught; turn ends with journaled `Error`; session returns idle |
 | Tool panic | caught; failed `ToolCallCompleted`; model can correct |
+| Tool timeout | engine limit (default 300 s, dispatcher may override per tool); failed `ToolCallCompleted` with reason and `timeout_ms`; model can correct |
 | Client disconnect | turn continues; journal is authoritative |
 | Daemon restart | stale turns healed; orphan claims closed exactly once |
 | Worker conflict | worker fails; conflict event; declared writes are protected, post-execution paths are reported |

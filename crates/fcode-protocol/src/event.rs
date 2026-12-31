@@ -237,6 +237,14 @@ pub enum SessionEventKind {
         output: String,
         /// Wall-clock duration in milliseconds.
         duration_ms: u64,
+        /// Structured failure reason when the engine ended the call itself,
+        /// such as an enforced tool timeout.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Configured timeout in milliseconds when the engine limit ended the
+        /// call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     /// A privileged action is waiting for a human decision.
     ApprovalRequested {
@@ -355,4 +363,44 @@ pub fn event_fits_in_frame(event: &SessionEvent) -> Result<bool, crate::ipc::Fra
         },
     }
     .fits_in_frame()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_call_completed_accepts_legacy_payload_without_timeout_fields() {
+        let mut value = serde_json::to_value(SessionEventKind::ToolCallCompleted {
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new(),
+            ok: false,
+            output: "legacy failure".to_string(),
+            duration_ms: 42,
+            reason: Some("timed out after 300s".to_string()),
+            timeout_ms: Some(300_000),
+        })
+        .expect("serialize");
+        let data = value
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("event data");
+        data.remove("reason");
+        data.remove("timeout_ms");
+
+        let legacy: SessionEventKind = serde_json::from_value(value).expect("legacy payload");
+        match legacy {
+            SessionEventKind::ToolCallCompleted {
+                duration_ms,
+                reason,
+                timeout_ms,
+                ..
+            } => {
+                assert_eq!(duration_ms, 42);
+                assert_eq!(reason, None);
+                assert_eq!(timeout_ms, None);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
 }

@@ -1224,6 +1224,181 @@ impl fcode_core::ToolDispatcher for EchoDispatcher {
     }
 }
 
+struct HangingTool;
+
+#[async_trait]
+impl fcode_core::ToolDispatcher for HangingTool {
+    async fn dispatch(&self, _invocation: fcode_core::ToolInvocation) -> Result<String, CoreError> {
+        std::future::pending::<()>().await;
+        Ok("never".to_string())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_tool_timeout_returns_failed_result_without_aborting_turn() {
+    use fcode_core::ModelStep;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(ToolStepBackend {
+        steps: Mutex::new(
+            vec![
+                ModelStep {
+                    text: String::new(),
+                    reasoning: None,
+                    usage: None,
+                    calls: vec![fcode_core::ModelToolCall {
+                        provider_call_id: "call_slow".to_string(),
+                        tool: "slow_tool".to_string(),
+                        arguments: serde_json::json!({}),
+                        thought_signature: None,
+                    }],
+                },
+                ModelStep {
+                    text: "recovered after timeout".to_string(),
+                    reasoning: None,
+                    usage: None,
+                    calls: Vec::new(),
+                },
+            ]
+            .into(),
+        ),
+        requests: Mutex::new(Vec::new()),
+    });
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("timeout-default.sqlite3"),
+        backend.clone(),
+        Some(Arc::new(HangingTool)),
+    )
+    .expect("engine");
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let outcome = engine
+        .submit_prompt(started.summary.id, "run slow tool".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(
+        outcome.assistant_text.as_deref(),
+        Some("recovered after timeout")
+    );
+
+    let requests = backend.requests.lock().expect("requests").clone();
+    assert_eq!(requests.len(), 2);
+    let tool_result = &requests[1].tool_context[1];
+    assert_eq!(tool_result.role, ModelRole::Tool);
+    assert!(
+        tool_result.text.contains("slow_tool"),
+        "unexpected tool result: {}",
+        tool_result.text
+    );
+    assert!(
+        tool_result.text.contains("timed out after 300s"),
+        "unexpected tool result: {}",
+        tool_result.text
+    );
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    let completed = snapshot
+        .events
+        .iter()
+        .find_map(|event| match &event.kind {
+            SessionEventKind::ToolCallCompleted {
+                ok,
+                output,
+                reason,
+                timeout_ms,
+                ..
+            } => Some((*ok, output.clone(), reason.clone(), *timeout_ms)),
+            _ => None,
+        })
+        .expect("tool completion");
+    assert!(!completed.0);
+    assert!(completed.1.contains("slow_tool"));
+    assert!(completed.1.contains("timed out after 300s"));
+    assert!(
+        completed
+            .2
+            .as_deref()
+            .is_some_and(|reason| reason.contains("timed out after 300s")),
+        "missing timeout reason: {:?}",
+        completed.2
+    );
+    assert_eq!(completed.3, Some(300_000));
+}
+
+struct OverrideTimeoutTool;
+
+#[async_trait]
+impl fcode_core::ToolDispatcher for OverrideTimeoutTool {
+    fn timeout(&self, invocation: &fcode_core::ToolInvocation) -> Option<Duration> {
+        match invocation.tool.as_str() {
+            "slow_override" => Some(Duration::from_millis(50)),
+            _ => Some(fcode_core::DEFAULT_TOOL_TIMEOUT),
+        }
+    }
+
+    async fn dispatch(&self, _invocation: fcode_core::ToolInvocation) -> Result<String, CoreError> {
+        std::future::pending::<()>().await;
+        Ok("never".to_string())
+    }
+}
+
+#[tokio::test]
+async fn per_tool_timeout_override_wins_and_journals_reason() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), ScriptedBackend::new(Vec::new()));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let error = engine
+        .execute_tool(
+            started.summary.id,
+            TurnId::new(),
+            "slow_override".into(),
+            serde_json::json!({}),
+            Arc::new(OverrideTimeoutTool),
+        )
+        .await
+        .expect_err("override timeout must fail the tool");
+    let message = error.to_string();
+    assert!(message.contains("slow_override"), "unexpected: {message}");
+    assert!(
+        message.contains("timed out after 50ms"),
+        "unexpected: {message}"
+    );
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    match &snapshot.events.last().expect("completion").kind {
+        SessionEventKind::ToolCallCompleted {
+            ok,
+            output,
+            duration_ms,
+            reason,
+            timeout_ms,
+            ..
+        } => {
+            assert!(!ok);
+            assert!(output.contains("slow_override"));
+            assert!(output.contains("timed out after 50ms"));
+            assert!(
+                *duration_ms >= 10,
+                "duration must be recorded, got {duration_ms}"
+            );
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("timed out after 50ms")),
+                "missing timeout reason: {reason:?}"
+            );
+            assert_eq!(*timeout_ms, Some(50));
+        }
+        other => panic!("expected ToolCallCompleted, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
     use fcode_core::ModelStep;

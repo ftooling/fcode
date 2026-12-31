@@ -41,7 +41,8 @@ use crate::workspace_lock::WorkspaceLockRegistry;
 
 /// Maximum bytes returned from one tool invocation.
 pub const MAX_TOOL_OUTPUT: usize = 32 * 1024;
-/// Maximum shell runtime.
+/// Maximum shell runtime. Stays below the engine default tool timeout so a
+/// shell command reports its own timeout before the engine deadline fires.
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[cfg(test)]

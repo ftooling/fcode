@@ -272,7 +272,7 @@ fn api_error(error: &CoreError) -> (StatusCode, Json<ApiError>) {
         CoreError::InvalidRequest(_) | CoreError::Workspace(_) => StatusCode::BAD_REQUEST,
         CoreError::EventTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
         CoreError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
-        CoreError::TimedOut(_) => StatusCode::GATEWAY_TIMEOUT,
+        CoreError::TimedOut(_) | CoreError::ToolTimedOut(_) => StatusCode::GATEWAY_TIMEOUT,
         CoreError::Backend(_) => StatusCode::BAD_GATEWAY,
         CoreError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -2655,6 +2655,9 @@ mod tests {
         assert_eq!(error.code, "RateLimited");
 
         let (status, _) = api_error(&CoreError::TimedOut("deadline".into()));
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+
+        let (status, _) = api_error(&CoreError::ToolTimedOut("tool deadline".into()));
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
 
         let (status, _) = api_error(&CoreError::Backend("provider unavailable".into()));
