@@ -1377,23 +1377,87 @@ struct SearchQuery {
     q: String,
     #[serde(default)]
     limit: Option<u32>,
+    /// `exact` (default) or `hybrid`. Hybrid uses deterministic local reranking
+    /// over FTS5 candidates and makes no remote network calls.
+    #[serde(default)]
+    mode: Option<String>,
+    /// Optional source: `journal` (default) or `memory`.
+    #[serde(default)]
+    source: Option<String>,
+}
+
+fn parse_search_mode(
+    value: Option<&str>,
+) -> Result<fcode_memory::SearchMode, (StatusCode, Json<Value>)> {
+    match value
+        .unwrap_or("exact")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "exact" => Ok(fcode_memory::SearchMode::Exact),
+        "hybrid" | "local" => Ok(fcode_memory::SearchMode::Hybrid),
+        other => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_search_mode",
+            format!("unknown search mode `{other}` (expected exact or hybrid)"),
+        )),
+    }
 }
 
 async fn memory_search(
     State(state): State<Arc<DaemonState>>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let hits = state
-        .engine
-        .search_journal(&query.q, query.limit.unwrap_or(50).min(200))
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "search",
-                error.to_string(),
-            )
-        })?;
-    Ok(Json(json!({"hits": hits})))
+    let mode = parse_search_mode(query.mode.as_deref())?;
+    let limit = query.limit.unwrap_or(50).min(200);
+    let source = query
+        .source
+        .as_deref()
+        .unwrap_or("journal")
+        .trim()
+        .to_ascii_lowercase();
+    match source.as_str() {
+        "" | "journal" | "journals" => {
+            let hits = state
+                .engine
+                .search_journal_with_mode(&query.q, limit, mode)
+                .map_err(|error| {
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "search",
+                        error.to_string(),
+                    )
+                })?;
+            Ok(Json(json!({
+                "hits": hits,
+                "mode": mode,
+                "source": "journal",
+            })))
+        }
+        "memory" | "memories" | "items" => {
+            let hits = state
+                .engine
+                .search_memory_items(&query.q, limit, mode)
+                .map_err(|error| {
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "search",
+                        error.to_string(),
+                    )
+                })?;
+            Ok(Json(json!({
+                "hits": hits,
+                "mode": mode,
+                "source": "memory",
+            })))
+        }
+        other => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_search_source",
+            format!("unknown search source `{other}` (expected journal or memory)"),
+        )),
+    }
 }
 
 async fn memory_oplog(

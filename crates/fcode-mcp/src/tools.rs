@@ -837,6 +837,12 @@ pub struct MemorySearchInput {
     /// Maximum number of hits (1..=50).
     #[serde(default)]
     pub limit: Option<u32>,
+    /// Search mode: `exact` (default) or `hybrid`.
+    ///
+    /// `hybrid` uses deterministic local trigram reranking over FTS5 candidates.
+    /// It is fully offline and makes no remote network calls.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// Arguments accepted by [`WEB_FETCH_TOOL`].
@@ -958,26 +964,132 @@ fn memory_put_handler(context: &ToolContext, arguments: Value) -> Result<Value, 
 
 fn memory_search_handler(context: &ToolContext, arguments: Value) -> Result<Value, McpServerError> {
     let input: MemorySearchInput = parse(MEMORY_SEARCH_TOOL, arguments)?;
-    let query = input.query.trim().to_ascii_lowercase();
-    if query.is_empty() || query.len() > 256 {
+    let raw_query = input.query.trim();
+    if raw_query.is_empty() || raw_query.len() > 256 {
         return Err(McpServerError::Handler(
             "query must be 1..=256 bytes".to_string(),
         ));
     }
+    let mode = input
+        .mode
+        .as_deref()
+        .unwrap_or("exact")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(mode.as_str(), "" | "exact" | "hybrid" | "local") {
+        return Err(McpServerError::Handler(format!(
+            "unknown mode `{mode}` (expected exact or hybrid)"
+        )));
+    }
     let limit = input.limit.unwrap_or(10).clamp(1, 50) as usize;
     let path = memory_path(context.policy.root());
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    let hits = text
+    let query_lower = raw_query.to_ascii_lowercase();
+    let mut hits = text
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|record| {
             record["content"]
                 .as_str()
-                .is_some_and(|content| content.to_ascii_lowercase().contains(&query))
+                .is_some_and(|content| content.to_ascii_lowercase().contains(&query_lower))
         })
-        .take(limit)
         .collect::<Vec<_>>();
-    Ok(serde_json::json!({"hits": hits, "count": hits.len()}))
+    if matches!(mode.as_str(), "hybrid" | "local") {
+        // Offline deterministic local reranking (character trigram cosine).
+        // No remote network calls.
+        fn normalize(input: &str) -> String {
+            let mut out = String::with_capacity(input.len());
+            let mut last_space = true;
+            for ch in input.chars().flat_map(char::to_lowercase) {
+                let mapped = if ch.is_alphanumeric() { ch } else { ' ' };
+                if mapped == ' ' {
+                    if !last_space {
+                        out.push(' ');
+                        last_space = true;
+                    }
+                } else {
+                    out.push(mapped);
+                    last_space = false;
+                }
+            }
+            out.trim().to_string()
+        }
+        fn vectorize(input: &str) -> std::collections::BTreeMap<String, f64> {
+            let normalized = normalize(input);
+            let chars: Vec<char> = normalized.chars().collect();
+            let mut counts: std::collections::BTreeMap<String, f64> =
+                std::collections::BTreeMap::new();
+            if chars.is_empty() {
+                return counts;
+            }
+            if chars.len() < 3 {
+                counts.insert(chars.into_iter().collect(), 1.0);
+                return counts;
+            }
+            for window in chars.windows(3) {
+                let gram: String = window.iter().collect();
+                *counts.entry(gram).or_insert(0.0) += 1.0;
+            }
+            for value in counts.values_mut() {
+                *value = 1.0 + (*value).ln();
+            }
+            counts
+        }
+        fn score(query: &str, doc: &str) -> f64 {
+            let left = vectorize(query);
+            let right = vectorize(doc);
+            if left.is_empty() || right.is_empty() {
+                return 0.0;
+            }
+            let mut dot = 0.0_f64;
+            let mut left_norm = 0.0_f64;
+            let mut right_norm = 0.0_f64;
+            for value in left.values() {
+                left_norm += value * value;
+            }
+            for (key, value) in &right {
+                right_norm += value * value;
+                if let Some(l) = left.get(key) {
+                    dot += l * value;
+                }
+            }
+            if left_norm <= f64::EPSILON || right_norm <= f64::EPSILON {
+                return 0.0;
+            }
+            (dot / (left_norm.sqrt() * right_norm.sqrt())).clamp(0.0, 1.0)
+        }
+        // If exact contains found nothing (paraphrase case), fall back to scanning all records.
+        if hits.is_empty() {
+            hits = text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect::<Vec<_>>();
+        }
+        let mut scored: Vec<(f64, Value)> = hits
+            .into_iter()
+            .map(|record| {
+                let content = record["content"].as_str().unwrap_or_default();
+                (score(raw_query, content), record)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        hits = scored
+            .into_iter()
+            .filter(|(s, _)| *s > 0.0)
+            .take(limit)
+            .map(|(s, mut record)| {
+                if let Some(obj) = record.as_object_mut() {
+                    obj.insert("rerank_score".to_string(), serde_json::json!(s));
+                }
+                record
+            })
+            .collect();
+    } else {
+        hits.truncate(limit);
+    }
+    Ok(
+        serde_json::json!({"hits": hits, "count": hits.len(), "mode": if matches!(mode.as_str(), "hybrid" | "local") { "hybrid" } else { "exact" }}),
+    )
 }
 
 fn validate_fetch_url(raw: &str) -> Result<(url::Url, String, u16), McpServerError> {
