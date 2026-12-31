@@ -222,6 +222,13 @@ impl CordisRuntime {
         self.plugins.iter().position(|p| p.manifest.name == name)
     }
 
+    /// Returns the manifest currently registered for `name`, if present.
+    #[must_use]
+    pub fn registered_manifest(&self, name: &str) -> Option<&PluginManifest> {
+        self.index_of(name)
+            .map(|index| &self.plugins[index].manifest)
+    }
+
     /// Registers a manifest. Re-registering a name replaces the old record and
     /// withdraws any services previously provided by it.
     pub fn register(
@@ -294,24 +301,38 @@ impl CordisRuntime {
 
     /// Detects cycles formed by `inject`/`provide` edges among enabled plugins.
     fn detect_cycles(&self, enabled: &[usize]) -> Result<(), PluginError> {
+        self.detect_cycles_with_override(enabled, None)
+    }
+
+    /// Detects cycles among `enabled`, optionally treating `replacement` as
+    /// the manifest of one plugin without mutating the runtime first.
+    fn detect_cycles_with_override(
+        &self,
+        enabled: &[usize],
+        replacement: Option<(usize, &PluginManifest)>,
+    ) -> Result<(), PluginError> {
+        let manifest_at = |index: usize| match replacement {
+            Some((replaced, manifest)) if replaced == index => manifest,
+            _ => &self.plugins[index].manifest,
+        };
         let mut provider_of: HashMap<String, String> = HashMap::new();
         for &index in enabled {
-            let record = &self.plugins[index];
-            for key in &record.manifest.provide {
+            let record = manifest_at(index);
+            for key in &record.provide {
                 provider_of
                     .entry(key.clone())
-                    .or_insert_with(|| record.manifest.name.clone());
+                    .or_insert_with(|| record.name.clone());
             }
         }
 
         let mut local: HashMap<String, usize> = HashMap::new();
         for (position, &index) in enabled.iter().enumerate() {
-            local.insert(self.plugins[index].manifest.name.clone(), position);
+            local.insert(manifest_at(index).name.clone(), position);
         }
 
         let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); enabled.len()];
         for (position, &index) in enabled.iter().enumerate() {
-            for key in &self.plugins[index].manifest.inject {
+            for key in &manifest_at(index).inject {
                 if let Some(provider) = provider_of.get(key)
                     && let Some(&provider_position) = local.get(provider)
                     && provider_position != position
@@ -331,7 +352,7 @@ impl CordisRuntime {
                 let names: Vec<String> = cycle
                     .iter()
                     .filter_map(|&p| enabled.get(p))
-                    .map(|&i| self.plugins[i].manifest.name.clone())
+                    .map(|&i| manifest_at(i).name.clone())
                     .collect();
                 return Err(PluginError::CyclicDependency(format!(
                     "cyclic plugin dependency detected: {}",
@@ -534,6 +555,16 @@ impl CordisRuntime {
             .index_of(name)
             .ok_or_else(|| PluginError::NotFound(name.to_string()))?;
         let enabled = self.plugins[index].enabled;
+        if enabled {
+            let enabled_indices: Vec<usize> = self
+                .plugins
+                .iter()
+                .enumerate()
+                .filter(|(_, plugin)| plugin.enabled)
+                .map(|(index, _)| index)
+                .collect();
+            self.detect_cycles_with_override(&enabled_indices, Some((index, &manifest)))?;
+        }
 
         self.plugins[index].lifecycle = PluginLifecycleState::Disposing;
         self.plugins[index].effects.clear();
@@ -1438,6 +1469,55 @@ mod tests {
         assert!(on.enabled);
         assert_eq!(on.version, "2.0.0");
         assert_eq!(on.lifecycle, PluginLifecycleState::Ready);
+    }
+
+    #[test]
+    fn reload_rejects_a_cycle_before_changing_runtime_state() {
+        let mut runtime = CordisRuntime::new();
+        runtime.register(
+            manifest(
+                "alpha",
+                vec!["svc_b"],
+                vec!["svc_a"],
+                vec![],
+                vec![],
+                vec![],
+            ),
+            PathBuf::from("/plugins/alpha"),
+            "test",
+            true,
+        );
+        runtime.register(
+            manifest("beta", vec![], vec!["svc_b"], vec![], vec![], vec![]),
+            PathBuf::from("/plugins/beta"),
+            "test",
+            true,
+        );
+        runtime.start_all().expect("start both plugins");
+        assert!(runtime.service_registry().has("svc_a"));
+        assert!(runtime.service_registry().has("svc_b"));
+
+        let mut cyclic = manifest("beta", vec!["svc_a"], vec!["svc_b"], vec![], vec![], vec![]);
+        cyclic.version = "2.0.0".to_string();
+        let error = runtime
+            .reload("beta", cyclic)
+            .expect_err("a cycle must be rejected before teardown");
+        assert!(matches!(error, PluginError::CyclicDependency(_)), "{error}");
+
+        let snapshot = runtime.snapshot();
+        let beta = snapshot
+            .plugins
+            .iter()
+            .find(|plugin| plugin.name == "beta")
+            .expect("beta registered");
+        assert_eq!(beta.version, "1.0.1", "the old manifest stays registered");
+        assert_eq!(beta.lifecycle, PluginLifecycleState::Ready);
+        assert!(beta.enabled);
+        assert_eq!(snapshot.ready_count, 2);
+        assert!(
+            runtime.service_registry().has("svc_b"),
+            "reload must not withdraw the old plugin's services before cycle validation"
+        );
     }
 
     #[test]
