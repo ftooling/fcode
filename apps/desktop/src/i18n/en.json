@@ -424,6 +424,13 @@
   "diff.filterPlaceholder": "Filter lines…",
   "diff.before": "before",
   "diff.after": "after",
+  "diff.baselineLabel": "Session baseline",
+  "diff.baselineNoGit": "No git repository (baseline captured at session start).",
+  "diff.baselineUnknown": "unknown",
+  "diff.baselineDirtyOne": "1 dirty file at start",
+  "diff.baselineDirtyMany": "{count} dirty files at start",
+  "diff.baselineSummary": "{branch} @ {head} ({dirty})",
+  "diff.baselineSummaryNoHead": "{branch} ({dirty})",
   "plugins.statusEnabled": "Enabled",
   "plugins.statusDisabled": "Disabled",
   "plugins.statsPlugins": "Plugins",
@@ -1254,5 +1261,7 @@
   "wizard.reasonAzure": "Needs an Azure OpenAI-compatible gateway.",
   "wizard.reasonVertexAnthropic": "Requires Vertex OAuth or a gateway.",
   "wizard.reasonNoEndpoint": "Set an endpoint URL in Advanced settings.",
-  "wizard.reasonGeneric": "Not supported by this build."
+  "wizard.reasonGeneric": "Not supported by this build.",
+  "diff.baselineDirtyAtLeast": "at least {count} dirty files at start",
+  "diff.baselineDirtyUnknown": "dirty state unknown at start"
 }

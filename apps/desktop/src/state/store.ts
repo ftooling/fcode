@@ -129,6 +129,7 @@ export const state: UiState = {
   locale: loadStoredLocale(),
   session: null,
   sessionSummary: null,
+  workspaceBaseline: null,
   sessionSpend: null,
   sessionStatus: "idle",
   title: "new session",

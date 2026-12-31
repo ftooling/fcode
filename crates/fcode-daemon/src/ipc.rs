@@ -79,21 +79,27 @@ async fn handle_request(
             session_id,
             turn_id,
             text,
-        } => match state.engine.begin_prompt(session_id, turn_id, &text) {
-            Ok(ticket) => {
-                let engine = Arc::clone(&state.engine);
-                tokio::spawn(async move {
-                    if let Err(error) = engine.run_ticket(ticket, text).await {
-                        tracing::debug!(%error, "prompt turn failed");
+        } => {
+            if let Err(error) = state.ensure_prompt_environment_ready(session_id) {
+                ServerResponse::Error(core_error(error))
+            } else {
+                match state.engine.begin_prompt(session_id, turn_id, &text) {
+                    Ok(ticket) => {
+                        let engine = Arc::clone(&state.engine);
+                        tokio::spawn(async move {
+                            if let Err(error) = engine.run_ticket(ticket, text).await {
+                                tracing::debug!(%error, "prompt turn failed");
+                            }
+                        });
+                        ServerResponse::Ack {
+                            session_id: Some(session_id),
+                            seq: None,
+                        }
                     }
-                });
-                ServerResponse::Ack {
-                    session_id: Some(session_id),
-                    seq: None,
+                    Err(error) => ServerResponse::Error(core_error(error)),
                 }
             }
-            Err(error) => ServerResponse::Error(core_error(error)),
-        },
+        }
         ClientRequest::ListSessions { limit } => {
             match state.engine.list_sessions(limit.unwrap_or(50)) {
                 Ok(sessions) => ServerResponse::Sessions { sessions },

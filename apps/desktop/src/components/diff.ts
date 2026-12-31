@@ -5,11 +5,52 @@
 
 import { t } from "../i18n";
 import { escapeHtml } from "../lib/format";
-import type { DiffLineView, UiState } from "../state/types";
+import type { DiffLineView, UiState, WorkspaceBaselineView } from "../state/types";
+
+function shortHead(head: string | undefined): string {
+  const value = String(head ?? "").trim();
+  if (!value) return "";
+  return value.length > 12 ? value.slice(0, 12) : value;
+}
+
+function baselineSummary(baseline: WorkspaceBaselineView): string {
+  if (!baseline.git) return t("diff.baselineNoGit");
+  const branch = baseline.branch?.trim() || t("diff.baselineUnknown");
+  const head = shortHead(baseline.head);
+  const dirtyKnown = baseline.dirty_state_known !== false;
+  let dirtyLabel: string;
+  if (!dirtyKnown) {
+    dirtyLabel = t("diff.baselineDirtyUnknown");
+  } else {
+    const dirty = baseline.dirty_files.length;
+    if (baseline.dirty_paths_truncated) {
+      dirtyLabel = t("diff.baselineDirtyAtLeast", { count: dirty });
+    } else {
+      dirtyLabel =
+        dirty === 1
+          ? t("diff.baselineDirtyOne")
+          : t("diff.baselineDirtyMany", { count: dirty });
+    }
+  }
+  return head
+    ? t("diff.baselineSummary", { branch, head, dirty: dirtyLabel })
+    : t("diff.baselineSummaryNoHead", { branch, dirty: dirtyLabel });
+}
+
+function renderBaselineBanner(state: UiState): string {
+  const baseline = state.workspaceBaseline;
+  if (!baseline) return "";
+  return `
+    <div class="diff-baseline" data-workspace-baseline="1">
+      <span class="diff-baseline-label">${escapeHtml(t("diff.baselineLabel"))}</span>
+      <span class="diff-baseline-value">${escapeHtml(baselineSummary(baseline))}</span>
+    </div>`;
+}
 
 export function renderDiffPanel(state: UiState): string {
+  const baselineBanner = renderBaselineBanner(state);
   if (state.diff.length === 0) {
-    return `<div class="empty">${escapeHtml(t("diff.noChanges"))}<br/><span>${escapeHtml(t("diff.emptyHint"))}</span></div>`;
+    return `${baselineBanner}<div class="empty">${escapeHtml(t("diff.noChanges"))}<br/><span>${escapeHtml(t("diff.emptyHint"))}</span></div>`;
   }
   const toolbar = `
     <div class="diff-toolbar">
@@ -25,10 +66,10 @@ export function renderDiffPanel(state: UiState): string {
   const needle = state.diffFilter.trim().toLowerCase();
   const visible = state.diff.map((line) => line).filter((line) => !needle || line.text.toLowerCase().includes(needle));
   if (state.diffMode === "unified") {
-    return toolbar + `<div class="diff-view">${visible.map((line) => diffLine(line)).join("")}</div>`;
+    return baselineBanner + toolbar + `<div class="diff-view">${visible.map((line) => diffLine(line)).join("")}</div>`;
   }
   const sides = diffSides(visible);
-  return toolbar + `<div class="diff-split">
+  return baselineBanner + toolbar + `<div class="diff-split">
     <div class="diff-view"><div class="diff-split-head">${escapeHtml(t("diff.before"))}</div>${sides.left.map((line) => diffLine(line, "left")).join("")}</div>
     <div class="diff-view"><div class="diff-split-head">${escapeHtml(t("diff.after"))}</div>${sides.right.map((line) => diffLine(line, "right")).join("")}</div>
   </div>`;

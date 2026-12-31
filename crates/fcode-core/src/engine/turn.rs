@@ -117,6 +117,41 @@ impl SessionEngine {
             let history = load_history(&store, session_id)?;
             (summary, history)
         };
+        let workspace_baseline = match self.preflight_workspace(session_id, &summary.cwd).await {
+            Ok(baseline) => baseline,
+            Err(error) => {
+                if gate.is_cancelled() {
+                    self.finalize_cancelled(session_id, turn_id, &state)?;
+                    return Ok(cancelled_outcome(turn_id, 0, None));
+                }
+                let protocol = error.protocol_error();
+                let _transition = self
+                    .inner
+                    .transition
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let store = self
+                    .inner
+                    .store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut projected = store.session(session_id)?;
+                if !projected.status.is_terminal() {
+                    let event = next_event(
+                        &mut projected,
+                        SessionEventKind::Error {
+                            error: protocol.clone(),
+                        },
+                    )?;
+                    store.append_event_and_summary(&event, &projected)?;
+                    self.publish_event(JournalUpdate {
+                        event,
+                        summary: projected,
+                    })?;
+                }
+                return Err(error);
+            }
+        };
         let first_user_turn = history
             .iter()
             .all(|turn| turn.role != crate::backend::ModelRole::User);
@@ -289,6 +324,7 @@ impl SessionEngine {
             tool_context: Vec::new(),
             system_prompt_append: session_options.system_prompt_append.clone(),
             max_tokens: max_tokens.or(session_options.max_tokens),
+            workspace_baseline,
         };
         let span = telemetry::model_span(&request_base, capture);
         let step_limit = max_steps

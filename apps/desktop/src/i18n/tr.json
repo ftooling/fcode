@@ -424,6 +424,13 @@
   "diff.filterPlaceholder": "Satırları filtrele…",
   "diff.before": "önce",
   "diff.after": "sonra",
+  "diff.baselineLabel": "Oturum temel durumu",
+  "diff.baselineNoGit": "Git deposu yok (temel durum oturum başlangıcında yakalandı).",
+  "diff.baselineUnknown": "bilinmiyor",
+  "diff.baselineDirtyOne": "başlangıçta 1 kirli dosya",
+  "diff.baselineDirtyMany": "başlangıçta {count} kirli dosya",
+  "diff.baselineSummary": "{branch} @ {head} ({dirty})",
+  "diff.baselineSummaryNoHead": "{branch} ({dirty})",
   "plugins.statusEnabled": "Etkin",
   "plugins.statusDisabled": "Devre dışı",
   "plugins.statsPlugins": "Eklentiler",
@@ -1254,5 +1261,7 @@
   "wizard.reasonAzure": "Azure OpenAI uyumlu bir geçit gerekir.",
   "wizard.reasonVertexAnthropic": "Vertex OAuth veya bir geçit gerekir.",
   "wizard.reasonNoEndpoint": "Gelişmiş ayarlarda uç nokta URL'si belirtin.",
-  "wizard.reasonGeneric": "Bu sürüm tarafından desteklenmiyor."
+  "wizard.reasonGeneric": "Bu sürüm tarafından desteklenmiyor.",
+  "diff.baselineDirtyAtLeast": "başlangıçta en az {count} kirli dosya",
+  "diff.baselineDirtyUnknown": "başlangıçta kirli durum bilinmiyor"
 }

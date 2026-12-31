@@ -250,6 +250,8 @@ pub struct ModelRequest {
     /// Explicit per-request output-token cap; `None` lets the backend derive
     /// a model-aware default.
     pub max_tokens: Option<u32>,
+    /// Git baseline captured on this session's first local turn, when present.
+    pub workspace_baseline: Option<crate::workspace::WorkspaceBaseline>,
 }
 
 /// One provider inference step.

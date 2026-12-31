@@ -12,6 +12,7 @@ mod engine;
 pub mod error;
 pub mod telemetry;
 pub mod tool;
+pub mod workspace;
 
 pub use backend::{
     ALLOWED_IMAGE_MIME_TYPES, DeltaSink, IMAGE_ONLY_PROMPT, MAX_IMAGE_BYTES, MAX_IMAGES_PER_TURN,
@@ -26,6 +27,10 @@ pub use engine::{
 };
 pub use error::{CoreError, ToolPolicyDenied};
 pub use tool::{ApprovalGate, ApprovalPrompt, ToolClaim, ToolDispatcher, ToolInvocation};
+pub use workspace::{
+    MAX_BASELINE_DIRTY_FILES, WorkspaceBaseline, capture_baseline, capture_git_baseline,
+    check_workspace,
+};
 
 /// Package identifier for this crate.
 pub const CRATE_NAME: &str = "fcode-core";

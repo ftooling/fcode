@@ -351,11 +351,24 @@ pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
             Some(approval_gate),
         )
         .map_err(|error| error.to_string())?;
+        let environments = std::sync::Arc::new(crate::environments::EnvironmentRegistry::new());
+        let engine_for_check = engine.clone();
+        let env_for_check = std::sync::Arc::clone(&environments);
         runtime.block_on(async {
             std::sync::Arc::new(
                 EngineAcpExecutor::new(engine, model)
                     .with_mcp(mcp)
-                    .with_permissions(permissions),
+                    .with_permissions(permissions)
+                    .with_prompt_admission(std::sync::Arc::new(move |session_id| {
+                        if engine_for_check.session_is_remote(session_id)
+                            && env_for_check.explicit_for_session(session_id).is_none()
+                        {
+                            return Err(fcode_core::CoreError::EnvironmentRebindRequired(
+                                session_id,
+                            ));
+                        }
+                        Ok(())
+                    })),
             )
         })
     } else {

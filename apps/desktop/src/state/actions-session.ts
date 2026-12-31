@@ -408,6 +408,48 @@ export async function loadEvents(reset = false): Promise<void> {
   else if (reset) hooks.renderChat();
 }
 
+function normalizeWorkspaceBaseline(raw: unknown): UiState["workspaceBaseline"] {
+  if (!raw || typeof raw !== "object" || !("git" in (raw as Record<string, unknown>))) {
+    return null;
+  }
+  const baseline = raw as Record<string, unknown>;
+  const dirtyFiles = Array.isArray(baseline.dirty_files)
+    ? baseline.dirty_files.map((value) => String(value))
+    : [];
+  return {
+    git: Boolean(baseline.git),
+    ...(typeof baseline.branch === "string" && baseline.branch
+      ? { branch: baseline.branch }
+      : {}),
+    ...(typeof baseline.head === "string" && baseline.head ? { head: baseline.head } : {}),
+    ...(typeof baseline.head_ref === "string" && baseline.head_ref
+      ? { head_ref: baseline.head_ref }
+      : {}),
+    dirty_files: dirtyFiles,
+    dirty_paths_truncated: baseline.dirty_paths_truncated === true,
+    dirty_state_known: baseline.dirty_state_known !== false,
+  };
+}
+
+function workspaceBaselineEqual(
+  left: UiState["workspaceBaseline"],
+  right: UiState["workspaceBaseline"],
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return !left && !right;
+  if (left.git !== right.git) return false;
+  if ((left.branch ?? "") !== (right.branch ?? "")) return false;
+  if ((left.head ?? "") !== (right.head ?? "")) return false;
+  if ((left.head_ref ?? "") !== (right.head_ref ?? "")) return false;
+  if ((left.dirty_paths_truncated ?? false) !== (right.dirty_paths_truncated ?? false)) return false;
+  if ((left.dirty_state_known ?? true) !== (right.dirty_state_known ?? true)) return false;
+  if (left.dirty_files.length !== right.dirty_files.length) return false;
+  for (let index = 0; index < left.dirty_files.length; index += 1) {
+    if (left.dirty_files[index] !== right.dirty_files[index]) return false;
+  }
+  return true;
+}
+
 export async function loadSessionSummary(): Promise<void> {
   const session = state.session;
   const epoch = state.selectionEpoch;
@@ -415,6 +457,9 @@ export async function loadSessionSummary(): Promise<void> {
   const snapshot = await apiGet<Json>(`/api/v1/sessions/${session}`);
   if (state.session !== session || state.selectionEpoch !== epoch) return;
   state.sessionSummary = snapshot.summary ?? snapshot.session?.summary ?? snapshot.session ?? null;
+  const nextBaseline = normalizeWorkspaceBaseline((snapshot as { workspace_baseline?: unknown }).workspace_baseline);
+  const baselineChanged = !workspaceBaselineEqual(state.workspaceBaseline, nextBaseline);
+  state.workspaceBaseline = nextBaseline;
   const summary = state.sessionSummary;
   if (summary) {
     state.title = summary.title ?? state.title;
@@ -458,6 +503,9 @@ export async function loadSessionSummary(): Promise<void> {
     const label = state.pending ? "active" : humanStatus(state.sessionStatus);
     statusEl.textContent = label;
     statusEl.className = `badge ${statusClass(state.pending ? "active" : state.sessionStatus)}`;
+  }
+  if (baselineChanged && state.inspector === "diff") {
+    hooks.renderInspector();
   }
   hooks.renderChat();
 }
@@ -576,6 +624,7 @@ function applyNewDraft(options: NewDraftOptions = {}): void {
   state.session = null;
   persistActiveSession(null);
   state.sessionSummary = null;
+  state.workspaceBaseline = null;
   state.sessionSpend = null;
   state.sessionMcp = null;
   state.sessionStatus = "idle";
@@ -817,6 +866,7 @@ function commitSessionSwitch(
   state.approval = null;
   state.approvalInspect = false;
   state.sessionMcp = null;
+  state.workspaceBaseline = null;
   state.sessionSpend = null;
   pendingUserImages = [];
   pendingUserPromptText = "";

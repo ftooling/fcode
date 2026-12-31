@@ -1497,7 +1497,7 @@ async fn model_switch_and_branch_preserve_context() {
     );
 
     let branch = engine
-        .branch_session(source, Some("branch title".to_string()))
+        .branch_session(source, Some("branch title".to_string()), false)
         .expect("branch");
     assert_eq!(branch.parent_id, Some(source));
     assert_eq!(branch.status, SessionStatus::Idle);
