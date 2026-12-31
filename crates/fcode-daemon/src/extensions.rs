@@ -1205,9 +1205,10 @@ fn locate_staged_plugin_root(staging: &Path) -> Result<(PathBuf, bool), String> 
     Ok((plugin_root, true))
 }
 
-/// Move a verified `plugin/` subdirectory up so the staging directory itself is
-/// the installed plugin root, with `fcode-plugin.toml` at its top level.
-fn promote_nested_plugin_root(staging: &Path) -> Result<(), String> {
+/// Build the temporary directory used while promoting a nested `plugin/` root.
+/// Reuse an existing leading dot so pack staging directories keep their
+/// `.pack-stage-` prefix and stale cleanup recognizes interrupted promotions.
+pub(crate) fn promotion_scratch_path(staging: &Path) -> Result<PathBuf, String> {
     let parent = staging
         .parent()
         .ok_or_else(|| "staged plugin directory has no parent".to_string())?;
@@ -1215,11 +1216,18 @@ fn promote_nested_plugin_root(staging: &Path) -> Result<(), String> {
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "plugin".to_string());
-    let scratch = parent.join(format!(
-        ".{leaf}.promote-{}-{}",
+    let prefix = if leaf.starts_with('.') { "" } else { "." };
+    Ok(parent.join(format!(
+        "{prefix}{leaf}.promote-{}-{}",
         std::process::id(),
         staging_nonce()
-    ));
+    )))
+}
+
+/// Move a verified `plugin/` subdirectory up so the staging directory itself is
+/// the installed plugin root, with `fcode-plugin.toml` at its top level.
+fn promote_nested_plugin_root(staging: &Path) -> Result<(), String> {
+    let scratch = promotion_scratch_path(staging)?;
     let nested = staging.join("plugin");
     std::fs::rename(&nested, &scratch)
         .map_err(|error| format!("cannot isolate staged plugin directory: {error}"))?;
@@ -2445,6 +2453,35 @@ executable = "echo"
              slash_command = \"/nested-prompter\"\n\
              label = \"Nested Prompter\"\n"
         )
+    }
+
+    #[test]
+    fn promotion_scratch_keeps_hidden_prefix_without_double_dot() {
+        let pack_staging = Path::new("/tmp/plugins/.pack-stage-demo-pack-42-7");
+        let pack_scratch = super::promotion_scratch_path(pack_staging).expect("pack scratch path");
+        let pack_name = pack_scratch
+            .file_name()
+            .expect("pack scratch name")
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            pack_name.starts_with(".pack-stage-demo-pack-42-7.promote-"),
+            "{pack_name}"
+        );
+        assert!(!pack_name.starts_with(".."), "{pack_name}");
+
+        let staging = Path::new("/tmp/plugins/.demo-pack.staging-42-7");
+        let scratch = super::promotion_scratch_path(staging).expect("scratch path");
+        let name = scratch
+            .file_name()
+            .expect("scratch name")
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            name.starts_with(".demo-pack.staging-42-7.promote-"),
+            "{name}"
+        );
+        assert!(!name.starts_with(".."), "{name}");
     }
 
     #[test]
