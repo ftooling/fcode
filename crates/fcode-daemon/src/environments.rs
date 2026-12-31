@@ -1979,6 +1979,7 @@ mod route_tests {
                 text: "ok".to_string(),
                 reasoning: None,
                 usage: None,
+                attempts: 1,
             })
         }
 
@@ -1988,6 +1989,7 @@ mod route_tests {
                 reasoning: None,
                 usage: None,
                 calls: Vec::new(),
+                attempts: 1,
             })
         }
     }

@@ -38,6 +38,7 @@ impl ModelBackend for RecordingBackend {
             text: "ok".to_string(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 

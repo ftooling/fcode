@@ -28,6 +28,7 @@ impl fcode_core::ModelBackend for MockBackend {
             text: format!("mock: {}", request.prompt),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 }
