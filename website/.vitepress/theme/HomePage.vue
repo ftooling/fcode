@@ -229,6 +229,7 @@ onBeforeUnmount(() => {
                 </svg>
               </button>
             </div>
+            <figcaption class="hero-media-label mono-label">{{ copy.hero.mediaLabel }}</figcaption>
           </figure>
 
           <div class="hero-release-row">
