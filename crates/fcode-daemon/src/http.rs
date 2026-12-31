@@ -1094,24 +1094,11 @@ async fn create_session(
             }
         }
     }
-    let session_start_report = crate::hooks::dispatch_state_hooks(
+    let session_start_report = crate::hooks::dispatch_session_start_for_session(
         &state,
-        "session_start",
-        crate::hooks::event_payload(
-            "session_start",
-            json!({
-                "session_id": session_id.to_string(),
-                "cwd": started.summary.cwd.clone(),
-                "model": started.summary.model.clone(),
-                "title": started.summary.title.clone(),
-                "permission": mode.as_str(),
-                "surface": surface,
-                "environment_id": environment_id.clone(),
-                "trust_mcp": headless_trust,
-                "vertical": vertical_activation.clone(),
-            }),
-        ),
-        &crate::hooks::hook_workspace(&started.summary.cwd),
+        session_id,
+        surface,
+        vertical_activation.clone(),
     )
     .await;
     let mut prompt_hooks: Option<Value> = None;
@@ -1799,11 +1786,17 @@ async fn handoff_session(
     }
     let effective_env = state.environments.for_session(child_id);
     let remote_workspace = effective_env != crate::environments::DEFAULT_ENVIRONMENT_ID;
+    let session_start =
+        crate::hooks::dispatch_session_start_for_session(&state, child_id, "tui_handoff", None)
+            .await;
     Ok(Json(json!({
         "parent_session_id": parent_id,
         "session": started.summary,
         "handoff_summary": summary,
         "remote_workspace": remote_workspace,
+        "hooks": {
+            "session_start": session_start,
+        },
     })))
 }
 

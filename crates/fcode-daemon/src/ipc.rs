@@ -56,11 +56,20 @@ async fn handle_request(
             })
             .await
         {
-            Ok(started) => ServerResponse::SessionStarted {
-                session_id: started.summary.id,
-                turn_id: started.turn_id,
-                seq: started.summary.last_seq,
-            },
+            Ok(started) => {
+                let _ = crate::hooks::dispatch_session_start_for_session(
+                    state,
+                    started.summary.id,
+                    "ipc",
+                    None,
+                )
+                .await;
+                ServerResponse::SessionStarted {
+                    session_id: started.summary.id,
+                    turn_id: started.turn_id,
+                    seq: started.summary.last_seq,
+                }
+            }
             Err(error) => {
                 ServerResponse::Error(ProtocolError::new(ErrorCode::Internal, error.to_string()))
             }
@@ -85,6 +94,15 @@ async fn handle_request(
             } else {
                 match state.engine.begin_prompt(session_id, turn_id, &text) {
                     Ok(ticket) => {
+                        let prompt_turn_id = ticket.turn_id();
+                        let _ = crate::hooks::dispatch_prompt_sent_for_session(
+                            state,
+                            session_id,
+                            prompt_turn_id,
+                            &text,
+                            0,
+                        )
+                        .await;
                         let engine = Arc::clone(&state.engine);
                         tokio::spawn(async move {
                             if let Err(error) = engine.run_ticket(ticket, text).await {

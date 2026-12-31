@@ -669,7 +669,7 @@ fn early_failure(
 ) -> ProcessOutcome {
     let status = guard.kill_and_reap();
     if let Some(handle) = writer.take() {
-        let _ = handle.join();
+        join_writer(handle);
     }
     ProcessOutcome {
         kind: HookOutcomeKind::Failed,
@@ -701,6 +701,17 @@ fn join_reader(handle: std::thread::JoinHandle<()>, received: bool) {
     if received || handle.is_finished() {
         let _ = handle.join();
     }
+}
+
+fn join_writer(handle: std::thread::JoinHandle<()>) {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = handle.join();
 }
 
 #[cfg(test)]
@@ -871,7 +882,7 @@ fn run_hook_process(
             let status = guard.kill_and_reap();
             let _ = stdout_reader.join();
             if let Some(handle) = writer.take() {
-                let _ = handle.join();
+                join_writer(handle);
             }
             return ProcessOutcome {
                 kind: HookOutcomeKind::Failed,
@@ -939,9 +950,10 @@ fn run_hook_process(
     join_reader(stdout_reader, stdout_result.is_some());
     join_reader(stderr_reader, stderr_result.is_some());
     if let Some(handle) = writer.take() {
-        let _ = handle.join();
+        join_writer(handle);
     }
 
+    let output_complete = stdout_result.is_some() && stderr_result.is_some();
     let (stdout_bytes, stdout_exceeded) = stdout_result.unwrap_or_default();
     let (stderr_bytes, stderr_exceeded) = stderr_result.unwrap_or_default();
     let exit_code = status.and_then(|status| status.code());
@@ -955,14 +967,20 @@ fn run_hook_process(
         };
     }
     let output_exceeded_hit = output_limit_hit || stdout_exceeded || stderr_exceeded;
-    let succeeded =
-        !timed_out && !output_exceeded_hit && status.is_some_and(|status| status.success());
-
     if timed_out {
         return ProcessOutcome {
             kind: HookOutcomeKind::TimedOut,
             exit_code,
             message: None,
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+        };
+    }
+    if !output_complete {
+        return ProcessOutcome {
+            kind: HookOutcomeKind::Failed,
+            exit_code,
+            message: Some("hook output collection did not complete after teardown".to_string()),
             stdout: stdout_bytes,
             stderr: stderr_bytes,
         };
@@ -976,6 +994,7 @@ fn run_hook_process(
             stderr: stderr_bytes,
         };
     }
+    let succeeded = status.is_some_and(|status| status.success());
     if succeeded {
         ProcessOutcome {
             kind: HookOutcomeKind::Ok,
@@ -1437,6 +1456,20 @@ mod tests {
             report.visible_messages()[0].contains("boom"),
             "{:?}",
             report.visible_messages()
+        );
+    }
+
+    #[test]
+    fn join_writer_detaches_blocked_thread_after_deadline() {
+        let handle = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let started = Instant::now();
+        join_writer(handle);
+        assert!(
+            started.elapsed() < Duration::from_millis(350),
+            "join_writer must not block on a stuck writer: {:?}",
+            started.elapsed()
         );
     }
 

@@ -326,11 +326,15 @@ impl DaemonClient {
         permission: &str,
         current: Option<&str>,
     ) -> Result<Option<String>, String> {
-        self.ensure_session_with_environment(cwd, model, title, permission, current, None)
-            .await
+        let (session, _notices) = self
+            .ensure_session_with_environment(cwd, model, title, permission, current, None)
+            .await?;
+        Ok(session)
     }
 
     /// Resolve a live session lazily and bind a new session to `environment`.
+    ///
+    /// Returns the session ID and any visible `session_start` hook notices.
     pub async fn ensure_session_with_environment(
         &self,
         cwd: &str,
@@ -339,9 +343,9 @@ impl DaemonClient {
         permission: &str,
         current: Option<&str>,
         environment: Option<&str>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(Option<String>, Vec<String>), String> {
         if let Some(session) = current {
-            return Ok(Some(session.to_string()));
+            return Ok((Some(session.to_string()), Vec::new()));
         }
         let created = self
             .create_session_with_environment(cwd, model, title, permission, environment)
@@ -350,7 +354,12 @@ impl DaemonClient {
             .as_str()
             .ok_or("daemon did not return a session id")?
             .to_string();
-        Ok(Some(session))
+        let notices = hook_notices(
+            created
+                .get("hooks")
+                .and_then(|hooks| hooks.get("session_start")),
+        );
+        Ok((Some(session), notices))
     }
 
     /// Dispatch compaction lifecycle hooks for a session.
@@ -820,8 +829,28 @@ pub enum UiEvent {
         /// Visible hook notices on success, or the daemon error.
         result: Result<Vec<String>, String>,
     },
+    /// Visible lifecycle hook notices for the active session.
+    HookNotices {
+        /// Session the notices belong to.
+        session: String,
+        /// Visible hook messages.
+        notices: Vec<String>,
+    },
     /// Fatal poller error.
     Error(String),
+}
+
+/// Visible hook messages extracted from a hook report JSON object.
+#[must_use]
+pub fn hook_notices(report: Option<&Value>) -> Vec<String> {
+    report
+        .and_then(|value| value.get("visible_messages"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
 }
 
 /// Outcome of delivering one UI event.
@@ -1114,6 +1143,21 @@ pub async fn submit_prompt(
                 .as_str()
                 .map(str::to_string)
                 .unwrap_or_else(|| stop.to_string());
+            let notices = hook_notices(
+                outcome
+                    .get("hooks")
+                    .and_then(|hooks| hooks.get("prompt_sent")),
+            );
+            if !notices.is_empty() {
+                let _ = push_event(
+                    &tx,
+                    UiEvent::HookNotices {
+                        session: session.clone(),
+                        notices,
+                    },
+                )
+                .await;
+            }
             push_event(
                 &tx,
                 UiEvent::PromptDone {
@@ -1468,6 +1512,26 @@ mod v105_tests {
             "daemon HTTP 502: model backend failed: provider returned HTTP 404"
         );
         assert_eq!(message.matches("model backend failed:").count(), 1);
+    }
+
+    #[test]
+    fn hook_notices_extract_visible_messages() {
+        let report = json!({
+            "event": "prompt_sent",
+            "visible_messages": [
+                "[hook:demo/a] warning on prompt_sent: watch out",
+                "[hook:demo/b] failed on prompt_sent (timed_out): boom"
+            ],
+            "results": []
+        });
+        assert_eq!(
+            hook_notices(Some(&report)),
+            vec![
+                "[hook:demo/a] warning on prompt_sent: watch out".to_string(),
+                "[hook:demo/b] failed on prompt_sent (timed_out): boom".to_string(),
+            ]
+        );
+        assert!(hook_notices(None).is_empty());
     }
 
     #[test]

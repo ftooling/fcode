@@ -504,6 +504,17 @@ pub(super) fn apply_ui_event(
                 }
             }
         }
+        UiEvent::HookNotices { session, notices } => {
+            if state.session.as_deref() != Some(session.as_str()) {
+                return;
+            }
+            for notice in &notices {
+                state.push_system(notice.clone());
+            }
+            if !notices.is_empty() {
+                state.set_status(format!("{} hook notice(s)", notices.len()));
+            }
+        }
         UiEvent::CompactDone {
             session,
             generation,
@@ -685,7 +696,7 @@ pub(super) fn ensure_live_session(
         state.active_environment.trim()
     };
     let route = client::model_with_effort(&state.model, &state.reasoning_effort);
-    let created = runtime.block_on(client.ensure_session_with_environment(
+    let (created, notices) = runtime.block_on(client.ensure_session_with_environment(
         &state.workspace,
         &route,
         "",
@@ -694,6 +705,9 @@ pub(super) fn ensure_live_session(
         Some(environment),
     ))?;
     let session = created.ok_or("daemon did not return a session id")?;
+    for notice in &notices {
+        state.push_system(notice.clone());
+    }
     state.switch_session(session.clone());
     if let Ok(mut active) = active_session.lock() {
         *active = Some(session.clone());
@@ -1372,5 +1386,60 @@ mod tests {
         );
         assert!(state.messages.iter().any(|m| m.text == "hook note"));
         assert!(state.status.contains("hook notice"));
+    }
+
+    #[test]
+    fn hook_notices_surface_for_active_session() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..Default::default()
+        };
+        let active = Arc::new(Mutex::new(Some("s1".to_string())));
+
+        apply_ui_event(
+            &mut state,
+            UiEvent::HookNotices {
+                session: "s1".to_string(),
+                notices: vec![
+                    "[hook:demo/start] session_start warning".to_string(),
+                    "[hook:demo/prompt] prompt_sent annotation".to_string(),
+                ],
+            },
+            &active,
+        );
+
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|m| m.text == "[hook:demo/start] session_start warning")
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|m| m.text == "[hook:demo/prompt] prompt_sent annotation")
+        );
+        assert!(state.status.contains("2 hook notice"));
+    }
+
+    #[test]
+    fn hook_notices_ignore_other_session() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..Default::default()
+        };
+        let active = Arc::new(Mutex::new(Some("s1".to_string())));
+
+        apply_ui_event(
+            &mut state,
+            UiEvent::HookNotices {
+                session: "s-other".to_string(),
+                notices: vec!["[hook:demo/start] session_start warning".to_string()],
+            },
+            &active,
+        );
+
+        assert!(state.messages.is_empty());
     }
 }

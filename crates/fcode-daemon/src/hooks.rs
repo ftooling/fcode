@@ -125,6 +125,81 @@ pub fn hook_workspace(cwd: &str) -> PathBuf {
     }
 }
 
+/// Dispatch `session_start` for an already-created session.
+///
+/// This is the shared entry point used by HTTP, handoff, IPC, ACP, schedule,
+/// and automation planner session creation paths.
+pub async fn dispatch_session_start_for_session(
+    state: &DaemonState,
+    session_id: fcode_protocol::SessionId,
+    surface: &str,
+    vertical: Option<Value>,
+) -> HookDispatchReport {
+    let Ok(snapshot) = state.engine.snapshot(session_id) else {
+        return HookDispatchReport::empty("session_start");
+    };
+    let summary = snapshot.summary;
+    let permission = state.permissions.mode(session_id).as_str().to_string();
+    let environment_id = state.environments.for_session(session_id);
+    let trust_mcp = state.policies.get(session_id).trust_mcp;
+    dispatch_state_hooks(
+        state,
+        "session_start",
+        event_payload(
+            "session_start",
+            json!({
+                "session_id": summary.id.to_string(),
+                "cwd": summary.cwd,
+                "model": summary.model,
+                "title": summary.title,
+                "permission": permission,
+                "surface": surface,
+                "environment_id": environment_id,
+                "trust_mcp": trust_mcp,
+                "vertical": vertical.unwrap_or(Value::Null),
+            }),
+        ),
+        &hook_workspace(&summary.cwd),
+    )
+    .await
+}
+
+/// Dispatch `prompt_sent` for a prompt submitted to an existing session.
+///
+/// Used by IPC and scheduler paths that do not go through `turns::run_or_accept`.
+pub async fn dispatch_prompt_sent_for_session(
+    state: &DaemonState,
+    session_id: fcode_protocol::SessionId,
+    turn_id: fcode_protocol::TurnId,
+    text: &str,
+    image_count: usize,
+) -> HookDispatchReport {
+    let Ok(snapshot) = state.engine.snapshot(session_id) else {
+        return HookDispatchReport::empty("prompt_sent");
+    };
+    let summary = snapshot.summary;
+    let text_chars = text.chars().count();
+    dispatch_state_hooks(
+        state,
+        "prompt_sent",
+        event_payload(
+            "prompt_sent",
+            json!({
+                "session_id": session_id.to_string(),
+                "cwd": summary.cwd,
+                "model": summary.model,
+                "title": summary.title,
+                "turn_id": turn_id.to_string(),
+                "text": bound_hook_text(text, MAX_HOOK_PROMPT_TEXT_CHARS),
+                "text_truncated": text_chars > MAX_HOOK_PROMPT_TEXT_CHARS,
+                "image_count": image_count,
+            }),
+        ),
+        &hook_workspace(&summary.cwd),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
