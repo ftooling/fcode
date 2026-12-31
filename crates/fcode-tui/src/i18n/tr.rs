@@ -51,4 +51,7 @@ pub static TR: Strings = Strings {
     cap_session_exceeded: "oturum harcama sınırı · {spent} / {cap} kullanıldı · max_session_cost_usd değerini artırın veya yeni bir oturum başlatın",
     cap_turn_exceeded: "tur harcama sınırı · {spent} / {cap} kullanıldı · max_turn_cost_usd değerini artırın veya yeni bir tur başlatın",
     cost_line: "maliyet · bu oturumda {tokens} token · {usd} tahmini harcama · {elapsed} süre",
+    attach_usage: "kullanım: /attach <session_id>",
+    attach_done: "bağlandı · {session}",
+    attach_failed: "bağlanılamadı: {error}",
 };

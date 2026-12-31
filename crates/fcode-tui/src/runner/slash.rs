@@ -27,7 +27,7 @@ pub(super) fn dispatch_slash(
         "/sessions" => state.open_mode(Mode::SessionTree),
         "/attach" => {
             if rest.is_empty() {
-                state.set_status("usage: /attach <session_id>");
+                state.set_status(state.t().attach_usage);
             } else {
                 let target = rest.to_string();
                 let check = runtime.block_on(client.snapshot(&target));
@@ -37,10 +37,10 @@ pub(super) fn dispatch_slash(
                         if let Ok(mut active) = active_session.lock() {
                             *active = Some(target.clone());
                         }
-                        state.set_status(format!("attached · {target}"));
+                        state.set_status(state.t().attach_done.replace("{session}", &target));
                     }
                     Err(error) => {
-                        state.set_status(format!("attach failed: {error}"));
+                        state.set_status(state.t().attach_failed.replace("{error}", &error));
                     }
                 }
             }
@@ -2754,5 +2754,23 @@ mod tests {
                 state.status
             );
         }
+    }
+
+    #[test]
+    fn attach_messages_follow_the_selected_language() {
+        let status = |line: &str| {
+            attach_from_current_session(line, fcode_tui::Locale::Tr)
+                .0
+                .status
+        };
+        assert_eq!(status("/attach"), "kullanım: /attach <session_id>");
+        assert_eq!(
+            status(&format!("/attach {OTHER_SESSION}")),
+            format!("bağlandı · {OTHER_SESSION}")
+        );
+        assert_eq!(
+            status(&format!("/attach {UNKNOWN_SESSION}")),
+            "bağlanılamadı: daemon HTTP 404: session does not exist"
+        );
     }
 }
