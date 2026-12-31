@@ -839,7 +839,8 @@ pub struct MemorySearchInput {
     pub limit: Option<u32>,
     /// Search mode: `exact` (default) or `hybrid`.
     ///
-    /// `hybrid` uses deterministic local trigram reranking over FTS5 candidates.
+    /// `hybrid` uses deterministic local trigram reranking over JSONL substring
+    /// matches and, when needed, scans JSONL records for paraphrase recall.
     /// It is fully offline and makes no remote network calls.
     #[serde(default)]
     pub mode: Option<String>,
@@ -1023,7 +1024,16 @@ fn memory_search_handler(context: &ToolContext, arguments: Value) -> Result<Valu
                 return counts;
             }
             if chars.len() < 3 {
-                counts.insert(chars.into_iter().collect(), 1.0);
+                // For very short inputs, emit character bigrams/unigrams so short
+                // queries can still produce a non-zero overlap signal.
+                if chars.len() == 1 {
+                    counts.insert(chars.into_iter().collect(), 1.0);
+                } else {
+                    counts.insert(chars.iter().collect(), 1.0);
+                    for ch in &chars {
+                        counts.insert(ch.to_string(), 0.5);
+                    }
+                }
                 return counts;
             }
             for window in chars.windows(3) {
@@ -1035,9 +1045,25 @@ fn memory_search_handler(context: &ToolContext, arguments: Value) -> Result<Valu
             }
             counts
         }
-        fn score(query: &str, doc: &str) -> f64 {
-            let left = vectorize(query);
-            let right = vectorize(doc);
+        fn token_vectorize(input: &str) -> std::collections::BTreeMap<String, f64> {
+            let normalized = normalize(input);
+            let mut counts: std::collections::BTreeMap<String, f64> =
+                std::collections::BTreeMap::new();
+            for token in normalized.split_whitespace() {
+                if token.is_empty() {
+                    continue;
+                }
+                *counts.entry(token.to_string()).or_insert(0.0) += 1.0;
+            }
+            for value in counts.values_mut() {
+                *value = 1.0 + (*value).ln();
+            }
+            counts
+        }
+        fn cosine_map(
+            left: &std::collections::BTreeMap<String, f64>,
+            right: &std::collections::BTreeMap<String, f64>,
+        ) -> f64 {
             if left.is_empty() || right.is_empty() {
                 return 0.0;
             }
@@ -1047,7 +1073,7 @@ fn memory_search_handler(context: &ToolContext, arguments: Value) -> Result<Valu
             for value in left.values() {
                 left_norm += value * value;
             }
-            for (key, value) in &right {
+            for (key, value) in right {
                 right_norm += value * value;
                 if let Some(l) = left.get(key) {
                     dot += l * value;
@@ -1058,26 +1084,45 @@ fn memory_search_handler(context: &ToolContext, arguments: Value) -> Result<Valu
             }
             (dot / (left_norm.sqrt() * right_norm.sqrt())).clamp(0.0, 1.0)
         }
-        // If exact contains found nothing (paraphrase case), fall back to scanning all records.
-        if hits.is_empty() {
-            hits = text
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .collect::<Vec<_>>();
+        fn score(query: &str, doc: &str) -> f64 {
+            let trigram = cosine_map(&vectorize(query), &vectorize(doc));
+            let token = cosine_map(&token_vectorize(query), &token_vectorize(doc));
+            trigram.max(token)
         }
-        let mut scored: Vec<(f64, Value)> = hits
+        // Always include nonlexical candidates for paraphrase recall, even when
+        // substring matches exist. Scan all JSONL records and dedupe by content+metadata.
+        let mut seen: std::collections::HashSet<String> = hits
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap_or_default())
+            .collect();
+        for line in text.lines() {
+            if let Ok(record) = serde_json::from_str::<Value>(line) {
+                let key = serde_json::to_string(&record).unwrap_or_default();
+                if seen.insert(key) {
+                    hits.push(record);
+                }
+            }
+        }
+        let mut scored: Vec<(f64, bool, Value)> = hits
             .into_iter()
             .map(|record| {
                 let content = record["content"].as_str().unwrap_or_default();
-                (score(raw_query, content), record)
+                let lexical = content.to_ascii_lowercase().contains(&query_lower);
+                (score(raw_query, content), lexical, record)
             })
             .collect();
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        scored.sort_by(|a, b| {
+            b.0.total_cmp(&a.0).then_with(|| {
+                let a_content = a.2["content"].as_str().unwrap_or_default();
+                let b_content = b.2["content"].as_str().unwrap_or_default();
+                b_content.cmp(a_content)
+            })
+        });
         hits = scored
             .into_iter()
-            .filter(|(s, _)| *s > 0.0)
+            .filter(|(s, lexical, _)| *lexical || *s > 0.0)
             .take(limit)
-            .map(|(s, mut record)| {
+            .map(|(s, _lexical, mut record)| {
                 if let Some(obj) = record.as_object_mut() {
                     obj.insert("rerank_score".to_string(), serde_json::json!(s));
                 }
@@ -1841,5 +1886,106 @@ mod tests {
         let ok_a = validate_fetch_url("https://ftooling.dev/fcode#section-1").expect("valid");
         let ok_b = validate_fetch_url("https://ftooling.dev/fcode#section-2").expect("valid");
         assert_eq!(fetch_redirect_key(&ok_a.0), fetch_redirect_key(&ok_b.0));
+    }
+
+    #[test]
+    fn memory_search_modes_and_short_query_hybrid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = context(dir.path());
+        let memory_dir = dir.path().join(".fcode");
+        std::fs::create_dir_all(&memory_dir).expect("memory dir");
+        std::fs::write(
+            memory_dir.join("memory.jsonl"),
+            concat!(
+                "{\"layer\":\"semantic\",\"content\":\"fix db index for session lookup\",\"at\":1}\n",
+                "{\"layer\":\"semantic\",\"content\":\"banana pancake recipe\",\"at\":2}\n"
+            ),
+        )
+        .expect("memory");
+
+        let exact = memory_search_handler(
+            &context,
+            serde_json::json!({"query": "db", "mode": "exact", "limit": 10}),
+        )
+        .expect("exact");
+        assert_eq!(exact["mode"], "exact");
+        assert_eq!(exact["count"], 1);
+        assert_eq!(
+            exact["hits"][0]["content"],
+            "fix db index for session lookup"
+        );
+
+        let hybrid = memory_search_handler(
+            &context,
+            serde_json::json!({"query": "db", "mode": "hybrid", "limit": 10}),
+        )
+        .expect("hybrid");
+        assert_eq!(hybrid["mode"], "hybrid");
+        assert_eq!(hybrid["count"], 1);
+        assert_eq!(
+            hybrid["hits"][0]["content"],
+            "fix db index for session lookup"
+        );
+        assert!(
+            hybrid["hits"][0]["rerank_score"].is_number(),
+            "hybrid mode should attach rerank_score"
+        );
+
+        let local = memory_search_handler(
+            &context,
+            serde_json::json!({"query": "db", "mode": "local", "limit": 10}),
+        )
+        .expect("local");
+        assert_eq!(local["mode"], "hybrid");
+        assert_eq!(local["count"], 1);
+
+        let invalid =
+            memory_search_handler(&context, serde_json::json!({"query": "db", "mode": "nope"}))
+                .expect_err("invalid mode must fail");
+        assert!(invalid.to_string().contains("unknown mode"));
+
+        let paraphrase = memory_search_handler(
+            &context,
+            serde_json::json!({"query": "session index fix", "mode": "hybrid", "limit": 10}),
+        )
+        .expect("paraphrase hybrid");
+        assert_eq!(paraphrase["mode"], "hybrid");
+        assert!(
+            paraphrase["hits"]
+                .as_array()
+                .expect("hits")
+                .iter()
+                .any(|hit| hit["content"] == "fix db index for session lookup"),
+            "hybrid fallback should recover paraphrase match"
+        );
+    }
+
+    #[test]
+    fn memory_search_hybrid_keeps_paraphrase_when_lexical_hit_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = context(dir.path());
+        let memory_dir = dir.path().join(".fcode");
+        std::fs::create_dir_all(&memory_dir).expect("memory dir");
+        std::fs::write(
+            memory_dir.join("memory.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"layer":"semantic","content":"memory leak in the allocator during indexing","at":1}),
+                serde_json::json!({"layer":"semantic","content": format!("allocator heap leak {}", "banana pancake recipe ".repeat(200)), "at":2})
+            ),
+        )
+        .expect("memory");
+
+        let hybrid = memory_search_handler(
+            &context,
+            serde_json::json!({"query": "allocator heap leak", "mode": "hybrid", "limit": 10}),
+        )
+        .expect("hybrid");
+        let hits = hybrid["hits"].as_array().expect("hits");
+        assert!(
+            hits.iter()
+                .any(|hit| hit["content"] == "memory leak in the allocator during indexing"),
+            "paraphrase-relevant record must remain when a lexical hit exists"
+        );
     }
 }

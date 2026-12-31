@@ -988,20 +988,20 @@ impl MemoryStore {
             });
         }
         if matches!(mode, SearchMode::Hybrid) {
-            if hits.is_empty() {
-                // Paraphrase fallback: when lexical FTS has no candidates, scan recent
-                // journal rows and let the local reranker score them. Offline only.
-                let mut fallback = self.conn.prepare(
-                    "SELECT id, session_id, seq, at, schema_version, kind_json
-                     FROM events
-                     ORDER BY rowid DESC
-                     LIMIT ?1",
-                )?;
-                let rows = fallback.query_map(params![candidate_limit.cast_signed()], |row| {
-                    row_to_event(row)
-                })?;
-                for row in rows {
-                    let event = row?;
+            // Always include nonlexical candidates for paraphrase recall, even when
+            // FTS has lexical hits. Scan all rows (not just the newest window) so
+            // relevant older records are not excluded before reranking. Offline only.
+            let lexical_ids: std::collections::HashSet<EventId> =
+                hits.iter().map(|hit| hit.event.id).collect();
+            let mut seen = lexical_ids.clone();
+            let mut fallback = self.conn.prepare(
+                "SELECT id, session_id, seq, at, schema_version, kind_json
+                 FROM events",
+            )?;
+            let rows = fallback.query_map([], row_to_event)?;
+            for row in rows {
+                let event = row?;
+                if seen.insert(event.id) {
                     hits.push(JournalSearchHit {
                         event,
                         rank: 0.0,
@@ -1024,7 +1024,11 @@ impl MemoryStore {
                     .then_with(|| right.event.seq.cmp(&left.event.seq))
                     .then_with(|| left.event.id.cmp(&right.event.id))
             });
-            hits.retain(|hit| hit.rerank_score.unwrap_or(0.0) > 0.0);
+            // Keep authoritative lexical FTS hits, but also keep nonlexical
+            // candidates that score positively under the local reranker.
+            hits.retain(|hit| {
+                lexical_ids.contains(&hit.event.id) || hit.rerank_score.unwrap_or(0.0) > 0.0
+            });
         }
         hits.truncate(limit as usize);
         Ok(hits)
@@ -1066,21 +1070,22 @@ impl MemoryStore {
             hits.push(row?);
         }
         if matches!(mode, SearchMode::Hybrid) {
-            if hits.is_empty() {
-                // Paraphrase fallback: scan stored items when lexical FTS has no candidates.
-                let mut fallback = self.conn.prepare(
-                    "SELECT id, layer, content, source_event_id, metadata_json,
-                            created_at, updated_at, 0.0 AS rank
-                     FROM memory_items
-                     ORDER BY updated_at DESC
-                     LIMIT ?1",
-                )?;
-                let rows = fallback.query_map(
-                    params![candidate_limit.cast_signed()],
-                    row_to_memory_item_hit,
-                )?;
-                for row in rows {
-                    hits.push(row?);
+            // Always include nonlexical candidates for paraphrase recall, even when
+            // FTS has lexical hits. Scan all rows (not just the newest window) so
+            // relevant older records are not excluded before reranking. Offline only.
+            let lexical_ids: std::collections::HashSet<crate::coala::MemoryId> =
+                hits.iter().map(|hit| hit.item.id).collect();
+            let mut seen = lexical_ids.clone();
+            let mut fallback = self.conn.prepare(
+                "SELECT id, layer, content, source_event_id, metadata_json,
+                        created_at, updated_at, 0.0 AS rank
+                 FROM memory_items",
+            )?;
+            let rows = fallback.query_map([], row_to_memory_item_hit)?;
+            for row in rows {
+                let hit = row?;
+                if seen.insert(hit.item.id) {
+                    hits.push(hit);
                 }
             }
             let default = TrigramReranker;
@@ -1097,7 +1102,11 @@ impl MemoryStore {
                     .then_with(|| right.item.updated_at.cmp(&left.item.updated_at))
                     .then_with(|| left.item.id.cmp(&right.item.id))
             });
-            hits.retain(|hit| hit.rerank_score.unwrap_or(0.0) > 0.0);
+            // Keep authoritative lexical FTS hits, but also keep nonlexical
+            // candidates that score positively under the local reranker.
+            hits.retain(|hit| {
+                lexical_ids.contains(&hit.item.id) || hit.rerank_score.unwrap_or(0.0) > 0.0
+            });
         }
         hits.truncate(limit as usize);
         Ok(hits)
@@ -1910,6 +1919,61 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_journal_keeps_paraphrase_when_lexical_hit_exists() {
+        let (_dir, store) = temp_store();
+        let summary = new_summary("hybrid-memory", "/repo", "mock-provider/model");
+        store.upsert_session(&summary).expect("session");
+        let relevant = user_event(
+            summary.id,
+            1,
+            "memory leak in the allocator during indexing",
+        );
+        let lexical_noise = user_event(
+            summary.id,
+            2,
+            format!(
+                "allocator heap leak {}",
+                "banana pancake recipe ".repeat(200)
+            ),
+        );
+        store.append_event(&relevant).expect("relevant");
+        store.append_event(&lexical_noise).expect("noise");
+
+        let hits = store
+            .search_journal("allocator heap leak", 10, SearchMode::Hybrid, None)
+            .expect("hybrid");
+        assert!(
+            hits.iter().any(|hit| hit.event.id == relevant.id),
+            "paraphrase-relevant journal record must remain when a lexical hit exists"
+        );
+    }
+
+    #[test]
+    fn hybrid_journal_finds_relevant_record_beyond_recent_window() {
+        let (_dir, store) = temp_store();
+        let summary = new_summary("hybrid-memory", "/repo", "mock-provider/model");
+        store.upsert_session(&summary).expect("session");
+        let relevant = user_event(
+            summary.id,
+            1,
+            "memory leak in the allocator during indexing",
+        );
+        store.append_event(&relevant).expect("relevant");
+        for i in 0..150 {
+            let filler = user_event(summary.id, i + 2, format!("banana pancake recipe {i}"));
+            store.append_event(&filler).expect("filler");
+        }
+
+        let hits = store
+            .search_journal("allocator heap leak", 10, SearchMode::Hybrid, None)
+            .expect("hybrid");
+        assert!(
+            hits.iter().any(|hit| hit.event.id == relevant.id),
+            "relevant older journal record must remain discoverable beyond recent window"
+        );
+    }
+
+    #[test]
     fn memory_items_fts_indexes_and_searches_with_hybrid_rerank() {
         let (_dir, store) = temp_store();
         let mut item = crate::coala::MemoryItem::new(
@@ -1941,24 +2005,168 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_memory_items_keep_paraphrase_when_lexical_hit_exists() {
+        let (_dir, store) = temp_store();
+        let mut relevant = crate::coala::MemoryItem::new(
+            crate::coala::MemoryLayer::Semantic,
+            "memory leak in the allocator during indexing".to_string(),
+        );
+        relevant.updated_at = relevant.created_at;
+        store.put_memory_item(&relevant).expect("put relevant");
+
+        let mut lexical_noise = crate::coala::MemoryItem::new(
+            crate::coala::MemoryLayer::Semantic,
+            format!(
+                "allocator heap leak {}",
+                "banana pancake recipe ".repeat(200)
+            ),
+        );
+        lexical_noise.updated_at = lexical_noise.created_at;
+        store.put_memory_item(&lexical_noise).expect("put noise");
+
+        let hits = store
+            .search_memory_items("allocator heap leak", 10, SearchMode::Hybrid, None)
+            .expect("hybrid");
+        assert!(
+            hits.iter().any(|hit| hit.item.id == relevant.id),
+            "paraphrase-relevant item must not be dropped when a lexical hit exists"
+        );
+    }
+
+    #[test]
+    fn hybrid_memory_items_find_relevant_record_beyond_recent_window() {
+        let (_dir, store) = temp_store();
+        let mut relevant = crate::coala::MemoryItem::new(
+            crate::coala::MemoryLayer::Semantic,
+            "memory leak in the allocator during indexing".to_string(),
+        );
+        relevant.updated_at = relevant.created_at;
+        store.put_memory_item(&relevant).expect("put relevant");
+
+        for i in 0..150 {
+            let mut filler = crate::coala::MemoryItem::new(
+                crate::coala::MemoryLayer::Semantic,
+                format!("banana pancake recipe {i}"),
+            );
+            filler.updated_at = filler.created_at;
+            store.put_memory_item(&filler).expect("put filler");
+        }
+
+        let hits = store
+            .search_memory_items("allocator heap leak", 10, SearchMode::Hybrid, None)
+            .expect("hybrid");
+        assert!(
+            hits.iter().any(|hit| hit.item.id == relevant.id),
+            "relevant older record must remain discoverable beyond recent window"
+        );
+    }
+
+    #[test]
+    fn hybrid_memory_item_search_keeps_short_lexical_hits() {
+        let (_dir, store) = temp_store();
+        let mut item = crate::coala::MemoryItem::new(
+            crate::coala::MemoryLayer::Working,
+            "fix db index for session lookup".to_string(),
+        );
+        item.updated_at = item.created_at;
+        store.put_memory_item(&item).expect("put");
+
+        let hits = store
+            .search_memory_items("db", 10, SearchMode::Hybrid, None)
+            .expect("hybrid short query");
+        assert!(
+            hits.iter().any(|hit| hit.item.id == item.id),
+            "short (< 3 chars) lexical FTS hits must not be dropped in hybrid mode"
+        );
+        let hit = hits
+            .iter()
+            .find(|hit| hit.item.id == item.id)
+            .expect("lexical hit present");
+        assert!(
+            hit.rerank_score.unwrap_or(-1.0) >= 0.0,
+            "lexical hit must include a rerank score"
+        );
+    }
+
+    #[test]
     fn migration_v7_backfills_memory_item_fts() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("old.sqlite3");
+        let item = crate::coala::MemoryItem::new(
+            crate::coala::MemoryLayer::Semantic,
+            "allocator leak note".to_string(),
+        );
+        let item_id = item.id;
         {
             let store = MemoryStore::open(&path).expect("open");
-            // Simulate old DB by forcing schema back and rebuilding without FTS rows: easier to insert then ensure search works after reopen.
-            let item = crate::coala::MemoryItem::new(
-                crate::coala::MemoryLayer::Semantic,
-                "allocator leak note".to_string(),
-            );
+            // Simulate a pre-v7 database state: item exists in memory_items but the
+            // v7 FTS table/triggers are absent and schema version is rolled back.
+            // This makes the next open exercise the real v6->v7 migration/backfill.
             store.put_memory_item(&item).expect("put");
+            store
+                .conn
+                .execute_batch(
+                    "DROP TRIGGER IF EXISTS memory_items_ai;
+                     DROP TRIGGER IF EXISTS memory_items_ad;
+                     DROP TRIGGER IF EXISTS memory_items_au;
+                     DROP TABLE IF EXISTS memory_items_fts;
+                     PRAGMA user_version = 6;",
+                )
+                .expect("simulate pre-v7 schema");
+
+            let fts_exists: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'memory_items_fts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("fts table probe");
+            assert_eq!(fts_exists, 0, "FTS table must be absent before reopen");
+            let trigger_count: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ('memory_items_ai', 'memory_items_ad', 'memory_items_au')",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("trigger probe");
+            assert_eq!(
+                trigger_count, 0,
+                "v7 FTS triggers must be absent before reopen"
+            );
+            assert_eq!(store.schema_version().expect("version"), 6);
         }
+
         let reopened = MemoryStore::open(&path).expect("reopen");
-        assert_eq!(reopened.schema_version().expect("version"), SCHEMA_VERSION);
-        let hits = reopened
+        assert_eq!(
+            reopened.schema_version().expect("version"),
+            SCHEMA_VERSION,
+            "reopen must apply v7 migration"
+        );
+        let fts_exists: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'memory_items_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("fts table probe");
+        assert_eq!(fts_exists, 1, "migration must recreate FTS table");
+
+        let exact = reopened
             .search_memory_items("allocator", 10, SearchMode::Exact, None)
-            .expect("search");
-        assert_eq!(hits.len(), 1);
+            .expect("exact search");
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].item.id, item_id);
+
+        let hybrid = reopened
+            .search_memory_items("allocator leak", 10, SearchMode::Hybrid, None)
+            .expect("hybrid search");
+        assert!(
+            hybrid.iter().any(|hit| hit.item.id == item_id),
+            "hybrid search must find the pre-existing item via migrated backfill"
+        );
     }
 
     #[test]

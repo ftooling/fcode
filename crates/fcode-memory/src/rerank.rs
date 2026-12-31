@@ -41,8 +41,12 @@ impl LocalReranker for TrigramReranker {
 /// Compute deterministic character trigram cosine similarity.
 #[must_use]
 pub fn trigram_cosine_similarity(left: &str, right: &str) -> f64 {
-    let left = vectorize(left);
-    let right = vectorize(right);
+    let trigram = cosine_map(&vectorize(left), &vectorize(right));
+    let token = cosine_map(&token_vectorize(left), &token_vectorize(right));
+    trigram.max(token)
+}
+
+fn cosine_map(left: &BTreeMap<String, f64>, right: &BTreeMap<String, f64>) -> f64 {
     if left.is_empty() || right.is_empty() {
         return 0.0;
     }
@@ -52,7 +56,7 @@ pub fn trigram_cosine_similarity(left: &str, right: &str) -> f64 {
         left_norm += value * value;
     }
     let mut right_norm = 0.0_f64;
-    for (key, value) in &right {
+    for (key, value) in right {
         right_norm += value * value;
         if let Some(left_value) = left.get(key) {
             dot += left_value * value;
@@ -64,6 +68,21 @@ pub fn trigram_cosine_similarity(left: &str, right: &str) -> f64 {
     (dot / (left_norm.sqrt() * right_norm.sqrt())).clamp(0.0, 1.0)
 }
 
+fn token_vectorize(input: &str) -> BTreeMap<String, f64> {
+    let normalized = normalize(input);
+    let mut counts: BTreeMap<String, f64> = BTreeMap::new();
+    for token in normalized.split_whitespace() {
+        if token.is_empty() {
+            continue;
+        }
+        *counts.entry(token.to_string()).or_insert(0.0) += 1.0;
+    }
+    for value in counts.values_mut() {
+        *value = 1.0 + (*value).ln();
+    }
+    counts
+}
+
 fn vectorize(input: &str) -> BTreeMap<String, f64> {
     let normalized = normalize(input);
     if normalized.is_empty() {
@@ -72,8 +91,16 @@ fn vectorize(input: &str) -> BTreeMap<String, f64> {
     let chars: Vec<char> = normalized.chars().collect();
     let mut counts: BTreeMap<String, f64> = BTreeMap::new();
     if chars.len() < 3 {
-        let token: String = chars.into_iter().collect();
-        counts.insert(token, 1.0);
+        // For very short inputs, emit character bigrams/unigrams so short
+        // queries can still produce a non-zero overlap signal.
+        if chars.len() == 1 {
+            counts.insert(chars.into_iter().collect(), 1.0);
+        } else {
+            counts.insert(chars.iter().collect(), 1.0);
+            for ch in &chars {
+                counts.insert(ch.to_string(), 0.5);
+            }
+        }
         return counts;
     }
     for window in chars.windows(3) {
@@ -123,5 +150,18 @@ mod tests {
     fn unrelated_text_scores_low() {
         let score = trigram_cosine_similarity("allocator memory leak", "banana pancake recipe");
         assert!(score < 0.15);
+    }
+
+    #[test]
+    fn short_query_scores_longer_document() {
+        let score = trigram_cosine_similarity("go", "Go compiler");
+        assert!(score > 0.0, "short query should score longer lexical match");
+    }
+
+    #[test]
+    fn paraphrase_without_trigram_overlap_scores_via_tokens() {
+        // No 3-char overlap, but shared tokens should still score.
+        let score = trigram_cosine_similarity("car", "my automobile car");
+        assert!(score > 0.0);
     }
 }
