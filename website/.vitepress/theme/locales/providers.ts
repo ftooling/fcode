@@ -52,6 +52,10 @@ const REASON_VERTEX_ANTHROPIC =
   'Vertex Anthropic rawPredict requires provider-specific OAuth; use Gemini-native Vertex models or a gateway'
 const REASON_ENDPOINT =
   'Provider endpoint URL is not declared; configure it in Advanced settings'
+const REASON_ENDPOINT_TEMPLATE =
+  'Provider endpoint URL needs a concrete HTTP(S) value; pass --base-url with the resolved URL when connecting'
+const REASON_ID_CHARS =
+  "Provider ID contains unsupported characters (for example '.'); the connect command allows only lowercase letters, digits, and underscores or hyphens"
 const REASON_UNKNOWN = 'Unknown wire protocol label'
 
 export const PROVIDERS_COPY: Record<Locale, ProviderCatalogCopy> = {
@@ -104,6 +108,8 @@ export const PROVIDERS_COPY: Record<Locale, ProviderCatalogCopy> = {
       [REASON_AZURE]: REASON_AZURE,
       [REASON_VERTEX_ANTHROPIC]: REASON_VERTEX_ANTHROPIC,
       [REASON_ENDPOINT]: REASON_ENDPOINT,
+      [REASON_ENDPOINT_TEMPLATE]: REASON_ENDPOINT_TEMPLATE,
+      [REASON_ID_CHARS]: REASON_ID_CHARS,
       [REASON_UNKNOWN]: REASON_UNKNOWN,
     },
   },
@@ -160,6 +166,10 @@ export const PROVIDERS_COPY: Record<Locale, ProviderCatalogCopy> = {
         'Vertex Anthropic rawPredict sağlayıcıya özel OAuth gerektirir; Gemini yerel Vertex modellerini ya da bir ağ geçidi kullan',
       [REASON_ENDPOINT]:
         "Sağlayıcı uç nokta URL'si tanımlı değil; Gelişmiş ayarlarda yapılandır",
+      [REASON_ENDPOINT_TEMPLATE]:
+        "Sağlayıcı uç nokta URL'si somut bir HTTP(S) değeri gerektirir; bağlanırken --base-url ile çözümlenmiş URL'yi ver",
+      [REASON_ID_CHARS]:
+        "Sağlayıcı kimliği desteklenmeyen karakterler içeriyor (örneğin '.'); connect komutu yalnızca küçük harf, rakam, alt çizgi ve tire kabul eder",
       [REASON_UNKNOWN]: 'Bilinmeyen wire protokolü etiketi',
     },
   },

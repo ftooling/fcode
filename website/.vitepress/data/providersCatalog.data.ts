@@ -94,6 +94,10 @@ function supportsModel(provider: RawCatalogProvider, modelId: string): boolean {
   return true
 }
 
+const CONNECT_ID_PATTERN = /^[a-z0-9_-]{1,48}$/
+const TEMPLATE_URL_PATTERN = /\$\{[^}]+\}/
+const HTTP_URL_PATTERN = /^https?:\/\//
+
 function unsupportedReason(provider: RawCatalogProvider): string | null {
   if (provider.wire === 'bedrock') {
     return 'Bedrock wire dialect is not implemented in native Rust; use a Bedrock-compatible OpenAI gateway'
@@ -107,8 +111,18 @@ function unsupportedReason(provider: RawCatalogProvider): string | null {
   if (provider.id === 'google-vertex-anthropic') {
     return 'Vertex Anthropic rawPredict requires provider-specific OAuth; use Gemini-native Vertex models or a gateway'
   }
-  if (provider.id !== 'google-vertex' && (provider.base_url ?? '').trim() === '') {
+  if (!CONNECT_ID_PATTERN.test(provider.id)) {
+    return "Provider ID contains unsupported characters (for example '.'); the connect command allows only lowercase letters, digits, and underscores or hyphens"
+  }
+  const baseUrl = (provider.base_url ?? '').trim()
+  if (provider.id !== 'google-vertex' && baseUrl === '') {
     return 'Provider endpoint URL is not declared; configure it in Advanced settings'
+  }
+  if (
+    baseUrl !== '' &&
+    (TEMPLATE_URL_PATTERN.test(baseUrl) || !HTTP_URL_PATTERN.test(baseUrl))
+  ) {
+    return 'Provider endpoint URL needs a concrete HTTP(S) value; pass --base-url with the resolved URL when connecting'
   }
   return null
 }

@@ -808,6 +808,22 @@ test("provider catalog searches, filters, paginates, and copies commands in EN a
   await expect(cards.first().locator(".pc-key")).toHaveText("configuration required");
   await expect(cards.first().locator(".pc-connect")).toHaveCount(0);
 
+  await search.fill("NEON_AI_GATEWAY_BASE_URL");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "neon");
+  await expect(cards.first().locator(".pc-reason")).toContainText("--base-url");
+  await expect(cards.first().locator(".pc-connect")).toHaveCount(0);
+  await expect(cards.first().locator(".pc-copy")).toHaveCount(0);
+
+  await search.fill("wafer.ai");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "wafer.ai");
+  await expect(cards.first().locator(".pc-reason")).toContainText(
+    "unsupported characters",
+  );
+  await expect(cards.first().locator(".pc-connect")).toHaveCount(0);
+  await expect(cards.first().locator(".pc-copy")).toHaveCount(0);
+
   await search.fill("qwen2.5-coder:7b");
   await expect(cards).toHaveCount(1);
   await expect(cards.first()).toHaveAttribute("data-provider", "ollama");
@@ -881,6 +897,18 @@ test("provider catalog searches, filters, paginates, and copies commands in EN a
   await expect(trCatalog.locator(".pc-card").first().locator(".pc-key")).toHaveText(
     "yapılandırma gerekli",
   );
+  await trSearch.fill("NEON_AI_GATEWAY_BASE_URL");
+  await expect(trCatalog.locator(".pc-card")).toHaveCount(1);
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-reason")).toContainText(
+    "--base-url",
+  );
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-copy")).toHaveCount(0);
+  await trSearch.fill("wafer.ai");
+  await expect(trCatalog.locator(".pc-card")).toHaveCount(1);
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-reason")).toContainText(
+    "desteklenmeyen karakterler",
+  );
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-copy")).toHaveCount(0);
   await trSearch.fill("google vertex ai");
   await expect(trCatalog.locator(".pc-card")).toHaveCount(1);
   await expect(trCatalog.locator(".pc-card").first().locator(".pc-key")).toHaveText(
