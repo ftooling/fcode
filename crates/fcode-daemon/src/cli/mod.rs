@@ -459,9 +459,10 @@ fcode sessions: list sessions from the daemon
 
 USAGE:
     fcode sessions                   List sessions known to the daemon
-    (no options; daemon-backed)
+    fcode sessions show <ID>         Show one session and its verification status
 
 OPTIONS:
+    --json                           Machine-readable object for `sessions show`
     -h, --help                       Show this help
 ",
     ),

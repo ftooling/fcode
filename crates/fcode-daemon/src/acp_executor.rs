@@ -568,6 +568,7 @@ impl PromptExecutor for EngineAcpExecutor {
                         TurnStop::Completed => "completed",
                         TurnStop::Paused => "max_steps_reached",
                         TurnStop::Cancelled => "cancelled",
+                        TurnStop::Failed => "failed",
                     };
                     crate::posthog::capture_turn_summary(
                         &state.policy,

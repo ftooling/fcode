@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::SessionEvent;
 use crate::ids::SessionId;
+use crate::verification::{VerificationCheckResult, VerificationStatus};
 
 /// Lifecycle state of a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -66,6 +67,12 @@ pub struct SessionSummary {
     pub last_seq: u64,
     /// Total number of persisted events.
     pub event_count: u64,
+    /// Verification state of the latest turn; defaults to not checked.
+    #[serde(default)]
+    pub verification_status: VerificationStatus,
+    /// Bounded check outcomes from the latest verification attempt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_checks: Vec<VerificationCheckResult>,
 }
 
 /// A summary plus a contiguous window of its journal.

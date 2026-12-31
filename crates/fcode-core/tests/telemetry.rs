@@ -190,8 +190,8 @@ fn engine_emits_one_gen_ai_span_per_turn() {
                 .await
                 .expect("turn");
             // SessionStarted + UserMessage + provisional SessionRenamed +
-            // StepCompleted + AssistantMessage.
-            assert_eq!(started.summary.last_seq, 5);
+            // StepCompleted + VerificationCompleted + AssistantMessage.
+            assert_eq!(started.summary.last_seq, 6);
         });
     });
     let spans = capture.spans.lock().expect("spans");

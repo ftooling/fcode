@@ -96,6 +96,65 @@ fn exit_code_for_stop(stop: &str) -> u8 {
     }
 }
 
+fn verification_status_label(status: &str) -> &str {
+    match status {
+        "not_checked" | "not checked" => "not checked",
+        "passed" => "passed",
+        "failed" => "failed",
+        other => other,
+    }
+}
+
+fn verification_lines(status: &str, checks: &[Value]) -> Vec<String> {
+    let mut lines = vec![format!(
+        "verification · {}",
+        verification_status_label(status)
+    )];
+    for check in checks {
+        let passed = check["passed"].as_bool().unwrap_or(false);
+        let name = check["name"].as_str().unwrap_or("check");
+        let program = check["program"].as_str().unwrap_or("");
+        let args = check["args"]
+            .as_array()
+            .map(|args| {
+                args.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let duration = check["duration_ms"].as_u64().unwrap_or(0);
+        lines.push(format!(
+            "  {} {} · {} {} ({} ms)",
+            if passed { "✓" } else { "✗" },
+            name,
+            program,
+            args,
+            duration
+        ));
+        let output = check["output"].as_str().unwrap_or("").trim();
+        if !passed && !output.is_empty() {
+            for line in output.lines().take(3) {
+                lines.push(format!("    {}", truncate(line.trim(), 160)));
+            }
+        }
+    }
+    lines
+}
+
+fn outcome_verification_lines(outcome: &Value, snapshot: &Value) -> Vec<String> {
+    let status = outcome["verificationStatus"]
+        .as_str()
+        .or_else(|| snapshot["summary"]["verification_status"].as_str())
+        .unwrap_or("not_checked");
+    let checks = outcome["verificationChecks"]
+        .as_array()
+        .or_else(|| snapshot["summary"]["verification_checks"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    verification_lines(status, checks)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunOutput {
     Text,
@@ -395,6 +454,10 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
             }
             if let Some(text) = outcome["assistantText"].as_str() {
                 println!("\n{text}");
+            }
+            println!();
+            for line in outcome_verification_lines(&outcome, &snapshot) {
+                println!("{line}");
             }
             if !worktree.is_null() {
                 println!(
@@ -728,9 +791,57 @@ fn session_list_lines(sessions: &Value, json: bool) -> Vec<String> {
     lines
 }
 
+fn session_show_lines(snapshot: &Value) -> Vec<String> {
+    let summary = &snapshot["summary"];
+    let status = summary["verification_status"]
+        .as_str()
+        .unwrap_or("not_checked");
+    let checks = summary["verification_checks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut lines = vec![
+        format!("session {}", summary["id"].as_str().unwrap_or("")),
+        format!("title: {}", summary["title"].as_str().unwrap_or("")),
+        format!("status: {}", summary["status"].as_str().unwrap_or("")),
+        format!("model: {}", summary["model"].as_str().unwrap_or("")),
+        format!("workspace: {}", summary["cwd"].as_str().unwrap_or("")),
+    ];
+    lines.extend(verification_lines(status, checks));
+    lines
+}
+
 pub(super) async fn cmd_sessions(args: Vec<String>) -> Result<(), String> {
     let json = args.iter().any(|arg| arg == "--json");
+    let positional = args
+        .iter()
+        .filter(|arg| !arg.starts_with("--"))
+        .cloned()
+        .collect::<Vec<_>>();
     let api = ensure_daemon().await?;
+    if positional.first().map(String::as_str) == Some("show") {
+        let Some(id) = positional.get(1) else {
+            return Err("sessions show requires a session id".to_string());
+        };
+        if positional.len() > 2 {
+            return Err("sessions show accepts one session id".to_string());
+        }
+        let snapshot = api.get(&format!("/api/v1/sessions/{id}")).await?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&snapshot).unwrap_or_default()
+            );
+        } else {
+            for line in session_show_lines(&snapshot) {
+                println!("{line}");
+            }
+        }
+        return Ok(());
+    }
+    if !positional.is_empty() {
+        return Err(format!("unknown sessions command `{}`", positional[0]));
+    }
     let sessions = api.get("/api/v1/sessions").await?;
     for line in session_list_lines(&sessions, json) {
         println!("{line}");
@@ -896,6 +1007,55 @@ mod tests {
             session_list_lines(&empty, true).is_empty(),
             "--json output must stay untouched"
         );
+    }
+
+    #[test]
+    fn verification_lines_render_not_checked_never_passed() {
+        let lines = verification_lines("not_checked", &[]);
+        assert_eq!(lines, vec!["verification · not checked"]);
+        assert!(!lines[0].contains("passed"));
+    }
+
+    #[test]
+    fn verification_lines_render_bounded_check_outcomes() {
+        let checks = vec![json!({
+            "name": "tests",
+            "program": "cargo",
+            "args": ["test"],
+            "passed": false,
+            "duration_ms": 42,
+            "output": "first line\nsecond line\nthird line\nfourth line"
+        })];
+        let lines = verification_lines("failed", &checks);
+        assert_eq!(lines[0], "verification · failed");
+        assert_eq!(lines[1], "  ✗ tests · cargo test (42 ms)");
+        assert!(lines.iter().any(|line| line.contains("first line")));
+        assert!(!lines.iter().any(|line| line.contains("fourth line")));
+    }
+
+    #[test]
+    fn session_show_lines_include_verification_status_and_checks() {
+        let snapshot = json!({
+            "summary": {
+                "id": "1234567890abcdef",
+                "title": "Fix the bug",
+                "status": "idle",
+                "model": "openai/gpt-5",
+                "cwd": "/workspace",
+                "verification_status": "passed",
+                "verification_checks": [{
+                    "name": "tests",
+                    "program": "cargo",
+                    "args": ["test"],
+                    "passed": true,
+                    "duration_ms": 9,
+                    "output": "ok"
+                }]
+            }
+        });
+        let lines = session_show_lines(&snapshot);
+        assert!(lines.contains(&"verification · passed".to_string()));
+        assert!(lines.contains(&"  ✓ tests · cargo test (9 ms)".to_string()));
     }
 
     #[test]

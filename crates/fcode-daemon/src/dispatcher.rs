@@ -20,7 +20,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fcode_core::{CoreError, ToolDispatcher, ToolInvocation};
 use fcode_plugin::{CordisRuntime, MiddlewareDecision};
-use fcode_protocol::SessionId;
+use fcode_protocol::{
+    DEFAULT_VERIFICATION_OUTPUT_CAP, DEFAULT_VERIFICATION_TIMEOUT_MS, MAX_VERIFICATION_OUTPUT_CAP,
+    MAX_VERIFICATION_TIMEOUT_MS, MIN_VERIFICATION_OUTPUT_CAP, MIN_VERIFICATION_TIMEOUT_MS,
+    SessionId, VerificationCheckResult, VerificationCheckSpec,
+};
 use fcode_tools::hash_edit::{EditOp, HashAnchor, line_hash};
 use fcode_tools::{
     Access, Policy, SearchEngine, apply_edits_with_bytes, read_anchored, read_anchored_with_bytes,
@@ -1944,6 +1948,132 @@ impl ToolDispatcher for WorkspaceDispatcher {
             (other, _) => other,
         }
     }
+
+    async fn verify_check(
+        &self,
+        session_id: SessionId,
+        cwd: &Path,
+        spec: &VerificationCheckSpec,
+    ) -> Result<VerificationCheckResult, CoreError> {
+        let started = std::time::Instant::now();
+        let env_id = self.environment_for(session_id);
+        let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
+        let mode = self
+            .permission
+            .as_ref()
+            .map(|registry| registry.mode(session_id));
+        if self.read_only.is_read_only(session_id) || mode.is_some_and(PermissionMode::is_read_only)
+        {
+            return Err(policy_denial(
+                "verification",
+                Some(&spec.program),
+                mode.map(PermissionMode::as_str),
+                "verification checks are denied for read-only sessions",
+            ));
+        }
+        let selected = self
+            .active_repos
+            .as_ref()
+            .and_then(|repos| repos.get(session_id));
+        let effective_cwd = match selected {
+            Some(selected) => Self::resolve_active_repo(&env_id, cwd, &selected).await?,
+            None if is_remote => Self::resolve_default_remote_cwd(&env_id, cwd).await?,
+            None => cwd.to_path_buf(),
+        };
+        let policy = if is_remote {
+            self.policy(cwd).unwrap_or_else(|_| {
+                let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                Policy::new(root)
+                    .map(|policy| policy.with_shell(self.allow_shell))
+                    .unwrap_or_else(|_| Policy::new(".").expect("current directory policy"))
+            })
+        } else {
+            self.policy(&effective_cwd)?
+        };
+        let timeout_ms = spec
+            .timeout_ms
+            .unwrap_or(DEFAULT_VERIFICATION_TIMEOUT_MS)
+            .clamp(MIN_VERIFICATION_TIMEOUT_MS, MAX_VERIFICATION_TIMEOUT_MS);
+        let output_cap = spec
+            .output_cap
+            .unwrap_or(DEFAULT_VERIFICATION_OUTPUT_CAP)
+            .clamp(MIN_VERIFICATION_OUTPUT_CAP, MAX_VERIFICATION_OUTPUT_CAP);
+        self.authorize_shell_command(
+            &policy,
+            &spec.program,
+            &spec.args,
+            false,
+            mode.map(PermissionMode::as_str),
+            is_remote,
+        )?;
+        let run_cwd = if is_remote {
+            PathBuf::from(remote_posix_cwd(&env_id, &effective_cwd))
+        } else {
+            policy.root().to_path_buf()
+        };
+        let mut command = match remote_command(&env_id, &run_cwd, &spec.program, &spec.args)? {
+            Some(command) => command,
+            None => sandboxed_command(&spec.program, &spec.args, &run_cwd, true)?.into(),
+        };
+        if !is_remote {
+            command.current_dir(&run_cwd);
+        }
+        command
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if is_remote {
+            sanitize_remote_environment(&mut command);
+        } else {
+            sanitize_environment(&mut command, policy.root());
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|error| CoreError::Backend(format!("spawn {}: {error}", spec.program)))?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let wait = async {
+            let ((stdout, _), (stderr, _), status) = tokio::join!(
+                read_bounded_with_cap(stdout, output_cap),
+                read_bounded_with_cap(stderr, output_cap),
+                child.wait()
+            );
+            (stdout, stderr, status)
+        };
+        let timeout = Duration::from_millis(timeout_ms);
+        let (status, timed_out, raw_stdout, raw_stderr) =
+            match tokio::time::timeout(timeout, wait).await {
+                Ok((stdout, stderr, status)) => (status.ok(), false, stdout, stderr),
+                Err(_) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    (None, true, Vec::new(), Vec::new())
+                }
+            };
+        let exit_code = status.and_then(|status| status.code());
+        let passed = status.is_some_and(|status| status.success()) && !timed_out;
+        let mut output = combined_bounded_output(&raw_stdout, &raw_stderr, output_cap);
+        if timed_out {
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&format!(
+                "verification check timed out after {timeout_ms} ms"
+            ));
+            output = bound_verification_text(&output, output_cap);
+        }
+        Ok(VerificationCheckResult {
+            name: spec.name.clone(),
+            program: spec.program.clone(),
+            args: spec.args.clone(),
+            passed,
+            exit_code,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            timed_out,
+            output,
+        })
+    }
 }
 
 fn lsp_program_name(program: &str) -> &str {
@@ -3004,7 +3134,14 @@ fn truncate_utf8(text: &mut String, max: usize) {
     text.push_str("\n… output truncated");
 }
 
-async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: Option<R>) -> (Vec<u8>, bool) {
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>) -> (Vec<u8>, bool) {
+    read_bounded_with_cap(reader, MAX_TOOL_OUTPUT).await
+}
+
+async fn read_bounded_with_cap<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: Option<R>,
+    cap: usize,
+) -> (Vec<u8>, bool) {
     let Some(reader) = reader.as_mut() else {
         return (Vec::new(), false);
     };
@@ -3015,7 +3152,7 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: Option<R>) ->
         match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                let remaining = MAX_TOOL_OUTPUT.saturating_sub(kept.len());
+                let remaining = cap.saturating_sub(kept.len());
                 if remaining > 0 {
                     kept.extend_from_slice(&buffer[..read.min(remaining)]);
                 }
@@ -3026,6 +3163,33 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: Option<R>) ->
         }
     }
     (kept, truncated)
+}
+
+fn combined_bounded_output(stdout: &[u8], stderr: &[u8], cap: usize) -> String {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut text = stdout.trim_end().to_string();
+    let stderr = stderr.trim_end();
+    if !stderr.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(stderr);
+    }
+    bound_verification_text(&text, cap)
+}
+
+fn bound_verification_text(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    let mut end = cap;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = text[..end].to_string();
+    bounded.push_str("\n… output truncated");
+    bounded
 }
 
 #[cfg(test)]

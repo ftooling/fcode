@@ -1263,5 +1263,9 @@
   "wizard.reasonNoEndpoint": "Set an endpoint URL in Advanced settings.",
   "wizard.reasonGeneric": "Not supported by this build.",
   "diff.baselineDirtyAtLeast": "at least {count} dirty files at start",
-  "diff.baselineDirtyUnknown": "dirty state unknown at start"
+  "diff.baselineDirtyUnknown": "dirty state unknown at start",
+  "verification.label": "Verification",
+  "verification.passed": "verified",
+  "verification.failed": "verification failed",
+  "verification.notChecked": "not checked"
 }

@@ -344,7 +344,7 @@ async fn session_lifecycle_journals_prompt_and_reply_with_history() {
     assert_eq!(outcome.assistant_text.as_deref(), Some("first answer"));
     let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
     assert_eq!(snapshot.summary.status, SessionStatus::Idle);
-    assert_eq!(snapshot.summary.last_seq, 4);
+    assert_eq!(snapshot.summary.last_seq, 5);
     let kinds: Vec<&str> = snapshot
         .events
         .iter()
@@ -356,6 +356,19 @@ async fn session_lifecycle_journals_prompt_and_reply_with_history() {
                 assert!(!model.is_empty());
                 "step"
             }
+            SessionEventKind::VerificationCompleted {
+                attempt,
+                max_attempts,
+                status,
+                checks,
+                ..
+            } => {
+                assert_eq!(*attempt, 1);
+                assert_eq!(*max_attempts, 1);
+                assert_eq!(*status, fcode_protocol::VerificationStatus::NotChecked);
+                assert!(checks.is_empty());
+                "verification"
+            }
             SessionEventKind::AssistantMessage { text, usage, .. } => {
                 assert_eq!(text, "first answer");
                 assert_eq!(usage.expect("usage").reasoning_tokens, Some(1));
@@ -364,7 +377,10 @@ async fn session_lifecycle_journals_prompt_and_reply_with_history() {
             _ => "other",
         })
         .collect();
-    assert_eq!(kinds, vec!["started", "user", "step", "assistant"]);
+    assert_eq!(
+        kinds,
+        vec!["started", "user", "step", "verification", "assistant"]
+    );
 
     let second = engine
         .submit_prompt(started.summary.id, "second prompt".into())
@@ -1652,6 +1668,10 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
                 assert_eq!(output, "tool output");
                 "completed"
             }
+            SessionEventKind::VerificationCompleted { status, .. } => {
+                assert_eq!(*status, fcode_protocol::VerificationStatus::NotChecked);
+                "verification"
+            }
             SessionEventKind::AssistantMessage { text, .. } => {
                 assert_eq!(text, "final answer");
                 "assistant"
@@ -1668,6 +1688,7 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
             "requested",
             "completed",
             "step",
+            "verification",
             "assistant"
         ]
     );
@@ -3363,4 +3384,307 @@ fn open_still_refuses_a_journal_a_live_engine_holds() {
         "error should say what holds the journal and how to stop it: {error}"
     );
     drop(holder);
+}
+
+struct VerificationDispatcher {
+    results: Mutex<VecDeque<Result<fcode_protocol::VerificationCheckResult, CoreError>>>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl VerificationDispatcher {
+    fn new(results: Vec<Result<fcode_protocol::VerificationCheckResult, CoreError>>) -> Arc<Self> {
+        Arc::new(Self {
+            results: Mutex::new(results.into()),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("verification calls").clone()
+    }
+}
+
+#[async_trait]
+impl fcode_core::ToolDispatcher for VerificationDispatcher {
+    async fn dispatch(&self, _invocation: fcode_core::ToolInvocation) -> Result<String, CoreError> {
+        Ok("tool output".to_string())
+    }
+
+    async fn verify_check(
+        &self,
+        _session_id: SessionId,
+        _cwd: &std::path::Path,
+        spec: &fcode_protocol::VerificationCheckSpec,
+    ) -> Result<fcode_protocol::VerificationCheckResult, CoreError> {
+        self.calls.lock().expect("calls").push(spec.name.clone());
+        self.results
+            .lock()
+            .expect("results")
+            .pop_front()
+            .unwrap_or_else(|| Err(CoreError::Backend("no scripted verification".into())))
+    }
+}
+
+fn verification_result(
+    passed: bool,
+    exit_code: Option<i32>,
+    output: &str,
+) -> fcode_protocol::VerificationCheckResult {
+    fcode_protocol::VerificationCheckResult {
+        name: "placeholder".to_string(),
+        program: "placeholder".to_string(),
+        args: Vec::new(),
+        passed,
+        exit_code,
+        duration_ms: 7,
+        timed_out: false,
+        output: output.to_string(),
+    }
+}
+
+fn final_step(text: &str) -> fcode_core::ModelStep {
+    fcode_core::ModelStep {
+        text: text.to_string(),
+        reasoning: None,
+        usage: None,
+        calls: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn turn_without_checks_is_not_checked_never_passed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(ToolStepBackend {
+        steps: Mutex::new(vec![final_step("finished")].into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let outcome = engine
+        .submit_prompt(started.summary.id, "do the task".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(
+        outcome.verification_status,
+        fcode_protocol::VerificationStatus::NotChecked
+    );
+    assert_ne!(
+        outcome.verification_status,
+        fcode_protocol::VerificationStatus::Passed
+    );
+    assert!(outcome.verification_checks.is_empty());
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(
+        snapshot.summary.verification_status,
+        fcode_protocol::VerificationStatus::NotChecked
+    );
+    assert!(snapshot.summary.verification_checks.is_empty());
+    let verification_events = snapshot
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            SessionEventKind::VerificationCompleted {
+                attempt,
+                max_attempts,
+                status,
+                checks,
+                ..
+            } => Some((*attempt, *max_attempts, *status, checks.len())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        verification_events,
+        vec![(1, 1, fcode_protocol::VerificationStatus::NotChecked, 0)]
+    );
+}
+
+#[tokio::test]
+async fn passing_check_completes_turn_and_records_bounded_result() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(ToolStepBackend {
+        steps: Mutex::new(vec![final_step("done")].into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let dispatcher = VerificationDispatcher::new(vec![Ok(verification_result(
+        true,
+        Some(0),
+        "all tests passed",
+    ))]);
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("verification-pass.sqlite3"),
+        backend,
+        Some(dispatcher.clone()),
+    )
+    .expect("engine");
+    let started = engine
+        .start_session(StartSessionRequest {
+            cwd: dir.path().display().to_string(),
+            model: "mock-alpha/model-fast".to_string(),
+            title: Some("verification".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions {
+                verification_checks: vec![fcode_protocol::VerificationCheckSpec {
+                    name: "tests".to_string(),
+                    program: "cargo".to_string(),
+                    args: vec!["test".to_string()],
+                    timeout_ms: None,
+                    output_cap: None,
+                }],
+                verification_max_retries: Some(0),
+                ..fcode_core::SessionOptions::default()
+            },
+        })
+        .await
+        .expect("start");
+    let outcome = engine
+        .submit_prompt(started.summary.id, "run checks".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(
+        outcome.verification_status,
+        fcode_protocol::VerificationStatus::Passed
+    );
+    assert_eq!(outcome.verification_checks.len(), 1);
+    let check = &outcome.verification_checks[0];
+    assert_eq!(check.name, "tests");
+    assert_eq!(check.program, "cargo");
+    assert_eq!(check.args, vec!["test".to_string()]);
+    assert!(check.passed);
+    assert_eq!(check.exit_code, Some(0));
+    assert_eq!(check.output, "all tests passed");
+    assert_eq!(dispatcher.calls(), vec!["tests".to_string()]);
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(
+        snapshot.summary.verification_status,
+        fcode_protocol::VerificationStatus::Passed
+    );
+    assert_eq!(
+        snapshot.summary.verification_checks,
+        outcome.verification_checks
+    );
+    assert!(snapshot.events.iter().any(|event| matches!(
+        &event.kind,
+        SessionEventKind::VerificationCompleted {
+            attempt: 1,
+            max_attempts: 1,
+            status: fcode_protocol::VerificationStatus::Passed,
+            checks,
+            ..
+        } if checks.len() == 1 && checks[0].passed
+    )));
+}
+
+#[tokio::test]
+async fn failed_check_feeds_back_retries_then_fails_after_cap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(ToolStepBackend {
+        steps: Mutex::new(vec![final_step("first attempt"), final_step("second attempt")].into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let dispatcher = VerificationDispatcher::new(vec![
+        Ok(verification_result(false, Some(101), "first failure")),
+        Ok(verification_result(false, Some(101), "second failure")),
+    ]);
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("verification-fail.sqlite3"),
+        backend.clone(),
+        Some(dispatcher.clone()),
+    )
+    .expect("engine");
+    let started = engine
+        .start_session(StartSessionRequest {
+            cwd: dir.path().display().to_string(),
+            model: "mock-alpha/model-fast".to_string(),
+            title: Some("verification".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions {
+                verification_checks: vec![fcode_protocol::VerificationCheckSpec {
+                    name: "tests".to_string(),
+                    program: "cargo".to_string(),
+                    args: vec!["test".to_string()],
+                    timeout_ms: None,
+                    output_cap: None,
+                }],
+                verification_max_retries: Some(1),
+                ..fcode_core::SessionOptions::default()
+            },
+        })
+        .await
+        .expect("start");
+    let outcome = engine
+        .submit_prompt(started.summary.id, "run checks".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Failed);
+    assert_eq!(outcome.assistant_text.as_deref(), Some("second attempt"));
+    assert_eq!(
+        outcome.verification_status,
+        fcode_protocol::VerificationStatus::Failed
+    );
+    assert_eq!(outcome.verification_checks.len(), 1);
+    assert!(!outcome.verification_checks[0].passed);
+    assert_eq!(outcome.verification_checks[0].output, "second failure");
+    assert_eq!(
+        dispatcher.calls(),
+        vec!["tests".to_string(), "tests".to_string()]
+    );
+
+    let requests = backend.requests.lock().expect("requests").clone();
+    assert_eq!(
+        requests.len(),
+        2,
+        "one retry after the failed first attempt"
+    );
+    let feedback = requests[1]
+        .tool_context
+        .iter()
+        .find(|turn| turn.role == ModelRole::User)
+        .expect("failed check feedback");
+    assert!(
+        feedback
+            .text
+            .contains("Verification checks failed on attempt 1 of 2"),
+        "unexpected feedback: {}",
+        feedback.text
+    );
+    assert!(feedback.text.contains("first failure"));
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+    assert_eq!(
+        snapshot.summary.verification_status,
+        fcode_protocol::VerificationStatus::Failed
+    );
+    assert_eq!(
+        snapshot.summary.verification_checks,
+        outcome.verification_checks
+    );
+    let attempts = snapshot
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            SessionEventKind::VerificationCompleted {
+                attempt,
+                max_attempts,
+                status,
+                ..
+            } => Some((*attempt, *max_attempts, *status)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        attempts,
+        vec![
+            (1, 2, fcode_protocol::VerificationStatus::Failed),
+            (2, 2, fcode_protocol::VerificationStatus::Failed),
+        ]
+    );
 }

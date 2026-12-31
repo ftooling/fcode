@@ -23,10 +23,18 @@ export function formatId(id: string | null | undefined): string {
 }
 
 export function statusClass(status: string): string {
-  if (["ready", "idle", "completed", "ok", "verified"].includes(status)) return "ready";
+  if (["ready", "idle", "completed", "ok", "verified", "passed"].includes(status)) return "ready";
   if (["running", "active", "pending", "waiting", "awaiting_approval", "planning"].includes(status)) return "running";
   if (["failed", "ended", "cancelled", "error", "denied"].includes(status)) return "failed";
   return "";
+}
+
+/** Normalize the protocol verification status for display and styling. */
+export function normalizeVerificationStatus(status: unknown): "not_checked" | "passed" | "failed" {
+  const value = String(status ?? "").trim().toLowerCase();
+  if (value === "passed" || value === "pass") return "passed";
+  if (value === "failed" || value === "fail" || value === "failure") return "failed";
+  return "not_checked";
 }
 
 export function workspaceName(path: string): string {

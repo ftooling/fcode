@@ -527,5 +527,9 @@
   "diff.baselineDirtyAtLeast": "حداقل {count} فایل تغییرکرده در شروع",
   "diff.baselineDirtyUnknown": "وضعیت تغییرات در شروع نامشخص است",
   "diff.baselineSummary": "{branch} @ {head} ({dirty})",
-  "diff.baselineSummaryNoHead": "{branch} ({dirty})"
+  "diff.baselineSummaryNoHead": "{branch} ({dirty})",
+  "verification.label": "راستی‌آزمایی",
+  "verification.passed": "تأیید شد",
+  "verification.failed": "راستی‌آزمایی ناموفق",
+  "verification.notChecked": "بررسی نشده"
 }

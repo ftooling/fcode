@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::EVENT_SCHEMA_VERSION;
 use crate::error::ProtocolError;
 use crate::ids::{ApprovalId, EventId, SessionId, ToolCallId, TurnId};
+use crate::verification::{VerificationCheckResult, VerificationStatus};
 
 /// Why a session stopped accepting turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -284,6 +285,20 @@ pub enum SessionEventKind {
         /// Step budget that was reached.
         step_limit: u32,
     },
+    /// One verification attempt finished for a turn.
+    VerificationCompleted {
+        /// Turn whose checks ran.
+        turn_id: TurnId,
+        /// One-based attempt number within the turn.
+        attempt: u32,
+        /// Maximum number of attempts allowed within the turn.
+        max_attempts: u32,
+        /// Explicit verification state after the attempt.
+        status: VerificationStatus,
+        /// Per-check bounded outcomes (empty when no checks were configured).
+        #[serde(default)]
+        checks: Vec<VerificationCheckResult>,
+    },
     /// A recoverable or fatal error was surfaced to the client.
     Error {
         /// Structured protocol error.
@@ -368,6 +383,31 @@ pub fn event_fits_in_frame(event: &SessionEvent) -> Result<bool, crate::ipc::Fra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_completed_accepts_status_and_checks() {
+        let kind = SessionEventKind::VerificationCompleted {
+            turn_id: TurnId::new(),
+            attempt: 1,
+            max_attempts: 2,
+            status: VerificationStatus::Failed,
+            checks: vec![VerificationCheckResult {
+                name: "tests".to_string(),
+                program: "cargo".to_string(),
+                args: vec!["test".to_string()],
+                passed: false,
+                exit_code: Some(101),
+                duration_ms: 12,
+                timed_out: false,
+                output: "failed".to_string(),
+            }],
+        };
+        let value = serde_json::to_value(&kind).expect("serialize");
+        assert_eq!(value["type"], "verification_completed");
+        assert_eq!(value["data"]["status"], "failed");
+        let decoded: SessionEventKind = serde_json::from_value(value).expect("decode");
+        assert_eq!(decoded, kind);
+    }
 
     #[test]
     fn tool_call_completed_accepts_legacy_payload_without_timeout_fields() {

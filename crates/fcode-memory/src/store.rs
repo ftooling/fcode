@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use fcode_protocol::{
     EventId, SessionEvent, SessionEventKind, SessionId, SessionStatus, SessionSummary, TitleOrigin,
-    TurnId,
+    TurnId, VerificationCheckResult, VerificationStatus,
 };
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
@@ -17,7 +17,7 @@ use crate::error::MemoryError;
 use crate::text::{fts_query, searchable_text};
 
 /// Current schema version.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// Embedding dimension used by the sqlite-vec index.
 pub const EMBEDDING_DIM: usize = 384;
@@ -139,6 +139,15 @@ impl MemoryStore {
             transaction.pragma_update(None, "user_version", 6)?;
             transaction.commit()?;
         }
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 7 {
+            let transaction = self.conn.unchecked_transaction()?;
+            transaction.execute_batch(MIGRATION_007)?;
+            transaction.pragma_update(None, "user_version", 7)?;
+            transaction.commit()?;
+        }
         Ok(())
     }
 
@@ -171,11 +180,12 @@ impl MemoryStore {
     /// Returns a SQLite or JSON error.
     pub fn upsert_session(&self, summary: &SessionSummary) -> Result<(), MemoryError> {
         let status = serde_json::to_string(&summary.status)?;
+        let verification_checks = serde_json::to_string(&summary.verification_checks)?;
         self.conn.execute(
             "INSERT INTO sessions
                 (id, title, cwd, model, status, created_at, updated_at, last_seq,
-                 event_count, parent_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 event_count, parent_id, verification_status, verification_checks_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 cwd = excluded.cwd,
@@ -184,7 +194,9 @@ impl MemoryStore {
                 updated_at = excluded.updated_at,
                 last_seq = MAX(sessions.last_seq, excluded.last_seq),
                 event_count = MAX(sessions.event_count, excluded.event_count),
-                parent_id = COALESCE(sessions.parent_id, excluded.parent_id)",
+                parent_id = COALESCE(sessions.parent_id, excluded.parent_id),
+                verification_status = excluded.verification_status,
+                verification_checks_json = excluded.verification_checks_json",
             params![
                 summary.id.to_string(),
                 summary.title,
@@ -196,6 +208,8 @@ impl MemoryStore {
                 summary.last_seq.cast_signed(),
                 summary.event_count.cast_signed(),
                 summary.parent_id.map(|id| id.to_string()),
+                summary.verification_status.as_str(),
+                verification_checks,
             ],
         )?;
         Ok(())
@@ -210,7 +224,7 @@ impl MemoryStore {
         self.conn
             .query_row(
                 "SELECT id, title, cwd, model, status, created_at, updated_at, last_seq,
-                        event_count, parent_id
+                        event_count, parent_id, verification_status, verification_checks_json
                  FROM sessions WHERE id = ?1",
                 [session_id.to_string()],
                 row_to_summary,
@@ -430,7 +444,7 @@ impl MemoryStore {
     pub fn list_sessions(&self, limit: u32) -> Result<Vec<SessionSummary>, MemoryError> {
         let mut statement = self.conn.prepare(
             "SELECT id, title, cwd, model, status, created_at, updated_at, last_seq,
-                    event_count, parent_id
+                    event_count, parent_id, verification_status, verification_checks_json
              FROM sessions ORDER BY updated_at DESC LIMIT ?1",
         )?;
         let rows = statement.query_map([limit.cast_signed()], row_to_summary)?;
@@ -543,10 +557,12 @@ impl MemoryStore {
         }
         let transaction = self.conn.unchecked_transaction()?;
         let status = serde_json::to_string(&summary.status)?;
+        let verification_checks = serde_json::to_string(&summary.verification_checks)?;
         transaction.execute(
             "INSERT INTO sessions
-                (id, title, cwd, model, status, created_at, updated_at, last_seq, event_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                (id, title, cwd, model, status, created_at, updated_at, last_seq, event_count,
+                 verification_status, verification_checks_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 summary.id.to_string(),
                 summary.title,
@@ -557,6 +573,8 @@ impl MemoryStore {
                 summary.updated_at.to_string(),
                 summary.last_seq.cast_signed(),
                 summary.event_count.cast_signed(),
+                summary.verification_status.as_str(),
+                verification_checks,
             ],
         )?;
         let kind_json = serde_json::to_string(&event.kind)?;
@@ -660,10 +678,12 @@ impl MemoryStore {
             )?;
         }
         let status = serde_json::to_string(&summary.status)?;
+        let verification_checks = serde_json::to_string(&summary.verification_checks)?;
         let updated = transaction.execute(
             "UPDATE sessions
              SET title = ?2, cwd = ?3, model = ?4, status = ?5, updated_at = ?6,
-                 last_seq = ?7, event_count = ?8
+                 last_seq = ?7, event_count = ?8, verification_status = ?9,
+                 verification_checks_json = ?10
              WHERE id = ?1",
             params![
                 summary.id.to_string(),
@@ -674,6 +694,8 @@ impl MemoryStore {
                 summary.updated_at.to_string(),
                 summary.last_seq.cast_signed(),
                 summary.event_count.cast_signed(),
+                summary.verification_status.as_str(),
+                verification_checks,
             ],
         )?;
         if updated != 1 {
@@ -748,10 +770,12 @@ impl MemoryStore {
             ],
         )?;
         let status = serde_json::to_string(&summary.status)?;
+        let verification_checks = serde_json::to_string(&summary.verification_checks)?;
         let updated = transaction.execute(
             "UPDATE sessions
              SET title = ?2, cwd = ?3, model = ?4, status = ?5, updated_at = ?6,
-                 last_seq = ?7, event_count = ?8
+                 last_seq = ?7, event_count = ?8, verification_status = ?9,
+                 verification_checks_json = ?10
              WHERE id = ?1",
             params![
                 summary.id.to_string(),
@@ -762,6 +786,8 @@ impl MemoryStore {
                 summary.updated_at.to_string(),
                 summary.last_seq.cast_signed(),
                 summary.event_count.cast_signed(),
+                summary.verification_status.as_str(),
+                verification_checks,
             ],
         )?;
         if updated != 1 {
@@ -1196,6 +1222,17 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
     let created_at: String = row.get(5)?;
     let updated_at: String = row.get(6)?;
     let parent_id: Option<String> = row.get(9)?;
+    let verification_status: String = row.get(10)?;
+    let verification_checks_json: String = row.get(11)?;
+    let verification_status = parse_verification_status(&verification_status, 10)?;
+    let verification_checks: Vec<VerificationCheckResult> =
+        serde_json::from_str(&verification_checks_json).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                11,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
     Ok(SessionSummary {
         id: parse_column(row, 0)?,
         parent_id: parent_id
@@ -1217,7 +1254,25 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
         updated_at: parse_timestamp(&updated_at, 6)?,
         last_seq: row.get::<_, i64>(7)?.cast_unsigned(),
         event_count: row.get::<_, i64>(8)?.cast_unsigned(),
+        verification_status,
+        verification_checks,
     })
+}
+
+fn parse_verification_status(value: &str, index: usize) -> rusqlite::Result<VerificationStatus> {
+    match value {
+        "not_checked" => Ok(VerificationStatus::NotChecked),
+        "passed" => Ok(VerificationStatus::Passed),
+        "failed" => Ok(VerificationStatus::Failed),
+        other => Err(rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown verification status: {other}"),
+            )),
+        )),
+    }
 }
 
 fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionEvent> {
@@ -1379,6 +1434,11 @@ CREATE TABLE IF NOT EXISTS session_options (
 );
 ";
 
+const MIGRATION_007: &str = r"
+ALTER TABLE sessions ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'not_checked';
+ALTER TABLE sessions ADD COLUMN verification_checks_json TEXT NOT NULL DEFAULT '[]';
+";
+
 /// Build a summary for tests and the daemon.
 #[must_use]
 pub fn new_summary(
@@ -1398,6 +1458,8 @@ pub fn new_summary(
         updated_at: now,
         last_seq: 0,
         event_count: 0,
+        verification_status: VerificationStatus::NotChecked,
+        verification_checks: Vec::new(),
     }
 }
 

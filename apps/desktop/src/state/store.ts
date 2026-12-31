@@ -132,6 +132,8 @@ export const state: UiState = {
   workspaceBaseline: null,
   sessionSpend: null,
   sessionStatus: "idle",
+  verificationStatus: "not_checked",
+  verificationChecks: [],
   title: "new session",
   model: DEFAULT_MODEL,
   models: [],

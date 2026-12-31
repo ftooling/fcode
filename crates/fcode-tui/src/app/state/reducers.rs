@@ -5,6 +5,70 @@
 
 use super::*;
 
+fn normalize_verification_status(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "passed" | "pass" => "passed".to_string(),
+        "failed" | "fail" | "failure" => "failed".to_string(),
+        _ => "not_checked".to_string(),
+    }
+}
+
+fn parse_verification_checks(checks: &[Value]) -> Vec<VerificationCheckView> {
+    checks
+        .iter()
+        .map(|check| VerificationCheckView {
+            name: check["name"].as_str().unwrap_or("check").to_string(),
+            program: check["program"].as_str().unwrap_or("").to_string(),
+            args: check["args"]
+                .as_array()
+                .map(|args| {
+                    args.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            passed: check["passed"].as_bool().unwrap_or(false),
+            duration_ms: check["duration_ms"].as_u64().unwrap_or(0),
+            output: check["output"].as_str().unwrap_or("").to_string(),
+        })
+        .collect()
+}
+
+fn verification_note(
+    strings: &Strings,
+    status: &str,
+    checks: &[VerificationCheckView],
+    attempt: u64,
+    max_attempts: u64,
+) -> String {
+    let mut note = match status {
+        "passed" => format!("{} ({attempt}/{max_attempts})", strings.verification_passed),
+        "failed" => format!("{} ({attempt}/{max_attempts})", strings.verification_failed),
+        _ => strings.verification_not_checked.to_string(),
+    };
+    for check in checks {
+        let command = if check.args.is_empty() {
+            check.program.clone()
+        } else {
+            format!("{} {}", check.program, check.args.join(" "))
+        };
+        note.push_str(&format!(
+            "\n  {} {} · {} ({} ms)",
+            if check.passed { "✓" } else { "✗" },
+            check.name,
+            command,
+            check.duration_ms
+        ));
+        if !check.passed {
+            for line in check.output.lines().take(3) {
+                note.push_str(&format!("\n    {}", line.trim()));
+            }
+        }
+    }
+    note
+}
+
 impl AppState {
     /// Apply a session summary object.
     pub fn apply_summary(&mut self, summary: &Value) {
@@ -33,6 +97,18 @@ impl AppState {
                 self.pending = false;
                 self.local_pending = false;
             }
+        }
+        if let Some(status) = summary["verification_status"]
+            .as_str()
+            .or_else(|| summary["verificationStatus"].as_str())
+        {
+            self.verification_status = normalize_verification_status(status);
+        }
+        if let Some(checks) = summary["verification_checks"]
+            .as_array()
+            .or_else(|| summary["verificationChecks"].as_array())
+        {
+            self.verification_checks = parse_verification_checks(checks);
         }
     }
 
@@ -253,6 +329,8 @@ impl AppState {
                     } else {
                         self.messages.push(user_message);
                     }
+                    self.verification_status = "not_checked".to_string();
+                    self.verification_checks.clear();
                     self.follow = true;
                 }
                 Some("assistant_message") => {
@@ -471,6 +549,24 @@ impl AppState {
                     self.local_pending = false;
                     self.follow = true;
                 }
+                Some("verification_completed") => {
+                    let status = normalize_verification_status(
+                        data["status"].as_str().unwrap_or("not_checked"),
+                    );
+                    let checks = data["checks"]
+                        .as_array()
+                        .map(|checks| parse_verification_checks(checks))
+                        .unwrap_or_default();
+                    self.verification_status = status.clone();
+                    self.verification_checks = checks.clone();
+                    let attempt = data["attempt"].as_u64().unwrap_or(1).max(1);
+                    let max_attempts = data["max_attempts"]
+                        .as_u64()
+                        .unwrap_or(attempt)
+                        .max(attempt);
+                    let note = verification_note(self.t(), &status, &checks, attempt, max_attempts);
+                    self.push_system(note);
+                }
                 Some("error") => {
                     // An error has no turn id, so the turn that was streaming
                     // is the one this error terminated: closing it stops a
@@ -602,6 +698,8 @@ impl AppState {
         self.reset_stream_state();
         self.tokens_in = 0;
         self.tokens_out = 0;
+        self.verification_status = "not_checked".to_string();
+        self.verification_checks.clear();
         self.session_status = "loading".to_string();
         self.status = "session switched".to_string();
     }
@@ -623,6 +721,8 @@ impl AppState {
         self.reset_stream_state();
         self.tokens_in = 0;
         self.tokens_out = 0;
+        self.verification_status = "not_checked".to_string();
+        self.verification_checks.clear();
         self.title = "new session".to_string();
         self.session_status = "draft".to_string();
         self.status = "draft workspace · a session is created on the first message".to_string();
@@ -1398,5 +1498,96 @@ mod tests {
             1,
             "the durable error is still deduped against the shown note"
         );
+    }
+
+    #[test]
+    fn verification_completed_not_checked_is_never_shown_as_verified() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            locale: crate::i18n::Locale::En,
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "verification_completed",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 1,
+                    "max_attempts": 1,
+                    "status": "not_checked",
+                    "checks": []
+                }
+            }
+        })]);
+        assert_eq!(state.verification_status, "not_checked");
+        assert!(state.verification_checks.is_empty());
+        assert_eq!(state.verification_badge().0, "Not checked");
+        state.set_status("turn completed");
+        let (label, _, _) = state.companion_state();
+        assert_eq!(label, "not checked");
+        assert!(
+            state
+                .messages
+                .last()
+                .expect("note")
+                .text
+                .contains("verification · not checked")
+        );
+    }
+
+    #[test]
+    fn verification_completed_shows_passed_and_failed_checks() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            locale: crate::i18n::Locale::En,
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "verification_completed",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 1,
+                    "max_attempts": 2,
+                    "status": "failed",
+                    "checks": [{
+                        "name": "tests",
+                        "program": "cargo",
+                        "args": ["test"],
+                        "passed": false,
+                        "exit_code": 101,
+                        "duration_ms": 12,
+                        "output": "test failed"
+                    }]
+                }
+            }
+        })]);
+        assert_eq!(state.verification_status, "failed");
+        assert_eq!(state.verification_checks.len(), 1);
+        assert_eq!(state.verification_badge().0, "Verification failed");
+        let note = &state.messages.last().expect("note").text;
+        assert!(note.contains("verification · failed (1/2)"), "{note}");
+        assert!(note.contains("✗ tests · cargo test (12 ms)"), "{note}");
+        assert!(note.contains("test failed"), "{note}");
+        assert_eq!(state.companion_state().0, "verification failed");
+
+        state.apply_summary(&serde_json::json!({
+            "id": "s1",
+            "status": "idle",
+            "verification_status": "passed",
+            "verification_checks": [{
+                "name": "tests",
+                "program": "cargo",
+                "args": ["test"],
+                "passed": true,
+                "duration_ms": 8,
+                "output": "ok"
+            }]
+        }));
+        assert_eq!(state.verification_status, "passed");
+        assert_eq!(state.verification_badge().0, "Verified");
+        assert_eq!(state.companion_state().0, "verified");
     }
 }

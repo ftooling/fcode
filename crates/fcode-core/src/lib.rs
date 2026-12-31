@@ -23,7 +23,7 @@ pub use engine::{
     DEFAULT_MAX_AGENT_STEPS, EVENT_BUS_CAPACITY, EngineNotification, JournalUpdate,
     MAX_AGENT_STEPS, MAX_AGENT_STEPS_CAP, MAX_AGENT_STEPS_ENV, MIN_AGENT_STEPS, PromptOptions,
     PromptTicket, SessionEngine, SessionOptions, SessionSpend, StartSessionRequest, StartedSession,
-    TurnOutcome, TurnStop, check_spend_cap, clamp_agent_steps,
+    TurnOutcome, TurnStop, check_spend_cap, clamp_agent_steps, normalize_verification_options,
 };
 pub use error::{CoreError, ToolPolicyDenied};
 pub use tool::{

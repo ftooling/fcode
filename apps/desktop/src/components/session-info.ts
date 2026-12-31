@@ -5,9 +5,9 @@
 //! token/cost accounting, elapsed time and clipboard actions.
 
 import { t } from "../i18n";
-import { displayWorkspacePath, escapeHtml, type Json } from "../lib/format";
+import { displayWorkspacePath, escapeHtml, normalizeVerificationStatus, type Json } from "../lib/format";
 import { state } from "../state/store";
-import type { UiState } from "../state/types";
+import type { UiState, VerificationCheckView } from "../state/types";
 import { closeFloatingSurface, openFloatingSurface } from "../ui/floating";
 import { activeEnvironmentLabel } from "./shell-chrome";
 
@@ -26,6 +26,31 @@ export interface SessionInfoModel {
   cachedTokens: number;
   estimatedCost: number;
   elapsed: string;
+  verificationStatus: "not_checked" | "passed" | "failed";
+  verificationChecks: VerificationCheckView[];
+}
+
+function parseVerificationChecks(raw: unknown): VerificationCheckView[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => {
+    const check = (item ?? {}) as Json;
+    return {
+      name: String(check.name ?? "check"),
+      program: String(check.program ?? ""),
+      args: Array.isArray(check.args) ? check.args.map(String) : [],
+      passed: Boolean(check.passed),
+      exitCode: check.exit_code == null ? null : Number(check.exit_code),
+      durationMs: Number(check.duration_ms ?? 0),
+      timedOut: Boolean(check.timed_out),
+      output: String(check.output ?? ""),
+    };
+  });
+}
+
+function verificationLabel(status: string): string {
+  if (status === "passed") return t("verification.passed");
+  if (status === "failed") return t("verification.failed");
+  return t("verification.notChecked");
 }
 
 function firstPositive(...values: unknown[]): number {
@@ -135,6 +160,13 @@ export function collectSessionInfo(
   const terminal = source.sessionStatus === "ended" || source.sessionStatus === "failed";
   const end = terminal ? finishedAt : now;
   const elapsed = startedAt !== null && end !== null ? formatElapsed(end - startedAt) : "-";
+  const verificationStatus = normalizeVerificationStatus(
+    source.verificationStatus ?? summary.verification_status ?? summary.verificationStatus,
+  );
+  const rawChecks = Array.isArray(source.verificationChecks)
+    ? source.verificationChecks
+    : summary.verification_checks ?? summary.verificationChecks;
+  const verificationChecks = parseVerificationChecks(rawChecks);
 
   return {
     hasSession: Boolean(source.session),
@@ -156,6 +188,8 @@ export function collectSessionInfo(
       summary.cost_usd,
     ),
     elapsed,
+    verificationStatus,
+    verificationChecks,
   };
 }
 
@@ -176,6 +210,18 @@ export function renderSessionInfoMarkup(info: SessionInfoModel): string {
     ? `<button type="button" class="ghost-button small" data-copy-resume="${escapeHtml(`fcode --resume ${info.sessionId}`)}">${escapeHtml(t("sessionInfo.copyResume"))}</button>`
     : "";
   const tokens = `${info.inputTokens} ${escapeHtml(t("sessionInfo.input"))} · ${info.outputTokens} ${escapeHtml(t("sessionInfo.output"))} · ${info.cachedTokens} ${escapeHtml(t("sessionInfo.cached"))}`;
+  const verificationChecks = info.verificationChecks
+    .map((check) => {
+      const command = check.args.length
+        ? `${check.program} ${check.args.join(" ")}`
+        : check.program;
+      const output = !check.passed && check.output.trim()
+        ? `<pre class="session-info-output">${escapeHtml(check.output.trim().slice(0, 400))}</pre>`
+        : "";
+      return `<div class="session-info-check ${check.passed ? "ok" : "failed"}"><span>${check.passed ? "✓" : "✗"} ${escapeHtml(check.name)} · ${escapeHtml(command)} (${check.durationMs} ms)</span>${output}</div>`;
+    })
+    .join("");
+  const verificationRow = `${infoRow(t("verification.label"), escapeHtml(verificationLabel(info.verificationStatus)))}${verificationChecks ? `<div class="session-info-checks">${verificationChecks}</div>` : ""}`;
   return `<div class="session-info-card" role="dialog" aria-label="${escapeHtml(t("sessionInfo.title"))}">
     <div class="session-info-head">
       <strong>${escapeHtml(t("sessionInfo.title"))}</strong>
@@ -187,6 +233,7 @@ export function renderSessionInfoMarkup(info: SessionInfoModel): string {
     ${infoRow(t("sessionInfo.branch"), `<code>${escapeHtml(info.branch)}</code>`)}
     ${infoRow(t("sessionInfo.provider"), escapeHtml(info.provider))}
     ${infoRow(t("sessionInfo.model"), `<code>${escapeHtml(info.model)}</code>`, ` · ${escapeHtml(info.effort)}`)}
+    ${verificationRow}
     ${infoRow(t("sessionInfo.tokens"), tokens)}
     ${infoRow(t("sessionInfo.cost"), `$${info.estimatedCost.toFixed(4)}`)}
     ${infoRow(t("sessionInfo.elapsed"), escapeHtml(info.elapsed))}
@@ -207,6 +254,10 @@ export function buildSessionDetails(source: UiState = state): string[] {
   lines.push(`Workspace: ${info.workspacePath} (${info.branch})`);
   lines.push(`Provider: ${info.provider}`);
   lines.push(`Model: ${info.model} · ${info.effort}`);
+  lines.push(`Verification: ${verificationLabel(info.verificationStatus)}`);
+  for (const check of info.verificationChecks) {
+    lines.push(`  ${check.passed ? "✓" : "✗"} ${check.name} (${check.durationMs} ms)`);
+  }
   lines.push(`Tokens: ${info.inputTokens} in · ${info.outputTokens} out · ${info.cachedTokens} cached`);
   lines.push(`Est. cost: $${info.estimatedCost.toFixed(4)}`);
   lines.push(`Elapsed: ${info.elapsed}`);
@@ -227,6 +278,10 @@ export function buildSessionTranscript(source: UiState = state): string {
   lines.push(`- Workspace: \`${info.workspacePath}\` (${info.branch})`);
   lines.push(`- Provider: ${info.provider}`);
   lines.push(`- Model: \`${info.model}\` · ${info.effort}`);
+  lines.push(`- Verification: ${verificationLabel(info.verificationStatus)}`);
+  for (const check of info.verificationChecks) {
+    lines.push(`  - ${check.passed ? "passed" : "failed"}: \`${check.name}\` (${check.durationMs} ms)`);
+  }
   lines.push(`- Tokens: ${info.inputTokens} in · ${info.outputTokens} out · ${info.cachedTokens} cached`);
   lines.push(`- Est. cost: $${info.estimatedCost.toFixed(4)}`);
   lines.push(`- Elapsed: ${info.elapsed}`);

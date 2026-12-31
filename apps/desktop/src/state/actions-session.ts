@@ -43,7 +43,7 @@ import {
 import { el, hooks, pushSystemNote, syncWindowTitle } from "./actions-context";
 import { handleSettingsSlash, patchSettings, refreshCatalog } from "./actions-settings";
 import { handleWorkspaceSlash } from "./actions-workspace";
-import type { Attachment, MessageImageView, PermissionMode, ToolView, UiState } from "./types";
+import type { Attachment, MessageImageView, PermissionMode, ToolView, UiState, VerificationCheckView } from "./types";
 
 const ACTIVE_SESSION_STORAGE = "fcode-active-session";
 
@@ -165,6 +165,76 @@ export function localizeSpendCapError(message: string): string | null {
   return t(key, { spent: `$${match[2]}`, cap: `$${match[3]}` });
 }
 
+function normalizeVerificationStatus(value: unknown): "not_checked" | "passed" | "failed" {
+  const status = String(value ?? "").trim().toLowerCase();
+  if (status === "passed" || status === "pass") return "passed";
+  if (status === "failed" || status === "fail" || status === "failure") return "failed";
+  return "not_checked";
+}
+
+function verificationStatusLabel(status: unknown): string {
+  switch (normalizeVerificationStatus(status)) {
+    case "passed":
+      return t("verification.passed");
+    case "failed":
+      return t("verification.failed");
+    default:
+      return t("verification.notChecked");
+  }
+}
+
+function parseVerificationChecks(raw: unknown): VerificationCheckView[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => {
+    const check = (item ?? {}) as Json;
+    return {
+      name: String(check.name ?? "check"),
+      program: String(check.program ?? ""),
+      args: Array.isArray(check.args) ? check.args.map(String) : [],
+      passed: Boolean(check.passed),
+      exitCode: check.exit_code == null ? null : Number(check.exit_code),
+      durationMs: Number(check.duration_ms ?? 0),
+      timedOut: Boolean(check.timed_out),
+      output: String(check.output ?? ""),
+    };
+  });
+}
+
+function verificationNote(
+  status: string,
+  checks: VerificationCheckView[],
+  attempt = 1,
+  maxAttempts = attempt,
+): string {
+  const label = verificationStatusLabel(status);
+  let text = status === "not_checked"
+    ? `${t("verification.label")} · ${label}`
+    : `${t("verification.label")} · ${label} (${attempt}/${maxAttempts})`;
+  for (const check of checks) {
+    const command = check.args.length
+      ? `${check.program} ${check.args.join(" ")}`
+      : check.program;
+    text += `\n  ${check.passed ? "✓" : "✗"} ${check.name} · ${command} (${check.durationMs} ms)`;
+    if (!check.passed && check.output.trim()) {
+      for (const line of check.output.trim().split(/\r?\n/).slice(0, 3)) {
+        text += `\n    ${line.trim()}`;
+      }
+    }
+  }
+  return text;
+}
+
+function applyVerificationFields(source: Json): void {
+  const status = source.verification_status ?? source.verificationStatus;
+  if (status !== undefined) {
+    state.verificationStatus = normalizeVerificationStatus(status);
+  }
+  const checks = source.verification_checks ?? source.verificationChecks;
+  if (checks !== undefined) {
+    state.verificationChecks = parseVerificationChecks(checks);
+  }
+}
+
 function markPendingToolsSettled(output: string): void {
   for (const message of state.messages) {
     for (const tool of message.tools) {
@@ -218,6 +288,8 @@ export function applyEvents(incoming: Json[]): void {
           pendingUserPromptText = "";
         }
         state.messages.push({ role: "user", text, tools: [], images });
+        state.verificationStatus = "not_checked";
+        state.verificationChecks = [];
         break;
       }
       case "assistant_message": {
@@ -334,6 +406,16 @@ export function applyEvents(incoming: Json[]): void {
         });
         break;
       }
+      case "verification_completed": {
+        const status = normalizeVerificationStatus(data.status);
+        const checks = parseVerificationChecks(data.checks);
+        state.verificationStatus = status;
+        state.verificationChecks = checks;
+        const attempt = Math.max(1, Number(data.attempt ?? 1));
+        const maxAttempts = Math.max(attempt, Number(data.max_attempts ?? attempt));
+        pushSystemNote(verificationNote(status, checks, attempt, maxAttempts));
+        break;
+      }
       case "error": {
         // An error carries no turn id, so the turn being streamed is the one
         // this error ended. Closing it stops a straggler delta reopening text.
@@ -399,6 +481,8 @@ export async function loadEvents(reset = false): Promise<void> {
     state.diff = [];
     state.diffCall = null;
     state.diffPath = null;
+    state.verificationStatus = "not_checked";
+    state.verificationChecks = [];
   }
   const page = await apiGet<{ events: Json[] }>(
     `/api/v1/sessions/${session}/events?after_seq=${state.lastSeq}&limit=200`,
@@ -466,6 +550,7 @@ export async function loadSessionSummary(): Promise<void> {
     state.sessionStatus = summary.status ?? state.sessionStatus;
     if (summary.model) setBaseModel(String(summary.model));
     state.cwd = summary.cwd ?? state.cwd;
+    applyVerificationFields(summary);
     if (state.sessionStatus === "idle" && !state.pending) {
       markPendingToolsSettled("interrupted");
     }
@@ -628,6 +713,8 @@ function applyNewDraft(options: NewDraftOptions = {}): void {
   state.sessionSpend = null;
   state.sessionMcp = null;
   state.sessionStatus = "idle";
+  state.verificationStatus = "not_checked";
+  state.verificationChecks = [];
   state.title = "new session";
   pendingUserImages = [];
   pendingUserPromptText = "";
@@ -767,6 +854,8 @@ async function createSessionTask(
   state.events = [];
   state.messages = [];
   state.lastSeq = 0;
+  state.verificationStatus = "not_checked";
+  state.verificationChecks = [];
   state.approval = null;
   state.sessionMcp = null;
   state.sessionSpend = null;
@@ -860,6 +949,8 @@ function commitSessionSwitch(
   state.events = [];
   state.messages = [];
   state.lastSeq = 0;
+  state.verificationStatus = "not_checked";
+  state.verificationChecks = [];
   state.diff = [];
   state.diffCall = null;
   state.diffPath = null;

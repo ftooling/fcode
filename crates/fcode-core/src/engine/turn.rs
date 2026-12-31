@@ -216,6 +216,8 @@ impl SessionEngine {
                         summary: projected.clone(),
                     });
                 }
+                projected.verification_status = VerificationStatus::NotChecked;
+                projected.verification_checks.clear();
                 let event = append_locked(
                     &store,
                     &mut projected,
@@ -330,6 +332,13 @@ impl SessionEngine {
         let step_limit = max_steps
             .or(session_options.max_steps)
             .map_or_else(|| self.max_agent_steps(), clamp_agent_steps);
+        let verification_checks = session_options.verification_checks.clone();
+        let verification_max_attempts = session_options
+            .verification_max_retries
+            .unwrap_or(DEFAULT_VERIFICATION_MAX_RETRIES)
+            .min(MAX_VERIFICATION_MAX_RETRIES)
+            .saturating_add(1);
+        let mut verification_attempt: u32 = 0;
         let mut tool_context = Vec::new();
         let mut final_step = None;
         let mut paused_limit = None;
@@ -446,8 +455,114 @@ impl SessionEngine {
                 }
             }
             if step.is_final() {
-                final_step = Some(step);
-                break;
+                if gate.is_cancelled() {
+                    self.finalize_cancelled(session_id, turn_id, &state)?;
+                    return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                }
+                if verification_checks.is_empty() {
+                    self.record_verification_attempt(
+                        session_id,
+                        turn_id,
+                        1,
+                        1,
+                        VerificationStatus::NotChecked,
+                        Vec::new(),
+                    )?;
+                    final_step = Some(step);
+                    break;
+                }
+                verification_attempt = verification_attempt.saturating_add(1);
+                let mut results = Vec::with_capacity(verification_checks.len());
+                for spec in &verification_checks {
+                    if gate.is_cancelled() {
+                        self.finalize_cancelled(session_id, turn_id, &state)?;
+                        return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                    }
+                    let output_cap = spec
+                        .output_cap
+                        .unwrap_or(fcode_protocol::DEFAULT_VERIFICATION_OUTPUT_CAP)
+                        .clamp(MIN_VERIFICATION_OUTPUT_CAP, MAX_VERIFICATION_OUTPUT_CAP);
+                    let result = match dispatcher.as_deref() {
+                        Some(dispatcher) => {
+                            let check =
+                                dispatcher.verify_check(session_id, Path::new(&summary.cwd), spec);
+                            tokio::pin!(check);
+                            let outcome = tokio::select! {
+                                biased;
+                                outcome = &mut check => Some(outcome),
+                                () = gate.cancelled() => None,
+                            };
+                            match outcome {
+                                None => {
+                                    self.finalize_cancelled(session_id, turn_id, &state)?;
+                                    return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                                }
+                                Some(Ok(mut result)) => {
+                                    result.name = spec.name.clone();
+                                    result.program = spec.program.clone();
+                                    result.args = spec.args.clone();
+                                    result.output =
+                                        bound_verification_output(&result.output, output_cap);
+                                    result
+                                }
+                                Some(Err(error)) => failed_verification_result(
+                                    spec,
+                                    format!("verification check could not run: {error}"),
+                                    output_cap,
+                                ),
+                            }
+                        }
+                        None => failed_verification_result(
+                            spec,
+                            "verification check could not run: no tool dispatcher is configured"
+                                .to_string(),
+                            output_cap,
+                        ),
+                    };
+                    results.push(result);
+                }
+                let passed = results.iter().all(|result| result.passed);
+                let status = if passed {
+                    VerificationStatus::Passed
+                } else {
+                    VerificationStatus::Failed
+                };
+                self.record_verification_attempt(
+                    session_id,
+                    turn_id,
+                    verification_attempt,
+                    verification_max_attempts,
+                    status,
+                    results.clone(),
+                )?;
+                if passed {
+                    final_step = Some(step);
+                    break;
+                }
+                let retry_allowed = verification_attempt < verification_max_attempts;
+                let step_room = round + 1 < step_limit;
+                if retry_allowed && step_room {
+                    let feedback = verification_feedback_message(
+                        verification_attempt,
+                        verification_max_attempts,
+                        &results,
+                    );
+                    tool_context.push(ModelTurn::assistant(
+                        step.text.clone(),
+                        step.reasoning.clone(),
+                    ));
+                    tool_context.push(ModelTurn::user(feedback));
+                    continue;
+                }
+                return self.finish_verification_failed(
+                    session_id,
+                    turn_id,
+                    &state,
+                    &turn_model,
+                    step,
+                    step_count,
+                    usage_total,
+                );
             }
             // The final round is reserved for a tool-less wrap-up summary so a
             // long task pauses cleanly with resumable state instead of failing.
@@ -780,6 +895,148 @@ impl SessionEngine {
             step_limit: Some(limit),
             step_count,
             usage: usage_total,
+            verification_status: VerificationStatus::NotChecked,
+            verification_checks: Vec::new(),
+        })
+    }
+
+    fn record_verification_attempt(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        attempt: u32,
+        max_attempts: u32,
+        status: VerificationStatus,
+        checks: Vec<VerificationCheckResult>,
+    ) -> Result<(), CoreError> {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let update = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut projected = store.session(session_id)?;
+            if projected.status.is_terminal() {
+                return Ok(());
+            }
+            projected.verification_status = status;
+            projected.verification_checks = checks.clone();
+            let event = append_locked(
+                &store,
+                &mut projected,
+                SessionEventKind::VerificationCompleted {
+                    turn_id,
+                    attempt,
+                    max_attempts,
+                    status,
+                    checks,
+                },
+            )?;
+            JournalUpdate {
+                event,
+                summary: projected,
+            }
+        };
+        self.publish_event(update)?;
+        Ok(())
+    }
+
+    /// Persist a final answer whose verification checks were still failing
+    /// after the retry budget was exhausted.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_verification_failed(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        state: &TurnState,
+        model: &str,
+        step: crate::backend::ModelStep,
+        step_count: u32,
+        usage_total: Option<TokenUsage>,
+    ) -> Result<TurnOutcome, CoreError> {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut projected = store.session(session_id)?;
+        if projected.status.is_terminal() {
+            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+        }
+        if !state.try_finalize() {
+            projected.status = SessionStatus::Idle;
+            let mut events = Vec::new();
+            partial_events_locked(&mut projected, turn_id, state, &mut events)?;
+            events.push(next_event(
+                &mut projected,
+                SessionEventKind::TurnCancelled {
+                    turn_id,
+                    reason: "client cancelled".to_string(),
+                },
+            )?);
+            store.append_events_and_summary(&events, &projected)?;
+            self.publish_batch(events, projected)?;
+            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+        }
+        projected.status = SessionStatus::Idle;
+        let crate::backend::ModelStep {
+            text,
+            reasoning,
+            usage,
+            calls: _,
+        } = step;
+        let kind = SessionEventKind::AssistantMessage {
+            turn_id,
+            text: text.clone(),
+            reasoning,
+            model: model.to_string(),
+            usage,
+        };
+        let event = match next_event(&mut projected, kind) {
+            Ok(event) => event,
+            Err(error @ CoreError::EventTooLarge(_)) => {
+                let protocol = ProtocolError::new(
+                    fcode_protocol::ErrorCode::Internal,
+                    "model output exceeded frame limit",
+                );
+                let event =
+                    next_event(&mut projected, SessionEventKind::Error { error: protocol })?;
+                store.append_event_and_summary(&event, &projected)?;
+                self.publish_event(JournalUpdate {
+                    event,
+                    summary: projected,
+                })?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        store.append_event_and_summary(&event, &projected)?;
+        let verification_status = projected.verification_status;
+        let verification_checks = projected.verification_checks.clone();
+        self.publish_event(JournalUpdate {
+            event,
+            summary: projected,
+        })?;
+        Ok(TurnOutcome {
+            turn_id,
+            stop: TurnStop::Failed,
+            assistant_text: Some(text),
+            pause_reason: None,
+            step_limit: None,
+            step_count,
+            usage: usage_total,
+            verification_status,
+            verification_checks,
         })
     }
 
@@ -865,6 +1122,8 @@ impl SessionEngine {
                     Err(error) => return Err(error),
                 };
                 store.append_event_and_summary(&event, &projected)?;
+                let verification_status = projected.verification_status;
+                let verification_checks = projected.verification_checks.clone();
                 self.publish_event(JournalUpdate {
                     event,
                     summary: projected,
@@ -877,6 +1136,8 @@ impl SessionEngine {
                     step_limit: None,
                     step_count,
                     usage: usage_total,
+                    verification_status,
+                    verification_checks,
                 })
             }
             Err(error) => {
@@ -987,5 +1248,67 @@ fn cancelled_outcome(turn_id: TurnId, step_count: u32, usage: Option<TokenUsage>
         step_limit: None,
         step_count,
         usage,
+        verification_status: VerificationStatus::NotChecked,
+        verification_checks: Vec::new(),
     }
+}
+
+fn bound_verification_output(output: &str, cap: usize) -> String {
+    if output.len() <= cap {
+        return output.to_string();
+    }
+    let mut end = cap;
+    while end > 0 && !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = output[..end].to_string();
+    bounded.push_str("\n… output truncated");
+    bounded
+}
+
+fn failed_verification_result(
+    spec: &VerificationCheckSpec,
+    message: String,
+    output_cap: usize,
+) -> VerificationCheckResult {
+    VerificationCheckResult {
+        name: spec.name.clone(),
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        passed: false,
+        exit_code: None,
+        duration_ms: 0,
+        timed_out: false,
+        output: bound_verification_output(&message, output_cap),
+    }
+}
+
+fn verification_feedback_message(
+    attempt: u32,
+    max_attempts: u32,
+    checks: &[VerificationCheckResult],
+) -> String {
+    let mut message = format!(
+        "Verification checks failed on attempt {attempt} of {max_attempts}. Fix the failures and finish the turn again."
+    );
+    for check in checks.iter().filter(|check| !check.passed) {
+        let exit = check
+            .exit_code
+            .map_or_else(|| "no exit code".to_string(), |code| format!("exit {code}"));
+        let timeout = if check.timed_out { ", timed out" } else { "" };
+        let output = check.output.trim();
+        let output = bound_verification_output(output, 4096);
+        message.push_str(&format!(
+            "\n- check `{}` (`{} {}`) failed ({exit}{timeout}):\n{}",
+            check.name,
+            check.program,
+            check.args.join(" "),
+            if output.is_empty() {
+                "(no output)"
+            } else {
+                &output
+            }
+        ));
+    }
+    bound_verification_output(&message, 16_384)
 }
