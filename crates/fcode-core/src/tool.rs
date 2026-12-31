@@ -6,8 +6,13 @@
 use async_trait::async_trait;
 use fcode_protocol::{ApprovalDecision, ApprovalId, ApprovalKind, SessionId, ToolCallId, TurnId};
 use serde_json::Value;
+use std::time::Duration;
 
 use crate::error::CoreError;
+
+/// Default maximum runtime for one tool invocation when the dispatcher does
+/// not override the limit.
+pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// One persisted tool-call claim.
 #[derive(Debug, Clone, PartialEq)]
@@ -114,6 +119,15 @@ pub trait ToolDispatcher: Send + Sync + 'static {
         cwd: &std::path::Path,
     ) -> Result<std::path::PathBuf, CoreError> {
         Ok(cwd.to_path_buf())
+    }
+
+    /// Maximum runtime the engine allows for this invocation.
+    ///
+    /// Returning `None` disables the engine deadline. The default keeps every
+    /// tool call bounded at [`DEFAULT_TOOL_TIMEOUT`] even when a dispatcher only
+    /// implements [`Self::dispatch`]; dispatchers can override per tool.
+    fn timeout(&self, _invocation: &ToolInvocation) -> Option<Duration> {
+        Some(DEFAULT_TOOL_TIMEOUT)
     }
 
     /// Run one tool and return its bounded output.
