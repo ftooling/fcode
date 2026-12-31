@@ -2756,14 +2756,16 @@ pub(super) mod tests {
                 .0
                 .status
         };
-        assert_eq!(status("/attach"), "kullanım: /attach <session_id>");
+        let tr = fcode_tui::i18n::strings(fcode_tui::Locale::Tr);
+        assert_eq!(status("/attach"), tr.attach_usage);
         assert_eq!(
             status(&format!("/attach {OTHER_SESSION}")),
-            format!("bağlandı · {OTHER_SESSION}")
+            tr.attach_done.replace("{session}", OTHER_SESSION)
         );
         assert_eq!(
             status(&format!("/attach {UNKNOWN_SESSION}")),
-            "bağlanılamadı: daemon HTTP 404: session does not exist"
+            tr.attach_failed
+                .replace("{error}", "daemon HTTP 404: session does not exist")
         );
     }
 
