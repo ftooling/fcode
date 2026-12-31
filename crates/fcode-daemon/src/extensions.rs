@@ -446,7 +446,7 @@ fn repository_name(url: &str) -> Result<String, String> {
     Ok(last)
 }
 
-fn reject_symlinks(root: &Path) -> Result<(), String> {
+fn reject_symlinks_under(root: &Path) -> Result<(), String> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(path) = stack.pop() {
         let meta = std::fs::symlink_metadata(&path)
@@ -464,6 +464,10 @@ fn reject_symlinks(root: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn reject_symlinks(root: &Path) -> Result<(), String> {
+    reject_symlinks_under(root)
 }
 
 fn staging_nonce() -> u128 {
@@ -1157,15 +1161,92 @@ pub fn set_plugin_enabled_in(
     persist_plugin_enabled(state_path, name, enabled)
 }
 
+/// Locate the staged plugin root. A root `fcode-plugin.toml` takes precedence
+/// over the `plugin/fcode-plugin.toml` vertical-pack layout.
+fn locate_staged_plugin_root(staging: &Path) -> Result<(PathBuf, bool), String> {
+    let root_manifest = staging.join("fcode-plugin.toml");
+    match std::fs::symlink_metadata(&root_manifest) {
+        Ok(_) => return Ok((staging.to_path_buf(), false)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!("cannot inspect staged plugin manifest: {error}"));
+        }
+    }
+    let plugin_root = staging.join("plugin");
+    let metadata = match std::fs::symlink_metadata(&plugin_root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(
+                "the repository does not contain fcode-plugin.toml at its root or under plugin/"
+                    .to_string(),
+            );
+        }
+        Err(error) => {
+            return Err(format!("cannot inspect staged plugin directory: {error}"));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("staged plugin/ is not a real directory; refusing to install".to_string());
+    }
+    reject_symlinks_under(&plugin_root)?;
+    let manifest_path = plugin_root.join("fcode-plugin.toml");
+    let manifest_metadata = match std::fs::symlink_metadata(&manifest_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err("the repository does not contain plugin/fcode-plugin.toml".to_string());
+        }
+        Err(error) => {
+            return Err(format!("cannot inspect staged plugin manifest: {error}"));
+        }
+    };
+    if manifest_metadata.file_type().is_symlink() || !manifest_metadata.is_file() {
+        return Err("plugin/fcode-plugin.toml is not a regular file".to_string());
+    }
+    Ok((plugin_root, true))
+}
+
+/// Move a verified `plugin/` subdirectory up so the staging directory itself is
+/// the installed plugin root, with `fcode-plugin.toml` at its top level.
+fn promote_nested_plugin_root(staging: &Path) -> Result<(), String> {
+    let parent = staging
+        .parent()
+        .ok_or_else(|| "staged plugin directory has no parent".to_string())?;
+    let leaf = staging
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "plugin".to_string());
+    let scratch = parent.join(format!(
+        ".{leaf}.promote-{}-{}",
+        std::process::id(),
+        staging_nonce()
+    ));
+    let nested = staging.join("plugin");
+    std::fs::rename(&nested, &scratch)
+        .map_err(|error| format!("cannot isolate staged plugin directory: {error}"))?;
+    if let Err(error) = std::fs::remove_dir_all(staging) {
+        let _ = std::fs::rename(&scratch, &nested);
+        return Err(format!(
+            "cannot remove staged repository root after locating plugin/: {error}"
+        ));
+    }
+    if let Err(error) = std::fs::rename(&scratch, staging) {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(format!(
+            "cannot promote staged plugin directory into place: {error}"
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a staged plugin manifest and every file it references before the
 /// staged directory is moved into the user plugin root.
-fn validate_staged_plugin(staging: &Path) -> Result<(), String> {
-    let manifest_path = staging.join("fcode-plugin.toml");
+fn validate_staged_plugin_root(plugin_root: &Path) -> Result<(), String> {
+    let manifest_path = plugin_root.join("fcode-plugin.toml");
     let text = fcode_plugin::read_plugin_manifest(&manifest_path)
         .map_err(|error| format!("fcode-plugin.toml: {error}"))?;
     // Full Cordis manifest validation catches tools/middleware/MCP issues.
     let manifest = fcode_plugin::parse_manifest(&text).map_err(|error| error.to_string())?;
-    fcode_plugin::validate_plugin_files(&manifest, staging).map_err(|error| error.to_string())
+    fcode_plugin::validate_plugin_files(&manifest, plugin_root).map_err(|error| error.to_string())
 }
 
 /// Install a plugin from a pinned Git repository.
@@ -1187,8 +1268,13 @@ fn populate_plugin_staging(
 ) -> Result<(), String> {
     clone_pinned(url, pin, staging, allow_local)?;
     reject_symlinks(staging)?;
-    validate_staged_plugin(staging)?;
-    verify_plugin_pin(staging, expected_version, expected_sha256)
+    let (plugin_root, nested) = locate_staged_plugin_root(staging)?;
+    validate_staged_plugin_root(&plugin_root)?;
+    verify_plugin_pin(&plugin_root, expected_version, expected_sha256)?;
+    if nested {
+        promote_nested_plugin_root(staging)?;
+    }
+    Ok(())
 }
 
 fn install_plugin_verified_into(
@@ -1733,11 +1819,14 @@ mod tests {
         std::fs::create_dir_all(&stage).expect("mkdir");
         std::fs::write(stage.join("fcode-plugin.toml"), prompter_manifest())
             .expect("write manifest");
-        let error = super::validate_staged_plugin(&stage)
+        let (plugin_root, nested) =
+            super::locate_staged_plugin_root(&stage).expect("locate staged plugin root");
+        assert!(!nested, "root manifest must not use the nested layout");
+        let error = super::validate_staged_plugin_root(&plugin_root)
             .expect_err("a missing referenced prompt file must fail installation");
         assert!(error.contains("I/O error"), "{error}");
         std::fs::write(stage.join("prompt.md"), "You are Prompter.\n").expect("write prompt");
-        super::validate_staged_plugin(&stage).expect("complete staged plugin validates");
+        super::validate_staged_plugin_root(&plugin_root).expect("complete staged plugin validates");
     }
 
     #[cfg(unix)]
@@ -2280,6 +2369,239 @@ executable = "echo"
         )
         .expect("write manifest");
         plugin_dir
+    }
+
+    fn run_git(cwd: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-c")
+            .arg("core.autocrlf=false")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    struct SubdirRepo {
+        work: PathBuf,
+        url: String,
+    }
+
+    impl SubdirRepo {
+        fn new(root: &Path) -> Self {
+            let bare = root.join("vertical-pack.git");
+            let work = root.join("vertical-pack-work");
+            std::fs::create_dir_all(&work).expect("create work");
+            run_git(root, &["init", "--bare", bare.to_str().expect("utf8")]);
+            run_git(&work, &["init", "-b", "main"]);
+            run_git(&work, &["config", "core.autocrlf", "false"]);
+            run_git(&work, &["config", "user.name", "Fcode Test"]);
+            run_git(&work, &["config", "user.email", "test@example.invalid"]);
+            run_git(
+                &work,
+                &["remote", "add", "origin", bare.to_str().expect("utf8")],
+            );
+            let url = url::Url::from_file_path(&bare)
+                .expect("file url")
+                .to_string();
+            Self { work, url }
+        }
+
+        fn write(&self, relative: &str, contents: &str) {
+            let path = self.work.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create parent");
+            }
+            std::fs::write(path, contents).expect("write fixture file");
+        }
+
+        fn commit_push(&self) -> String {
+            run_git(&self.work, &["add", "-A"]);
+            run_git(&self.work, &["commit", "-m", "fixture release"]);
+            run_git(&self.work, &["push", "origin", "HEAD:refs/heads/main"]);
+            run_git(&self.work, &["rev-parse", "HEAD"])
+        }
+    }
+
+    fn nested_prompter_manifest(version: &str, description: &str) -> String {
+        format!(
+            "name = \"nested-prompter\"\n\
+             version = \"{version}\"\n\
+             description = \"{description}\"\n\
+             capabilities = [\"vertical.mode\"]\n\n\
+             [vertical]\n\
+             id = \"nested-prompter\"\n\
+             display_name = \"Nested Prompter\"\n\
+             accent_hex = \"#E5484D\"\n\
+             system_prompt_file = \"prompts/system.md\"\n\n\
+             [[modes]]\n\
+             id = \"focus\"\n\
+             slash_command = \"/nested-prompter\"\n\
+             label = \"Nested Prompter\"\n"
+        )
+    }
+
+    #[test]
+    fn nested_plugin_subdir_install_verifies_and_discovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        let repo = SubdirRepo::new(dir.path());
+        let manifest = nested_prompter_manifest("1.0.0", "Nested plugin layout");
+        repo.write("plugin/fcode-plugin.toml", &manifest);
+        repo.write("plugin/prompts/system.md", "You are the nested prompter.\n");
+        repo.write("README.md", "# Vertical pack\n");
+        let commit = repo.commit_push();
+        let sha = sha256_hex(manifest.as_bytes());
+
+        let installed =
+            install_plugin_verified_local_at(&repo.url, &commit, &root, Some("1.0.0"), Some(&sha))
+                .expect("subdirectory plugin installs");
+        assert_eq!(installed, root.join("vertical-pack"));
+        assert!(installed.join("fcode-plugin.toml").is_file());
+        assert!(
+            !installed.join("plugin").exists(),
+            "plugin/ must be promoted to the installed plugin root"
+        );
+        assert_eq!(
+            std::fs::read_to_string(installed.join("prompts/system.md")).expect("read prompt"),
+            "You are the nested prompter.\n"
+        );
+        assert!(
+            !installed.join("README.md").exists(),
+            "files outside plugin/ must not be installed"
+        );
+
+        let discovery = discover_plugins_in(&workspace, &root, &state);
+        assert!(discovery.broken.is_empty(), "{:?}", discovery.broken);
+        assert_eq!(discovery.plugins.len(), 1);
+        assert_eq!(discovery.plugins[0].manifest.name, "nested-prompter");
+        assert_eq!(discovery.plugins[0].manifest.version, "1.0.0");
+        assert!(
+            discovery.plugins[0]
+                .root
+                .join("fcode-plugin.toml")
+                .is_file()
+        );
+
+        let stage_root = dir.path().join("stage-root");
+        std::fs::create_dir_all(&stage_root).expect("stage root");
+        let staged = stage_plugin_verified_local_at(
+            &repo.url,
+            &commit,
+            &stage_root,
+            Some("1.0.0"),
+            Some(&sha),
+        )
+        .expect("staged subdirectory plugin verifies");
+        assert_eq!(staged.destination, stage_root.join("vertical-pack"));
+        assert!(staged.staging.join("fcode-plugin.toml").is_file());
+        assert!(!staged.staging.join("plugin").exists());
+        assert!(staged.staging.join("prompts/system.md").is_file());
+    }
+
+    #[test]
+    fn nested_plugin_subdir_tampered_manifest_fails_sha256() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("plugins");
+        let repo = SubdirRepo::new(dir.path());
+        let published = nested_prompter_manifest("1.0.0", "Nested plugin layout");
+        let published_sha = sha256_hex(published.as_bytes());
+        repo.write(
+            "plugin/fcode-plugin.toml",
+            &nested_prompter_manifest("1.0.0", "Tampered plugin layout"),
+        );
+        repo.write("plugin/prompts/system.md", "You are the nested prompter.\n");
+        let commit = repo.commit_push();
+
+        let error = install_plugin_verified_local_at(
+            &repo.url,
+            &commit,
+            &root,
+            Some("1.0.0"),
+            Some(&published_sha),
+        )
+        .expect_err("a tampered plugin manifest must fail SHA-256 verification");
+        assert!(error.contains("sha256 mismatch"), "{error}");
+        assert!(!root.join("vertical-pack").exists());
+        let leftovers: Vec<String> = std::fs::read_dir(&root)
+            .expect("read plugins root")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected staging remnants: {leftovers:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_plugin_subdir_rejects_symlinks_inside_plugin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("plugins");
+        let repo = SubdirRepo::new(dir.path());
+        let manifest = nested_prompter_manifest("1.0.0", "Nested plugin layout");
+        repo.write("plugin/fcode-plugin.toml", &manifest);
+        repo.write("plugin/prompts/system.md", "You are the nested prompter.\n");
+        std::os::unix::fs::symlink("/etc/hosts", repo.work.join("plugin/prompts/leak.md"))
+            .expect("symlink inside plugin");
+        let commit = repo.commit_push();
+        let sha = sha256_hex(manifest.as_bytes());
+
+        let error =
+            install_plugin_verified_local_at(&repo.url, &commit, &root, Some("1.0.0"), Some(&sha))
+                .expect_err("a symlink inside plugin/ must be rejected");
+        assert!(error.contains("symlink"), "{error}");
+        assert!(!root.join("vertical-pack").exists());
+        let leftovers: Vec<String> = std::fs::read_dir(&root)
+            .expect("read plugins root")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected staging remnants: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn root_manifest_takes_precedence_over_plugin_subdir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("plugins");
+        let repo = SubdirRepo::new(dir.path());
+        let root_manifest = trust_manifest("root-layout", "1.0.0");
+        let root_sha = sha256_hex(root_manifest.as_bytes());
+        repo.write("fcode-plugin.toml", &root_manifest);
+        repo.write(
+            "plugin/fcode-plugin.toml",
+            &nested_prompter_manifest("1.0.0", "Nested plugin layout"),
+        );
+        repo.write("plugin/prompts/system.md", "You are the nested prompter.\n");
+        let commit = repo.commit_push();
+
+        let installed = install_plugin_verified_local_at(
+            &repo.url,
+            &commit,
+            &root,
+            Some("1.0.0"),
+            Some(&root_sha),
+        )
+        .expect("root manifest takes precedence");
+        let discovered = fcode_plugin::parse_manifest(
+            &std::fs::read_to_string(installed.join("fcode-plugin.toml")).expect("read"),
+        )
+        .expect("valid root manifest");
+        assert_eq!(discovered.name, "root-layout");
+        assert!(installed.join("plugin").is_dir());
     }
 
     #[test]
