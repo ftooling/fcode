@@ -92,6 +92,9 @@ fn detect_install_channel_from_path(path: &std::path::Path) -> &'static str {
     if normalized.contains("/.cargo/bin/") {
         return "cargo";
     }
+    if normalized.contains("/node_modules/") {
+        return "npm";
+    }
     if normalized.contains("/cellar/fcode/")
         || normalized.contains("/opt/homebrew/")
         || normalized.contains("/.linuxbrew/")
@@ -102,9 +105,6 @@ fn detect_install_channel_from_path(path: &std::path::Path) -> &'static str {
     if normalized.contains("/scoop/apps/fcode/") || normalized.contains("/scoop/shims/") {
         return "scoop";
     }
-    if normalized.contains("/node_modules/") {
-        return "npm";
-    }
     if normalized.contains("/.local/bin/")
         || normalized.contains("/appdata/local/fcode/")
         || normalized.contains("/appdata/local/programs/fcode/")
@@ -114,10 +114,15 @@ fn detect_install_channel_from_path(path: &std::path::Path) -> &'static str {
     "binary"
 }
 
+fn detect_install_channel_for_exe(path: &std::path::Path) -> &'static str {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    detect_install_channel_from_path(&canonical)
+}
+
 fn detect_install_channel() -> &'static str {
     std::env::current_exe()
         .ok()
-        .map(|path| detect_install_channel_from_path(&path))
+        .map(|path| detect_install_channel_for_exe(&path))
         .unwrap_or("binary")
 }
 
@@ -1974,6 +1979,59 @@ mod tests {
             assert!(INSTALL_CHANNELS.contains(&channel));
             assert!(!channel.contains("user"));
         }
+    }
+
+    #[test]
+    fn overlapping_homebrew_node_modules_paths_classify_as_npm() {
+        use std::path::Path;
+
+        let npm_via_homebrew = [
+            "/opt/homebrew/lib/node_modules/fcode/bin/fcode.js",
+            concat!(
+                "/home/",
+                "linuxbrew/.linuxbrew/lib/node_modules/fcode/bin/fcode.js"
+            ),
+        ];
+        for raw in npm_via_homebrew {
+            assert_eq!(detect_install_channel_from_path(Path::new(raw)), "npm");
+        }
+
+        let plain_homebrew = [
+            "/opt/homebrew/bin/fcode",
+            concat!("/home/", "linuxbrew/.linuxbrew/bin/fcode"),
+        ];
+        for raw in plain_homebrew {
+            assert_eq!(detect_install_channel_from_path(Path::new(raw)), "homebrew");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_install_channel_for_exe_resolves_homebrew_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let cellar_bin = temp
+            .path()
+            .join("Cellar")
+            .join("fcode")
+            .join("1.1.0")
+            .join("bin");
+        std::fs::create_dir_all(&cellar_bin).unwrap();
+        let real_exe = cellar_bin.join("fcode");
+        std::fs::write(&real_exe, b"").unwrap();
+
+        let link_dir = temp.path().join("bin");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let link = link_dir.join("fcode");
+        symlink(&real_exe, &link).unwrap();
+
+        assert_eq!(
+            detect_install_channel_from_path(&link),
+            "binary",
+            "unresolved symlink path alone does not look like Homebrew"
+        );
+        assert_eq!(detect_install_channel_for_exe(&link), "homebrew");
     }
 
     #[test]
