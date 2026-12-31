@@ -7,7 +7,9 @@
 
 <h1 align="center">fcode</h1>
 
-[English](README.md) | [Türkçe](README.tr.md) | [Persian (fa)](docs/localized/README.fa.md)
+<p align="center">
+  <strong>English</strong> · <a href="README.tr.md">Türkçe</a> · <a href="docs/localized/README.fa.md">Persian (fa)</a>
+</p>
 
 <p align="center">
   <a href="https://github.com/ftooling/fcode/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ftooling/fcode?style=flat&label=release&color=e5484d" /></a>
