@@ -213,8 +213,12 @@ impl DaemonClient {
     }
 
     /// Session snapshot.
+    ///
+    /// The id is encoded as one path segment: `/attach` passes user input, and
+    /// a raw `/`, `?`, or `#` would address a different daemon route.
     pub async fn snapshot(&self, session: &str) -> Result<Value, String> {
-        self.get(&format!("/api/v1/sessions/{session}")).await
+        self.get(&format!("/api/v1/sessions/{}", urlencode(session)))
+            .await
     }
 
     /// Live connected MCP servers and tools for a session.
