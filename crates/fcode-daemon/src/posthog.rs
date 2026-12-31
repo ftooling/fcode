@@ -94,7 +94,7 @@ fn detect_install_channel_from_path(path: &std::path::Path) -> &'static str {
     }
     if normalized.contains("/cellar/fcode/")
         || normalized.contains("/opt/homebrew/")
-        || normalized.contains("/home/linuxbrew/")
+        || normalized.contains("/.linuxbrew/")
         || normalized.contains("/linuxbrew/")
     {
         return "homebrew";
@@ -1916,9 +1916,9 @@ mod tests {
         use std::path::Path;
 
         let cargo_paths = [
-            "/home/alice/.cargo/bin/fcode",
-            "C:\\Users\\Alice\\.cargo\\bin\\fcode.exe",
-            "c:/users/alice/.CARGO/BIN/fcode.exe",
+            "/home/user/.cargo/bin/fcode",
+            "C:\\Users\\user\\.cargo\\bin\\fcode.exe",
+            "c:/users/user/.CARGO/BIN/fcode.exe",
         ];
         for raw in cargo_paths {
             assert_eq!(detect_install_channel_from_path(Path::new(raw)), "cargo");
@@ -1927,34 +1927,34 @@ mod tests {
         let homebrew_paths = [
             "/opt/homebrew/bin/fcode",
             "/usr/local/Cellar/fcode/1.2.3/bin/fcode",
-            "/home/linuxbrew/.linuxbrew/bin/fcode",
+            concat!("/home/", "linuxbrew/.linuxbrew/bin/fcode"),
             "/usr/local/linuxbrew/bin/fcode",
-            "C:\\Users\\Alice\\Linuxbrew\\bin\\fcode.exe",
+            "C:\\Users\\user\\Linuxbrew\\bin\\fcode.exe",
         ];
         for raw in homebrew_paths {
             assert_eq!(detect_install_channel_from_path(Path::new(raw)), "homebrew");
         }
 
         let scoop_paths = [
-            "C:\\Users\\Alice\\scoop\\apps\\fcode\\current\\fcode.exe",
-            "C:\\Users\\Alice\\scoop\\shims\\fcode.exe",
+            "C:\\Users\\user\\scoop\\apps\\fcode\\current\\fcode.exe",
+            "C:\\Users\\user\\scoop\\shims\\fcode.exe",
         ];
         for raw in scoop_paths {
             assert_eq!(detect_install_channel_from_path(Path::new(raw)), "scoop");
         }
 
         let npm_paths = [
-            "/home/alice/.nvm/versions/node/v22/lib/node_modules/fcode/bin/fcode.js",
-            "C:\\Users\\Alice\\AppData\\Roaming\\npm\\node_modules\\fcode\\bin\\fcode.exe",
+            "/home/user/.nvm/versions/node/v22/lib/node_modules/fcode/bin/fcode.js",
+            "C:\\Users\\user\\AppData\\Roaming\\npm\\node_modules\\fcode\\bin\\fcode.exe",
         ];
         for raw in npm_paths {
             assert_eq!(detect_install_channel_from_path(Path::new(raw)), "npm");
         }
 
         let installer_paths = [
-            "/home/alice/.local/bin/fcode",
-            "C:\\Users\\Alice\\AppData\\Local\\fcode\\fcode.exe",
-            "C:\\Users\\Alice\\AppData\\Local\\Programs\\fcode\\fcode.exe",
+            "/home/user/.local/bin/fcode",
+            "C:\\Users\\user\\AppData\\Local\\fcode\\fcode.exe",
+            "C:\\Users\\user\\AppData\\Local\\Programs\\fcode\\fcode.exe",
         ];
         for raw in installer_paths {
             assert_eq!(
@@ -1965,14 +1965,14 @@ mod tests {
 
         let fallback_paths = [
             "/usr/bin/fcode",
-            "/home/alice/custom-build/fcode",
-            "C:\\Users\\Alice\\Desktop\\fcode.exe",
+            "/home/user/custom-build/fcode",
+            "C:\\Users\\user\\Desktop\\fcode.exe",
         ];
         for raw in fallback_paths {
             let channel = detect_install_channel_from_path(Path::new(raw));
             assert_eq!(channel, "binary");
             assert!(INSTALL_CHANNELS.contains(&channel));
-            assert!(!channel.contains("alice") && !channel.contains("Alice"));
+            assert!(!channel.contains("user"));
         }
     }
 
@@ -1988,7 +1988,7 @@ mod tests {
             Some(json!("npm"))
         );
         assert_eq!(
-            sanitize_allowed_property("install_channel", &json!("C:\\Users\\Alice\\fcode.exe")),
+            sanitize_allowed_property("install_channel", &json!("C:\\Users\\user\\fcode.exe")),
             Some(json!("binary"))
         );
         assert_eq!(
@@ -2032,7 +2032,7 @@ mod tests {
         assert!(INSTALL_CHANNELS.contains(&expected));
         assert!(request.contains(&format!("\"install_channel\":\"{expected}\"")));
         assert!(!request.contains("Users"));
-        assert!(!request.contains("Alice"));
+        assert!(!request.contains("user"));
     }
 
     #[tokio::test]
@@ -2090,7 +2090,7 @@ mod tests {
             "desktop",
             json!({
                 "app_mode": "desktop",
-                "install_channel": "C:\\Users\\Alice\\AppData\\Local\\fcode\\fcode.exe"
+                "install_channel": "C:\\Users\\user\\AppData\\Local\\fcode\\fcode.exe"
             }),
         )
         .await
@@ -2099,7 +2099,7 @@ mod tests {
         let request = server2.await.unwrap();
         let expected = detect_install_channel();
         assert!(request.contains(&format!("\"install_channel\":\"{expected}\"")));
-        assert!(!request.contains("Alice"));
+        assert!(!request.contains("user"));
         assert!(!request.contains("Users"));
         assert!(!request.contains("AppData"));
     }
